@@ -42,5 +42,5 @@ Do not split naturally atomic single-decision turns (such as `Coordinator` parsi
 
 ## Examples and References
 
-- Assimilating an `rsi-default` inner-supervision upgrade: fold the 2-step `EvidenceAndDynamicsReview` and `SupervisionTurnDecision` state machine directly into `src/forersi/workflows/rsi/default/agents/supervisor/` and lift `pending_cycle_state` onto `LeadCheckerCheckpoint`, rather than committing an overlay `workflow.py` subclass.
+- Assimilating an `rsi-default` inner-supervision upgrade: fold the two-step `EvidenceAndDynamicsReview` and `SupervisionTurnDecision` state machine directly into `src/forersi/workflows/rsi/default/` (`supervision_loop.py` and `tools.py`) and lift `pending_cycle_state` onto `LeadCheckerCheckpoint`, rather than committing an overlay `workflow.py` subclass.
 - Consolidating an inference profiling script discovered during a session: place the `--workspace`-parameterized script and domain entry under `src/forersi/workflows/task/inference/knowledge_base/`, run `validate_knowledge_tree(..., source="builtin")`, and keep `task-default` and `sidecar-watchdog` prompts free of GPU-only or scalar-only assumptions.

@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import time
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Sequence
 from contextlib import suppress
 from pathlib import Path
 from typing import ClassVar
@@ -56,31 +56,12 @@ from .view_models import (
 )
 
 __all__ = [
-    "CognitiveWalkthroughRunner",
     "WorkflowCheckApp",
-]
-
-type CognitiveWalkthroughRunner = Callable[
-    [WorkflowCheckBundle, Config, Sequence[Path]],
-    Awaitable[WorkflowCognitiveCheckResult],
 ]
 
 TAB_KEYS_BY_DOM_ID: dict[str, CheckTabKey] = {
     dom_id: tab_key for tab_key, dom_id in TAB_DOM_IDS.items()
 }
-
-
-async def default_cognitive_runner(
-    bundle: WorkflowCheckBundle,
-    config: Config,
-    reference_directories: Sequence[Path],
-) -> WorkflowCognitiveCheckResult:
-    """Invoke the standard single-turn read-only Layer-2 cognitive walkthrough."""
-    return await run_workflow_cognitive_check(
-        bundle,
-        config=config,
-        reference_directories=reference_directories,
-    )
 
 
 class WorkflowCheckApp(App[int], inherit_bindings=False):
@@ -94,7 +75,7 @@ class WorkflowCheckApp(App[int], inherit_bindings=False):
     Lifecycle flow:
         mount Layer-1 bundle (< 0.4s) --> render tabs (1 Walkthrough, 2 State & Tools, 3 Prompts & Files)
           +-- bundle.violations non-empty --> highlight violations & jump links (0 LLM tokens spent)
-          +-- Layer-1 clean               --> launch background `cognitive_runner` + 1s stopwatch
+          +-- Layer-1 clean               --> launch background `run_workflow_cognitive_check` + 1s stopwatch
                                           --> update masthead token/USD badge & Markdown report on finish
         operator presses `q` / `Ctrl+C`   --> cancel in-flight task cleanly --> return exit status
     """
@@ -199,10 +180,9 @@ class WorkflowCheckApp(App[int], inherit_bindings=False):
         bundle: WorkflowCheckBundle,
         config: Config,
         reference_directories: Sequence[Path] = (),
-        cognitive_runner: CognitiveWalkthroughRunner = default_cognitive_runner,
         persist_language: bool = True,
     ) -> None:
-        """Bind verified `bundle`, CLI `config`, inspector entries, and async walkthrough runner."""
+        """Bind verified `bundle`, CLI `config`, and inspector entries."""
         install_thin_scrollbar()
         ansi_color, initial_theme = resolve_tui_theme_config(None)
         super().__init__(ansi_color=ansi_color)
@@ -214,7 +194,6 @@ class WorkflowCheckApp(App[int], inherit_bindings=False):
         self.bundle = bundle
         self.config = config
         self.reference_directories = tuple(reference_directories)
-        self.cognitive_runner = cognitive_runner
         self.persist_language = persist_language
         self.language: UiLanguage = read_ui_language(ui_language_path())
 
@@ -321,12 +300,12 @@ class WorkflowCheckApp(App[int], inherit_bindings=False):
         self.cognitive_task = asyncio.create_task(self.execute_walkthrough())
 
     async def execute_walkthrough(self) -> None:
-        """Run `cognitive_runner` in background and refresh UI badges and report upon completion."""
+        """Run `run_workflow_cognitive_check` in background and refresh UI badges and report."""
         try:
-            result = await self.cognitive_runner(
+            result = await run_workflow_cognitive_check(
                 self.bundle,
-                self.config,
-                self.reference_directories,
+                config=self.config,
+                reference_directories=self.reference_directories,
             )
         except asyncio.CancelledError:
             raise

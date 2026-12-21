@@ -55,7 +55,9 @@ __all__ = [
 ]
 
 
-class SidecarCheckerWorkflow(LeadCheckerPoolWorkflow[SidecarCheckerCheckpoint]):
+class SidecarCheckerWorkflow(
+    LeadCheckerPoolWorkflow[SidecarCheckerCheckpoint, CheckerAgent, CheckerAgent]
+):
     """Orchestrate fresh-context cross-family blind `Checker` verification (attached or standalone)."""
 
     workflow_name = "sidecar-checker"

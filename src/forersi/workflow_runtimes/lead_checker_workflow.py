@@ -33,15 +33,7 @@ from forersi.workflow_runtimes.agent_scheduler import (
     AgentAllocation,
     infer_model_family,
 )
-from forersi.workflow_runtimes.base_agent import (
-    TURN_RUNTIME_EXCEPTIONS,
-    AgentQuotaExhaustedError,
-    AgentState,
-    AgentTransientTurnError,
-    AgentTurnError,
-    BaseAgent,
-    first_recoverable_fault,
-)
+from forersi.workflow_runtimes.base_agent import AgentState, BaseAgent
 from forersi.workflow_runtimes.exploration_pool import (
     ACTIVE_EXPLORATION_STATUSES,
     EXPLORATION_DB_FILENAME,
@@ -65,10 +57,17 @@ from forersi.workflow_runtimes.turn1_briefing import (
     should_rotate_conversation,
     write_pending_turn1_briefing,
 )
+from forersi.workflow_runtimes.turn_errors import (
+    TURN_RUNTIME_EXCEPTIONS,
+    AgentQuotaExhaustedError,
+    AgentTransientTurnError,
+    AgentTurnError,
+    first_recoverable_fault,
+)
 from forersi.workflow_runtimes.types import BASELINE_ID
 from forersi.workflow_runtimes.watchdog_reports import WatchdogReports
 from forersi.workflow_runtimes.workgroup import InboxNoticeCheckpoint
-from forersi.workflow_runtimes.workspace_patches import reclaim_retired_workspaces
+from forersi.workflow_runtimes.workspace_reclamation import reclaim_retired_workspaces
 
 CHECKERS_WORKGROUP_NAME = "checkers"
 CHECKPOINT_FILENAME = "checkpoint.json"
@@ -103,7 +102,11 @@ class LeadCheckerCheckpoint(BaseModel):
     pending_cycle_state: dict[str, object] = Field(default_factory=dict)
 
 
-class LeadCheckerPoolWorkflow[CheckpointT: LeadCheckerCheckpoint](TaskPoolWorkflow):
+class LeadCheckerPoolWorkflow[
+    CheckpointT: LeadCheckerCheckpoint,
+    LeadT: BaseAgent = Any,
+    CheckerT: BaseAgent = Any,
+](TaskPoolWorkflow):
     """Shared lifecycle for 3-role `Coordinator` + continuous `Lead` + blind `Checker` workflows.
 
     Execution lifecycle:
@@ -578,7 +581,7 @@ class LeadCheckerPoolWorkflow[CheckpointT: LeadCheckerCheckpoint](TaskPoolWorkfl
             preferred_exclude_family=peer_family,
         )
 
-    async def ensure_lead_member(self, workspace_id: str) -> BaseAgent:
+    async def ensure_lead_member(self, workspace_id: str) -> LeadT:
         """Ensure one live quota-eligible `lead_role_cls` member in `lead_workgroup_name`."""
         lead = await self.ensure_role_member(
             workspace_id,
@@ -589,9 +592,9 @@ class LeadCheckerPoolWorkflow[CheckpointT: LeadCheckerCheckpoint](TaskPoolWorkfl
             saved_name=self.saved_lead_agent_name,
         )
         self.set_saved_lead_agent_name(lead.agent_name)
-        return lead
+        return cast("LeadT", lead)
 
-    async def ensure_checker_member(self, workspace_id: str) -> BaseAgent:
+    async def ensure_checker_member(self, workspace_id: str) -> CheckerT:
         """Ensure one live quota-eligible `checker_role_cls` member in `checker_workgroup_name`."""
         checker = await self.ensure_role_member(
             workspace_id,
@@ -602,7 +605,7 @@ class LeadCheckerPoolWorkflow[CheckpointT: LeadCheckerCheckpoint](TaskPoolWorkfl
             saved_name=self.checkpoint.checker_name,
         )
         self.checkpoint.checker_name = checker.agent_name
-        return checker
+        return cast("CheckerT", checker)
 
     async def failover_exhausted_agent(
         self,
@@ -623,11 +626,11 @@ class LeadCheckerPoolWorkflow[CheckpointT: LeadCheckerCheckpoint](TaskPoolWorkfl
     async def run_resilient_checker_turn[VerdictT](
         self,
         workspace_id: str,
-        invoke: Callable[[Any], Awaitable[VerdictT]],
+        invoke: Callable[[CheckerT], Awaitable[VerdictT]],
         *,
-        explicit_checker: BaseAgent | None = None,
+        explicit_checker: CheckerT | None = None,
         retry_delay_seconds: float = 30.0,
-    ) -> tuple[Any, VerdictT]:
+    ) -> tuple[CheckerT, VerdictT]:
         """Execute `invoke(checker)` with in-place transient backoff and quota failover."""
         transient_failures = 0
         lead_label = self.lead_role_cls.role_name
@@ -1212,98 +1215,6 @@ class ResumableCycleSession:
         return merge_prompts([self.user_header, rendered_step])
 
 
-def truncate_utf8_text(text: str, max_bytes: int) -> str:
-    """Truncate `text` safely on a UTF-8 boundary within `max_bytes`."""
-    encoded = text.encode("utf-8")
-    if len(encoded) <= max_bytes:
-        return text
-    if max_bytes <= 4:
-        return encoded[:max_bytes].decode("utf-8", errors="ignore")
-    return encoded[: max_bytes - 3].decode("utf-8", errors="ignore").rstrip() + "..."
-
-
-def format_bounded_state_card(
-    *,
-    active_lines: Sequence[str],
-    carryover_items: Sequence[str],
-    max_bytes: int,
-) -> str:
-    """Format `## Active Cycle` and `## Carryover Open Items` within `max_bytes` without losing tail fields."""
-
-    def render_sections(active_section_lines: Sequence[str], carry_lines: Sequence[str]) -> str:
-        blocks = ["## Active Cycle", *active_section_lines]
-        if carry_lines:
-            blocks.extend(["", "## Carryover Open Items", *(f"- {item}" for item in carry_lines)])
-        return "\n".join(blocks).rstrip() + "\n"
-
-    active_list = list(active_lines)
-    carry_list = list(carryover_items[:12])
-    full_text = render_sections(active_list, carry_list)
-    if len(full_text.encode("utf-8")) <= max_bytes:
-        return full_text
-
-    # Reserve up to 45% of the budget for carryover items when present so unresolved cross-cycle
-    # defects never vanish when the active cycle section grows long.
-    carry_budget = int(max_bytes * 0.45) if carry_list else 0
-    kept_carry: list[str] = []
-    if carry_list:
-        carry_header_bytes = len(b"\n\n## Carryover Open Items\n")
-        used_carry = carry_header_bytes
-        for item in carry_list:
-            clipped = truncate_utf8_text(item, 140)
-            line_bytes = len(f"- {clipped}\n".encode())
-            if used_carry + line_bytes > carry_budget and kept_carry:
-                break
-            kept_carry.append(clipped)
-            used_carry += line_bytes
-
-    carry_block_bytes = (
-        len(
-            ("\n\n## Carryover Open Items\n" + "\n".join(f"- {c}" for c in kept_carry)).encode(
-                "utf-8"
-            )
-        )
-        if kept_carry
-        else 0
-    )
-    active_budget = max(128, max_bytes - carry_block_bytes - len(b"## Active Cycle\n\n"))
-    # Preserve the first and last lines of `active_list` while trimming middle lines if needed.
-    kept_active: list[str] = []
-    if len(active_list) <= 2:
-        per_line = max(48, active_budget // max(1, len(active_list)))
-        kept_active = [truncate_utf8_text(line, per_line) for line in active_list]
-    else:
-        head_line = truncate_utf8_text(active_list[0], min(220, active_budget // 3))
-        tail_line = truncate_utf8_text(active_list[-1], min(220, active_budget // 3))
-        middle_budget = active_budget - len(f"{head_line}\n{tail_line}\n".encode())
-        kept_middle: list[str] = []
-        used_middle = 0
-        omitted_middle = False
-        for mid_line in active_list[1:-1]:
-            clipped = truncate_utf8_text(mid_line, 200)
-            line_bytes = len(f"{clipped}\n".encode())
-            if used_middle + line_bytes + 24 > middle_budget:
-                omitted_middle = True
-                break
-            kept_middle.append(clipped)
-            used_middle += line_bytes
-        kept_active = [head_line, *kept_middle]
-        if omitted_middle:
-            kept_active.append("- ...(middle lines omitted)")
-        kept_active.append(tail_line)
-
-    result = render_sections(kept_active, kept_carry)
-    while len(result.encode("utf-8")) > max_bytes and len(kept_carry) > 1:
-        kept_carry.pop()
-        result = render_sections(kept_active, kept_carry)
-    while len(result.encode("utf-8")) > max_bytes and len(kept_active) > 1:
-        kept_active.pop(max(0, len(kept_active) - 2))
-        result = render_sections(kept_active, kept_carry)
-    if len(result.encode("utf-8")) > max_bytes:
-        result = truncate_utf8_text(result.rstrip(), max_bytes - 1) + "\n"
-    return result
-
-
 def pool_checkpoint_path(session_directory: Path) -> Path:
     """Return `<session>/runtime/workflow/checkpoint.json`."""
     return (
@@ -1427,3 +1338,95 @@ async def steer_lead_member_tool(
         expanded_checks=expanded_checks,
     )
     return {"steered": note}
+
+
+def truncate_utf8_text(text: str, max_bytes: int) -> str:
+    """Truncate `text` safely on a UTF-8 boundary within `max_bytes`."""
+    encoded = text.encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return text
+    if max_bytes <= 4:
+        return encoded[:max_bytes].decode("utf-8", errors="ignore")
+    return encoded[: max_bytes - 3].decode("utf-8", errors="ignore").rstrip() + "..."
+
+
+def format_bounded_state_card(
+    *,
+    active_lines: Sequence[str],
+    carryover_items: Sequence[str],
+    max_bytes: int,
+) -> str:
+    """Format `## Active Cycle` and `## Carryover Open Items` within `max_bytes` without losing tail fields."""
+
+    def render_sections(active_section_lines: Sequence[str], carry_lines: Sequence[str]) -> str:
+        blocks = ["## Active Cycle", *active_section_lines]
+        if carry_lines:
+            blocks.extend(["", "## Carryover Open Items", *(f"- {item}" for item in carry_lines)])
+        return "\n".join(blocks).rstrip() + "\n"
+
+    active_list = list(active_lines)
+    carry_list = list(carryover_items[:12])
+    full_text = render_sections(active_list, carry_list)
+    if len(full_text.encode("utf-8")) <= max_bytes:
+        return full_text
+
+    # Reserve up to 45% of the budget for carryover items when present so unresolved cross-cycle
+    # defects never vanish when the active cycle section grows long.
+    carry_budget = int(max_bytes * 0.45) if carry_list else 0
+    kept_carry: list[str] = []
+    if carry_list:
+        carry_header_bytes = len(b"\n\n## Carryover Open Items\n")
+        used_carry = carry_header_bytes
+        for item in carry_list:
+            clipped = truncate_utf8_text(item, 140)
+            line_bytes = len(f"- {clipped}\n".encode())
+            if used_carry + line_bytes > carry_budget and kept_carry:
+                break
+            kept_carry.append(clipped)
+            used_carry += line_bytes
+
+    carry_block_bytes = (
+        len(
+            ("\n\n## Carryover Open Items\n" + "\n".join(f"- {c}" for c in kept_carry)).encode(
+                "utf-8"
+            )
+        )
+        if kept_carry
+        else 0
+    )
+    active_budget = max(128, max_bytes - carry_block_bytes - len(b"## Active Cycle\n\n"))
+    # Preserve the first and last lines of `active_list` while trimming middle lines if needed.
+    kept_active: list[str] = []
+    if len(active_list) <= 2:
+        per_line = max(48, active_budget // max(1, len(active_list)))
+        kept_active = [truncate_utf8_text(line, per_line) for line in active_list]
+    else:
+        head_line = truncate_utf8_text(active_list[0], min(220, active_budget // 3))
+        tail_line = truncate_utf8_text(active_list[-1], min(220, active_budget // 3))
+        middle_budget = active_budget - len(f"{head_line}\n{tail_line}\n".encode())
+        kept_middle: list[str] = []
+        used_middle = 0
+        omitted_middle = False
+        for mid_line in active_list[1:-1]:
+            clipped = truncate_utf8_text(mid_line, 200)
+            line_bytes = len(f"{clipped}\n".encode())
+            if used_middle + line_bytes + 24 > middle_budget:
+                omitted_middle = True
+                break
+            kept_middle.append(clipped)
+            used_middle += line_bytes
+        kept_active = [head_line, *kept_middle]
+        if omitted_middle:
+            kept_active.append("- ...(middle lines omitted)")
+        kept_active.append(tail_line)
+
+    result = render_sections(kept_active, kept_carry)
+    while len(result.encode("utf-8")) > max_bytes and len(kept_carry) > 1:
+        kept_carry.pop()
+        result = render_sections(kept_active, kept_carry)
+    while len(result.encode("utf-8")) > max_bytes and len(kept_active) > 1:
+        kept_active.pop(max(0, len(kept_active) - 2))
+        result = render_sections(kept_active, kept_carry)
+    if len(result.encode("utf-8")) > max_bytes:
+        result = truncate_utf8_text(result.rstrip(), max_bytes - 1) + "\n"
+    return result

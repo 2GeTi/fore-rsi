@@ -141,9 +141,7 @@ INSERT_EXPLORATION_SQL = (
 
 UPDATE_EXPLORATION_SQL = (
     "UPDATE explorations SET "
-    + ", ".join(
-        f"{name}=:{name}" for name in EXPLORATION_COLUMN_NAMES if name != "exploration_id"
-    )
+    + ", ".join(f"{name}=:{name}" for name in EXPLORATION_COLUMN_NAMES if name != "exploration_id")
     + " WHERE exploration_id=:exploration_id"
 )
 
@@ -246,7 +244,9 @@ def validate_parent_links(
 def next_evaluation_step(database: sqlite3.Connection) -> int:
     """Allocate the next 1-based monotonic evaluation step across active and archived stages."""
     max_step = 0
-    for row in database.execute("SELECT evaluation_step, prior_stage_evaluations FROM explorations"):
+    for row in database.execute(
+        "SELECT evaluation_step, prior_stage_evaluations FROM explorations"
+    ):
         step = row["evaluation_step"]
         if isinstance(step, int) and step > max_step:
             max_step = step

@@ -5,7 +5,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 # Diagnose SLO Failures Through Request-Level Compliance Attribution
 
-Aggregate token throughput and standalone P95 time to first token (TTFT) or P95 inter-token latency (ITL) summaries frequently look healthy even when a large share of individual requests fail at least one latency target, time out, or hide multi-token pauses behind mean decode rates. Scoring joint per-request service-level objective (SLO) compliance across all attempted arrivals—and recording each failed request's complete set of violated criteria—prevents misleading goodput claims. Analytical joint-attainment bounds alongside NVIDIA AIPerf metric specifications and Vidur near-capacity evaluations ground this attribution protocol.
+Aggregate token throughput and standalone P95 time to first token (TTFT) or P95 inter-token latency (ITL) summaries frequently look healthy even when a large share of individual requests fail at least one latency target, time out, or hide multi-token pauses behind mean decode rates. Scoring joint per-request service-level objective (SLO) compliance across all attempted arrivals (and recording each failed request's complete set of violated criteria) prevents misleading goodput claims. Analytical joint-attainment bounds alongside NVIDIA AIPerf metric specifications and Vidur near-capacity evaluations ground this attribution protocol.
 
 ## Motivation
 
@@ -56,7 +56,7 @@ Audit exact client-harness framing definitions before comparing numbers across t
 
 ## Results and Boundaries
 
-- Measured outcome: Request-level compliance attribution across AIPerf benchmark schemas and Vidur near-capacity SLO studies reliably uncovers regressions hidden by marginal percentiles—including disjoint TTFT-versus-ITL violation sets, survivorship bias from truncated or timed-out long prompts, and SSE multi-token chunk coalescing that lowers mean TPOT without eliminating user-visible stream stalls.
+- Measured outcome: Request-level compliance attribution across AIPerf benchmark schemas and Vidur near-capacity SLO studies reliably uncovers regressions hidden by marginal percentiles, including disjoint TTFT-versus-ITL violation sets, survivorship bias from truncated or timed-out long prompts, and SSE multi-token chunk coalescing that lowers mean TPOT without eliminating user-visible stream stalls.
 - Trade-offs and boundaries: Token goodput (`sum g_i * n_i / T`) inherently weights long-output generations much more heavily than concise 20-token answers; multi-class deployments mixing short tool calls with long document synthesis must track per-class `joint_attainment` and `request_goodput` alongside `token_goodput` so shedding short or long classes never masquerades as an overall efficiency gain.
 
 ## References

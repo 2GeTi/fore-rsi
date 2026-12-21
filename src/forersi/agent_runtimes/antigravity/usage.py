@@ -168,9 +168,7 @@ class AgySubagentCursor:
             )
             for cid in all_children:
                 if (
-                    child_tp := find_agy_transcript(
-                        cid, agy_dir=agy_dir, member_stem=id_file.stem
-                    )
+                    child_tp := find_agy_transcript(cid, agy_dir=agy_dir, member_stem=id_file.stem)
                 ) is not None:
                     with suppress(OSError):
                         latest_mtime = max(latest_mtime, child_tp.stat().st_mtime)
@@ -554,9 +552,7 @@ def apply_agy_record(ledger: IncrementalFileLedger, parsed: dict[str, object]) -
             parsed.get("created_at", ledger.line_index),
         )
         model_str = (
-            str(parsed["model"])
-            if isinstance(parsed.get("model"), str)
-            else ledger.current_model
+            str(parsed["model"]) if isinstance(parsed.get("model"), str) else ledger.current_model
         )
         input_tokens = int_field(parsed, "input_tokens")
         cache_read = int_field(parsed, "cache_read_tokens")

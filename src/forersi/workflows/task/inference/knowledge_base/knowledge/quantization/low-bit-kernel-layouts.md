@@ -9,9 +9,9 @@ A nominal `"4-bit"` or `"8-bit"` checkpoint label does not determine whether inf
 
 ## Motivation
 
-Teams deploying large language models frequently assume that switching from an `FP8` checkpoint to an `"FP4"` (`NVFP4` or `MXFP4`) checkpoint automatically doubles compute throughput and halves latency on any modern GPU. In practice, a 4-bit checkpoint label only describes how weights sit on disk—not how the GPU executes `Y = X * W^T` on every forward pass.
+Teams deploying large language models frequently assume that switching from an `FP8` checkpoint to an `"FP4"` (`NVFP4` or `MXFP4`) checkpoint automatically doubles compute throughput and halves latency on any modern GPU. In practice, a 4-bit checkpoint label only describes how weights sit on disk, not how the GPU executes `Y = X * W^T` on every forward pass.
 
-Depending on the GPU generation and kernel backend, a 4-bit checkpoint can follow three vastly different execution paths: native `W4A4` hardware Tensor Core instructions (quantizing activations dynamically to 4 bits and running 4-bit MMA on NVIDIA Blackwell or AMD `CDNA4`), fused weight-only `W4A16` kernels such as `Marlin` (streaming 4-bit weights from high-bandwidth memory `HBM`, unpacking them to 16-bit inside registers, and multiplying against `BF16`/`FP16` activations), or a naive fallback that dequantizes the entire `[N, K]` weight matrix back to `BF16` in HBM before calling a standard `16`-bit GEMM—wiping out every bandwidth and latency benefit. Even across native 4-bit formats, `NVFP4` and `MXFP4` use incompatible scale types, block lengths, and partial-model coverage rules.
+Depending on the GPU generation and kernel backend, a 4-bit checkpoint can follow three vastly different execution paths: native `W4A4` hardware Tensor Core instructions (quantizing activations dynamically to 4 bits and running 4-bit MMA on NVIDIA Blackwell or AMD `CDNA4`), fused weight-only `W4A16` kernels such as `Marlin` (streaming 4-bit weights from high-bandwidth memory `HBM`, unpacking them to 16-bit inside registers, and multiplying against `BF16`/`FP16` activations), or a naive fallback that dequantizes the entire `[N, K]` weight matrix back to `BF16` in HBM before calling a standard `16`-bit GEMM, wiping out every bandwidth and latency benefit. Even across native 4-bit formats, `NVFP4` and `MXFP4` use incompatible scale types, block lengths, and partial-model coverage rules.
 
 ## Principles and Analysis
 
@@ -39,7 +39,7 @@ Concrete model loading and per-step execution follow four stages:
 Across vLLM and SGLang, format-to-kernel dispatch enforces important hardware and model nuances:
 
 - vLLM's `ModelOpt` integration automatically dispatches native `NVFP4` (`W4A4`) Tensor Core kernels on NVIDIA Blackwell GPUs and transparently falls back to `Marlin` `W4A16` weight-only kernels on older GPUs (such as Hopper or Ampere) that lack native `FP4` MMA instructions.
-- In vLLM's pinned `MXFP4` loader (`vllm/model_executor/layers/quantization/mxfp4.py` at commit `6849ca696ac9fbecec29a8a8c47f6ee18aea1ee9`), backend-specific weight conversion, feature-dimension padding, and modular Mixture-of-Experts (`MoE`) dispatch handle heterogeneous checkpoints such as `GPT-OSS` `MXFP4`—where routed MoE experts use `MXFP4` while dense attention and linear projections remain unquantized (`BF16`), meaning an `"MXFP4"` model checkpoint does not run full-model `W4A4`.
+- In vLLM's pinned `MXFP4` loader (`vllm/model_executor/layers/quantization/mxfp4.py` at commit `6849ca696ac9fbecec29a8a8c47f6ee18aea1ee9`), backend-specific weight conversion, feature-dimension padding, and modular Mixture-of-Experts (`MoE`) dispatch handle heterogeneous checkpoints such as `GPT-OSS` `MXFP4`, where routed MoE experts use `MXFP4` while dense attention and linear projections remain unquantized (`BF16`), meaning an `"MXFP4"` model checkpoint does not run full-model `W4A4`.
 - SGLang likewise combines automatic capability-based backend selection with explicit CLI kernel overrides across Blackwell `NVFP4`, AMD `CDNA4` `FP4`, and weight-only `Marlin`/Triton fallbacks.
 
 ## Results and Boundaries

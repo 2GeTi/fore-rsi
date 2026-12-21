@@ -26,6 +26,13 @@ USER_REQUEST_CLOSE = "</USER_REQUEST>"
 MCP_TOOL_PREFIX_PATTERN = re.compile(r"^(?:mcp__.+?__|mcp_(?:frsi_[0-9a-f]+|[^_]+)_)")
 
 
+class AuthProbeClient:
+    """No-op ACP `Client` receiver used strictly during `check_auth_method` handshakes."""
+
+    async def session_update(self, *_args: object, **_kwargs: object) -> None:
+        """Ignore telemetry notifications during auth probes."""
+
+
 async def check_auth_method(
     executable: Path,
     environment: Mapping[str, str],
@@ -156,13 +163,6 @@ def decode_transcript_arg(value: str) -> str:
         )
         return inner.strip()
     return stripped
-
-
-class AuthProbeClient:
-    """No-op ACP `Client` receiver used strictly during `check_auth_method` handshakes."""
-
-    async def session_update(self, *_args: object, **_kwargs: object) -> None:
-        """Ignore telemetry notifications during auth probes."""
 
 
 def has_unescaped_closing_quote(text: str) -> bool:

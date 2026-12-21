@@ -48,7 +48,9 @@ def build_task_pool_handoff_sections(
         )
         stops = current_rev.task_submission.constraints.stop_conditions
         if stops:
-            joined_stops = "; ".join(" ".join(str(cond).split()) for cond in stops if str(cond).strip())
+            joined_stops = "; ".join(
+                " ".join(str(cond).split()) for cond in stops if str(cond).strip()
+            )
             if joined_stops:
                 directive_lines.append(f"- Stop conditions: {joined_stops}")
         comments = current_rev.task_submission.task_comments

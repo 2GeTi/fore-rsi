@@ -420,7 +420,11 @@ def reconcile_claude_relocated_storage(workflow_directory: Path, claude_director
                 if raw_history_link:
                     history_candidate = Path(raw_history_link)
                     expected_history_owned = (
-                        claude_directory / "projects" / "agents" / member_stem / f"{history_id}.jsonl"
+                        claude_directory
+                        / "projects"
+                        / "agents"
+                        / member_stem
+                        / f"{history_id}.jsonl"
                         if history_id
                         else None
                     )

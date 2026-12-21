@@ -62,9 +62,7 @@ MAX_CACHED_CODEX_DIR_INDEXES = 128
 INITIALIZED_CODEX_THREAD_INDEXES: set[Path] = set()
 
 type DirStatEntry = tuple[Path, int, int, int]
-type ExternalThreadDeleter = Callable[
-    [str, str, str | None, Sequence[str]], Awaitable[None]
-]
+type ExternalThreadDeleter = Callable[[str, str, str | None, Sequence[str]], Awaitable[None]]
 
 
 @dataclass(frozen=True, slots=True)
@@ -338,9 +336,7 @@ async def remove_codex_workflow_storage(
             for thread_id in unique_thread_ids:
                 for table_name in CODEX_THREAD_TABLES:
                     with closing(
-                        index.execute(
-                            f"DELETE FROM {table_name} WHERE thread_id = ?", (thread_id,)
-                        )
+                        index.execute(f"DELETE FROM {table_name} WHERE thread_id = ?", (thread_id,))
                     ):
                         pass
 
@@ -455,9 +451,7 @@ def snapshot_codex_portable_storage(workflow_directory: Path, codex_directory: P
         return
     active_home = resolve_profile_config_dir("codex")
     codex_home = (
-        active_home
-        if (active_home / "sessions").is_dir()
-        else default_harness_config_dir("codex")
+        active_home if (active_home / "sessions").is_dir() else default_harness_config_dir("codex")
     )
 
     member_threads: dict[str, list[tuple[str, Path]]] = {}
@@ -498,7 +492,9 @@ def snapshot_codex_portable_storage(workflow_directory: Path, codex_directory: P
                     )
                     owned_indexed_ids.add(clean_thread_id)
                     target = (
-                        subagent_threads if table_name == "codex_subagent_threads" else member_threads
+                        subagent_threads
+                        if table_name == "codex_subagent_threads"
+                        else member_threads
                     )
                     target.setdefault(stem, []).append((clean_thread_id, home_path))
 

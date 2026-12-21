@@ -9,7 +9,7 @@ When a multi-tenant server hosts more active low-rank adaptation (LoRA) checkpoi
 
 ## Motivation
 
-Suppose a single GPU serves a shared base language model alongside dozens of tenant-specific LoRA adapters, where remaining GPU high-bandwidth memory (HBM) after allocating model weights and key-value (KV) cache pages holds only 4 concurrent adapter slots. At peak hours, 8 or more distinct adapters receive steady requests—mixing high-priority interactive requests (VIP traffic) with best-effort background batch jobs.
+Suppose a single GPU serves a shared base language model alongside dozens of tenant-specific LoRA adapters, where remaining GPU high-bandwidth memory (HBM) after allocating model weights and key-value (KV) cache pages holds only 4 concurrent adapter slots. At peak hours, 8 or more distinct adapters receive steady requests, mixing high-priority interactive requests (VIP traffic) with best-effort background batch jobs.
 
 Modern inference engines such as vLLM, SGLang, and TensorRT-LLM support dynamic host-to-GPU adapter loading with least-recently-used (LRU) slot eviction, so functionally every request eventually runs. Performance, however, hits a cliff as soon as demanded adapters exceed physical residency slots. Under naive first-in-first-out (FIFO) admission, every arriving background request for a non-resident adapter enters the engine immediately, evicts a warm VIP adapter from HBM, and stalls batch execution behind PCIe host-to-device weight copies. Moments later, the next VIP request arrives to a cold miss and pays another PCIe load penalty, causing 99th-percentile (P99) time to first token (TTFT) to balloon from milliseconds to tens of seconds. Coordinating ingress admission with GPU adapter residency breaks this thrashing loop by holding cold background arrivals outside the engine whenever active VIP adapters already fill the available GPU slots.
 
@@ -23,7 +23,7 @@ Adapter memory pressure is governed strongly by rank `r` and adapted module cove
 Bytes_layer = b * r * (h + o)
 ```
 
-A rank-128 adapter consumes 16x as much HBM per adapted layer as a rank-8 adapter—and in engines that pre-allocate uniform slot pools padded to `max_lora_rank`, a single high-rank ceiling shrinks total slot count `S` across all adapters or directly steals HBM pages from the shared KV cache pool (even when the base model itself is quantized to FP8 or INT4 while adapters remain in BF16/FP16).
+A rank-128 adapter consumes 16x as much HBM per adapted layer as a rank-8 adapter, and in engines that pre-allocate uniform slot pools padded to `max_lora_rank`, a single high-rank ceiling shrinks total slot count `S` across all adapters or directly steals HBM pages from the shared KV cache pool (even when the base model itself is quantized to FP8 or INT4 while adapters remain in BF16/FP16).
 
 ## Method
 
@@ -31,9 +31,9 @@ Residency-aware dispatch decouples outer request admission policy from inner eng
 
 ### Design
 
-CLIMB's `gate_rr` ingress controller tracks two lightweight counters per adapter—outer queued requests and inner in-flight engine requests—together with a logical active set sized to the engine's GPU residency capacity `S`. On each scheduling event, adapters with zero queued and zero in-flight requests drop out of the active set. Next, the controller counts `w_vip`, the number of distinct VIP adapters that currently have either queued or in-flight work (counting distinct demanded VIP adapters rather than raw request volume or stale idle resident slots).
+CLIMB's `gate_rr` ingress controller tracks two lightweight counters per adapter (outer queued requests and inner in-flight engine requests) together with a logical active set sized to the engine's GPU residency capacity `S`. On each scheduling event, adapters with zero queued and zero in-flight requests drop out of the active set. Next, the controller counts `w_vip`, the number of distinct VIP adapters that currently have either queued or in-flight work (counting distinct demanded VIP adapters rather than raw request volume or stale idle resident slots).
 
-Whenever `w_vip` reaches residency capacity `S`, the background gate closes: idle background adapters leave the active set, new background activations pause without aborting already in-flight background requests, and VIP adapters rotate into free active slots via round-robin fairness. Only when `w_vip < S` does the controller admit background adapters into spare slots. Inside the inference engine, the native device memory pool remains authoritative over physical buffers—for instance, SGLang's `LoRAMemoryPool` protects pinned and current-batch adapters from eviction, copies incoming weights into a free slot, zeroes buffers for unadapted modules, synchronizes adapter UID tables across tensor-parallel ranks, and waits for active kernels to complete before recycling any slot.
+Whenever `w_vip` reaches residency capacity `S`, the background gate closes: idle background adapters leave the active set, new background activations pause without aborting already in-flight background requests, and VIP adapters rotate into free active slots via round-robin fairness. Only when `w_vip < S` does the controller admit background adapters into spare slots. Inside the inference engine, the native device memory pool remains authoritative over physical buffers: for instance, SGLang's `LoRAMemoryPool` protects pinned and current-batch adapters from eviction, copies incoming weights into a free slot, zeroes buffers for unadapted modules, synchronizes adapter UID tables across tensor-parallel ranks, and waits for active kernels to complete before recycling any slot.
 
 ### Implementation
 
@@ -68,7 +68,7 @@ Note that `policies/gate_rr.py` in CLIMB's public artifact implements the admiss
 
 ## Results and Boundaries
 
-- Measured outcome: Under heavy single-GPU multi-LoRA load where active adapters exceed remaining GPU residency slots (evaluated with synthetic rank-128 adapters in CLIMB's ICML 2026 benchmark), residency-gated round-robin dispatch cuts VIP P99 TTFT by nearly 3x—from 38.7 s down to 13.1 s—while keeping aggregate system throughput steady at 10.66 requests/s and maintaining inner VIP engine execution time near 0.13 s (the publication summary omits exact GPU SKU and base model identifiers).
+- Measured outcome: Under heavy single-GPU multi-LoRA load where active adapters exceed remaining GPU residency slots (evaluated with synthetic rank-128 adapters in CLIMB's ICML 2026 benchmark), residency-gated round-robin dispatch cuts VIP P99 TTFT by nearly 3x, from 38.7 s down to 13.1 s, while keeping aggregate system throughput steady at 10.66 requests/s and maintaining inner VIP engine execution time near 0.13 s (the publication summary omits exact GPU SKU and base model identifiers).
 - Trade-offs and boundaries: Protecting VIP residency comes directly out of background queue waiting time, and holding background work back during adapter transitions can momentarily leave batch slots underfilled. Enlarging the GPU LoRA pool reduces swap frequency only up to the point where shrinking KV cache capacity triggers sequence preemption instead. Engine-level optimizations remain complementary and carry their own constraints: SGLang's asynchronous weight-load overlap hides PCIe transfer latency behind compute but restricts multi-adapter prefill batching, static adapter pinning sacrifices dynamic slot flexibility, and speculative prefetching wastes PCIe bandwidth if predicted adapters go unused.
 
 ## References

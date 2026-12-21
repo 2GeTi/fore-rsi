@@ -12,12 +12,8 @@ from typing import TYPE_CHECKING
 
 from pydantic import BaseModel, ConfigDict
 
-from forersi.workflow_runtimes.base_agent import (
-    AgentState,
-    BaseAgent,
-    InboxMessage,
-    coalesce_inbox_messages,
-)
+from forersi.workflow_runtimes.base_agent import AgentState, BaseAgent
+from forersi.workflow_runtimes.step_tools import InboxMessage, coalesce_inbox_messages
 
 if TYPE_CHECKING:
     from pathlib import Path

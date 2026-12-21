@@ -40,12 +40,12 @@ from forersi.utils.terminal import (
     run_terminal,
     subscribe_terminal_events,
 )
+from forersi.workflow_runtimes.session_location import read_session_workflow_record
 
 from .subworkflow_sessions import (
     InnerSessionSummary,
     file_stat_signature,
     harnesses_tree_signature,
-    read_raw_workflow_record,
 )
 
 __all__ = [
@@ -201,7 +201,7 @@ class InnerSessionPaneRegistry:
         console_environment = (
             {"PYTHONPATH": str(entry_archive_path)} if entry_archive_path is not None else None
         )
-        raw_root_record = read_raw_workflow_record(root_session_directory) or {}
+        raw_root_record = read_session_workflow_record(root_session_directory) or {}
         raw_root_pid = raw_root_record.get("pid")
         root_host_pid = (
             raw_root_pid
@@ -218,7 +218,7 @@ class InnerSessionPaneRegistry:
                 / WorkflowConfig.RUNTIME_DIR_NAME
                 / WorkflowConfig.HARNESSES_DIR_NAME
             )
-            raw_inner_record = read_raw_workflow_record(session_directory) or {}
+            raw_inner_record = read_session_workflow_record(session_directory) or {}
             is_ssh_mirror = bool(str(raw_inner_record.get("remote_ssh_target") or "").strip())
             raw_inner_pid = raw_inner_record.get("pid")
             inner_host_pid = (

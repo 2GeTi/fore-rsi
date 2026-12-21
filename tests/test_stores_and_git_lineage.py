@@ -33,13 +33,13 @@ from forersi.workflow_runtimes.task import (
     TaskConstraints,
     TaskSubmission,
 )
-from forersi.workflow_runtimes.workspace_patches import (
-    WorkspaceReplacement,
-    reclaim_retired_workspaces,
-)
 from forersi.workflow_runtimes.workspace_provisioning import (
     compute_workspace_fingerprint,
     provision_workspace_checkout,
+)
+from forersi.workflow_runtimes.workspace_reclamation import (
+    WorkspaceReplacement,
+    reclaim_retired_workspaces,
 )
 
 from .conftest import ForersiSandbox

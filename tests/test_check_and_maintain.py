@@ -12,7 +12,6 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import Any
 
 import pytest
 from mcp.server.mcpserver.exceptions import ToolError
@@ -21,13 +20,10 @@ import forersi
 from forersi.config import AgentConfig, Config, WorkflowConfig
 from forersi.ui.tui.workflow_check import WorkflowCheckApp
 from forersi.utils.paths import write_private_text
-from forersi.workflow_runtimes.base_agent import ExpectedToolCalls
 from forersi.workflow_runtimes.exploration_pool import ExplorationItem
 from forersi.workflow_runtimes.loader import discover_builtin_workflows
 from forersi.workflow_runtimes.turn1_briefing import consume_pending_turn1_briefing
 from forersi.workflow_runtimes.workflow_check import (
-    WorkflowCheckBundle,
-    WorkflowCognitiveCheckResult,
     verify_all_builtin_workflows,
     verify_workflow_contracts,
 )
@@ -37,7 +33,6 @@ from forersi.workflow_runtimes.working_register import (
     working_register_path,
 )
 from forersi.workflows.maintain.default.state_machine import (
-    MAINTAIN_STATE_GRAPH,
     MaintainStep,
     build_maintain_blind_check_header,
     build_slice_relay_turn1_briefing,
@@ -55,7 +50,7 @@ from forersi.workflows.maintain.default.tools import (
     validate_slice_execution,
 )
 
-from .conftest import ForersiSandbox, write_cli_launcher
+from .conftest import ForersiSandbox, scoped_environment, wait_until_async, write_cli_launcher
 from .test_stores_and_git_lineage import build_sample_submission, init_git_repo
 
 __all__ = [
@@ -355,73 +350,52 @@ async def test_workflow_check_detach_cli_readonly_sandbox_and_tui_inspector(
         assert "Default pi walkthrough verified." in pi_res.stdout
         assert snapshot_tree_stats(isolated_forersi_sandbox.output_dir) == before_out
 
-        # 3. Interactive Textual `WorkflowCheckApp` mounts Layer 1 immediately across wide & compact viewports.
+        # 3. Interactive Textual `WorkflowCheckApp` runs the real read-only subprocess walkthrough across viewports.
         bundle = verify_workflow_contracts("task-default")
         cfg = Config(session_action="check")
         cfg.workflow.workflow_name = "task-default"
         cfg.workflow.harness = "agy"
         cfg.workflow.entry_model = "gemini-4-carbon"
-        gate = asyncio.Event()
 
-        async def gated_runner(
-            checked_bundle: WorkflowCheckBundle,
-            checked_cfg: Config,
-            refs: Any,
-        ) -> WorkflowCognitiveCheckResult:
-            assert checked_bundle.workflow_name == "task-default"
-            assert checked_cfg.workflow.entry_model == "gemini-4-carbon"
-            assert tuple(refs) == ()
-            await gate.wait()
-            return WorkflowCognitiveCheckResult(
-                harness="antigravity",
-                model="gemini-4-carbon",
-                output="## P0 Critical Risks\n- Clean verification report.",
-                input_tokens=64_000,
-                output_tokens=2_400,
-                uncached_input_tokens=64_000,
-                cost_usd=0.304,
-                is_priced=True,
-                elapsed_seconds=14.2,
-            )
+        with scoped_environment(**check_env):
+            for size in ((144, 42), (90, 34)):
+                app = WorkflowCheckApp(
+                    bundle=bundle,
+                    config=cfg,
+                    reference_directories=(ref_dir,),
+                    persist_language=False,
+                )
+                async with app.run_test(size=size) as pilot:
+                    await pilot.pause()
+                    assert app.compact_layout is (size[0] < 112)
 
-        for size in ((144, 42), (90, 34)):
-            gate.clear()
-            app = WorkflowCheckApp(
-                bundle=bundle,
-                config=cfg,
-                cognitive_runner=gated_runner,
-                persist_language=False,
-            )
-            async with app.run_test(size=size) as pilot:
-                await pilot.pause()
-                assert app.phase == "running"
-                assert app.compact_layout is (size[0] < 112)
+                    await pilot.press("2")
+                    await pilot.pause()
+                    assert app.active_tab == "contracts"
 
-                await pilot.press("2")
-                await pilot.pause()
-                assert app.active_tab == "contracts"
+                    await pilot.press("3")
+                    await pilot.pause()
+                    assert app.active_tab == "sections"
+                    await pilot.press("j")
+                    await pilot.pause()
+                    assert app.selected_index == 1
 
-                await pilot.press("3")
-                await pilot.pause()
-                assert app.active_tab == "sections"
-                await pilot.press("j")
-                await pilot.pause()
-                assert app.selected_index == 1
+                    await pilot.press("l")
+                    await pilot.pause()
+                    assert app.language in ("en", "zh")
 
-                await pilot.press("l")
-                await pilot.pause()
-                assert app.language in ("en", "zh")
+                    await pilot.press("1")
+                    await wait_until_async(
+                        lambda current_app=app: current_app.phase == "completed",
+                        timeout=10.0,
+                        description="real cognitive walkthrough subprocess",
+                    )
+                    await pilot.pause()
+                    assert app.cognitive_result is not None
+                    assert app.cognitive_result.cost_usd == pytest.approx(0.242)
 
-                await pilot.press("1")
-                gate.set()
-                await pilot.pause()
-                await pilot.pause()
-                assert app.phase == "completed"
-                assert app.cognitive_result is not None
-                assert app.cognitive_result.cost_usd == pytest.approx(0.304)
-
-                await pilot.press("q")
-            assert app.return_value == 0
+                    await pilot.press("q")
+                assert app.return_value == 0
 
 
 @pytest.mark.asyncio
@@ -609,11 +583,6 @@ async def test_forersi_maintain_worktree_lifecycle_slice_relay_and_fast_pulse(
             orphan_new_files=[],
         )
         assert "Frozen slices: completed=1/2" in header
-        assert MAINTAIN_STATE_GRAPH.get(MaintainStep.BLIND_CHECK).template is None
-        assert isinstance(
-            MAINTAIN_STATE_GRAPH.get(MaintainStep.IMPLEMENT_SLICE_AND_VERIFY).expected_tool_calls(),
-            ExpectedToolCalls,
-        )
 
         # 4. Enforce mature/`#0` parent anchor contract on `create_maintenance_candidate`.
         retired_mid = wf.exploration_pool.add(

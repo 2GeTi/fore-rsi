@@ -5,7 +5,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 # Reduce MetaX INT8 Traffic Through Compatible Stage Fusion
 
-On MetaX MACA accelerators, 8-bit weight and 8-bit activation (`W8A8`) INT8 pipelines incur redundant high-bandwidth memory round-trips whenever layer normalization, dynamic per-token quantization, contiguity copies, and scaled matrix multiplications run as separate kernels. Fusing symmetric dynamic quantization into upstream normalization—and writing outputs directly in the consumer kernel's expected stride and scale layout—eliminates intermediate BF16 materialization while preserving tensor-parallel reductions. This analysis is grounded in `vLLM-metax` plugin source inspection and memory-traffic accounting.
+On MetaX MACA accelerators, 8-bit weight and 8-bit activation (`W8A8`) INT8 pipelines incur redundant high-bandwidth memory round-trips whenever layer normalization, dynamic per-token quantization, contiguity copies, and scaled matrix multiplications run as separate kernels. Fusing symmetric dynamic quantization into upstream normalization (and writing outputs directly in the consumer kernel's expected stride and scale layout) eliminates intermediate BF16 materialization while preserving tensor-parallel reductions. This analysis is grounded in `vLLM-metax` plugin source inspection and memory-traffic accounting.
 
 ## Motivation
 
@@ -27,14 +27,14 @@ Computing RMSNorm followed by dynamic per-token quantization requires two row-wi
 
 Two structural invariants constrain where fusion is legal:
 
-1. If the normalized hidden dimension is sharded across TP ranks (non-replicated), `sumsq` requires an `all-reduce(SUM)` before `u` can be scaled, and any quantization scale spanning sharded `K` slices requires an `all-reduce(MAX)` on `amax`—fusing local GPU loops must never drop required cross-rank collectives.
+1. If the normalized hidden dimension is sharded across TP ranks (non-replicated), `sumsq` requires an `all-reduce(SUM)` before `u` can be scaled, and any quantization scale spanning sharded `K` slices requires an `all-reduce(MAX)` on `amax`, fusing local GPU loops must never drop required cross-rank collectives.
 2. MoE layers permute tokens into padded per-expert buffers with expert-indexed scale layouts, so a dense `[M, K]` producer layout cannot be fed directly into a grouped MoE GEMM unless its padding and scale indexing match the selected MoE backend.
 
 ## Method
 
 ### Design
 
-Leave the core INT8 GEMM inside `vLLM-metax`'s validated native kernel dispatcher (`mctlass`, Triton, or batched DeepGEMM), and fuse strictly compatible upstream producer stages—such as RMSNorm plus symmetric dynamic INT8 quantization, or redundant contiguity copies when input views are already row-contiguous. In `vLLM-metax` (`vllm_metax/registry/linear_kernels/int8.py`), `MctlassScaledMMLinearKernel` fetches layer weights and scales, enforces input contiguity, invokes quantization (unless static input scales apply or asymmetric zero-point paths are required), and calls its `mctlass` scaled-MM wrapper.
+Leave the core INT8 GEMM inside `vLLM-metax`'s validated native kernel dispatcher (`mctlass`, Triton, or batched DeepGEMM), and fuse strictly compatible upstream producer stages, such as RMSNorm plus symmetric dynamic INT8 quantization, or redundant contiguity copies when input views are already row-contiguous. In `vLLM-metax` (`vllm_metax/registry/linear_kernels/int8.py`), `MctlassScaledMMLinearKernel` fetches layer weights and scales, enforces input contiguity, invokes quantization (unless static input scales apply or asymmetric zero-point paths are required), and calls its `mctlass` scaled-MM wrapper.
 
 For `compressed-tensors` `W8A8` INT8 MoE (`compressed_tensors_moe_w8a8_int8.py` and `fused_moe/oracle/int8.py`), the plugin requires channelwise INT8 weights paired with dynamic per-token activation quantization. An internal oracle selects among Triton, batched Triton, and batched DeepGEMM execution backends based on hardware and shape, and whichever modular expert kernel wins owns the exact routed buffer and scale tensor layout.
 

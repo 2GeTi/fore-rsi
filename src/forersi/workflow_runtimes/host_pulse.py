@@ -72,24 +72,6 @@ class HostTranscriptBinding:
     detail: str = ""
 
 
-def resolve_worktree_git_dir(resolved_root: Path) -> Path:
-    """Resolve the active worktree Git metadata directory (supporting linked `.git` pointer files)."""
-    dot_git = resolved_root / ".git"
-    if dot_git.is_dir():
-        return dot_git
-    if dot_git.is_file():
-        with suppress(OSError, UnicodeDecodeError):
-            lines = dot_git.read_text(encoding="utf-8", errors="replace").splitlines()
-            if lines and lines[0].lower().startswith("gitdir:"):
-                raw_target = lines[0].partition(":")[2].strip()
-                candidate = Path(raw_target)
-                if not candidate.is_absolute():
-                    candidate = (resolved_root / candidate).resolve()
-                if candidate.is_dir():
-                    return candidate
-    return dot_git
-
-
 def run_host_fast_pulse(
     resolved_root: Path,
     *,
@@ -190,9 +172,7 @@ def run_host_fast_pulse(
             elif state_tag == "deleted":
                 out_lines.append(f"  * `{rel_path}`: {base_lines}L -> 0L (deleted, {delta:+d}L)")
             else:
-                out_lines.append(
-                    f"  * `{rel_path}`: {base_lines}L -> {curr_lines}L ({delta:+d}L)"
-                )
+                out_lines.append(f"  * `{rel_path}`: {base_lines}L -> {curr_lines}L ({delta:+d}L)")
     else:
         out_lines.append("- Touched file line-count ledger: none")
 
@@ -229,15 +209,6 @@ def run_host_fast_pulse(
         sys.stdout.write("\n".join(out_lines) + "\n")
         sys.stdout.flush()
     return 0
-
-
-def extract_planned_register_paths(register_text: str) -> list[str]:
-    """Extract repo-relative paths declared inside a live working register before edits exist."""
-    if not register_text:
-        return []
-    return sorted(
-        {match.group(0).rstrip(".,:;)`") for match in REGISTER_PATH_TOKEN_RE.finditer(register_text)}
-    )
 
 
 def compute_touched_file_line_deltas(
@@ -299,6 +270,36 @@ def compute_touched_file_line_deltas(
             rows.append((rel_path, base_cnt, 0, "deleted"))
     rows.sort(key=lambda item: (-item[2], -abs(item[2] - item[1]), item[0]))
     return rows
+
+
+def resolve_worktree_git_dir(resolved_root: Path) -> Path:
+    """Resolve the active worktree Git metadata directory (supporting linked `.git` pointer files)."""
+    dot_git = resolved_root / ".git"
+    if dot_git.is_dir():
+        return dot_git
+    if dot_git.is_file():
+        with suppress(OSError, UnicodeDecodeError):
+            lines = dot_git.read_text(encoding="utf-8", errors="replace").splitlines()
+            if lines and lines[0].lower().startswith("gitdir:"):
+                raw_target = lines[0].partition(":")[2].strip()
+                candidate = Path(raw_target)
+                if not candidate.is_absolute():
+                    candidate = (resolved_root / candidate).resolve()
+                if candidate.is_dir():
+                    return candidate
+    return dot_git
+
+
+def extract_planned_register_paths(register_text: str) -> list[str]:
+    """Extract repo-relative paths declared inside a live working register before edits exist."""
+    if not register_text:
+        return []
+    return sorted(
+        {
+            match.group(0).rstrip(".,:;)`")
+            for match in REGISTER_PATH_TOKEN_RE.finditer(register_text)
+        }
+    )
 
 
 def resolve_host_cli_transcript(resolved_root: Path) -> HostTranscriptBinding:

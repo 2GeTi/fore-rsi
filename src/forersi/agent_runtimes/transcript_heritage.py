@@ -184,9 +184,7 @@ def extract_human_dialogue_heritage(
         pending_text = "\n\n".join(
             f"[Turn {turn_no} User]\n{turn.user_text}" for turn_no, turn in trailing_unanswered
         )
-        qa_entries.append(
-            f"[Latest User Input Pending Prose Reply Before Handoff]\n{pending_text}"
-        )
+        qa_entries.append(f"[Latest User Input Pending Prose Reply Before Handoff]\n{pending_text}")
     return spine_lines, fit_tail_entries(qa_entries, max_bytes=max_recent_qa_bytes)
 
 
@@ -356,7 +354,11 @@ def parse_transcript_turn_records(path: Path) -> list[TranscriptTurnRecord]:
             ):
                 submissions.append(summary)
             continue
-        if rtype == "event_msg" and not has_codex_response_messages and isinstance(payload, Mapping):
+        if (
+            rtype == "event_msg"
+            and not has_codex_response_messages
+            and isinstance(payload, Mapping)
+        ):
             ev_type = payload.get("type")
             ev_msg = payload.get("message")
             if isinstance(ev_msg, str) and ev_msg.strip():
@@ -380,10 +382,14 @@ def parse_transcript_turn_records(path: Path) -> list[TranscriptTurnRecord]:
             continue
         raw_content = msg.get("content") if msg.get("content") is not None else msg.get("text")
         if role == "user":
-            if isinstance(raw_content, list) and raw_content and all(
-                isinstance(b, Mapping)
-                and b.get("type") in ("tool_result", "mcp_tool_result", "toolResult")
-                for b in raw_content
+            if (
+                isinstance(raw_content, list)
+                and raw_content
+                and all(
+                    isinstance(b, Mapping)
+                    and b.get("type") in ("tool_result", "mcp_tool_result", "toolResult")
+                    for b in raw_content
+                )
             ):
                 continue
             if text := extract_visible_prose_blocks(raw_content):
@@ -517,7 +523,9 @@ def format_submission_call_if_relevant(raw_name: str, raw_args: object) -> str:
         val = target_map.get(key)
         if val in (None, "", [], {}):
             continue
-        text = unquote_arg_string(val) if isinstance(val, str) else json.dumps(val, ensure_ascii=False)
+        text = (
+            unquote_arg_string(val) if isinstance(val, str) else json.dumps(val, ensure_ascii=False)
+        )
         fields.append(f"{key}={' '.join(text.split())}")
     return f"`{clean_name}` ({'; '.join(fields)})" if fields else f"`{clean_name}`"
 

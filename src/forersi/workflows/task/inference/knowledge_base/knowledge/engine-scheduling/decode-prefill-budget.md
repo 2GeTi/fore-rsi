@@ -9,9 +9,9 @@ Running an entire multi-thousand-token prompt prefill alongside active token gen
 
 ## Motivation
 
-Suppose an online serving engine is actively streaming replies to 64 interactive chat users—each expecting smooth output pacing of roughly 30 to 50 milliseconds per token—when a new user submits an 8,192-token document prompt. In a traditional prefill-prioritizing engine, admitting that entire 8,192-token prompt in a single forward step freezes all 64 ongoing replies for hundreds of milliseconds, causing a visible stutter spike in inter-token latency (ITL) and time per output token (TPOT).
+Suppose an online serving engine is actively streaming replies to 64 interactive chat users (each expecting smooth output pacing of roughly 30 to 50 milliseconds per token) when a new user submits an 8,192-token document prompt. In a traditional prefill-prioritizing engine, admitting that entire 8,192-token prompt in a single forward step freezes all 64 ongoing replies for hundreds of milliseconds, causing a visible stutter spike in inter-token latency (ITL) and time per output token (TPOT).
 
-Splitting long prompts into smaller chunks and piggybacking each chunk onto an active decode step breaks that monopoly, yet a naive fixed small chunk size hits the opposite wall. If chunks are too small, every chunk pays repeated kernel-launch, collective-communication, and prefix key-value (KV) attention-read overhead—and in mixture-of-experts (MoE) models, each chunk reloads nearly the full expert weight set from memory—stretching the new request's time to first token (TTFT) and lowering total cluster throughput. Schedulers such as Sarathi-Serve and SOLA (a service-level-objective-oriented latency-aware scheduler) therefore calibrate each iteration's prefill token budget against the live decode batch's remaining delivery headroom.
+Splitting long prompts into smaller chunks and piggybacking each chunk onto an active decode step breaks that monopoly, yet a naive fixed small chunk size hits the opposite wall. If chunks are too small, every chunk pays repeated kernel-launch, collective-communication, and prefix key-value (KV) attention-read overhead, and in mixture-of-experts (MoE) models, each chunk reloads nearly the full expert weight set from memory, stretching the new request's time to first token (TTFT) and lowering total cluster throughput. Schedulers such as Sarathi-Serve and SOLA (a service-level-objective-oriented latency-aware scheduler) therefore calibrate each iteration's prefill token budget against the live decode batch's remaining delivery headroom.
 
 ## Principles and Analysis
 
@@ -23,7 +23,7 @@ iteration_time(decode_population, context_lengths, prefill_tokens) <= delivery_b
 
 Here `delivery_budget` is the maximum allowed step duration after subtracting host scheduling, detokenization, and network response framing from the active streams' next-token deadline. Note that a raw token count is only a first-order proxy for `iteration_time`: two steps with identical total tokens can run at very different speeds depending on historical KV context length (attention reads), sparse MoE expert fan-out, cross-GPU collectives, speculative verification tokens, and GPU GEMM tile wave quantization (where trimming a few tokens can drop a matrix multiply onto a much slower skinny-tile kernel).
 
-As an illustrative token-accounting example (not a latency measurement), suppose an engine configures a total per-step token budget of `512` tokens while `64` active requests each consume `1` decode token. Only `448` token slots remain for prefill, so an `8,192`-token uncached prompt spans at least `ceil(8192 / 448) = 19` engine iterations. Raising the calibrated step budget to `2,048` tokens leaves `1,984` prefill tokens per step and finishes the same prompt in `5` iterations—nearly four times fewer prefix KV rereads and collective barriers.
+As an illustrative token-accounting example (not a latency measurement), suppose an engine configures a total per-step token budget of `512` tokens while `64` active requests each consume `1` decode token. Only `448` token slots remain for prefill, so an `8,192`-token uncached prompt spans at least `ceil(8192 / 448) = 19` engine iterations. Raising the calibrated step budget to `2,048` tokens leaves `1,984` prefill tokens per step and finishes the same prompt in `5` iterations, nearly four times fewer prefix KV rereads and collective barriers.
 
 ## Method
 
@@ -38,7 +38,7 @@ Architectural ownership stays strictly layered: the engine's internal iteration 
 An adaptive token-budgeted mixed-batch iteration executes five steps:
 
 1. Inspect currently running requests, queued prompt suffixes, configured max-token/max-sequence limits, and free or reclaimable paged KV blocks.
-2. Reserve step tokens for active decode requests using the engine's true token footprint—counting speculative draft/verification tokens alongside standard 1-token decodes.
+2. Reserve step tokens for active decode requests using the engine's true token footprint, counting speculative draft/verification tokens alongside standard 1-token decodes.
 3. Compute the maximum prefill chunk count that fits inside both remaining KV block capacity and the calibrated step-latency surface `(decode_tokens, total_kv_context, prefill_tokens)` for the active model, quantization dtype, attention backend, and TP/EP topology.
 4. Allocate paged KV slots for the selected prefill slice, execute the hybrid decode-plus-prefill forward pass, and advance each request's `num_computed_tokens` strictly by the chunk actually executed.
 5. When online feedback control (such as SOLA) is active, compare observed wall-clock step time against the cost model to update slope/intercept estimates and feed updated TTFT/TPOT slack into the next step.
@@ -48,7 +48,7 @@ Upstream vLLM V1 (`vllm/v1/core/sched/scheduler.py`) natively implements chunked
 ## Results and Boundaries
 
 - Measured and structural outcomes: Token-budgeted chunked prefill eliminates multi-hundred-millisecond decode stalls caused by unchunked long prompts while harvesting idle matrix compute alongside memory-bound decode, and SOLA's online cost correction adapts budgets under shifting context lengths (evaluated on a vLLM 0.4.2 integration in MLSys 2025).
-- Trade-offs and boundaries: Slicing a long prompt across `K` iterations rereads earlier KV prefix blocks `(K - 1)` extra times during causal attention and multiplies per-step collective launches. On sparse MoE models, small token chunks still touch most experts per layer and multiply HBM expert-weight traffic—motivating [layered prefill](moe-layered-prefill.md) when ITL budgets force small chunks. Finally, pure decode workloads gain nothing from chunking, and under heavy decode concurrency active decode tokens alone can consume `100%` of the step delivery budget, requiring prefill admission throttling or disaggregated prefill workers.
+- Trade-offs and boundaries: Slicing a long prompt across `K` iterations rereads earlier KV prefix blocks `(K - 1)` extra times during causal attention and multiplies per-step collective launches. On sparse MoE models, small token chunks still touch most experts per layer and multiply HBM expert-weight traffic, motivating [layered prefill](moe-layered-prefill.md) when ITL budgets force small chunks. Finally, pure decode workloads gain nothing from chunking, and under heavy decode concurrency active decode tokens alone can consume `100%` of the step delivery budget, requiring prefill admission throttling or disaggregated prefill workers.
 
 ## References
 

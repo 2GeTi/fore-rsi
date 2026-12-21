@@ -33,12 +33,11 @@ from forersi.agent_runtimes.account_profiles import (
 )
 from forersi.agent_runtimes.quota_monitor import query_depleted_profile_reset_at
 from forersi.config import AgentConfig, AgentHarness, CanonicalHarness, ReasoningEffort
-from forersi.workflow_runtimes.base_agent import (
+from forersi.workflow_runtimes.base_agent import AgentState, BaseAgent
+from forersi.workflow_runtimes.turn_errors import (
     TURN_RUNTIME_EXCEPTIONS,
     AgentQuotaExhaustedError,
-    AgentState,
     AgentTurnError,
-    BaseAgent,
     classify_turn_error,
 )
 from forersi.workflow_runtimes.types import RequiredText

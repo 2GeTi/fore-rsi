@@ -21,7 +21,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import StrEnum
 
-from forersi.workflow_runtimes.base_agent import ExpectedToolCalls
+from forersi.workflow_runtimes.step_tools import ExpectedToolCalls
 
 __all__ = [
     "StateGraph",

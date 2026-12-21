@@ -9,13 +9,12 @@ import json
 from collections.abc import Mapping
 from contextlib import suppress
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, ClassVar, cast
+from typing import TYPE_CHECKING, Any, ClassVar
 
 from jinja2 import TemplateError
 from loguru import logger
 
 from forersi.config import WorkflowConfig
-from forersi.reporting.frontier_brief import FRONTIER_BRIEF_FILENAME
 from forersi.utils.paths import prune_covered_directories
 from forersi.utils.prompt_renderer import render_prompt_from_dirs
 from forersi.workflow_runtimes import HandoffSection
@@ -23,6 +22,7 @@ from forersi.workflow_runtimes.base_agent import AgentState, BaseAgent
 from forersi.workflow_runtimes.exploration_pool import EXPLORATIONS_DIR_NAME
 from forersi.workflow_runtimes.knowledge_base import KnowledgeBase
 from forersi.workflow_runtimes.lead_checker_workflow import LeadCheckerPoolWorkflow
+from forersi.workflow_runtimes.metric_comparisons import FRONTIER_BRIEF_FILENAME
 from forersi.workflow_runtimes.pool_handoff import (
     extract_recent_decision_ledger_lines,
     extract_recent_operator_intent_lines,
@@ -62,7 +62,9 @@ __all__ = [
 ]
 
 
-class SidecarWatchdogWorkflow(LeadCheckerPoolWorkflow[SidecarWatchdogCheckpoint]):
+class SidecarWatchdogWorkflow(
+    LeadCheckerPoolWorkflow[SidecarWatchdogCheckpoint, AuditorAgent, AuditorAgent]
+):
     """Orchestrate zero-idle-token anomaly-driven Priority-0 `Watchdog` (`AuditorAgent`) supervision."""
 
     workflow_name = "sidecar-watchdog"
@@ -362,10 +364,6 @@ class SidecarWatchdogWorkflow(LeadCheckerPoolWorkflow[SidecarWatchdogCheckpoint]
             self.synced_parent_revision = parent_revision.revision_number
 
         await self.agent_scheduler.sync_exhaustion_from(parent.agent_scheduler)
-
-    async def ensure_auditor_member(self, workspace_id: str) -> AuditorAgent:
-        """Ensure one live quota-eligible `AuditorAgent` in `watchdogs`."""
-        return cast("AuditorAgent", await self.ensure_lead_member(workspace_id))
 
     def render_role_prompt(
         self,

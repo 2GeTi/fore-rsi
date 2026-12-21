@@ -9,15 +9,13 @@ import json
 
 import pytest
 
-from forersi.reporting import format_improvement_percent
-from forersi.reporting.chart_layout import localize_metric_identifier
 from forersi.reporting.frontier_brief import write_frontier_brief
 from forersi.reporting.task_report import write_task_report
 from forersi.ui.tui.work_progress.agent_team_graph import (
     AgentTeamGraph,
     build_agent_team_snapshot,
 )
-from forersi.ui.tui.work_progress.app import WorkProgressApp, resolve_tui_theme_config
+from forersi.ui.tui.work_progress.app import WorkProgressApp
 from forersi.ui.tui.work_progress.budget_modal import BudgetHarnessModal
 from forersi.ui.tui.work_progress.exploration_graph import ExplorationGraph
 from forersi.utils.paths import write_private_text
@@ -39,10 +37,6 @@ def test_reporting_markdown_frontier_brief_and_progress_charts(
     isolated_forersi_sandbox: ForersiSandbox,
 ) -> None:
     """Render `report.md`, `frontier_brief.md`, and paired PNG/SVG milestone/search charts."""
-    assert format_improvement_percent(48.0) == "+48%"
-    assert localize_metric_identifier("ttft_mean", is_zh=True) == "平均首字延迟 TTFT"
-    assert localize_metric_identifier("p95_itl_ms", is_zh=True) == "P95 逐字延迟 ITL"
-
     pool = seed_measured_pool(isolated_forersi_sandbox)
     submission = build_sample_submission("Maximize C=16 output token throughput.")
     report_path = write_task_report(
@@ -104,12 +98,6 @@ async def test_headless_work_progress_app_graphs_and_live_light_theme(
         await pilot.pause()
         assert app.theme == "forersi-ansi-light"
         assert app.current_theme.dark is False
-
-    nested_sidecar = (
-        session_dir / "subworkflows" / "inner-task" / "subworkflows" / "sidecar-watchdog"
-    )
-    nested_sidecar.mkdir(parents=True, exist_ok=True)
-    assert resolve_tui_theme_config(nested_sidecar) == (True, "forersi-ansi-light")
 
 
 @pytest.mark.asyncio

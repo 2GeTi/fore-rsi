@@ -57,14 +57,7 @@ from forersi.utils.paths import write_private_text
 from forersi.utils.prompt_renderer import merge_prompts, render_prompt_from_dirs
 from forersi.utils.terminal import call_terminal_rpc, run_terminal, terminal_session_snapshot
 from forersi.workflow_runtimes.agent_scheduler import AgentAllocation
-from forersi.workflow_runtimes.base_agent import (
-    TURN_RUNTIME_EXCEPTIONS,
-    AgentState,
-    BaseAgent,
-    ExpectedToolCalls,
-    extract_quota_errors,
-    first_recoverable_fault,
-)
+from forersi.workflow_runtimes.base_agent import AgentState, BaseAgent
 from forersi.workflow_runtimes.base_workflow import BaseWorkflow, monotonic_max_token_usage
 from forersi.workflow_runtimes.exploration_pool import (
     EXPLORATION_DB_FILENAME,
@@ -79,6 +72,7 @@ from forersi.workflow_runtimes.session_snapshots import (
     snapshot_external_baseline_workspace,
     snapshot_portable_harness_storage,
 )
+from forersi.workflow_runtimes.step_tools import ExpectedToolCalls
 from forersi.workflow_runtimes.task import (
     Task,
     TaskConstraints,
@@ -94,9 +88,14 @@ from forersi.workflow_runtimes.turn1_briefing import (
     VerifiedFact,
     write_pending_turn1_briefing,
 )
+from forersi.workflow_runtimes.turn_errors import (
+    TURN_RUNTIME_EXCEPTIONS,
+    extract_quota_errors,
+    first_recoverable_fault,
+)
 from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 from forersi.workflow_runtimes.workgroup import Workgroup
-from forersi.workflow_runtimes.workspace_patches import reclaim_retired_workspaces
+from forersi.workflow_runtimes.workspace_reclamation import reclaim_retired_workspaces
 
 CoordinatorT = TypeVar("CoordinatorT", bound="BaseAgent")
 
@@ -1466,11 +1465,6 @@ class BaseCoordinatorAgent(BaseAgent):
         return not self.agent_runtime.profile_reload_pending
 
 
-async def rotate_coordinator_session(*, coordinator: BaseCoordinatorAgent) -> dict[str, object]:
-    """Refresh this Coordinator conversation losslessly after explicit user confirmation."""
-    return coordinator.request_operator_confirmed_rotation()
-
-
 def resolve_coordinator_task_submission(
     task_submission: TaskSubmission | None,
     submission_file: str | None,
@@ -1899,3 +1893,8 @@ def record_task_submission_intent(
             source=f"Task revision #{current.revision_number} update",
             note="\n".join(deltas),
         )
+
+
+async def rotate_coordinator_session(*, coordinator: BaseCoordinatorAgent) -> dict[str, object]:
+    """Refresh this Coordinator conversation losslessly after explicit user confirmation."""
+    return coordinator.request_operator_confirmed_rotation()

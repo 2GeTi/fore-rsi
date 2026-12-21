@@ -19,7 +19,6 @@ from forersi.agent_runtimes.usage import (
 from forersi.config import UiLanguage, WorkflowConfig
 from forersi.workflow_runtimes.quota_recovery import (
     effective_quota_auto_resume_enabled,
-    is_quota_auto_resume_enabled,
     read_saved_paused_at_epoch,
 )
 from forersi.workflow_runtimes.task import HarnessBudget, Task, read_task_budgets
@@ -107,7 +106,7 @@ def resolve_pause_alert_targets(
                 +--------------------------------------> `None`
     """
     resolved_root_auto = (
-        is_quota_auto_resume_enabled(root_directory)
+        effective_quota_auto_resume_enabled(root_directory)
         if root_auto_resume is None
         else root_auto_resume
     )
@@ -449,7 +448,7 @@ def resolve_child_pause_diagnostic(
     """Return `(child_directory, PauseDiagnostic, auto_resume_enabled)` for an actionable child pause."""
     subworkflows_root = (root_session_directory / WorkflowConfig.SUBWORKFLOWS_DIR_NAME).resolve()
     resolved_root_auto = (
-        is_quota_auto_resume_enabled(root_session_directory)
+        effective_quota_auto_resume_enabled(root_session_directory)
         if root_auto_resume is None
         else root_auto_resume
     )

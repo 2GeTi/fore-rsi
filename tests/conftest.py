@@ -27,7 +27,7 @@ import tempfile
 import time
 import zipfile
 from collections.abc import Awaitable, Callable, Generator
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -42,7 +42,10 @@ from forersi.utils.process import BACKGROUND_PROCESS_FLAGS
 __all__ = [
     "SANDBOX_ID_ENV",
     "ForersiSandbox",
+    "isolated_forersi_sandbox",
+    "pytest_collection_modifyitems",
     "reap_sandbox_processes",
+    "scoped_environment",
     "wait_until_async",
     "write_cli_launcher",
     "write_windows_cli_exe",
@@ -83,6 +86,83 @@ class ForersiSandbox:
             check=False,
             creationflags=BACKGROUND_PROCESS_FLAGS,
         )
+
+
+@pytest.fixture(autouse=True)
+def isolated_forersi_sandbox() -> Generator[ForersiSandbox]:
+    """Provide every test with an isolated short-path `HOME`/`XDG_*` sandbox and process reaper."""
+    default_tmp = Path(tempfile.gettempdir())
+    if os.name == "nt":
+        sandbox_parent = None
+    elif default_tmp.is_dir() and len(os.fsencode(str(default_tmp))) <= 36:
+        sandbox_parent = default_tmp
+    else:
+        sandbox_parent = Path("/tmp") if Path("/tmp").is_dir() else None
+    short_root = Path(tempfile.mkdtemp(prefix="frsi-", dir=sandbox_parent)).resolve()
+    sandbox_id = uuid4().hex[:12]
+    home_dir = short_root / "h"
+    xdg_config = short_root / "c"
+    xdg_state = short_root / "s"
+    xdg_cache = short_root / "k"
+    xdg_data = short_root / "d"
+    output_dir = short_root / "outputs"
+    cache_dir = short_root / "cache"
+    for directory in (home_dir, xdg_config, xdg_state, xdg_cache, xdg_data, output_dir, cache_dir):
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+
+    env_overrides = {
+        "HOME": str(home_dir),
+        "USERPROFILE": str(home_dir),
+        "XDG_CONFIG_HOME": str(xdg_config),
+        "XDG_STATE_HOME": str(xdg_state),
+        "XDG_CACHE_HOME": str(xdg_cache),
+        "XDG_DATA_HOME": str(xdg_data),
+        "APPDATA": str(xdg_config),
+        "LOCALAPPDATA": str(xdg_state),
+        "COLUMNS": "100",
+        "NO_COLOR": "1",
+        "FORERSI_VERIFY_LOCAL_ONLY": "1",
+        SANDBOX_ID_ENV: sandbox_id,
+    }
+    try:
+        with scoped_environment(**env_overrides):
+            yield ForersiSandbox(
+                root=short_root,
+                home_dir=home_dir,
+                output_dir=output_dir,
+                cache_dir=cache_dir,
+                sandbox_id=sandbox_id,
+            )
+    finally:
+        reap_sandbox_processes(sandbox_id)
+        remove_directory_tree(short_root, ignore_errors=True)
+
+
+def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
+    """Run fast in-process contract tests before heavier `@pytest.mark.e2e` lifecycle tests."""
+    fast_items: list[pytest.Item] = []
+    e2e_items: list[pytest.Item] = []
+    for item in items:
+        if item.get_closest_marker("e2e") is not None:
+            e2e_items.append(item)
+        else:
+            fast_items.append(item)
+    items[:] = [*fast_items, *e2e_items]
+
+
+@contextmanager
+def scoped_environment(**overrides: str) -> Generator[None]:
+    """Temporarily apply `os.environ` `overrides` and restore prior process environment on exit."""
+    previous = {key: os.environ.get(key) for key in overrides}
+    os.environ.update(overrides)
+    try:
+        yield
+    finally:
+        for key, prior_val in previous.items():
+            if prior_val is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = prior_val
 
 
 async def wait_until_async(
@@ -244,63 +324,3 @@ def reap_sandbox_processes(sandbox_id: str) -> None:
             proc.kill()
     if alive:
         psutil.wait_procs(alive, timeout=1.0)
-
-
-@pytest.fixture(autouse=True)
-def isolated_forersi_sandbox(monkeypatch: pytest.MonkeyPatch) -> Generator[ForersiSandbox]:
-    """Provide every test with an isolated short-path `HOME`/`XDG_*` sandbox and process reaper."""
-    default_tmp = Path(tempfile.gettempdir())
-    if os.name == "nt":
-        sandbox_parent = None
-    elif default_tmp.is_dir() and len(os.fsencode(str(default_tmp))) <= 36:
-        sandbox_parent = default_tmp
-    else:
-        sandbox_parent = Path("/tmp") if Path("/tmp").is_dir() else None
-    short_root = Path(tempfile.mkdtemp(prefix="frsi-", dir=sandbox_parent)).resolve()
-    sandbox_id = uuid4().hex[:12]
-    home_dir = short_root / "h"
-    xdg_config = short_root / "c"
-    xdg_state = short_root / "s"
-    xdg_cache = short_root / "k"
-    xdg_data = short_root / "d"
-    output_dir = short_root / "outputs"
-    cache_dir = short_root / "cache"
-    for directory in (home_dir, xdg_config, xdg_state, xdg_cache, xdg_data, output_dir, cache_dir):
-        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-
-    monkeypatch.setenv("HOME", str(home_dir))
-    monkeypatch.setenv("USERPROFILE", str(home_dir))
-    monkeypatch.setenv("XDG_CONFIG_HOME", str(xdg_config))
-    monkeypatch.setenv("XDG_STATE_HOME", str(xdg_state))
-    monkeypatch.setenv("XDG_CACHE_HOME", str(xdg_cache))
-    monkeypatch.setenv("XDG_DATA_HOME", str(xdg_data))
-    monkeypatch.setenv("APPDATA", str(xdg_config))
-    monkeypatch.setenv("LOCALAPPDATA", str(xdg_state))
-    monkeypatch.setenv("COLUMNS", "100")
-    monkeypatch.setenv("NO_COLOR", "1")
-    monkeypatch.setenv("FORERSI_VERIFY_LOCAL_ONLY", "1")
-    monkeypatch.setenv(SANDBOX_ID_ENV, sandbox_id)
-
-    try:
-        yield ForersiSandbox(
-            root=short_root,
-            home_dir=home_dir,
-            output_dir=output_dir,
-            cache_dir=cache_dir,
-            sandbox_id=sandbox_id,
-        )
-    finally:
-        reap_sandbox_processes(sandbox_id)
-        remove_directory_tree(short_root, ignore_errors=True)
-
-
-def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
-    """Run fast in-process contract tests before heavier `@pytest.mark.e2e` lifecycle tests."""
-    fast_items: list[pytest.Item] = []
-    e2e_items: list[pytest.Item] = []
-    for item in items:
-        if item.get_closest_marker("e2e") is not None:
-            e2e_items.append(item)
-        else:
-            fast_items.append(item)
-    items[:] = [*fast_items, *e2e_items]

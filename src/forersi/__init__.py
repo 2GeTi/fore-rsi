@@ -32,11 +32,8 @@ if TYPE_CHECKING:
         Quota,
     )
     from forersi.workflow_runtimes.base_agent import (
-        AgentKickedTurnError,
         AgentState,
         BaseAgent,
-        ExpectedToolCalls,
-        InboxMessage,
     )
     from forersi.workflow_runtimes.base_workflow import BaseWorkflow, SharedCache
     from forersi.workflow_runtimes.knowledge_base import (
@@ -58,6 +55,10 @@ if TYPE_CHECKING:
         SharedDocs,
         SharedVisibilityScope,
     )
+    from forersi.workflow_runtimes.step_tools import (
+        ExpectedToolCalls,
+        InboxMessage,
+    )
     from forersi.workflow_runtimes.subworkflows import (
         SubworkflowBinding,
         SubworkflowResult,
@@ -74,6 +75,7 @@ if TYPE_CHECKING:
         Turn1Briefing,
         VerifiedFact,
     )
+    from forersi.workflow_runtimes.turn_errors import AgentKickedTurnError
     from forersi.workflow_runtimes.workgroup import Workgroup, Workgroups
     from forersi.workflows.maintain.default.workflow import ForersiMaintainWorkflow
     from forersi.workflows.rsi.default.workflow import RsiDefaultWorkflow
@@ -87,7 +89,7 @@ LAZY_EXPORTS = {
     "AgentAllocation": "forersi.workflow_runtimes.agent_scheduler:AgentAllocation",
     "AgentConfig": "forersi.config:AgentConfig",
     "AgentHarness": "forersi.config:AgentHarness",
-    "AgentKickedTurnError": "forersi.workflow_runtimes.base_agent:AgentKickedTurnError",
+    "AgentKickedTurnError": "forersi.workflow_runtimes.turn_errors:AgentKickedTurnError",
     "AgentScheduler": "forersi.workflow_runtimes.agent_scheduler:AgentScheduler",
     "AgentState": "forersi.workflow_runtimes.base_agent:AgentState",
     "AgentTool": "forersi.agent_runtimes.tool_mcp:AgentTool",
@@ -96,9 +98,9 @@ LAZY_EXPORTS = {
     "BaseCoordinatorAgent": "forersi.workflow_runtimes.task_pool_workflow:BaseCoordinatorAgent",
     "BaseWorkflow": "forersi.workflow_runtimes.base_workflow:BaseWorkflow",
     "DeadEndAutopsy": "forersi.workflow_runtimes.turn1_briefing:DeadEndAutopsy",
-    "ExpectedToolCalls": "forersi.workflow_runtimes.base_agent:ExpectedToolCalls",
+    "ExpectedToolCalls": "forersi.workflow_runtimes.step_tools:ExpectedToolCalls",
     "HandoffSection": "forersi.workflow_runtimes.turn1_briefing:HandoffSection",
-    "InboxMessage": "forersi.workflow_runtimes.base_agent:InboxMessage",
+    "InboxMessage": "forersi.workflow_runtimes.step_tools:InboxMessage",
     "KickDirective": "forersi.workflow_runtimes.turn1_briefing:KickDirective",
     "KnowledgeBase": "forersi.workflow_runtimes.knowledge_base:KnowledgeBase",
     "KnowledgeEntry": "forersi.workflow_runtimes.knowledge_base:KnowledgeEntry",

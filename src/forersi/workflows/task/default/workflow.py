@@ -42,12 +42,7 @@ from forersi.utils.prompt_renderer import render_prompt_from_dirs
 from forersi.utils.research_fetch import NETWORK_REACHABILITY_ENV_VAR
 from forersi.workflow_runtimes import HandoffSection
 from forersi.workflow_runtimes.agent_scheduler import AgentAllocation
-from forersi.workflow_runtimes.base_agent import (
-    AgentState,
-    AgentTurnError,
-    BaseAgent,
-    first_recoverable_fault,
-)
+from forersi.workflow_runtimes.base_agent import AgentState, BaseAgent
 from forersi.workflow_runtimes.experiment_report import ExperimentReport
 from forersi.workflow_runtimes.exploration_pool import (
     ACTIVE_EXPLORATION_STATUSES,
@@ -82,8 +77,12 @@ from forersi.workflow_runtimes.turn1_briefing import (
     KickDirective,
     Turn1Briefing,
 )
+from forersi.workflow_runtimes.turn_errors import (
+    AgentTurnError,
+    first_recoverable_fault,
+)
 from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
-from forersi.workflow_runtimes.workspace_patches import (
+from forersi.workflow_runtimes.workspace_reclamation import (
     reclaim_retired_workspaces,
 )
 from forersi.workflows.sidecar.checker.attach import AttachedCheckerSidecar
@@ -133,6 +132,18 @@ OVERLAY_COMPILE_ERRORS = (
     TypeError,
     ValueError,
 )
+
+
+class LandmarkCatalogRow(TypedDict):
+    """Typed external reference anchor entry inside `comparison_catalog_summary()`."""
+
+    condition: str
+    metric: str
+    label: str
+    value: float
+    kind: str
+    source_ref: NotRequired[str]
+    reproducible_in_env: NotRequired[bool]
 
 
 class TaskDefaultWorkflow(TaskPoolWorkflow):
@@ -1774,18 +1785,6 @@ def compute_directional_gap_pct(
         (candidate_value - anchor_value) if higher_is_better else (anchor_value - candidate_value)
     )
     return round((signed / denom) * 100.0, 2)
-
-
-class LandmarkCatalogRow(TypedDict):
-    """Typed external reference anchor entry inside `comparison_catalog_summary()`."""
-
-    condition: str
-    metric: str
-    label: str
-    value: float
-    kind: str
-    source_ref: NotRequired[str]
-    reproducible_in_env: NotRequired[bool]
 
 
 def collect_merged_reference_landmarks(

@@ -365,7 +365,7 @@ class AntigravityAgentRuntime(AgentRuntime):
         self.expected_launch_id = self.conversation_id
         self.status_file.unlink(missing_ok=True)
         self.prepare_member_customizations(system_prompt=self.system_prompt_text)
-        self.reset_subagent_session_watermark()
+        self.subagents.reset_watermark(self.conversation_files())
 
         async with self.changed:
             self.status_ready = False
@@ -614,7 +614,7 @@ class AntigravityAgentRuntime(AgentRuntime):
         """Prepare PTY-less `agy --print --output-format stream-json` execution for background turns."""
         self.headless_executable = await self.ensure_installed()
         self.prepare_dormant_identity(system_prompt=self.effective_system_prompt())
-        self.reset_subagent_session_watermark()
+        self.subagents.reset_watermark(self.conversation_files())
         self.failure = None
         return True
 
@@ -645,7 +645,7 @@ class AntigravityAgentRuntime(AgentRuntime):
         self.conversation_id = None
         self.transcript_published = False
         self.expected_launch_id = None
-        self.reset_subagent_session_watermark()
+        self.subagents.reset_watermark(self.conversation_files())
         return archived
 
     async def preempt_and_steer(
@@ -917,8 +917,10 @@ class AntigravityAgentRuntime(AgentRuntime):
                             self.changed.notify_all()
                         else:
                             if self.background_wait_deadline is not None:
-                                _, _, child_mtime = self.inspect_subagent_state(
-                                    include_child_mtime=True
+                                _, _, child_mtime = self.subagents.inspect(
+                                    self.conversation_files(),
+                                    id_file=self.id_file,
+                                    include_child_mtime=True,
                                 )
                                 if (
                                     child_mtime > 0.0
@@ -1157,7 +1159,11 @@ class AntigravityAgentRuntime(AgentRuntime):
         """Return the number of active native `agy` subagents tracked in `transcript.jsonl`."""
         if self.closed or self.dormant:
             return 0
-        _, active_on_disk, _ = self.inspect_subagent_state(include_child_mtime=False)
+        _, active_on_disk, _ = self.subagents.inspect(
+            self.conversation_files(),
+            id_file=self.id_file,
+            include_child_mtime=False,
+        )
         return active_on_disk + self.subagents.pending_step_spawns
 
     def sync_owned_conversations(
@@ -1585,7 +1591,11 @@ class AntigravityAgentRuntime(AgentRuntime):
                                 ),
                             }
                         )
-                    _, active_on_disk, _ = self.inspect_subagent_state(include_child_mtime=False)
+                    _, active_on_disk, _ = self.subagents.inspect(
+                        self.conversation_files(),
+                        id_file=self.id_file,
+                        include_child_mtime=False,
+                    )
                     if (
                         self.subagents.latest_planner_step_index
                         != self.subagents.pending_step_anchor
@@ -1821,20 +1831,6 @@ class AntigravityAgentRuntime(AgentRuntime):
             )
         else:
             rule_path.unlink(missing_ok=True)
-
-    def reset_subagent_session_watermark(self) -> None:
-        """Advance the live subagent cursor past pre-restart transcript history on launch/resume."""
-        self.subagents.reset_watermark(self.conversation_files())
-
-    def inspect_subagent_state(
-        self, *, include_child_mtime: bool = False
-    ) -> tuple[int, int, float]:
-        """Incrementally scan newly appended `transcript.jsonl` bytes for active subagent state."""
-        return self.subagents.inspect(
-            self.conversation_files(),
-            id_file=self.id_file,
-            include_child_mtime=include_child_mtime,
-        )
 
     def record_status_cost(self, total_usd: float) -> None:
         """Persist cumulative USD cost across active and rotated `agy` conversations to `<member>.cost.json`."""

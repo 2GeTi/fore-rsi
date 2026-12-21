@@ -63,7 +63,7 @@ __all__ = [
     "extract_settled_step_heritage",
     "format_dormant_member_transcript",
     "format_jsonl_sequence",
-    "format_prose_block",
+    "format_transcript_markdown_ansi",
     "infer_member_role_name",
     "inspect_transcript_principle_reads",
     "list_saved_member_transcript_files",
@@ -479,9 +479,7 @@ def list_saved_member_transcript_files(
                 )
                 for meta in scope_files:
                     if meta.is_file():
-                        conversation_id = meta.read_text(
-                            encoding="utf-8", errors="replace"
-                        ).strip()
+                        conversation_id = meta.read_text(encoding="utf-8", errors="replace").strip()
                         if conversation_id and conversation_id not in root_conversation_ids:
                             root_conversation_ids.append(conversation_id)
             conversations_directory = agy_member_conversations_dir(id_path)
@@ -799,11 +797,6 @@ def format_jsonl_sequence(
     return "\n\n".join(segments)
 
 
-def format_prose_block(raw_prose: str) -> str:
-    """Format assistant prose with Markdown structure, inline math, and clean file links."""
-    return format_transcript_markdown_ansi(raw_prose)
-
-
 def clean_transcript_links(text: str) -> str:
     """Replace `[label](file://...)` or `[label](https://...)` links with clean underlined labels."""
 
@@ -1049,7 +1042,7 @@ def format_jsonl_messages(
                         if rendered_user := format_user_block(ev_msg.strip()):
                             codex_event_fallback.append(rendered_user)
                     elif ev_type == "agent_message":
-                        codex_event_fallback.append(format_prose_block(ev_msg.strip()))
+                        codex_event_fallback.append(format_transcript_markdown_ansi(ev_msg.strip()))
                 continue
 
             msg = raw_msg if isinstance(raw_msg := entry.get("message"), dict) else entry
@@ -1240,14 +1233,16 @@ def extract_content_text(
         stripped = content.strip()
         if not stripped:
             return ""
-        return format_prose_block(stripped) if render_prose_math else stripped
+        return format_transcript_markdown_ansi(stripped) if render_prose_math else stripped
     if isinstance(content, list):
         parts: list[str] = []
         outputs = tool_outputs_by_id or {}
         fold_fn = make_fold if callable(make_fold) else None
         for item in content:
             if isinstance(item, str) and item.strip():
-                parts.append(format_prose_block(item) if render_prose_math else item.strip())
+                parts.append(
+                    format_transcript_markdown_ansi(item) if render_prose_math else item.strip()
+                )
             elif isinstance(item, dict):
                 block_type = item.get("type")
                 if block_type in ("tool_result", "toolResult"):
@@ -1277,7 +1272,9 @@ def extract_content_text(
                     text = item.get("text")
                     if isinstance(text, str) and text.strip():
                         parts.append(
-                            format_prose_block(text) if render_prose_math else text.strip()
+                            format_transcript_markdown_ansi(text)
+                            if render_prose_math
+                            else text.strip()
                         )
         return "\n".join(parts)
     return ""

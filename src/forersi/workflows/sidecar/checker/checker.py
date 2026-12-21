@@ -70,17 +70,6 @@ SHARED_REFERENCE_FRAME_SPECS: tuple[tuple[str, str], ...] = (
 )
 
 
-def collect_shared_reference_frame_paths(target_dir: Path) -> list[tuple[str, Path]]:
-    """Return `(label, resolved_path)` pairs for existing shared reference-frame artifacts."""
-    shared_dir = target_dir / "shared"
-    found: list[tuple[str, Path]] = []
-    for label, filename in SHARED_REFERENCE_FRAME_SPECS:
-        candidate = shared_dir / filename
-        if candidate.is_file():
-            found.append((label, candidate.resolve()))
-    return found
-
-
 class KnowledgeNoteProposal(BaseModel):
     """Optional first-hand knowledge article proposed by an Explorer on a breakthrough settlement."""
 
@@ -591,6 +580,17 @@ class CheckerAgent(BaseAgent):
             stop_confirmation=check.stop_confirmation,
         )
         return {"recorded": True, "count": len(normalized_verdicts)}
+
+
+def collect_shared_reference_frame_paths(target_dir: Path) -> list[tuple[str, Path]]:
+    """Return `(label, resolved_path)` pairs for existing shared reference-frame artifacts."""
+    shared_dir = target_dir / "shared"
+    found: list[tuple[str, Path]] = []
+    for label, filename in SHARED_REFERENCE_FRAME_SPECS:
+        candidate = shared_dir / filename
+        if candidate.is_file():
+            found.append((label, candidate.resolve()))
+    return found
 
 
 def provision_verification_workspace(

@@ -20,6 +20,32 @@ __all__ = [
 ]
 
 
+class InterceptHandler(stdlib_logging.Handler):
+    """Forward standard-library `logging` records (Uvicorn, httpx, MCP) into Loguru."""
+
+    def emit(self, record: stdlib_logging.LogRecord) -> None:
+        """Unwind standard `logging` wrapper frames and emit the record with its caller location."""
+        try:
+            level: str | int = logger.level(record.levelname).name
+        except ValueError:
+            level = record.levelno
+
+        frame, depth = inspect.currentframe(), 0
+        while frame is not None:
+            filename = frame.f_code.co_filename
+            is_logging = filename == stdlib_logging.__file__
+            is_import = "importlib" in filename and "_bootstrap" in filename
+            if depth > 0 and not (is_logging or is_import):
+                break
+            frame = frame.f_back
+            depth += 1
+
+        logger.patch(lambda event: event.update(name=record.name)).opt(
+            depth=depth,
+            exception=record.exc_info,
+        ).log(level, record.getMessage())
+
+
 def setup_logging(config: LoggingConfig, *, interactive_log: Path | None = None) -> None:
     """Configure Loguru sinks and standard-library logging forwarding for the current process.
 
@@ -60,29 +86,3 @@ def setup_logging(config: LoggingConfig, *, interactive_log: Path | None = None)
         level=logger.level(config.level).no,
         force=True,
     )
-
-
-class InterceptHandler(stdlib_logging.Handler):
-    """Forward standard-library `logging` records (Uvicorn, httpx, MCP) into Loguru."""
-
-    def emit(self, record: stdlib_logging.LogRecord) -> None:
-        """Unwind standard `logging` wrapper frames and emit the record with its caller location."""
-        try:
-            level: str | int = logger.level(record.levelname).name
-        except ValueError:
-            level = record.levelno
-
-        frame, depth = inspect.currentframe(), 0
-        while frame is not None:
-            filename = frame.f_code.co_filename
-            is_logging = filename == stdlib_logging.__file__
-            is_import = "importlib" in filename and "_bootstrap" in filename
-            if depth > 0 and not (is_logging or is_import):
-                break
-            frame = frame.f_back
-            depth += 1
-
-        logger.patch(lambda event: event.update(name=record.name)).opt(
-            depth=depth,
-            exception=record.exc_info,
-        ).log(level, record.getMessage())

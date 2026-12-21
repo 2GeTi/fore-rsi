@@ -78,7 +78,6 @@ __all__ = [
     "format_compact_eta_seconds",
     "infer_paused_session_harnesses",
     "inspect_paused_session_quota_state",
-    "is_quota_auto_resume_enabled",
     "parse_quota_stop_actor_and_model",
     "quota_auto_resume_due_signature",
     "quota_auto_resume_preference",
@@ -126,7 +125,7 @@ def spawn_detached_quota_resume_watcher(session_name: str, session_directory: Pa
 
     Watcher launch flow:
         verify standalone session (not sandbox test & not `<parent>/subworkflows/<name>`)
-          --> verify `is_quota_auto_resume_enabled` & bounded `quota_reset_remaining_seconds`
+          --> verify `effective_quota_auto_resume_enabled` & bounded `quota_reset_remaining_seconds`
           --> deduplicate against `.quota-auto-resume.json` matching `workflow.json` signature
           --> spawn detached `python -m forersi.workflow_runtimes.quota_recovery` & write lock file
     """
@@ -138,7 +137,7 @@ def spawn_detached_quota_resume_watcher(session_name: str, session_directory: Pa
         return False
     if is_remote_ssh_mirror_directory(session_directory):
         return False
-    if not is_quota_auto_resume_enabled(session_directory):
+    if not effective_quota_auto_resume_enabled(session_directory):
         return False
     countdown = quota_reset_remaining_seconds(session_directory)
     if countdown is None:
@@ -205,7 +204,7 @@ def spawn_detached_host_guardian(session_name: str, session_directory: Path) -> 
     if str(raw_record.get("state") or "") != WorkflowState.RUNNING.value:
         return False
     if not (
-        is_quota_auto_resume_enabled(resolved_directory)
+        effective_quota_auto_resume_enabled(resolved_directory)
         or bool(raw_record.get("auto_resume_on_quota_reset"))
     ):
         return False
@@ -361,11 +360,6 @@ def effective_quota_auto_resume_enabled(
     return preference if preference is not None else fallback_enabled
 
 
-def is_quota_auto_resume_enabled(session_directory: Path) -> bool:
-    """Return whether `session_directory` opted into automatic resume after a quota reset window."""
-    return effective_quota_auto_resume_enabled(session_directory, fallback_enabled=False)
-
-
 def quota_auto_resume_preference(session_directory: Path) -> bool | None:
     """Return explicit `auto_resume_on_quota_reset` boolean for `session_directory`, or `None` when unset.
 
@@ -498,7 +492,7 @@ def should_recover_unexpected_host_death(
     # Break import cycle with workflow_runtimes.workflow_runner.
     from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 
-    if not is_quota_auto_resume_enabled(session_directory):
+    if not effective_quota_auto_resume_enabled(session_directory):
         return False
     if WorkflowRunner.stop_request_path(session_directory).is_file():
         return False
@@ -1103,7 +1097,7 @@ def run_host_guardian_loop(
     )
     try:
         while record_path.is_file():
-            if not is_quota_auto_resume_enabled(session_directory):
+            if not effective_quota_auto_resume_enabled(session_directory):
                 return 0
             live_process = WorkflowRunner.matching_workflow_process(
                 expected_pid, expected_created_at
@@ -1200,7 +1194,7 @@ def run_quota_resume_watcher_cli(argv: list[str]) -> int:
     lock_path = session_directory / WorkflowConfig.RUNTIME_DIR_NAME / QUOTA_AUTO_RESUME_LOCK_NAME
     try:
         while True:
-            if not is_quota_auto_resume_enabled(session_directory):
+            if not effective_quota_auto_resume_enabled(session_directory):
                 return 0
             countdown = quota_reset_remaining_seconds(session_directory)
             if countdown is None:

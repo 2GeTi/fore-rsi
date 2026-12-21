@@ -120,17 +120,6 @@ __all__ = [
 ]
 
 
-def reject_inline_code_fence(value: str, *, field_label: str) -> str:
-    """Reject fenced code blocks (` ``` `) so supervisors pass principles rather than patch recipes."""
-    cleaned = value.strip()
-    if FENCED_CODE_BLOCK_RE.search(cleaned):
-        raise ValueError(
-            f"`{field_label}` must state general principles or objective falsification facts "
-            "without triple-backtick code patch prescriptions."
-        )
-    return cleaned
-
-
 class VerifiedFact(BaseModel):
     """One verified primary code-map entry, reusable interface signature, or environment truth."""
 
@@ -408,6 +397,287 @@ def render_turn1_briefing_markdown(
             )
         blocks.append(f"### {title}\n{body}".rstrip())
     return utf8_clip("\n\n".join([*blocks, footer]), max_bytes)
+
+
+def build_agent_compaction_note(agent: BaseAgent, *, max_bytes: int = 1024) -> str:
+    """Build a compact (`<= 1 KB`) on-disk re-anchor reminder after compaction or reconnect."""
+    msg = (
+        "[Context compacted] Earlier conversation history was compacted or reconnected; "
+        "proactively re-read `shared/operator_intent.md`, firsthand raw source/artifact/log files, "
+        "and full principle docs on disk before acting, and explicitly state aloud: (1) complete "
+        "original user intent, (2) verified findings plus remaining unresolved gaps, and (3) applied principles."
+    )
+    head = format_agent_focus_headline(agent, msg)
+    return render_turn1_briefing_markdown(
+        head,
+        (),
+        agent.compaction_reanchor_paths(),
+        max_bytes=max_bytes,
+    )
+
+
+def observe_agent_prompt_tokens(
+    agent: BaseAgent,
+    current_prompt_tokens: int,
+    *,
+    compaction_events: int | None = None,
+    call_count: int | None = None,
+    conversation_key: str | None = None,
+) -> bool:
+    """Update `agent` prompt-token/call watermarks and detect root-conversation compactions."""
+    if (
+        current_prompt_tokens <= 0
+        and not (compaction_events and compaction_events > 0)
+        and not (call_count and call_count > 0)
+    ):
+        return False
+    clamped_tokens = max(0, current_prompt_tokens)
+    name = agent.get_full_name()
+    if conversation_key and conversation_key != agent.observed_conversation_key:
+        agent.observed_conversation_key = conversation_key
+        agent.last_observed_prompt_tokens = agent.peak_prompt_tokens = clamped_tokens
+        agent.observed_compaction_events = new_events = max(0, compaction_events or 0)
+        agent.observed_call_count = max(0, call_count or 0)
+        if new_events > 0:
+            agent.compaction_detected_since_last_step = True
+            logger.info(f"Detected intra-step compaction on {name} (events={new_events}).")
+            return True
+        return False
+
+    if call_count is not None:
+        agent.observed_call_count = max(agent.observed_call_count, max(0, call_count))
+    prior = max(agent.peak_prompt_tokens, agent.last_observed_prompt_tokens)
+    by_event = (
+        compaction_events is not None and compaction_events > agent.observed_compaction_events
+    )
+    by_ratio = (
+        clamped_tokens > 0
+        and prior >= COMPACTION_PEAK_FLOOR_TOKENS
+        and clamped_tokens < int(prior * COMPACTION_DROP_RATIO)
+    )
+    agent.last_observed_prompt_tokens = clamped_tokens
+    if compaction_events is not None:
+        agent.observed_compaction_events = max(agent.observed_compaction_events, compaction_events)
+    elif by_ratio:
+        agent.observed_compaction_events += 1
+    if by_event or by_ratio:
+        agent.peak_prompt_tokens = clamped_tokens
+        agent.compaction_detected_since_last_step = True
+        logger.info(f"Detected compaction on {name} ({prior} -> {clamped_tokens} tokens).")
+        return True
+    agent.peak_prompt_tokens = max(prior, clamped_tokens)
+    return False
+
+
+async def rotate_agent_conversation(agent: BaseAgent) -> bool:
+    """Rotate `agent` to a fresh conversation and arm a Turn-1 briefing marker when degraded."""
+    rt = agent.agent_runtime
+    blocked = (rt.operator_chat_owned, rt.closed, agent.base_workflow.shutting_down)
+    if agent.role_name == "Checker" or any(blocked) or agent.state.value in ("retired", "failed"):
+        return False
+    if (
+        agent.last_observed_prompt_tokens == 0
+        and agent.observed_compaction_events == 0
+        and agent.observed_call_count == 0
+        and rt.has_saved_conversation()
+    ):
+        agent.base_workflow.hydrate_member_prompt_trace(agent)
+    reason = should_rotate_conversation(
+        compaction_events=agent.observed_compaction_events,
+        latest_prompt_tokens=agent.last_observed_prompt_tokens,
+        auto_compact_tokens=rt.effective_auto_compact_tokens(),
+        call_count=agent.observed_call_count,
+    )
+    if reason is None:
+        return False
+    from forersi.workflow_runtimes.turn_errors import TURN_RUNTIME_EXCEPTIONS
+
+    reset_ok = False
+    with suppress(*TURN_RUNTIME_EXCEPTIONS):
+        reset_ok = await agent.reset_conversation()
+    if not reset_ok:
+        return False
+    name = agent.get_full_name()
+    write_pending_turn1_briefing(
+        agent.base_workflow.workflow_runtime_directory,
+        name,
+        kind="boundary",
+        reason=reason,
+        role=agent.role_name,
+        planned=True,
+    )
+    logger.info("Rotated {} at clean boundary ({}) with pending Turn-1 briefing.", name, reason)
+    return True
+
+
+def write_pending_turn1_briefing(
+    runtime_dir: Path,
+    member: str,
+    *,
+    kind: BriefingKind = "boundary",
+    reason: str = "",
+    role: str = "",
+    planned: bool = False,
+    briefing: Turn1Briefing | None = None,
+) -> Path:
+    """Persist a crash-safe pending Turn-1 briefing marker on disk and record rotations/kicks."""
+    clean_member = member.strip().strip("/")
+    stem = SAFE_BRIEFING_TOKEN_RE.sub("--", clean_member) or "member"
+    briefings_dir = runtime_dir / BRIEFINGS_DIR_NAME
+    briefings_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    marker = briefings_dir / f"{stem}.pending.json"
+    payload: dict[str, object] = {
+        "kind": kind,
+        "reason": reason,
+        "member": clean_member,
+        "role": role,
+    }
+    if briefing is not None:
+        payload["briefing"] = briefing.model_dump(mode="json")
+    write_private_text(marker, json.dumps(payload, ensure_ascii=False) + "\n")
+    if planned or kind == "kick":
+        ledger = briefings_dir / "rotations.jsonl"
+        prior = ledger.read_text(encoding="utf-8") if ledger.is_file() else ""
+        row = {"member": member.strip(), "kind": kind, "reason": reason}
+        write_private_text(ledger, f"{prior}{json.dumps(row, ensure_ascii=False)}\n")
+    return marker
+
+
+def consume_pending_turn1_briefing(agent: BaseAgent) -> str | None:
+    """Render a fresh Turn-1 briefing from `.pending.json` + live stores when armed for `agent`."""
+    runtime_dir = agent.base_workflow.workflow_runtime_directory
+    briefings_dir = runtime_dir / BRIEFINGS_DIR_NAME
+    stem = SAFE_BRIEFING_TOKEN_RE.sub("--", agent.get_full_name().strip().strip("/")) or "member"
+    marker = briefings_dir / f"{stem}.pending.json"
+    if (
+        not marker.is_file()
+        and briefings_dir.is_dir()
+        and agent.role_name != "Checker"
+        and not agent.agent_runtime.operator_chat_owned
+        and not agent.model_verified
+        and agent.last_observed_prompt_tokens == 0
+        and agent.observed_compaction_events == 0
+        and agent.agent_runtime.has_saved_conversation()
+    ):
+        agent.base_workflow.hydrate_member_prompt_trace(agent)
+    if (
+        not marker.is_file()
+        and briefings_dir.is_dir()
+        and agent.role_name != "Checker"
+        and not agent.agent_runtime.operator_chat_owned
+        and not agent.model_verified
+        and agent.last_observed_prompt_tokens == 0
+        and agent.observed_compaction_events == 0
+    ):
+        wg = agent.workgroup
+        wg_prefix = SAFE_BRIEFING_TOKEN_RE.sub("--", wg.workgroup_name.strip("/")) + "--"
+        retained = {
+            *wg.agents,
+            *wg.saved_member_names,
+            *wg.saved_agent_names.values(),
+            *(
+                name
+                for grp, name in agent.base_workflow.paused_checkpoint_members()
+                if grp == wg.workgroup_name
+            ),
+        }
+        for cand in sorted(briefings_dir.glob("*.pending.json")):
+            with suppress(OSError, json.JSONDecodeError, TypeError):
+                raw = json.loads(cand.read_text(encoding="utf-8"))
+                if not isinstance(raw, dict):
+                    continue
+                old_member = str(raw.get("member") or "").strip("/")
+                if "/" in old_member:
+                    old_wg, _, old_agent = old_member.partition("/")
+                elif cand.name.startswith(wg_prefix):
+                    old_wg, old_agent = wg.workgroup_name, cand.name[len(wg_prefix) : -13]
+                else:
+                    continue
+                old_role = str(raw.get("role") or old_agent.split("-", 1)[0]).lower()
+                if (
+                    old_wg == wg.workgroup_name
+                    and old_role == agent.role_name.lower()
+                    and old_agent not in retained
+                ):
+                    raw["member"] = agent.get_full_name().strip().strip("/")
+                    write_private_text(cand, json.dumps(raw, ensure_ascii=False) + "\n")
+                    replace_path(cand, marker)
+                    break
+    if not marker.is_file():
+        return None
+
+    kind: BriefingKind = "boundary"
+    reason = ""
+    parsed_briefing: Turn1Briefing | None = None
+    with suppress(OSError, json.JSONDecodeError, TypeError, ValueError):
+        if isinstance(payload := json.loads(marker.read_text(encoding="utf-8")), dict):
+            raw_kind = str(payload.get("kind") or "boundary")
+            if raw_kind in ("boundary", "overflow", "kick"):
+                kind = raw_kind
+            reason = str(payload.get("reason") or "")
+            if isinstance(raw_briefing := payload.get("briefing"), dict):
+                parsed_briefing = Turn1Briefing.model_validate(raw_briefing)
+
+    if kind == "overflow":
+        headline = (
+            "[Context rotated after overflow] Previous conversation hit the context limit and was "
+            "reset cleanly; do not guess prior details from memory."
+        )
+    elif kind == "kick":
+        headline = (
+            f"[De-poisoned Turn-1 respawn ({reason or 'directional_reset'})] Previous conversation "
+            "was terminated mid-flight to discard poisoned reasoning. Follow the clarified stage "
+            "principles, verified code map, and falsified dead-end boundaries below."
+        )
+    else:
+        headline = (
+            f"[Context rotated at clean boundary ({reason or 'degraded'})] Fresh conversation "
+            "started to prevent context degradation; treat the on-disk state below as authoritative."
+        )
+
+    rendered = build_agent_turn1_briefing(
+        agent,
+        headline=headline,
+        briefing=parsed_briefing,
+        kind=kind,
+    )
+    with suppress(OSError):
+        write_private_text(briefings_dir / f"{stem}.md", rendered.rstrip() + "\n")
+        if kind == "kick":
+            kick_seq = len(list(briefings_dir.glob(f"{stem}-kick-*.md"))) + 1
+            write_private_text(
+                briefings_dir / f"{stem}-kick-{kick_seq}.md",
+                rendered.rstrip() + "\n",
+            )
+    return rendered
+
+
+def clear_pending_turn1_briefing(runtime_dir: Path, member: str) -> None:
+    """Delete `<stem>.pending.json` only after Turn 1 of the fresh conversation settles cleanly."""
+    stem = SAFE_BRIEFING_TOKEN_RE.sub("--", member.strip().strip("/")) or "member"
+    with suppress(OSError):
+        (runtime_dir / BRIEFINGS_DIR_NAME / f"{stem}.pending.json").unlink(missing_ok=True)
+
+
+def read_planned_rotation_counts(runtime_dir: Path) -> dict[str, int]:
+    """Return planned clean-boundary rotation counts keyed by `<workgroup>/<agent>` from disk."""
+    return read_ledger_counts_by_kind(runtime_dir, include_kinds={"boundary"})
+
+
+def read_kick_respawn_counts(runtime_dir: Path) -> dict[str, int]:
+    """Return directional `kick_and_respawn` counts keyed by `<workgroup>/<agent>` from disk."""
+    return read_ledger_counts_by_kind(runtime_dir, include_kinds={"kick"})
+
+
+def reject_inline_code_fence(value: str, *, field_label: str) -> str:
+    """Reject fenced code blocks (` ``` `) so supervisors pass principles rather than patch recipes."""
+    cleaned = value.strip()
+    if FENCED_CODE_BLOCK_RE.search(cleaned):
+        raise ValueError(
+            f"`{field_label}` must state general principles or objective falsification facts "
+            "without triple-backtick code patch prescriptions."
+        )
+    return cleaned
 
 
 def extract_probe_and_cache_anchors(agent: BaseAgent) -> tuple[str, ...]:
@@ -745,276 +1015,6 @@ def build_agent_turn1_briefing(
             if reminder:
                 rendered = f"{rendered.rstrip()}\n\n{reminder}"
     return rendered
-
-
-def build_agent_compaction_note(agent: BaseAgent, *, max_bytes: int = 1024) -> str:
-    """Build a compact (`<= 1 KB`) on-disk re-anchor reminder after compaction or reconnect."""
-    msg = (
-        "[Context compacted] Earlier conversation history was compacted or reconnected; "
-        "proactively re-read `shared/operator_intent.md`, firsthand raw source/artifact/log files, "
-        "and full principle docs on disk before acting, and explicitly state aloud: (1) complete "
-        "original user intent, (2) verified findings plus remaining unresolved gaps, and (3) applied principles."
-    )
-    head = format_agent_focus_headline(agent, msg)
-    return render_turn1_briefing_markdown(
-        head,
-        (),
-        agent.compaction_reanchor_paths(),
-        max_bytes=max_bytes,
-    )
-
-
-def observe_agent_prompt_tokens(
-    agent: BaseAgent,
-    current_prompt_tokens: int,
-    *,
-    compaction_events: int | None = None,
-    call_count: int | None = None,
-    conversation_key: str | None = None,
-) -> bool:
-    """Update `agent` prompt-token/call watermarks and detect root-conversation compactions."""
-    if (
-        current_prompt_tokens <= 0
-        and not (compaction_events and compaction_events > 0)
-        and not (call_count and call_count > 0)
-    ):
-        return False
-    clamped_tokens = max(0, current_prompt_tokens)
-    name = agent.get_full_name()
-    if conversation_key and conversation_key != agent.observed_conversation_key:
-        agent.observed_conversation_key = conversation_key
-        agent.last_observed_prompt_tokens = agent.peak_prompt_tokens = clamped_tokens
-        agent.observed_compaction_events = new_events = max(0, compaction_events or 0)
-        agent.observed_call_count = max(0, call_count or 0)
-        if new_events > 0:
-            agent.compaction_detected_since_last_step = True
-            logger.info(f"Detected intra-step compaction on {name} (events={new_events}).")
-            return True
-        return False
-
-    if call_count is not None:
-        agent.observed_call_count = max(agent.observed_call_count, max(0, call_count))
-    prior = max(agent.peak_prompt_tokens, agent.last_observed_prompt_tokens)
-    by_event = (
-        compaction_events is not None and compaction_events > agent.observed_compaction_events
-    )
-    by_ratio = (
-        clamped_tokens > 0
-        and prior >= COMPACTION_PEAK_FLOOR_TOKENS
-        and clamped_tokens < int(prior * COMPACTION_DROP_RATIO)
-    )
-    agent.last_observed_prompt_tokens = clamped_tokens
-    if compaction_events is not None:
-        agent.observed_compaction_events = max(agent.observed_compaction_events, compaction_events)
-    elif by_ratio:
-        agent.observed_compaction_events += 1
-    if by_event or by_ratio:
-        agent.peak_prompt_tokens = clamped_tokens
-        agent.compaction_detected_since_last_step = True
-        logger.info(f"Detected compaction on {name} ({prior} -> {clamped_tokens} tokens).")
-        return True
-    agent.peak_prompt_tokens = max(prior, clamped_tokens)
-    return False
-
-
-async def rotate_agent_conversation(agent: BaseAgent) -> bool:
-    """Rotate `agent` to a fresh conversation and arm a Turn-1 briefing marker when degraded."""
-    rt = agent.agent_runtime
-    blocked = (rt.operator_chat_owned, rt.closed, agent.base_workflow.shutting_down)
-    if agent.role_name == "Checker" or any(blocked) or agent.state.value in ("retired", "failed"):
-        return False
-    if (
-        agent.last_observed_prompt_tokens == 0
-        and agent.observed_compaction_events == 0
-        and agent.observed_call_count == 0
-        and rt.has_saved_conversation()
-    ):
-        agent.base_workflow.hydrate_member_prompt_trace(agent)
-    reason = should_rotate_conversation(
-        compaction_events=agent.observed_compaction_events,
-        latest_prompt_tokens=agent.last_observed_prompt_tokens,
-        auto_compact_tokens=rt.effective_auto_compact_tokens(),
-        call_count=agent.observed_call_count,
-    )
-    if reason is None:
-        return False
-    from forersi.workflow_runtimes.base_agent import TURN_RUNTIME_EXCEPTIONS
-
-    reset_ok = False
-    with suppress(*TURN_RUNTIME_EXCEPTIONS):
-        reset_ok = await agent.reset_conversation()
-    if not reset_ok:
-        return False
-    name = agent.get_full_name()
-    write_pending_turn1_briefing(
-        agent.base_workflow.workflow_runtime_directory,
-        name,
-        kind="boundary",
-        reason=reason,
-        role=agent.role_name,
-        planned=True,
-    )
-    logger.info("Rotated {} at clean boundary ({}) with pending Turn-1 briefing.", name, reason)
-    return True
-
-
-def write_pending_turn1_briefing(
-    runtime_dir: Path,
-    member: str,
-    *,
-    kind: BriefingKind = "boundary",
-    reason: str = "",
-    role: str = "",
-    planned: bool = False,
-    briefing: Turn1Briefing | None = None,
-) -> Path:
-    """Persist a crash-safe pending Turn-1 briefing marker on disk and record rotations/kicks."""
-    clean_member = member.strip().strip("/")
-    stem = SAFE_BRIEFING_TOKEN_RE.sub("--", clean_member) or "member"
-    briefings_dir = runtime_dir / BRIEFINGS_DIR_NAME
-    briefings_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-    marker = briefings_dir / f"{stem}.pending.json"
-    payload: dict[str, object] = {
-        "kind": kind,
-        "reason": reason,
-        "member": clean_member,
-        "role": role,
-    }
-    if briefing is not None:
-        payload["briefing"] = briefing.model_dump(mode="json")
-    write_private_text(marker, json.dumps(payload, ensure_ascii=False) + "\n")
-    if planned or kind == "kick":
-        ledger = briefings_dir / "rotations.jsonl"
-        prior = ledger.read_text(encoding="utf-8") if ledger.is_file() else ""
-        row = {"member": member.strip(), "kind": kind, "reason": reason}
-        write_private_text(ledger, f"{prior}{json.dumps(row, ensure_ascii=False)}\n")
-    return marker
-
-
-def consume_pending_turn1_briefing(agent: BaseAgent) -> str | None:
-    """Render a fresh Turn-1 briefing from `.pending.json` + live stores when armed for `agent`."""
-    runtime_dir = agent.base_workflow.workflow_runtime_directory
-    briefings_dir = runtime_dir / BRIEFINGS_DIR_NAME
-    stem = SAFE_BRIEFING_TOKEN_RE.sub("--", agent.get_full_name().strip().strip("/")) or "member"
-    marker = briefings_dir / f"{stem}.pending.json"
-    if (
-        not marker.is_file()
-        and briefings_dir.is_dir()
-        and agent.role_name != "Checker"
-        and not agent.agent_runtime.operator_chat_owned
-        and not agent.model_verified
-        and agent.last_observed_prompt_tokens == 0
-        and agent.observed_compaction_events == 0
-        and agent.agent_runtime.has_saved_conversation()
-    ):
-        agent.base_workflow.hydrate_member_prompt_trace(agent)
-    if (
-        not marker.is_file()
-        and briefings_dir.is_dir()
-        and agent.role_name != "Checker"
-        and not agent.agent_runtime.operator_chat_owned
-        and not agent.model_verified
-        and agent.last_observed_prompt_tokens == 0
-        and agent.observed_compaction_events == 0
-    ):
-        wg = agent.workgroup
-        wg_prefix = SAFE_BRIEFING_TOKEN_RE.sub("--", wg.workgroup_name.strip("/")) + "--"
-        retained = {
-            *wg.agents,
-            *wg.saved_member_names,
-            *wg.saved_agent_names.values(),
-            *(
-                name
-                for grp, name in agent.base_workflow.paused_checkpoint_members()
-                if grp == wg.workgroup_name
-            ),
-        }
-        for cand in sorted(briefings_dir.glob("*.pending.json")):
-            with suppress(OSError, json.JSONDecodeError, TypeError):
-                raw = json.loads(cand.read_text(encoding="utf-8"))
-                if not isinstance(raw, dict):
-                    continue
-                old_member = str(raw.get("member") or "").strip("/")
-                if "/" in old_member:
-                    old_wg, _, old_agent = old_member.partition("/")
-                elif cand.name.startswith(wg_prefix):
-                    old_wg, old_agent = wg.workgroup_name, cand.name[len(wg_prefix) : -13]
-                else:
-                    continue
-                old_role = str(raw.get("role") or old_agent.split("-", 1)[0]).lower()
-                if (
-                    old_wg == wg.workgroup_name
-                    and old_role == agent.role_name.lower()
-                    and old_agent not in retained
-                ):
-                    raw["member"] = agent.get_full_name().strip().strip("/")
-                    write_private_text(cand, json.dumps(raw, ensure_ascii=False) + "\n")
-                    replace_path(cand, marker)
-                    break
-    if not marker.is_file():
-        return None
-
-    kind: BriefingKind = "boundary"
-    reason = ""
-    parsed_briefing: Turn1Briefing | None = None
-    with suppress(OSError, json.JSONDecodeError, TypeError, ValueError):
-        if isinstance(payload := json.loads(marker.read_text(encoding="utf-8")), dict):
-            raw_kind = str(payload.get("kind") or "boundary")
-            if raw_kind in ("boundary", "overflow", "kick"):
-                kind = raw_kind
-            reason = str(payload.get("reason") or "")
-            if isinstance(raw_briefing := payload.get("briefing"), dict):
-                parsed_briefing = Turn1Briefing.model_validate(raw_briefing)
-
-    if kind == "overflow":
-        headline = (
-            "[Context rotated after overflow] Previous conversation hit the context limit and was "
-            "reset cleanly; do not guess prior details from memory."
-        )
-    elif kind == "kick":
-        headline = (
-            f"[De-poisoned Turn-1 respawn ({reason or 'directional_reset'})] Previous conversation "
-            "was terminated mid-flight to discard poisoned reasoning. Follow the clarified stage "
-            "principles, verified code map, and falsified dead-end boundaries below."
-        )
-    else:
-        headline = (
-            f"[Context rotated at clean boundary ({reason or 'degraded'})] Fresh conversation "
-            "started to prevent context degradation; treat the on-disk state below as authoritative."
-        )
-
-    rendered = build_agent_turn1_briefing(
-        agent,
-        headline=headline,
-        briefing=parsed_briefing,
-        kind=kind,
-    )
-    with suppress(OSError):
-        write_private_text(briefings_dir / f"{stem}.md", rendered.rstrip() + "\n")
-        if kind == "kick":
-            kick_seq = len(list(briefings_dir.glob(f"{stem}-kick-*.md"))) + 1
-            write_private_text(
-                briefings_dir / f"{stem}-kick-{kick_seq}.md",
-                rendered.rstrip() + "\n",
-            )
-    return rendered
-
-
-def clear_pending_turn1_briefing(runtime_dir: Path, member: str) -> None:
-    """Delete `<stem>.pending.json` only after Turn 1 of the fresh conversation settles cleanly."""
-    stem = SAFE_BRIEFING_TOKEN_RE.sub("--", member.strip().strip("/")) or "member"
-    with suppress(OSError):
-        (runtime_dir / BRIEFINGS_DIR_NAME / f"{stem}.pending.json").unlink(missing_ok=True)
-
-
-def read_planned_rotation_counts(runtime_dir: Path) -> dict[str, int]:
-    """Return planned clean-boundary rotation counts keyed by `<workgroup>/<agent>` from disk."""
-    return read_ledger_counts_by_kind(runtime_dir, include_kinds={"boundary"})
-
-
-def read_kick_respawn_counts(runtime_dir: Path) -> dict[str, int]:
-    """Return directional `kick_and_respawn` counts keyed by `<workgroup>/<agent>` from disk."""
-    return read_ledger_counts_by_kind(runtime_dir, include_kinds={"kick"})
 
 
 def read_ledger_counts_by_kind(

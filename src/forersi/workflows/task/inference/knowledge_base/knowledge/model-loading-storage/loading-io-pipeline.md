@@ -5,7 +5,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 # Balance Checkpoint Loading Speed and Memory Across Mmap, Pinned Staging, and Parallel I/O
 
-Cold checkpoint loading traverses storage reads, OS page cache or pinned host staging, tensor slicing, and PCIe host-to-device (H2D) transfers—where lazy memory mapping (`mmap`) over network filesystems stalls on thousands of small random page faults while unbounded parallel readers exhaust host DRAM. Matching sequential buffered or direct I/O and completion-ordered pinned ring buffers to filesystem topology and PCIe bandwidth maximizes weight-loading speed within predictable host memory limits. Upstream vLLM loader source analysis and ServerlessLLM benchmark evaluations establish the throughput-versus-memory trade-offs across each I/O path.
+Cold checkpoint loading traverses storage reads, OS page cache or pinned host staging, tensor slicing, and PCIe host-to-device (H2D) transfers, where lazy memory mapping (`mmap`) over network filesystems stalls on thousands of small random page faults while unbounded parallel readers exhaust host DRAM. Matching sequential buffered or direct I/O and completion-ordered pinned ring buffers to filesystem topology and PCIe bandwidth maximizes weight-loading speed within predictable host memory limits. Upstream vLLM loader source analysis and ServerlessLLM benchmark evaluations establish the throughput-versus-memory trade-offs across each I/O path.
 
 ## Motivation
 
@@ -17,7 +17,7 @@ Attempting to fix slow `mmap` reads simply by spawning eight eager multi-threade
 
 Each checkpoint I/O mechanism changes a distinct stage of the storage-to-DRAM-to-HBM pipeline:
 
-- Lazy `mmap` reading maps virtual address ranges to file offsets and faults pages in only as parameter installers touch them. Even when pages already sit in warm OS RAM, `mmap` is never a direct storage-to-GPU transfer—the CPU or CUDA runtime must still stage data from pageable cache into DMA-capable buffers before copying across PCIe into GPU high-bandwidth memory (HBM).
+- Lazy `mmap` reading maps virtual address ranges to file offsets and faults pages in only as parameter installers touch them. Even when pages already sit in warm OS RAM, `mmap` is never a direct storage-to-GPU transfer, the CPU or CUDA runtime must still stage data from pageable cache into DMA-capable buffers before copying across PCIe into GPU high-bandwidth memory (HBM).
 - Eager buffered reading streams an entire shard sequentially from storage before yielding individual tensors, replacing random network page faults with large sequential reads at the cost of holding the whole CPU shard dictionary in resident memory. Spawning `k` reader threads increases queue depth (`iodepth`) against high-latency object or parallel storage, yet cannot exceed a shared disk or NIC's aggregate bandwidth ceiling while multiplying peak host RAM by `k`.
 - Bounded pinned-buffer pipelining recycles a fixed ring of `number_of_buffers` pinned chunks of `buffer_size` bytes: a reader thread fills a free pinned buffer from disk, enqueues an asynchronous `cudaMemcpyAsync` H2D transfer with a CUDA completion event, and returns the buffer to the free ring strictly after that event completes. To keep a pipeline running at throughput `B` (`bytes/s`) across stage latency `t` without bubble starvation, in-flight capacity `number_of_buffers * buffer_size` needs roughly `B * t` bytes (a Little's Law sizing guide rather than a fixed universal constant).
 
@@ -39,7 +39,7 @@ When implementing a custom pinned-pool loader (following ServerlessLLM's pipelin
 ## Results and Boundaries
 
 - Measured outcome: Upstream vLLM loader analysis and ServerlessLLM storage-pipeline evaluations demonstrate that replacing cold-network lazy `mmap` page faults with sequential prefetching, bounded parallel streamers, or completion-ordered pinned ring buffers raises effective checkpoint ingestion from tens of megabytes per second to multi-gigabyte-per-second storage and PCIe ceilings while capping per-node pinned RAM to a few hundred megabytes.
-- Trade-offs and boundaries: Storage threads and pinned DMA buffers solve orthogonal bottlenecks—adding disk reader threads does not eliminate pageable-to-pinned CPU copy overhead on `mmap` tensors, and adding pinned buffers cannot speed up an already saturated network mount. Finally, heavy on-CPU weight transformations (such as Python-loop slicing or runtime quantization casting) can shift startup back to a host-CPU bottleneck even after storage and H2D I/O are fully pipelined.
+- Trade-offs and boundaries: Storage threads and pinned DMA buffers solve orthogonal bottlenecks, adding disk reader threads does not eliminate pageable-to-pinned CPU copy overhead on `mmap` tensors, and adding pinned buffers cannot speed up an already saturated network mount. Finally, heavy on-CPU weight transformations (such as Python-loop slicing or runtime quantization casting) can shift startup back to a host-CPU bottleneck even after storage and H2D I/O are fully pipelined.
 
 ## References
 

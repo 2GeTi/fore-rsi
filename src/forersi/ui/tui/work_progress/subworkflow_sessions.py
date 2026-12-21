@@ -29,7 +29,10 @@ from forersi.workflow_runtimes.knowledge_base import (
     META_KNOWLEDGE_KIND,
     KnowledgeBase,
 )
-from forersi.workflow_runtimes.session_location import match_session_workspace_node_id
+from forersi.workflow_runtimes.session_location import (
+    match_session_workspace_node_id,
+    read_session_workflow_record,
+)
 from forersi.workflow_runtimes.subworkflows import (
     SubworkflowBinding,
     discover_session_subworkflows,
@@ -46,7 +49,6 @@ __all__ = [
     "format_inner_session_catalog_token",
     "harnesses_tree_signature",
     "read_json_file_dict",
-    "read_raw_workflow_record",
     "resolve_node_inner_sessions",
     "resolve_session_ref_dir",
     "summarize_inner_sessions",
@@ -469,13 +471,6 @@ def read_json_file_dict(path: Path) -> dict[str, Any] | None:
     return None
 
 
-def read_raw_workflow_record(target_dir: Path) -> dict[str, Any] | None:
-    """Parse `<target_dir>/runtime/workflow.json` without process liveness probing."""
-    return read_json_file_dict(
-        target_dir / WorkflowConfig.RUNTIME_DIR_NAME / WorkflowConfig.SESSION_RECORD_NAME
-    )
-
-
 # ----------------------------------------------------------------------
 # Child-directory inspection, mtime_ns caching, and lineage matching
 # ----------------------------------------------------------------------
@@ -522,7 +517,7 @@ def resolve_session_ref_dir(
         elif (sibling_candidate := (output_root / leaf_name).resolve()).is_dir():
             target_dir = sibling_candidate
         else:
-            raw_outer = read_raw_workflow_record(session_root) or {}
+            raw_outer = read_session_workflow_record(session_root) or {}
             remote_name = str(raw_outer.get("remote_session_name") or "").strip()
             if (
                 remote_name
@@ -593,7 +588,7 @@ def excluded_reference_session_names(
 
     ref_names: set[str] = set()
     for owner_dir in (session_root, *managed_dirs):
-        raw_wf = read_raw_workflow_record(owner_dir)
+        raw_wf = read_session_workflow_record(owner_dir)
         if not isinstance(raw_wf, Mapping):
             continue
         for key in ("references", "reference_sessions"):
@@ -676,7 +671,7 @@ def classify_candidate_directories(
         if not child_directory.is_dir():
             continue
         wf_info = read_observed_workflow_session(child_directory)
-        raw_inner_wf = read_raw_workflow_record(child_directory)
+        raw_inner_wf = read_session_workflow_record(child_directory)
         is_running = bool(wf_info and str(wf_info.get("state") or "") == "running")
         spec_candidate_id = (
             match_session_workspace_node_id(
@@ -776,7 +771,7 @@ def resolve_child_metadata(
         local_meta[child_name] = meta
         return meta
 
-    raw_wf = read_raw_workflow_record(child_directory) or {}
+    raw_wf = read_session_workflow_record(child_directory) or {}
     wf_info = read_observed_workflow_session(child_directory)
     workflow_name = str(
         (wf_info or {}).get("workflow_name")

@@ -52,11 +52,11 @@ from forersi.workflow_runtimes.task_pool_workflow import (
 )
 from forersi.workflow_runtimes.types import RequiredText
 from forersi.workflow_runtimes.workgroup import Workgroup
-from forersi.workflow_runtimes.workspace_patches import resolve_parent_checkout_source
 from forersi.workflow_runtimes.workspace_provisioning import (
     compute_workspace_fingerprint,
     provision_workspace_checkout,
 )
+from forersi.workflow_runtimes.workspace_reclamation import resolve_parent_checkout_source
 from forersi.workflows.sidecar.checker.checker import KnowledgeNoteProposal
 
 from .checkpoint import EvaluationMode, NextAction, TargetProfileStudyMode
@@ -1368,49 +1368,6 @@ class ExperimenterAgent(BaseAgent):
 # ------------------------------------------------------------------
 
 
-async def send_scoped_team_message(
-    sender: BaseAgent,
-    workflow: TaskDefaultWorkflow,
-    *,
-    scope: SharedVisibilityScope,
-    message: str,
-    target: str | None = None,
-) -> dict[str, object]:
-    """Persist and deliver a concise Stigmergy team message across `workgroup`, `global`, or `member`."""
-    cleaned = message.strip()
-    if not cleaned:
-        raise ToolError("`message` must be non-empty.")
-    resolved_target = (
-        sender.workgroup.workgroup_name
-        if scope == "workgroup" and not (target and target.strip())
-        else (target.strip() if target else None)
-    )
-    workflow.shared_docs.append_message(
-        sender=sender.get_full_name(),
-        scope=scope,
-        audience=resolved_target or "global",
-        message=cleaned,
-    )
-    delivered: list[str] = []
-    for member in (
-        *workflow.agent_scheduler.active_agents,
-        *workflow.agent_scheduler.dormant_agents,
-    ):
-        if member is sender or member.role_name in ("Coordinator", "Checker"):
-            continue
-        matches = (
-            scope == "global"
-            or (scope == "workgroup" and member.workgroup.workgroup_name == resolved_target)
-            or (
-                scope == "member" and resolved_target in (member.get_full_name(), member.agent_name)
-            )
-        )
-        if matches:
-            member.add_to_inbox(cleaned, sender=sender.get_full_name())
-            delivered.append(member.get_full_name())
-    return {"posted": True, "scope": scope, "delivered_to": delivered}
-
-
 def append_working_mode_reflection_block(record_markdown: str, reflection: str) -> str:
     """Append a structured reference-frame and working-mode reflection block to `record_markdown`."""
     cleaned = reflection.strip()
@@ -1490,3 +1447,46 @@ def slugify_workspace_label(name: str) -> str:
     chars = [ch if ch.isalnum() else "-" for ch in name.strip()]
     collapsed = "-".join(part for part in "".join(chars).split("-") if part)
     return (collapsed[:48] or "node").strip("-")
+
+
+async def send_scoped_team_message(
+    sender: BaseAgent,
+    workflow: TaskDefaultWorkflow,
+    *,
+    scope: SharedVisibilityScope,
+    message: str,
+    target: str | None = None,
+) -> dict[str, object]:
+    """Persist and deliver a concise Stigmergy team message across `workgroup`, `global`, or `member`."""
+    cleaned = message.strip()
+    if not cleaned:
+        raise ToolError("`message` must be non-empty.")
+    resolved_target = (
+        sender.workgroup.workgroup_name
+        if scope == "workgroup" and not (target and target.strip())
+        else (target.strip() if target else None)
+    )
+    workflow.shared_docs.append_message(
+        sender=sender.get_full_name(),
+        scope=scope,
+        audience=resolved_target or "global",
+        message=cleaned,
+    )
+    delivered: list[str] = []
+    for member in (
+        *workflow.agent_scheduler.active_agents,
+        *workflow.agent_scheduler.dormant_agents,
+    ):
+        if member is sender or member.role_name in ("Coordinator", "Checker"):
+            continue
+        matches = (
+            scope == "global"
+            or (scope == "workgroup" and member.workgroup.workgroup_name == resolved_target)
+            or (
+                scope == "member" and resolved_target in (member.get_full_name(), member.agent_name)
+            )
+        )
+        if matches:
+            member.add_to_inbox(cleaned, sender=sender.get_full_name())
+            delivered.append(member.get_full_name())
+    return {"posted": True, "scope": scope, "delivered_to": delivered}

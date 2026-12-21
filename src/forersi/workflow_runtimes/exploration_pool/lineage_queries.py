@@ -84,17 +84,6 @@ FOOTPRINT_SOURCE_SUFFIXES = frozenset(
 )
 
 
-def item_settlement_order_key(index: int, item: ExplorationItem) -> tuple[int, float, int]:
-    """Return a deterministic `(tier, timestamp_or_step, pool_index)` settlement order key."""
-    if item.completed_at_seconds is not None:
-        return (0, float(item.completed_at_seconds), index)
-    if item.measured_at_seconds is not None:
-        return (0, float(item.measured_at_seconds), index)
-    if item.evaluation_step is not None:
-        return (1, float(item.evaluation_step), index)
-    return (2, float(index), index)
-
-
 def validate_and_select_parent_anchors(
     pool: ExplorationPool,
     raw_parent_ids: Sequence[str],
@@ -477,3 +466,14 @@ def collect_workspace_code_footprint(
         "shared_total_lines": sh_lines,
         "shared_top_files": sh_top,
     }
+
+
+def item_settlement_order_key(index: int, item: ExplorationItem) -> tuple[int, float, int]:
+    """Return a deterministic `(tier, timestamp_or_step, pool_index)` settlement order key."""
+    if item.completed_at_seconds is not None:
+        return (0, float(item.completed_at_seconds), index)
+    if item.measured_at_seconds is not None:
+        return (0, float(item.measured_at_seconds), index)
+    if item.evaluation_step is not None:
+        return (1, float(item.evaluation_step), index)
+    return (2, float(index), index)

@@ -5,14 +5,14 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 # Accelerate Inference Experiment Turnaround Through Tiered Reloads, Startup Pruning, and Early Gates
 
-Inference optimization campaigns routinely stall not from a shortage of strong architectural ideas, but because cold checkpoint reloads, eager startup precompilation sweeps, oversized CUDA Graph bucket captures, and full-length benchmarks on broken or dead-branch edits consume 75% to 90% of accelerator wall-clock time. Structure `shared/` evaluation infrastructure around a five-tier execution ladder—combining the bundled hot-rebind hooks, GPU IPC / PageCache weight warmers, startup precompile and graph-bucket pruning, a 2-second HTTP two-stage lossless verifier, and anytime-valid sequential early stopping—while confirming final `mature` (`valid`) promotions on a clean cached server boot.
+Inference optimization campaigns routinely stall not from a shortage of strong architectural ideas, but because cold checkpoint reloads, eager startup precompilation sweeps, oversized CUDA Graph bucket captures, and full-length benchmarks on broken or dead-branch edits consume 75% to 90% of accelerator wall-clock time. Structure `shared/` evaluation infrastructure around a five-tier execution ladder (combining the bundled hot-rebind hooks, GPU IPC / PageCache weight warmers, startup precompile and graph-bucket pruning, a 2-second HTTP two-stage lossless verifier, and anytime-valid sequential early stopping) while confirming final `mature` (`valid`) promotions on a clean cached server boot.
 
 ## Motivation
 
 In a 5-hour serving optimization run on a 35B to 685B model, an unstreamlined harness frequently settles fewer than 20 to 25 exploration nodes. Inspecting `experiment_report.md` timelines and `server.log` startup traces exposes five recurring time sinks:
 
 - Every candidate branch tears down and cold-boots the entire engine from disk, spending 90 to 300 seconds rereading `safetensors` shards across ranks even though model weights never changed.
-- Default engine startup runs massive single-threaded precompile sweeps or captures 30 to 50 CUDA Graph batch buckets before serving a single request—for example, SGLang's default DeepGEMM startup precompile iterates across 65,536 `M` token shapes (~80+ seconds per boot), and default graph capture compiles batch sizes up to `256` or `512` even when a screening run peaks at batch `16`.
+- Default engine startup runs massive single-threaded precompile sweeps or captures 30 to 50 CUDA Graph batch buckets before serving a single request: for example, SGLang's default DeepGEMM startup precompile iterates across 65,536 `M` token shapes (~80+ seconds per boot), and default graph capture compiles batch sizes up to `256` or `512` even when a screening run peaks at batch `16`.
 - Custom C++/CUDA `pybind11` extensions compile synchronously after acquiring GPU leases, leaving leased accelerators idle at 0% utilization during `ninja` / `nvcc` builds.
 - Multi-minute traffic benchmarks run to completion on patches that modified an unexecuted Python branch (`0` runtime calls, or Python code inside an already-captured static graph) or introduced subtle low-precision logit corruption that a 2-second deterministic probe would catch immediately.
 - Conversely, if teams cut turnaround purely by hot-patching one long-lived process across 50 consecutive trials without clean-boot confirmation or teacher-forced tolerance calibration, allocator fragmentation drifts baselines while naive string-equality checks falsely reject valid low-precision kernels on benign near-tie greedy token flips.
@@ -34,7 +34,7 @@ Route every candidate to the cheapest sound verification tier according to what 
 
 ## Practice
 
-Scale how much of the five-tier stack you wire during `Experimenter.study_framework` to the session budget in `pace_telemetry`, documenting the active commands in `shared/experiment_runbook.md` (and syncing helper scripts to the remote host's shared `scripts/` directory when evaluating over SSH):
+Scale how much of the five-tier stack you wire during `Experimenter`'s `study_environment` step to the session budget in `pace_telemetry`, documenting the active commands in `shared/experiment_runbook.md` (and syncing helper scripts to the remote host's shared `scripts/` directory when evaluating over SSH):
 
 1. Set up persistent caches and startup-sweep pruning immediately, adding weight residency when the budget will amortize it:
    - Export all persistent compiler/FX caches under `<cache-dir>/workflows/task-inference/` (isolating per-worker `TORCH_EXTENSIONS_DIR` build folders) and set `SGLANG_JIT_DEEPGEMM_PRECOMPILE=0`, `SGLANG_SKIP_SGL_KERNEL_VERSION_CHECK=1`, `FLASHINFER_DISABLE_VERSION_CHECK=1`, `TORCHINDUCTOR_FX_GRAPH_CACHE=1` as detailed in [startup-precompile-and-graph-bucket-pruning.md](../../knowledge/compiler-runtime/startup-precompile-and-graph-bucket-pruning.md).
@@ -59,7 +59,7 @@ Scale how much of the five-tier stack you wire during `Experimenter.study_framew
 3. Screen candidates fast (`0`-GPU build -> hot-swap or trimmed-bucket boot -> 2s fidelity & liveness gate):
    - Compile any custom C++/CUDA extension on CPU (`CUDA_VISIBLE_DEVICES=""`) before claiming GPU units; bounce build/syntax errors immediately via `return_queued_experiment(..., retire=false)`.
    - Apply localized edits via [sglang_hot_hook.py](../../knowledge/compiler-runtime/in-process-hot-rebinding-and-graph-recapture/sglang_hot_hook.py) or [vllm_hot_extension.py](../../knowledge/compiler-runtime/in-process-hot-rebinding-and-graph-recapture/vllm_hot_extension.py) (or boot with trimmed screening buckets `--cuda-graph-bs 1 2 4 8 16` / `cudagraph_capture_sizes` against the IPC weight daemon).
-   - Run the 2-second lossless gate before starting multi-minute traffic sweeps—using `--mode exact` for scheduler/cache/host edits (strict byte-exact token parity) and `--mode kernel` for low-precision kernel/graph edits (byte-exact fast path + teacher-forced probability alignment fallback):
+   - Run the 2-second lossless gate before starting multi-minute traffic sweeps, using `--mode exact` for scheduler/cache/host edits (strict byte-exact token parity) and `--mode kernel` for low-precision kernel/graph edits (byte-exact fast path + teacher-forced probability alignment fallback):
      ```bash
      python3 "$GATE_PY" verify --engine sglang --url http://127.0.0.1:30000 \
        --golden "$SHARED_DIR/golden_ref.json" --mode kernel
@@ -67,7 +67,7 @@ Scale how much of the five-tier stack you wire during `Experimenter.study_framew
    - When hot-rebinding, query `stats` right after `verify`: if `dead_symbols` is non-empty (`call_counts == 0`), roll back and bounce the dead-branch edit immediately without running traffic benchmarks.
 
 4. Abort hopeless trajectories early without statistical bias, and confirm winners on a clean boot:
-   - Partition long benchmark streams into `H` equal time or request blocks (for example `12` blocks of `25 s` in a `300 s` window—sampling live generation-token counters from `--enable-metrics` `/metrics` or periodic decode-throughput lines in `server.log` whenever the client benchmark tool buffers its JSON report until exit) and feed paired candidate vs `#0` (or strongest-node) block metrics into `fast_eval_gates.py check-stream`:
+   - Partition long benchmark streams into `H` equal time or request blocks (for example `12` blocks of `25 s` in a `300 s` window, sampling live generation-token counters from `--enable-metrics` `/metrics` or periodic decode-throughput lines in `server.log` whenever the client benchmark tool buffers its JSON report until exit) and feed paired candidate vs `#0` (or strongest-node) block metrics into `fast_eval_gates.py check-stream`:
      ```bash
      python3 "$GATE_PY" check-stream \
        --candidate "191.2,193.0,190.4,192.1,191.6,192.5" \
@@ -80,7 +80,7 @@ Scale how much of the five-tier stack you wire during `Experimenter.study_framew
 
 ## Boundaries and Exceptions
 
-Never record measurements taken with `--load-format dummy`, trimmed CUDA Graph bucket lists, early-stopped windows, or an unverified multi-patch hot-swapped worker process as `status="valid"`—all fast approximations belong strictly to `status="reference"` screening, while `status="valid"` requires real weights, canonical launch configuration, full workload completion parity vs `#0`, and clean process provenance. Do not spawn a GPU-resident IPC WeightCache daemon when remaining HBM headroom cannot absorb ~300–600 MiB of per-GPU daemon CUDA context without shrinking the engine's KV pool; rely on `warm_weights.py prewarm-pagecache` instead. If a candidate kernel triggers an asynchronous CUDA/NPU device fault (`cudaErrorIllegalAddress`, `cudaErrorAssert`, or collective timeout), kill the entire worker process group immediately rather than attempting in-process rollback.
+Never record measurements taken with `--load-format dummy`, trimmed CUDA Graph bucket lists, early-stopped windows, or an unverified multi-patch hot-swapped worker process as `status="valid"`; all fast approximations belong strictly to `status="reference"` screening, while `status="valid"` requires real weights, canonical launch configuration, full workload completion parity vs `#0`, and clean process provenance. Do not spawn a GPU-resident IPC WeightCache daemon when remaining HBM headroom cannot absorb ~300–600 MiB of per-GPU daemon CUDA context without shrinking the engine's KV pool; rely on `warm_weights.py prewarm-pagecache` instead. If a candidate kernel triggers an asynchronous CUDA/NPU device fault (`cudaErrorIllegalAddress`, `cudaErrorAssert`, or collective timeout), kill the entire worker process group immediately rather than attempting in-process rollback.
 
 ## Examples and References
 

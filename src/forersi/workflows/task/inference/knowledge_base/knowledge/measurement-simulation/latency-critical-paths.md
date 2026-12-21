@@ -28,7 +28,7 @@ Under a fixed resource schedule, end-to-end latency to sink event `S` equals the
 
 ## Method
 
-Define the target completion sink explicitly before inspecting traces—such as first engine token emission, detokenized HTTP/SSE chunk flush, final stream completion, or post-cancellation KV block reclamation—and retain process, OS thread, rank, CUDA stream, scheduler step, and runtime correlation IDs on every trace slice. Construct directed edges strictly from true causal mechanisms: CPU `cudaLaunchKernel` / `cudaGraphLaunch` correlation IDs to device execution, intra-stream FIFO ordering, explicit `cudaEventRecord` -> `cudaStreamWaitEvent` fences (as structured in SGLang's `overlap_utils.py`), cross-rank collective rendezvous matched by collective sequence ID on clock-aligned hosts, and same-stream/same-thread resource serialization—never inferring causal edges merely because one slice happened to end shortly before another started.
+Define the target completion sink explicitly before inspecting traces (such as first engine token emission, detokenized HTTP/SSE chunk flush, final stream completion, or post-cancellation KV block reclamation) and retain process, OS thread, rank, CUDA stream, scheduler step, and runtime correlation IDs on every trace slice. Construct directed edges strictly from true causal mechanisms: CPU `cudaLaunchKernel` / `cudaGraphLaunch` correlation IDs to device execution, intra-stream FIFO ordering, explicit `cudaEventRecord` -> `cudaStreamWaitEvent` fences (as structured in SGLang's `overlap_utils.py`), cross-rank collective rendezvous matched by collective sequence ID on clock-aligned hosts, and same-stream/same-thread resource serialization, never inferring causal edges merely because one slice happened to end shortly before another started.
 
 Keep cold warmup, TorchInductor compilation, and CUDA Graph capture windows strictly separated from steady-state serving steps, and note that default graph-level CUDA Graph launches appear as single opaque spans unless graph-node-level tracing is enabled.
 
@@ -55,7 +55,7 @@ Before running DAG propagation, split inclusive parent annotations into pure sel
 ## Results and Boundaries
 
 - Measured outcome: Trace reconstructions using Nsight Systems CUDA-API correlation, Perfetto Trace Processor SQL interval algebra, and SGLang's explicit event-fenced overlap scheduler reliably separate real exposed bottlenecks (such as CPU metadata preparation gaps, stream-synchronization stalls, and last-arriving collective straggler ranks) from hidden background transfers and early-rank rendezvous spin time.
-- Trade-offs and boundaries: Enabling fine-grained CPU call stacks, per-node CUDA Graph tracing, or Python function hooks inflates host CPU dispatch overhead enough to manufacture artificial launch-bound bottlenecks on fast decode steps—collect lightweight step markers first, capture short 1–3 second steady-state windows, and re-verify headline latency with tracing disabled.
+- Trade-offs and boundaries: Enabling fine-grained CPU call stacks, per-node CUDA Graph tracing, or Python function hooks inflates host CPU dispatch overhead enough to manufacture artificial launch-bound bottlenecks on fast decode steps, collect lightweight step markers first, capture short 1–3 second steady-state windows, and re-verify headline latency with tracing disabled.
 
 ## References
 

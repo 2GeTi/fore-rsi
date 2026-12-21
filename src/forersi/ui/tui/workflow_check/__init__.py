@@ -5,13 +5,12 @@
 
 from __future__ import annotations
 
-from .app import CognitiveWalkthroughRunner, WorkflowCheckApp
+from .app import WorkflowCheckApp
 from .view_models import CheckInspectorEntry, CheckTabKey, WalkthroughPhase
 
 __all__ = [
     "CheckInspectorEntry",
     "CheckTabKey",
-    "CognitiveWalkthroughRunner",
     "WalkthroughPhase",
     "WorkflowCheckApp",
 ]

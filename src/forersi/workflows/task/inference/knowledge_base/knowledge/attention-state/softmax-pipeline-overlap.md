@@ -25,7 +25,7 @@ l' = a * l + rowsum(P)
 O' = a * O + P * V
 ```
 
-Both the running denominator `l` and the running output `O` must be rescaled by the exact same factor `a = exp(m - m')` relative to the new reference maximum `m'`; otherwise, encountering a larger logit in a later tile leaves earlier `P * V` contributions exponentially overweighted. While streaming tiles eliminates quadratic HBM score traffic, every K/V step still executes `rowmax`, `N_tile` exponentials, `rowsum`, and a full-width vector multiply `a * O`—work that remains exposed unless overlapped across independent query tiles and trimmed of unnecessary rescaling.
+Both the running denominator `l` and the running output `O` must be rescaled by the exact same factor `a = exp(m - m')` relative to the new reference maximum `m'`; otherwise, encountering a larger logit in a later tile leaves earlier `P * V` contributions exponentially overweighted. While streaming tiles eliminates quadratic HBM score traffic, every K/V step still executes `rowmax`, `N_tile` exponentials, `rowsum`, and a full-width vector multiply `a * O`, work that remains exposed unless overlapped across independent query tiles and trimmed of unnecessary rescaling.
 
 ## Method
 

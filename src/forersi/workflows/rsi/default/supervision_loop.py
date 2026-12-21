@@ -18,18 +18,13 @@ from typing import TYPE_CHECKING, Any
 from forersi.config import WorkflowConfig
 from forersi.reporting import BASELINE_ID
 from forersi.utils.prompt_renderer import merge_prompts
-from forersi.workflow_runtimes.base_agent import (
-    AgentKickedTurnError,
-    AgentQuotaExhaustedError,
-    ExpectedToolCalls,
-)
 from forersi.workflow_runtimes.exploration_pool import (
     ACTIVE_EXPLORATION_STATUSES,
     EXPLORATION_DB_FILENAME,
     EXPLORATIONS_DIR_NAME,
     ExplorationPool,
 )
-from forersi.workflow_runtimes.quota_recovery import is_quota_auto_resume_enabled
+from forersi.workflow_runtimes.quota_recovery import effective_quota_auto_resume_enabled
 from forersi.workflow_runtimes.run_state import WorkflowState
 from forersi.workflow_runtimes.session_monitor import (
     SessionSnapshot,
@@ -37,6 +32,7 @@ from forersi.workflow_runtimes.session_monitor import (
     resolve_monitored_session_target,
 )
 from forersi.workflow_runtimes.state_graph import StateGraph, StepSpec
+from forersi.workflow_runtimes.step_tools import ExpectedToolCalls
 from forersi.workflow_runtimes.task_pool_workflow import (
     append_decision_ledger_entry,
     decision_ledger_file_path,
@@ -55,6 +51,10 @@ from forersi.workflow_runtimes.turn1_briefing import (
     Turn1Briefing,
     VerifiedFact,
     read_kick_respawn_counts,
+)
+from forersi.workflow_runtimes.turn_errors import (
+    AgentKickedTurnError,
+    AgentQuotaExhaustedError,
 )
 from forersi.workflow_runtimes.working_register import append_working_register_reminder
 from forersi.workflows.principles import resolve_principle_paths
@@ -241,7 +241,7 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
             state = RsiStep.DIAGNOSE_INNER
             continue
 
-        supervisor = await workflow.ensure_supervisor_member(workspace_id)
+        supervisor = await workflow.ensure_lead_member(workspace_id)
         inner_dir = resolve_active_inner_dir(workflow)
         pulses = (
             await workflow.inner_monitor.sample_inflight_pulses_async(
@@ -296,7 +296,7 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
             "managed_inner_sessions": workflow.checkpoint.managed_inner_sessions,
             "auto_resume_on_quota_reset": bool(
                 workflow.config.auto_resume_on_quota_reset
-                or is_quota_auto_resume_enabled(workflow.session_directory)
+                or effective_quota_auto_resume_enabled(workflow.session_directory)
             ),
             "inner_launch_defaults": build_inner_launch_defaults(workflow),
             "inner_primary_paths": build_inner_primary_paths(inner_dir),
@@ -757,7 +757,7 @@ def build_inner_launch_defaults(workflow: RsiDefaultWorkflow) -> dict[str, objec
     elastic_slots = bool(workflow.config.elastic_slots)
     auto_resume = bool(
         workflow.config.auto_resume_on_quota_reset
-        or is_quota_auto_resume_enabled(workflow.session_directory)
+        or effective_quota_auto_resume_enabled(workflow.session_directory)
     )
     baseline_ws = workflow.baseline_workspace_path()
     workflow_target = (

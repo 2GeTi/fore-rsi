@@ -11,7 +11,7 @@ from pathlib import Path
 
 from forersi.agent_runtimes.saved_transcript import (
     encode_dormant_fold_marker,
-    format_prose_block,
+    format_transcript_markdown_ansi,
     read_tail_lines,
 )
 from forersi.utils.math_text import clean_inline_latex
@@ -180,7 +180,7 @@ def format_native_transcript(
                         blocks.append("\n".join(tool_group))
                         tool_group.clear()
                     assert isinstance(raw_content, str)
-                    blocks.append(format_prose_block(raw_content))
+                    blocks.append(format_transcript_markdown_ansi(raw_content))
         if tool_group:
             blocks.append("\n".join(tool_group))
             tool_group.clear()

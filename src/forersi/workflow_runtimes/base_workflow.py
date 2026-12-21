@@ -71,20 +71,6 @@ __all__ = [
 AgentT = TypeVar("AgentT", bound="BaseAgent")
 
 
-def monotonic_max_token_usage(left: TokenUsage, right: TokenUsage) -> TokenUsage:
-    """Return element-wise monotonic maximum across two `TokenUsage` snapshots."""
-    return TokenUsage(
-        turns=max(left.turns, right.turns),
-        input_tokens=max(left.input_tokens, right.input_tokens),
-        cache_read_tokens=max(left.cache_read_tokens, right.cache_read_tokens),
-        cache_write_tokens=max(left.cache_write_tokens, right.cache_write_tokens),
-        output_tokens=max(left.output_tokens, right.output_tokens),
-        cost_usd=round(max(left.cost_usd, right.cost_usd), 6),
-        priced_tokens=max(left.priced_tokens, right.priced_tokens),
-        unpriced_tokens=max(left.unpriced_tokens, right.unpriced_tokens),
-    )
-
-
 @dataclass(frozen=True)
 class ReferenceSession:
     """Read-only prior session directory exposed to a new workflow run via `--reference`."""
@@ -611,7 +597,7 @@ class BaseWorkflow(ABC):
         from forersi.workflow_runtimes.knowledge_base import KnowledgeBase
         from forersi.workflow_runtimes.task import Task
         from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
-        from forersi.workflow_runtimes.workspace_patches import (
+        from forersi.workflow_runtimes.workspace_reclamation import (
             reclaim_retired_workspaces,
         )
 
@@ -1123,10 +1109,8 @@ class BaseWorkflow(ABC):
         coalesce_key: str | None = None,
     ) -> bool:
         """Deliver `message` via bounded mid-turn `steer` when `agent` is `RUNNING`, else via `inbox`."""
-        from forersi.workflow_runtimes.base_agent import (
-            TURN_RUNTIME_EXCEPTIONS,
-            AgentState,
-        )
+        from forersi.workflow_runtimes.base_agent import AgentState
+        from forersi.workflow_runtimes.turn_errors import TURN_RUNTIME_EXCEPTIONS
 
         if steer and agent.state == AgentState.RUNNING:
             try:
@@ -1979,3 +1963,17 @@ class BaseWorkflow(ABC):
             )
         except (OSError, ValueError, RuntimeError, CalledProcessError) as exc:
             logger.warning("Skipping post-run transcript pane mount for {}: {}", session_name, exc)
+
+
+def monotonic_max_token_usage(left: TokenUsage, right: TokenUsage) -> TokenUsage:
+    """Return element-wise monotonic maximum across two `TokenUsage` snapshots."""
+    return TokenUsage(
+        turns=max(left.turns, right.turns),
+        input_tokens=max(left.input_tokens, right.input_tokens),
+        cache_read_tokens=max(left.cache_read_tokens, right.cache_read_tokens),
+        cache_write_tokens=max(left.cache_write_tokens, right.cache_write_tokens),
+        output_tokens=max(left.output_tokens, right.output_tokens),
+        cost_usd=round(max(left.cost_usd, right.cost_usd), 6),
+        priced_tokens=max(left.priced_tokens, right.priced_tokens),
+        unpriced_tokens=max(left.unpriced_tokens, right.unpriced_tokens),
+    )

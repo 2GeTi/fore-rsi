@@ -16,18 +16,18 @@ from typing import TYPE_CHECKING, Any
 
 from forersi.reporting import BASELINE_ID
 from forersi.utils.prompt_renderer import merge_prompts
-from forersi.workflow_runtimes.base_agent import (
-    AgentKickedTurnError,
-    AgentQuotaExhaustedError,
-    AgentState,
-    AgentTransientTurnError,
-)
+from forersi.workflow_runtimes.base_agent import AgentState
 from forersi.workflow_runtimes.experiment_report import (
     EXPERIMENT_REPORT_FILENAME,
     EXPERIMENT_REPORT_MARKDOWN_FILENAME,
     ExperimentReportSubmission,
 )
 from forersi.workflow_runtimes.metric_comparisons import compute_ancestors_map
+from forersi.workflow_runtimes.turn_errors import (
+    AgentKickedTurnError,
+    AgentQuotaExhaustedError,
+    AgentTransientTurnError,
+)
 from forersi.workflow_runtimes.workspace_provisioning import compute_workspace_fingerprint
 
 from .checkpoint import (

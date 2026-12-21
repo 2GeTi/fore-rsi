@@ -5,7 +5,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 # `task-default`
 
-`TaskDefaultWorkflow` (`--workflow task-default`) is ForeRSI's general-purpose task workflow for software engineering, tabular modeling, algorithm competitions, and open-ended research. An `Explorer` pool studies primary sources and implements one testable hypothesis per isolated Git worktree, while an `Experimenter` pool leases shared hardware slots to run benchmarks. Attached `Checker` and `Watchdog` sidecars verify promotions blindly in fresh contexts and break drifted turns early.
+`TaskDefaultWorkflow` (`--workflow task-default`) is ForeRSI's general-purpose Task-layer workflow for software engineering, tabular modeling, algorithm competitions, and open-ended research, running either as a direct single-layer session or as the inner task workflow evolved by the default two-layer `rsi-default` loop. An `Explorer` pool studies primary sources, implements one testable hypothesis per isolated Git worktree, and co-submits verified breakthrough notes, while an `Experimenter` pool leases shared hardware slots to run benchmarks. Attached `Checker` and `Watchdog` sidecars verify promotions and knowledge notes blindly in fresh contexts and break drifted turns early without ghostwriting session files.
 
 ## Run it
 

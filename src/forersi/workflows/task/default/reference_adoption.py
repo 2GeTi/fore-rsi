@@ -67,16 +67,16 @@ from forersi.workflow_runtimes.shared_docs import (
     SharedDocs,
 )
 from forersi.workflow_runtimes.types import RequiredText, SingleLineText
-from forersi.workflow_runtimes.workspace_patches import (
-    apply_archived_workspace_patch,
-    resolve_live_item_checkout,
-    resolve_parent_checkout_source,
-)
+from forersi.workflow_runtimes.workspace_patches import apply_archived_workspace_patch
 from forersi.workflow_runtimes.workspace_provisioning import (
     commit_dirty_git_checkout,
     compute_workspace_fingerprint,
     provision_workspace_checkout_readonly,
     remove_provisioned_workspace,
+)
+from forersi.workflow_runtimes.workspace_reclamation import (
+    resolve_live_item_checkout,
+    resolve_parent_checkout_source,
 )
 
 if TYPE_CHECKING:

@@ -21,7 +21,7 @@ For any candidate replica placement, total request service time follows:
 T = T_queue + T_restore + T_uncached_prefill + T_decode
 ```
 
-Whether restoring a cached prefix from GPU high-bandwidth memory (HBM), pinned host DRAM, or a remote RDMA node beats cold prefill depends directly on link throughput and tensor size—and first requires exact compatibility across model checkpoint revision, positional encoding, KV data type, and connector block layout.
+Whether restoring a cached prefix from GPU high-bandwidth memory (HBM), pinned host DRAM, or a remote RDMA node beats cold prefill depends directly on link throughput and tensor size, and first requires exact compatibility across model checkpoint revision, positional encoding, KV data type, and connector block layout.
 
 Consider a concrete arithmetic comparison: restoring `3 GiB` (`3.22 GB`) of cached KV state across an effective `20 GB/s` PCIe or 200 GbE path incurs a minimum raw payload floor of `161 ms` before index lookup, buffer staging, or multi-tenant link contention. If a fast Tensor Core replica can recompute that same prefix in `40 ms`, remote restoration actually slows the request down by more than `120 ms`; if the prefix belongs to a massive context or compute-heavy model needing `500 ms` of prefill, paying `161 ms` to restore wins easily. Because both paths still execute the uncached prompt suffix, blindly picking the placement with the longest token match does not guarantee the lowest latency.
 
@@ -29,9 +29,9 @@ Replicating hot prefixes across multiple NVLink or rack domains relieves fan-in 
 
 ## Method
 
-Align replica placement and disaggregated prefill-decode (P/D) pairing with physical interconnect hierarchies—including GPU-to-NIC PCIe switch affinity, intra-node NVLink/NVSwitch domains, host NUMA memory channels, rack-local RDMA fabrics, and shared storage bandwidth—while respecting guaranteed GPU quota floors when multiple models share a cluster. Account for exact KV state geometry: dense BF16 attention, compressed multi-head latent attention (MLA), and hybrid recurrent layers carry vastly different byte footprints; quantizing model weights to FP8 accelerates matrix compute without shrinking BF16 remote KV transfers; and mismatched tensor-parallel (TP) widths between producer and consumer pools can force extra gather or replication traffic.
+Align replica placement and disaggregated prefill-decode (P/D) pairing with physical interconnect hierarchies (including GPU-to-NIC PCIe switch affinity, intra-node NVLink/NVSwitch domains, host NUMA memory channels, rack-local RDMA fabrics, and shared storage bandwidth) while respecting guaranteed GPU quota floors when multiple models share a cluster. Account for exact KV state geometry: dense BF16 attention, compressed multi-head latent attention (MLA), and hybrid recurrent layers carry vastly different byte footprints; quantizing model weights to FP8 accelerates matrix compute without shrinking BF16 remote KV transfers; and mismatched tensor-parallel (TP) widths between producer and consumer pools can force extra gather or replication traffic.
 
-Keep subsystem ownership boundaries distinct: the cluster orchestrator owns pod topology placement, quota borrowing, and worker lifecycles; the KV storage engine and connector own physical block transfers; and the gateway router selects live endpoints per request. A distributed KV block index merely reports where cached hashes currently reside—it neither provisions workers nor reserves interconnect bandwidth.
+Keep subsystem ownership boundaries distinct: the cluster orchestrator owns pod topology placement, quota borrowing, and worker lifecycles; the KV storage engine and connector own physical block transfers; and the gateway router selects live endpoints per request. A distributed KV block index merely reports where cached hashes currently reside; it neither provisions workers nor reserves interconnect bandwidth.
 
 A topology-aware placement workflow operates in five steps:
 

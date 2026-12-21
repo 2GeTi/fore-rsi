@@ -20,13 +20,7 @@ from forersi.agent_runtimes.tool_mcp import register_agent_tool
 from forersi.config import AgentConfig, WorkflowConfig
 from forersi.reporting import BASELINE_ID
 from forersi.utils.prompt_renderer import merge_prompts
-from forersi.workflow_runtimes.base_agent import (
-    AgentKickedTurnError,
-    AgentQuotaExhaustedError,
-    AgentState,
-    BaseAgent,
-    ExpectedToolCalls,
-)
+from forersi.workflow_runtimes.base_agent import AgentState, BaseAgent
 from forersi.workflow_runtimes.exploration_pool import (
     EXPLORATION_DB_FILENAME,
     EXPLORATIONS_DIR_NAME,
@@ -47,6 +41,7 @@ from forersi.workflow_runtimes.session_monitor import (
     filter_non_report_primary_paths,
 )
 from forersi.workflow_runtimes.shared_docs import SHARED_DIR_NAME
+from forersi.workflow_runtimes.step_tools import ExpectedToolCalls
 from forersi.workflow_runtimes.task_pool_workflow import (
     BaseCoordinatorAgent,
     SubmissionFileInput,
@@ -64,6 +59,10 @@ from forersi.workflow_runtimes.turn1_briefing import (
     Turn1Briefing,
     VerifiedFact,
     write_pending_turn1_briefing,
+)
+from forersi.workflow_runtimes.turn_errors import (
+    AgentKickedTurnError,
+    AgentQuotaExhaustedError,
 )
 from forersi.workflow_runtimes.types import RequiredText, SingleLineText
 from forersi.workflow_runtimes.watchdog_reports import WatchdogReports
@@ -93,14 +92,6 @@ __all__ = [
     "normalize_watchdog_member_key",
     "run_watchdog_loop",
 ]
-
-
-def normalize_watchdog_member_key(raw_key: str) -> str:
-    """Strip outer whitespace, single/double quotes, and backticks from a target member identifier."""
-    cleaned = raw_key.strip()
-    while len(cleaned) >= 2 and cleaned[0] in "'\"`" and cleaned[-1] == cleaned[0]:
-        cleaned = cleaned[1:-1].strip()
-    return cleaned.strip("'\"` \t\r\n")
 
 
 class WatchdogDecision(BaseModel):
@@ -441,7 +432,7 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
     telemetry + post-compaction principle re-anchoring):
 
         sync_from_attached_parent() --> wait_for_watchdog_anomaly() (0-token causal event sleep)
-            --> ensure_auditor_member() + maybe_rotate_watchdog_causally()
+            --> ensure_lead_member() + maybe_rotate_watchdog_causally()
             --> render Zero-Prose Telemetry Header + [CHECK-IN RECONCILIATION] (`auditor/review.j2`)
             --> request_submission(submit_watchdog_audit)
                 --> apply_watchdog_decision (observe | preempt_steer | kick_respawn | repair_pool)
@@ -475,7 +466,7 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
         if not wake_reasons or workflow.shutting_down:
             return
 
-        auditor = await workflow.ensure_auditor_member(workspace_id)
+        auditor = await workflow.ensure_lead_member(workspace_id)
         await maybe_rotate_watchdog_causally(workflow, auditor, target_dir)
 
         workflow.checkpoint.review_number += 1
@@ -1106,3 +1097,11 @@ def derive_watchdog_checkin_horizon_seconds(
         active_estimated_seconds=live_estimates,
         fallback_elapsed_seconds=fallback_elapsed_seconds,
     )
+
+
+def normalize_watchdog_member_key(raw_key: str) -> str:
+    """Strip outer whitespace, single/double quotes, and backticks from a target member identifier."""
+    cleaned = raw_key.strip()
+    while len(cleaned) >= 2 and cleaned[0] in "'\"`" and cleaned[-1] == cleaned[0]:
+        cleaned = cleaned[1:-1].strip()
+    return cleaned.strip("'\"` \t\r\n")

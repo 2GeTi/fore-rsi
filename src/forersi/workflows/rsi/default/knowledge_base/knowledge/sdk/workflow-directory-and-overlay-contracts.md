@@ -15,10 +15,10 @@ When evolving a workflow at the Workflow layer (`rsi-default`), two packaging mi
 
 `load_workflow_class_from_directory(<dir>)` imports `<dir>/workflow.py` inside an isolated synthetic package namespace (`forersi_workflow_pkg_<slug>_<seq>`, loading `<dir>/__init__.py` first so intra-package relative imports resolve cleanly) and prepends `<dir>/prompts` to `prompts_dirs` and `<dir>/knowledge_base` to `knowledge_base_dirs`.
 
-Prompt rendering uses Jinja2 `StrictUndefined` with a `PrefixLoader` exposing self-declared built-in prefixes `task-default/...`, `task-inference/...`, `rsi-default/...`, `sidecar-watchdog/...`, `sidecar-checker/...`, and `sidecar-knowledge/...`. Extending a built-in template via `{% extends "task-default/explorer/select_direction.j2" %}` and overriding only specific `{% block ... %}` sections keeps prompt-cache prefixes stable and ensures non-overridden variables stay synchronized with the runtime.
+Prompt rendering uses Jinja2 `StrictUndefined` with a `PrefixLoader` exposing self-declared built-in prefixes `task-default/...`, `task-inference/...`, `rsi-default/...`, `forersi-maintain/...`, `sidecar-watchdog/...`, `sidecar-checker/...`, and `sidecar-knowledge/...`. Extending a built-in template via `{% extends "task-default/explorer/select_direction.j2" %}` and overriding only specific `{% block ... %}` sections keeps prompt-cache prefixes stable and ensures non-overridden variables stay synchronized with the runtime.
 
-For zero-downtime live hot-switching (`runtime/.workflow-switch` -> `TaskDefaultWorkflow.mount_workflow_overlay`), the host `TaskDefaultWorkflow` delegates a defined set of policy and validation hooks to the mounted `WorkflowOverlay` delegate while keeping active `Workgroups`, SQLite stores, and in-flight node snapshots intact:
-- Configuration and team sizing: `workflow_name`, `prompts_dirs`, `knowledge_base_dirs`, `explorer_quota_cap`, `extra_prompt_context`, `effective_team_roles`, `effective_watchdog_interval_seconds`, and `extra_role_tools`.
+For zero-downtime live hot-switching (`runtime/.workflow-switch` -> `TaskDefaultWorkflow.activate_workflow_directory`), `compile_workflow_overlay` validates the candidate package and the host `TaskDefaultWorkflow` delegates a defined set of policy and validation hooks to the mounted `WorkflowOverlay` delegate while keeping active `Workgroups`, SQLite stores, and in-flight node snapshots intact:
+- Configuration, team sizing, and handoffs: `workflow_name`, `prompts_dirs`, `knowledge_base_dirs`, `explorer_quota_cap`, `extra_prompt_context`, `effective_team_roles`, `effective_watchdog_interval_seconds`, `extra_role_tools`, `compaction_reanchor_paths`, and `handoff_sections`.
 - Boundary validators: `validate_direction_submission`, `validate_exploration_submission`, `validate_experiment_report`, and `validate_conclusion_submission`.
 
 If any delegated hook or template raises an unhandled exception during live execution, `TaskDefaultWorkflow` rolls back to the previous healthy workflow snapshot in under `1ms` and records the fault in `runtime/active_workflow.json`. Changes outside those delegated hooks (such as adding new `agent_roles` or overriding `run_workflow`) require a structural reload (`forersi stop` + `forersi resume --detach --workflow <dir>`) or a fresh session.
@@ -40,5 +40,5 @@ Design the workflow directory around clear module boundaries before editing file
 ## References
 
 - `load_workflow_class_from_directory` in `src/forersi/workflow_runtimes/loader.py`
-- `TaskDefaultWorkflow`, `WorkflowOverlay`, and `mount_workflow_overlay` in `src/forersi/workflows/task/default/workflow.py`
+- `TaskDefaultWorkflow` and `activate_workflow_directory` in `src/forersi/workflows/task/default/workflow.py` plus `WorkflowOverlay` and `compile_workflow_overlay` in `src/forersi/workflows/task/default/overlay.py`
 - `validate_knowledge_tree` in `src/forersi/workflow_runtimes/knowledge_base.py`

@@ -283,7 +283,9 @@ async def test_remote_session_mirror_batch_atomic_deltas_and_control_forwarding(
 
             # Verify control forwarding pauses while an incremental multi-chunk batch is open.
             mirror.batch_in_progress = True
-            write_private_text(WorkflowRunner.stop_request_path(mirror.mirror_directory), "finish\n")
+            write_private_text(
+                WorkflowRunner.stop_request_path(mirror.mirror_directory), "finish\n"
+            )
             await mirror.forward_local_controls()
             assert WorkflowRunner.stop_request_path(mirror.mirror_directory).is_file()
             assert not (remote_runtime / ".stop-request").exists()

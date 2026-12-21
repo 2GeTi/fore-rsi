@@ -33,7 +33,7 @@ Rather than fixing a static token mask before layer 0, dynamic check-layer scori
 4. Select the top-k token indices according to the configured recomputation ratio, sort them back into causal sequence order, and overwrite their cached K/V slots.
 5. Execute causal attention for the selected queries against the full combined K/V sequence, propagate their updated hidden states into the next layer, and always compute trailing question tokens in full.
 
-Transport-only subsystems—including Mooncake KV transfer, NVIDIA Dynamo tier onboarding, and standard vLLM prefix caching—move verbatim prefix blocks and do not perform this cross-document semantic repair.
+Transport-only subsystems (including Mooncake KV transfer, NVIDIA Dynamo tier onboarding, and standard vLLM prefix caching) move verbatim prefix blocks and do not perform this cross-document semantic repair.
 
 ## Results and Boundaries
 

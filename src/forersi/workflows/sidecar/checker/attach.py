@@ -19,14 +19,13 @@ from forersi.agent_runtimes import canonical_harness_name
 from forersi.config import WorkflowConfig
 from forersi.reporting import BASELINE_ID
 from forersi.workflow_runtimes.agent_scheduler import infer_model_family
-from forersi.workflow_runtimes.base_agent import (
-    AgentQuotaExhaustedError,
-    AgentState,
-    AgentTransientTurnError,
-    BaseAgent,
-)
+from forersi.workflow_runtimes.base_agent import AgentState, BaseAgent
 from forersi.workflow_runtimes.subworkflows import subworkflows_directory
 from forersi.workflow_runtimes.task import TaskRevision, TaskSubmission
+from forersi.workflow_runtimes.turn_errors import (
+    AgentQuotaExhaustedError,
+    AgentTransientTurnError,
+)
 from forersi.workflow_runtimes.workspace_provisioning import remove_provisioned_workspace
 
 from .checker import (

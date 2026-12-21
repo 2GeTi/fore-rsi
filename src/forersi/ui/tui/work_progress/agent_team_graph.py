@@ -852,27 +852,38 @@ class AgentTeamGraph(VirtualizedCardCanvas[TeamPlacedCard]):
         active_ids = member.item_ids
         item_tag = ", ".join(f"#{eid}" for eid in active_ids) if active_ids else ""
         if eff_state == "running":
+            study_label = (
+                self.app.tr("Preparing cluster & runbook…")
+                if member.workgroup == "experimenters"
+                else (
+                    self.app.tr("Auditing codebase & eval rules…")
+                    if member.workgroup == "watchdogs"
+                    else self.app.tr("Studying framework…")
+                )
+            )
+            implement_label = (
+                self.app.tr("Implementing {item}…").format(item=item_tag)
+                if item_tag
+                else self.app.tr("Implementing…")
+            )
+            blind_check_label = (
+                self.app.tr("Auditing {item} publication…").format(item=item_tag)
+                if item_tag
+                else self.app.tr("Auditing publication batch…")
+            )
             step_map = {
                 "parse_task": self.app.tr("Parsing task…"),
                 "handle_team_inbox": self.app.tr("Handling escalation…"),
                 "resume_guidance": self.app.tr("Confirming resume plan…"),
-                "study_framework": (
-                    self.app.tr("Preparing cluster & runbook…")
-                    if member.workgroup == "experimenters"
-                    else (
-                        self.app.tr("Auditing codebase & eval rules…")
-                        if member.workgroup == "watchdogs"
-                        else self.app.tr("Studying framework…")
-                    )
-                ),
+                "study_framework": study_label,
+                "study_primary": study_label,
+                "study_environment": study_label,
                 "prepare_baseline": self.app.tr("Preparing #0 baseline…"),
                 "check_reference_adoption": self.app.tr("Reviewing reference adoption…"),
+                "adopt_reference": self.app.tr("Reviewing reference adoption…"),
                 "select_direction": self.app.tr("Selecting direction…"),
-                "exploration": (
-                    self.app.tr("Implementing {item}…").format(item=item_tag)
-                    if item_tag
-                    else self.app.tr("Implementing…")
-                ),
+                "exploration": implement_label,
+                "implement_and_probe": implement_label,
                 "run_experiment": (
                     self.app.tr("Running {item}…").format(item=item_tag)
                     if item_tag
@@ -884,11 +895,8 @@ class AgentTeamGraph(VirtualizedCardCanvas[TeamPlacedCard]):
                     if item_tag
                     else self.app.tr("Analyzing results…")
                 ),
-                "check_publication": (
-                    self.app.tr("Auditing {item} publication…").format(item=item_tag)
-                    if item_tag
-                    else self.app.tr("Auditing publication batch…")
-                ),
+                "check_publication": blind_check_label,
+                "blind_check": blind_check_label,
                 "check_workflow": (
                     self.app.tr("Auditing {item} publication…").format(item=item_tag)
                     if item_tag

@@ -5,7 +5,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 # `task-inference`
 
-`TaskInferenceWorkflow` (`--workflow task-inference`) extends [task-default](../default/README.md) to optimize LLM and deep-learning serving engines for a concrete model architecture, GPU topology, and request workload. During startup, `Explorer` maps model shapes, KV-cache capacity, and roofline bounds into `shared/target_profile.md` while `Experimenter` verifies GPU interconnects, dynamic device locks, and warm server startup in `shared/experiment_runbook.md`. Candidates reuse persistent weight and compiler caches across branches, screening kernel or graph edits in seconds before running full multi-concurrency parity benchmarks.
+`TaskInferenceWorkflow` (`--workflow task-inference`) extends [task-default](../default/README.md) to optimize LLM and deep-learning serving engines for a concrete model architecture, GPU topology, and request workload, running either as a direct single-layer session or as the inner workflow managed by the default two-layer `rsi-default` loop. During startup, `Explorer` maps model shapes, KV-cache capacity, and roofline bounds into `shared/target_profile.md` while `Experimenter` verifies GPU interconnects, dynamic device locks, and warm server startup in `shared/experiment_runbook.md`. Candidates reuse persistent weight and compiler caches across branches, screening kernel or graph edits in seconds before running full multi-concurrency parity benchmarks.
 
 ## Run it
 

@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import ClassVar, cast
+from typing import ClassVar
 
 from forersi.config import WorkflowConfig
 from forersi.reporting import BASELINE_ID
@@ -41,7 +41,9 @@ __all__ = [
 ]
 
 
-class SidecarKnowledgeWorkflow(LeadCheckerPoolWorkflow[KnowledgeCheckpoint]):
+class SidecarKnowledgeWorkflow(
+    LeadCheckerPoolWorkflow[KnowledgeCheckpoint, CuratorAgent, CheckerAgent]
+):
     """Orchestrate primary-source knowledge curation (`Curator`) and blind verification (`Checker`)."""
 
     workflow_name = "sidecar-knowledge"
@@ -136,11 +138,3 @@ class SidecarKnowledgeWorkflow(LeadCheckerPoolWorkflow[KnowledgeCheckpoint]):
     def extra_retire_cleanup(self) -> None:
         """Clear `active_candidate_id` when retiring unfinished candidate batches."""
         self.checkpoint.active_candidate_id = None
-
-    async def ensure_curator_member(self, workspace_id: str) -> CuratorAgent:
-        """Ensure one live quota-eligible `CuratorAgent` in `curators`."""
-        return cast("CuratorAgent", await self.ensure_lead_member(workspace_id))
-
-    async def ensure_checker_member(self, workspace_id: str) -> CheckerAgent:
-        """Ensure one live quota-eligible `CheckerAgent` in `checkers` (preferring cross-family)."""
-        return cast("CheckerAgent", await super().ensure_checker_member(workspace_id))

@@ -223,40 +223,6 @@ class ForeRSIHotWorkerExtension:
         }
 
 
-def call_vllm_collective_rpc(
-    base_url: str,
-    command: dict[str, Any],
-    *,
-    timeout: float = 120.0,
-) -> dict[str, Any]:
-    """Invoke `forersi_hot_control` on all vLLM workers via `VLLM_SERVER_DEV_MODE=1` `/collective_rpc`."""
-    body = json.dumps(
-        {
-            "method": "forersi_hot_control",
-            "args": [json.dumps(command, ensure_ascii=False)],
-        }
-    ).encode("utf-8")
-    req = urllib.request.Request(
-        f"{base_url.rstrip('/')}/collective_rpc",
-        data=body,
-        headers={"Content-Type": "application/json"},
-        method="POST",
-    )
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    with opener.open(req, timeout=timeout) as resp:
-        raw = json.loads(resp.read().decode("utf-8"))
-    results = raw.get("results", raw) if isinstance(raw, dict) else raw
-    workers = [
-        w for w in (results if isinstance(results, list) else [results]) if isinstance(w, dict)
-    ]
-    ok = bool(workers) and all(bool(w.get("ok")) for w in workers)
-    merged_counts: dict[str, int] = {}
-    for worker in workers:
-        for sym, cnt in (worker.get("call_counts") or {}).items():
-            merged_counts[sym] = max(merged_counts.get(sym, 0), int(cnt))
-    return {"ok": ok, "call_counts": merged_counts, "workers": workers}
-
-
 def main(argv: list[str] | None = None) -> int:
     """CLI client for driving vLLM hot-rebinding over `POST /collective_rpc`."""
     parser = argparse.ArgumentParser(description="vLLM Collective-RPC Hot-Rebind Client")
@@ -290,6 +256,40 @@ def main(argv: list[str] | None = None) -> int:
     reply = call_vllm_collective_rpc(args.url, cmd_payload)
     print(json.dumps(reply, ensure_ascii=False, indent=2))
     return 0 if reply.get("ok") else 1
+
+
+def call_vllm_collective_rpc(
+    base_url: str,
+    command: dict[str, Any],
+    *,
+    timeout: float = 120.0,
+) -> dict[str, Any]:
+    """Invoke `forersi_hot_control` on all vLLM workers via `VLLM_SERVER_DEV_MODE=1` `/collective_rpc`."""
+    body = json.dumps(
+        {
+            "method": "forersi_hot_control",
+            "args": [json.dumps(command, ensure_ascii=False)],
+        }
+    ).encode("utf-8")
+    req = urllib.request.Request(
+        f"{base_url.rstrip('/')}/collective_rpc",
+        data=body,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    with opener.open(req, timeout=timeout) as resp:
+        raw = json.loads(resp.read().decode("utf-8"))
+    results = raw.get("results", raw) if isinstance(raw, dict) else raw
+    workers = [
+        w for w in (results if isinstance(results, list) else [results]) if isinstance(w, dict)
+    ]
+    ok = bool(workers) and all(bool(w.get("ok")) for w in workers)
+    merged_counts: dict[str, int] = {}
+    for worker in workers:
+        for sym, cnt in (worker.get("call_counts") or {}).items():
+            merged_counts[sym] = max(merged_counts.get(sym, 0), int(cnt))
+    return {"ok": ok, "call_counts": merged_counts, "workers": workers}
 
 
 if __name__ == "__main__":

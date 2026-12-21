@@ -9,7 +9,7 @@ import asyncio
 from collections.abc import Mapping
 from contextlib import suppress
 from pathlib import Path
-from typing import ClassVar, cast
+from typing import ClassVar
 
 from forersi.utils.paths import prune_covered_directories
 from forersi.workflow_runtimes.base_agent import BaseAgent
@@ -36,7 +36,9 @@ __all__ = [
 ]
 
 
-class ForersiMaintainWorkflow(LeadCheckerPoolWorkflow[ForersiMaintainCheckpoint]):
+class ForersiMaintainWorkflow(
+    LeadCheckerPoolWorkflow[ForersiMaintainCheckpoint, MaintainerAgent, CheckerAgent]
+):
     """Orchestrate declarative `MAINTAIN_STATE_GRAPH` work, optional `Watchdog`, and blind `Checker`."""
 
     workflow_name = "forersi-maintain"
@@ -110,10 +112,6 @@ class ForersiMaintainWorkflow(LeadCheckerPoolWorkflow[ForersiMaintainCheckpoint]
     def extra_retire_cleanup(self) -> None:
         """Clear `active_candidate_id` when retiring unfinished maintenance worktree candidates."""
         self.checkpoint.active_candidate_id = None
-
-    async def ensure_maintainer_member(self, workspace_id: str) -> MaintainerAgent:
-        """Ensure one live quota-eligible `MaintainerAgent` in `maintainers`."""
-        return cast("MaintainerAgent", await self.ensure_lead_member(workspace_id))
 
     async def execute_watchdog_steers(
         self,

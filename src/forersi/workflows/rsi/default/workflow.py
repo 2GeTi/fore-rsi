@@ -39,7 +39,7 @@ from forersi.workflow_runtimes.loader import (
     load_workflow_class,
 )
 from forersi.workflow_runtimes.quota_recovery import (
-    is_quota_auto_resume_enabled,
+    effective_quota_auto_resume_enabled,
     quota_auto_resume_due_signature,
     spawn_detached_session_resume,
     stop_detached_recovery_helpers,
@@ -78,7 +78,7 @@ __all__ = [
 ]
 
 
-class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint]):
+class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent, CheckerAgent]):
     """Orchestrate reactive `Supervisor` workflow evolution and 2-pass blind `Checker` verification."""
 
     workflow_name = "rsi-default"
@@ -666,7 +666,7 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint]):
 
         outer_auto_resume = bool(
             self.config.auto_resume_on_quota_reset
-            or is_quota_auto_resume_enabled(self.session_directory)
+            or effective_quota_auto_resume_enabled(self.session_directory)
         )
         for ref in tuple(self.checkpoint.managed_inner_sessions):
             with suppress(OSError, ValueError, RuntimeError):
@@ -763,10 +763,6 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint]):
                     await stop_session(
                         snap.session_name, Path(snap.session_directory).resolve().parent
                     )
-
-    async def ensure_supervisor_member(self, workspace_id: str) -> SupervisorAgent:
-        """Ensure one live quota-eligible `SupervisorAgent` in `supervisors`."""
-        return cast("SupervisorAgent", await self.ensure_lead_member(workspace_id))
 
     # ------------------------------------------------------------------
     # Optional Layer-2 `sidecar-watchdog` host coordination hooks

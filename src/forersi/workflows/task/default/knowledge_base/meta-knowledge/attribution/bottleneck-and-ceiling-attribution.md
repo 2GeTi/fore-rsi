@@ -9,7 +9,7 @@ Before rewriting code, tuning hyperparameters, or redesigning an algorithm, meas
 
 ## Motivation
 
-When entering a complex codebase or scientific task, the most familiar or locally readable module is rarely the dominant bottleneck. Following intuition straight into code edits or parameter tweaks creates a predictable failure pattern: an Explorer spots a plausible inefficiency—such as a Python dictionary lookup in a request router, an auxiliary regularization weight in a training script, or a secondary post-processing loop in a numerical solver—spends a full round implementing a clean optimization, waits through an expensive benchmark, and discovers an end-to-end change of 0.4% that sits entirely inside run-to-run noise. Across parallel workgroups, several branches can burn hours of compute polishing peripheral paths while 80% of wall-clock latency or prediction error sits untouched in one unexamined stage.
+When entering a complex codebase or scientific task, the most familiar or locally readable module is rarely the dominant bottleneck. Following intuition straight into code edits or parameter tweaks creates a predictable failure pattern: an Explorer spots a plausible inefficiency (such as a Python dictionary lookup in a request router, an auxiliary regularization weight in a training script, or a secondary post-processing loop in a numerical solver), spends a full round implementing a clean optimization, waits through an expensive benchmark, and discovers an end-to-end change of 0.4% that sits entirely inside run-to-run noise. Across parallel workgroups, several branches can burn hours of compute polishing peripheral paths while 80% of wall-clock latency or prediction error sits untouched in one unexamined stage.
 
 Early warning signs appear clearly in exploration records and transcripts: proposals justify expected impact qualitatively without naming the target component's share of total runtime, memory, or loss; consecutive rounds produce changes below 2-3% with no stage breakdown; or branches sweep nearby constants around baseline `#0` without explaining why earlier values failed. Taking one fast diagnostic step to decompose the baseline turns blind trial-and-error into targeted engineering and hypothesis testing.
 
@@ -22,7 +22,7 @@ The same principle governs scientific and machine-learning investigations throug
 Use two judgment checks before committing to an implementation round:
 
 1. Check whether existing baseline artifacts, logs, source structure, or prior records already quantify the dominant contributors. When they do, compute the theoretical ceiling directly and proceed to implementation without running a redundant profiling job.
-2. When dominant contributors remain unknown or two plausible hypotheses predict different internal behavior, run a lightweight attribution or ablation probe first—measuring stage timings, counter breakdowns, or stratified error slices—so the next implementation targets a verified dominant factor.
+2. When dominant contributors remain unknown or two plausible hypotheses predict different internal behavior, run a lightweight attribution or ablation probe first (measuring stage timings, counter breakdowns, or stratified error slices) so the next implementation targets a verified dominant factor.
 
 ## Practice
 
@@ -33,7 +33,7 @@ Use two judgment checks before committing to an implementation round:
 
 ## Boundaries and Exceptions
 
-Do not turn bottleneck attribution into ceremonial overhead when the bottleneck is already established by baseline `#0` logs, source inspection, or prior items in the pool—repeating profiling once the dominant stage is known only delays real improvements. Heavy instrumentation (such as per-op synchronization barriers, full trace dumps over long runs, or disabling graph capture) can distort batching, caching, and kernel overlap; keep profiling windows short and run formal metric comparisons with diagnostic instrumentation disabled. Finally, recognize coupled bottlenecks where a seemingly small host stall or synchronization point serializes downstream parallel hardware: measure exposed critical-path time rather than isolated CPU utilization alone.
+Do not turn bottleneck attribution into ceremonial overhead when the bottleneck is already established by baseline `#0` logs, source inspection, or prior items in the pool; repeating profiling once the dominant stage is known only delays real improvements. Heavy instrumentation (such as per-op synchronization barriers, full trace dumps over long runs, or disabling graph capture) can distort batching, caching, and kernel overlap; keep profiling windows short and run formal metric comparisons with diagnostic instrumentation disabled. Finally, recognize coupled bottlenecks where a seemingly small host stall or synchronization point serializes downstream parallel hardware: measure exposed critical-path time rather than isolated CPU utilization alone.
 
 ## Examples and References
 

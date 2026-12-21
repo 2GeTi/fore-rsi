@@ -5,7 +5,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 # Diagnose Simulation Mismatch Through Batch and Arrival Replay
 
-Discrete-event inference simulators such as Vidur can predict isolated operator runtimes within a few percent yet still misrank serving configurations near capacity whenever simulated batching, chunked-prefill splitting, or key-value (KV) block eviction diverges from the real engine. Two-stage replay calibration—evaluating fixed-batch step residuals first before running dynamic open-loop arrival replay—cleanly separates operator cost-model error from scheduler state-transition drift. Published Vidur MLSys 2024 benchmark evaluations across A100 and H100 clusters alongside upstream profiling source analysis establish both accuracy ceilings and calibration boundaries.
+Discrete-event inference simulators such as Vidur can predict isolated operator runtimes within a few percent yet still misrank serving configurations near capacity whenever simulated batching, chunked-prefill splitting, or key-value (KV) block eviction diverges from the real engine. Two-stage replay calibration (evaluating fixed-batch step residuals first before running dynamic open-loop arrival replay) cleanly separates operator cost-model error from scheduler state-transition drift. Published Vidur MLSys 2024 benchmark evaluations across A100 and H100 clusters alongside upstream profiling source analysis establish both accuracy ceilings and calibration boundaries.
 
 ## Motivation
 
@@ -50,7 +50,7 @@ compare simulated vs real batch-size histograms, KV occupancy trajectories, and 
 compare predicted vs measured latency percentiles over the identical request cohort
 ```
 
-When reporting accuracy at tail percentile `q` (such as P50 or P95), always compute relative percentile discrepancy across the full distribution as `100 * (predicted_q - measured_q) / measured_q`—never take the `q`-th percentile of per-request percentage errors, which measures an entirely different statistic. Keep observation boundaries aligned: simulated engine-step completion timestamps exclude HTTP ingress parsing, detokenization IPC, and Server-Sent Events (SSE) socket buffering, so comparing simulator outputs directly against external client HTTP timestamps without accounting for frontend transport introduces systematic negative bias. Note also that Vidur's optional CPU-overhead profiler is specific to its instrumented vLLM fork rather than portable across arbitrary engine versions.
+When reporting accuracy at tail percentile `q` (such as P50 or P95), always compute relative percentile discrepancy across the full distribution as `100 * (predicted_q - measured_q) / measured_q`, never take the `q`-th percentile of per-request percentage errors, which measures an entirely different statistic. Keep observation boundaries aligned: simulated engine-step completion timestamps exclude HTTP ingress parsing, detokenization IPC, and Server-Sent Events (SSE) socket buffering, so comparing simulator outputs directly against external client HTTP timestamps without accounting for frontend transport introduces systematic negative bias. Note also that Vidur's optional CPU-overhead profiler is specific to its instrumented vLLM fork rather than portable across arbitrary engine versions.
 
 ## Results and Boundaries
 

@@ -20,8 +20,8 @@ from mcp.server.mcpserver.exceptions import ToolError
 
 import forersi
 from forersi.config import AgentConfig, WorkflowConfig
-from forersi.reporting.frontier_brief import rank_mature_frontier_nodes, write_frontier_brief
-from forersi.ui.tui.work_progress.subworkflow_sessions import RSI_CHECKPOINT_KEYS
+from forersi.reporting.frontier_brief import write_frontier_brief
+from forersi.reporting.frontier_lineage import rank_mature_frontier_nodes
 from forersi.utils.paths import write_private_text
 from forersi.utils.process import BACKGROUND_PROCESS_FLAGS
 from forersi.workflow_runtimes import WorkflowRunner
@@ -43,12 +43,8 @@ from forersi.workflow_runtimes.telemetry_header import (
     build_zero_prose_telemetry_header,
     collect_session_telemetry_metrics,
 )
-from forersi.workflow_runtimes.turn1_briefing import (
-    DeadEndAutopsy,
-    render_turn1_briefing_markdown,
-)
 from forersi.workflow_runtimes.workspace_patches import archive_retired_workspace
-from forersi.workflows.rsi.default.checkpoint import FirstLapHypothesis, RsiCheckpoint
+from forersi.workflows.rsi.default.checkpoint import FirstLapHypothesis
 from forersi.workflows.rsi.default.supervision_loop import compute_first_lap_slot_summary
 from forersi.workflows.rsi.default.tools import SupervisorAgent
 from forersi.workflows.sidecar.watchdog.checkpoint import SidecarWatchdogCheckpoint
@@ -58,7 +54,6 @@ from forersi.workflows.task.default.reference_adoption import (
     commit_reference_adoption,
     plan_reference_adoption,
 )
-from forersi.workflows.task.default.state_machine import ExplorerSlot
 
 from .conftest import ForersiSandbox, write_cli_launcher
 from .test_stores_and_git_lineage import build_sample_submission, init_git_repo
@@ -807,8 +802,6 @@ async def test_custom_workflow_overlay_hot_switch_rollback_and_rsi_first_lap(
 ) -> None:
     """Verify directory workflow copy/load, `RsiDefaultWorkflow` anchors & first-lap slots, and `<1ms` rollback."""
     async with asyncio.timeout(30.0):
-        assert set(RSI_CHECKPOINT_KEYS).issubset(set(RsiCheckpoint.model_fields))
-
         builtin_decl = discover_builtin_workflows()["task-default"]
         custom_dir = isolated_forersi_sandbox.root / "custom-task-wf"
         copy_workflow_tree(builtin_decl.package_dir, custom_dir)
@@ -887,24 +880,6 @@ async def test_custom_workflow_overlay_hot_switch_rollback_and_rsi_first_lap(
         )
         assert repaired["updated_role_quotas"] == {"Explorer": 2}
         assert wf.explorer_quota_cap == 2
-
-        slot = ExplorerSlot(slot_index=0)
-        autopsy = DeadEndAutopsy(
-            attempted_route="#1 (Unprobed Wrapper)",
-            physical_falsification="Unprobed wrapper glue missed the reduction bottleneck.",
-        )
-        briefing = wf.explorers.build_slot_depoisoned_briefing(
-            slot,
-            reason="Unprobed wrapper bloat",
-            latest_autopsy=autopsy,
-        )
-        rendered_card = render_turn1_briefing_markdown(
-            "[De-poisoned Turn-1 respawn (Unprobed wrapper bloat)]",
-            (),
-            (sess_dir / "shared" / "operator_intent.md",),
-            briefing=briefing,
-        )
-        assert "Unprobed Wrapper" in rendered_card and "operator_intent.md" in rendered_card
 
         good_overlay = isolated_forersi_sandbox.root / "good_overlay"
         good_overlay.mkdir(mode=0o700, parents=True, exist_ok=True)

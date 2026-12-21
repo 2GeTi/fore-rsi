@@ -9,7 +9,7 @@ Autoregressive speculative drafters run `K` sequential auxiliary forward passes 
 
 ## Motivation
 
-Conventional speculative decoding pairs a large target model with a smaller autoregressive drafter (such as `EAGLE`, Multi-Token Prediction, or a `0.6B` standalone model). To propose `K = 8` or `K = 15` candidate tokens, however, an autoregressive drafter must still execute `8` or `15` sequential single-token forward passes one after another—launching kernels, reading draft key-value (`KV`) caches, and projecting across a `150K`-token vocabulary on every single draft step before the target verifier even starts.
+Conventional speculative decoding pairs a large target model with a smaller autoregressive drafter (such as `EAGLE`, Multi-Token Prediction, or a `0.6B` standalone model). To propose `K = 8` or `K = 15` candidate tokens, however, an autoregressive drafter must still execute `8` or `15` sequential single-token forward passes one after another, launching kernels, reading draft key-value (`KV`) caches, and projecting across a `150K`-token vocabulary on every single draft step before the target verifier even starts.
 
 On high-bandwidth modern GPUs (such as an NVIDIA H200 or B200) or medium-sized target models (`8B` to `32B`), a single target verification pass is already so fast that running `8` to `15` serial draft forwards consumes as much wall-clock time as the target model itself. Under this regime, making the autoregressive drafter deeper hurts step latency, while making it shallower hurts acceptance depth. Predicting the entire `K`-token block in one parallel forward pass breaks that `O(K)` serial launch chain completely.
 
@@ -27,7 +27,7 @@ Two complementary architectures realize `block_forward(K)`:
 - Token-only masked adaptation (`PARD`): fine-tunes a small off-the-shelf autoregressive LLM to predict `K` masked future token positions simultaneously from committed token context alone, remaining decoupled from the target model's internal hidden dimension so one `PARD` drafter can serve an entire model family sharing a tokenizer.
 - Feature-conditioned block diffusion (`DFlash`): trains a dedicated lightweight (`5`-layer) bidirectional block drafter conditioned directly on fused multi-layer target hidden states. Starting from the latest verified anchor token followed by masked future slots, `DFlash` allows bidirectional attention inside the candidate block and predicts all block positions in one pass while the target verifier remains strictly causal.
 
-Because `block_forward(K)` predicts all `K` slots in parallel on GPU Tensor Cores, drafting `16` slots costs nearly the same wall-clock time as drafting `2` slots at low batch sizes—though wider blocks still enlarge target verification rows, LM-head projections, and KV buffers, and independently sampled slot marginals can conflict across positions unless paired with [joint candidate selection](draft-joint-selection.md).
+Because `block_forward(K)` predicts all `K` slots in parallel on GPU Tensor Cores, drafting `16` slots costs nearly the same wall-clock time as drafting `2` slots at low batch sizes, though wider blocks still enlarge target verification rows, LM-head projections, and KV buffers, and independently sampled slot marginals can conflict across positions unless paired with [joint candidate selection](draft-joint-selection.md).
 
 ## Method
 

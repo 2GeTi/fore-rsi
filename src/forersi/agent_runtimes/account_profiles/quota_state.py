@@ -204,8 +204,7 @@ def clear_profile_quota_exhaustion(
                     and (
                         (exhausted_epoch is not None and exhausted_epoch > max_exhausted_at)
                         or (
-                            raw_reset is not None
-                            and valid_epoch(raw_reset, after=base_now) is None
+                            raw_reset is not None and valid_epoch(raw_reset, after=base_now) is None
                         )
                     )
                 )

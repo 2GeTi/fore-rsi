@@ -21,9 +21,9 @@ Choosing the observation window and rebalance interval involves a classical cont
 
 ## Method
 
-Windowed EPLB decouples placement planning and weight transfer from the synchronous GPU forward loop while keeping CUDA-graph-captured execution memory-safe. Over a sliding window of forward steps, workers record logical expert hit counts and periodically aggregate global load estimates. When model architecture permits hierarchical routing (such as grouped expert selection), vLLM's default policy packs expert groups across multi-GPU nodes first to localize inter-node traffic, greedily assigns redundant replica slots to the highest `w_e / r_e` candidates, and packs resulting physical experts evenly across GPUs—explicitly preserving existing local physical slots wherever an expert stays on the same rank so unchanged experts incur zero copy traffic.
+Windowed EPLB decouples placement planning and weight transfer from the synchronous GPU forward loop while keeping CUDA-graph-captured execution memory-safe. Over a sliding window of forward steps, workers record logical expert hit counts and periodically aggregate global load estimates. When model architecture permits hierarchical routing (such as grouped expert selection), vLLM's default policy packs expert groups across multi-GPU nodes first to localize inter-node traffic, greedily assigns redundant replica slots to the highest `w_e / r_e` candidates, and packs resulting physical experts evenly across GPUs, explicitly preserving existing local physical slots wherever an expert stays on the same rank so unchanged experts incur zero copy traffic.
 
-To prevent background weight transfers from stalling live forward passes or corrupting captured device pointers, an asynchronous worker stages migrations one decoder layer at a time—always moving quantization scales alongside packed weight tensors—and publishes the updated physical-to-logical mapping only after device writes finish.
+To prevent background weight transfers from stalling live forward passes or corrupting captured device pointers, an asynchronous worker stages migrations one decoder layer at a time (always moving quantization scales alongside packed weight tensors) and publishes the updated physical-to-logical mapping only after device writes finish.
 
 End-to-end windowed rebalancing proceeds in five stages:
 

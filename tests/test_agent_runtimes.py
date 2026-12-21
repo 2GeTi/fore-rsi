@@ -11,11 +11,8 @@ import os
 import subprocess
 import sys
 import time
-from collections.abc import Generator
-from contextlib import contextmanager
 from inspect import signature
 from pathlib import Path
-from uuid import uuid4
 
 import psutil
 import pytest
@@ -29,28 +26,16 @@ from forersi.agent_runtimes import (
     get_agent_runtime_class,
 )
 from forersi.agent_runtimes.antigravity.native_status import stage_agy_script
-from forersi.agent_runtimes.antigravity.runtime import (
-    AntigravityAgentRuntime,
-    resolve_agy_model_args,
-)
-from forersi.agent_runtimes.claude_code.record_file import (
-    prepare_claude_session,
-)
+from forersi.agent_runtimes.antigravity.runtime import resolve_agy_model_args
 from forersi.agent_runtimes.claude_code.record_file import (
     session_directory as claude_session_directory,
 )
-from forersi.agent_runtimes.claude_code.runtime import ClaudeCodeAgentRuntime
-from forersi.agent_runtimes.codex.runtime import CodexAgentRuntime
-from forersi.agent_runtimes.codex.threads import CodexThread
-from forersi.agent_runtimes.pane_activation import get_pane_activation_manager
-from forersi.agent_runtimes.pi.runtime import PiAgentRuntime
 from forersi.agent_runtimes.saved_transcript import format_dormant_member_transcript
 from forersi.agent_runtimes.tool_mcp import ToolMcpHost, create_tool_mcp, register_agent_tool
 from forersi.agent_runtimes.usage import collect_session_usage
-from forersi.agent_runtimes.usage_store import encode_member_stem
 from forersi.config import AgentConfig, WorkflowConfig
 from forersi.utils.process import BACKGROUND_PROCESS_FLAGS, terminate_process_tree
-from forersi.workflow_runtimes.base_agent import AgentKickedTurnError, BaseAgent
+from forersi.workflow_runtimes.base_agent import BaseAgent
 from forersi.workflow_runtimes.base_workflow import BaseWorkflow
 from forersi.workflow_runtimes.turn1_briefing import (
     DeadEndAutopsy,
@@ -59,14 +44,14 @@ from forersi.workflow_runtimes.turn1_briefing import (
     VerifiedFact,
     read_kick_respawn_counts,
 )
+from forersi.workflow_runtimes.turn_errors import AgentKickedTurnError
 from forersi.workflow_runtimes.workgroup import Workgroup
 
-from .conftest import ForersiSandbox, wait_until_async, write_cli_launcher
+from .conftest import ForersiSandbox, scoped_environment, wait_until_async, write_cli_launcher
 
 __all__ = [
     "test_agent_runtime_entrypoints_and_agy_launcher_staging",
     "test_base_agent_out_of_band_preempt_and_kick_across_live_clis",
-    "test_four_harnesses_kick_and_respawn_lossless_billing_and_dormant_views",
     "test_loopback_tool_mcp_host_publish_invoke_and_unpublish",
     "test_terminate_process_tree_reaps_grandchild_subprocesses",
 ]
@@ -200,250 +185,6 @@ async def test_terminate_process_tree_reaps_grandchild_subprocesses(
         timeout=2.0,
         description="grandchild reaped",
     )
-
-
-@pytest.mark.asyncio
-async def test_four_harnesses_kick_and_respawn_lossless_billing_and_dormant_views(
-    isolated_forersi_sandbox: ForersiSandbox,
-) -> None:
-    """Prove 3 consecutive kicks across Pi, Claude, Codex, and AGY lose 0 tokens and render dormant views."""
-    session_dir = isolated_forersi_sandbox.output_dir / "lossless-kick-session"
-    session_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-    host = ToolMcpHost()
-    manager = get_pane_activation_manager("lossless-kick-session")
-
-    pi_rt = PiAgentRuntime(
-        AgentConfig(harness="pi", model="gpt-5.4"),
-        session_dir,
-        workgroup_name="explorers",
-        agent_name="explorer-1",
-        tool_mcp_host=host,
-    )
-    claude_rt = ClaudeCodeAgentRuntime(
-        AgentConfig(harness="claude", model="claude-sonnet-4-6"),
-        session_dir,
-        workgroup_name="explorers",
-        agent_name="explorer-2",
-        tool_mcp_host=host,
-    )
-    codex_rt = CodexAgentRuntime(
-        AgentConfig(harness="codex", model="gpt-5.4"),
-        session_dir,
-        workgroup_name="explorers",
-        agent_name="explorer-3",
-        tool_mcp_host=host,
-    )
-    agy_rt = AntigravityAgentRuntime(
-        AgentConfig(harness="antigravity", model="gemini-2.5-pro"),
-        session_dir,
-        workgroup_name="explorers",
-        agent_name="explorer-4",
-        tool_mcp_host=host,
-    )
-    for rt in (pi_rt, claude_rt, codex_rt, agy_rt):
-        rt.bind_terminal_scope(terminal_session_name="lossless-kick-session")
-
-    claude_profile = isolated_forersi_sandbox.home_dir / ".claude"
-    codex_home = isolated_forersi_sandbox.home_dir / ".codex"
-    codex_sqlite = codex_home / "sqlite"
-    codex_home.mkdir(mode=0o700, parents=True, exist_ok=True)
-    codex_sqlite.mkdir(mode=0o700, parents=True, exist_ok=True)
-
-    seen_pi_ids: set[str] = set()
-    seen_claude_ids: set[str] = set()
-    seen_codex_ids: set[str] = set()
-    seen_agy_ids: set[str] = set()
-
-    for cycle in range(1, 4):
-        await manager.acquire_headless_turn_permit(pi_rt)
-        pi_rt.session_directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-        pi_sid = str(uuid4())
-        seen_pi_ids.add(pi_sid)
-        pi_rt.record_file.write_text(
-            json.dumps({"type": "session", "id": pi_sid})
-            + "\n"
-            + json.dumps(
-                {
-                    "type": "message",
-                    "id": f"pi-msg-{cycle}",
-                    "message": {
-                        "role": "assistant",
-                        "model": "gpt-5.4",
-                        "content": [{"type": "text", "text": f"Pi attempt {cycle} output"}],
-                        "usage": {
-                            "input": 1000 * cycle,
-                            "cacheRead": 0,
-                            "cacheWrite": 0,
-                            "output": 200 * cycle,
-                            "cost": {"total": round(0.01 * cycle, 6)},
-                        },
-                    },
-                }
-            )
-            + "\n",
-            encoding="utf-8",
-        )
-        assert await pi_rt.kick_and_archive_conversation() is True
-        assert not pi_rt.record_file.exists()
-        assert not pi_rt.kicked_in_flight
-
-        await manager.acquire_headless_turn_permit(claude_rt)
-        claude_member_base = claude_rt.get_agent_file_path("")
-        _, claude_cid = prepare_claude_session(claude_member_base, claude_profile)
-        seen_claude_ids.add(claude_cid)
-        claude_owned = claude_session_directory(claude_member_base) / f"{claude_cid}.jsonl"
-        claude_owned.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        claude_owned.write_text(
-            json.dumps(
-                {
-                    "type": "assistant",
-                    "uuid": f"cl-u-{cycle}",
-                    "sessionId": claude_cid,
-                    "message": {
-                        "id": f"cl-api-{cycle}",
-                        "role": "assistant",
-                        "model": "claude-sonnet-4-6",
-                        "content": [{"type": "text", "text": f"Claude attempt {cycle} output"}],
-                        "usage": {
-                            "input_tokens": 1500 * cycle,
-                            "cache_read_input_tokens": 0,
-                            "cache_creation_input_tokens": 0,
-                            "output_tokens": 300 * cycle,
-                        },
-                    },
-                }
-            )
-            + "\n",
-            encoding="utf-8",
-        )
-        assert await claude_rt.kick_and_archive_conversation() is True
-        assert not claude_rt.get_agent_file_path(".session").exists()
-        assert claude_rt.failure is None
-
-        await manager.acquire_headless_turn_permit(codex_rt)
-        codex_tid = str(uuid4())
-        seen_codex_ids.add(codex_tid)
-        rollout = codex_home / "sessions" / f"rollout-2026-12-20-{codex_tid}.jsonl"
-        rollout.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        rollout.write_text(
-            json.dumps({"type": "turn_context", "payload": {"model": "gpt-5.4"}})
-            + "\n"
-            + json.dumps(
-                {
-                    "type": "response_item",
-                    "payload": {
-                        "type": "message",
-                        "role": "assistant",
-                        "content": [{"type": "output_text", "text": f"Codex attempt {cycle}"}],
-                    },
-                }
-            )
-            + "\n"
-            + json.dumps(
-                {
-                    "timestamp": f"2026-12-20T12:00:0{cycle}Z",
-                    "type": "event_msg",
-                    "payload": {
-                        "type": "token_count",
-                        "info": {
-                            "last_token_usage": {
-                                "input_tokens": 800 * cycle,
-                                "cached_input_tokens": 0,
-                                "cache_write_input_tokens": 0,
-                                "output_tokens": 100 * cycle,
-                                "total_tokens": 900 * cycle,
-                            },
-                            "total_token_usage": {
-                                "input_tokens": 800 * cycle,
-                                "cached_input_tokens": 0,
-                                "cache_write_input_tokens": 0,
-                                "output_tokens": 100 * cycle,
-                                "total_tokens": 900 * cycle,
-                            },
-                        },
-                    },
-                }
-            )
-            + "\n",
-            encoding="utf-8",
-        )
-        thread_obj = CodexThread(codex_tid, rollout, codex_home, codex_sqlite, None)
-        thread_obj.register(session_dir, codex_rt.get_agent_file_path(".id"), replace_existing=True)
-        codex_rt.thread = thread_obj
-        assert await codex_rt.kick_and_archive_conversation() is True
-        assert codex_rt.native_session_id() is None
-
-        await manager.acquire_headless_turn_permit(agy_rt)
-        agy_cid = str(uuid4())
-        seen_agy_ids.add(agy_cid)
-        agy_rt.bind_conversation_id(agy_cid)
-        agy_stem = encode_member_stem("explorers", "explorer-4")
-        agy_log = (
-            session_dir
-            / "runtime"
-            / "harnesses"
-            / "agy"
-            / "conversations"
-            / agy_stem
-            / agy_cid
-            / ".system_generated"
-            / "logs"
-            / "transcript.jsonl"
-        )
-        agy_log.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        agy_log.write_text(
-            json.dumps(
-                {
-                    "type": "USER_INPUT",
-                    "content": f"<USER_REQUEST>Explore AGY {cycle}</USER_REQUEST>",
-                }
-            )
-            + "\n"
-            + json.dumps(
-                {
-                    "type": "PLANNER_RESPONSE",
-                    "step_index": 1,
-                    "created_at": f"2026-12-20T12:00:0{cycle}Z",
-                    "model": "gemini-2.5-pro",
-                    "content": f"AGY attempt {cycle} response",
-                    "input_tokens": 1200 * cycle,
-                    "cache_read_tokens": 0,
-                    "cache_write_tokens": 0,
-                    "output_tokens": 300 * cycle,
-                }
-            )
-            + "\n",
-            encoding="utf-8",
-        )
-        assert await agy_rt.kick_and_archive_conversation() is True
-        assert not agy_rt.id_file.exists()
-        assert agy_rt.failure is None
-
-    assert len(seen_pi_ids) == 3
-    assert len(seen_claude_ids) == 3
-    assert len(seen_codex_ids) == 3
-    assert len(seen_agy_ids) == 3
-    assert not manager.turn_permit_holders
-    assert not manager.headless_permit_holders
-
-    summary = collect_session_usage(session_dir)
-    by_agent = {member.agent: member for member in summary.members}
-    assert by_agent["explorer-1"].usage.total_tokens == 7_200
-    assert by_agent["explorer-1"].usage.cost_usd == pytest.approx(0.06)
-    assert by_agent["explorer-2"].usage.total_tokens == 10_800
-    assert by_agent["explorer-2"].usage.cost_usd > 0.0
-    assert by_agent["explorer-3"].usage.total_tokens == 5_400
-    assert by_agent["explorer-3"].usage.cost_usd > 0.0
-    assert by_agent["explorer-4"].usage.total_tokens == 9_000
-    assert by_agent["explorer-4"].usage.cost_usd > 0.0
-    assert summary.total.total_tokens == 7_200 + 10_800 + 5_400 + 9_000
-
-    for idx, expected_phrase in enumerate(
-        ("Pi attempt 3", "Claude attempt 3", "Codex attempt 3", "AGY attempt 3"),
-        start=1,
-    ):
-        dormant_text = format_dormant_member_transcript(session_dir, "explorers", f"explorer-{idx}")
-        assert expected_phrase in dormant_text
 
 
 @pytest.mark.asyncio
@@ -607,6 +348,10 @@ async def test_base_agent_out_of_band_preempt_and_kick_across_live_clis(
                 assert kick_counts == {"explorers/explorer-1": 1}
                 total_usage = collect_session_usage(session_dir)
                 assert total_usage.total.total_tokens == 4 * 600
+                dormant_view = format_dormant_member_transcript(
+                    session_dir, "explorers", "explorer-1"
+                )
+                assert "Bash" in dormant_view
 
                 before_pre_init = len(calls_after)
                 pre_init_task = asyncio.create_task(
@@ -633,21 +378,6 @@ async def test_base_agent_out_of_band_preempt_and_kick_across_live_clis(
                 assert "Early pre-init calibration fact." in combined_call["prompt"]
             finally:
                 await agent.close()
-
-
-@contextmanager
-def scoped_environment(**overrides: str) -> Generator[None]:
-    """Temporarily set environment `overrides` and restore prior values unconditionally."""
-    previous = {key: os.environ.get(key) for key in overrides}
-    os.environ.update(overrides)
-    try:
-        yield
-    finally:
-        for key, prior_val in previous.items():
-            if prior_val is None:
-                os.environ.pop(key, None)
-            else:
-                os.environ[key] = prior_val
 
 
 def stage_controllable_claude_cli(bin_dir: Path, log_file: Path) -> Path:

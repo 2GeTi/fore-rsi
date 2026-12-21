@@ -17,19 +17,14 @@ from loguru import logger
 
 from forersi.config import WorkflowConfig
 from forersi.reporting import BASELINE_ID
-from forersi.reporting.frontier_brief import rank_mature_frontier_nodes
+from forersi.reporting.frontier_lineage import rank_mature_frontier_nodes
 from forersi.utils.paths import write_private_text
 from forersi.utils.prompt_renderer import merge_prompts
 from forersi.utils.research_fetch import (
     extract_session_untested_leads,
     probe_network_reachability,
 )
-from forersi.workflow_runtimes.base_agent import (
-    AgentKickedTurnError,
-    AgentQuotaExhaustedError,
-    AgentState,
-    AgentTransientTurnError,
-)
+from forersi.workflow_runtimes.base_agent import AgentState
 from forersi.workflow_runtimes.experiment_report import (
     EXPERIMENT_REPORT_MARKDOWN_FILENAME,
 )
@@ -52,6 +47,11 @@ from forersi.workflow_runtimes.turn1_briefing import (
     KickDirective,
     Turn1Briefing,
     VerifiedFact,
+)
+from forersi.workflow_runtimes.turn_errors import (
+    AgentKickedTurnError,
+    AgentQuotaExhaustedError,
+    AgentTransientTurnError,
 )
 from forersi.workflow_runtimes.working_register import append_working_register_reminder
 from forersi.workflow_runtimes.workspace_patches import archive_retired_workspace

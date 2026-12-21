@@ -43,6 +43,95 @@ DIRECT_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 TOKEN_ID_RE = re.compile(r"token_id:(\d+)")
 
 
+class BettingConfidenceSequence:
+    """Time-uniform `(1 - alpha)` confidence sequence for bounded observations in `[0, 1]`.
+
+    Uses Ville's inequality over without-replacement / finite-horizon predictable Laplace-Kelly
+    betting martingales (Waudby-Smith & Ramdas, 2020) with `math.nextafter(..., 0.0)` conservative
+    downward ULP rounding so continuous peeking never inflates Type-I error above `alpha`.
+    """
+
+    def __init__(self, horizon: int, alpha: float = 0.05) -> None:
+        if horizon < 1 or not (0.0 < alpha < 1.0):
+            raise ValueError("Require horizon >= 1 and alpha in (0, 1)")
+        self.horizon = int(horizon)
+        self.alpha = float(alpha)
+        self.values: list[float] = []
+        self.total = 0.0
+        self.lower = 0.0
+        self.upper = 1.0
+
+    def append(self, observation: float) -> tuple[float, float]:
+        """Append one `[0, 1]` observation and return the updated `(lower, upper)` bounds."""
+        if not math.isfinite(observation) or not (0.0 <= observation <= 1.0):
+            raise ValueError(f"Observation {observation!r} must lie in [0, 1]")
+        if len(self.values) >= self.horizon:
+            raise ValueError("Exceeded configured horizon")
+        self.values.append(float(observation))
+        self.total += float(observation)
+        return self.interval()
+
+    def interval(self) -> tuple[float, float]:
+        """Compute current outer `(lower, upper)` bounds covering the true population mean."""
+        count = len(self.values)
+        lo = max(self.lower, self.total / self.horizon)
+        hi = min(self.upper, (self.total + self.horizon - count) / self.horizon)
+        if count == 0 or count == self.horizon:
+            self.lower, self.upper = lo, hi
+            return lo, hi
+
+        left, right = lo, hi
+        for _ in range(36):
+            mid = 0.5 * (left + right)
+            if self.wealth_exceeds_threshold(mid, positive_side=True):
+                left = mid
+            else:
+                right = mid
+        lo = left
+
+        left, right = lo, hi
+        for _ in range(36):
+            mid = 0.5 * (left + right)
+            if self.wealth_exceeds_threshold(mid, positive_side=False):
+                right = mid
+            else:
+                left = mid
+        hi = right
+
+        self.lower, self.upper = lo, hi
+        return lo, hi
+
+    def wealth_exceeds_threshold(self, null_mean: float, *, positive_side: bool) -> bool:
+        """Return True if the predictable Laplace-Kelly martingale rejects `null_mean` at `2 / alpha`."""
+        past_sum = 0.0
+        threshold = 2.0 / self.alpha
+        wealth = 1.0
+        for idx, obs in enumerate(self.values):
+            remaining = self.horizon - idx
+            cond_mean = (self.horizon * null_mean - past_sum) / remaining
+            if cond_mean < 0.0 or cond_mean > 1.0:
+                return True
+            denom = cond_mean if positive_side else (1.0 - cond_mean)
+            bern_var = cond_mean * (1.0 - cond_mean)
+            if denom <= 1e-12 or bern_var <= 1e-12:
+                bet = 0.0
+            else:
+                # Predictable Laplace-smoothed Kelly bet (Waudby-Smith & Ramdas, 2020 Sec. 3.1).
+                hat_mu = (0.5 + past_sum) / (idx + 1)
+                edge = (hat_mu - cond_mean) if positive_side else (cond_mean - hat_mu)
+                raw_kelly = (edge / bern_var) if edge > 0.0 else 0.0
+                bet = max(0.0, min(0.90 / denom, raw_kelly))
+            diff = (obs - cond_mean) if positive_side else (cond_mean - obs)
+            factor = 1.0 + bet * diff
+            if factor <= 0.0:
+                return False
+            wealth = math.nextafter(wealth * factor, 0.0)
+            if wealth > threshold:
+                return True
+            past_sum += obs
+        return wealth > threshold
+
+
 # ------------------------------------------------------------------
 # 1. Two-Stage HTTP Lossless Numerical Gate (`calibrate` / `verify`)
 # ------------------------------------------------------------------
@@ -268,95 +357,6 @@ def verify_candidate_fidelity(
 # ------------------------------------------------------------------
 
 
-class BettingConfidenceSequence:
-    """Time-uniform `(1 - alpha)` confidence sequence for bounded observations in `[0, 1]`.
-
-    Uses Ville's inequality over without-replacement / finite-horizon predictable Laplace-Kelly
-    betting martingales (Waudby-Smith & Ramdas, 2020) with `math.nextafter(..., 0.0)` conservative
-    downward ULP rounding so continuous peeking never inflates Type-I error above `alpha`.
-    """
-
-    def __init__(self, horizon: int, alpha: float = 0.05) -> None:
-        if horizon < 1 or not (0.0 < alpha < 1.0):
-            raise ValueError("Require horizon >= 1 and alpha in (0, 1)")
-        self.horizon = int(horizon)
-        self.alpha = float(alpha)
-        self.values: list[float] = []
-        self.total = 0.0
-        self.lower = 0.0
-        self.upper = 1.0
-
-    def append(self, observation: float) -> tuple[float, float]:
-        """Append one `[0, 1]` observation and return the updated `(lower, upper)` bounds."""
-        if not math.isfinite(observation) or not (0.0 <= observation <= 1.0):
-            raise ValueError(f"Observation {observation!r} must lie in [0, 1]")
-        if len(self.values) >= self.horizon:
-            raise ValueError("Exceeded configured horizon")
-        self.values.append(float(observation))
-        self.total += float(observation)
-        return self.interval()
-
-    def interval(self) -> tuple[float, float]:
-        """Compute current outer `(lower, upper)` bounds covering the true population mean."""
-        count = len(self.values)
-        lo = max(self.lower, self.total / self.horizon)
-        hi = min(self.upper, (self.total + self.horizon - count) / self.horizon)
-        if count == 0 or count == self.horizon:
-            self.lower, self.upper = lo, hi
-            return lo, hi
-
-        left, right = lo, hi
-        for _ in range(36):
-            mid = 0.5 * (left + right)
-            if self.wealth_exceeds_threshold(mid, positive_side=True):
-                left = mid
-            else:
-                right = mid
-        lo = left
-
-        left, right = lo, hi
-        for _ in range(36):
-            mid = 0.5 * (left + right)
-            if self.wealth_exceeds_threshold(mid, positive_side=False):
-                right = mid
-            else:
-                left = mid
-        hi = right
-
-        self.lower, self.upper = lo, hi
-        return lo, hi
-
-    def wealth_exceeds_threshold(self, null_mean: float, *, positive_side: bool) -> bool:
-        """Return True if the predictable Laplace-Kelly martingale rejects `null_mean` at `2 / alpha`."""
-        past_sum = 0.0
-        threshold = 2.0 / self.alpha
-        wealth = 1.0
-        for idx, obs in enumerate(self.values):
-            remaining = self.horizon - idx
-            cond_mean = (self.horizon * null_mean - past_sum) / remaining
-            if cond_mean < 0.0 or cond_mean > 1.0:
-                return True
-            denom = cond_mean if positive_side else (1.0 - cond_mean)
-            bern_var = cond_mean * (1.0 - cond_mean)
-            if denom <= 1e-12 or bern_var <= 1e-12:
-                bet = 0.0
-            else:
-                # Predictable Laplace-smoothed Kelly bet (Waudby-Smith & Ramdas, 2020 Sec. 3.1).
-                hat_mu = (0.5 + past_sum) / (idx + 1)
-                edge = (hat_mu - cond_mean) if positive_side else (cond_mean - hat_mu)
-                raw_kelly = (edge / bern_var) if edge > 0.0 else 0.0
-                bet = max(0.0, min(0.90 / denom, raw_kelly))
-            diff = (obs - cond_mean) if positive_side else (cond_mean - obs)
-            factor = 1.0 + bet * diff
-            if factor <= 0.0:
-                return False
-            wealth = math.nextafter(wealth * factor, 0.0)
-            if wealth > threshold:
-                return True
-            past_sum += obs
-        return wealth > threshold
-
-
 def evaluate_paired_stream(
     candidate_samples: list[float],
     reference_samples: list[float],
@@ -413,6 +413,83 @@ def evaluate_paired_stream(
         "ci_u": [round(lo, 5), round(hi, 5)],
         "ci_gain_ratio": [lo_ratio, hi_ratio],
     }
+
+
+def main(argv: list[str] | None = None) -> int:
+    """CLI entry point for `calibrate`, `verify`, and `check-stream`."""
+    parser = argparse.ArgumentParser(
+        description="Fast Inference Lossless & Sequential Early-Stop Gates"
+    )
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_cal = sub.add_parser("calibrate", help="Lock #0 golden reference & concurrency noise floor")
+    p_cal.add_argument("--engine", choices=("sglang", "vllm"), required=True)
+    p_cal.add_argument("--url", required=True)
+    p_cal.add_argument("--out", type=Path, required=True)
+    p_cal.add_argument("--model-path", type=Path)
+    p_cal.add_argument("--model-name", default="")
+    p_cal.add_argument("--prompt-lengths", default="128,1024,4096")
+    p_cal.add_argument("--gen-tokens", type=int, default=48)
+    p_cal.add_argument("--calibration-batch", type=int, default=8)
+
+    p_ver = sub.add_parser("verify", help="Verify candidate server against golden reference in ~2s")
+    p_ver.add_argument("--engine", choices=("sglang", "vllm"), required=True)
+    p_ver.add_argument("--url", required=True)
+    p_ver.add_argument("--golden", type=Path, required=True)
+    p_ver.add_argument("--mode", choices=("exact", "kernel"), default="kernel")
+    p_ver.add_argument("--model-name", default="")
+
+    p_cs = sub.add_parser(
+        "check-stream", help="Run anytime-valid early-stop check on paired block metrics"
+    )
+    p_cs.add_argument("--candidate", required=True, help="Comma-separated candidate block values")
+    p_cs.add_argument("--reference", required=True, help="Comma-separated reference block values")
+    p_cs.add_argument("--horizon", type=int, default=12, help="Total planned blocks in full window")
+    p_cs.add_argument("--lower-is-better", action="store_true")
+    p_cs.add_argument("--min-gain-ratio", type=float, default=1.0)
+    p_cs.add_argument("--min-steps", type=int, default=4)
+    p_cs.add_argument("--alpha", type=float, default=0.05)
+
+    args = parser.parse_args(argv)
+    if args.cmd == "calibrate":
+        lengths = tuple(int(x.strip()) for x in args.prompt_lengths.split(",") if x.strip())
+        res = calibrate_golden_reference(
+            engine=args.engine,
+            base_url=args.url,
+            out_path=args.out.resolve(),
+            model_path=args.model_path.resolve() if args.model_path else None,
+            model_name=args.model_name,
+            prompt_lengths=lengths,
+            gen_tokens=args.gen_tokens,
+            calibration_batch=args.calibration_batch,
+        )
+        print(json.dumps(res, indent=2))
+        return 0
+
+    if args.cmd == "verify":
+        res = verify_candidate_fidelity(
+            engine=args.engine,
+            base_url=args.url,
+            golden_path=args.golden.resolve(),
+            mode=args.mode,
+            model_name=args.model_name,
+        )
+        print(json.dumps(res, indent=2))
+        return 0 if res.get("ok") else 1
+
+    cand_vals = [float(x) for x in args.candidate.split(",") if x.strip()]
+    ref_vals = [float(x) for x in args.reference.split(",") if x.strip()]
+    res = evaluate_paired_stream(
+        cand_vals,
+        ref_vals,
+        horizon=args.horizon,
+        higher_is_better=not args.lower_is_better,
+        min_gain_ratio=args.min_gain_ratio,
+        min_steps_before_stop=args.min_steps,
+        alpha=args.alpha,
+    )
+    print(json.dumps(res, indent=2))
+    return 2 if res["verdict"] == "ABORT_LOSER" else 0
 
 
 # ------------------------------------------------------------------
@@ -604,88 +681,6 @@ def percentile_sorted(sorted_vals: list[float], q: float) -> float:
     hi = min(len(sorted_vals) - 1, lo + 1)
     frac = pos - lo
     return sorted_vals[lo] * (1.0 - frac) + sorted_vals[hi] * frac
-
-
-# ------------------------------------------------------------------
-# CLI Entry Point
-# ------------------------------------------------------------------
-
-
-def main(argv: list[str] | None = None) -> int:
-    """CLI entry point for `calibrate`, `verify`, and `check-stream`."""
-    parser = argparse.ArgumentParser(
-        description="Fast Inference Lossless & Sequential Early-Stop Gates"
-    )
-    sub = parser.add_subparsers(dest="cmd", required=True)
-
-    p_cal = sub.add_parser("calibrate", help="Lock #0 golden reference & concurrency noise floor")
-    p_cal.add_argument("--engine", choices=("sglang", "vllm"), required=True)
-    p_cal.add_argument("--url", required=True)
-    p_cal.add_argument("--out", type=Path, required=True)
-    p_cal.add_argument("--model-path", type=Path)
-    p_cal.add_argument("--model-name", default="")
-    p_cal.add_argument("--prompt-lengths", default="128,1024,4096")
-    p_cal.add_argument("--gen-tokens", type=int, default=48)
-    p_cal.add_argument("--calibration-batch", type=int, default=8)
-
-    p_ver = sub.add_parser("verify", help="Verify candidate server against golden reference in ~2s")
-    p_ver.add_argument("--engine", choices=("sglang", "vllm"), required=True)
-    p_ver.add_argument("--url", required=True)
-    p_ver.add_argument("--golden", type=Path, required=True)
-    p_ver.add_argument("--mode", choices=("exact", "kernel"), default="kernel")
-    p_ver.add_argument("--model-name", default="")
-
-    p_cs = sub.add_parser(
-        "check-stream", help="Run anytime-valid early-stop check on paired block metrics"
-    )
-    p_cs.add_argument("--candidate", required=True, help="Comma-separated candidate block values")
-    p_cs.add_argument("--reference", required=True, help="Comma-separated reference block values")
-    p_cs.add_argument("--horizon", type=int, default=12, help="Total planned blocks in full window")
-    p_cs.add_argument("--lower-is-better", action="store_true")
-    p_cs.add_argument("--min-gain-ratio", type=float, default=1.0)
-    p_cs.add_argument("--min-steps", type=int, default=4)
-    p_cs.add_argument("--alpha", type=float, default=0.05)
-
-    args = parser.parse_args(argv)
-    if args.cmd == "calibrate":
-        lengths = tuple(int(x.strip()) for x in args.prompt_lengths.split(",") if x.strip())
-        res = calibrate_golden_reference(
-            engine=args.engine,
-            base_url=args.url,
-            out_path=args.out.resolve(),
-            model_path=args.model_path.resolve() if args.model_path else None,
-            model_name=args.model_name,
-            prompt_lengths=lengths,
-            gen_tokens=args.gen_tokens,
-            calibration_batch=args.calibration_batch,
-        )
-        print(json.dumps(res, indent=2))
-        return 0
-
-    if args.cmd == "verify":
-        res = verify_candidate_fidelity(
-            engine=args.engine,
-            base_url=args.url,
-            golden_path=args.golden.resolve(),
-            mode=args.mode,
-            model_name=args.model_name,
-        )
-        print(json.dumps(res, indent=2))
-        return 0 if res.get("ok") else 1
-
-    cand_vals = [float(x) for x in args.candidate.split(",") if x.strip()]
-    ref_vals = [float(x) for x in args.reference.split(",") if x.strip()]
-    res = evaluate_paired_stream(
-        cand_vals,
-        ref_vals,
-        horizon=args.horizon,
-        higher_is_better=not args.lower_is_better,
-        min_gain_ratio=args.min_gain_ratio,
-        min_steps_before_stop=args.min_steps,
-        alpha=args.alpha,
-    )
-    print(json.dumps(res, indent=2))
-    return 2 if res["verdict"] == "ABORT_LOSER" else 0
 
 
 if __name__ == "__main__":

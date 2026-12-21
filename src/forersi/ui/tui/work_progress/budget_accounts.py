@@ -91,17 +91,69 @@ class HarnessAccountStatus:
     signed_in: bool
 
 
-def mask_email_short(email: str) -> str:
-    """Format account email without hiding distinguishing prefixes (`<= 34` chars shown in full)."""
-    cleaned = email.strip()
-    if len(cleaned) <= 34:
-        return cleaned
-    if "@" not in cleaned:
-        return cleaned[:31] + "…"
-    local_part, domain_part = cleaned.split("@", 1)
-    keep_length = max(8, 33 - len(domain_part) - 2)
-    prefix = local_part[:keep_length] + "…" if len(local_part) > keep_length else local_part
-    return f"{prefix}@{domain_part}"
+class SavedProfileButton(Button):
+    """One-click profile switch pill keeping `SavedAccountProfile` separate from widget IDs."""
+
+    def __init__(self, profile: SavedAccountProfile, *, is_zh: bool = False) -> None:
+        suffix = ""
+        if profile.exhausted_models:
+            now = time.time()
+            future = [
+                reset for _, reset in profile.exhausted_models if reset is not None and reset > now
+            ]
+            suffix = (
+                f" · {format_compact_eta_seconds(max(future) - now)}"
+                if future
+                else (" · 耗尽" if is_zh else " · quota out")
+            )
+        label = bracket_button_label(f"⇄ {mask_email_short(profile.label)}{suffix}")
+        super().__init__(label, classes="quick-btn")
+        self.column_width = label.cell_len + 3
+        self.profile = profile
+
+
+class SavedProfileDeleteButton(Button):
+    """Compact `[×]` delete button for removing an isolated non-default profile directory."""
+
+    def __init__(self, profile: SavedAccountProfile) -> None:
+        super().__init__(Text("[×]"), classes="step-btn")
+        self.profile = profile
+
+
+class SavedProfileRow(Horizontal):
+    """Display inactive selectable account profiles (`default` + isolated profiles) for one harness."""
+
+    def __init__(self, harness: str, *, is_zh: bool) -> None:
+        super().__init__(id=f"profiles-{harness}", classes="profile-row")
+        self.harness = harness
+        self.is_zh = is_zh
+        self.profiles = list_account_profiles(harness)
+
+    def compose(self) -> ComposeResult:
+        """Render up to six alternative accounts, wrapping cleanly on narrow terminals."""
+        inactive = [profile for profile in self.profiles if not profile.is_active]
+        self.display = bool(inactive)
+        if not inactive:
+            return
+        yield Static(
+            Text("备选账号：" if self.is_zh else "Accounts:", style="dim"),
+            classes="account-provider",
+        )
+        switch_buttons = [SavedProfileButton(profile, is_zh=self.is_zh) for profile in inactive[:6]]
+        width = max(26, max(button.column_width + 5 for button in switch_buttons))
+        with ItemGrid(min_column_width=width):
+            for profile, switch_button in zip(inactive[:6], switch_buttons, strict=True):
+                with Horizontal(classes="profile-chip"):
+                    yield switch_button
+                    if profile.profile_id != "default":
+                        yield SavedProfileDeleteButton(profile)
+
+    async def reload_profiles(self) -> None:
+        """Recompose only when the harness's profile list or active selection changes."""
+        profiles = await asyncio.to_thread(list_account_profiles, self.harness)
+        if profiles != self.profiles:
+            self.profiles = profiles
+            await self.recompose()
 
 
 def bracket_button_label(raw_label: str) -> Text:
@@ -270,82 +322,6 @@ def probe_harness_account_status(
     )
 
 
-class SavedProfileButton(Button):
-    """One-click profile switch pill keeping `SavedAccountProfile` separate from widget IDs."""
-
-    def __init__(self, profile: SavedAccountProfile, *, is_zh: bool = False) -> None:
-        suffix = ""
-        if profile.exhausted_models:
-            now = time.time()
-            future = [
-                reset for _, reset in profile.exhausted_models if reset is not None and reset > now
-            ]
-            suffix = (
-                f" · {format_compact_eta_seconds(max(future) - now)}"
-                if future
-                else (" · 耗尽" if is_zh else " · quota out")
-            )
-        label = bracket_button_label(f"⇄ {mask_email_short(profile.label)}{suffix}")
-        super().__init__(label, classes="quick-btn")
-        self.column_width = label.cell_len + 3
-        self.profile = profile
-
-
-class SavedProfileDeleteButton(Button):
-    """Compact `[×]` delete button for removing an isolated non-default profile directory."""
-
-    def __init__(self, profile: SavedAccountProfile) -> None:
-        super().__init__(Text("[×]"), classes="step-btn")
-        self.profile = profile
-
-
-class SavedProfileRow(Horizontal):
-    """Display inactive selectable account profiles (`default` + isolated profiles) for one harness."""
-
-    def __init__(self, harness: str, *, is_zh: bool) -> None:
-        super().__init__(id=f"profiles-{harness}", classes="profile-row")
-        self.harness = harness
-        self.is_zh = is_zh
-        self.profiles = list_account_profiles(harness)
-
-    def compose(self) -> ComposeResult:
-        """Render up to six alternative accounts, wrapping cleanly on narrow terminals."""
-        inactive = [profile for profile in self.profiles if not profile.is_active]
-        self.display = bool(inactive)
-        if not inactive:
-            return
-        yield Static(
-            Text("备选账号：" if self.is_zh else "Accounts:", style="dim"),
-            classes="account-provider",
-        )
-        switch_buttons = [SavedProfileButton(profile, is_zh=self.is_zh) for profile in inactive[:6]]
-        width = max(26, max(button.column_width + 5 for button in switch_buttons))
-        with ItemGrid(min_column_width=width):
-            for profile, switch_button in zip(inactive[:6], switch_buttons, strict=True):
-                with Horizontal(classes="profile-chip"):
-                    yield switch_button
-                    if profile.profile_id != "default":
-                        yield SavedProfileDeleteButton(profile)
-
-    async def reload_profiles(self) -> None:
-        """Recompose only when the harness's profile list or active selection changes."""
-        profiles = await asyncio.to_thread(list_account_profiles, self.harness)
-        if profiles != self.profiles:
-            self.profiles = profiles
-            await self.recompose()
-
-
-async def dispatch_pane_action(
-    term_session: str, action: Literal["focus", "close"], pane_id: str
-) -> None:
-    """Invoke `pane.<action>` via Unix socket RPC with CLI fallback."""
-    if not pane_id:
-        return
-    with suppress(OSError, subprocess.CalledProcessError):
-        if await call_terminal_rpc(term_session, f"pane.{action}", {"pane_id": pane_id}) is None:
-            await run_terminal(["pane", action, pane_id], term_session, capture_output=True)
-
-
 async def open_harness_login_pane(
     harness_key: str,
     *,
@@ -482,6 +458,30 @@ async def run_login_flow(
                 await dispatch_pane_action(term_session, "focus", progress_id)
                 await dispatch_pane_action(term_session, "close", login_id)
     return return_code
+
+
+def mask_email_short(email: str) -> str:
+    """Format account email without hiding distinguishing prefixes (`<= 34` chars shown in full)."""
+    cleaned = email.strip()
+    if len(cleaned) <= 34:
+        return cleaned
+    if "@" not in cleaned:
+        return cleaned[:31] + "…"
+    local_part, domain_part = cleaned.split("@", 1)
+    keep_length = max(8, 33 - len(domain_part) - 2)
+    prefix = local_part[:keep_length] + "…" if len(local_part) > keep_length else local_part
+    return f"{prefix}@{domain_part}"
+
+
+async def dispatch_pane_action(
+    term_session: str, action: Literal["focus", "close"], pane_id: str
+) -> None:
+    """Invoke `pane.<action>` via Unix socket RPC with CLI fallback."""
+    if not pane_id:
+        return
+    with suppress(OSError, subprocess.CalledProcessError):
+        if await call_terminal_rpc(term_session, f"pane.{action}", {"pane_id": pane_id}) is None:
+            await run_terminal(["pane", action, pane_id], term_session, capture_output=True)
 
 
 def main() -> int:

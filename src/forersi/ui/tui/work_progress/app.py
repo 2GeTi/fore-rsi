@@ -10,13 +10,10 @@ import os
 import sqlite3
 import subprocess
 import time
-from collections.abc import Mapping
 from contextlib import suppress
 from pathlib import Path
-from typing import ClassVar, Literal, cast
+from typing import ClassVar, Literal
 
-from loguru import logger
-from rich.style import Style
 from rich.text import Text
 from rich.theme import Theme
 from textual import events, on
@@ -28,11 +25,7 @@ from textual.dom import DOMNode
 from textual.screen import ModalScreen
 from textual.widgets import Button, Static, Tab, Tabs
 
-from forersi.agent_runtimes.usage import (
-    SessionUsageSummary,
-    format_token_count,
-    format_usd,
-)
+from forersi.agent_runtimes.usage import SessionUsageSummary
 from forersi.config import (
     UiLanguage,
     WorkflowConfig,
@@ -45,29 +38,16 @@ from forersi.reporting import (
     Observation,
 )
 from forersi.ui.tui.tui_runner import inside_forersi_pane
-from forersi.utils.paths import write_private_text
-from forersi.utils.terminal import (
-    call_terminal_rpc,
-    report_terminal_metadata,
-    run_terminal,
-    terminal_session_snapshot,
-)
-from forersi.workflow_runtimes.base_workflow import BaseWorkflow
 from forersi.workflow_runtimes.exploration_pool import (
     ExplorationItem,
     ExplorationPool,
     SessionProgress,
-    format_seconds,
 )
 from forersi.workflow_runtimes.knowledge_base import KnowledgeEntry
-from forersi.workflow_runtimes.loader import load_workflow_class
 from forersi.workflow_runtimes.quota_recovery import (
     effective_quota_auto_resume_enabled,
-    is_quota_auto_resume_enabled,
-    quota_auto_resume_due_signature,
     read_saved_paused_at_epoch,
     set_quota_auto_resume_enabled,
-    spawn_detached_session_resume,
 )
 from forersi.workflow_runtimes.run_state import WorkflowState
 from forersi.workflow_runtimes.shared_docs import SharedDocEntry
@@ -79,14 +59,15 @@ from .agent_team_graph import (
     AgentMemberSnapshot,
     AgentTeamGraph,
     AgentTeamSnapshot,
-    CoordinatorRefreshModal,
 )
 from .brand_logo import EmptyBrandState
 from .budget_modal import BudgetHarnessModal, BudgetModalOutcome
 from .canvas_view import HORIZONTAL_WHEEL_CELLS, CanvasPanScrollView
 from .charts_view import ProgressChartsView, client_ssh_active, hide_charts_overlay
 from .detail_widgets import (
-    format_action_button,
+    WORK_PROGRESS_APP_CSS,
+    ProgressDivider,
+    ProgressPanels,
     install_forersi_ansi_themes,
     resolve_tui_theme_config,
     set_active_syntax_light_theme,
@@ -99,10 +80,7 @@ from .exploration_graph import (
 )
 from .i18n import (
     ACTIVE_STATUSES,
-    COLOR_AMBER,
     COLOR_BLUE,
-    COLOR_GREEN,
-    COLOR_LAVENDER,
     COLOR_SKY,
     STATUS_STYLES,
     DisplayStatus,
@@ -115,9 +93,7 @@ from .pause_recovery import (
     ACTIONABLE_PAUSE_KINDS,
     PauseAlertResolution,
     PauseAlertTarget,
-    build_pause_bar_spec,
     extend_paused_session_budget,
-    format_global_alert_metadata,
     resolve_pause_alert_targets,
     resolve_sidebar_budget_attention,
 )
@@ -126,13 +102,30 @@ from .scrollbar import install_thin_scrollbar
 from .session_snapshot import (
     SessionPollCache,
     SessionViewSnapshot,
-    load_off_view_budget_context,
+)
+from .sidebar_controls import (
+    SidebarControlTuple,
+    build_budget_settings_modal,
+    build_coordinator_refresh_modal,
+    consume_sidebar_request_file,
+    effective_session_auto_resume,
+    focus_team_member_pane,
+    publish_sidebar_resume_metadata,
+    query_terminal_viewer_active,
+    render_masthead_cost_badge,
+    render_masthead_session_status,
+    render_pause_action_bar,
+    resolve_inner_target_directory,
+    resume_child_session,
+    resume_root_session,
+    spawn_due_child_auto_resumes,
+    terminate_root_session,
+    write_coordinator_rotate_request,
 )
 from .subworkflow_sessions import (
     InnerSessionSummary,
     NodeInnerSession,
     file_stat_signature,
-    format_inner_session_catalog_token,
 )
 from .work_progress_runtime import (
     progress_runtime_stamp_path,
@@ -142,7 +135,6 @@ from .work_progress_runtime import (
 __all__ = [
     "MARKDOWN_CONSOLE_THEME",
     "WorkProgressApp",
-    "resolve_tui_theme_config",
 ]
 
 MAX_SELECTION_REFRESH_DEFER_SECONDS = 10.0
@@ -201,156 +193,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         Binding("L", "pan_graph_horizontal(40)", show=False),
     ]
 
-    CSS = """
-    Screen { background: $background; color: $text; }
-    Screen *:disabled, Screen *:disabled:can-focus {
-        opacity: 1 !important;
-        text-opacity: 1 !important;
-    }
-    Screen > .screen--selection { background: #dbeafe; color: #1e3a8a; }
-    Screen * {
-        scrollbar-size: 1 1;
-        scrollbar-background: $background;
-        scrollbar-background-hover: $background;
-        scrollbar-background-active: $background;
-        scrollbar-color: $text-muted;
-        scrollbar-color-hover: #2f6fed;
-        scrollbar-color-active: #2f6fed;
-        link-style: none;
-        link-background: transparent;
-        link-background-hover: transparent;
-        link-color-hover: #2f6fed;
-        link-style-hover: underline;
-    }
-    Tooltip, Tooltip:ansi, Toast, Toast:ansi {
-        background: $surface;
-        color: $text;
-        border: round #64748b;
-        padding: 0 1;
-    }
-    ToastRack, ToastRack:ansi {
-        background: transparent;
-    }
-    #masthead { height: 2; padding: 0 2; }
-    #graph-tabs { height: 2; width: auto; }
-    #graph-tabs > #tabs-scroll,
-    #graph-tabs #tabs-list-bar,
-    #graph-tabs #tabs-list { width: auto; min-width: 0; }
-    #graph-tabs Underline { width: 100%; }
-    #session-status { width: 1fr; height: 1; padding: 0 1; content-align: right top; text-wrap: nowrap; text-overflow: ellipsis; }
-    #session-cost { width: auto; height: 1; padding: 0 0 0 1; text-wrap: nowrap; }
-    #toggle-details,
-    #toggle-details:hover,
-    #toggle-details.-active,
-    #toggle-details:focus,
-    #graph-zoom > Button,
-    #graph-zoom > Button:hover,
-    #graph-zoom > Button:focus,
-    #graph-zoom > Button.-active {
-        height: 1;
-        min-height: 1;
-        border: none !important;
-        background: $surface !important;
-        tint: transparent;
-        text-style: bold !important;
-    }
-    #graph-zoom { width: auto; height: 1; padding: 0 1; }
-    #graph-zoom > Button { width: 5; min-width: 5; margin-left: 1; padding: 0; color: $text; }
-    #graph-zoom > #graph-zoom-reset { width: 8; min-width: 8; color: #2f6fed; }
-    #toggle-details { width: 5; min-width: 5; margin-right: 2; padding: 0; color: #2f6fed; }
-    #toggle-details:hover, #graph-zoom > Button:hover {
-        background: #2563eb !important;
-        color: #ffffff !important;
-    }
-    #graph-zoom > Button:disabled,
-    #graph-zoom > Button:disabled:hover,
-    #graph-zoom > Button:disabled:focus {
-        height: 1;
-        min-height: 1;
-        border: none !important;
-        background: $surface !important;
-        color: $text-disabled !important;
-        tint: transparent;
-        text-style: dim !important;
-    }
-    #pause-bar {
-        height: 1;
-        margin: 0 2 1 2;
-        padding: 0 1;
-        background: $surface;
-        color: $text;
-        align-vertical: middle;
-    }
-    #pause-bar-text {
-        width: 1fr;
-        min-width: 0;
-        height: 1;
-        color: $text;
-        content-align: left middle;
-        text-wrap: nowrap;
-        text-overflow: ellipsis;
-    }
-    #pause-bar > Button,
-    #pause-bar > Button:hover,
-    #pause-bar > Button:focus,
-    #pause-bar > Button.-active {
-        width: auto;
-        min-width: 0;
-        height: 1;
-        min-height: 1;
-        margin-left: 1;
-        padding: 0;
-        border: none !important;
-        tint: transparent;
-        text-style: bold !important;
-    }
-    #pause-btn-primary {
-        background: #2563eb !important;
-        color: #ffffff !important;
-        text-style: bold;
-    }
-    #pause-btn-primary:hover,
-    #pause-btn-primary:focus,
-    #pause-btn-primary.-active {
-        background: #1d4ed8 !important;
-        color: #ffffff !important;
-    }
-    .pause-secondary-btn {
-        background: $panel !important;
-        color: $text !important;
-        text-style: bold;
-    }
-    .pause-secondary-btn:hover,
-    .pause-secondary-btn:focus,
-    .pause-secondary-btn.-active {
-        background: #2563eb !important;
-        color: #ffffff !important;
-        text-style: bold;
-    }
-    #progress-panels { height: 1fr; }
-    #graphs { height: 1fr; padding: 0 2; overflow: hidden; }
-    #details { height: 1fr; }
-    #empty { height: 1fr; width: 1fr; content-align: left middle; color: $text-muted; }
-    #panel-divider { height: 1; }
-    #resize-handle { height: 1; width: 1fr; color: $text-muted; }
-    #resize-handle:hover, #resize-handle.-dragging { color: #2f6fed; }
-    #detail-bar { height: 2; padding: 0 2; }
-    #detail-tabs { height: 2; width: 1fr; }
-    #detail-switcher { height: 1fr; }
-    .detail-pane { height: 1fr; padding: 1 2; }
-    Tab { height: 1; padding: 0 1; background: $background; }
-    Tab:hover { color: #2f6fed; background: $background; }
-    Tab.-active, #detail-tabs:focus .-active, #graph-tabs:focus .-active {
-        color: #2f6fed;
-        background: $background;
-        text-style: bold;
-    }
-    #detail-tabs .underline--bar, #detail-tabs:focus .underline--bar,
-    #graph-tabs .underline--bar, #graph-tabs:focus .underline--bar {
-        color: #2f6fed;
-        background: $background;
-    }
-    """
+    CSS = WORK_PROGRESS_APP_CSS
 
     def __init__(self, session_directory: Path) -> None:
         """Bind read-only poll cache, pane registry, and UI state for `session_directory`."""
@@ -552,44 +395,6 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
                 return self.tr("Waiting for task submission…")
         return self.tr("No explorations to display")
 
-    def resolve_inner_target_directory(self, session_name: str) -> tuple[Path, str | None] | None:
-        """Resolve a verified subworkflow or inner session directory and its parent node ID by name."""
-        cleaned = session_name.strip()
-        if not cleaned:
-            return None
-        for entry in self.root_inner_sessions:
-            if entry.name == cleaned and entry.directory.is_dir():
-                return (entry.directory, entry.primary_node_id)
-        sub_root = (self.session_directory / WorkflowConfig.SUBWORKFLOWS_DIR_NAME).resolve()
-        for ns_cid, ns_list in self.node_inner_sessions.items():
-            for ns in ns_list:
-                if ns.name == cleaned:
-                    if ns.directory is not None and ns.directory.is_dir():
-                        return (ns.directory.resolve(), ns_cid)
-                    for base in (sub_root, self.session_directory.parent):
-                        candidate = (base / cleaned).resolve()
-                        if candidate.is_dir() and candidate != self.session_directory:
-                            return (candidate, ns_cid)
-        nested_direct = (sub_root / cleaned).resolve()
-        if nested_direct.is_dir() and nested_direct != self.session_directory:
-            return (nested_direct, None)
-        return None
-
-    def effective_session_auto_resume(self, target_directory: Path) -> bool:
-        """Return effective `auto_resume_on_quota_reset` for `target_directory`, including outer RSI inheritance."""
-        resolved_target = target_directory.resolve()
-        root_auto = is_quota_auto_resume_enabled(self.root_session_directory)
-        if resolved_target == self.root_session_directory.resolve():
-            return root_auto
-        is_managed_child = any(
-            entry.managed and entry.directory.resolve() == resolved_target
-            for entry in self.root_inner_sessions
-        )
-        return effective_quota_auto_resume_enabled(
-            resolved_target,
-            fallback_enabled=root_auto and is_managed_child,
-        )
-
     def current_pause_diagnostic(self) -> PauseDiagnostic | None:
         """Return localized pause/stop diagnosis for the currently viewed session."""
         paused_at = read_saved_paused_at_epoch(self.session_directory)
@@ -602,7 +407,11 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             task_stop_reason=self.task_stop.reason if self.task_stop is not None else None,
             language=self.language,
             paused_at_epoch=paused_at,
-            auto_resume_enabled=self.effective_session_auto_resume(self.session_directory),
+            auto_resume_enabled=effective_session_auto_resume(
+                self.root_session_directory,
+                self.root_inner_sessions,
+                self.session_directory,
+            ),
             session_directory=self.session_directory,
         )
 
@@ -622,7 +431,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             task_stop_reason=stop.reason if stop is not None else None,
             language=self.language,
             paused_at_epoch=paused_at,
-            auto_resume_enabled=is_quota_auto_resume_enabled(self.root_session_directory),
+            auto_resume_enabled=effective_quota_auto_resume_enabled(self.root_session_directory),
             session_directory=self.root_session_directory,
         )
 
@@ -632,11 +441,15 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             self.effective_root_workflow_state in (None, WorkflowState.RUNNING)
             and self.effective_root_task_stop is None
         )
-        root_auto = is_quota_auto_resume_enabled(self.root_session_directory)
+        root_auto = effective_quota_auto_resume_enabled(self.root_session_directory)
         viewed_auto = (
             root_auto
             if self.is_root_view
-            else self.effective_session_auto_resume(self.session_directory)
+            else effective_session_auto_resume(
+                self.root_session_directory,
+                self.root_inner_sessions,
+                self.session_directory,
+            )
         )
         return resolve_pause_alert_targets(
             viewed_directory=self.session_directory,
@@ -826,7 +639,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         self.standby_live = False
         self.last_workflow_sig: tuple[int, int] | None = None
         self.last_pause_masthead = ""
-        self.published_controls: tuple[bool, bool, bool, str, str, str, str, str, str] | None = None
+        self.published_controls: SidebarControlTuple | None = None
         self.has_task_report = False
         self.usage_summary = SessionUsageSummary()
         self.report_paths: list[Path] = []
@@ -860,7 +673,12 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         from_node_id: str = "",
     ) -> None:
         """Drill down into subordinate task session `session_name` inside the same viewer pane."""
-        resolved = self.resolve_inner_target_directory(session_name)
+        resolved = resolve_inner_target_directory(
+            self.session_directory,
+            self.root_inner_sessions,
+            self.node_inner_sessions,
+            session_name,
+        )
         if resolved is None:
             return
         target_dir, fallback_node_id = resolved
@@ -1057,7 +875,15 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             if self.is_root_view:
                 changed = True
 
-        self.maybe_auto_resume_child_sessions(root_diag)
+        spawn_due_child_auto_resumes(
+            self.root_session_directory,
+            root_inner_sessions=self.root_inner_sessions,
+            root_task_stop=self.root_task_stop,
+            root_workflow_state=self.root_workflow_state,
+            root_diag=root_diag,
+            stopping_mode=self.stopping_mode,
+            auto_resumed_sigs=self.auto_resumed_child_quota_sigs,
+        )
 
         if self.charts_view.charts_tab_available() != self.charts_tab.display or (
             self.active_graph_mode == "charts"
@@ -1085,42 +911,6 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             await self.sync_inner_session_sidebar_panes()
         if self.details_visible:
             await self.details.refresh_file()
-
-    def maybe_auto_resume_child_sessions(self, root_diag: PauseDiagnostic | None) -> None:
-        """Spawn detached resumes for quota-reset-ready managed child sessions when allowed."""
-        root_allows_child_auto_resume = self.root_task_stop is None and (
-            self.root_workflow_state == WorkflowState.RUNNING
-            or (
-                self.root_workflow_state == WorkflowState.STOPPED
-                and root_diag is not None
-                and root_diag.kind == "quota"
-            )
-        )
-        if not (
-            self.stopping_mode is None
-            and inside_forersi_pane()
-            and self.root_inner_sessions
-            and root_allows_child_auto_resume
-        ):
-            return
-        subwf_root = (self.root_session_directory / WorkflowConfig.SUBWORKFLOWS_DIR_NAME).resolve()
-        root_auto_resume = is_quota_auto_resume_enabled(self.root_session_directory)
-        for child in self.root_inner_sessions:
-            if not child.actionable or child.live or child.state != WorkflowState.STOPPED.value:
-                continue
-            child_dir = child.directory.resolve()
-            if child_dir.parent == subwf_root:
-                continue
-            due_sig = quota_auto_resume_due_signature(
-                child_dir,
-                fallback_enabled=root_auto_resume and child.managed,
-            )
-            if (
-                due_sig is not None
-                and (child.name, due_sig) not in self.auto_resumed_child_quota_sigs
-            ):
-                self.auto_resumed_child_quota_sigs.add((child.name, due_sig))
-                spawn_detached_session_resume(child.name, child_dir.parent)
 
     # -------------------------------------------------------------------------
     # Upper canvas rendering, tab switching, zoom, and selection routing
@@ -1289,41 +1079,14 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         fallback_item_id: str = "",
     ) -> None:
         """Focus `(workgroup, agent)`'s live or dormant terminal pane when clicked in `Agent team`."""
-        term_session = os.environ.get("HERDR_SESSION") or self.root_session_directory.name
-        viewed_inner = "" if self.is_root_view else self.session_directory.name
-        snapshot = await terminal_session_snapshot(term_session)
-        if isinstance(snapshot, Mapping):
-            panes = snapshot.get("panes")
-            if isinstance(panes, list):
-                for raw_pane in panes:
-                    if not isinstance(raw_pane, Mapping):
-                        continue
-                    pane_id = str(raw_pane.get("pane_id") or "").strip()
-                    raw_tokens = raw_pane.get("tokens")
-                    if not pane_id or not isinstance(raw_tokens, list):
-                        continue
-                    tok_map = {
-                        str(pair[0]): str(pair[1])
-                        for pair in raw_tokens
-                        if isinstance(pair, (list, tuple)) and len(pair) == 2
-                    }
-                    if (
-                        tok_map.get("forersi_group") == workgroup
-                        and tok_map.get("forersi_member") == agent
-                        and tok_map.get("forersi_inner_session", "") == viewed_inner
-                    ):
-                        focused = await call_terminal_rpc(
-                            term_session, "pane.focus", {"pane_id": pane_id}
-                        )
-                        if focused is None:
-                            with suppress(OSError, subprocess.CalledProcessError):
-                                await run_terminal(
-                                    ["pane", "focus", pane_id],
-                                    term_session,
-                                    capture_output=True,
-                                )
-                        return
-        if fallback_item_id:
+        focused = await focus_team_member_pane(
+            self.root_session_directory,
+            is_root_view=self.is_root_view,
+            viewed_session_directory=self.session_directory,
+            workgroup=workgroup,
+            agent=agent,
+        )
+        if not focused and fallback_item_id:
             await self.action_jump_to_node(fallback_item_id, "proposal-tab")
 
     def action_select_chart_metric(self, index: int) -> None:
@@ -1473,31 +1236,17 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         await self.watch_sidebar_stop_request()
 
     async def sync_terminal_client_presence(self) -> None:
-        """Query `herdr.sock` keepalive RPC to pause 14.3 FPS timers on detached background servers."""
-        herdr_pane = os.environ.get("HERDR_PANE_ID")
-        if not herdr_pane or not inside_forersi_pane():
-            return
-        herdr_session = os.environ.get("HERDR_SESSION") or self.root_session_directory.name
-        with suppress(OSError, subprocess.SubprocessError, ValueError):
-            res = await call_terminal_rpc(herdr_session, "session.snapshot")
-            if isinstance(res, dict) and isinstance(snap := res.get("snapshot"), dict):
-                clients = snap.get("attached_clients")
-                attached = int(clients) > 0 if isinstance(clients, int) else True
-                viewed = snap.get("viewed_pane_ids")
-                pane_visible = (not isinstance(viewed, list)) or (herdr_pane in viewed)
-                self.set_viewer_active(attached and pane_visible)
+        """Pause 14.3 FPS timers when Herdr reports zero attached viewers on this pane."""
+        active = await query_terminal_viewer_active(self.root_session_directory)
+        if active is not None:
+            self.set_viewer_active(active)
 
     async def watch_sidebar_view_request(self) -> None:
         """Handle left-sidebar `.view-request` clicks switching between root RSI and inner sessions."""
-        request = self.root_session_directory / WorkflowConfig.RUNTIME_DIR_NAME / ".view-request"
-        if not request.is_file():
-            return
-        try:
-            payload = request.read_text(encoding="utf-8", errors="replace").strip()
-        except OSError:
-            payload = ""
-        finally:
-            request.unlink(missing_ok=True)
+        request_path = (
+            self.root_session_directory / WorkflowConfig.RUNTIME_DIR_NAME / ".view-request"
+        )
+        payload = consume_sidebar_request_file(request_path)
         if not payload:
             return
         if payload == "reload":
@@ -1535,7 +1284,12 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             return
         if payload.startswith("inner:"):
             inner_name = payload.removeprefix("inner:").strip()
-            resolved = self.resolve_inner_target_directory(inner_name)
+            resolved = resolve_inner_target_directory(
+                self.session_directory,
+                self.root_inner_sessions,
+                self.node_inner_sessions,
+                inner_name,
+            )
             if resolved is None:
                 return
             target_dir, primary_node_id = resolved
@@ -1563,39 +1317,17 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         """Open the zero-LLM modal for editing subscriptions, sign-in, per-backend caps, and role models."""
         if isinstance(self.screen, BudgetHarnessModal):
             return
-        active_target = (target_dir or self.session_directory).resolve()
-        if active_target == self.session_directory:
-            target_usage = self.usage_summary
-            target_state = self.workflow_state
-            target_diag = self.current_pause_diagnostic()
-            target_notices = self.team_snapshot.quota_notices if self.show_live_progress else ()
-        else:
-            off_view = await asyncio.to_thread(
-                load_off_view_budget_context,
-                active_target,
-                language=self.language,
-                auto_resume_enabled=self.effective_session_auto_resume(active_target),
-            )
-            target_usage = off_view.usage_summary
-            target_state = off_view.workflow_state
-            target_diag = off_view.pause_diag
-            target_notices = ()
-        is_managed_target = any(
-            entry.managed and entry.directory.resolve() == active_target
-            for entry in self.root_inner_sessions
-        )
-        modal = BudgetHarnessModal(
-            session_directory=active_target,
+        modal = await build_budget_settings_modal(
+            active_target=target_dir or self.session_directory,
+            viewed_session_directory=self.session_directory,
             root_session_directory=self.root_session_directory,
-            child_session_directories=[s.directory for s in self.root_inner_sessions],
-            fallback_auto_resume=is_managed_target
-            and is_quota_auto_resume_enabled(self.root_session_directory),
-            output_dir=self.root_session_directory.parent,
+            root_inner_sessions=self.root_inner_sessions,
             language=self.language,
-            usage_summary=target_usage,
-            workflow_state=target_state,
-            pause_diag=target_diag,
-            quota_notices=target_notices,
+            viewed_usage_summary=self.usage_summary,
+            viewed_workflow_state=self.workflow_state,
+            viewed_pause_diag=self.current_pause_diagnostic(),
+            viewed_live_progress=self.show_live_progress,
+            team_snapshot=self.team_snapshot,
         )
         self.push_screen(modal, self.on_budget_modal_closed)
 
@@ -1662,7 +1394,11 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         current_enabled = (
             target.auto_resume_enabled
             if target is not None
-            else self.effective_session_auto_resume(target_directory)
+            else effective_session_auto_resume(
+                self.root_session_directory,
+                self.root_inner_sessions,
+                target_directory,
+            )
         )
         set_quota_auto_resume_enabled(target_directory, not current_enabled)
         self.show_session_status()
@@ -1681,22 +1417,10 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         if resolved_target == self.root_session_directory.resolve():
             await self.action_resume_session()
             return
-        child_record = WorkflowRunner.read_workflow_session(resolved_target)
-        if child_record is not None and child_record.get("state") == WorkflowState.RUNNING.value:
-            return
         self.notify(self.tr("Resuming workflow…"))
         self.last_pause_toast_at = 0.0
-        if child_record is not None and (
-            child_record.get("remote_ssh_target") or child_record.get("standby_live")
-        ):
-            write_private_text(WorkflowRunner.resume_request_path(resolved_target), "resume\n")
-        else:
-            await asyncio.to_thread(
-                spawn_detached_session_resume,
-                resolved_target.name,
-                resolved_target.parent,
-            )
-        self.set_timer(0.8, self.refresh_items)
+        if await resume_child_session(resolved_target):
+            self.set_timer(0.8, self.refresh_items)
 
     async def action_resume_viewed_session(self) -> None:
         """Resume a stopped session, or confirm in-place Coordinator refresh when live and degraded."""
@@ -1704,26 +1428,12 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             not self.can_resume_session
             and (coord := self.rotatable_coordinator_member()) is not None
         ):
-            compactions = max(2, coord.compaction_events)
-            modal = CoordinatorRefreshModal(
-                title_text=self.tr("Refresh {agent} conversation ({count} compactions)?").format(
-                    agent=coord.agent,
-                    count=compactions,
-                ),
-                body_text=self.tr(
-                    "Replaces the degraded context window in place while deterministically carrying over all verbatim user prompts, recent visible replies, and live session ledgers."
-                ),
-                confirm_label=self.tr("Refresh now [R]"),
-                cancel_label=self.tr("Cancel [Esc]"),
-            )
+            modal = build_coordinator_refresh_modal(coord, language=self.language)
 
             def handle_decision(confirmed: bool | None) -> None:
                 if not confirmed:
                     return
-                request_file = BaseWorkflow.coordinator_rotate_request_path(self.session_directory)
-                with suppress(OSError):
-                    request_file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-                    write_private_text(request_file, f"{coord.agent}\n")
+                write_coordinator_rotate_request(self.session_directory, coord.agent)
                 self.notify(
                     self.tr("Refreshing {agent} conversation in place…").format(agent=coord.agent)
                 )
@@ -1734,62 +1444,24 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
 
     async def sync_sidebar_resume_metadata(self) -> None:
         """Publish root workflow status, cross-page global alerts, nested catalog, and control tokens."""
-        can_resume = (
-            self.can_resume_session and not self.resuming_session and self.stopping_mode is None
-        )
-        can_pause = self.can_pause_session and self.stopping_mode is None
-        can_finish = (
-            self.can_finish_session and not self.resuming_session and self.stopping_mode is None
-        )
-        workflow_status = self.sidebar_workflow_status()
         pause_resolution = self.resolve_pause_alerts()
-        budget_attention = self.sidebar_budget_attention(pause_resolution)
-        alert_kind, alert_text = format_global_alert_metadata(
-            pause_resolution.global_alert_target,
+        self.published_controls = await publish_sidebar_resume_metadata(
+            self.root_session_directory,
+            can_resume=(
+                self.can_resume_session and not self.resuming_session and self.stopping_mode is None
+            ),
+            can_pause=self.can_pause_session and self.stopping_mode is None,
+            can_finish=(
+                self.can_finish_session and not self.resuming_session and self.stopping_mode is None
+            ),
+            workflow_status=self.sidebar_workflow_status(),
+            budget_attention=self.sidebar_budget_attention(pause_resolution),
+            alert_target=pause_resolution.global_alert_target,
             language=self.language,
+            viewed_inner="" if self.is_root_view else self.session_directory.name,
+            inner_sessions=self.root_inner_sessions,
+            prior_controls=self.published_controls,
         )
-        viewed_inner = "" if self.is_root_view else self.session_directory.name
-        catalog = format_inner_session_catalog_token(self.root_inner_sessions)
-        controls = (
-            can_resume,
-            can_pause,
-            can_finish,
-            workflow_status,
-            budget_attention,
-            alert_kind,
-            alert_text,
-            viewed_inner,
-            catalog,
-        )
-        if controls == self.published_controls:
-            return
-        herdr_session = os.environ.get("HERDR_SESSION") or self.root_session_directory.name
-        herdr_pane = os.environ.get("HERDR_PANE_ID")
-        if not herdr_pane or not inside_forersi_pane():
-            return
-        try:
-            await report_terminal_metadata(
-                herdr_session,
-                "pane",
-                herdr_pane,
-                {
-                    "forersi_view": "progress",
-                    "forersi_session_dir": str(self.root_session_directory),
-                    "forersi_root_session_dir": str(self.root_session_directory),
-                    "forersi_viewed_inner_session": viewed_inner,
-                    "forersi_inner_catalog": catalog,
-                    "forersi_workflow_status": workflow_status,
-                    "forersi_budget_attention": budget_attention,
-                    "forersi_alert_kind": alert_kind,
-                    "forersi_alert_text": alert_text,
-                    "forersi_can_resume": "1" if can_resume else "0",
-                    "forersi_can_pause": "1" if can_pause else "0",
-                    "forersi_can_finish": "1" if can_finish else "0",
-                },
-            )
-            self.published_controls = controls
-        except (OSError, subprocess.CalledProcessError) as error:
-            logger.debug("Skipping sidebar resume metadata sync: {}", error)
 
     async def sync_inner_session_sidebar_panes(self) -> None:
         """Mount or refresh zero-PTY dormant member panes and on-focus Coordinator attaches."""
@@ -1810,11 +1482,10 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         """Fulfill sidebar `resume.request` triggers when no standby workflow host is alive."""
         if not self.can_resume_session or self.root_standby_live or self.resuming_session:
             return
-        request = WorkflowRunner.resume_request_path(self.root_session_directory)
-        if not request.is_file():
-            return
-        request.unlink(missing_ok=True)
-        await self.action_resume_session()
+        if consume_sidebar_request_file(
+            WorkflowRunner.resume_request_path(self.root_session_directory)
+        ):
+            await self.action_resume_session()
 
     async def watch_sidebar_stop_request(self) -> None:
         """Fulfill sidebar `finish` triggers on paused sessions when no workflow host is alive."""
@@ -1824,15 +1495,9 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             or self.stopping_mode is not None
         ):
             return
-        request = WorkflowRunner.stop_request_path(self.root_session_directory)
-        if not request.is_file():
-            return
-        try:
-            mode = request.read_text(encoding="utf-8", errors="replace").strip().lower()
-        except OSError:
-            mode = ""
-        finally:
-            request.unlink(missing_ok=True)
+        mode = consume_sidebar_request_file(
+            WorkflowRunner.stop_request_path(self.root_session_directory)
+        ).lower()
         if mode == "finish" and self.can_finish_session:
             await self.execute_terminate_session()
 
@@ -1842,25 +1507,11 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         await self.sync_sidebar_resume_metadata()
         self.notify(self.tr("Terminating task…"))
         try:
-            if self.root_workflow_state == WorkflowState.RUNNING or self.root_standby_live:
-                write_private_text(
-                    WorkflowRunner.stop_request_path(self.root_session_directory), "finish\n"
-                )
-            else:
-                saved_record = WorkflowRunner.read_workflow_session(self.root_session_directory)
-                inferred_wf_name = WorkflowRunner.infer_saved_workflow_name(
-                    self.root_session_directory, saved_record
-                )
-                wf_spec = str((saved_record or {}).get("workflow_spec") or inferred_wf_name)
-                try:
-                    wf_cls: type[BaseWorkflow] = load_workflow_class(wf_spec)
-                except (ImportError, OSError, ValueError, TypeError, RuntimeError):
-                    wf_cls = BaseWorkflow
-                await asyncio.to_thread(
-                    wf_cls.finalize_paused_session_stop,
-                    self.root_session_directory,
-                    "Stopped from UI",
-                )
+            await terminate_root_session(
+                self.root_session_directory,
+                root_workflow_state=self.root_workflow_state,
+                root_standby_live=self.root_standby_live,
+            )
             self.set_timer(0.3, self.refresh_items)
         except (OSError, sqlite3.Error, ValueError, RuntimeError) as exc:
             self.stopping_mode = None
@@ -1875,43 +1526,11 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         await self.sync_sidebar_resume_metadata()
         self.notify(self.tr("Resuming workflow…"))
         try:
-            if self.root_standby_live:
-                write_private_text(
-                    WorkflowRunner.resume_request_path(self.root_session_directory), "resume\n"
-                )
-                self.set_timer(0.3, self.refresh_items)
-                return
-
-            from forersi.cli.parser import parse_args
-            from forersi.sessions.host import start_interactive_host
-            from forersi.sessions.manager import session_startup
-
-            session_name = self.root_session_directory.name
-            workspace_id = os.environ.get("HERDR_WORKSPACE_ID") or "w1"
-            output_dir = self.root_session_directory.parent
-            host_args = ["--session", session_name, "--output-dir", str(output_dir)]
-            config = parse_args(["resume", *host_args])
-            config.output_dir = output_dir
-            record = WorkflowRunner.session_record_path(output_dir, session_name)
-            with session_startup(session_name):
-                current = WorkflowRunner.read_workflow_session(self.root_session_directory)
-                if current is not None and current.get("state") == WorkflowState.RUNNING.value:
-                    self.set_timer(0.1, self.refresh_items)
-                    return
-                if current is not None and current.get("standby_live"):
-                    write_private_text(
-                        WorkflowRunner.resume_request_path(self.root_session_directory), "resume\n"
-                    )
-                    self.set_timer(0.3, self.refresh_items)
-                    return
-                await start_interactive_host(
-                    config,
-                    record,
-                    workspace_id,
-                    host_args,
-                    mode="resume",
-                )
-            self.set_timer(0.3, self.refresh_items)
+            delay = await resume_root_session(
+                self.root_session_directory,
+                root_standby_live=self.root_standby_live,
+            )
+            self.set_timer(delay, self.refresh_items)
         except (OSError, subprocess.SubprocessError, ValueError, RuntimeError) as exc:
             self.notify(str(exc), severity="error")
         finally:
@@ -1923,176 +1542,52 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         pause_diag: PauseDiagnostic | None = None,
     ) -> bool:
         """Show or hide `#pause-bar` with co-located 1-click recovery buttons on root and inner views."""
-        pause_bar = self.query_one("#pause-bar", Horizontal)
         if pause_diag is not None:
             target = (
                 PauseAlertTarget(
                     self.session_directory,
                     pause_diag,
                     is_delegated=False,
-                    auto_resume_enabled=self.effective_session_auto_resume(self.session_directory),
+                    auto_resume_enabled=effective_session_auto_resume(
+                        self.root_session_directory,
+                        self.root_inner_sessions,
+                        self.session_directory,
+                    ),
                 )
                 if pause_diag.kind in ACTIONABLE_PAUSE_KINDS
                 else None
             )
         else:
             target = self.resolve_pause_alerts().active_bar_target
-        if target is None:
-            pause_bar.display = False
-            return False
-
-        spec = build_pause_bar_spec(
-            target,
+        return render_pause_action_bar(
+            self.query_one("#pause-bar", Horizontal),
+            target=target,
             viewed_directory=self.session_directory,
             viewed_budgets=self.task_budgets,
             viewed_usage=self.usage_summary,
             language=self.language,
         )
-        message = Text(no_wrap=True)
-        message.append(f"{spec.glyph} {spec.headline}", style=f"bold {spec.accent_color}")
-        if spec.detail:
-            message.append(spec.detail, style="dim")
-        self.query_one("#pause-bar-text", Static).update(message)
-
-        primary_button = self.query_one("#pause-btn-primary", Button)
-        next_primary_label = f"[{spec.primary_label}]"
-        if str(primary_button.label) != next_primary_label:
-            primary_button.label = Text(next_primary_label)
-            primary_button.refresh(layout=True)
-        autoresume_button = self.query_one("#pause-btn-autoresume", Button)
-        if spec.autoresume_label is not None:
-            next_auto_label = f"[{spec.autoresume_label}]"
-            if str(autoresume_button.label) != next_auto_label:
-                autoresume_button.label = Text(next_auto_label)
-                autoresume_button.refresh(layout=True)
-            autoresume_button.display = True
-        else:
-            autoresume_button.display = False
-        settings_button = self.query_one("#pause-btn-settings", Button)
-        if spec.settings_label is not None:
-            next_settings_label = f"[{spec.settings_label}]"
-            if str(settings_button.label) != next_settings_label:
-                settings_button.label = Text(next_settings_label)
-                settings_button.refresh(layout=True)
-            settings_button.display = True
-        else:
-            settings_button.display = False
-        pause_bar.display = True
-        pause_bar.refresh(layout=True)
-        return True
 
     def show_session_status(self) -> None:
         """Render concise live notices in `#session-status` and paused actions in `#pause-bar`."""
-        status = self.query_one("#session-status", Static)
-        segments: list[Text] = []
-        details: list[str] = []
         self.update_pause_action_bar()
-
-        if self.show_live_progress and self.team_snapshot.quota_notices:
-            qn = self.team_snapshot.quota_notices[0]
-            h_badge = "agy" if qn.harness == "antigravity" else qn.harness
-            eta = f" ({qn.reset_hint})" if qn.reset_hint else ""
-            if qn.active_fallbacks:
-                fb_short = ", ".join(qn.active_fallbacks[:2])
-                q_txt = (
-                    f"⚡ {h_badge} 额度已满{eta} → {fb_short} 接力中"
-                    if self.language == "zh"
-                    else f"⚡ {h_badge} quota reached{eta} → {fb_short} active"
-                )
-            else:
-                q_txt = (
-                    f"! {h_badge} 部分额度已满{eta}"
-                    if self.language == "zh"
-                    else f"! {h_badge} partial quota reached{eta}"
-                )
-            q_seg = Text(no_wrap=True)
-            q_seg.append(f"{q_txt} ", style=Style(color=COLOR_AMBER, bold=True))
-            q_seg.append_text(
-                format_action_button(
-                    "账号与预算" if self.language == "zh" else "Accounts",
-                    action="app.open_budget_settings",
-                    color=COLOR_AMBER,
-                )
-            )
-            segments.append(q_seg)
-            details.append(q_txt)
-
-        if self.show_live_progress and self.team_snapshot.auth_required_harnesses:
-            harnesses_text = ", ".join(self.team_snapshot.auth_required_harnesses)
-            auth_label = self.tr("Sign in required ({harnesses})").format(harnesses=harnesses_text)
-            segments.append(Text(f"! {auth_label}", style=f"bold {COLOR_AMBER}"))
-            details.append(auth_label)
-
-        if self.show_live_progress and self.session_progress.experiment_blocker:
-            title = self.tr("Experiment team blocked")
-            reason = " ".join(self.session_progress.experiment_blocker.split())
-            short_reason = reason if len(reason) <= 44 else f"{reason[:41]}..."
-            segments.append(Text.assemble((title + ": ", f"bold {COLOR_LAVENDER}"), short_reason))
-            details.append(f"{title}: {self.session_progress.experiment_blocker}")
-
-        line = Text(no_wrap=True)
-        for index, part in enumerate(segments):
-            if index:
-                line.append("  ·  ", style="dim")
-            line.append_text(part)
-        status.update(line)
-        status.tooltip = Text("\n\n".join(details)) if details else None
+        render_masthead_session_status(
+            self.query_one("#session-status", Static),
+            show_live_progress=self.show_live_progress,
+            team_snapshot=self.team_snapshot,
+            session_progress=self.session_progress,
+            language=self.language,
+        )
         self.update_cost_badge()
 
     def update_cost_badge(self) -> None:
         """Render a clean, minimal clickable `#session-cost` pill in `#masthead`."""
-        badge_widget = self.query_one("#session-cost", Static)
-        tot = self.usage_summary.total
-        budgets = self.task_budgets
-        has_token_or_cost_cap = budgets.cost_budget is not None or budgets.token_budget is not None
-        if (
-            tot.total_tokens <= 0
-            and self.usage_summary.experiment_seconds <= 0
-            and not has_token_or_cost_cap
-        ):
-            badge_widget.display = False
-            return
-        badge_widget.display = True
-        click = {"@click": "app.show_cost"}
-        badge = Text(no_wrap=True)
-        badge.append("[", Style(color=COLOR_BLUE, dim=True, meta=click))
-        if tot.has_cost or budgets.cost_budget is not None:
-            cost_str = format_usd(tot.cost_usd, partial=bool(self.usage_summary.unpriced_models))
-            badge.append(cost_str, Style(color=COLOR_GREEN, bold=True, meta=click))
-            if budgets.cost_budget is not None:
-                badge.append(
-                    f" / {format_usd(budgets.cost_budget)}",
-                    Style(dim=True, meta=click),
-                )
-        elif tot.total_tokens > 0 or budgets.token_budget is not None:
-            tok_text = format_token_count(tot.total_tokens)
-            if budgets.token_budget is not None:
-                tok_text = f"{tok_text} / {format_token_count(budgets.token_budget)}"
-            badge.append(
-                self.tr("{tokens} tok").format(tokens=tok_text),
-                Style(color=COLOR_SKY, bold=True, meta=click),
-            )
-        else:
-            badge.append(
-                f"{self.tr('Experiment compute')} {format_seconds(self.usage_summary.experiment_seconds)}",
-                Style(color=COLOR_AMBER, meta=click),
-            )
-        badge.append("]", Style(color=COLOR_BLUE, dim=True, meta=click))
-        badge_widget.update(badge)
-
-        tooltip_lines = [self.tr("Click for cost & usage details")]
-        if self.usage_summary.by_role:
-            role_parts = ", ".join(
-                f"{role} {format_token_count(u.total_tokens)}"
-                + (
-                    f" ({format_usd(u.cost_usd, partial=u.unpriced_tokens > 0)})"
-                    if u.has_cost
-                    else ""
-                )
-                for role, u in self.usage_summary.by_role.items()
-            )
-            tooltip_lines.append(role_parts)
-        badge_widget.tooltip = Text("\n".join(tooltip_lines))
+        render_masthead_cost_badge(
+            self.query_one("#session-cost", Static),
+            usage_summary=self.usage_summary,
+            task_budgets=self.task_budgets,
+            language=self.language,
+        )
 
     # -------------------------------------------------------------------------
     # Panel split sizing, language/theme sync, focus, and pointer/wheel events
@@ -2396,80 +1891,3 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         ):
             event.prevent_default()
             event.stop()
-
-
-class ProgressDivider(Static):
-    """Draggable horizontal `─` rule separating `#graphs` and `#details`."""
-
-    ALLOW_SELECT = False
-
-    def __init__(self) -> None:
-        """Initialize the divider handle in its non-dragging state."""
-        super().__init__(id="resize-handle")
-        self.dragging = False
-        self.hovered = False
-
-    @property
-    def progress_app(self) -> WorkProgressApp:
-        """Return the owning `WorkProgressApp` instance."""
-        return cast("WorkProgressApp", self.app)
-
-    def render(self) -> Text:
-        """Fill the divider width with horizontal box-drawing characters (`━` when hovered/dragging)."""
-        glyph = "━" if (self.hovered or self.dragging) and not self.disabled else "─"
-        return Text(glyph * self.size.width)
-
-    def on_enter(self) -> None:
-        """Highlight with a bold rule as soon as the pointer enters the divider row."""
-        if not self.hovered:
-            self.hovered = True
-            self.refresh()
-
-    def on_leave(self) -> None:
-        """Restore the resting hairline rule when the pointer leaves and is not dragging."""
-        if self.hovered:
-            self.hovered = False
-            self.refresh()
-
-    def on_mouse_down(self, event: events.MouseDown) -> None:
-        """Begin mouse-capture resizing when left-clicked."""
-        if event.button == 1 and not self.disabled:
-            self.dragging = True
-            self.add_class("-dragging")
-            self.progress_app.begin_split_drag()
-            self.capture_mouse()
-            self.refresh()
-            event.stop()
-
-    def on_mouse_move(self, event: events.MouseMove) -> None:
-        """Update panel heights continuously while dragging."""
-        if self.dragging:
-            self.progress_app.resize_panels(event.screen_offset.y)
-            event.stop()
-
-    def on_mouse_up(self, event: events.MouseUp) -> None:
-        """Commit the final split position and release mouse capture."""
-        if self.dragging:
-            self.dragging = False
-            self.remove_class("-dragging")
-            self.progress_app.resize_panels(event.screen_offset.y)
-            self.release_mouse()
-            self.progress_app.end_split_drag()
-            self.refresh()
-            event.stop()
-
-    def on_mouse_release(self, _event: events.MouseRelease) -> None:
-        """Clear drag styling cleanly if mouse capture is released externally."""
-        if self.dragging:
-            self.dragging = False
-            self.remove_class("-dragging")
-            self.progress_app.end_split_drag()
-            self.refresh()
-
-
-class ProgressPanels(Vertical):
-    """Vertical split container reapplying `WorkProgressApp.apply_split()` on terminal resize."""
-
-    def on_resize(self) -> None:
-        """Recompute upper-graph and lower-detail heights whenever the pane dimensions change."""
-        cast("WorkProgressApp", self.app).apply_split()

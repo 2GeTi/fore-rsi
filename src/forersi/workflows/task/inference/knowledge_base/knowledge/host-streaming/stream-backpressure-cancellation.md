@@ -11,7 +11,7 @@ In Server-Sent Events (SSE) token streaming, unbounded intermediate queues mask 
 
 Suppose a production LLM gateway streams long 4,096-token reasoning responses over Server-Sent Events (SSE) to thousands of mobile apps, browser tabs, and downstream microservices. Inside the cluster, the GPU engine emits tokens steadily every 15 milliseconds into an internal IPC queue (such as ZeroMQ or `asyncio.Queue`), a Python HTTP worker formats each delta into an SSE JSON frame, an reverse proxy such as Envoy or Nginx forwards bytes over TLS, and the client's TCP/HTTP2 receive window drains data only as fast as the user's network and UI render it.
 
-Two common anti-patterns turn that streaming pipeline into a severe resource leak under real internet traffic. First, developers frequently connect the engine's IPC output stream to the HTTP response generator via an unbounded `asyncio.Queue()` so the IPC reader loop "never blocks." When a mobile client stalls on a lossy cellular link, `queue.put_nowait()` succeeds locally every 15 ms while unread JSON objects pile up in host RAM across thousands of concurrent streams—giving the server zero visibility that the consumer has stalled. Second, users routinely close browser tabs, navigate away, or hit client timeouts 2 seconds into a 60-second reasoning trace. If closing the HTTP socket or timing out at the proxy merely drops the frontend response task without sending an explicit `abort(request_id)` RPC into the GPU batch scheduler, the GPU dutifully finishes generating the remaining 3,900 nobody-will-ever-read tokens while pinning tens of megabytes of precious HBM KV cache blocks that healthy waiting requests desperately need.
+Two common anti-patterns turn that streaming pipeline into a severe resource leak under real internet traffic. First, developers frequently connect the engine's IPC output stream to the HTTP response generator via an unbounded `asyncio.Queue()` so the IPC reader loop "never blocks." When a mobile client stalls on a lossy cellular link, `queue.put_nowait()` succeeds locally every 15 ms while unread JSON objects pile up in host RAM across thousands of concurrent streams, giving the server zero visibility that the consumer has stalled. Second, users routinely close browser tabs, navigate away, or hit client timeouts 2 seconds into a 60-second reasoning trace. If closing the HTTP socket or timing out at the proxy merely drops the frontend response task without sending an explicit `abort(request_id)` RPC into the GPU batch scheduler, the GPU dutifully finishes generating the remaining 3,900 nobody-will-ever-read tokens while pinning tens of megabytes of precious HBM KV cache blocks that healthy waiting requests desperately need.
 
 ## Principles and Analysis
 
@@ -23,7 +23,7 @@ End-to-end streaming resource consumption is governed by queue-accumulation dyna
 T_saturate ≈ (K - B_0) / (p - c)
 ```
 
-Making `K` enormous (or unbounded) never resolves a sustained `p > c` mismatch—it merely delays congestion visibility while consuming host heap memory across every proxy buffer, socket send buffer, and application channel in series.
+Making `K` enormous (or unbounded) never resolves a sustained `p > c` mismatch; it merely delays congestion visibility while consuming host heap memory across every proxy buffer, socket send buffer, and application channel in series.
 
 2. Wire framing vs. proxy flow control: SSE messages are UTF-8 text streams framed by a blank line (`\n\n`), not one guaranteed TCP packet per generated token. Over HTTP/2, per-stream and connection-wide flow-control windows propagate read suppression back through streaming-aware proxies (such as Envoy's watermark buffers), whereas enabling whole-body buffering proxy filters breaks incremental streaming completely by hoarding the entire response before forwarding byte one.
 3. Wasted GPU compute and KV hold time on disconnect: client TCP `FIN`/`RST`, frontend socket-close detection, abort RPC receipt by the engine core, batch eviction, and physical KV block release are distinct asynchronous events. If an engine generates at `r` tokens/s for a request holding `M_kv` bytes of KV cache across a cancellation propagation gap of `Δ` seconds, delayed abort propagation wastes approximately `r * Δ` GPU token evaluations and `M_kv * Δ` byte-seconds of HBM capacity.
@@ -34,7 +34,7 @@ Clean streaming ownership links every HTTP response task to a stable engine `req
 
 ### Design
 
-Instead of letting an unbounded background collector hoard engine deltas blindly, connect the engine IPC consumer to the HTTP response writer via a small bounded channel (sizing `K` to absorb micro-bursts of a few dozen tokens without hiding multi-second stalls). Avoid blocking the shared multi-tenant GPU batch loop directly on one slow TCP client—instead, bound per-stream application queues and trigger an explicit slow-consumer or idle timeout if a client fails to drain its bounded channel within policy limits.
+Instead of letting an unbounded background collector hoard engine deltas blindly, connect the engine IPC consumer to the HTTP response writer via a small bounded channel (sizing `K` to absorb micro-bursts of a few dozen tokens without hiding multi-second stalls). Avoid blocking the shared multi-tenant GPU batch loop directly on one slow TCP client; instead, bound per-stream application queues and trigger an explicit slow-consumer or idle timeout if a client fails to drain its bounded channel within policy limits.
 
 Simultaneously, keep disconnect detection armed across every `await` point (not just between upstream token arrivals, which misses disconnects whenever a long prefill or tool pause delays the next token). Periodic SSE comment heartbeats (`: ping\n\n`, ignored by standard SSE parsers) verify dead half-open TCP peers without resetting overall request wall-clock deadlines or masking hung upstream workers.
 
@@ -84,5 +84,5 @@ Three practical subtleties matter in production deployments:
 
 ## References
 
-- [WHATWG HTML Living Standard — Server-Sent Events (SSE)](https://html.spec.whatwg.org/multipage/server-sent-events.html): UTF-8 stream decoding, `\r`/`\n` line framing, blank-line event dispatch, `:` comment keepalives, and `EventSource` reconnection rules.
+- [WHATWG HTML Living Standard: Server-Sent Events (SSE)](https://html.spec.whatwg.org/multipage/server-sent-events.html): UTF-8 stream decoding, `\r`/`\n` line framing, blank-line event dispatch, `:` comment keepalives, and `EventSource` reconnection rules.
 - [Envoy Proxy Flow Control guide](https://www.envoyproxy.io/docs/envoy/latest/faq/configuration/flow_control): listener, cluster, and HTTP/2 stream buffer watermarks, read-disable backpressure propagation, and the impact of whole-body buffering filters.

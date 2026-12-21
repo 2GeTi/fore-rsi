@@ -890,8 +890,11 @@ def active_prenode_activities(details: ProgressDetails) -> list[tuple[str, str]]
             continue
         if member.step in (
             "study_framework",
+            "study_primary",
+            "study_environment",
             "prepare_baseline",
             "check_reference_adoption",
+            "adopt_reference",
             "select_direction",
             "resume_guidance",
         ):

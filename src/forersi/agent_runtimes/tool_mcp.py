@@ -49,6 +49,24 @@ __all__ = [
 ]
 
 
+@dataclass
+class ToolServerEndpoint:
+    """Capability URL, `tools/list` readiness flag, and shutdown events for one mounted `MCPServer`."""
+
+    url: str
+    stop_event: anyio.Event
+    closed_event: anyio.Event
+    tools_listed: asyncio.Event = field(default_factory=asyncio.Event)
+
+
+class LoopbackListener(Protocol):
+    """Protocol implemented by `LocalMcpServer` for `anyio.TaskGroup.start(...)`."""
+
+    async def listen(self, *, task_status: TaskStatus[str]) -> None:
+        """Bind an ephemeral loopback socket and report its origin URL via `task_status`."""
+        ...
+
+
 class ToolMcpHost:
     """Serve per-agent MCP tool sets over one shared `127.0.0.1` HTTP listener per workflow.
 
@@ -251,16 +269,6 @@ def create_tool_mcp(tools: Sequence[AgentTool]) -> MCPServer:
     return server
 
 
-@dataclass
-class ToolServerEndpoint:
-    """Capability URL, `tools/list` readiness flag, and shutdown events for one mounted `MCPServer`."""
-
-    url: str
-    stop_event: anyio.Event
-    closed_event: anyio.Event
-    tools_listed: asyncio.Event = field(default_factory=asyncio.Event)
-
-
 def observe_mcp_tools_list(app: ASGIApp, endpoint: ToolServerEndpoint) -> ASGIApp:
     """Latch `endpoint.tools_listed` once a client completes a `2xx` JSON-RPC `tools/list` call."""
 
@@ -382,14 +390,6 @@ def local_mcp_server_class() -> type:
             yield
 
     return LocalMcpServer
-
-
-class LoopbackListener(Protocol):
-    """Protocol implemented by `LocalMcpServer` for `anyio.TaskGroup.start(...)`."""
-
-    async def listen(self, *, task_status: TaskStatus[str]) -> None:
-        """Bind an ephemeral loopback socket and report its origin URL via `task_status`."""
-        ...
 
 
 def create_local_mcp_server(router: Router) -> LoopbackListener:

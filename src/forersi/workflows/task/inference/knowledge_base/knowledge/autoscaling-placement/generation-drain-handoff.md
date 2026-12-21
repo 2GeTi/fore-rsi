@@ -9,7 +9,7 @@ Terminating an inference replica immediately during scale-down aborts in-flight 
 
 ## Motivation
 
-Long-output workloads—such as chain-of-thought reasoning, multi-file code synthesis, and agentic tool loops—routinely keep individual decode streams active on a GPU replica for one to five minutes. When traffic subsides or a multi-model controller rebalances GPUs toward a hotter model, naively killing a pod mid-stream severs active HTTP/SSE connections, wastes all compute already spent on partial generations, and forces clients into expensive cold retries.
+Long-output workloads (such as chain-of-thought reasoning, multi-file code synthesis, and agentic tool loops) routinely keep individual decode streams active on a GPU replica for one to five minutes. When traffic subsides or a multi-model controller rebalances GPUs toward a hotter model, naively killing a pod mid-stream severs active HTTP/SSE connections, wastes all compute already spent on partial generations, and forces clients into expensive cold retries.
 
 Simply setting a static `terminationGracePeriodSeconds` timer in Kubernetes does not solve the race: if gateway routers poll endpoint lists asynchronously every few seconds, frontends keep dispatching brand-new requests to the dying worker after shutdown has already started. Furthermore, offloading prefix blocks to a shared cache store does not create a resumable active-request checkpoint because an active stream also depends on exact generated token positions, pseudorandom sampling state, speculative-draft buffers, and live client connection ownership.
 
@@ -22,7 +22,7 @@ Retiring an active decode worker faces an explicit retention-versus-transfer tra
 - Natural in-place draining introduces zero stream pause or network traffic, at the cost of holding the entire source GPU allocation until the longest accepted generation finishes.
 - Live KV state migration frees the source GPU early only when a surviving replica has spare HBM capacity, an identical runtime layout, and enough interconnect bandwidth to copy live state within a single inter-token pause budget. Moving `4 GiB` (`4.295 GB`) of active KV state over an effective `25 GB/s` link imposes a `172 ms` raw payload lower bound before counting pause synchronization and dirty pages appended during pre-copy (an analytical lower bound rather than a measured benchmark).
 
-Live KV continuation requires strict structural parity across checkpoint revision, KV precision, tensor/data parallelism (`TP/DP`), and layer state—grouped-query attention (GQA), multi-head latent attention (MLA), and hybrid Mamba/recurrent states cannot cross-load merely because model weights match, and bulk migration traffic competes directly with active inference on the destination worker. Re-sending the prompt concatenated with already-emitted token IDs to another replica is token-replay recovery (paying fresh prefill compute), not zero-compute KV handoff.
+Live KV continuation requires strict structural parity across checkpoint revision, KV precision, tensor/data parallelism (`TP/DP`), and layer state, grouped-query attention (GQA), multi-head latent attention (MLA), and hybrid Mamba/recurrent states cannot cross-load merely because model weights match, and bulk migration traffic competes directly with active inference on the destination worker. Re-sending the prompt concatenated with already-emitted token IDs to another replica is token-replay recovery (paying fresh prefill compute), not zero-compute KV handoff.
 
 ## Method
 
@@ -41,7 +41,7 @@ Upstream frameworks currently implement partial subsets of this contract: NVIDIA
 
 ## Results and Boundaries
 
-- Measured outcome: Source verification across Dynamo, AIBrix, and Production Stack shows that acknowledged two-phase withdrawal eliminates the stale-router dispatch window that otherwise causes HTTP 502/503 drops during routine scale-down. In TRE's multi-model GPU rebalancing prototype on 40 GB NVIDIA A100 GPUs (`7B`, `8B`, and `14B` models), sleep/wake hot-switching completes in seconds while recovering un-drained requests via prompt/token reissue rather than live KV migration—demonstrating fast capacity switching without claiming transparent zero-pause stream handoff.
+- Measured outcome: Source verification across Dynamo, AIBrix, and Production Stack shows that acknowledged two-phase withdrawal eliminates the stale-router dispatch window that otherwise causes HTTP 502/503 drops during routine scale-down. In TRE's multi-model GPU rebalancing prototype on 40 GB NVIDIA A100 GPUs (`7B`, `8B`, and `14B` models), sleep/wake hot-switching completes in seconds while recovering un-drained requests via prompt/token reissue rather than live KV migration, demonstrating fast capacity switching without claiming transparent zero-pause stream handoff.
 - Trade-offs and boundaries: Natural draining guarantees zero generation hiccups whenever streams finish inside the grace window, at the cost of idle-tail GPU underutilization while waiting on the single longest request in a batch plus cold local-cache loss afterward. Live KV migration reclaims the GPU sooner at the cost of network/HBM contention spikes on surviving replicas and strict engine-state serialization complexity.
 
 ## References

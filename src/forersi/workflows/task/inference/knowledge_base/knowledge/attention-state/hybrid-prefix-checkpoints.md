@@ -5,7 +5,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 # Reuse Hybrid Prefixes with Aligned State Checkpoints
 
-Hybrid language models that interleave standard key-value (`KV`) attention layers with recurrent state-space or short-convolution layers cannot safely resume a cached prompt prefix unless every layer family stops at the exact same token position. Recording immutable recurrent and convolutional state snapshots at block-aligned boundaries—paired with copy-on-write state cloning—enables multi-turn and shared-prompt prefix reuse without saving full state tensors after every single token. This operational architecture is established through upstream vLLM cache-manager source analysis and hybrid allocation design documentation.
+Hybrid language models that interleave standard key-value (`KV`) attention layers with recurrent state-space or short-convolution layers cannot safely resume a cached prompt prefix unless every layer family stops at the exact same token position. Recording immutable recurrent and convolutional state snapshots at block-aligned boundaries (paired with copy-on-write state cloning) enables multi-turn and shared-prompt prefix reuse without saving full state tensors after every single token. This operational architecture is established through upstream vLLM cache-manager source analysis and hybrid allocation design documentation.
 
 ## Motivation
 
@@ -25,7 +25,7 @@ Request B shares prefix: [0 ................... 89] + new suffix [90 ...]
 
 The snapshot at token `128` is unusable for Request B because tokens `90–127` come from Request A's divergent continuation. Instead, the engine rewinds to the latest valid common boundary at token `64`, clones that recurrent and convolutional state, and replays tokens `64–89` (26 tokens) through both the attention and recurrent layers before processing Request B's new suffix.
 
-More generally, usable prefix coverage is the strict intersection of valid boundaries across all attention cache groups, recurrent state layers, and convolution buffers. With a logical checkpoint interval of `C` tokens, resuming from the nearest preceding aligned snapshot requires replaying at most `C - 1` shared tokens. Shrinking `C` cuts replay compute at the cost of extra snapshot memory and copy bandwidth—having a history-independent decode state size does not make per-block state snapshots free.
+More generally, usable prefix coverage is the strict intersection of valid boundaries across all attention cache groups, recurrent state layers, and convolution buffers. With a logical checkpoint interval of `C` tokens, resuming from the nearest preceding aligned snapshot requires replaying at most `C - 1` shared tokens. Shrinking `C` cuts replay compute at the cost of extra snapshot memory and copy bandwidth, having a history-independent decode state size does not make per-block state snapshots free.
 
 Physical memory management introduces a second trade-off. Because vLLM's unified allocator groups cache tensors into equal-byte physical pages across layer types, a large recurrent state matrix per layer can force wider logical block sizes on the attention side or introduce page padding. Physical page byte size and logical checkpoint interval `C` therefore pull memory capacity and prefix-hit granularity in opposite directions.
 

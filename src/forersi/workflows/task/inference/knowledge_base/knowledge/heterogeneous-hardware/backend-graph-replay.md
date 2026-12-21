@@ -11,7 +11,7 @@ During low-batch token generation, host CPU kernel submission often takes longer
 
 Suppose an inference server decodes a small batch of active requests where each transformer block launches dozens of short normalization, rotary-embedding, attention, projection, and collective kernels. On fast accelerators, individual decode kernels finish in a few microseconds, leaving the GPU idle between kernels whenever the host CPU dispatches them one by one. Execution graphs solve this by recording a sequence of GPU operations once and replaying the entire graph with a single host launch, while auxiliary streams overlap independent branches such as shared mixture-of-experts (MoE) projections.
 
-However, porting a CUDA-graph setup unaltered onto AMD ROCm's Heterogeneous-Compute Interface for Portability (HIP) or MetaX Compute Architecture (MACA) regularly breaks or degrades quietly. Although all three platforms expose similar graph and stream APIs, their collective communication libraries—NVIDIA Collective Communications Library (NCCL), ROCm Communication Collectives Library (RCCL), and MetaX Collective Communications Library (MCCL)—impose different rules on multi-communicator capture, internal stream forks, and buffer address stability. Even worse, a single successful warmup pass does not prove replay safety: unjoined auxiliary streams or recycled workspace pointers often surface only as intermittent numerical corruption on subsequent decode steps.
+However, porting a CUDA-graph setup unaltered onto AMD ROCm's Heterogeneous-Compute Interface for Portability (HIP) or MetaX Compute Architecture (MACA) regularly breaks or degrades quietly. Although all three platforms expose similar graph and stream APIs, their collective communication libraries, NVIDIA Collective Communications Library (NCCL), ROCm Communication Collectives Library (RCCL), and MetaX Collective Communications Library (MCCL), impose different rules on multi-communicator capture, internal stream forks, and buffer address stability. Even worse, a single successful warmup pass does not prove replay safety: unjoined auxiliary streams or recycled workspace pointers often surface only as intermittent numerical corruption on subsequent decode steps.
 
 ## Principles and Analysis
 
@@ -19,7 +19,7 @@ Launching `n` small kernels eagerly incurs roughly `n * t_launch` of host submis
 
 For example, replaying a `16`-token captured graph for an actual batch of `9` tokens executes `7` padded rows; the extra padded compute must cost less than the avoided host launch gap for replay to win. Notice also that shape keys must count total query tokens rather than request count alone, because speculative decoding submits multiple verification tokens per request.
 
-When an auxiliary stream runs concurrent work—for instance, `main` prepares layer activations, `aux` computes a shared expert branch, and `main` sums the combined output—correctness inside a captured graph requires two explicit event edges: `main -> aux` before `aux` reads the input buffer, and `aux -> main` before `main` reads the shared-expert output. Every intermediate workspace buffer touched by either stream must remain live and unaliased across the full fork-join span and across repeated replays.
+When an auxiliary stream runs concurrent work (for instance, `main` prepares layer activations, `aux` computes a shared expert branch, and `main` sums the combined output) correctness inside a captured graph requires two explicit event edges: `main -> aux` before `aux` reads the input buffer, and `aux -> main` before `main` reads the shared-expert output. Every intermediate workspace buffer touched by either stream must remain live and unaliased across the full fork-join span and across repeated replays.
 
 ## Method
 
@@ -27,7 +27,7 @@ When an auxiliary stream runs concurrent work—for instance, `main` prepares la
 
 Engines should drive capture through a unified graph dispatcher keyed by query-token count, attention-backend capability, and execution phase rather than scattering ad-hoc capture wrappers around individual layers. vLLM decouples torch compilation from hardware graph capture and exposes tiered modes: `FULL_DECODE_ONLY` captures full model passes strictly for uniform decode batches while running prefill eagerly, whereas `FULL_AND_PIECEWISE` combines full decode graphs with piecewise-captured subgraphs around dynamic attention operations. Any batch key outside the captured table falls back cleanly to eager or piecewise execution.
 
-Distributed ranks must enter captured collectives in identical order across all participating devices, including mixed steps where one batch shape hits a captured graph while another takes an eager fallback. Operators must verify vendor-specific library rules rather than assuming cross-vendor parity—for example, NCCL documents specific ordering constraints when capturing multiple communicators inside one graph that do not automatically transfer to RCCL or MCCL.
+Distributed ranks must enter captured collectives in identical order across all participating devices, including mixed steps where one batch shape hits a captured graph while another takes an eager fallback. Operators must verify vendor-specific library rules rather than assuming cross-vendor parity: for example, NCCL documents specific ordering constraints when capturing multiple communicators inside one graph that do not automatically transfer to RCCL or MCCL.
 
 ### Implementation
 
@@ -36,10 +36,10 @@ Safe cross-backend graph capture and multi-stream replay follow five steps:
 1. Map the current step's query-token count and attention-backend mode to a supported capture bucket, and allocate persistent device buffers for inputs, outputs, and operator scratch workspaces owned by that bucket.
 2. Run warmup iterations to initialize lazy operator states and communicator channels, then record the graph across all ranks in lockstep while keeping every internal stream fork and join anchored inside the captured DAG.
 3. On each replay step, copy live batch inputs into the persistent input buffers, zero or mask padded positions (`G - M`) as required by normalization, attention, and MoE routing, and launch the graph; dispatch uncovered shapes directly to the eager or piecewise path.
-4. Across auxiliary branches, record an `input_ready` event on `main`, make `aux` wait on `input_ready` before computing and recording `output_ready`, and make `main` wait on `output_ready` before merging results—never sharing scratch memory between `main` and `aux` without an ordering barrier.
+4. Across auxiliary branches, record an `input_ready` event on `main`, make `aux` wait on `input_ready` before computing and recording `output_ready`, and make `main` wait on `output_ready` before merging results, never sharing scratch memory between `main` and `aux` without an ordering barrier.
 5. Keep all graph-registered buffers allocated until explicit graph teardown, slicing outputs back to the `M` valid rows before downstream consumption.
 
-Backend details govern which paths are actually capture-safe: AMD's vLLM optimization guide selects full versus piecewise graph modes per ROCm attention backend, while MetaX's `vLLM-metax` plugin (`cuda_communicator.py`) routes operations such as `all-gather` through its base `ProcessGroup` path rather than a custom direct wrapper—meaning graph compatibility is determined by that underlying communicator call chain.
+Backend details govern which paths are actually capture-safe: AMD's vLLM optimization guide selects full versus piecewise graph modes per ROCm attention backend, while MetaX's `vLLM-metax` plugin (`cuda_communicator.py`) routes operations such as `all-gather` through its base `ProcessGroup` path rather than a custom direct wrapper, meaning graph compatibility is determined by that underlying communicator call chain.
 
 ## Results and Boundaries
 

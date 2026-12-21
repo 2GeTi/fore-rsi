@@ -21,9 +21,9 @@ Across a serial disaggregated pipeline `E -> P -> X -> D` subjected to sustained
 lambda < min(n_E * mu_E, n_P * mu_P, mu_X, n_D * mu_D)
 ```
 
-where `n_s` is the active worker count at stage `s` and `mu_s` is the per-worker sustainable request completion rate under that workload's image-count, prompt-length, and output-length distribution. Never compare raw isolated stage metrics—such as encoder images/second versus prefill input tokens/second versus decode output tokens/second—without converting them through the workload's per-request token and lifetime ratios; in particular, `mu_D` depends directly on how long each active generation occupies KV memory across hundreds of decode steps.
+where `n_s` is the active worker count at stage `s` and `mu_s` is the per-worker sustainable request completion rate under that workload's image-count, prompt-length, and output-length distribution. Never compare raw isolated stage metrics (such as encoder images/second versus prefill input tokens/second versus decode output tokens/second) without converting them through the workload's per-request token and lifetime ratios; in particular, `mu_D` depends directly on how long each active generation occupies KV memory across hundreds of decode steps.
 
-To see why uncoordinated scaling backfires, suppose requests arrive at `lambda = 8 req/s` while effective stage capacities `(E, P, X, D)` are `(12, 10, 7, 9) req/s`. Here KV transport (`mu_X = 7 req/s`) is the bottleneck. Doubling `P` capacity from `10` to `20 req/s` leaves end-to-end throughput capped at `7 req/s` while `P` dumps `1 req/s` of excess finished KV state into the `P -> X` holding queue indefinitely. By Little's law, even in a stable stage (`lambda < C_s`), mean in-flight requests equal `lambda * W_s`, and physical buffer memory equals the size-weighted sum over resident payloads—where a small fraction of 64K-token prompts or multi-image requests can dominate total pinned HBM.
+To see why uncoordinated scaling backfires, suppose requests arrive at `lambda = 8 req/s` while effective stage capacities `(E, P, X, D)` are `(12, 10, 7, 9) req/s`. Here KV transport (`mu_X = 7 req/s`) is the bottleneck. Doubling `P` capacity from `10` to `20 req/s` leaves end-to-end throughput capped at `7 req/s` while `P` dumps `1 req/s` of excess finished KV state into the `P -> X` holding queue indefinitely. By Little's law, even in a stable stage (`lambda < C_s`), mean in-flight requests equal `lambda * W_s`, and physical buffer memory equals the size-weighted sum over resident payloads, where a small fraction of 64K-token prompts or multi-image requests can dominate total pinned HBM.
 
 ## Method
 
@@ -49,7 +49,7 @@ select a compatible ready D worker at P completion and transfer KV shards
 release intermediate embedding and source KV buffers upon downstream readiness or request abort
 ```
 
-In a live three-stage multimodal `E/P/D` deployment—for example pairing shared encoder embedding storage with Mooncake RDMA P-to-D KV transport—selecting the decode replica dynamically at prefill completion using fresh KV-headroom metrics while enforcing bounded in-flight handoff semaphores and cross-stage cancellation cleanup prevents orphaned buffers from exhausting `E` or `P` memory.
+In a live three-stage multimodal `E/P/D` deployment (for example pairing shared encoder embedding storage with Mooncake RDMA P-to-D KV transport) selecting the decode replica dynamically at prefill completion using fresh KV-headroom metrics while enforcing bounded in-flight handoff semaphores and cross-stage cancellation cleanup prevents orphaned buffers from exhausting `E` or `P` memory.
 
 ## Results and Boundaries
 

@@ -11,7 +11,7 @@ Quantizing every linear layer uniformly to 4 bits penalizes outlier-sensitive at
 
 When compressing a large Transformer or Mixture-of-Experts (`MoE`) model to fit a strict GPU memory budget (such as an average of `4.8` or `5.5` bits per weight), uniform quantization forces a bad binary choice: uniform `FP8` (`8` bits) exceeds available HBM capacity, whereas uniform `NVFP4` (`4.5` bits) degrades sensitive attention output projections (`o_proj`), early/final decoder blocks, or down-projections enough to hurt reasoning and coding quality.
 
-Assigning higher precision (`FP8` or `BF16`) to the small fraction of sensitive layers while compressing bulk feed-forward weights to `4` bits recovers nearly full accuracy within the target memory envelope—but naive per-matrix bit allocation creates severe serving traps. If an offline solver assigns `FP8` to `q_proj` and `NVFP4` to `k_proj` and `v_proj`, or mixes formats across experts inside a single MoE layer, the serving engine can no longer run a single fused `QKV` projection or grouped MoE GEMM, fracturing CUDA graphs and adding more kernel-launch and activation-conversion latency than the smaller weights ever saved.
+Assigning higher precision (`FP8` or `BF16`) to the small fraction of sensitive layers while compressing bulk feed-forward weights to `4` bits recovers nearly full accuracy within the target memory envelope, but naive per-matrix bit allocation creates severe serving traps. If an offline solver assigns `FP8` to `q_proj` and `NVFP4` to `k_proj` and `v_proj`, or mixes formats across experts inside a single MoE layer, the serving engine can no longer run a single fused `QKV` projection or grouped MoE GEMM, fracturing CUDA graphs and adding more kernel-launch and activation-conversion latency than the smaller weights ever saved.
 
 ## Principles and Analysis
 
@@ -28,12 +28,12 @@ Here `Y_i` is the unquantized reference output of operator `i` across calibratio
 
 Two modeling simplifications deserve explicit attention during capacity and latency planning:
 
-- Unquantized parameter exclusions: layers excluded from the search menu—typically token embeddings, the final `LM head`, `RMSNorm` weights, and MoE router gates—still occupy full `BF16`/`FP32` HBM outside `N_total * b_target`.
+- Unquantized parameter exclusions: layers excluded from the search menu (typically token embeddings, the final `LM head`, `RMSNorm` weights, and MoE router gates) still occupy full `BF16`/`FP32` HBM outside `N_total * b_target`.
 - Additive sensitivity vs latency decoupling: summing local diagonal sensitivities `S_{i, f}` approximates rather than exactly captures non-linear cross-layer error interactions, and `b_{i, f}` measures static HBM footprint rather than GEMM execution time (for example, native `FP8` can execute faster than weight-only `4`-bit kernels at large prefill batch sizes `M` despite costing almost twice the storage bits).
 
 ## Method
 
-Deployable mixed-precision search constrains the integer linear program (`ILP`) directly to the serving engine's fused operator boundaries and natively supported kernel menu (`BF16`, `FP8`, `NVFP4`, `MXFP4`). Coupled projections that execute as one fused GEMM at runtime—specifically `Q + K + V`, `gate + up` MLP projections, and all routed experts belonging to the same MoE layer—are locked into indivisible deployment groups before solving, summing member sensitivities `S_{i, f}` and weight counts `N_i` so every member of a fused operator receives one uniform format. Because exported checkpoints simply tag each layer group with standard per-layer ModelOpt quantization descriptors, vLLM and SGLang load heterogeneous models directly through their existing format dispatchers without a bespoke mixed-precision checkpoint schema.
+Deployable mixed-precision search constrains the integer linear program (`ILP`) directly to the serving engine's fused operator boundaries and natively supported kernel menu (`BF16`, `FP8`, `NVFP4`, `MXFP4`). Coupled projections that execute as one fused GEMM at runtime (specifically `Q + K + V`, `gate + up` MLP projections, and all routed experts belonging to the same MoE layer) are locked into indivisible deployment groups before solving, summing member sensitivities `S_{i, f}` and weight counts `N_i` so every member of a fused operator receives one uniform format. Because exported checkpoints simply tag each layer group with standard per-layer ModelOpt quantization descriptors, vLLM and SGLang load heterogeneous models directly through their existing format dispatchers without a bespoke mixed-precision checkpoint schema.
 
 Offline `AutoQuantize` search and deployment run in five steps:
 
@@ -46,7 +46,7 @@ Offline `AutoQuantize` search and deployment run in five steps:
 ## Results and Boundaries
 
 - Quality-per-byte gain vs offline search cost: sensitivity-guided mixed precision concentrates `FP8`/`BF16` bits onto high-curvature bottlenecks while packing forgiving bulk projections into `NVFP4`/`MXFP4`, at the offline cost of calibration backward passes, multi-format local replay, and ILP solving (documented at `ModelOpt` snapshot `b5f10f8bf96201241c35b86498557bd6fdde10ca`).
-- Serving runtime boundaries: because `AutoQuantize` optimizes output divergence under an effective-bit storage constraint rather than profiled GPU kernel time, keeping multiple quantized kernel families active inside one model (`BF16` + `FP8` + `NVFP4`) can allocate separate backend scratch workspaces, add dynamic activation-quantization transitions between layers, and alter CUDA graph memory footprints. Consequently, a mixed-precision checkpoint often raises peak concurrent throughput by freeing KV-cache memory while leaving batch-size-1 decode latency comparable to—or occasionally slightly slower than—a single uniform kernel path.
+- Serving runtime boundaries: because `AutoQuantize` optimizes output divergence under an effective-bit storage constraint rather than profiled GPU kernel time, keeping multiple quantized kernel families active inside one model (`BF16` + `FP8` + `NVFP4`) can allocate separate backend scratch workspaces, add dynamic activation-quantization transitions between layers, and alter CUDA graph memory footprints. Consequently, a mixed-precision checkpoint often raises peak concurrent throughput by freeing KV-cache memory while leaving batch-size-1 decode latency comparable to (or occasionally slightly slower than) a single uniform kernel path.
 
 ## References
 

@@ -535,6 +535,104 @@ class IncrementalFileLedger:
         return copied
 
 
+class PromptTracker:
+    """Track single-call prompt-token watermarks without masking intra-step drops via averaging."""
+
+    def __init__(self) -> None:
+        """Initialize an empty prompt-token compaction state machine."""
+        self.call_count: int = 0
+        self.committed_peak: int = 0
+        self.committed_compactions: int = 0
+        self.active_call_id: object | None = None
+        self.active_prompt_tokens: int = 0
+        self.seen_call_ids: set[object] = set()
+        self.explicit_compaction_pending: bool = False
+
+    def record_call(self, call_id: object, prompt_tokens: int) -> None:
+        """Record one API call's prompt size; repeated streaming chunks for `call_id` update in place."""
+        if prompt_tokens <= 0:
+            return
+        if self.active_call_id is not None and call_id == self.active_call_id:
+            self.active_prompt_tokens = prompt_tokens
+            self.explicit_compaction_pending = False
+            return
+        if call_id in self.seen_call_ids:
+            return
+        self.explicit_compaction_pending = False
+        if self.active_call_id is not None:
+            self.commit_active()
+        self.active_call_id = call_id
+        self.active_prompt_tokens = prompt_tokens
+        self.seen_call_ids.add(call_id)
+        self.call_count += 1
+
+    def record_compaction(self, event_id: object | None = None) -> None:
+        """Record an explicit transcript compaction marker and clear pre-compaction watermarks."""
+        if event_id is not None:
+            if event_id in self.seen_call_ids:
+                return
+            self.seen_call_ids.add(event_id)
+        if self.explicit_compaction_pending:
+            return
+        compactions_before = self.committed_compactions
+        self.commit_active()
+        if self.committed_compactions == compactions_before:
+            self.committed_compactions += 1
+        self.committed_peak = 0
+        self.active_call_id = None
+        self.active_prompt_tokens = 0
+        self.explicit_compaction_pending = True
+
+    def commit_active(self) -> None:
+        """Fold `active_prompt_tokens` into `(committed_peak, committed_compactions)`."""
+        prompt = self.active_prompt_tokens
+        if prompt <= 0:
+            return
+        if self.committed_peak >= COMPACTION_PEAK_FLOOR_TOKENS and prompt < int(
+            self.committed_peak * COMPACTION_DROP_RATIO
+        ):
+            self.committed_compactions += 1
+            self.committed_peak = prompt
+        elif prompt > self.committed_peak:
+            self.committed_peak = prompt
+
+    def snapshot(
+        self, *, conversation_key: str = "", root_model: str | None = None
+    ) -> PromptTokenTrace:
+        """Return an immutable `PromptTokenTrace` reflecting all recorded calls including the active one."""
+        peak = self.committed_peak
+        compactions = self.committed_compactions
+        active_prompt = self.active_prompt_tokens
+        if active_prompt > 0:
+            if peak >= COMPACTION_PEAK_FLOOR_TOKENS and active_prompt < int(
+                peak * COMPACTION_DROP_RATIO
+            ):
+                compactions += 1
+                peak = active_prompt
+            elif active_prompt > peak:
+                peak = active_prompt
+        return PromptTokenTrace(
+            call_count=self.call_count,
+            latest_prompt_tokens=max(0, active_prompt),
+            peak_prompt_tokens=max(0, peak),
+            compaction_events=compactions,
+            conversation_key=conversation_key,
+            root_model=root_model,
+        )
+
+    def clone(self) -> PromptTracker:
+        """Return a shallow copy used only when folding an incomplete non-newline-terminated EOF line."""
+        copied = PromptTracker()
+        copied.call_count = self.call_count
+        copied.committed_peak = self.committed_peak
+        copied.committed_compactions = self.committed_compactions
+        copied.active_call_id = self.active_call_id
+        copied.active_prompt_tokens = self.active_prompt_tokens
+        copied.seen_call_ids = set(self.seen_call_ids)
+        copied.explicit_compaction_pending = self.explicit_compaction_pending
+        return copied
+
+
 def update_incremental_jsonl_ledger(
     path: Path,
     *,
@@ -928,115 +1026,17 @@ def read_checkpoint_retired_records(session_directory: Path) -> dict[str, tuple[
     with suppress(OSError, UnicodeError, json.JSONDecodeError):
         raw_checkpoint = json.loads(checkpoint_path.read_text(encoding="utf-8"))
         retired = (
-            raw_checkpoint.get("retired_records")
-            if isinstance(raw_checkpoint, dict)
-            else None
+            raw_checkpoint.get("retired_records") if isinstance(raw_checkpoint, dict) else None
         )
         if isinstance(retired, dict):
             return {
-                str(member_key): tuple(str(path) for path in paths if isinstance(path, str) and path)
+                str(member_key): tuple(
+                    str(path) for path in paths if isinstance(path, str) and path
+                )
                 for member_key, paths in retired.items()
                 if isinstance(member_key, str) and isinstance(paths, list)
             }
     return {}
-
-
-class PromptTracker:
-    """Track single-call prompt-token watermarks without masking intra-step drops via averaging."""
-
-    def __init__(self) -> None:
-        """Initialize an empty prompt-token compaction state machine."""
-        self.call_count: int = 0
-        self.committed_peak: int = 0
-        self.committed_compactions: int = 0
-        self.active_call_id: object | None = None
-        self.active_prompt_tokens: int = 0
-        self.seen_call_ids: set[object] = set()
-        self.explicit_compaction_pending: bool = False
-
-    def record_call(self, call_id: object, prompt_tokens: int) -> None:
-        """Record one API call's prompt size; repeated streaming chunks for `call_id` update in place."""
-        if prompt_tokens <= 0:
-            return
-        if self.active_call_id is not None and call_id == self.active_call_id:
-            self.active_prompt_tokens = prompt_tokens
-            self.explicit_compaction_pending = False
-            return
-        if call_id in self.seen_call_ids:
-            return
-        self.explicit_compaction_pending = False
-        if self.active_call_id is not None:
-            self.commit_active()
-        self.active_call_id = call_id
-        self.active_prompt_tokens = prompt_tokens
-        self.seen_call_ids.add(call_id)
-        self.call_count += 1
-
-    def record_compaction(self, event_id: object | None = None) -> None:
-        """Record an explicit transcript compaction marker and clear pre-compaction watermarks."""
-        if event_id is not None:
-            if event_id in self.seen_call_ids:
-                return
-            self.seen_call_ids.add(event_id)
-        if self.explicit_compaction_pending:
-            return
-        compactions_before = self.committed_compactions
-        self.commit_active()
-        if self.committed_compactions == compactions_before:
-            self.committed_compactions += 1
-        self.committed_peak = 0
-        self.active_call_id = None
-        self.active_prompt_tokens = 0
-        self.explicit_compaction_pending = True
-
-    def commit_active(self) -> None:
-        """Fold `active_prompt_tokens` into `(committed_peak, committed_compactions)`."""
-        prompt = self.active_prompt_tokens
-        if prompt <= 0:
-            return
-        if self.committed_peak >= COMPACTION_PEAK_FLOOR_TOKENS and prompt < int(
-            self.committed_peak * COMPACTION_DROP_RATIO
-        ):
-            self.committed_compactions += 1
-            self.committed_peak = prompt
-        elif prompt > self.committed_peak:
-            self.committed_peak = prompt
-
-    def snapshot(
-        self, *, conversation_key: str = "", root_model: str | None = None
-    ) -> PromptTokenTrace:
-        """Return an immutable `PromptTokenTrace` reflecting all recorded calls including the active one."""
-        peak = self.committed_peak
-        compactions = self.committed_compactions
-        active_prompt = self.active_prompt_tokens
-        if active_prompt > 0:
-            if peak >= COMPACTION_PEAK_FLOOR_TOKENS and active_prompt < int(
-                peak * COMPACTION_DROP_RATIO
-            ):
-                compactions += 1
-                peak = active_prompt
-            elif active_prompt > peak:
-                peak = active_prompt
-        return PromptTokenTrace(
-            call_count=self.call_count,
-            latest_prompt_tokens=max(0, active_prompt),
-            peak_prompt_tokens=max(0, peak),
-            compaction_events=compactions,
-            conversation_key=conversation_key,
-            root_model=root_model,
-        )
-
-    def clone(self) -> PromptTracker:
-        """Return a shallow copy used only when folding an incomplete non-newline-terminated EOF line."""
-        copied = PromptTracker()
-        copied.call_count = self.call_count
-        copied.committed_peak = self.committed_peak
-        copied.committed_compactions = self.committed_compactions
-        copied.active_call_id = self.active_call_id
-        copied.active_prompt_tokens = self.active_prompt_tokens
-        copied.seen_call_ids = set(self.seen_call_ids)
-        copied.explicit_compaction_pending = self.explicit_compaction_pending
-        return copied
 
 
 def build_normalized_call_usage(

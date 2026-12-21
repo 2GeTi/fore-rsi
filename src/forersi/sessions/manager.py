@@ -385,9 +385,7 @@ def open_session_index(*, write: bool = False) -> Generator[sqlite3.Connection]:
     index_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     resolved_index = index_path.resolve()
     needs_init = resolved_index not in INITIALIZED_SESSION_INDEXES or not resolved_index.is_file()
-    with closing(
-        sqlite3.connect(resolved_index, timeout=30.0, isolation_level=None)
-    ) as index:
+    with closing(sqlite3.connect(resolved_index, timeout=30.0, isolation_level=None)) as index:
         for pragma_sql in (
             "PRAGMA journal_mode=WAL",
             "PRAGMA synchronous=NORMAL",

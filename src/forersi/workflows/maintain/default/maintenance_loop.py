@@ -17,11 +17,6 @@ from loguru import logger
 from forersi.reporting import BASELINE_ID
 from forersi.utils.paths import write_private_text
 from forersi.utils.prompt_renderer import merge_prompts
-from forersi.workflow_runtimes.base_agent import (
-    AgentKickedTurnError,
-    AgentQuotaExhaustedError,
-    AgentTransientTurnError,
-)
 from forersi.workflow_runtimes.exploration_pool import ExplorationItem
 from forersi.workflow_runtimes.host_pulse import compute_touched_file_line_deltas
 from forersi.workflow_runtimes.hygiene import find_stray_build_artifacts
@@ -32,6 +27,11 @@ from forersi.workflow_runtimes.task_pool_workflow import (
     operator_intent_digest,
 )
 from forersi.workflow_runtimes.turn1_briefing import should_rotate_conversation
+from forersi.workflow_runtimes.turn_errors import (
+    AgentKickedTurnError,
+    AgentQuotaExhaustedError,
+    AgentTransientTurnError,
+)
 from forersi.workflow_runtimes.working_register import append_working_register_reminder
 from forersi.workflow_runtimes.workspace_patches import archive_retired_workspace
 from forersi.workflow_runtimes.workspace_provisioning import remove_provisioned_workspace
@@ -77,7 +77,6 @@ __all__ = [
     "execute_maintenance_decision",
     "resolve_finish_target_candidate",
     "run_blind_check_passes",
-    "run_blind_maintenance_checker",
     "run_maintainer_graph_cycle",
     "run_maintenance_subflow",
 ]
@@ -114,7 +113,7 @@ async def run_maintenance_subflow(
         revision = workflow.task.current_task
         if revision is None:
             break
-        maintainer = await workflow.ensure_maintainer_member(workspace_id)
+        maintainer = await workflow.ensure_lead_member(workspace_id)
         queued = tuple(workflow.checkpoint.pending_wake_reasons)
         if queued:
             wake_reasons = tuple(dict.fromkeys((*wake_reasons, *queued)))
@@ -634,13 +633,16 @@ async def execute_maintenance_decision(
             )
         workflow.exploration_pool.update(decision.candidate_id, status="pending_confirmation")
         try:
-            active_checker, verdict = await run_blind_maintenance_checker(
-                workflow,
-                revision,
-                decision=decision,
-                candidate=cand,
-                workspace_id=workspace_id,
-                checker=checker,
+            active_checker, verdict = await workflow.run_resilient_checker_turn(
+                workspace_id,
+                lambda ch: run_blind_check_passes(
+                    ch,
+                    revision,
+                    decision=decision,
+                    candidate=cand,
+                ),
+                explicit_checker=checker,
+                retry_delay_seconds=20.0,
             )
         except BaseException:
             # Stage: restore prior status before propagating cancellation or fault.
@@ -745,13 +747,16 @@ async def execute_maintenance_decision(
         return False, ("candidate_promoted_continue",)
 
     target_candidate = resolve_finish_target_candidate(workflow, decision.candidate_id)
-    _, verdict = await run_blind_maintenance_checker(
-        workflow,
-        revision,
-        decision=decision,
-        candidate=target_candidate,
-        workspace_id=workspace_id,
-        checker=checker,
+    _, verdict = await workflow.run_resilient_checker_turn(
+        workspace_id,
+        lambda ch: run_blind_check_passes(
+            ch,
+            revision,
+            decision=decision,
+            candidate=target_candidate,
+        ),
+        explicit_checker=checker,
+        retry_delay_seconds=20.0,
     )
     if not verdict.approved:
         notice = f"[Checker rejected session finish] {verdict.reason}"
@@ -765,29 +770,6 @@ async def execute_maintenance_decision(
     if stop_cond:
         workflow.task.confirm_stop_condition(revision, stop_cond, verdict.reason)
     return True, ()
-
-
-async def run_blind_maintenance_checker(
-    workflow: ForersiMaintainWorkflow,
-    revision: TaskRevision,
-    *,
-    decision: MaintenanceTurnDecision,
-    candidate: ExplorationItem | None,
-    workspace_id: str,
-    checker: CheckerAgent | None = None,
-) -> tuple[CheckerAgent, MaintenanceCheckDecision]:
-    """Run `run_blind_check_passes` with transient retry and quota failover."""
-    return await workflow.run_resilient_checker_turn(
-        workspace_id,
-        lambda ch: run_blind_check_passes(
-            ch,
-            revision,
-            decision=decision,
-            candidate=candidate,
-        ),
-        explicit_checker=checker,
-        retry_delay_seconds=20.0,
-    )
 
 
 async def run_blind_check_passes(

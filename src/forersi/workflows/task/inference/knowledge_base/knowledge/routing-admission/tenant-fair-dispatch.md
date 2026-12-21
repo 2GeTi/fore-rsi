@@ -24,7 +24,7 @@ When sharing capacity across tenants or multi-step agent programs, two distinct 
 
 ## Method
 
-Bind per-flow queues strictly to gateway-authenticated tenant or session identities rather than unverified client-supplied headers; otherwise, a single caller can mint random IDs to split one heavy batch across hundreds of apparent flows (a Sybil fairness bypass). Similarly, turn-depth policies require a dedicated session identity per conversation—aggregating unrelated anonymous traffic into one shared default bucket turns its cumulative counter into meaningless noise.
+Bind per-flow queues strictly to gateway-authenticated tenant or session identities rather than unverified client-supplied headers; otherwise, a single caller can mint random IDs to split one heavy batch across hundreds of apparent flows (a Sybil fairness bypass). Similarly, turn-depth policies require a dedicated session identity per conversation, aggregating unrelated anonymous traffic into one shared default bucket turns its cumulative counter into meaningless noise.
 
 Maintain a clean architectural split across layers: the gateway flow controller owns per-flow waiting queues, saturation holdbacks, TTL expiry, and in-flight dispatch reservations; stateless replica scorers rank healthy backend GPUs without maintaining hidden secondary queues; and backend engines enforce step-by-step GPU batch fairness (see [engine token-fairness counters](../engine-scheduling/token-fairness-counters.md)). Note also that uncoordinated per-replica gateway processes only enforce local fairness across the traffic each frontend sees.
 
@@ -41,7 +41,7 @@ Existing gateways differ in reconciliation depth: AIBrix's basic VTC plugin (`vt
 ## Results and Boundaries
 
 - Measured outcome: Source analysis of `llm-d` and AIBrix alongside published VTC and DLPM/D2LPM scheduling evaluations confirms that per-flow token-fair queues prevent single-tenant batch floods from blocking interactive tenants and account accurately for asymmetric prompt/generation lengths, unlike request-count round-robin or global FIFO queues.
-- Trade-offs and boundaries: Turn-priority boosts multi-turn completion rates and prefix hits at the direct expense of first-turn newcomers; under `llm-d`'s default parameters (`timeWeight = 0.05/s`, `requestTTL = 60s`), maximum aging credit reaches only `0.05 * 60 = 3` turn-equivalents, meaning a turn-1 newcomer can never overtake an active turn-5 session stream before expiring under sustained congestion. Finally, gateway dispatch fairness only controls when requests enter the backend pool—once admitted, long generation streams still require engine-level iteration fairness or chunked prefill limits to avoid monopolizing GPU decode steps.
+- Trade-offs and boundaries: Turn-priority boosts multi-turn completion rates and prefix hits at the direct expense of first-turn newcomers; under `llm-d`'s default parameters (`timeWeight = 0.05/s`, `requestTTL = 60s`), maximum aging credit reaches only `0.05 * 60 = 3` turn-equivalents, meaning a turn-1 newcomer can never overtake an active turn-5 session stream before expiring under sustained congestion. Finally, gateway dispatch fairness only controls when requests enter the backend pool, once admitted, long generation streams still require engine-level iteration fairness or chunked prefill limits to avoid monopolizing GPU decode steps.
 
 ## References
 
