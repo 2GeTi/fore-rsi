@@ -908,8 +908,9 @@ async def run_blind_check_passes(
                 base_directory=audit_base,
             ),
             retry_prompt=(
-                "Read complete modified/caller modules, reconcile target items and tests "
-                f"cleanly, then submit `{BlindTechnicalReview.tool_name}`."
+                "Without repeating module reads or checks you already finished, please address "
+                "any missing inspection or validation item above, summarize your Pass-1 findings "
+                f"briefly if you have not already, and submit them via `{BlindTechnicalReview.tool_name}`."
             ),
         )
         pass2_ctx: dict[str, object] = {
@@ -931,8 +932,9 @@ async def run_blind_check_passes(
                 is_zero_code_closure=zero_code,
             ),
             retry_prompt=(
-                "Verify code quality, bilingual docs, real checks, and PR authorization via "
-                f"`{MaintenanceCheckDecision.tool_name}`."
+                "Without repeating file reads or local checks you already ran, please address "
+                "any remaining Pass-2 validation item above, summarize your verdict briefly if "
+                f"you have not already, and submit it via `{MaintenanceCheckDecision.tool_name}`."
             ),
         )
     finally:

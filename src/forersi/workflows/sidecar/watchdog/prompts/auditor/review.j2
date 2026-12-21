@@ -1,11 +1,12 @@
 {{ telemetry_header }}
-{% if inner_telemetry_header is defined and inner_telemetry_header %}
+{%- if inner_telemetry_header is defined and inner_telemetry_header %}
 
 {{ inner_telemetry_header }}
-{% endif %}
+{%- endif %}
 
-Let's do check-in #{{ review_number }} on `{{ target_session_directory }}`{% if inner_session_directory is defined and inner_session_directory %} (together with its managed Layer-1 inner session at `{{ inner_session_directory }}`){% endif %}. I am waking you up now because {{ wake_reasons | human_wake_reasons }}.{% if combined_spend_telemetry is defined and combined_spend_telemetry %} Combined outer and inner spend stands at {{ combined_spend_telemetry | human_budget }}.{% endif %} The task charter is at `{{ operator_intent_path }}`, and our primary principle guides on disk are {{ principle_paths }}.
-{% include "principles/periodic_principles_refresh.j2" %}
+Let's do check-in #{{ review_number }} on `{{ target_session_directory }}`{% if inner_session_directory is defined and inner_session_directory %} (together with its managed Layer-1 inner session at `{{ inner_session_directory }}`){% endif %}. I am waking you up now because {{ wake_reasons | human_wake_reasons }}.{% if combined_spend_telemetry is defined and combined_spend_telemetry %} Combined outer and inner spend stands at {{ combined_spend_telemetry | human_budget }}.{% endif %} The task charter is at `{{ operator_intent_path }}`, and our primary principle guides on disk are {{ principle_paths | human_list(code=true) }}.
+
+{% include "principles/periodic_principles_refresh.j2" -%}
 Please take a real firsthand look at what is happening on disk rather than skimming line-count summaries, isolated `git diff` hunks, `record.md`, or `report.md`:
 - Open the modified core source files in the active or newly settled workspace checkouts in full together with their upstream callers and downstream consumers, check `shared/` capability probes and cached literature/repos (`cache/literature/`, `cache/repos/`), and read raw `artifacts/` outputs and execution logs directly (including convergence curves and actual output behavior distributions) to see whether the core mechanism genuinely fires and is converging toward the external floor and target.
 - Check yourself honestly first: did what you expected last time actually show up in the raw files, or have we been letting routes lag external floors, stop training halfway, or drift after compaction? Then cross-check every participant visible at your layer (on Layer 1: active workers plus `Checker`-promoted `mature` nodes against full source and raw `artifacts/`; on Layer 2: outer `Supervisor`, outer `Checker`, and the managed Layer-1 workers, inner `Watchdog`, and inner `Checker`).

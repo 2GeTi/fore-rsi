@@ -736,7 +736,11 @@ async def run_blind_rsi_checker(
         await checker.request_submission(
             p1_body,
             checker.pass1_tools,
-            retry_prompt="Call `submit_workflow_code_and_craft_audit` now.",
+            retry_prompt=(
+                "Without repeating file reads or checks you already ran, please summarize your "
+                "Pass-1 findings briefly if you have not already and submit them via "
+                "`submit_workflow_code_and_craft_audit`."
+            ),
         )
 
         p2_body = workflow.render_role_prompt(
@@ -763,7 +767,11 @@ async def run_blind_rsi_checker(
         await checker.request_submission(
             p2_body,
             checker.pass2_tools,
-            retry_prompt="Call `submit_workflow_check` now.",
+            retry_prompt=(
+                "Without repeating file reads or checks you already ran, please summarize your "
+                "Pass-2 findings briefly if you have not already and submit your verdict via "
+                "`submit_workflow_check`."
+            ),
         )
         if checker.pending_pass2 is None:
             raise RuntimeError("RSI Checker did not call `submit_workflow_check`.")

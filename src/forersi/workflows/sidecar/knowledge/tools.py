@@ -354,7 +354,9 @@ class CuratorAgent(BaseAgent):
             step="curate_knowledge",
             validate=lambda item: commit_curation_turn(self, item),
             retry_prompt=(
-                f"Resolve the validation issue above and submit your turn via `{CurationTurnDecision.tool_name}`."
+                "Without repeating file reads or searches you already finished, please address "
+                "any validation issue above, share a brief plain-text summary if anything "
+                f"changed, and submit your turn via `{CurationTurnDecision.tool_name}`."
             ),
         )
 
@@ -471,7 +473,9 @@ class CheckerAgent(BaseAgent):
                     decision=item,
                 ),
                 retry_prompt=(
-                    f"Complete your independent audit and submit via `{KnowledgeCheckDecision.tool_name}`."
+                    "Without repeating file reads or checks you already ran, please summarize your "
+                    "review findings briefly if you have not already (and address any validation "
+                    f"issue above), then submit your verdict via `{KnowledgeCheckDecision.tool_name}`."
                 ),
             )
         finally:
