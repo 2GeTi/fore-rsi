@@ -16,7 +16,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from forersi.agent_runtimes.tool_mcp import register_agent_tool
 from forersi.config import AgentConfig
 from forersi.reporting import BASELINE_ID
-from forersi.utils.prompt_renderer import merge_prompts
+from forersi.utils.prompt_renderer import format_human_list, merge_prompts
 from forersi.utils.research_fetch import build_research_mcp_tools
 from forersi.workflow_runtimes.base_agent import BaseAgent, ExpectedToolCalls
 from forersi.workflow_runtimes.exploration_pool import ExplorationItem, ExplorationPool
@@ -310,25 +310,25 @@ class CheckerAgent(BaseAgent):
             candidate_ids=[s.exploration_id for s in specs],
         )
         task_file_line = (
-            f"- Task revision file: `{rev.revision_file_path.resolve()}`"
+            f"The task revision file is `{rev.revision_file_path.resolve()}`"
             if rev is not None
-            else "- Task revision file: `(none)`"
+            else "No task revision file is persisted yet"
         )
+        stops_txt = format_human_list(stop_conditions, empty="none declared", code=True)
         blocks = [
             header,
-            "## Blind Publication & Stop-Condition Verification",
-            f"- Target session root: `{target_dir}`",
-            task_file_line,
-            f"- Operator task charter: `{operator_intent_file_path(target_dir)}`",
+            f"\nPlease run a fresh, zero-context blind verification on session `{target_dir}`. "
+            f"{task_file_line}, the operator charter is at `{operator_intent_file_path(target_dir)}`, "
+            f"declared whole-task stop conditions are {stops_txt}, and our verification standards on "
+            f"disk are {standards}.",
         ]
-        for ref_label, ref_path in collect_shared_reference_frame_paths(target_dir):
-            blocks.append(f"- {ref_label} (mandatory primary check): `{ref_path}`")
-        blocks.extend(
-            [
-                f"- Declared whole-task `stop_conditions`: {stop_conditions}",
-                f"- Verification standards (read on demand): {standards}",
-            ]
-        )
+        ref_frame_items = collect_shared_reference_frame_paths(target_dir)
+        if ref_frame_items:
+            blocks.append(
+                "Shared reference-frame files to open and check before reading author claims:"
+            )
+            for ref_label, ref_path in ref_frame_items:
+                blocks.append(f"- {ref_label}: `{ref_path}`")
         for spec in specs:
             item = pool.get(spec.exploration_id)
             item_dir = pool.item_directory(spec.exploration_id, item.name)
@@ -338,58 +338,62 @@ class CheckerAgent(BaseAgent):
                 else (Path(item.code_workspace_path) if item.code_workspace_path else item_dir)
             )
             artifacts_dir = item_dir / "artifacts"
+            mode_bits: list[str] = []
+            if spec.is_baseline:
+                mode_bits.append("baseline #0 calibration")
+            if spec.publish:
+                mode_bits.append("requesting milestone publication")
+            if spec.is_finish:
+                mode_bits.append("requesting whole-task finish sign-off")
+            mode_txt = ", ".join(mode_bits) if mode_bits else "standard candidate promotion check"
+            req_conds = format_human_list(
+                spec.requested_adopted_conditions,
+                empty="none (stepping-stone / infrastructure / external-floor parity candidate)",
+                code=True,
+            )
             reflection_line = (
-                f"\n- Author reference-frame & working-mode reflection to cross-check against raw `artifacts/`: "
+                f"\n- Author's reflection to cross-check against raw files AFTER your own inspection: "
                 f"{spec.working_mode_reflection}"
                 if spec.working_mode_reflection.strip()
                 else ""
             )
             blocks.append(
                 f"\n### Candidate `#{spec.exploration_id}`: `{item.name}`\n"
-                f"- Flags: `is_baseline={'true' if spec.is_baseline else 'false'}`, "
-                f"`publish={'true' if spec.publish else 'false'}`, "
-                f"`is_finish={'true' if spec.is_finish else 'false'}`\n"
-                f"- Requested `adopted_conditions`: {list(spec.requested_adopted_conditions)}\n"
-                f"- Checkout (primary code check target): `{checkout}`\n"
-                f"- Raw artifacts (primary measurement & output-behavior ground truth): `{artifacts_dir}`\n"
+                f"- Review scope: {mode_txt}; requested `adopted_conditions`: {req_conds}\n"
+                f"- Isolated checkout to inspect first: `{checkout}`\n"
+                f"- Raw `artifacts/` directory (ground truth for parity, convergence, and output behavior): `{artifacts_dir}`\n"
                 f"- Experiment report JSON: `{item_dir / 'experiment_report.json'}`\n"
-                f"- Candidate working record (check AFTER raw code & `artifacts/`): `{item_dir / item.exploration_record_path}`\n"
-                f"- Author claim to falsify AFTER inspecting raw code & artifacts: {spec.author_claim_headline}"
+                f"- Author working record (open only AFTER reading raw code and `artifacts/`): `{item_dir / item.exploration_record_path}`\n"
+                f"- Author's claim to test and falsify AFTER your raw inspection: {spec.author_claim_headline}"
                 f"{reflection_line}"
             )
             if spec.knowledge_note is not None:
                 blocks.append(
-                    f"- Attached `KnowledgeNoteProposal` (`{spec.knowledge_note.kind}` -> "
-                    f"`{spec.knowledge_note.relative_path}`): verify factual grounding and "
+                    f"- Attached knowledge note proposal (`{spec.knowledge_note.kind}` -> "
+                    f"`{spec.knowledge_note.relative_path}`), verify primary-artifact grounding and "
                     "signal-to-noise before setting `approve_knowledge_note`:\n"
                     f"{spec.knowledge_note.body_markdown}"
                 )
 
         blocks.append(
-            "\nProactively inspect firsthand raw content beyond `git diff` (`git diff` only "
-            "locates touched files; NEVER judge from diff hunks alone): read complete post-edit "
-            "target source files on disk plus upstream callers and downstream consumers end to end "
-            "(checking full-chain ordering, single-owner state, and leftover dead code), read "
-            "complete rendered prompts and full document chapters outside the diff, inspect `#0` "
-            "workload parity, shared reference-frame files, and raw runtime outputs (`artifacts/`, "
-            "step-by-step or sample-by-sample actual behavior distributions, and raw logs), and "
-            "re-read relevant verification standards in full BEFORE weighing the author's claim or "
-            "reflection (never rely on summaries, counters, or silent `read_file` box-ticking). "
-            "Explicitly state in `independent_reconstruction` and `reason`: (1) the specific "
-            "principles you applied; (2) the firsthand full-module source and raw `artifacts/` "
-            "behavior/convergence evidence you verified directly; and (3) your verdict against the "
-            "reference-frame gap. Approve clean first-time permissible external-floor "
-            "reproductions, verified evaluation infrastructure, or clean decomposition stepping "
-            "stones with `adopted_conditions=[]` (confirming deleted branches on decomposition "
-            "nodes are dead paths with instance-by-instance output parity across evaluation splits "
-            "and degenerate boundaries). Reject with `'premise_or_bloat'` (never `'prose_only'`) "
-            "any candidate that bypasses a known substantially stronger permissible external floor "
-            "to reinvent a weak wheel from scratch, truncates training far below the expected "
-            "target level, leaves trial remnants or wrapper bloat, or shows action/mechanism "
-            "degradation or silent fallback in raw `artifacts/` while relying on beating a weak "
-            "`#0` to claim `mature` promotion. Reserve `'prose_only'` strictly for clean, valid "
-            "implementations whose conclusion phrasing overstated an auxiliary detail. Submit via "
-            "`submit_publication_check`."
+            "\nHow to run this check: use `git diff` strictly to locate which files changed, and "
+            "never judge from diff hunks alone. Read the complete post-edit source modules on disk "
+            "together with their upstream callers and downstream consumers (checking single-owner "
+            "state, call-chain wiring, and dead code), read full rendered prompts or doc chapters "
+            "outside the diff when touched, verify 100% `#0` workload parity and shared reference-frame "
+            "anchors, and open raw `artifacts/` logs and step-by-step/sample-by-sample output "
+            "distributions BEFORE weighing the author's claim or reflection. Write a clear, candid "
+            "reply and record in `independent_reconstruction` and `reason`: (1) the governing "
+            "principles you applied, (2) what you verified firsthand across complete modules and "
+            "raw `artifacts/`, and (3) how the result stands against `#0`, external floors, and "
+            "target ceilings. Approve clean external-floor reproductions, verified evaluation "
+            "infrastructure, or verified dead-path decomposition stepping stones with "
+            "`adopted_conditions=[]`. Reject with `'premise_or_bloat'` (never `'prose_only'`) any "
+            "candidate that ignores a known stronger permissible external floor to reinvent a weak "
+            "wheel, cuts training short far below target, leaves trial remnants or wrapper/unit-test "
+            "bloat, or hides degenerate output behavior or silent fallback behind a scalar delta over "
+            "`#0`. Reserve `'prose_only'` strictly for clean, valid implementations whose conclusion "
+            "wording overstated a minor detail. When ready, call `submit_publication_check`."
         )
         return "\n".join(blocks)
 
@@ -425,7 +429,10 @@ class CheckerAgent(BaseAgent):
             ok = await self.request_submission(
                 prompt,
                 self.publication_tools,
-                retry_prompt="Call `submit_publication_check(verdicts=[...], stop_confirmation=...)` now.",
+                retry_prompt=(
+                    "Please give a brief summary reply if you have not already, then submit your "
+                    "blind review verdict via `submit_publication_check`."
+                ),
             )
             if not ok or self.pending_publication_check is None:
                 raise RuntimeError(
@@ -453,19 +460,22 @@ class CheckerAgent(BaseAgent):
         )
         prompt = (
             f"{build_zero_prose_telemetry_header(target_dir)}\n\n"
-            "## Blind `--reference` Frontier Adoption Verification\n"
-            f"- Target session directory: `{target_dir}`\n"
-            f"- Operator task charter: `{intent_path}`\n"
-            f"{ref_frame_lines}"
-            f"- Standards on disk: {standards}\n\n"
+            f"Please run a fresh, zero-context blind check on the proposed `--reference` frontier "
+            f"adoption plan for session `{target_dir}` (operator charter: `{intent_path}`; "
+            f"standards on disk: {standards}).\n"
+            f"{ref_frame_lines}\n"
             f"{plan_summary}\n\n"
-            "Inspect the referenced primary checkouts, measurements, and workload/constraint "
-            "compatibility directly on disk, then call `submit_reference_check`."
+            "Open the referenced primary checkouts, raw measurements, and task constraints directly "
+            "on disk to confirm workload and invariant compatibility, write a clear brief reply "
+            "with what you verified, and call `submit_reference_check`."
         )
         ok = await self.request_submission(
             prompt,
             self.reference_tools,
-            retry_prompt="Call `submit_reference_check(approved=..., reason=...)` now.",
+            retry_prompt=(
+                "Please give a brief summary reply if needed and submit your verdict via "
+                "`submit_reference_check`."
+            ),
         )
         if not ok or self.pending_reference_decision is None:
             raise RuntimeError(f"{self.get_full_name()} did not call `submit_reference_check`.")

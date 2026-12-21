@@ -872,7 +872,7 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
         if kicked:
             self.checkpoint.current_stage = "diagnose_inner"
             self.checkpoint.pending_feedback = (
-                f"[Outer Watchdog anti-corruption reset from {sender}] {reason}"
+                f"Outer Watchdog (`{sender}`) triggered an anti-corruption reset: {reason}"
             )
             self.save_checkpoint()
             self.operator_interrupt.set()
@@ -961,6 +961,6 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
         """Forward a non-blocking charter ambiguity note from outer `Watchdog` to `Coordinator`."""
         if self.coordinator is not None:
             self.coordinator.deliver_inbox_message(
-                f"[Watchdog intent ambiguity notice from {source}] {note}",
+                f"Heads-up from `{source}` about a possible ambiguity in the task charter: {note}",
                 sender=source,
             )

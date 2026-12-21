@@ -28,7 +28,9 @@ from forersi.workflow_runtimes.turn_errors import (
     AgentQuotaExhaustedError,
     AgentTransientTurnError,
 )
+from forersi.workflow_runtimes.working_register import should_replenish_full_principles
 from forersi.workflow_runtimes.workspace_provisioning import compute_workspace_fingerprint
+from forersi.workflows.principles import resolve_principle_paths
 
 from .checkpoint import (
     EXPERIMENTERS_WORKGROUP_NAME,
@@ -174,8 +176,8 @@ class ExperimentLeaseTable:
                         study_prompt,
                         spec.expected_tool_calls(),
                         retry_prompt=(
-                            f"Write `{self.workflow.runbook_path}` and call "
-                            "`complete_environment_study` now."
+                            f"Please make sure `{self.workflow.runbook_path}` is written on disk, "
+                            "give a brief clear summary reply, and call `complete_environment_study`."
                         ),
                         is_step_complete=self.workflow.runbook_path.is_file,
                     )
@@ -344,8 +346,9 @@ class ExperimentLeaseTable:
                         run_prompt,
                         spec.expected_tool_calls(),
                         retry_prompt=(
-                            "Settle or track your claimed/queued experiment via "
-                            "`submit_experiment_report`, `track_experiment`, or `return_queued_experiment`."
+                            "Please give a brief clear summary reply if needed, then settle or "
+                            "track your claimed/queued experiment via `submit_experiment_report`, "
+                            "`track_experiment`, or `return_queued_experiment`."
                         ),
                     )
                 else:
@@ -436,8 +439,9 @@ class ExperimentLeaseTable:
                         check_prompt,
                         spec.expected_tool_calls(),
                         retry_prompt=(
-                            "Call `submit_experiment_report`, `track_experiment`, or "
-                            "`return_queued_experiment` for your tracked run(s)."
+                            "Please give a brief clear summary reply if needed, then call "
+                            "`submit_experiment_report`, `track_experiment`, or "
+                            "`return_queued_experiment` for your due run(s)."
                         ),
                     )
 
@@ -612,6 +616,22 @@ class ExperimentLeaseTable:
         exploration_id: str | None = None,
     ) -> str:
         """Render `common/user.j2` + `template` for `agent`."""
+        compacted_now = (
+            agent.observed_compaction_events > 0 or agent.compaction_detected_since_last_step
+        )
+        enriched = dict(context)
+        enriched.setdefault("compaction_reanchor_due", compacted_now)
+        enriched.setdefault(
+            "principle_reanchor_paths",
+            [str(p) for p in resolve_principle_paths(("eval", "oversight", "code_style"))],
+        )
+        enriched.setdefault(
+            "replenish_full_principles",
+            should_replenish_full_principles(
+                turn_index=len(self.workflow.exploration_pool.list()) + 1,
+                compacted=compacted_now,
+            ),
+        )
         user_hdr = self.workflow.render_role_prompt(
             "common/user.j2",
             {
@@ -622,7 +642,7 @@ class ExperimentLeaseTable:
         )
         body = self.workflow.render_role_prompt(
             template,
-            context,
+            enriched,
             exploration_id=exploration_id,
         )
         return merge_prompts([user_hdr, body])

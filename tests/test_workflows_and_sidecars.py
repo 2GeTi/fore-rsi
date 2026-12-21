@@ -155,7 +155,7 @@ def stage_zero_api_claude_workflow_driver(bin_dir: Path, sess_dir: Path) -> Path
         "            assert not tool_err(res), res\n"
         "            return\n\n"
         "        if 'submit_watchdog_audit' in tools:\n"
-        "            assert 'Zero-Prose Physical Telemetry Header' in prompt\n"
+        "            assert 'Here is the live on-disk picture for session' in prompt\n"
         "            intent_file = SESS_DIR / 'shared' / 'operator_intent.md'\n"
         "            res = await client.call_tool('submit_watchdog_audit', {\n"
         "                'action': 'observe',\n"
@@ -214,7 +214,7 @@ def stage_zero_api_claude_workflow_driver(bin_dir: Path, sess_dir: Path) -> Path
         "            assert not tool_err(res), res\n"
         "            return\n\n"
         "        if 'submit_publication_check' in tools:\n"
-        "            assert 'Zero-Prose Physical Telemetry Header' in prompt\n"
+        "            assert 'Here is the live on-disk picture for session' in prompt\n"
         "            is_cand1 = '### Candidate `#1`:' in prompt\n"
         "            eid = '1' if is_cand1 else '0'\n"
         "            pool = ExplorationPool(SESS_DIR, read_only=True)\n"
@@ -494,9 +494,12 @@ async def test_task_default_full_lifecycle_with_attached_checker_and_watchdog(
                 "last_checkin_metrics": {"elapsed_seconds": 1, "nodes_total": 0},
             },
         )
-        assert "[CHECK-IN RECONCILIATION]" in telemetry_hdr
-        assert "[WORKSPACE CODE FOOTPRINT]" in telemetry_hdr
-        assert "study_rounds=3 | cached_fulltext_papers=2 | cached_repos=1" in telemetry_hdr
+        assert "What changed since our last check-in" in telemetry_hdr
+        assert "Codebase footprint on lead checkout" in telemetry_hdr
+        assert (
+            "3 study round(s) completed, 2 unpacked full-text paper(s) in `cache/literature/`, "
+            "1 cloned external repo(s)"
+        ) in telemetry_hdr
 
         # 4. Verify parsimonious frontier ranking (`45L` outranks `420L` within `<= 1e-4` equivalence).
         ws_bloated = sess_dir / "workspaces" / "2-bloated-tie"
@@ -1077,8 +1080,8 @@ async def test_custom_workflow_overlay_hot_switch_rollback_and_rsi_first_lap(
             first_lap_hdr = build_zero_prose_telemetry_header(
                 sess_dir, first_lap_summary=lap_summary
             )
-            assert "[FIRST-LAP HYPOTHESIS]" in first_lap_hdr
-            assert "slots_on_active_workflow=1" in first_lap_hdr
+            assert "Active workflow-switch first-lap hypothesis" in first_lap_hdr
+            assert "1 slot(s) currently run the new workflow" in first_lap_hdr
         finally:
             await wf.close_workflow()
             await rsi_wf.close_workflow()

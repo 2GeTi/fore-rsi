@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Declarative `RSI_STATE_GRAPH` evolution loop with `Zero-Prose Telemetry Header` and zero `settled==0` lock."""
+"""Declarative `RSI_STATE_GRAPH` evolution loop with natural situational briefings and zero `settled==0` lock."""
 
 from __future__ import annotations
 
@@ -56,7 +56,10 @@ from forersi.workflow_runtimes.turn_errors import (
     AgentKickedTurnError,
     AgentQuotaExhaustedError,
 )
-from forersi.workflow_runtimes.working_register import append_working_register_reminder
+from forersi.workflow_runtimes.working_register import (
+    append_working_register_reminder,
+    should_replenish_full_principles,
+)
 from forersi.workflows.principles import resolve_principle_paths
 from forersi.workflows.rsi.change_ledger import compute_directory_overlay_ledger
 
@@ -114,7 +117,7 @@ RSI_STATE_GRAPH: StateGraph[RsiStep] = StateGraph(
         ),
         StepSpec(
             state=RsiStep.DIAGNOSE_INNER,
-            purpose="Inspect Zero-Prose Telemetry Header and primary inner corpus, candidate source, and raw artifacts to observe in 1 step or scope workflow evolution.",
+            purpose="Inspect the natural situational briefing and primary inner corpus, candidate source, and raw artifacts to observe in 1 step or scope workflow evolution.",
             template="supervisor/inspect_and_diagnose.j2",
             exit_tools=frozenset({"submit_evidence_and_dynamics_review"}),
             allowed_next=frozenset({RsiStep.SLEEP_MONITOR_INNER, RsiStep.EVOLVE_OR_OBSERVE}),
@@ -266,7 +269,11 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
                 principle_reanchor_paths=[str(p) for p in rsi_principle_paths],
             )
             if inner_dir is not None
-            else "## Zero-Prose Physical Telemetry Header\n- No active inner session bound yet."
+            else (
+                "No active inner task session is bound on disk yet. Once you launch and attach "
+                "one via `attach_inner_session`, its live on-disk metrics, code footprint, and "
+                "node artifacts will appear right here."
+            )
         )
         user_hdr = workflow.render_role_prompt(
             "common/user.j2",
@@ -288,6 +295,12 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
             else {}
         )
         intent_path = operator_intent_file_path(workflow.session_directory)
+        compacted_now = supervisor.observed_compaction_events > 0
+        replenish_principles = should_replenish_full_principles(
+            turn_index=workflow.checkpoint.supervisor_review_number + 1,
+            compacted=compacted_now,
+            stage_inflection=bool(first_lap_summary or feedback),
+        )
         common_ctx: dict[str, Any] = {
             "revision": rev.revision_number,
             "task_file": rev.revision_file_path.resolve(),
@@ -302,8 +315,10 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
             "inner_primary_paths": build_inner_primary_paths(inner_dir),
             "observing_candidate_id": workflow.checkpoint.observing_candidate_id,
             "first_lap_hypothesis": first_lap_summary,
+            "compaction_reanchor_due": compacted_now,
+            "replenish_full_principles": replenish_principles,
             "principle_reanchor_due": (
-                supervisor.observed_compaction_events > 0
+                compacted_now
                 or workflow.checkpoint.supervisor_review_number >= 1
                 or bool(wake_reasons)
             ),
@@ -356,7 +371,10 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
                         feedback=feedback,
                     ),
                     RSI_STATE_GRAPH.get(RsiStep.BOOTSTRAP_BASELINE).expected_tool_calls(),
-                    retry_prompt="Register `#0` via `create_workflow_candidate` and call `submit_supervision_turn`.",
+                    retry_prompt=(
+                        "Please register `#0` via `create_workflow_candidate` if not yet created, "
+                        "give a brief clear reply, and complete this step via `submit_supervision_turn`."
+                    ),
                 )
                 decision = supervisor.pending_turn_decision
                 assert decision is not None
@@ -383,7 +401,10 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
                         feedback=feedback,
                     ),
                     RSI_STATE_GRAPH.get(RsiStep.DIAGNOSE_INNER).expected_tool_calls(),
-                    retry_prompt="Call `submit_evidence_and_dynamics_review` now.",
+                    retry_prompt=(
+                        "Please write a brief clear reply with your diagnosis if you have not "
+                        "already, then call `submit_evidence_and_dynamics_review`."
+                    ),
                 )
                 review = supervisor.current_review
                 assert review is not None
@@ -451,7 +472,10 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
                         step="evolve_or_observe",
                         tools=frozenset({"submit_supervision_turn"}),
                     ),
-                    retry_prompt="Call `submit_supervision_turn` now.",
+                    retry_prompt=(
+                        "Please give a brief clear summary reply if needed and complete this step "
+                        "via `submit_supervision_turn`."
+                    ),
                 )
                 decision = supervisor.pending_turn_decision
                 assert decision is not None
@@ -670,7 +694,7 @@ async def run_blind_rsi_checker(
     inner_header = (
         build_zero_prose_telemetry_header(inner_dir)
         if inner_dir is not None
-        else "## Zero-Prose Physical Telemetry Header\n- No active inner session on disk."
+        else "No active inner task session is present on disk yet."
     )
     output_root = workflow.session_directory.parent.resolve()
     inner_ctx = (
@@ -1256,7 +1280,7 @@ def append_rsi_working_register(
     principle_reanchor_due: bool,
     feedback: str | None,
 ) -> str:
-    """Attach the Workflow-layer Live Working Register `<system-reminder>` to `Supervisor` step prompts."""
+    """Append the Workflow-layer Live Working Register closing note to `Supervisor` step prompts."""
     active_cand_ws: Path | None = None
     active_cand_touched: list[Path] = []
     cand_id = supervisor.active_candidate_id or workflow.checkpoint.observing_candidate_id

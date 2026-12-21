@@ -217,7 +217,7 @@ class KernelTaskWorkflow(TaskDefaultWorkflow):
         }
 ```
 
-放在 `PACKAGE_DIR / "prompts"` 下的模板可以通过 `{% extends "task-default/explorer/exploration.j2" %}` 按需覆盖指定模板块。内置遥测还会汇总主干与 `shared/` 的累积代码体量（`[WORKSPACE CODE FOOTPRINT]`），支持等价减法梳理分支（`adopted_conditions=[]`）抑制多代膨胀。更多可覆盖方法可直接查看 `src/forersi/workflows/task/default/workflow.py` 中的 `TaskDefaultWorkflow` 类定义。
+放在 `PACKAGE_DIR / "prompts"` 下的模板可以通过 `{% extends "task-default/explorer/exploration.j2" %}` 按需覆盖指定模板块。内置现场简报还会汇总主干与 `shared/` 的累积代码体量，支持等价减法梳理分支（`adopted_conditions=[]`）抑制多代膨胀。更多可覆盖方法可直接查看 `src/forersi/workflows/task/default/workflow.py` 中的 `TaskDefaultWorkflow` 类定义。
 
 ## 调用子工作流
 

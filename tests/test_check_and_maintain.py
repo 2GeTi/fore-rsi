@@ -196,7 +196,7 @@ def test_all_builtin_workflows_and_broken_overlay_static_contract_check(
     assert "Option A" in td.cross_sections["Explorer :: adopt_reference (M1)"]
     assert "submit_reference_adoption" in td.cross_sections["Explorer :: adopt_reference (M1)"]
     assert (
-        "Pending Candidate Menu"
+        "Queued Candidates Ready for Triage or Claim"
         in td.cross_sections["Experimenter :: run_experiment [menu_mode=true] (M2)"]
     )
     assert "Checker :: SYSTEM (M2)" in td.cross_sections
@@ -582,7 +582,7 @@ async def test_forersi_maintain_worktree_lifecycle_slice_relay_and_fast_pulse(
             candidate=wf.exploration_pool.get(cid),
             orphan_new_files=[],
         )
-        assert "Frozen slices: completed=1/2" in header
+        assert "Frozen slices: 1/2 completed" in header
 
         # 4. Enforce mature/`#0` parent anchor contract on `create_maintenance_candidate`.
         retired_mid = wf.exploration_pool.add(
@@ -632,8 +632,11 @@ async def test_forersi_maintain_worktree_lifecycle_slice_relay_and_fast_pulse(
             touched_paths=["src/forersi/workflows/task/default/prompts/explorer/exploration.j2"],
             repository_root=forersi_root,
         )
-        assert first_prompt.rstrip().endswith("</system-reminder>")
-        assert "[SELF-READ REQUIRED BEFORE SETTLING]" in first_prompt
+        assert "<system-reminder>" not in first_prompt
+        assert "</system-reminder>" not in first_prompt
+        assert "# Live Working Register" in first_prompt
+        assert "One more thing before you continue." in first_prompt
+        assert "Before you settle this step:" in first_prompt
 
         second_prompt = append_working_register_reminder(
             "Step 2 instructions.",

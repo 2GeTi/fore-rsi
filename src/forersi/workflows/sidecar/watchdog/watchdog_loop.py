@@ -68,6 +68,7 @@ from forersi.workflow_runtimes.types import RequiredText, SingleLineText
 from forersi.workflow_runtimes.watchdog_reports import WatchdogReports
 from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 from forersi.workflow_runtimes.workgroup import Workgroup
+from forersi.workflow_runtimes.working_register import should_replenish_full_principles
 from forersi.workflows.principles import resolve_principle_paths
 
 if TYPE_CHECKING:
@@ -428,12 +429,12 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
     Called by `SidecarWatchdogWorkflow.run_lead_subflow`. Maintains a continuous KV-cached
     `AuditorAgent` conversation across wakeups while enforcing four-layer causal anti-corruption
     rotation (`missed_interception` accountability, outer `.watchdog-causal-reset` replacement,
-    `rotate_conversation_if_needed()` context-watermark handoff, and first-screen Zero-Prose
-    telemetry + post-compaction principle re-anchoring):
+    `rotate_conversation_if_needed()` context-watermark handoff, and natural situational
+    briefing + periodic/post-compaction principle re-anchoring):
 
         sync_from_attached_parent() --> wait_for_watchdog_anomaly() (0-token causal event sleep)
             --> ensure_lead_member() + maybe_rotate_watchdog_causally()
-            --> render Zero-Prose Telemetry Header + [CHECK-IN RECONCILIATION] (`auditor/review.j2`)
+            --> render natural on-disk situational briefing & reconciliation (`auditor/review.j2`)
             --> request_submission(submit_watchdog_audit)
                 --> apply_watchdog_decision (observe | preempt_steer | kick_respawn | repair_pool)
                 --> persist dynamic `next_check_at_epoch` & `expected_delta_evidence` (keep KV cache)
@@ -517,6 +518,17 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
         standards = ", ".join(
             f"`{p}`" for p in resolve_principle_paths(("oversight", "eval", "code_style"))
         )
+        compacted_now = auditor.observed_compaction_events > 0
+        inflection_wake = any(
+            token in reason
+            for reason in wake_reasons
+            for token in ("stall", "lag", "reset", "zero_probe", "compaction")
+        )
+        replenish_principles = should_replenish_full_principles(
+            turn_index=rev_num,
+            compacted=compacted_now,
+            stage_inflection=inflection_wake,
+        )
         review_body = workflow.render_role_prompt(
             "auditor/review.j2",
             {
@@ -529,6 +541,9 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
                 "wake_reasons": wake_reasons,
                 "prior_expectation": prior_expectation,
                 "principle_paths": standards,
+                "principle_reanchor_paths": reanchor_paths,
+                "compaction_reanchor_due": compacted_now,
+                "replenish_full_principles": replenish_principles,
                 "telemetry_header": header,
             },
         )
@@ -545,8 +560,8 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
                 merge_prompts([user_hdr, review_body]),
                 auditor.audit_tools,
                 retry_prompt=(
-                    "Call `submit_watchdog_audit(action=..., inspected_paths=[...], "
-                    "summary=..., corruption_self_and_peer_check=...)` now."
+                    "Please write a brief, clear reply summarizing your firsthand findings if you "
+                    "have not already, then submit your check-in verdict via `submit_watchdog_audit`."
                 ),
             )
         except AgentKickedTurnError:
@@ -758,7 +773,7 @@ async def wait_for_watchdog_anomaly(
                     seeded_inner_keys.add(inner_key)
                 else:
                     for sig in pulse_monitor.evaluate_wakeup_signals(inner_key, inner_pulses):
-                        reasons.append(f"[inner:{inner_dir.name}] {sig}")
+                        reasons.append(f"inner_session({inner_dir.name}): {sig}")
             inner_stall_step = (
                 FRONTIER_STALL_THRESHOLD * 2
                 if inner_has_own_watchdog
@@ -782,7 +797,7 @@ async def wait_for_watchdog_anomaly(
                     ):
                         workflow.checkpoint.seen_inner_retired_streak_watermark = inner_streak
                         reasons.append(
-                            f"[inner:{inner_dir.name}] frontier_stall_streak(non_advancing={inner_streak})"
+                            f"inner_session({inner_dir.name}): frontier_stall_streak(non_advancing={inner_streak})"
                         )
                     inner_ref_lag = count_settled_candidates_behind_external_reference(
                         inner_dir, inner_items
@@ -797,7 +812,7 @@ async def wait_for_watchdog_anomaly(
                     ):
                         workflow.checkpoint.seen_inner_reference_lag_watermark = inner_ref_lag
                         reasons.append(
-                            f"[inner:{inner_dir.name}] external_reference_lag_streak("
+                            f"inner_session({inner_dir.name}): external_reference_lag_streak("
                             f"settled_behind_reference={inner_ref_lag})"
                         )
 

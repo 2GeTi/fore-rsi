@@ -3,28 +3,28 @@ SPDX-License-Identifier: Apache-2.0
 SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 #}
 
-{% if is_finish %}Audit `Curator`'s request to conclude the knowledge-curation session (`action='finish'`) for task revision {{ revision }} (`{{ task_file }}`).{% else %}Audit knowledge batch `#{{ candidate.exploration_id }}` (`{{ candidate.name }}`) for `mature` promotion against task revision {{ revision }} (`{{ task_file }}`).{% endif %}
+{% if is_finish %}Please run a fresh, zero-context blind audit on `Curator`'s request to wrap up the knowledge-curation session (`action='finish'`) for task revision {{ revision }} (`{{ task_file }}`).{% else %}Please run a fresh, zero-context blind audit on knowledge batch `#{{ candidate.exploration_id }}` ({{ candidate.name }}) for `mature` promotion against task revision {{ revision }} (`{{ task_file }}`).{% endif %}
 
-{% if candidate %}- Batch `#{{ candidate.exploration_id }}`: `{{ candidate.name }}` (parents={{ candidate.parent_exploration_ids }})
-{% endif %}- Candidate `knowledge_base/`: `{{ candidate_kb_dir }}`
-{% if parent_kb_dirs and (parent_kb_dirs | length) > 1 %}- Parent `knowledge_base/` directories: {% for pid, pdir in parent_kb_dirs %}`#{{ pid }}`=`{{ pdir }}`{% if not loop.last %}, {% endif %}{% endfor %}
-{% elif parent_kb_dir %}- Parent `knowledge_base/`: `{{ parent_kb_dir }}`
+{% if candidate %}- Candidate batch `#{{ candidate.exploration_id }}` ({{ candidate.name }}), branched from {{ candidate.parent_exploration_ids | human_list(prefix="#", code=true) }}
+{% endif %}- Candidate `knowledge_base/` on disk: `{{ candidate_kb_dir }}`
+{% if parent_kb_dirs and (parent_kb_dirs | length) > 1 %}- Parent `knowledge_base/` directories: {% for pid, pdir in parent_kb_dirs %}`#{{ pid }}` at `{{ pdir }}`{% if not loop.last %}, {% endif %}{% endfor %}
+{% elif parent_kb_dir %}- Parent `knowledge_base/` for comparison: `{{ parent_kb_dir }}`
 {% endif %}{% if baseline_kb_dir %}- Baseline `#0` `knowledge_base/`: `{{ baseline_kb_dir }}`
-{% endif %}{% if sync_target_dir %}- Formal write-back target on approval: `{{ sync_target_dir }}`
-{% endif %}{% if stop_conditions %}- Whole-task `stop_conditions`: `{{ stop_conditions | list | tojson }}`
-{% endif %}{% if confirmed_stop_condition %}- Proposed `confirmed_stop_condition`: `{{ confirmed_stop_condition }}`
+{% endif %}{% if sync_target_dir %}- Authorized formal write-back target on approval: `{{ sync_target_dir }}`
+{% endif %}{% if stop_conditions %}- Declared whole-task stop conditions: {{ stop_conditions | human_list(code=true) }}
+{% endif %}{% if confirmed_stop_condition %}- Claimed stop condition to verify: `{{ confirmed_stop_condition }}`
 {% endif %}{% if tree_diff %}
-Deterministic entry diff vs comparison tree:
+On-disk entry changes relative to parent tree:
 {% for line in tree_diff.to_markdown_lines() %}{{ line }}
 {% endfor %}{% endif %}
-Curation pool:
-{% for item in pool_items %}- `#{{ item.exploration_id }}` `{{ item.name }}` (`{{ item.status }}`, parents={{ item.parent_exploration_ids }}){% if item.experiment_summary %}: {{ item.experiment_summary }}{% endif %}
+Batches in the curation pool:
+{% for item in pool_items %}- `#{{ item.exploration_id }}` ({{ item.name }}, status `{{ item.status }}`, parents: {{ item.parent_exploration_ids | human_list(prefix="#", code=true) }}){% if item.experiment_summary %}: {{ item.experiment_summary }}{% endif %}
 {% endfor %}
 
 {% include "principles/core_principles.j2" %}
 
-Zero-poisoning blind curation audit rules (`Curator`'s persuasive summary and `record.md` are deliberately withheld):
-- Read `{{ task_file }}` and every added, updated, and pruned entry in full (`diff -ru` against {% if parent_kb_dirs and (parent_kb_dirs | length) > 1 %}every parent `knowledge_base/` directory{% else %}`{{ parent_kb_dir or baseline_kb_dir }}`{% endif %}).
-- Verify referenced upstream source code, papers (cross-checking via `research_search` / `research_fetch_fulltext` or cached literature/repos), and raw `--reference` `artifacts/` / `lineage.sqlite3` / workspaces directly instead of trusting summaries.
-- Confirm every article is bold-free and buzzword-free, methods are framed with their assumptions and remaining ceiling headroom, negative titles/summaries are scoped strictly to tested representations and assumptions (never sweeping impossibility bans), zero single-incident paths/magic numbers or duplicate bloat remain, and any `sync_target_dir` matches the task's authorized target.
-- Submit via `{{ tool }}(approved=..., summary=..., confirmed_stop_condition=...)` (setting `confirmed_stop_condition` only when `is_finish` and `approved=true` and an exact declared string holds).
+Note that `Curator`'s persuasive summary and `record.md` are deliberately withheld so you can judge the tree firsthand:
+- Open `{{ task_file }}` and read every added, updated, and pruned Markdown article in full (running `diff -ru` against {% if parent_kb_dirs and (parent_kb_dirs | length) > 1 %}every parent `knowledge_base/` directory{% else %}`{{ parent_kb_dir or baseline_kb_dir }}`{% endif %}, while reading the complete resulting articles rather than diff hunks alone).
+- Cross-check cited upstream source code, papers (via `research_search` / `research_fetch_fulltext` or cached literature/repos), and raw `--reference` `artifacts/`, `lineage.sqlite3`, and workspaces directly on disk.
+- Confirm every article is free of `**` bold emphasis walls and insider buzzwords, states assumptions and remaining ceiling headroom honestly, scopes negative findings strictly to tested representations rather than sweeping impossibility claims, avoids single-incident paths/magic numbers or duplicate overlap, and writes back only to an authorized `sync_target_dir`.
+- Write a clear conversational reply summarizing what you verified firsthand and any concrete fixes needed, then submit your verdict via `{{ tool }}` (setting `confirmed_stop_condition` only when `is_finish` and `approved=true` and an exact declared stop string holds).

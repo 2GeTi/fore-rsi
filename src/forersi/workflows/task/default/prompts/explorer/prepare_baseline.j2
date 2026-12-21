@@ -4,21 +4,21 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 #}
 
 {% if feedback | default(none) %}
-Review feedback to address:
+Feedback to address on `#0` setup:
 {{ feedback }}
 
 {% endif %}{% if can_adopt_references | default(false) %}
-Attached `--reference` session(s) are available:
-- Option A: Adopt compatible reference nodes (`{{ adoption_tool }}`): when a reference session matches `{{ task_file }}`'s system, fixed invariants, hardware ceiling, and evaluation protocol, `nodes` must include at least one `status == "mature"` node or baseline `"0"` as a verified anchor. Seed `#0` directly from the strongest `mature` node (`nodes=[{"session": "<ref>", "exploration_id": "<strongest_mature_id>"}]`, reconstructing Git snapshots or archived `workspace.patch` checkouts automatically), or pair `"0"` / a `mature` ancestor with orthogonal `mature` or `retired` snapshots (`knowledge_sessions` citing only the latest compatible session). Reference `shared/` trees are archived read-only under `runtime/reference_shared_archive/<ref>/` while active `{{ shared_directory }}/` imports only authoritative docs and referenced harnesses; note any accumulated monolith bloat from prior generations so a dedicated blank-slate stepping-stone node can decompose it cleanly after adoption.
-- Option B: Fresh baseline `#0` (`{{ tool }}`): when constraints, hardware, or evaluation rules changed or no compatible node exists, prepare `#0` below.
+We have attached `--reference` session(s) available; choose whichever path gives us the cleanest honest starting anchor:
+- Option A (Adopt compatible reference nodes via `{{ adoption_tool }}`): when a reference session matches `{{ task_file }}`'s system, fixed invariants, hardware ceiling, and evaluation protocol, include at least one `mature` node or baseline `"0"` in `nodes`. You can seed `#0` directly from the strongest `mature` node (reconstructing Git snapshots or archived `workspace.patch` checkouts automatically), or pair `"0"` / a `mature` ancestor with orthogonal `mature` or `retired` snapshots. Reference `shared/` trees stay archived read-only under `runtime/reference_shared_archive/<ref>/` while active `{{ shared_directory }}/` imports only authoritative docs and referenced harnesses; call out any inherited monolith bloat so a dedicated blank-slate stepping-stone node can untangle it right after adoption.
+- Option B (Fresh baseline `#0` via `{{ tool }}`): if constraints, hardware, or evaluation rules shifted or no compatible reference node exists, set up a clean `#0` below.
 
-{% endif %}{% if pace_telemetry is defined and pace_telemetry %}Session resource telemetry: {{ pace_telemetry | tojson }}
+{% endif %}{% if pace_telemetry is defined and pace_telemetry %}Session runtime and budget so far: {{ pace_telemetry | human_pace }}.
 
-{% endif %}Prepare the unedited starting checkout and baseline evaluation request for `{{ task_file }}` (consulting `{{ target_profile_path }}` written in `STUDY_PRIMARY` while `Experimenter` brings up `{{ runbook_path }}` when enabled). You own creating `{{ workspaces_directory }}/0-<name>`: reuse a matching task checkout or clone the primary target repo once under `{{ shared_cache.repos_dir.resolve() }}/<repo>` by cloning into a temporary sibling directory (e.g. `.<repo>.tmp-<pid>`) and renaming it atomically into place once complete, then create a detached `git worktree` (or populate directly for non-Git sources). Keep `#0` unedited, size baseline notes concisely to the session budget in `pace_telemetry` so `#0` queues promptly{% if has_experimenter | default(true) %}, and leave benchmark execution to `experimenters`{% endif %}.
+{% endif %}Let's set up the unmodified starting checkout and baseline evaluation request for `{{ task_file }}` (using `{{ target_profile_path }}` from `STUDY_PRIMARY` while `Experimenter` brings up `{{ runbook_path }}` when enabled). You own creating `{{ workspaces_directory }}/0-<name>`: reuse a matching task checkout or clone the primary target repo once under `{{ shared_cache.repos_dir.resolve() }}/<repo>` into a temporary sibling directory (such as `.<repo>.tmp-<pid>`) and rename it atomically into place once complete, then create a detached `git worktree` (or populate directly for non-Git sources). Keep `#0` completely unedited, size baseline notes proportionally to our session budget so `#0` queues promptly{% if has_experimenter | default(true) %}, and leave benchmark execution to `experimenters`{% endif %}.
 {% block baseline_domain_guidance %}{% endblock %}
-Re-anchor `#0` on whole-session ownership: an inaccurate, mismatched, or unnecessarily slow `#0` baseline poisons every downstream comparison and incentivizes the wrong trade-offs. Ensure `#0` reflects the exact honest starting baseline under `{{ task_file }}`'s rules without preset target caps or slow redundant setup.
+Remember that `#0` anchors every comparison for the rest of the session: make sure it reflects the exact honest starting baseline under `{{ task_file }}`'s rules without preset target caps or slow redundant setup.
 
-Submit `#0` (no JSON-escaped Markdown):
-1. Write baseline `record` Markdown to `{{ record_draft_path }}` (source origin, revision, architecture notes, baseline settings, and expected artifacts).
-2. If an evaluation applies, write `{{ spec_draft_path }}` (baseline flags, conditions, quality invariants, and breakdown metrics, with no hardcoded device IDs, ports, containers, or guessed durations); otherwise leave it unwritten.
-3. Call `{{ tool }}(name=..., description=..., parent_exploration_ids=[], code_workspace_path=..., required_units=..., target_metrics=...)` (`name` `<= 32` Chinese / `<= 64` English chars in plain natural words; `description` 2–3 plain sentences; canonical `target_metrics` keys omitting `expected_value` on `#0`).
+When `#0` is ready on disk:
+1. Write clear baseline notes to `{{ record_draft_path }}` (source origin, revision, architecture notes, baseline settings, and expected artifacts).
+2. If an evaluation applies, write `{{ spec_draft_path }}` (baseline flags, conditions, quality invariants, and breakdown metrics, without hardcoding device IDs, ports, containers, or guessed durations); otherwise leave it unwritten.
+3. Give a brief, clear conversational reply confirming what `#0` points to and call `{{ tool }}` with `parent_exploration_ids=[]` (plain natural `name` `<= 32` Chinese / `<= 64` English chars, 2-3 plain sentences in `description`, and canonical `target_metrics` keys omitting `expected_value` on `#0`).

@@ -51,7 +51,11 @@ from forersi.workflow_runtimes.task_pool_workflow import (
 )
 from forersi.workflow_runtimes.types import RequiredText
 from forersi.workflow_runtimes.workgroup import Workgroup
-from forersi.workflow_runtimes.working_register import append_working_register_reminder
+from forersi.workflow_runtimes.working_register import (
+    append_working_register_reminder,
+    should_replenish_full_principles,
+)
+from forersi.workflows.principles import resolve_principle_paths
 
 if TYPE_CHECKING:
     from .workflow import SidecarKnowledgeWorkflow
@@ -283,6 +287,8 @@ class CuratorAgent(BaseAgent):
         await self.workflow.ensure_fresh_report()
         pool_items: list[ExplorationItem] = self.workflow.exploration_pool.list()
         latest_mature = self.workflow.latest_mature_item()
+        compacted_now = self.observed_compaction_events > 0
+        principle_paths = resolve_principle_paths(("doc_style", "ui_copy"))
         context = {
             "revision": revision.revision_number,
             "task_file": revision.revision_file_path.resolve(),
@@ -302,6 +308,13 @@ class CuratorAgent(BaseAgent):
             "reference_sessions": self.workflow.reference_sessions,
             "stop_conditions": tuple(revision.task_submission.constraints.stop_conditions),
             "budget_status": self.workflow.task.budget_status(),
+            "compaction_reanchor_due": compacted_now,
+            "principle_reanchor_paths": [str(p) for p in principle_paths],
+            "replenish_full_principles": should_replenish_full_principles(
+                turn_index=len(pool_items) + 1,
+                compacted=compacted_now,
+                stage_inflection=bool(feedback),
+            ),
             "create_tool": create_knowledge_batch.__name__,
             "tool": CurationTurnDecision.tool_name,
         }

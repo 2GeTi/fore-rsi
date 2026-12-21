@@ -33,7 +33,7 @@ from forersi.workflow_runtimes.step_tools import (
     build_step_retry_prompt,
     build_step_submission_tool,
     coalesce_inbox_messages,
-    format_bounded_inbox_json,
+    format_bounded_inbox_notes,
     list_team_members,
     send_team_message,
     step_model_tool_name,
@@ -852,11 +852,14 @@ class BaseAgent:
                     )
             if pending:
                 now = datetime.now(UTC).astimezone().isoformat(sep=" ", timespec="seconds")
-                inbox_json = format_bounded_inbox_json(
+                inbox_notes = format_bounded_inbox_notes(
                     pending,
                     max_bytes=self.MAX_DRAINED_INBOX_BYTES,
                 )
-                composed = f"Workflow notices:\n{inbox_json}\n\n[Current time: {now}]\n{composed}"
+                composed = (
+                    f"New notes from your teammates and workflow (as of {now}):\n"
+                    f"{inbox_notes}\n\n{composed}"
+                )
             await self.agent_runtime.send_message(
                 composed, mode=mode, sender=self.sender_label(sender)
             )
@@ -954,9 +957,10 @@ class BaseAgent:
                 emergency_compaction_steered = True
                 with suppress(*TURN_RUNTIME_EXCEPTIONS):
                     await self.agent_runtime.send_message(
-                        "[Host context watermark notice] This turn has accumulated >= 3 context "
-                        "compactions. Stabilize your current edit, run its fast probe, and submit "
-                        "the active step tool cleanly so the host can rotate onto a fresh window.",
+                        "Quick heads-up on context length: this turn has already gone through 3+ "
+                        "context compactions. Please wrap up your current edit, run its fast "
+                        "probe, give a clear summary reply, and submit the active step tool so we "
+                        "can rotate cleanly onto a fresh conversation window.",
                         mode="steer",
                         sender="workflow",
                     )
@@ -995,7 +999,7 @@ class BaseAgent:
             ):
                 self.add_to_inbox(cleaned, sender=sender_label)
                 return False
-            notice = f"[Urgent factual update from {sender_label}]\n{cleaned}"
+            notice = f"Urgent update from `{sender_label}` while you are working:\n{cleaned}"
             if not self.agent_runtime.operator_chat_owned and self.role_name not in (
                 "Coordinator",
                 "Checker",
@@ -1779,21 +1783,21 @@ class BaseAgent:
                     result = {
                         **result,
                         "context_rotation_notice": (
-                            f"[CONTEXT ROTATION DUE ({rotation_reason})] Your Coordinator "
-                            "conversation has accumulated multiple context compactions. After "
-                            "answering the user's current request, ask in one plain sentence "
-                            "whether to refresh the Coordinator conversation now (preserving all "
-                            "verbatim user prompts, recent visible dialogue, and live ledgers), "
-                            "and call `rotate_coordinator_session` once the user agrees."
+                            f"Heads-up ({rotation_reason}): your Coordinator conversation has "
+                            "gone through multiple context compactions. After answering the "
+                            "user's current request, ask naturally in one plain sentence whether "
+                            "they would like to refresh the Coordinator conversation now "
+                            "(preserving all verbatim user prompts, recent visible dialogue, and "
+                            "live ledgers), and call `rotate_coordinator_session` once they agree."
                         ),
                     }
                 elif self.consume_compaction_notice():
                     result = {
                         **result,
                         "context_reanchor_notice": (
-                            "[CONTEXT RE-ANCHOR DUE] Context compaction occurred. Re-read "
+                            "Your earlier context just compacted, so please re-read "
                             "`shared/operator_intent.md` and `shared/decision_ledger.md` before "
-                            "modifying task charters or steering workers."
+                            "modifying task charters or steering teammates."
                         ),
                     }
             return result

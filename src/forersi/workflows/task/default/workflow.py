@@ -65,6 +65,7 @@ from forersi.workflow_runtimes.session_location import (
 )
 from forersi.workflow_runtimes.task import Task, TaskRevision
 from forersi.workflow_runtimes.task_pool_workflow import (
+    SESSION_RECOVERY_PREFIX,
     TaskPoolWorkflow,
     decision_ledger_file_path,
     operator_intent_file_path,
@@ -315,7 +316,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             coordinator.inbox = [
                 e
                 for e in coordinator.inbox
-                if not str(e.get("message", "")).startswith("[Session recovery]")
+                if not str(e.get("message", "")).startswith(SESSION_RECOVERY_PREFIX)
             ]
             coordinator.add_to_inbox(self.build_resume_notice(needs_operator_update))
 

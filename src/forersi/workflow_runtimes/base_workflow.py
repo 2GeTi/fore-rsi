@@ -1190,7 +1190,7 @@ class BaseWorkflow(ABC):
                 audience="global",
                 message=clean_msg,
             )
-            notice = f"[Team message · global from {sender_id} (`{channel_path}`)]\n{clean_msg}"
+            notice = f"Team message for everyone from {sender_id} (logged at `{channel_path}`):\n{clean_msg}"
             for group in self.workgroups.values():
                 if group.workgroup_name == "checkers":
                     continue
@@ -1258,8 +1258,8 @@ class BaseWorkflow(ABC):
                 message=clean_msg,
             )
             notice = (
-                f"[Team message · workgroup:{resolved_audience} from {sender_id} (`{channel_path}`)]\n"
-                f"{clean_msg}"
+                f"Team message for workgroup `{resolved_audience}` from {sender_id} "
+                f"(logged at `{channel_path}`):\n{clean_msg}"
             )
             for member in tuple(matched_group.agents.values()):
                 if is_eligible_recipient(member) and await self.deliver_agent_notice(
@@ -1333,7 +1333,7 @@ class BaseWorkflow(ABC):
                 audience=resolved_audience,
                 message=clean_msg,
             )
-            notice = f"[Team message · direct from {sender_id} (`{channel_path}`)]\n{clean_msg}"
+            notice = f"Direct note from teammate {sender_id} (logged at `{channel_path}`):\n{clean_msg}"
             if await self.deliver_agent_notice(target_agent, notice, sender=sender, steer=urgent):
                 delivered_to.append(resolved_audience)
             return {
@@ -1356,7 +1356,7 @@ class BaseWorkflow(ABC):
                 audience=resolved_audience,
                 message=clean_msg,
             )
-            notice = f"[Team message · direct from {sender_id} (`{channel_path}`)]\n{clean_msg}"
+            notice = f"Direct note from teammate {sender_id} (logged at `{channel_path}`):\n{clean_msg}"
             saved_workgroup.stash_saved_inbox(
                 saved_name, [{"sender": sender_id, "message": notice}]
             )

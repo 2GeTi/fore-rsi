@@ -940,7 +940,7 @@ class LeadCheckerPoolWorkflow[
             expanded_checks=expanded_checks,
         )
         self.save_checkpoint()
-        message_parts = [f"[Operator steering] {cleaned}"]
+        message_parts = [f"The user sent a new steering note: {cleaned}"]
         if interpreted_intent and interpreted_intent.strip():
             message_parts.append(f"Interpreted intent: {interpreted_intent.strip()}")
         if expanded_checks:
@@ -957,8 +957,8 @@ class LeadCheckerPoolWorkflow[
         """Apply updated role quotas and queue a `task_revision_updated` wakeup for `lead_role_cls`."""
         await self.apply_saved_task_quotas(revision)
         message = (
-            f"[Task revision {revision.revision_number} updated] "
-            f"Read `{revision.revision_file_path.resolve()}` for the updated requirements and budgets."
+            f"Task revision {revision.revision_number} was just updated. "
+            f"Please read `{revision.revision_file_path.resolve()}` for the updated requirements and budgets."
         )
         await self.wake_lead_member("task_revision_updated", message, steer=False)
 

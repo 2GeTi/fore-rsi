@@ -3,36 +3,29 @@ SPDX-License-Identifier: Apache-2.0
 SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 #}
 
-Knowledge curation turn for task revision {{ revision }} (`{{ task_file }}`).
-- Wake reasons: `{{ (wake_reasons | default([])) | list | tojson }}`
-- Active batch: `{{ ("#" ~ active_candidate_id) if active_candidate_id else "none" }}`
-- Session knowledge mirror: `{{ session_knowledge_dir }}`
-{% if latest_mature %}- Latest `mature` batch: `#{{ latest_mature.exploration_id }}` `{{ latest_mature.name }}` (`{{ latest_mature_kb_dir }}`)
-{% endif %}{% if sync_target_dir %}- Formal write-back target (mirrored after `Checker` approval): `{{ sync_target_dir }}`
-{% endif %}{% if stop_conditions %}- Whole-task `stop_conditions`: `{{ stop_conditions | list | tojson }}`
-{% endif %}{% if budget_status %}- Budget status: `{{ budget_status | tojson }}`
+Let's continue knowledge curation on task revision {{ revision }} (`{{ task_file }}`). We are running this turn because {{ (wake_reasons | default([])) | human_wake_reasons }}.
+- Current batch in flight: `{{ ("#" ~ active_candidate_id) if active_candidate_id else "none open right now" }}`; session knowledge mirror: `{{ session_knowledge_dir }}`{% if latest_mature %}; latest `mature` batch: `#{{ latest_mature.exploration_id }}` ({{ latest_mature.name }}, at `{{ latest_mature_kb_dir }}`){% endif %}{% if sync_target_dir %}; formal write-back target on Checker sign-off: `{{ sync_target_dir }}`{% endif %}.
+{% if stop_conditions %}- Declared whole-task stop conditions: {{ stop_conditions | human_list(code=true) }}.
+{% endif %}{% if budget_status %}- Budget and spend so far: {{ budget_status | human_budget }}.
 {% endif %}{% if feedback %}
-Operator or `Checker` notice:
+Note from the operator or blind `Checker` to address right away:
 {{ feedback }}
 {% endif %}
-Curation pool:
-{% if pool_items %}{% for item in pool_items %}- `#{{ item.exploration_id }}` `{{ item.name }}` (`{{ item.status }}`, parents={{ item.parent_exploration_ids }}, dir=`{{ item.code_workspace_path }}`){% if item.experiment_summary %}: {{ item.experiment_summary }}{% endif %}
-{% endfor %}{% else %}- `(empty; initialize #0 via {{ create_tool }})`
+Batches in our curation pool so far:
+{% if pool_items %}{% for item in pool_items %}- `#{{ item.exploration_id }}` ({{ item.name }}, status `{{ item.status }}`, parents: {{ item.parent_exploration_ids | human_list(prefix="#", code=true) }}, checkout `{{ item.code_workspace_path }}`){% if item.experiment_summary %}: {{ item.experiment_summary }}{% endif %}
+{% endfor %}{% else %}- Pool is empty; let's initialize baseline `#0` first via `{{ create_tool }}`.
 {% endif %}
 {% if not pool_items %}
 {% include "principles/core_principles.j2" %}
 
-Re-anchor bootstrap on zero-human-babysitting research leverage, primary-source verification, and clean subtractive prose as you initialize `#0` and open your first curation batch:
-1. Read `{{ task_file }}`, any `--reference` raw `artifacts/`, `lineage.sqlite3`, candidate workspaces/patches, and existing `knowledge_base/` files (never trusting `--reference` `report.md` or `record.md` claims without checking underlying code/artifacts), plus any target formal workflow `knowledge_base/` named in the task to inventory existing coverage, redundancies, and missing mechanisms.
-2. Call `{{ create_tool }}(name=..., description=..., parent_exploration_ids=[], source_knowledge=...)`, passing `source_knowledge` when curating or promoting into an existing workflow/repository `knowledge_base/` (such as `'task-inference'`, `'task-default'`, or an explicit directory path), or omitting `source_knowledge` for a brand-new knowledge tree.
-3. Immediately branch `#1` via `{{ create_tool }}(..., parent_exploration_ids=['0'])`, curate the first cohesive thematic batch under `workspaces/1-<slug>/knowledge_base/`, and submit it via `{{ tool }}(action='promote_batch', candidate_id='1', ...)`.
+Since this is our initial bootstrap turn, let's get `#0` snapshotted and open our first real curation batch cleanly:
+1. Read `{{ task_file }}`, any `--reference` raw `artifacts/`, `lineage.sqlite3`, candidate checkouts/patches, and existing `knowledge_base/` files directly on disk (never trusting `--reference` `report.md` or `record.md` claims without checking the underlying code and raw outputs), plus any target formal workflow `knowledge_base/` named in the charter so we know what is already covered, what overlaps, and what is missing.
+2. Call `{{ create_tool }}` with `parent_exploration_ids=[]` (passing `source_knowledge` when curating into an existing workflow or repository `knowledge_base/`, or omitting `source_knowledge` for a brand-new tree).
+3. Branch `#1` from `#0` via `{{ create_tool }}`, write and consolidate the first cohesive thematic batch under `workspaces/1-<slug>/knowledge_base/`, give a clear conversational reply stating the user's original intent, verified primary sources, and open topics left for next batches, and submit via `{{ tool }}` (`action='promote_batch'`).
 {% else %}
-Re-anchor this turn on whole-project research leverage, primary-source verification, and clean subtractive prose:
-1. Verify every mechanism directly against primary upstream source code, unpacked full papers (`research_search` + `research_fetch_fulltext` into `SharedCache.literature_dir` and `SharedCache.repos_dir`, using `abstract_filter_only` strictly to filter out noise), or raw `--reference` `artifacts/`, `lineage.sqlite3`, and workspace code rather than `report.md`/`record.md` summaries. State both community floor compromises and remaining ceiling headroom, keeping articles clean and buzzword-free.
-2. Consolidate actively rather than only appending: merge overlapping articles, upgrade partial legacy entries, prune redundant or single-incident-coupled notes, and keep every `index.md` aligned with on-disk `.md` titles.
-3. Submit via `{{ tool }}` (setting `sync_target_dir` when the task authorizes writing verified results back to a formal repository or workflow `knowledge_base/` directory):
-   - `'promote_batch'`: validate and send `candidate_id` to blind `Checker` review for `'mature'` promotion;
-   - `'continue_curation'`: continue researching or editing an open batch across turns when needed;
-   - `'retire_batch'`: discard and reclaim a superseded draft batch;
-   - `'finish'`: request final holistic `Checker` audit (and formal `sync_target_dir` write-back) once all planned batches are `'mature'`.
+{% include "principles/periodic_principles_refresh.j2" %}
+As you work on this batch:
+1. Verify every mechanism directly against primary upstream source code, unpacked full papers (`research_search` + `research_fetch_fulltext` into `SharedCache.literature_dir` and `SharedCache.repos_dir`, using `abstract_filter_only` strictly to screen out irrelevant hits), or raw `--reference` `artifacts/`, `lineage.sqlite3`, and checkouts rather than `report.md` or `record.md` narratives. Frame both community floor trade-offs and remaining ceiling headroom clearly in plain, buzzword-free prose.
+2. Consolidate actively rather than just appending new files: merge overlapping articles, upgrade partial legacy notes, prune single-incident noise, and keep every `index.md` synchronized with on-disk `.md` titles.
+3. Write out a normal, clear reply stating (1) the user's complete original curation goal and remaining coverage gaps, (2) the exact primary repos, papers, and raw session artifacts you verified on this turn, and (3) what you added, merged, or pruned and why, then submit via `{{ tool }}` (`'promote_batch'` to send `candidate_id` to blind `Checker` review, `'continue_curation'` to keep refining an open batch, `'retire_batch'` to discard a superseded draft, or `'finish'` once all planned batches are `'mature'`).
 {% endif %}

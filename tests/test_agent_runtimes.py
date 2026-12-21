@@ -338,9 +338,10 @@ async def test_base_agent_out_of_band_preempt_and_kick_across_live_clis(
                 assert respawn_call["cid"] != first_cid
                 assert respawn_call["is_resume"] is False
                 assert (
-                    "[De-poisoned Turn-1 respawn (unprobed_wrapper_bloat)]"
+                    "Fresh restart after a mid-turn reset (unprobed_wrapper_bloat):"
                     in respawn_call["prompt"]
                 )
+                assert "[De-poisoned Turn-1 respawn" not in respawn_call["prompt"]
                 assert "### Falsified Predecessor Dead-End Autopsy" in respawn_call["prompt"]
                 assert respawn_call["cid"] in respawn_res.answer
 
@@ -409,13 +410,13 @@ def stage_controllable_claude_cli(bin_dir: Path, log_file: Path) -> Path:
         "prev = json.loads(log_p.read_text()) if log_p.is_file() else []\n"
         "prev.append({'cid': cid, 'is_resume': is_resume, 'prompt': prompt})\n"
         "log_p.write_text(json.dumps(prev))\n"
-        "if 'PRE_INIT_WAIT' in prompt and 'Urgent factual update' not in prompt:\n"
+        "if 'PRE_INIT_WAIT' in prompt and 'Urgent update from' not in prompt:\n"
         "    time.sleep(30)\n"
         "print(json.dumps({'type': 'system', 'subtype': 'init', 'model': 'claude-sonnet-4-6'}), flush=True)\n"
         "with tx.open('a', encoding='utf-8') as f:\n"
         "    f.write(json.dumps({'type':'assistant','uuid':f'u-{len(prev)}','sessionId':cid,'message':{'id':f'm-{len(prev)}','role':'assistant','model':'claude-sonnet-4-6','content':[{'type':'tool_use','id':f'toolu-{len(prev)}','name':'Bash','input':{}}],'usage':{'input_tokens':500,'output_tokens':100}}}) + '\\n')\n"
         "    f.flush()\n"
-        "if 'SLOW_WAIT' in prompt and 'Urgent factual update' not in prompt and '[De-poisoned Turn-1 respawn' not in prompt:\n"
+        "if 'SLOW_WAIT' in prompt and 'Urgent update from' not in prompt and 'Fresh restart after a mid-turn reset' not in prompt:\n"
         "    time.sleep(30)\n"
         "addr_raw = os.environ.get('FORERSI_MCP_ADDRESS_FILE', '').strip()\n"
         "if not addr_raw and (mcp_raw := flag('--mcp-config')):\n"

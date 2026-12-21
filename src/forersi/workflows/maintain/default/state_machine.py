@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING
 
 from pydantic import ValidationError
 
+from forersi.utils.prompt_renderer import format_human_list
 from forersi.workflow_runtimes.exploration_pool import ExplorationItem
 from forersi.workflow_runtimes.hygiene import EXCLUDED_WALK_DIRECTORIES
 from forersi.workflow_runtimes.state_graph import StateGraph, StepSpec
@@ -191,20 +192,24 @@ def build_maintain_blind_check_header(
     remaining = [item.slice_id for item in planned if item.slice_id not in completed]
     ext_refs = workflow.checkpoint.external_primary_references
     refs_suffix = f" ({', '.join(ext_refs[:4])})" if ext_refs else ""
-    orphan_summary = list(orphan_new_files) if orphan_new_files else "none"
+    orphan_summary = (
+        format_human_list(orphan_new_files, empty="none", code=True) if orphan_new_files else "none"
+    )
+    completed_txt = format_human_list(sorted(completed), empty="none", code=True)
+    remaining_txt = format_human_list(remaining, empty="none", code=True)
     return "\n".join(
         [
             base_header,
             "",
-            "### Maintain Diff, Slice Reconciliation & Orphan Scan",
+            "Worktree diff, slice progress, and orphan-module check on disk:",
             f"- {change_ledger_headline}",
             (
-                f"- Frozen slices: completed={len(completed)}/{len(planned)} "
-                f"(completed={sorted(completed)}, remaining={remaining})"
+                f"- Frozen slices: {len(completed)}/{len(planned)} completed "
+                f"(done: {completed_txt}; remaining: {remaining_txt})."
             ),
-            f"- External primary references: {len(ext_refs)}{refs_suffix}",
-            f"- Read-only prototype path: `{workflow.checkpoint.readonly_prototype_path or 'none'}`",
-            f"- Zero-caller orphan new Python modules: {orphan_summary}",
+            f"- External primary references recorded: {len(ext_refs)}{refs_suffix}.",
+            f"- Read-only prototype path: `{workflow.checkpoint.readonly_prototype_path or 'none'}`.",
+            f"- Newly added Python files with zero external callers: {orphan_summary}.",
         ]
     )
 

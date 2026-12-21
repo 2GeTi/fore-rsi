@@ -6,35 +6,35 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 {{ inner_telemetry_header }}
 
 {% endif %}
-Supervision bootstrap for task revision {{ revision }} (`{{ task_file }}`).
-- Wake reasons: `{{ (wake_reasons | default([])) | list | tojson }}`
-{% if rsi_stage is defined and rsi_stage %}- Stage (`{{ rsi_stage.stage }}` from `{{ rsi_stage.prior_stage }}`): {{ rsi_stage.focus_objective }} | signals=`{{ rsi_stage | tojson }}`
-{% endif %}- Active inner session: `{{ active_inner_session | default(none) or "none" }}` (managed: `{{ (managed_inner_sessions | default([])) | list | tojson }}`, outer `auto_resume_on_quota_reset={{ (auto_resume_on_quota_reset | default(false)) | tojson }}`)
-{% if inner_launch_defaults is defined and inner_launch_defaults %}- Host-inherited inner launch defaults: `{{ inner_launch_defaults | tojson }}`
-{% endif %}{% if principle_reanchor_paths is defined and principle_reanchor_paths %}- Primary principles & code-style standards (read in full before acting): {% for p in principle_reanchor_paths %}`{{ p }}`{% if not loop.last %}, {% endif %}{% endfor %}
-{% endif %}{% if operator_intent_path is defined and operator_intent_path %}- Operator intent ledger (`exists={{ (operator_intent_exists | default(false)) | tojson }}`): `{{ operator_intent_path }}`
-{% endif %}{% if decision_ledger_path is defined and decision_ledger_path %}- Decision rationale ledger: `{{ decision_ledger_path }}`
-{% endif %}{% if coordinator_transcript_paths is defined and coordinator_transcript_paths %}- Outer `Coordinator` transcripts: `{{ coordinator_transcript_paths | tojson }}`
-{% endif %}{% if stop_conditions is defined and stop_conditions %}- Whole-task `stop_conditions`: `{{ stop_conditions | list | tojson }}`
-{% endif %}{% if inner_snapshot is defined and inner_snapshot %}- Inner session snapshot: `{{ inner_snapshot | tojson }}`
-{% endif %}{% set resolved_snapshot_path = inner_context_snapshot_path if (inner_context_snapshot_path is defined and inner_context_snapshot_path) else (inner_context.snapshot_path if (inner_context is defined and inner_context and inner_context.snapshot_path is defined) else none) %}{% if resolved_snapshot_path %}- Full inner session context snapshot: `{{ resolved_snapshot_path }}`
-{% endif %}{% if inner_context is defined and inner_context %}- Compact inner summary (`O(1)`): `{{ inner_context | tojson }}`
-{% endif %}{% if spend_telemetry is defined and spend_telemetry %}- Spend telemetry: `{{ spend_telemetry | tojson }}`
-{% endif %}{% if budget_status is defined and budget_status %}- Combined budget status: `{{ budget_status | tojson }}`
+Let's bootstrap Workflow-layer supervision for task revision {{ revision }} (`{{ task_file }}`). We are starting this turn because {{ (wake_reasons | default([])) | human_wake_reasons }}.
+{% if rsi_stage is defined and rsi_stage %}- Current stage (`{{ rsi_stage.stage }}` from `{{ rsi_stage.prior_stage }}`): {{ rsi_stage.focus_objective }} ({{ rsi_stage | human_kv }}).
+{% endif %}- Inner session binding: active session is `{{ active_inner_session | default(none) or "none yet" }}` (managed inner sessions: {{ (managed_inner_sessions | default([])) | human_list(empty="none yet", code=true) }}; quota auto-resume is {{ "enabled" if (auto_resume_on_quota_reset | default(false)) else "disabled" }}).
+{% if inner_launch_defaults is defined and inner_launch_defaults %}- Host-inherited defaults for launching an inner Task-layer session: {{ inner_launch_defaults | human_kv }}.
+{% endif %}{% if principle_reanchor_paths is defined and principle_reanchor_paths %}- Primary principle and code-style guides on disk (please read in full before acting): {% for p in principle_reanchor_paths %}`{{ p }}`{% if not loop.last %}, {% endif %}{% endfor %}.
+{% endif %}{% if operator_intent_path is defined and operator_intent_path %}- Operator task charter ({{ "present on disk" if (operator_intent_exists | default(false)) else "not written yet" }}): `{{ operator_intent_path }}`.
+{% endif %}{% if decision_ledger_path is defined and decision_ledger_path %}- Decision rationale ledger: `{{ decision_ledger_path }}`.
+{% endif %}{% if coordinator_transcript_paths is defined and coordinator_transcript_paths %}- Outer `Coordinator` transcripts: {{ coordinator_transcript_paths | human_list(code=true) }}.
+{% endif %}{% if stop_conditions is defined and stop_conditions %}- Declared whole-task stop conditions: {{ stop_conditions | human_list(code=true) }}.
+{% endif %}{% if inner_snapshot is defined and inner_snapshot %}- Inner session live status: {{ inner_snapshot | human_inner_snapshot }}.
+{% endif %}{% set resolved_snapshot_path = inner_context_snapshot_path if (inner_context_snapshot_path is defined and inner_context_snapshot_path) else (inner_context.snapshot_path if (inner_context is defined and inner_context and inner_context.snapshot_path is defined) else none) %}{% if resolved_snapshot_path %}- Full inner session snapshot file on disk: `{{ resolved_snapshot_path }}`.
+{% endif %}{% if inner_context is defined and inner_context %}- Inner session summary on disk:
+  {{ inner_context | human_inner_context }}
+{% endif %}{% if spend_telemetry is defined and spend_telemetry %}- Combined spend so far: {{ spend_telemetry | human_budget }}.
+{% elif budget_status is defined and budget_status %}- Budget status: {{ budget_status | human_budget }}.
 {% endif %}{% if feedback is defined and feedback %}
-Operator or `Checker` notice:
+Note from the operator or blind `Checker` to address:
 {{ feedback }}
 {% endif %}
-Workflow pool:
-{% if pool_items is defined and pool_items %}{% for item in pool_items %}- `#{{ item.exploration_id }}` `{{ item.name }}` (`{{ item.status }}`, parents={{ item.parent_exploration_ids }}, dir=`{{ item.code_workspace_path }}`)
-{% endfor %}{% else %}- `(empty; initialize #0 via {{ create_tool | default("create_workflow_candidate") }})`
+Workflow candidates in our pool:
+{% if pool_items is defined and pool_items %}{% for item in pool_items %}- `#{{ item.exploration_id }}` ({{ item.name }}, status `{{ item.status }}`, parents: {{ item.parent_exploration_ids | human_list(prefix="#", code=true) }}, directory `{{ item.code_workspace_path }}`)
+{% endfor %}{% else %}- Pool is empty; please initialize `#0` first via `{{ create_tool | default("create_workflow_candidate") }}`.
 {% endif %}{% block extra_supervise_context %}{% endblock %}
 
 {% include "principles/core_principles.j2" %}
 
-Bootstrap rules:
-1. Read `{{ task_file }}`, full primary principles (`workflows/principles/` and `docs/code-style.md`), any `--reference` primary `shared/{research_corpus.md,target_profile.md,reference_landmarks.json}`, candidate business source files, `lineage.sqlite3`, raw `artifacts/`, and active sessions under `{{ output_directory }}`.
+How to set up `#0` and get the inner run moving cleanly:
+1. Read `{{ task_file }}`, the primary principle guides (`workflows/principles/` and `docs/code-style.md`), any `--reference` primary `shared/{research_corpus.md,target_profile.md,reference_landmarks.json}`, candidate business source files, `lineage.sqlite3`, raw `artifacts/`, and any existing sessions under `{{ output_directory }}`.
 2. Register `#0` via `{{ create_tool | default("create_workflow_candidate") }}`:
-   - Existing starting workflow (`task-inference`, `task-default`, or explicit directory): register delta-only `#0` (`source_workflow=...`), launch the detached inner Task-layer session inheriting `inner_launch_defaults` with an explicit Task-layer `--workflow` (`#0` `workspace_path`, `task-default`, or `task-inference`; never omit `--workflow`, as bare CLI runs default to `rsi-default`) plus compatible `--reference` and a `20-30m` outer settlement reserve, bind it via `attach_inner_session(target_inner_session=...)`, and observe `#0` until baseline and first-wave primary evidence settle.
-   - Cold start: allocate `#0` (`parent_exploration_ids=[]`), author `workflow.py`, `prompts/`, and `knowledge_base/`, verify with `forersi check --static-only`, launch the inner run with explicit `--workflow`, and bind via `attach_inner_session(target_inner_session=...)`.
-3. State the governing principles you just read (effectiveness/efficiency/cost, direct raw-content inspection, standing on strongest external floors with full training convergence to target, and code/doc standards) and verified raw files explicitly out loud in your visible response and `analysis_summary`, then submit via `{{ tool }}` (`observe` to sleep at 0 tokens until the first macro inflection wave, or `promote_candidate` to settle a verified cold-start `#0`).{% block extra_bootstrap_instructions %}{% endblock %}
+   - When starting from an existing Task-layer workflow (`task-inference`, `task-default`, or an explicit workflow directory): register delta-only `#0` (`source_workflow=...`), launch the detached inner Task-layer session using the host-inherited CLI flags above with an explicit Task-layer `--workflow` (`#0` `workspace_path`, `task-default`, or `task-inference`; never omit `--workflow`, since bare CLI runs default to `rsi-default`) plus any compatible `--reference` and a `20-30m` outer settlement reserve, bind it via `attach_inner_session`, and let `#0` run until baseline and first-wave primary evidence settle.
+   - On a cold-start custom workflow: allocate `#0` (`parent_exploration_ids=[]`), author `workflow.py`, `prompts/`, and `knowledge_base/`, verify cleanly with `forersi check --static-only`, launch the inner run with an explicit `--workflow`, and bind it via `attach_inner_session`.
+3. Write out a normal, clear conversational reply stating the user's complete original intent and unmet acceptance targets, the governing principles you just read, and the firsthand files you verified on disk, then submit via `{{ tool }}` (`observe` to sleep at 0 tokens until the first macro wave settles, or `promote_candidate` to settle a verified cold-start `#0`).{% block extra_bootstrap_instructions %}{% endblock %}

@@ -4,7 +4,7 @@
 """Workflow-neutral non-compressed Live Working Register (`runtime/working_register.md`).
 
 Maintains an in-place overwritten (zero chronological diary bloat, zero arbitrary line-count
-caps) live working register per session and renders a tail `<system-reminder>` anchor at the
+caps) live working register per session and appends a plain conversational closing note at the
 three 100% prefix-KV-cache-safe physical boundaries across all four CLI harnesses (`codex`,
 `claude_code`, `antigravity`, `pi`):
   1. The end of every small-step `StateGraph` prompt (`ExplorerPoolDriver`, `RsiDefaultWorkflow`,
@@ -42,18 +42,23 @@ from forersi.workflow_runtimes.types import BASELINE_ID
 from forersi.workflows.principles import PrincipleTopic, resolve_principle_paths
 
 __all__ = [
+    "PERIODIC_PRINCIPLE_REPLENISH_STRIDE",
     "WORKING_REGISTER_FILENAME",
+    "WORKING_REGISTER_HEADING",
     "WORKING_REGISTER_NOTE_FILENAME",
     "append_working_register_reminder",
     "build_and_persist_working_register",
     "format_working_register_reminder",
     "match_sensitive_principle_paths",
     "read_working_register_text",
+    "should_replenish_full_principles",
     "working_register_path",
 ]
 
+PERIODIC_PRINCIPLE_REPLENISH_STRIDE = 3
 WORKING_REGISTER_FILENAME = "working_register.md"
 WORKING_REGISTER_NOTE_FILENAME = "working_register_notes.md"
+WORKING_REGISTER_HEADING = "# Live Working Register"
 PROBE_CMD_RE = re.compile(
     r"`([^`\n]{6,220})`|(?:^|\n)\s*(?:\$\s*)?((?:pytest|uv run|python|bash|mpirun|cargo|bench|eval|\./)[^\n]{2,200})",
     re.IGNORECASE,
@@ -403,7 +408,7 @@ def build_and_persist_working_register(
     )
 
     lines: list[str] = [
-        "# Live Working Register (In-Place Overwritten; Full Active Context Preserved)",
+        WORKING_REGISTER_HEADING,
     ]
     focus_bits: list[str] = [f"session=`{resolved_session.name}`"]
     if active_member:
@@ -479,40 +484,59 @@ def build_and_persist_working_register(
     return rendered, reanchor_paths
 
 
+def should_replenish_full_principles(
+    *,
+    turn_index: int,
+    stride: int = PERIODIC_PRINCIPLE_REPLENISH_STRIDE,
+    compacted: bool = False,
+    stage_inflection: bool = False,
+    stagnant_streak: int = 0,
+) -> bool:
+    """Return `True` when a multi-turn conversation should receive a full 5-principle refresh.
+
+    Fires on periodic cadence (`turn_index > 1` and divisible by `stride`), immediately after any
+    context compaction or reconnect, on major stage inflections, or when frontier progress stalls
+    for `>= 2` settled nodes, preventing gradual principle erosion over long unattended runs.
+    """
+    if compacted or stage_inflection or stagnant_streak >= 2:
+        return True
+    effective_stride = max(2, stride)
+    return turn_index > 1 and (turn_index % effective_stride == 0)
+
+
 def format_working_register_reminder(
     register_markdown: str,
     *,
     reanchor_paths: Sequence[Path] = (),
     require_self_read: bool = False,
 ) -> str:
-    """Wrap `register_markdown` in a tail `<system-reminder>` block preserving prefix KV-cache."""
+    """Render `register_markdown` as a plain closing note preserving prefix KV-cache."""
     cleaned = register_markdown.strip()
     if not cleaned:
         return ""
-    header = (
-        "[Live Working Register — overwritten in place to drop stale chronological chatter while "
-        "preserving all active operator intent, pending slices, invariants, probes, and dead ends]"
+    intro = (
+        "One more thing before you continue. Below is this session's live working register. It is "
+        "rewritten in place every step, so stale history drops out while the full operator intent, "
+        "open slices, invariants, fast probes, and known dead ends stay intact. Treat it as the "
+        "current state of the work."
     )
     self_check_line = ""
     if require_self_read and reanchor_paths:
         joined = ", ".join(f"`{p}`" for p in reanchor_paths)
         self_check_line = (
-            "\n\n[SELF-READ REQUIRED BEFORE SETTLING] — Articulate Full Intent, Discoveries/Gaps "
-            "& Principles Aloud: Context compaction or sensitive surface edits detected. Use "
-            "`git diff` only to locate "
-            f"touched paths (never inspect `git diff` hunks alone): proactively read {joined} in "
-            "full via `read_file` alongside `shared/operator_intent.md`, complete post-edit target "
-            "source modules, upstream callers and downstream consumers (checking full-chain ordering, "
-            "single-owner state, and leftover dead code), complete rendered prompts and full document "
-            "chapters outside the diff, and raw runtime output files (`artifacts/`, step-by-step or "
-            "sample-by-sample behavior, and raw logs; never a silent `read_file` box-tick), then "
-            "explicitly state in full in your visible output and submission reflection: (1) complete "
-            "original user requirements, deeper motivation, and unmet acceptance targets without "
-            "simplifying them into surface rules; (2) all confirmed technical discoveries plus which "
-            "deep bottlenecks or subtasks still remain unresolved; and (3) the exact governing "
-            "principles you re-read and applied alongside your firsthand full-module and raw-output verification."
+            "\n\nBefore you settle this step: because context compacted or you are touching "
+            "core code/prompt/doc surfaces, please do not judge from `git diff` hunks alone (`git "
+            f"diff` is only for locating touched paths). Open and read {joined} in full alongside "
+            "`shared/operator_intent.md`, the complete post-edit target modules, their upstream "
+            "callers and downstream consumers (checking single-owner state, ordering, and dead "
+            "code), complete rendered prompts and full document chapters outside the diff, and "
+            "raw runtime outputs in `artifacts/`. Then write a normal, clear reply (and matching "
+            "submission reflection) stating aloud in full: (1) the user's complete original "
+            "requirements, deeper motivation, and unmet acceptance targets; (2) all verified "
+            "technical discoveries plus remaining deep bottlenecks or open subtasks; and (3) the "
+            "exact governing principles you re-read and firsthand full-file/raw-output evidence."
         )
-    return f"<system-reminder>\n{header}\n{cleaned}{self_check_line}\n</system-reminder>"
+    return f"{intro}\n\n{cleaned}{self_check_line}"
 
 
 def append_working_register_reminder(
@@ -532,7 +556,7 @@ def append_working_register_reminder(
     default_topics: Sequence[PrincipleTopic] = (),
 ) -> str:
     """Build/persist the session working register and append it to the tail of `prompt`."""
-    if "<system-reminder>" in prompt and "Live Working Register" in prompt:
+    if WORKING_REGISTER_HEADING in prompt:
         return prompt
     register_md, reanchor_paths = build_and_persist_working_register(
         session_directory,

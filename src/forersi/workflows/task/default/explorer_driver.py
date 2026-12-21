@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-import json
 import subprocess
 from contextlib import suppress
 from pathlib import Path
@@ -19,7 +18,7 @@ from forersi.config import WorkflowConfig
 from forersi.reporting import BASELINE_ID
 from forersi.reporting.frontier_lineage import rank_mature_frontier_nodes
 from forersi.utils.paths import write_private_text
-from forersi.utils.prompt_renderer import merge_prompts
+from forersi.utils.prompt_renderer import format_human_catalog_summary, merge_prompts
 from forersi.utils.research_fetch import (
     extract_session_untested_leads,
     probe_network_reachability,
@@ -53,7 +52,10 @@ from forersi.workflow_runtimes.turn_errors import (
     AgentQuotaExhaustedError,
     AgentTransientTurnError,
 )
-from forersi.workflow_runtimes.working_register import append_working_register_reminder
+from forersi.workflow_runtimes.working_register import (
+    append_working_register_reminder,
+    should_replenish_full_principles,
+)
 from forersi.workflow_runtimes.workspace_patches import archive_retired_workspace
 from forersi.workflows.principles import resolve_principle_paths
 from forersi.workflows.sidecar.checker.checker import (
@@ -198,8 +200,9 @@ class ExplorerPoolDriver:
                         prompt,
                         spec.expected_tool_calls(),
                         retry_prompt=(
-                            f"Complete the `{slot.state}` step now by calling one of "
-                            f"{sorted(spec.exit_tools)}."
+                            f"Please give a brief clear summary reply if you have not already, "
+                            f"then complete the `{slot.state}` step by calling one of "
+                            f"{', '.join(f'`{t}`' for t in sorted(spec.exit_tools))}."
                         ),
                     )
                 finally:
@@ -330,6 +333,8 @@ class ExplorerPoolDriver:
             ),
             *resolve_principle_paths(("eval", "oversight", "code_style")),
         ]
+        pool_items_all = self.workflow.exploration_pool.list()
+        stagnant_now = compute_settled_since_primary_advance(pool_items_all)
         ctx: dict[str, Any] = {
             "task_file": rev.revision_file_path.resolve(),
             "record_draft_path": record_draft,
@@ -337,6 +342,13 @@ class ExplorerPoolDriver:
             "feedback": slot.feedback,
             "comparison_catalog": self.workflow.comparison_catalog_summary(),
             "compaction_reanchor_due": compaction_reanchor_due,
+            "replenish_full_principles": should_replenish_full_principles(
+                turn_index=len(pool_items_all) + 1,
+                stride=2,
+                compacted=compaction_reanchor_due,
+                stage_inflection=bool(slot.feedback),
+                stagnant_streak=stagnant_now,
+            ),
             "principle_reanchor_due": (
                 compaction_reanchor_due
                 or slot.state in (ExplorerStep.SELECT_DIRECTION, ExplorerStep.CONCLUDE_EXPLORATION)
@@ -599,7 +611,7 @@ class ExplorerPoolDriver:
                     source=str(wf.exploration_pool.database_path.resolve()),
                     fact=(
                         "Verified `#0` vs strongest frontier measurements: "
-                        f"{json.dumps(catalog, ensure_ascii=False)[:1800]}"
+                        f"{format_human_catalog_summary(catalog)[:1800]}"
                     ),
                 )
             )

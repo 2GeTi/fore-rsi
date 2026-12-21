@@ -562,7 +562,7 @@ def render_oversight_sections(
         role_tag,
         "Oversight :: Turn1Briefing (M3)",
         turn1_briefing.render_turn1_briefing_markdown(
-            "[De-poisoned Turn-1 respawn]",
+            "Fresh restart after a mid-turn reset:",
             handoff_sections,
             reanchor_paths,
             briefing=sample_briefing,

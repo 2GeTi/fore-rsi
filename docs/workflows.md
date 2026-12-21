@@ -217,7 +217,7 @@ class KernelTaskWorkflow(TaskDefaultWorkflow):
         }
 ```
 
-Templates in `PACKAGE_DIR / "prompts"` can override named blocks from `task-default` via `{% extends "task-default/explorer/exploration.j2" %}`. Built-in telemetry also exposes cumulative workspace/shared footprint (`[WORKSPACE CODE FOOTPRINT]`) so metric-neutral subtractive consolidation branches (`adopted_conditions=[]`) keep multi-generation trees lean. See `TaskDefaultWorkflow` in `src/forersi/workflows/task/default/workflow.py` for the full set of overridable hooks.
+Templates in `PACKAGE_DIR / "prompts"` can override named blocks from `task-default` via `{% extends "task-default/explorer/exploration.j2" %}`. Built-in situational briefings also summarize cumulative workspace and `shared/` code footprint so metric-neutral subtractive consolidation branches (`adopted_conditions=[]`) keep multi-generation trees lean. See `TaskDefaultWorkflow` in `src/forersi/workflows/task/default/workflow.py` for the full set of overridable hooks.
 
 ## Run a subworkflow
 

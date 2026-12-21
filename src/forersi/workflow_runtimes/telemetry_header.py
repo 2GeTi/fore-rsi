@@ -1,18 +1,21 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Deterministic Zero-Prose Telemetry Header and read-only Global Situation Snapshot builders.
+"""Natural-language situational check-in briefing and read-only global Stigmergy snapshot builders.
 
-Eliminates sycophancy bias and single-baseline reference illusions with zero LLM token overhead:
+Eliminates sycophancy bias, single-baseline reference illusions, and robotic JSON/tag-wall
+numbness with zero LLM token overhead:
   1. `build_zero_prose_telemetry_header(...)` feeds `Checker`, `Watchdog`, and `RsiDefaultWorkflow`
-     a strictly factual first-screen physical ledger: worker vs oversight LLM spend share
-     (`Watchdog` + `Checker` + outer `Supervisor`), `#0` vs frontier vs external floor/target gaps
-     (with `untested_stronger_floor` alerts), workspace code footprint, per-node duration/token/USD
-     and multi-anchor measurements (`vs #0`, `vs parent`, `vs Floor`, `vs Target`), raw
-     `git diff --numstat` + untracked files, and live `InFlightPulseMonitor` error/write streaks.
+     a clear, conversational human-lead situational briefing grounded 100% in raw on-disk facts
+     (zero author self-praise): worker vs oversight LLM spend share (`Watchdog` + `Checker` +
+     outer `Supervisor`), `#0` vs frontier vs external floor/target gaps (calling out any untouched
+     stronger external floor or cloned repo), workspace and `shared/` code footprint, per-node
+     duration/token/USD and multi-anchor measurements (`vs #0`, `vs parent`, `vs Floor`,
+     `vs Target`), raw `git diff --numstat` + untracked files, and live `InFlightPulseMonitor`
+     context-compaction, unprobed-write, and tool-error streaks.
   2. `build_global_situation_snapshot(...)` projects the shared on-disk Stigmergy state onto a
-     concise read-only blackboard for `Coordinator` whenever the human operator interacts or tasks
-     are revised, without placing `Coordinator` in the critical path of concurrent worker slots.
+     readable live team status note for `Coordinator` whenever the human operator interacts or
+     tasks are revised, without placing `Coordinator` in the critical path of worker slots.
 """
 
 from __future__ import annotations
@@ -37,6 +40,7 @@ from forersi.agent_runtimes.usage import (
     read_saved_session_usage,
 )
 from forersi.config import WorkflowConfig
+from forersi.utils.prompt_renderer import format_human_wake_reasons
 from forersi.utils.research_fetch import (
     NETWORK_REACHABILITY_ENV_VAR,
     count_cached_corpus_entries,
@@ -116,7 +120,7 @@ class OversightSpendBreakdown:
 
 
 # ------------------------------------------------------------------
-# Primary first-screen telemetry and global Stigmergy builders
+# Primary first-screen situational briefing and global Stigmergy builders
 # ------------------------------------------------------------------
 
 
@@ -131,7 +135,7 @@ def build_zero_prose_telemetry_header(
     network_reachability: str | None = None,
     principle_reanchor_paths: Sequence[str] = (),
 ) -> str:
-    """Render an objective, prose-free physical telemetry header for blind review and oversight."""
+    """Render an objective, conversational on-disk situational briefing free of author self-praise."""
     resolved = session_directory.expanduser().resolve()
     db_path = resolved / EXPLORATIONS_DIR_NAME / EXPLORATION_DB_FILENAME
     items: list[ExplorationItem] = []
@@ -172,72 +176,80 @@ def build_zero_prose_telemetry_header(
         combined_usd = usage.total.cost_usd + spend_split.outer_total_usage.cost_usd
         combined_tok = usage.total.total_tokens + spend_split.outer_total_usage.total_tokens
         outer_note = (
-            f"; +outer `{spend_split.outer_session_name}` "
-            f"{format_usd(spend_split.outer_total_usage.cost_usd)} = "
-            f"{format_token_count(combined_tok)} / {format_usd(combined_usd)} combined"
+            f", plus outer session `{spend_split.outer_session_name}` at "
+            f"{format_usd(spend_split.outer_total_usage.cost_usd)} for "
+            f"{format_token_count(combined_tok)} tokens / {format_usd(combined_usd)} combined"
         )
     split_clause = format_oversight_split_clause(spend_split)
 
+    wake_clause = (
+        f" Why I am checking in with you now: {format_human_wake_reasons(wake_reasons)}."
+        if wake_reasons
+        else ""
+    )
     lines = [
-        "## Zero-Prose Physical Telemetry Header (Inspect Raw Code & Artifacts Before Any Author Text)",
-        f"- Session: `{resolved.name}` | Active elapsed: {usage.active_seconds or 0}s | "
-        f"Total LLM usage: {format_token_count(usage.total.total_tokens)} tokens "
-        f"({format_usd(usage.total.cost_usd)}{outer_note}) | "
-        f"{split_clause} | Candidate promotion rate: {promo_rate}",
+        f"Here is the live on-disk picture for session `{resolved.name}` (please open the raw "
+        f"code and `artifacts/` directly before reading any author narrative).{wake_clause}",
+        f"- Runtime and spend so far: {int(usage.active_seconds or 0)}s active elapsed, "
+        f"{format_token_count(usage.total.total_tokens)} tokens "
+        f"({format_usd(usage.total.cost_usd)}{outer_note}). {split_clause}. "
+        f"Settled candidate promotions: {promo_rate}.",
     ]
-    if wake_reasons:
-        lines.append("- Trigger signals: " + ", ".join(f"`{r}`" for r in wake_reasons))
 
     if prior_expectation:
         lines.extend(format_checkin_reconciliation_lines(metrics, prior_expectation))
 
     budget_left = coerce_int(metrics["budget_remaining_seconds"])
-    budget_left_txt = f"{budget_left}s" if budget_left >= 0 else "unbounded"
+    budget_left_txt = f"{budget_left}s remaining" if budget_left >= 0 else "unbounded time budget"
     slot_comp = (
-        ", ".join(f"{p.member}={p.compaction_events}" for p in pulses if p.compaction_events > 0)
+        ", ".join(f"{p.member} ({p.compaction_events}x)" for p in pulses if p.compaction_events > 0)
         or "none"
     )
     recent_mechs = (
         ", ".join(
-            f"#{it.exploration_id}:{(it.mechanism_family.strip() or 'unspecified')}"
+            f"#{it.exploration_id} ({it.mechanism_family.strip() or 'unspecified'})"
             for it in settled_candidates[-5:]
         )
-        or "none"
+        or "none yet"
     )
     profile_path = resolved / SHARED_DIR_NAME / "target_profile.md"
     profile_summary = (
-        f"`shared/target_profile.md` ({profile_path.stat().st_size / 1024.0:.1f} KB)"
+        f"`shared/target_profile.md` ({profile_path.stat().st_size / 1024.0:.1f} KB on disk)"
         if profile_path.is_file()
-        else "missing"
+        else "`shared/target_profile.md` not written yet"
+    )
+    intent_path = resolved / SHARED_DIR_NAME / "operator_intent.md"
+    intent_summary = (
+        f"`shared/operator_intent.md` ({intent_path.stat().st_size / 1024.0:.1f} KB)"
+        if intent_path.is_file()
+        else "`shared/operator_intent.md` missing"
     )
     shared_landmarks_path = resolved / SHARED_DIR_NAME / REFERENCE_LANDMARKS_FILENAME
     if landmarks:
         source_tag = (
-            "task revision + `shared/reference_landmarks.json`"
+            "from task charter + `shared/reference_landmarks.json`"
             if shared_landmarks_path.is_file()
-            else "task revision"
+            else "from task charter"
         )
-        landmarks_summary = f"{len(landmarks)} anchor(s) ({source_tag})"
+        landmarks_summary = f"{len(landmarks)} external reference anchor(s) ({source_tag})"
     else:
-        landmarks_summary = (
-            "none declared (open frontier anchored on #0 & target_profile invariants)"
-        )
+        landmarks_summary = "no external anchors declared yet (open frontier anchored on #0 and target_profile invariants)"
 
     lines.extend(
         [
-            "### [PACE & BUDGET] / [PRIMARY ARTIFACTS] / [FRONTIER DIVERSITY]",
-            f"- [PACE & BUDGET] elapsed={metrics['elapsed_seconds']}s | budget_remaining={budget_left_txt} | "
-            f"pace={metrics['pace_settled_per_min']}/min | settled_node_p50={metrics['node_duration_p50_sec']}s | "
-            f"slot_compactions=[{slot_comp}]",
-            f"- [PRIMARY ARTIFACTS] network=`{metrics['network_reachability']}` | "
-            f"study_rounds={metrics['study_rounds']} | cached_fulltext_papers={metrics['cached_fulltext_papers']} | "
-            f"cached_repos={metrics['cached_external_repos']} | primary_profile={profile_summary} | "
-            f"external_landmarks={landmarks_summary}",
-            f"- [FRONTIER DIVERSITY & STAGNATION] distinct_mechanism_families={metrics['distinct_mechanism_families']} | "
-            f"untested_corpus_leads={metrics['untested_corpus_leads']} | "
-            f"settled_since_primary_advance={metrics['settled_since_primary_advance']} | "
-            f"mature_non_baseline={metrics['mature_non_baseline']} | "
-            f"recent_mechanisms=[{recent_mechs}]",
+            f"- Pacing and context health: {metrics['elapsed_seconds']}s elapsed ({budget_left_txt}), "
+            f"settling {metrics['pace_settled_per_min']} node(s)/min with median node duration "
+            f"{metrics['node_duration_p50_sec']}s; in-flight context compactions: {slot_comp}.",
+            f"- Primary research and shared anchors (network is `{metrics['network_reachability']}`): "
+            f"{metrics['study_rounds']} study round(s) completed, {metrics['cached_fulltext_papers']} "
+            f"unpacked full-text paper(s) in `cache/literature/`, {metrics['cached_external_repos']} "
+            f"cloned external repo(s) in `cache/repos/`, {intent_summary}, {profile_summary}, and "
+            f"{landmarks_summary}.",
+            f"- Exploration diversity and momentum: {metrics['distinct_mechanism_families']} distinct "
+            f"mechanism family/families tried, {metrics['mature_non_baseline']} promoted non-baseline "
+            f"node(s), {metrics['settled_since_primary_advance']} settled node(s) since the primary "
+            f"metric last advanced, {metrics['untested_corpus_leads']} untested lead(s) still waiting "
+            f"in `shared/research_corpus.md`, recent mechanisms: {recent_mechs}.",
         ]
     )
 
@@ -260,7 +272,11 @@ def build_zero_prose_telemetry_header(
     )
     shared_dir = resolved / SHARED_DIR_NAME
     recent_shared = list_recent_shared_files(shared_dir)
-    recent_shared_txt = f" | recent_shared=[{', '.join(recent_shared)}]" if recent_shared else ""
+    recent_shared_txt = (
+        f"; recently touched in `shared/`: {', '.join(f'`{name}`' for name in recent_shared)}"
+        if recent_shared
+        else ""
+    )
     if lead_item is not None and lead_item.code_workspace_path:
         fp = collect_workspace_code_footprint(
             Path(lead_item.code_workspace_path),
@@ -269,52 +285,57 @@ def build_zero_prose_telemetry_header(
         )
         raw_top = fp["top_largest_files"]
         top_txt = (
-            ", ".join(f"{name}:{cnt}L" for name, cnt in raw_top)
+            ", ".join(f"`{name}` ({cnt}L)" for name, cnt in raw_top)
             if isinstance(raw_top, list) and raw_top
             else "none"
         )
         delta_val = fp["delta_vs_baseline_lines"]
         delta_txt = (
-            f" (vs_#0={'+' if int(delta_val) >= 0 else ''}{delta_val}L)"
+            f" ({'+' if int(delta_val) >= 0 else ''}{delta_val} lines vs `#0`)"
             if isinstance(delta_val, int)
             else ""
         )
         lines.append(
-            f"- [WORKSPACE CODE FOOTPRINT] node=`#{lead_item.exploration_id}` | "
-            f"source_files={fp['source_files']} | total_lines={fp['total_lines']}{delta_txt} | "
-            f"largest_files=[{top_txt}] | shared_files={fp['shared_files']} ({fp['shared_total_lines']}L){recent_shared_txt}"
+            f"- Codebase footprint on lead checkout `#{lead_item.exploration_id}`: "
+            f"{fp['source_files']} source file(s) totaling {fp['total_lines']} lines{delta_txt}, "
+            f"largest files: {top_txt}; `shared/` holds {fp['shared_files']} file(s) "
+            f"({fp['shared_total_lines']} lines){recent_shared_txt}."
         )
     elif shared_dir.is_dir():
         fp = collect_workspace_code_footprint(None, shared_directory=shared_dir)
         lines.append(
-            f"- [WORKSPACE CODE FOOTPRINT] shared_files={fp['shared_files']} ({fp['shared_total_lines']}L){recent_shared_txt}"
+            f"- Shared directory footprint: {fp['shared_files']} file(s) "
+            f"({fp['shared_total_lines']} lines){recent_shared_txt}."
         )
 
     reanchor_members = [p.member for p in pulses if p.compactions_since_principle_read >= 1]
     if reanchor_members:
         paths_txt = (
             ", ".join(f"`{p}`" for p in principle_reanchor_paths)
-            or "primary principles & `shared/operator_intent.md`"
+            or "the primary principle guides and `shared/operator_intent.md`"
         )
+        joined_members = ", ".join(f"`{m}`" for m in reanchor_members)
         lines.append(
-            f"- [PRINCIPLE RE-ANCHOR DUE] members={reanchor_members} compacted without re-reading {paths_txt}"
+            f"- Compaction drift watch: {joined_members} compacted context without yet re-reading "
+            f"{paths_txt}."
         )
     if first_lap_summary:
         lines.append(
-            "- [FIRST-LAP HYPOTHESIS] "
-            f"workflow=`{first_lap_summary.get('switched_workflow_dir', '')}` | "
-            f"target_mechanism={first_lap_summary.get('target_mechanism', '')} | "
-            f"expected={first_lap_summary.get('expected_observable_delta', '')} | "
-            f"falsification={first_lap_summary.get('falsification_signal', '')} | "
-            f"horizon={first_lap_summary.get('verification_horizon_sec', 0)}s | "
-            f"slots_on_active_workflow={first_lap_summary.get('slots_on_active_workflow', 0)} | "
-            f"slots_pinned_to_legacy_workflow={first_lap_summary.get('slots_pinned_to_legacy_workflow', 0)}"
+            "- Active workflow-switch first-lap hypothesis: "
+            f"mounted `{first_lap_summary.get('switched_workflow_dir', '')}` targeting "
+            f"{first_lap_summary.get('target_mechanism', '')}; we expect "
+            f"{first_lap_summary.get('expected_observable_delta', '')} within "
+            f"{first_lap_summary.get('verification_horizon_sec', 0)}s (falsified if "
+            f"{first_lap_summary.get('falsification_signal', '')}); "
+            f"{first_lap_summary.get('slots_on_active_workflow', 0)} slot(s) currently run the new "
+            f"workflow and {first_lap_summary.get('slots_pinned_to_legacy_workflow', 0)} legacy "
+            "slot(s) are still draining."
         )
 
     lines.append(
-        "### Frontier & External Reference Frame"
+        "\nWhere the numbers stand against `#0` and external floors/targets:"
         if landmarks
-        else "### Frontier vs `#0` Baseline Ledger"
+        else "\nWhere the numbers stand against `#0` baseline:"
     )
     lines.extend(frontier_rows)
 
@@ -327,7 +348,7 @@ def build_zero_prose_telemetry_header(
     items_by_id = {it.exploration_id: it for it in items if it.exploration_id is not None}
     if inspected_items and pool is not None:
         lines.append(
-            "### Raw Node Cost, Workspace Diff (`git diff --numstat`) & Measurement Exit Ledger"
+            "\nNodes to inspect directly on disk (spend, measurements, and raw file changes):"
         )
         for item in inspected_items:
             eid = item.exploration_id or "?"
@@ -336,16 +357,22 @@ def build_zero_prose_telemetry_header(
             usd_val = node_usage.cost_usd if node_usage else 0.0
             gain = gain_by_item.get(eid)
             cost_per_pct = (
-                f", cost/1%={format_usd(usd_val / gain)}"
+                f", {format_usd(usd_val / gain)} per 1% gain"
                 if (gain is not None and gain > 0.01 and usd_val > 0)
                 else ""
             )
             dur_s = item.node_duration_seconds(usage.active_seconds)
             dur_txt = f"{dur_s:.1f}s" if dur_s is not None else "0.0s"
+            parents_txt = ", ".join(f"`#{pid}`" for pid in item.parent_exploration_ids) or "none"
+            adopted_txt = (
+                ", ".join(f"`{c}`" for c in item.adopted_conditions)
+                if item.adopted_conditions
+                else "none (stepping-stone / unpromoted)"
+            )
             lines.append(
-                f"- Node `#{eid}` (`status={item.status}`, `parents={list(item.parent_exploration_ids)}`, "
-                f"`adopted_conditions={list(item.adopted_conditions)}`): "
-                f"active_time={dur_txt}, tokens={tok_txt}, cost={format_usd(usd_val)}{cost_per_pct}"
+                f"- Node `#{eid}` ({item.name}, status `{item.status}`, parents: {parents_txt}, "
+                f"adopted conditions: {adopted_txt}): {dur_txt} active work, {tok_txt} tokens, "
+                f"{format_usd(usd_val)}{cost_per_pct}."
             )
             lines.extend(
                 format_candidate_evaluation_lines(
@@ -361,27 +388,30 @@ def build_zero_prose_telemetry_header(
                     lines.append("  " + diff_line)
 
     if pulses:
-        lines.append(
-            "### Live In-Flight Member Pulses (Context Watermark & Unprobed Diff Telemetry)"
-        )
+        lines.append("\nLive in-flight worker activity right now:")
         for pulse in pulses:
             degraded_tag = (
-                " [DEGRADED: multi-compaction context rot]" if pulse.compaction_events >= 3 else ""
+                " (heads-up: 3+ context compactions accumulated)"
+                if pulse.compaction_events >= 3
+                else ""
+            )
+            active_items = (
+                ", ".join(f"`#{iid}`" for iid in pulse.item_ids) if pulse.item_ids else "none"
             )
             lines.append(
-                f"- `{pulse.member}` (`state={pulse.state}`, `step={pulse.step}`, `items={list(pulse.item_ids)}`){degraded_tag}: "
-                f"tokens={format_token_count(pulse.active_tokens)}, calls={pulse.call_count}, "
-                f"compactions={pulse.compaction_events}, unprobed_writes={pulse.writes_since_last_exec}, "
-                f"error_streak={pulse.consecutive_tool_error_streak}, "
-                f"diff=+{pulse.workspace_added_lines}/-{pulse.workspace_deleted_lines} "
-                f"across {pulse.workspace_files_changed} file(s) "
-                f"(+{pulse.workspace_untracked_files} untracked)"
+                f"- `{pulse.member}` is `{pulse.state}` on step `{pulse.step}` (items: {active_items})"
+                f"{degraded_tag}: {format_token_count(pulse.active_tokens)} active tokens across "
+                f"{pulse.call_count} calls, {pulse.compaction_events} compaction(s), "
+                f"{pulse.writes_since_last_exec} file write(s) since last shell execution, "
+                f"tool error streak {pulse.consecutive_tool_error_streak}, workspace diff "
+                f"+{pulse.workspace_added_lines}/-{pulse.workspace_deleted_lines} across "
+                f"{pulse.workspace_files_changed} file(s) (+{pulse.workspace_untracked_files} untracked)."
             )
     return "\n".join(lines)
 
 
 def build_global_situation_snapshot(workflow: TaskPoolWorkflow) -> str:
-    """Build a zero-LLM read-only global Stigmergy snapshot for `Coordinator` operator turns."""
+    """Build a zero-LLM read-only live team and frontier status summary for `Coordinator` turns."""
     session_dir = workflow.session_directory
     items = (
         workflow.exploration_pool.list()
@@ -408,15 +438,15 @@ def build_global_situation_snapshot(workflow: TaskPoolWorkflow) -> str:
             reason = " ".join((item.branch_stop_reason or "falsified or retired").split())[:140]
             recent_retired.append(f"- `#{item.exploration_id}` ({item.name}): {reason}")
 
-    budget_parts = [
-        f"elapsed={workflow.task.elapsed_seconds:.0f}s"
-        + (f"/{budgets.time_budget:.0f}s" if budgets.time_budget else ""),
-        f"tokens={format_token_count(usage.total.total_tokens)}"
-        + (f"/{format_token_count(budgets.token_budget)}" if budgets.token_budget else ""),
-        f"cost={format_usd(usage.total.cost_usd)}"
-        + (f"/{format_usd(budgets.cost_budget)}" if budgets.cost_budget else ""),
-        format_oversight_split_clause(spend_split),
-    ]
+    time_part = f"{workflow.task.elapsed_seconds:.0f}s elapsed" + (
+        f" / {budgets.time_budget:.0f}s budget" if budgets.time_budget else ""
+    )
+    tok_part = f"{format_token_count(usage.total.total_tokens)} tokens" + (
+        f" / {format_token_count(budgets.token_budget)}" if budgets.token_budget else ""
+    )
+    cost_part = f"{format_usd(usage.total.cost_usd)} spent" + (
+        f" / {format_usd(budgets.cost_budget)}" if budgets.cost_budget else ""
+    )
 
     agent_lines: list[str] = []
     states_file = session_dir / WorkflowConfig.RUNTIME_DIR_NAME / "agent_states.json"
@@ -427,36 +457,45 @@ def build_global_situation_snapshot(workflow: TaskPoolWorkflow) -> str:
             if isinstance(raw_agents, list):
                 for entry in raw_agents:
                     if isinstance(entry, Mapping) and entry.get("role") != "Coordinator":
+                        raw_items = entry.get("item_ids")
+                        items_txt = (
+                            ", ".join(f"`#{i}`" for i in raw_items)
+                            if isinstance(raw_items, list) and raw_items
+                            else "none"
+                        )
                         agent_lines.append(
                             f"- `{entry.get('workgroup')}/{entry.get('agent')}` "
-                            f"(`{entry.get('role')}`): state=`{entry.get('state')}`, "
-                            f"step=`{entry.get('step') or 'idle'}`, items={entry.get('item_ids') or []}"
+                            f"({entry.get('role')}): `{entry.get('state')}` at step "
+                            f"`{entry.get('step') or 'idle'}` (items: {items_txt})"
                         )
 
     kb = KnowledgeBase(session_dir, builtin_roots=workflow.knowledge_base_dirs)
     session_kb_entries = len(kb.list_session("knowledge")) + len(kb.list_session("meta-knowledge"))
     wd_count = len(WatchdogReports(session_dir).list())
+    counts_txt = (
+        ", ".join(f"{v} {k}" for k, v in sorted(status_counts.items())) or "no nodes registered yet"
+    )
 
     lines = [
-        "## Live Global Situation Blackboard (Read-Only Stigmergy Snapshot)",
-        f"- Budgets & spend: {' | '.join(budget_parts)}",
-        "- Lineage counts: "
-        + (", ".join(f"{k}={v}" for k, v in sorted(status_counts.items())) or "empty")
-        + f" | Session KB articles: {session_kb_entries} | Watchdog reviews: {wd_count}",
+        "Current session snapshot on disk:",
+        f"- Runtime and budgets: {time_part}, {tok_part}, {cost_part}. "
+        f"{format_oversight_split_clause(spend_split)}.",
+        f"- Exploration tree: {counts_txt}; {session_kb_entries} session knowledge article(s); "
+        f"{wd_count} Watchdog review(s) logged.",
     ]
     if stop is not None:
-        lines.append(f"- Recorded stop: `{stop.cause}` ({stop.reason})")
+        lines.append(f"- Recorded stop state: `{stop.cause}` ({stop.reason}).")
     lines.append(
-        "### `#0` Baseline, Active Frontier & External Reference Frame"
+        "\nCurrent scores against `#0` and external reference anchors:"
         if landmarks
-        else "### `#0` Baseline vs Active Frontier"
+        else "\nCurrent scores against `#0` baseline:"
     )
     lines.extend(frontier_rows)
     if agent_lines:
-        lines.append("### Live Team Slots & Current Small-Step States")
+        lines.append("\nLive team members and what each slot is doing:")
         lines.extend(agent_lines)
     if recent_retired:
-        lines.append("### Recent Falsified / Retired Branches")
+        lines.append("\nRecently falsified or retired branches:")
         lines.extend(recent_retired[-4:])
     return "\n".join(lines)
 
@@ -563,7 +602,7 @@ def collect_session_telemetry_metrics(
 def collect_workspace_numstat_lines(workspace_path: Path, *, max_files: int = 16) -> list[str]:
     """Return raw `git diff --numstat HEAD` and untracked-file lines for `workspace_path`."""
     if not workspace_path.is_dir():
-        return [f"- workspace `{workspace_path}`: (not present on disk)"]
+        return [f"- checkout `{workspace_path}` is not present on disk"]
     lines: list[str] = []
     try:
         numstat = run_git(workspace_path, ["diff", "--numstat", "HEAD"], timeout=4.0)
@@ -586,7 +625,8 @@ def collect_workspace_numstat_lines(workspace_path: Path, *, max_files: int = 16
         )
         untracked = [u.strip() for u in untracked_proc.stdout.splitlines() if u.strip()]
         lines.append(
-            f"- diff vs HEAD: {len(raw_rows)} tracked file(s) (+{total_added}/-{total_deleted} lines), "
+            f"- workspace `{workspace_path}` changes vs HEAD (use only to locate files, then read "
+            f"full modules): {len(raw_rows)} tracked file(s) (+{total_added}/-{total_deleted} lines), "
             f"{len(untracked)} untracked new file(s)"
         )
         if file_summaries:
@@ -595,13 +635,13 @@ def collect_workspace_numstat_lines(workspace_path: Path, *, max_files: int = 16
                 if len(raw_rows) > len(file_summaries)
                 else ""
             )
-            lines.append("  tracked: " + ", ".join(file_summaries) + suffix)
+            lines.append("  modified files: " + ", ".join(file_summaries) + suffix)
         if untracked:
             shown_u = ", ".join(f"`{u}`" for u in untracked[:8])
             more_u = f" (+{len(untracked) - 8} more)" if len(untracked) > 8 else ""
-            lines.append(f"  untracked: {shown_u}{more_u}")
+            lines.append(f"  new untracked files: {shown_u}{more_u}")
     except (OSError, subprocess.SubprocessError):
-        lines.append(f"- workspace `{workspace_path}`: (git numstat unavailable)")
+        lines.append(f"- workspace `{workspace_path}`: git diff stat unavailable")
     return lines
 
 
@@ -749,7 +789,7 @@ def find_outer_supervisor_usage(
 
 
 def format_oversight_split_clause(spend_split: OversightSpendBreakdown) -> str:
-    """Format compact worker vs oversight (`Watchdog` + `Checker` + `Supervisor`) share text."""
+    """Format worker vs oversight (`Watchdog` + `Checker` + `Supervisor`) share in plain English."""
     if (
         spend_split.share_basis == "tokens"
         and (spend_split.worker_usage.cost_usd + spend_split.oversight_usage.cost_usd) <= 0.0
@@ -757,19 +797,19 @@ def format_oversight_split_clause(spend_split: OversightSpendBreakdown) -> str:
         w_val = format_token_count(spend_split.worker_usage.total_tokens)
         o_val = format_token_count(spend_split.oversight_usage.total_tokens)
         role_parts = ", ".join(
-            f"{role}={format_token_count(u.total_tokens)}"
+            f"{role} {format_token_count(u.total_tokens)}"
             for role, u in spend_split.oversight_by_role
         )
     else:
         w_val = format_usd(spend_split.worker_usage.cost_usd)
         o_val = format_usd(spend_split.oversight_usage.cost_usd)
         role_parts = ", ".join(
-            f"{role}={format_usd(u.cost_usd)}" for role, u in spend_split.oversight_by_role
+            f"{role} {format_usd(u.cost_usd)}" for role, u in spend_split.oversight_by_role
         )
-    role_detail = f": {role_parts}" if role_parts else ""
+    role_detail = f", broken down into {role_parts}" if role_parts else ""
     return (
-        f"Work vs oversight: workers={w_val} ({spend_split.worker_share_pct:.1f}%) "
-        f"vs oversight={o_val} ({spend_split.oversight_share_pct:.1f}%{role_detail})"
+        f"Work vs oversight spend: workers took {w_val} ({spend_split.worker_share_pct:.1f}%) "
+        f"and oversight took {o_val} ({spend_split.oversight_share_pct:.1f}%{role_detail})"
     )
 
 
@@ -782,7 +822,7 @@ def summarize_frontier_ledger(
     """Build `#0` vs best vs external floor/target rows, `item_id -> best_gain_pct`, and baselines."""
     item_list = list(items)
     if not item_list:
-        return ["- ExplorationPool: empty (no nodes registered yet)"], {}, {}
+        return ["- No exploration nodes have been registered in the pool yet."], {}, {}
 
     baseline_index, groups = group_measurements(item_list, include_stage_history=False)
     groups = comparable_groups(item_list, groups)
@@ -822,7 +862,7 @@ def summarize_frontier_ledger(
             if (base is not None and best_obs.exploration_id != BASELINE_ID)
             else None
         )
-        ref_tag = " (reference)" if best_obs.measurement.status == "reference" else ""
+        ref_tag = " (reference stage)" if best_obs.measurement.status == "reference" else ""
         gain_str = (
             f" ({format_improvement_percent(gain)} vs #{base.source.exploration_id})"
             if (gain is not None and base is not None)
@@ -830,20 +870,20 @@ def summarize_frontier_ledger(
         )
         unit_suffix = f" {unit}" if unit else ""
         base_str = (
-            f"{format_landmark_number(base.value)}{unit_suffix} (#{base.source.exploration_id})"
+            f"{format_landmark_number(base.value)}{unit_suffix} on #{base.source.exploration_id}"
             if base is not None
-            else "n/a"
+            else "not measured yet"
         )
         best_str = (
             f"{format_landmark_number(best_val)}{unit_suffix} on #{best_obs.exploration_id}"
             f"{ref_tag}{gain_str}"
         )
 
-        clauses = [f"baseline={base_str}", f"best={best_str}"]
+        clauses = [f"#0 baseline is {base_str}", f"current best is {best_str}"]
         gaps = evaluate_landmark_gaps(key, best_val, landmarks)
         if gaps.vs_floor is not None:
             clauses.append(
-                "vs Floor "
+                "vs external floor "
                 + gaps.vs_floor.format_clause(
                     include_label=True,
                     include_source=True,
@@ -859,19 +899,19 @@ def summarize_frontier_ledger(
                         floor_lm.source_ref,
                     )
                     src_note = (
-                        f", source=`{floor_lm.source_ref}` cited by "
+                        f", and `{floor_lm.source_ref}` has been cited by "
                         f"{cited_cnt}/{len(settled_non_base)} settled nodes"
                     )
                 untested_floor_rows.append(
-                    f"  - untested_stronger_floor (`{condition} / {metric}`): "
-                    f"`{floor_lm.label}` ({format_landmark_number(floor_lm.value)}{unit_suffix}) "
-                    f"beats current best #{best_obs.exploration_id} "
-                    f"({gaps.vs_floor.format_delta_only()}; "
-                    f"0/{len(settled_non_base)} settled nodes reached this floor{src_note})"
+                    f"  - Heads-up (untested_stronger_floor on `{condition} / {metric}`): "
+                    f"external floor `{floor_lm.label}` ({format_landmark_number(floor_lm.value)}"
+                    f"{unit_suffix}) is still ahead of our best node #{best_obs.exploration_id} "
+                    f"({gaps.vs_floor.format_delta_only()}; 0/{len(settled_non_base)} settled "
+                    f"nodes have reached parity with this floor{src_note})."
                 )
         if gaps.vs_target is not None:
             clauses.append(
-                "vs Target "
+                "vs target "
                 + gaps.vs_target.format_clause(
                     include_label=True,
                     include_source=False,
@@ -879,7 +919,9 @@ def summarize_frontier_ledger(
                 )
             )
 
-        rows.append(f"- `{condition}` / `{metric}` ({direction} better): " + " | ".join(clauses))
+        rows.append(
+            f"- `{condition}` / `{metric}` ({direction} is better): " + "; ".join(clauses) + "."
+        )
         if base is not None:
             for obs in valid_only:
                 obs_gain = improvement_percent(obs.measurement, base)
@@ -894,12 +936,13 @@ def summarize_frontier_ledger(
         if untested_repos:
             repo_list = ", ".join(f"`{repo_name}`" for repo_name in untested_repos[:6])
             rows.append(
-                f"- untested_stronger_floor (`cache/repos/`): cloned external repo(s) {repo_list} "
-                f"have 0/{len(settled_non_base)} settled nodes testing or adapting them"
+                f"- Heads-up (untested_stronger_floor in `cache/repos/`): cloned external repo(s) "
+                f"{repo_list} are sitting on disk with 0/{len(settled_non_base)} settled nodes "
+                "testing or adapting them yet."
             )
 
     if not rows:
-        return ["- Valid comparable measurements: none recorded yet"], best_gain_by_item, {}
+        return ["- No valid comparable measurements have been recorded yet."], best_gain_by_item, {}
     return rows, best_gain_by_item, baselines_by_key
 
 
@@ -1011,7 +1054,7 @@ def format_candidate_evaluation_lines(
     """Render raw commands and multi-anchor (`vs #0`, `vs parent`, `vs Floor`, `vs Target`) eval lines."""
     eid = item.exploration_id
     if not eid:
-        return ["  raw_eval: no exploration_id"]
+        return ["  - evaluation log: missing exploration_id"]
     report_json = pool.item_file(eid, EXPERIMENT_REPORT_FILENAME, name=item.name)
     cmd_count = 0
     if report_json.is_file():
@@ -1022,9 +1065,9 @@ def format_candidate_evaluation_lines(
                 if isinstance(cmds, list):
                     cmd_count = len(cmds)
     if not item.measurements:
-        return [f"  raw_eval: measurements=0 (commands_logged={cmd_count})"]
+        return [f"  - evaluation log: no measurements recorded yet ({cmd_count} command(s) logged)"]
 
-    out = [f"  raw_eval: commands={cmd_count}"]
+    out = [f"  - evaluation log ({cmd_count} command(s) logged):"]
     for m in item.measurements[:6]:
         m_key = comparison_key(m)
         unit_suffix = f" {m.unit}" if m.unit else ""
@@ -1052,17 +1095,18 @@ def format_candidate_evaluation_lines(
             m_gaps = evaluate_landmark_gaps(m_key, m.value, landmarks)
             if m_gaps.vs_floor is not None:
                 comparisons.append(
-                    "vs Floor " + m_gaps.vs_floor.format_clause(include_label=True, is_zh=False)
+                    "vs external floor "
+                    + m_gaps.vs_floor.format_clause(include_label=True, is_zh=False)
                 )
             if m_gaps.vs_target is not None:
                 comparisons.append(
-                    "vs Target " + m_gaps.vs_target.format_clause(include_label=True, is_zh=False)
+                    "vs target " + m_gaps.vs_target.format_clause(include_label=True, is_zh=False)
                 )
 
-        comp_txt = f" | {' | '.join(comparisons)}" if comparisons else ""
+        comp_txt = f" ({'; '.join(comparisons)})" if comparisons else ""
         out.append(
-            f"  - `{m.condition} / {m.metric}` (`{m.status}`): "
-            f"`{val_txt}`{comp_txt} (evidence={m.evidence})"
+            f"    * `{m.condition} / {m.metric}` [{m.status}]: `{val_txt}`{comp_txt} "
+            f"(raw evidence: {m.evidence})"
         )
     return out
 
@@ -1122,32 +1166,36 @@ def format_checkin_reconciliation_lines(
     metrics: Mapping[str, int | float | str],
     prior_expectation: Mapping[str, object],
 ) -> list[str]:
-    """Render side-by-side prior check-in expectation vs actual elapsed physical deltas."""
+    """Render side-by-side prior check-in expectation vs actual elapsed physical deltas in plain prose."""
     expected_text = (
-        str(prior_expectation.get("expected_delta_evidence") or "").strip() or "(none recorded)"
+        str(prior_expectation.get("expected_delta_evidence") or "").strip() or "none recorded"
     )
-    prior_reason = str(prior_expectation.get("prior_due_reason") or "").strip() or "initial"
+    prior_reason_raw = str(prior_expectation.get("prior_due_reason") or "").strip() or "initial"
+    prior_reason = format_human_wake_reasons(prior_reason_raw)
     prev_raw = prior_expectation.get("last_checkin_metrics")
     prev = prev_raw if isinstance(prev_raw, Mapping) else {}
 
-    def int_delta(key: str) -> str:
+    def int_delta(key: str, label: str, suffix: str = "") -> str:
         cur = coerce_int(metrics.get(key))
         old = coerce_int(prev.get(key))
         diff = cur - old
         sign = "+" if diff >= 0 else ""
-        return f"{sign}{diff} (now {cur})"
+        return f"{label} {sign}{diff}{suffix} (now {cur}{suffix})"
 
+    deltas = ", ".join(
+        [
+            int_delta("elapsed_seconds", "elapsed", "s"),
+            int_delta("nodes_total", "total nodes"),
+            int_delta("settled_nodes", "settled"),
+            int_delta("mature_non_baseline", "promoted mature"),
+            int_delta("cached_fulltext_papers", "unpacked papers"),
+            int_delta("cached_external_repos", "cloned repos"),
+            int_delta("compactions", "compactions"),
+        ]
+    )
     return [
-        "### [CHECK-IN RECONCILIATION] (Prior Expectation vs Actual Physical Delta)",
-        f"- Prior wake trigger: `{prior_reason}` | Prior expected delta: {expected_text}",
-        "- Observed delta: "
-        f"elapsed={int_delta('elapsed_seconds')}s | "
-        f"nodes={int_delta('nodes_total')} | "
-        f"settled={int_delta('settled_nodes')} | "
-        f"mature={int_delta('mature_non_baseline')} | "
-        f"cached_papers={int_delta('cached_fulltext_papers')} | "
-        f"cached_repos={int_delta('cached_external_repos')} | "
-        f"compactions={int_delta('compactions')}",
+        f"- What changed since our last check-in (triggered earlier by {prior_reason}): "
+        f"last time you expected `{expected_text}`. Since then on disk: {deltas}.",
     ]
 
 

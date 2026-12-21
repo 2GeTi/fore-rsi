@@ -100,6 +100,7 @@ from forersi.workflow_runtimes.workspace_reclamation import reclaim_retired_work
 CoordinatorT = TypeVar("CoordinatorT", bound="BaseAgent")
 
 OPERATOR_INTENT_FILENAME = "operator_intent.md"
+SESSION_RECOVERY_PREFIX = "Picking back up from an earlier session"
 SCHEDULING_TASK_FIELDS: dict[str, Any] = {
     "agent_team": {
         "roles",
@@ -550,7 +551,7 @@ class TaskPoolWorkflow(BaseWorkflow):
         if not cleaned or self.coordinator is None or self.shutting_down:
             return
         self.coordinator.add_to_inbox(
-            f"[Upstream task charter ambiguity reported by {source}]\n{cleaned}",
+            f"Heads-up from `{source}` about a possible ambiguity in the task charter:\n{cleaned}",
             sender=source,
         )
 
@@ -797,7 +798,7 @@ class TaskPoolWorkflow(BaseWorkflow):
         else:
             mode = "Session resumed; in-flight workgroups and tasks are continuing."
         return (
-            f"[Session recovery] Prior state: {self.prior_state or 'unknown'}; {rev_text}; "
+            f"{SESSION_RECOVERY_PREFIX}. Prior state: {self.prior_state or 'unknown'}; {rev_text}; "
             f"accumulated active runtime: {elapsed}{usage_note}; pool items: {summary}. {mode}"
         )
 
@@ -815,7 +816,7 @@ class TaskPoolWorkflow(BaseWorkflow):
         coordinator.inbox = [
             entry
             for entry in coordinator.inbox
-            if not str(entry.get("message", "")).startswith("[Session recovery]")
+            if not str(entry.get("message", "")).startswith(SESSION_RECOVERY_PREFIX)
         ]
         notice = self.build_resume_notice(needs_operator_update=True)
         prompt = (

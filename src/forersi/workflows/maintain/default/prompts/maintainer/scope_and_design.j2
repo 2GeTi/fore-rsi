@@ -3,29 +3,22 @@ SPDX-License-Identifier: Apache-2.0
 SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 #}
 
-Stage 1 (`SCOPE_AND_DESIGN`): Causal audit, external primary study, bidirectional tradeoffs, and frozen slice checklist (Revision {{ revision }}).
-- Task file: `{{ task_file }}`
-{% if operator_intent_exists is defined and operator_intent_exists %}- Operator intent ledger: `{{ operator_intent_path }}`
+Let's start Stage 1 (`SCOPE_AND_DESIGN`) for task revision {{ revision }} (`{{ task_file }}`). We are waking up now because {{ (wake_reasons | default([])) | human_wake_reasons }}.
+{% if operator_intent_exists is defined and operator_intent_exists %}- Operator task charter on disk: `{{ operator_intent_path }}`
 {% endif %}{% if coordinator_transcript_paths is defined and coordinator_transcript_paths %}- Coordinator transcript(s): {% for p in coordinator_transcript_paths %}`{{ p }}`{% if not loop.last %}, {% endif %}{% endfor %}
-{% endif %}- Repository root: `{{ repository_root }}` | `allow_remote_pr_actions`: `{{ allow_remote_pr_actions | default(false) }}`
-{% if shared_directory is defined and shared_directory %}- Session shared scratch (optional `<100`-line read-only prototype): `{{ shared_directory }}`
-{% endif %}- Wake reasons: `{{ (wake_reasons | default([])) | join(", ") }}`
-{% if feedback is defined and feedback %}- Feedback / rework context:
+{% endif %}- Repository root: `{{ repository_root }}` (remote GitHub PR actions {{ "allowed" if (allow_remote_pr_actions | default(false)) else "disabled, keep work local" }}){% if shared_directory is defined and shared_directory %}; session scratch for optional `<100`-line read-only prototypes: `{{ shared_directory }}`{% endif %}
+{% if graduation_paths is defined and graduation_paths %}- Upstream graduation handoffs from `--reference` sessions to inspect directly: {{ graduation_paths | human_list(code=true) }}
+{% endif %}{% if principle_paths is defined and principle_paths %}- Topic standards on disk (read relevant files in full): {{ principle_paths | human_list(code=true) }}
+{% endif %}{% if pool_items is defined and pool_items %}- Existing candidates in our pool:
+{% for item in pool_items %}  - `#{{ item.exploration_id }}` ({{ item.name }}, status `{{ item.status }}`){% if item.code_workspace_path %} at `{{ item.code_workspace_path }}`{% endif %}
+{% endfor %}{% endif %}{% if feedback is defined and feedback %}
+Feedback or rework notes to address from a blank sheet:
 {{ feedback }}
-{% endif %}{% if graduation_paths is defined and graduation_paths %}- Upstream graduation handoffs from `--reference` sessions (read directly):
-{% for gp in graduation_paths %}  - `{{ gp }}`
-{% endfor %}{% endif %}{% if principle_paths is defined and principle_paths %}- Topic standards (read relevant files by path):
-{% for p in principle_paths %}  - `{{ p }}`
-{% endfor %}{% endif %}{% if pool_items is defined and pool_items %}- Existing pool nodes:
-{% for item in pool_items %}  - `#{{ item.exploration_id }}` ({{ item.status }}): {{ item.name }}{% if item.code_workspace_path %} -> `{{ item.code_workspace_path }}`{% endif %}
-{% endfor %}{% endif %}
-
-Actions:
-- Read complete target modules (`<=800` lines in parallel, never micro-slicing), upstream callers and downstream consumers, `git log -S/-L`, matched topic standards in full, and any `--reference` transcripts or `upstream_graduation.md`. Run repo-wide `rg` to sweep sibling occurrences before designing. When continuing a `--reference` worktree or evolving a large multi-responsibility module, inspect the whole module rather than just the single-step delta, scheduling structural splits and removal of inherited dead branches instead of appending patches to a crowded file.
-- Fill `causal_and_asset_audit` (explicitly stating in `rationale`: (1) complete original user intent, motivation, and unmet acceptance targets from `{{ task_file }}` / `shared/operator_intent.md` without simplifying into surface rules; (2) verified technical facts alongside any still-unresolved gaps; and (3) the governing principles re-read and applied alongside firsthand full-module/raw-artifact findings): verify the change blocks the primary failure mode at its natural owner without becoming a maintenance liability; prefer upstream dissolution or zero-code closure when primary evidence disproves the premise, and weigh unintended drawbacks across diverse environments, resource/concurrency constraints, and external user defaults rather than patching single-case assumptions.
-- Classify scope (`small_local` vs `major_structural`). For `major_structural` changes in `evolve` mode, read complete external authoritative specs, papers, or flagship open-source implementations (`external_primary_references`, standing on proven upstream designs rather than reinventing ad-hoc wheels from memory), compare >= 2 routes in `route_tradeoffs` (benefits, inherent drawbacks, failure boundary, hedging design), and optionally run a `<100`-line read-only prototype in `{{ shared_directory | default("shared/") }}` (`readonly_prototype_path`).
-- Freeze `planned_slices` (`PlannedMaintenanceSlice`: `slice_id`, `target_modules`, `<3s` `fast_probe_command`, `expected_net_direction`), `superseded_paths_to_delete`, and `verification_plan`: ensure every `<3s` `fast_probe_command` feeds real on-disk session stores, transcripts, or subprocesses and dissects actual rendered/persisted output behavior rather than empty `import` smoke checks, without planning or adding isolated unit tests to `tests/`.
-
-{% include "principles/core_principles.j2" %}
-
-Submit via `{{ step_tool }}`.
+{% endif %}
+{% include "principles/periodic_principles_refresh.j2" %}
+How to scope and design this cleanly before touching code:
+- Read complete target modules (`<= 800` lines in parallel, never micro-slicing), upstream callers and downstream consumers, `git log -S/-L`, matched topic standards in full, and any `--reference` transcripts or `upstream_graduation.md`. Run repo-wide `rg` to sweep every sibling surface before designing. When continuing a `--reference` worktree or touching a crowded multi-responsibility module, inspect the whole module rather than just a local patch delta, scheduling clean structural splits and dead-branch deletion instead of piling patches onto an oversized file.
+- Verify from primary evidence that the problem actually exists today and belongs at this layer (preferring upstream dissolution or zero-code closure when primary evidence disproves the premise), and weigh benefits and unintended drawbacks across diverse user environments, resource budgets, and concurrency modes.
+- Classify scope (`small_local` vs `major_structural`). On `major_structural` changes in `evolve` mode, read complete authoritative specs, papers, or flagship open-source implementations (`external_primary_references`), compare at least two routes honestly in `route_tradeoffs` (benefits, drawbacks, failure boundaries, hedging design), and optionally run a `<100`-line read-only prototype in `{{ shared_directory | default("shared/") }}`.
+- Freeze `planned_slices` (`slice_id`, `target_modules`, `<3s` `fast_probe_command`, `expected_net_direction`), `superseded_paths_to_delete`, and `verification_plan`: make sure every `<3s` `fast_probe_command` exercises real on-disk session stores, transcripts, or subprocesses and unpacks actual output behavior rather than empty `import` checks, without planning or adding isolated unit tests to `tests/`.
+- Write out a normal, clear conversational reply (and matching `causal_and_asset_audit.rationale`) stating in full: (1) the user's complete original intent, motivation, and unmet acceptance targets from `{{ task_file }}` and `shared/operator_intent.md`, (2) verified technical facts alongside open gaps, and (3) the governing principles re-read and firsthand modules/history inspected, then submit via `{{ step_tool }}`.

@@ -400,12 +400,12 @@ def render_turn1_briefing_markdown(
 
 
 def build_agent_compaction_note(agent: BaseAgent, *, max_bytes: int = 1024) -> str:
-    """Build a compact (`<= 1 KB`) on-disk re-anchor reminder after compaction or reconnect."""
+    """Build a compact (`<= 1 KB`) natural on-disk re-anchor reminder after compaction or reconnect."""
     msg = (
-        "[Context compacted] Earlier conversation history was compacted or reconnected; "
-        "proactively re-read `shared/operator_intent.md`, firsthand raw source/artifact/log files, "
-        "and full principle docs on disk before acting, and explicitly state aloud: (1) complete "
-        "original user intent, (2) verified findings plus remaining unresolved gaps, and (3) applied principles."
+        "Quick heads-up: your earlier conversation history was just compacted or reconnected. "
+        "Before acting, re-open `shared/operator_intent.md`, full primary source/artifact/log "
+        "files, and the principle guides on disk, then state aloud in a normal reply: (1) the "
+        "user's complete original intent, (2) verified findings plus open gaps, and (3) applied principles."
     )
     head = format_agent_focus_headline(agent, msg)
     return render_turn1_briefing_markdown(
@@ -620,19 +620,20 @@ def consume_pending_turn1_briefing(agent: BaseAgent) -> str | None:
 
     if kind == "overflow":
         headline = (
-            "[Context rotated after overflow] Previous conversation hit the context limit and was "
-            "reset cleanly; do not guess prior details from memory."
+            "Context overflow reset: the previous conversation hit the context limit and was "
+            "reset cleanly, so do not guess prior details from memory."
         )
     elif kind == "kick":
         headline = (
-            f"[De-poisoned Turn-1 respawn ({reason or 'directional_reset'})] Previous conversation "
-            "was terminated mid-flight to discard poisoned reasoning. Follow the clarified stage "
-            "principles, verified code map, and falsified dead-end boundaries below."
+            f"Fresh restart after a mid-turn reset ({reason or 'directional_reset'}): the previous "
+            "conversation was stopped mid-flight to discard poisoned reasoning. Follow the clarified "
+            "stage principles, verified code map, and falsified dead-end boundaries below."
         )
     else:
         headline = (
-            f"[Context rotated at clean boundary ({reason or 'degraded'})] Fresh conversation "
-            "started to prevent context degradation; treat the on-disk state below as authoritative."
+            f"Clean-boundary conversation rotation ({reason or 'degraded'}): I started this fresh "
+            "conversation to prevent context degradation, so treat the on-disk state below as "
+            "authoritative."
         )
 
     rendered = build_agent_turn1_briefing(
@@ -1011,9 +1012,7 @@ def build_agent_turn1_briefing(
                 "## Verbatim Operator Intent & Hard Constraints (Zero Predecessor Reasoning)\n"
                 + "\n".join(intent_blocks)
             )
-            reminder = format_working_register_reminder(objective_intent)
-            if reminder:
-                rendered = f"{rendered.rstrip()}\n\n{reminder}"
+            rendered = f"{rendered.rstrip()}\n\n{objective_intent}"
     return rendered
 
 

@@ -1,22 +1,16 @@
-You are running a brief, fresh-context cross-family Socratic challenge (`10-second` sanity check).
-You have NOT seen the worker's internal assumptions. Read the raw files listed below directly using your file tools before deciding whether to ask anything.
+Please run a quick, fresh-context Socratic sanity check on `{{ target_member }}` (triggered by `{{ trigger_reason }}`). You have not seen `{{ target_member }}`'s internal reasoning, so open the raw files below directly before deciding whether anything needs questioning.
 
-- Target member: `{{ target_member }}`
-- Trigger event: `{{ trigger_reason }}`
-{% if task_file is defined and task_file %}- Task specification: `{{ task_file }}`
-{% endif %}{% if operator_intent_paths is defined and operator_intent_paths %}- Operator intent ledger(s): {% for intent_p in operator_intent_paths %}`{{ intent_p }}`{% if not loop.last %}, {% endif %}{% endfor %}
-{% elif operator_intent_path is defined and operator_intent_path %}- Operator intent ledger: `{{ operator_intent_path }}`
-{% endif %}{% if principle_paths is defined and principle_paths %}- Relevant principle files (read only what applies):
-{% for path in principle_paths %}  - `{{ path }}`
-{% endfor %}{% endif %}{% if transcript_paths is defined and transcript_paths %}- Target member raw conversation transcript(s) (read the recent tail directly):
-{% for path in transcript_paths %}  - `{{ path }}`
-{% endfor %}{% endif %}{% if artifact_paths is defined and artifact_paths %}- Current workspace, draft, diff, or log paths:
-{% for path in artifact_paths %}  - `{{ path }}`
-{% endfor %}{% endif %}
+{% if task_file is defined and task_file %}- Task charter: `{{ task_file }}`
+{% endif %}{% if operator_intent_paths is defined and operator_intent_paths %}- Operator intent file(s): {{ operator_intent_paths | human_list(code=true) }}
+{% elif operator_intent_path is defined and operator_intent_path %}- Operator intent file: `{{ operator_intent_path }}`
+{% endif %}{% if principle_paths is defined and principle_paths %}- Relevant principle guides on disk: {{ principle_paths | human_list(code=true) }}
+{% endif %}{% if transcript_paths is defined and transcript_paths %}- Recent raw conversation transcript(s) (check the tail directly): {{ transcript_paths | human_list(code=true) }}
+{% endif %}{% if artifact_paths is defined and artifact_paths %}- Current workspace, draft, diff, or output paths: {{ artifact_paths | human_list(code=true) }}
+{% endif %}
 {% include "principles/core_principles.j2" %}
 
-Challenge rules:
-- Inspect the primary files yourself; do NOT guess from file names alone.
-- Ask `0` questions (`questions=[]`) whenever the work is grounded, first-principles, and on track. Never invent nitpicks just to look busy.
-- If you spot a flawed premise, Route-C band-aid, skipped verification, blind spot, inflated estimate, or unverified retirement, ask `1` to `3` short, concrete questions that force the worker to verify the premise against primary evidence.
-- Do NOT write a replacement plan or edit any project files. Submit via `{{ step_tool }}`.
+How to handle this quick check:
+- Open the primary files yourself rather than guessing from filenames.
+- If the work is grounded in first principles and moving cleanly toward the external floor and target, ask `0` questions (`questions=[]`) and never invent nitpicks just to look busy.
+- If you spot a flawed premise, brittle Route-C band-aid, skipped behavioral probe, untouched stronger external floor, or unverified retirement, ask 1 to 3 short, direct questions in plain everyday language that prompt `{{ target_member }}` to check the premise against primary evidence.
+- Do not write a replacement plan or edit any project files; give a brief clear reply and submit via `{{ step_tool }}`.

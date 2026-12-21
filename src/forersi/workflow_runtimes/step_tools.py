@@ -6,7 +6,6 @@
 from __future__ import annotations
 
 import inspect
-import json
 import re
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
@@ -33,7 +32,7 @@ __all__ = [
     "build_step_retry_prompt",
     "build_step_submission_tool",
     "coalesce_inbox_messages",
-    "format_bounded_inbox_json",
+    "format_bounded_inbox_notes",
     "list_team_members",
     "send_team_message",
     "step_model_tool_name",
@@ -93,7 +92,7 @@ type StepModelValidator[T: BaseModel] = Callable[[T], T | Awaitable[T | None] | 
 
 
 # ------------------------------------------------------------------
-# Read-only inbox coalescing, JSON byte bounding, and retry prompts
+# Read-only inbox coalescing, natural-note formatting, and retry prompts
 # ------------------------------------------------------------------
 
 
@@ -132,93 +131,70 @@ def coalesce_inbox_messages(
     return coalesced
 
 
-def format_bounded_inbox_json(
+def format_bounded_inbox_notes(
     pending: Sequence[InboxMessage],
     *,
     max_bytes: int,
 ) -> str:
-    """Serialize `pending` notices without internal keys while staying within `max_bytes` UTF-8."""
+    """Format `pending` notices as natural conversational bullet notes within `max_bytes` UTF-8."""
     public_entries = [
-        {"sender": str(entry["sender"]), "message": str(entry["message"])}
+        (str(entry["sender"]).strip() or "workflow", str(entry["message"]).strip())
         for entry in pending
-        if entry.get("message")
+        if str(entry.get("message") or "").strip()
     ]
-    serialized = json.dumps(public_entries, ensure_ascii=False)
-    if len(serialized.encode("utf-8")) <= max_bytes or not public_entries:
-        return serialized
+    if not public_entries:
+        return ""
 
-    kept: list[dict[str, str]] = []
+    def render_entries(items: Sequence[tuple[str, str]], omitted_count: int = 0) -> str:
+        rows: list[str] = []
+        if omitted_count > 0:
+            rows.append(
+                f"- ({omitted_count} earlier note(s) omitted to keep this turn concise; check "
+                "`shared/messages/` and on-disk ledgers for full history.)"
+            )
+        for sender, msg in items:
+            indented = "\n  ".join(line.rstrip() for line in msg.splitlines())
+            rows.append(f"- From `{sender}`: {indented}")
+        return "\n".join(rows)
+
+    full_text = render_entries(public_entries)
+    if len(full_text.encode("utf-8")) <= max_bytes:
+        return full_text
+
+    kept: list[tuple[str, str]] = []
     for candidate in reversed(public_entries):
         trial_omitted = len(public_entries) - (len(kept) + 1)
-        trial = (
-            [
-                {
-                    "sender": "workflow",
-                    "message": (
-                        f"({trial_omitted} earlier notice(s) omitted to keep inbox compact; "
-                        "check current on-disk session state for full history.)"
-                    ),
-                },
-                candidate,
-                *kept,
-            ]
-            if trial_omitted > 0
-            else [candidate, *kept]
-        )
-        if len(json.dumps(trial, ensure_ascii=False).encode("utf-8")) <= max_bytes:
+        trial_text = render_entries([candidate, *kept], omitted_count=trial_omitted)
+        if len(trial_text.encode("utf-8")) <= max_bytes:
             kept.insert(0, candidate)
         else:
             break
 
-    if not kept:
-        newest = public_entries[-1]
-        omitted = len(public_entries) - 1
-        marker: list[dict[str, str]] = (
-            [
-                {
-                    "sender": "workflow",
-                    "message": f"({omitted} earlier notice(s) omitted to keep inbox compact.)",
-                }
-            ]
-            if omitted > 0
-            else []
+    if kept:
+        return render_entries(kept, omitted_count=len(public_entries) - len(kept))
+
+    newest_sender, newest_msg = public_entries[-1]
+    omitted = len(public_entries) - 1
+
+    def render_clipped(prefix_len: int, include_omitted: bool) -> str:
+        clipped_msg = newest_msg[:prefix_len].rstrip() + "..."
+        return render_entries(
+            [(newest_sender, clipped_msg)],
+            omitted_count=omitted if include_omitted else 0,
         )
-        text = newest["message"]
 
-        def encode_clipped(prefix_len: int) -> str:
-            clipped_msg = text[:prefix_len].rstrip() + "..."
-            return json.dumps(
-                [*marker, {"sender": newest["sender"], "message": clipped_msg}],
-                ensure_ascii=False,
-            )
-
-        if len(encode_clipped(0).encode("utf-8")) > max_bytes:
-            marker = []
-        lo, hi = 0, len(text)
-        best = encode_clipped(0)
-        while lo <= hi:
-            mid = (lo + hi) // 2
-            candidate_json = encode_clipped(mid)
-            if len(candidate_json.encode("utf-8")) <= max_bytes:
-                best = candidate_json
-                lo = mid + 1
-            else:
-                hi = mid - 1
-        return best
-
-    omitted = len(public_entries) - len(kept)
-    if omitted > 0:
-        kept.insert(
-            0,
-            {
-                "sender": "workflow",
-                "message": (
-                    f"({omitted} earlier notice(s) omitted to keep inbox compact; "
-                    "check current on-disk session state for full history.)"
-                ),
-            },
-        )
-    return json.dumps(kept, ensure_ascii=False)
+    use_omitted = len(render_clipped(0, True).encode("utf-8")) <= max_bytes
+    lo, hi = 0, len(newest_msg)
+    best = render_clipped(0, use_omitted)
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        candidate_text = render_clipped(mid, use_omitted)
+        if len(candidate_text.encode("utf-8")) <= max_bytes:
+            best = candidate_text
+            lo = mid + 1
+        else:
+            hi = mid - 1
+    return best
 
 
 def build_step_retry_prompt(
@@ -236,10 +212,13 @@ def build_step_retry_prompt(
     error_prefix = ""
     if calls is not None and calls.tool_errors:
         last_tool, last_error = calls.tool_errors[-1]
-        error_prefix = f"Your previous `{last_tool}` call failed validation ({last_error}). "
+        error_prefix = (
+            f"Quick heads-up: your previous `{last_tool}` submission was rejected ({last_error}). "
+        )
     return (
-        f"{error_prefix}Do not repeat file reads, shell commands, or side effects already completed "
-        f"in your previous turn; complete step `{expected.step}` now by calling {tool_clause}."
+        f"{error_prefix}You do not need to re-run file reads, shell commands, or edits you "
+        f"already finished; please give a brief, clear reply if anything changed and complete "
+        f"step `{expected.step}` now by calling {tool_clause}."
     )
 
 
