@@ -72,9 +72,10 @@ def parse_args(args: Sequence[str] | None = None) -> Config:
 def try_fast_parse_args(arguments: list[str]) -> Config | None:
     """Parse common session-management invocations without importing `tyro` (~75 ms).
 
-    Handles zero-flag and basic `--session` / `--output-dir` / `--cache-dir` invocations for
-    `forersi`, `forersi list`, `forersi resume`, `forersi stop`, and `forersi delete`, returning
-    `None` whenever unfamiliar flags, `--help`, or workflow overrides require full Tyro parsing.
+    Handles zero-flag and basic `--session` / `--output-dir` / `--cache-dir` / `--timeout` /
+    `--budget` invocations for `forersi`, `forersi list`, `forersi resume`, `forersi check`,
+    `forersi stop`, and `forersi delete`, returning `None` whenever unfamiliar flags, `--help`,
+    or workflow overrides require full Tyro parsing.
     """
     config = Config()
     action_seen = False
@@ -99,7 +100,14 @@ def try_fast_parse_args(arguments: list[str]) -> Config | None:
             config.static_only = True
             idx += 1
             continue
-        if normalized not in ("--session", "--ssh", "--output-dir", "--cache-dir"):
+        if normalized not in (
+            "--session",
+            "--ssh",
+            "--output-dir",
+            "--cache-dir",
+            "--timeout",
+            "--budget",
+        ):
             return None
         if has_eq:
             if not inline_value:
@@ -117,8 +125,18 @@ def try_fast_parse_args(arguments: list[str]) -> Config | None:
             config.ssh = value
         elif normalized == "--output-dir":
             config.output_dir = Path(value)
-        else:
+        elif normalized == "--cache-dir":
             config.cache_dir = Path(value)
+        elif normalized == "--timeout":
+            try:
+                config.timeout = float(value)
+            except ValueError:
+                return None
+        else:
+            try:
+                config.budget = float(value)
+            except ValueError:
+                return None
     return config
 
 

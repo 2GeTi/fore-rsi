@@ -172,12 +172,12 @@ forersi resume --session house-prices
 forersi delete --session house-prices
 ```
 
-正式启动长任务前，可先用 `forersi check` 预检工作流状态图、工具签名与完整渲染提示词。默认会一并校验 `rsi-default` 与其联动的底层任务工作流及伴随角色，并在交互式界面后台运行单轮只读走查。如果只想在半秒内做零 Token 静态校验、直接输出纯文本报告，或单独检查单层任务工作流，可按下面几种常用组合执行：
+正式启动长任务前，可先用 `forersi check` 预检工作流状态图、工具签名与完整渲染提示词。默认会一并校验 `rsi-default` 与其联动的底层任务工作流及伴随角色，并在交互式界面后台运行单轮只读走查。如果只想在半秒内做零 Token 静态校验、按秒设置超时上限或加上美元预算上限直接输出纯文本报告，或单独检查单层任务工作流，可按下面几种常用组合执行：
 
 ```bash
 forersi check --task house-prices-cpu_zh
 forersi check --static-only
-forersi check --task house-prices-cpu_zh --detach
+forersi check --task house-prices-cpu_zh --detach --timeout 600 --budget 0.50
 forersi check --workflow task-default --static-only
 ```
 

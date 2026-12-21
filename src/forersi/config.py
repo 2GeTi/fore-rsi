@@ -175,6 +175,16 @@ class Config:
     detach: Annotated[bool, arg(prefix_name=False)] = False
     # Run 0-token deterministic workflow contract checks and exit without invoking an LLM (`forersi check` only).
     static_only: Annotated[bool, arg(name="static-only", prefix_name=False)] = False
+    # Wall-clock timeout in seconds for the Layer-2 cognitive walkthrough (`forersi check` only).
+    timeout: Annotated[
+        float | None,
+        arg(name="timeout", metavar="SECONDS", prefix_name=False, help_behavior_hint=""),
+    ] = None
+    # Maximum estimated model spend in USD for the Layer-2 cognitive walkthrough (`forersi check` on `pi` only).
+    budget: Annotated[
+        float | None,
+        arg(name="budget", metavar="USD", prefix_name=False, help_behavior_hint=""),
+    ] = None
 
     workflow: WorkflowConfig = field(default_factory=WorkflowConfig)
     logging: LoggingConfig = field(default_factory=LoggingConfig)

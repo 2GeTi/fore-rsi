@@ -8,14 +8,16 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
 from contextlib import ExitStack, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 import psutil
+from mcp.server.mcpserver.exceptions import ToolError
 
+from forersi.config import user_pricing_path
 from forersi.utils.process import (
     BACKGROUND_PROCESS_FLAGS,
     iter_stream_lines,
@@ -27,13 +29,16 @@ if TYPE_CHECKING:
 
 __all__ = [
     "DEFAULT_EPHEMERAL_TIMEOUT_SECONDS",
+    "EphemeralSubagentError",
     "EphemeralSubagentResult",
     "iter_jsonl_dicts",
     "iter_ndjson_objects",
+    "merge_ephemeral_results",
     "run_headless_cli",
     "spawn_headless_tree",
     "stop_headless_runner",
     "terminate_ephemeral_tree",
+    "unpriced_budget_model_error",
     "wait_for_leader_exit",
     "write_headless_stdin",
 ]
@@ -54,6 +59,63 @@ class EphemeralSubagentResult:
     output_tokens: int = 0
     provider_cost_usd: float | None = None
     timed_out: bool = False
+    completed_rounds: int = 0
+    budget_exceeded: bool = False
+    accumulated_cost_usd: float | None = None
+    is_priced: bool = True
+
+
+class EphemeralSubagentError(ToolError):
+    """`ToolError` carrying partial token/cost usage consumed before a mid-run CLI failure."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        partial_result: EphemeralSubagentResult | None = None,
+    ) -> None:
+        """Attach `partial_result` so multi-account failover preserves spent budget and tokens."""
+        super().__init__(message)
+        self.partial_result = partial_result
+
+
+def merge_ephemeral_results(
+    prior: EphemeralSubagentResult | None,
+    current: EphemeralSubagentResult,
+) -> EphemeralSubagentResult:
+    """Combine partial token/cost usage from earlier failed-over profile attempts into `current`."""
+    if prior is None:
+        return current
+    combined_provider = (prior.provider_cost_usd or 0.0) + (current.provider_cost_usd or 0.0)
+    if prior.accumulated_cost_usd is not None or current.accumulated_cost_usd is not None:
+        combined_acc: float | None = (prior.accumulated_cost_usd or 0.0) + (
+            current.accumulated_cost_usd or 0.0
+        )
+    else:
+        combined_acc = None
+    return EphemeralSubagentResult(
+        harness=current.harness,
+        model=current.model or prior.model,
+        output=current.output,
+        input_tokens=prior.input_tokens + current.input_tokens,
+        cache_read_tokens=prior.cache_read_tokens + current.cache_read_tokens,
+        cache_write_tokens=prior.cache_write_tokens + current.cache_write_tokens,
+        output_tokens=prior.output_tokens + current.output_tokens,
+        provider_cost_usd=combined_provider if combined_provider > 0.0 else None,
+        timed_out=current.timed_out,
+        completed_rounds=prior.completed_rounds + current.completed_rounds,
+        budget_exceeded=prior.budget_exceeded or current.budget_exceeded,
+        accumulated_cost_usd=combined_acc,
+        is_priced=prior.is_priced and current.is_priced,
+    )
+
+
+def unpriced_budget_model_error(model_label: str) -> RuntimeError:
+    """Build the single-source error raised when a USD budget cap meets an unpriced model."""
+    return RuntimeError(
+        f"Model {model_label} has no known USD token pricing in {user_pricing_path()}; "
+        "cannot enforce a USD budget cap."
+    )
 
 
 async def run_headless_cli(
@@ -63,11 +125,13 @@ async def run_headless_cli(
     stdin_text: str | None,
     env: Mapping[str, str] | None = None,
     timeout_seconds: float | None = DEFAULT_EPHEMERAL_TIMEOUT_SECONDS,
+    stop_on_stdout_line: Callable[[str], bool] | None = None,
 ) -> tuple[str, str, int, bool]:
     """Run a headless CLI and return `(stdout, stderr, returncode, timed_out)`.
 
     Execution flow:
-        spawn_headless_tree --> write_headless_stdin (if given) --> wait_for_leader_exit (bounded)
+        spawn_headless_tree --> write_headless_stdin (if given) & stream/read stdout
+            +-- `stop_on_stdout_line` returns True --> terminate_ephemeral_tree immediately
             +-- TimeoutError --> terminate_ephemeral_tree --> drain partial stdout/stderr --> timed_out=True
             +-- normal exit  --> terminate_ephemeral_tree --> drain stdout/stderr         --> timed_out=False
             +-- CancelledError / error --> terminate_ephemeral_tree & cancel pipe readers --> re-raise
@@ -86,8 +150,25 @@ async def run_headless_cli(
         if job is not None:
             resources.callback(job.close)
         assert process.stdout is not None and process.stderr is not None
-        out_task = asyncio.create_task(process.stdout.read())
-        err_task = asyncio.create_task(process.stderr.read())
+        stdout_stream = process.stdout
+        stderr_stream = process.stderr
+        stopped_early = False
+
+        async def consume_stdout() -> bytes:
+            nonlocal stopped_early
+            if stop_on_stdout_line is None:
+                return await stdout_stream.read()
+            chunks: list[bytes] = []
+            async for raw_line in iter_stream_lines(stdout_stream):
+                chunks.append(raw_line + b"\n")
+                if stop_on_stdout_line(raw_line.decode("utf-8", errors="replace")):
+                    stopped_early = True
+                    await terminate_ephemeral_tree(process, job)
+                    break
+            return b"".join(chunks)
+
+        out_task = asyncio.create_task(consume_stdout())
+        err_task = asyncio.create_task(stderr_stream.read())
         timed_out = False
         try:
 
@@ -103,7 +184,8 @@ async def run_headless_cli(
                 else:
                     await feed_and_wait()
             except TimeoutError:
-                timed_out = True
+                if not stopped_early:
+                    timed_out = True
             await terminate_ephemeral_tree(process, job)
             out_bytes, err_bytes = await asyncio.gather(out_task, err_task)
             await process.wait()

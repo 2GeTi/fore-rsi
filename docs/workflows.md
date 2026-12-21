@@ -245,11 +245,11 @@ Open the interactive TUI inspector to browse the walkthrough report, `StateGraph
 forersi check --workflow ./my_workflow --task task.md
 ```
 
-Use `--static-only` in CI hooks or `--detach` for headless plain-text output with token and USD cost estimates:
+Use `--static-only` in CI hooks or `--detach` for headless plain-text output with token and USD cost estimates. Add `--timeout` to cap wall-clock seconds, or `--budget` on `pi` to stop the walkthrough once completed assistant messages exceed a USD cap:
 
 ```bash
 forersi check --workflow ./my_workflow --static-only
-forersi check --workflow ./my_workflow --task task.md --detach
+forersi check --workflow ./my_workflow --task task.md --detach --timeout 600 --budget 0.50
 ```
 
 The Layer 2 report opens with a table that gives each of the four trajectories a verdict of `PASS`, `AT-RISK`, or `BROKEN`. A single `BROKEN` row means the walkthrough found a real closed-loop failure, such as a deadlock, a review bypass, or a deliverable overwritten before blind review, so the command prints `Workflow cognitive pre-mortem FAILED` above and below the report and exits with code `1` even though Layer 1 passed. The same happens when the report has no readable verdict table, because a pass nobody can read is not a pass. `AT-RISK` rows still exit `0` but are listed by name. Every full report is also saved under `check-reports/` in the ForeRSI state directory (`$XDG_STATE_HOME/forersi`, `~/.local/state/forersi`, or `%LOCALAPPDATA%\forersi`), and the saved path is printed so you or an agent can reread it later.

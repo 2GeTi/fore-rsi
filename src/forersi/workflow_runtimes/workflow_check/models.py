@@ -33,6 +33,8 @@ __all__ = [
     "WakeupSubscriptionFact",
     "WorkflowCheckBundle",
     "WorkflowCognitiveCheckResult",
+    "format_check_seconds",
+    "format_check_usd_cap",
     "format_role_controller_id",
     "format_static_check_report",
     "format_walkthrough_terminal_report",
@@ -273,11 +275,16 @@ class WorkflowCognitiveCheckResult:
     cost_usd: float = 0.0
     is_priced: bool = True
     elapsed_seconds: float = 0.0
+    completed_rounds: int = 0
+    budget_stopped: bool = False
+    budget_usd: float | None = None
     report_path: Path | None = None
 
     @property
     def trajectory_verdicts(self) -> tuple[TrajectoryVerdict, ...]:
         """Return the parsed four-trajectory verdict rows from `self.output`."""
+        if self.budget_stopped:
+            return ()
         return parse_trajectory_verdicts(self.output)
 
     @property
@@ -294,14 +301,33 @@ class WorkflowCognitiveCheckResult:
     def fails_gate(self) -> bool:
         """Return `True` when the pre-mortem blocks the workflow from running unattended.
 
-        Any `BROKEN` row blocks. A report without a readable verdict matrix also blocks, because
-        exit code `0` must never stand for a verdict nobody could read.
+        Any `BROKEN` row, a reached `--budget` stop, or a report without a readable verdict
+        matrix blocks, because exit code `0` must never stand for a verdict nobody could read.
         """
+        if self.budget_stopped:
+            return True
         verdicts = self.trajectory_verdicts
         return not verdicts or any(item.verdict == "BROKEN" for item in verdicts)
 
+    def format_budget_pair(self) -> tuple[str, str]:
+        """Return `(spent_label, cap_label)` without rounding `spent_label` down onto `cap_label`."""
+        budget_val = self.budget_usd or 0.0
+        cap_label = format_check_usd_cap(budget_val)
+        spent_label = format_usd(self.cost_usd, partial=not self.is_priced)
+        if self.cost_usd > budget_val and spent_label == cap_label:
+            spent_label = f"${self.cost_usd:,.4f}"
+        return spent_label, cap_label
+
     def format_verdict_line(self) -> str:
         """Format the one-line Layer-2 gate verdict shown above and below the report body."""
+        if self.budget_stopped:
+            spent_label, cap_label = self.format_budget_pair()
+            round_word = "round" if self.completed_rounds == 1 else "rounds"
+            return (
+                f"Workflow cognitive pre-mortem STOPPED by budget after {self.completed_rounds} "
+                f"completed {round_word} (estimated spend {spent_label} exceeded {cap_label} budget; "
+                "no verdict produced)"
+            )
         verdicts = self.trajectory_verdicts
         if not verdicts:
             return (
@@ -319,9 +345,13 @@ class WorkflowCognitiveCheckResult:
         return "Workflow cognitive pre-mortem PASSED (every trajectory PASS)"
 
     def format_usage_summary(self) -> str:
-        """Format model, harness, input/output tokens, elapsed wall time, and estimated USD cost."""
+        """Format model, harness, completed rounds, input/output tokens, elapsed wall time, and estimated USD cost."""
         model_label = self.model if self.model else "default"
         cost_label = format_usd(self.cost_usd, partial=not self.is_priced)
+        rounds_prefix = ""
+        if self.completed_rounds > 0:
+            round_word = "round" if self.completed_rounds == 1 else "rounds"
+            rounds_prefix = f"{self.completed_rounds} {round_word} | "
         cache_suffix = ""
         if self.cache_read_tokens > 0:
             cache_suffix = f" ({format_token_count(self.cache_read_tokens)} cached)"
@@ -330,10 +360,25 @@ class WorkflowCognitiveCheckResult:
             time_suffix = f" | {self.elapsed_seconds:.1f}s"
         return (
             f"{self.harness} ({model_label}) | "
+            f"{rounds_prefix}"
             f"{format_token_count(self.input_tokens)} in{cache_suffix}, "
             f"{format_token_count(self.output_tokens)} out | "
             f"est. {cost_label}{time_suffix}"
         )
+
+
+def format_check_seconds(seconds: float) -> str:
+    """Format a positive check timeout in seconds without trailing zeros or scientific notation."""
+    if float(seconds).is_integer():
+        return str(int(seconds))
+    return f"{seconds:.3f}".rstrip("0").rstrip(".") or f"{seconds:g}"
+
+
+def format_check_usd_cap(amount: float) -> str:
+    """Format a positive USD budget cap preserving sub-cent precision when specified."""
+    if round(amount, 2) == amount:
+        return f"${amount:,.2f}"
+    return f"${amount:,.6f}".rstrip("0").rstrip(".")
 
 
 def persist_workflow_check_report(

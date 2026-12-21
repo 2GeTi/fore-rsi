@@ -17,6 +17,8 @@ from forersi.workflow_runtimes.workflow_check import (
     StateGraphSummary,
     WorkflowCheckBundle,
     WorkflowCognitiveCheckResult,
+    format_check_seconds,
+    format_check_usd_cap,
 )
 
 from ..work_progress.detail_widgets import (
@@ -214,10 +216,19 @@ def build_walkthrough_renderable(
         elapsed_int = int(max(0.0, elapsed_seconds))
         harness_hint = config.workflow.harness or "auto"
         model_hint = config.workflow.entry_model or "default"
+        limit_notes: list[str] = []
+        if config.timeout is not None:
+            timeout_label = format_check_seconds(config.timeout)
+            limit_notes.append(f"限时 {timeout_label}s" if zh else f"{timeout_label}s timeout")
+        if config.budget is not None:
+            budget_label = format_check_usd_cap(config.budget)
+            limit_notes.append(f"预算 {budget_label}" if zh else f"{budget_label} budget")
+        sep = "，" if zh else ", "
+        limit_suffix = f"{sep}{sep.join(limit_notes)}" if limit_notes else ""
         running_msg = ProseText()
         if zh:
             running_msg.append(
-                f"正在物理只读沙盒中执行四轨迹对抗均衡预演 ({harness_hint} / {model_hint}，已耗时 {elapsed_int}s)。\n",
+                f"正在物理只读沙盒中执行四轨迹对抗均衡预演 ({harness_hint} / {model_hint}，已耗时 {elapsed_int}s{limit_suffix})。\n",
                 style=f"bold {COLOR_AMBER}",
             )
             running_msg.append(
@@ -230,7 +241,7 @@ def build_walkthrough_renderable(
         else:
             running_msg.append(
                 f"Executing single-turn four-trajectory adversarial pre-mortem "
-                f"({harness_hint} / {model_hint}, {elapsed_int}s elapsed).\n",
+                f"({harness_hint} / {model_hint}, {elapsed_int}s elapsed{limit_suffix}).\n",
                 style=f"bold {COLOR_AMBER}",
             )
             running_msg.append(
@@ -258,7 +269,19 @@ def build_walkthrough_renderable(
         )
         blocks.append(OverviewNoteBlock(Group(err_msg, retry_row), rail_text="  │ "))
     elif cognitive_result is not None:
-        if cognitive_result.fails_gate:
+        if cognitive_result.budget_stopped:
+            spent_label, cap_label = cognitive_result.format_budget_pair()
+            banner = ProseText()
+            if zh:
+                banner.append("预演因预算上限停止：", style=f"bold {COLOR_ROSE}")
+                banner.append(
+                    f"已完成 {cognitive_result.completed_rounds} 轮，预估花费 {spent_label} "
+                    f"超出 {cap_label} 预算上限，未生成轨迹裁决。"
+                )
+            else:
+                banner.append(cognitive_result.format_verdict_line(), style=f"bold {COLOR_ROSE}")
+            blocks.append(OverviewNoteBlock(banner, rail_text="  │ "))
+        elif cognitive_result.fails_gate:
             broken_labels = ", ".join(
                 item.trajectory for item in cognitive_result.broken_trajectories
             )

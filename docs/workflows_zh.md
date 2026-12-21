@@ -245,11 +245,11 @@ result = await self.run_subworkflow(
 forersi check --workflow ./my_workflow --task task.md
 ```
 
-在 CI 脚本中加上 `--static-only` 执行零开销静态校验，或在自动化流水线中加上 `--detach` 输出带 Token 与美元估算的无头纯文本报告：
+在 CI 脚本中加上 `--static-only` 可执行零开销静态校验，在自动化流水线中加上 `--detach` 则直接输出带 Token 与美元估算的纯文本报告。需要限制第 2 层走查开销时，可用 `--timeout` 按秒设置超时上限，或在 `pi` 后端下用 `--budget` 设定按消息累计的美元花费上限：
 
 ```bash
 forersi check --workflow ./my_workflow --static-only
-forersi check --workflow ./my_workflow --task task.md --detach
+forersi check --workflow ./my_workflow --task task.md --detach --timeout 600 --budget 0.50
 ```
 
 第 2 层报告开头是一张裁决表，给四条轨迹各自标上 `PASS`、`AT-RISK` 或 `BROKEN`。只要有一行是 `BROKEN`，就说明走查发现了真实的闭环故障，比如死锁、盲审被绕过，或者全局产物在盲审前就被覆写。这时即使第 1 层已经通过，命令也会在报告上方和末尾各打印一次 `Workflow cognitive pre-mortem FAILED`，并以退出码 `1` 结束。报告里找不到可读的裁决表时同样按未通过处理，因为没人读得懂的通过不算通过。`AT-RISK` 的轨迹会被点名列出，但退出码仍是 `0`。每份完整报告还会保存到 ForeRSI 状态目录（`$XDG_STATE_HOME/forersi`、`~/.local/state/forersi` 或 `%LOCALAPPDATA%\forersi`）下的 `check-reports/`，终端会打印保存路径，方便人或智能体事后回看。

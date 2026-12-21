@@ -3,6 +3,7 @@
 
 """Validate CLI subcommand and option combinations before session execution."""
 
+import math
 import sys
 from collections.abc import Sequence
 from pathlib import Path
@@ -66,6 +67,22 @@ def validate_config(config: Config, arguments: Sequence[str]) -> None:
     # Stage 1: check subcommand vs flag compatibility and session name syntax.
     if "--static-only" in supplied_options and config.session_action != "check":
         print("forersi: --static-only is only valid with 'forersi check'.", file=sys.stderr)
+        raise SystemExit(2)
+    if (
+        "--timeout" in supplied_options or config.timeout is not None
+    ) and config.session_action != "check":
+        print("forersi: --timeout is only valid with 'forersi check'.", file=sys.stderr)
+        raise SystemExit(2)
+    if config.timeout is not None and (not math.isfinite(config.timeout) or config.timeout <= 0):
+        print("forersi: --timeout must be a positive number of seconds.", file=sys.stderr)
+        raise SystemExit(2)
+    if (
+        "--budget" in supplied_options or config.budget is not None
+    ) and config.session_action != "check":
+        print("forersi: --budget is only valid with 'forersi check'.", file=sys.stderr)
+        raise SystemExit(2)
+    if config.budget is not None and (not math.isfinite(config.budget) or config.budget <= 0):
+        print("forersi: --budget must be a positive USD amount.", file=sys.stderr)
         raise SystemExit(2)
     if config.session_action == "check":
         rejected_check = sorted(

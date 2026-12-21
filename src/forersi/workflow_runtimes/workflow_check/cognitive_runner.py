@@ -31,14 +31,18 @@ from .models import (
     StateGraphSummary,
     WorkflowCheckBundle,
     WorkflowCognitiveCheckResult,
+    format_check_seconds,
     persist_workflow_check_report,
 )
 
 __all__ = [
+    "DEFAULT_COGNITIVE_CHECK_TIMEOUT_SECONDS",
     "build_cognitive_check_prompt",
     "resolve_check_harness",
     "run_workflow_cognitive_check",
 ]
+
+DEFAULT_COGNITIVE_CHECK_TIMEOUT_SECONDS = 900.0
 
 TASK_HARNESS_RE = re.compile(
     r"(?:--harness\s+|harness\s*[:=]\s*`?|`)(pi|codex|claude|agy|antigravity)\b"
@@ -88,7 +92,6 @@ async def run_workflow_cognitive_check(
     *,
     config: Config,
     reference_directories: Sequence[Path] = (),
-    timeout_seconds: float = 900.0,
 ) -> WorkflowCognitiveCheckResult:
     """Run a physically read-only four-trajectory equilibrium & STPA check with zero truncation.
 
@@ -112,6 +115,11 @@ async def run_workflow_cognitive_check(
     else:
         task_text = ""
 
+    timeout_seconds = (
+        config.timeout
+        if config.timeout is not None
+        else DEFAULT_COGNITIVE_CHECK_TIMEOUT_SECONDS
+    )
     raw_model = config.workflow.entry_model
     clean_model = raw_model.strip() if (raw_model and raw_model.strip()) else None
     harness = await resolve_check_harness(config, task_text=task_text)
@@ -143,6 +151,7 @@ async def run_workflow_cognitive_check(
                 timeout_seconds=timeout_seconds,
                 extra_directories=extra_dirs,
                 read_only=True,
+                max_cost_usd=config.budget,
             )
         except ToolError as error:
             raise RuntimeError(str(error)) from error
@@ -150,20 +159,55 @@ async def run_workflow_cognitive_check(
             unlock_readonly_sandbox_tree(isolated_path)
 
     elapsed_seconds = max(0.0, time.monotonic() - started_at)
-    if result.timed_out:
-        raise RuntimeError(
-            f"Workflow cognitive check timed out after {timeout_seconds:.0f}s on `{result.harness}`."
-        )
-
     effective_model = result.model or clean_model
     total_input = result.input_tokens + result.cache_read_tokens + result.cache_write_tokens
-    cost_usd, is_priced = estimate_call_cost(
-        effective_model,
-        input_tokens=result.input_tokens,
-        cache_read_tokens=result.cache_read_tokens,
-        cache_write_tokens=result.cache_write_tokens,
-        output_tokens=result.output_tokens,
-    )
+    if result.accumulated_cost_usd is not None:
+        cost_usd = result.accumulated_cost_usd
+        is_priced = result.is_priced
+    else:
+        cost_usd, is_priced = estimate_call_cost(
+            effective_model,
+            input_tokens=result.input_tokens,
+            cache_read_tokens=result.cache_read_tokens,
+            cache_write_tokens=result.cache_write_tokens,
+            output_tokens=result.output_tokens,
+            provider_cost_usd=result.provider_cost_usd,
+        )
+
+    if result.budget_exceeded:
+        budget_result = WorkflowCognitiveCheckResult(
+            harness=result.harness,
+            model=effective_model,
+            output="",
+            input_tokens=total_input,
+            output_tokens=result.output_tokens,
+            uncached_input_tokens=result.input_tokens,
+            cache_read_tokens=result.cache_read_tokens,
+            cache_write_tokens=result.cache_write_tokens,
+            cost_usd=cost_usd,
+            is_priced=is_priced,
+            elapsed_seconds=elapsed_seconds,
+            completed_rounds=result.completed_rounds,
+            budget_stopped=True,
+            budget_usd=config.budget,
+        )
+        spent_label, cap_label = budget_result.format_budget_pair()
+        round_word = "round" if result.completed_rounds == 1 else "rounds"
+        budget_body = (
+            f"Walkthrough stopped by the {cap_label} USD budget after "
+            f"{result.completed_rounds} completed {round_word} "
+            f"(estimated spend: {spent_label}). No trajectory verdict was produced."
+        )
+        budget_result = replace(budget_result, output=budget_body)
+        saved_path = persist_workflow_check_report(bundle, budget_result)
+        return replace(budget_result, report_path=saved_path)
+
+    if result.timed_out:
+        raise RuntimeError(
+            f"Workflow cognitive check timed out after {format_check_seconds(timeout_seconds)}s "
+            f"on `{result.harness}`."
+        )
+
     cognitive_result = WorkflowCognitiveCheckResult(
         harness=result.harness,
         model=effective_model,
@@ -176,6 +220,7 @@ async def run_workflow_cognitive_check(
         cost_usd=cost_usd,
         is_priced=is_priced,
         elapsed_seconds=elapsed_seconds,
+        completed_rounds=result.completed_rounds,
     )
     saved_path = persist_workflow_check_report(bundle, cognitive_result)
     return replace(cognitive_result, report_path=saved_path)

@@ -92,6 +92,8 @@ forersi stop --ssh gpu-box --session sglang-opt
 | `--cache-dir PATH` | `./cache` | 本地启动或恢复时跨分支、跨会话复用的仓库、虚拟环境与编译缓存目录（相对路径解析规则同上） |
 | `--detach` | `False` | 新建会话或 `resume` 已有会话时转入后台运行；在 `forersi check` 中跳过交互界面直接向标准输出打印报告 |
 | `--static-only` | `False` | 仅在 `forersi check` 中有效：执行半秒级零 Token 静态契约核验后立即退出 |
+| `--timeout SECONDS` | 无 | 仅在 `forersi check` 中有效：第 2 层认知走查按秒设置的超时上限，省略时沿用内置超时 |
+| `--budget USD` | 无 | 仅在 `forersi check` 搭配 `pi` 后端时有效：按已完成消息累计预估花费，超出 `USD` 美元上限即停止第 2 层走查（其他后端或无单价模型会在启动前报错退出） |
 
 ## 工作流与 Agent 参数
 
@@ -140,7 +142,7 @@ forersi stop --ssh gpu-box --session sglang-opt
 | 退出码 | 含义 |
 | --- | --- |
 | `0` | 命令正常完成、`--help`、`--version`，或 `forersi check` 第 1 层零违规且第 2 层走查没有 `BROKEN` 轨迹 |
-| `1` | 登录取消、`forersi check` 未通过（第 1 层契约违规、第 2 层出现 `BROKEN` 轨迹或裁决表无法读取），或工作流运行时异常 |
+| `1` | 登录取消、`forersi check` 未通过（第 1 层契约违规、第 2 层出现 `BROKEN` 轨迹、裁决表无法读取、走查超时、触达 `--budget` 预算上限，或当前后端与模型不支持 `--budget`），或工作流运行时异常 |
 | `2` | 命令语法错误、参数组合冲突或会话目标不合法 |
 | `128 + signal` | 进程收到系统信号终止：`129`（`SIGHUP`）、`130`（`SIGINT` / `Ctrl+C`）或 `143`（`SIGTERM`） |
 

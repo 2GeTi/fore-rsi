@@ -274,7 +274,16 @@ def build_masthead_badges(
         status_text.append(label, style=f"bold {COLOR_AMBER}")
     elif phase == "completed" and cognitive_result is not None:
         secs = cognitive_result.elapsed_seconds or max(0.0, elapsed_seconds)
-        if cognitive_result.fails_gate:
+        if cognitive_result.budget_stopped:
+            rounds = cognitive_result.completed_rounds
+            if compact:
+                label = f"超预算({rounds}轮)" if zh else f"Budget({rounds}r)"
+            elif zh:
+                label = f"超预算停止 ({rounds} 轮)"
+            else:
+                label = f"Budget cap ({rounds}r) {secs:.1f}s"
+            status_text.append(label, style=f"bold {COLOR_ROSE}")
+        elif cognitive_result.fails_gate:
             broken_count = len(cognitive_result.broken_trajectories)
             if compact:
                 label = f"未通过({broken_count})" if zh else f"Failed({broken_count})"

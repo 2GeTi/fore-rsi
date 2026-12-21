@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 from .cognitive_runner import (
+    DEFAULT_COGNITIVE_CHECK_TIMEOUT_SECONDS,
     build_cognitive_check_prompt,
     resolve_check_harness,
     run_workflow_cognitive_check,
@@ -28,6 +29,8 @@ from .models import (
     WakeupSubscriptionFact,
     WorkflowCheckBundle,
     WorkflowCognitiveCheckResult,
+    format_check_seconds,
+    format_check_usd_cap,
     format_role_controller_id,
     format_static_check_report,
     format_walkthrough_terminal_report,
@@ -52,6 +55,7 @@ from .schema_and_ast import (
 )
 
 __all__ = [
+    "DEFAULT_COGNITIVE_CHECK_TIMEOUT_SECONDS",
     "ArtifactDataflowEdge",
     "ArtifactValidationStrength",
     "CadenceParameterFact",
@@ -75,6 +79,8 @@ __all__ = [
     "collect_schema_vocabulary",
     "extract_and_lint_mcp_schemas",
     "extract_orchestration_ir",
+    "format_check_seconds",
+    "format_check_usd_cap",
     "format_role_controller_id",
     "format_static_check_report",
     "format_walkthrough_terminal_report",

@@ -19,7 +19,6 @@ from typing import NotRequired, TypedDict
 from uuid import uuid4
 
 import httpx2
-from mcp.server.mcpserver.exceptions import ToolError
 from starlette.requests import ClientDisconnect, Request
 from starlette.responses import Response
 
@@ -43,14 +42,17 @@ from forersi.agent_runtimes.base_runtime import (
 )
 from forersi.agent_runtimes.ephemeral import (
     DEFAULT_EPHEMERAL_TIMEOUT_SECONDS,
+    EphemeralSubagentError,
     EphemeralSubagentResult,
-    iter_jsonl_dicts,
+    iter_ndjson_objects,
     run_headless_cli,
     spawn_headless_tree,
     terminate_ephemeral_tree,
+    unpriced_budget_model_error,
 )
 from forersi.agent_runtimes.installation import find_installed_cli, get_or_install_cli
-from forersi.agent_runtimes.pricing import int_field
+from forersi.agent_runtimes.pi.ephemeral import PiEphemeralStreamAccumulator
+from forersi.agent_runtimes.pricing import load_pricing_overrides
 from forersi.agent_runtimes.tool_mcp import AgentTool, ToolMcpHost
 from forersi.config import AgentConfig, ReasoningEffort
 from forersi.utils.paths import replace_path, stage_runtime_asset, write_private_text
@@ -95,6 +97,7 @@ class PiAgentRuntime(AgentRuntime):
 
     harness_name = "pi"
     supports_ephemeral_subagent = True
+    supports_ephemeral_budget = True
     # Bounds native startup and HTTP header acknowledgement, never model or benchmark duration.
     readiness_timeout_seconds = 30
 
@@ -971,6 +974,98 @@ class PiAgentRuntime(AgentRuntime):
         return has_models, None
 
     @classmethod
+    async def resolve_ephemeral_model(
+        cls,
+        executable: Path,
+        *,
+        model: str | None = None,
+        timeout_seconds: float | None = None,
+    ) -> str | None:
+        """Query offline `pi --mode rpc` `get_state` for the authoritative `provider/id` model.
+
+        Called by `AgentRuntime.run_ephemeral_subagent_with_failover` before launching a
+        `--budget`-capped subagent so Pi itself evaluates `settings.json` (`enabledModels`
+        wildcards and `defaultProvider`/`defaultModel`), custom `models.json` catalogs, and
+        fuzzy `--model` patterns with zero network calls and zero token spend.
+        """
+        clean_model = model.strip() if model and model.strip() else None
+        probe_timeout = (
+            min(15.0, max(0.1, timeout_seconds)) if timeout_seconds is not None else 15.0
+        )
+        command = [
+            str(executable),
+            "--offline",
+            "--mode",
+            "rpc",
+            "--no-session",
+            "--no-tools",
+            "--no-mcp",
+            "--no-skills",
+            "--no-prompt-templates",
+            "--no-context-files",
+            "--no-extensions",
+        ]
+        if clean_model is not None:
+            command.extend(["--model", clean_model])
+
+        process, job = await spawn_headless_tree(
+            command,
+            cwd=Path.cwd(),
+            env=apply_harness_profile_environment("pi"),
+            stdin_mode=asyncio.subprocess.PIPE,
+            stdout_mode=asyncio.subprocess.PIPE,
+            stderr_mode=asyncio.subprocess.DEVNULL,
+        )
+        try:
+            async with asyncio.timeout(probe_timeout):
+                if process.stdin is not None:
+                    with suppress(BrokenPipeError, ConnectionResetError, OSError):
+                        process.stdin.write(b'{"id":"1","type":"get_state"}\n')
+                        await process.stdin.drain()
+                assert process.stdout is not None
+                async for event in iter_ndjson_objects(process.stdout):
+                    if event.get("type") != "response" or event.get("command") != "get_state":
+                        continue
+                    if not event.get("success"):
+                        return None
+                    data = event.get("data")
+                    model_obj = data.get("model") if isinstance(data, dict) else None
+                    if not isinstance(model_obj, dict):
+                        return None
+                    raw_id = model_obj.get("id")
+                    raw_provider = model_obj.get("provider")
+                    model_id = raw_id.strip() if isinstance(raw_id, str) else ""
+                    provider = raw_provider.strip() if isinstance(raw_provider, str) else ""
+                    if not model_id or model_id == "unknown":
+                        return None
+                    if (
+                        provider
+                        and provider != "unknown"
+                        and not model_id.startswith(f"{provider}/")
+                    ):
+                        return f"{provider}/{model_id}"
+                    return model_id
+        finally:
+            if process.stdin is not None:
+                with suppress(OSError):
+                    process.stdin.close()
+            try:
+                await asyncio.shield(terminate_ephemeral_tree(process, job))
+                with suppress(BaseException):
+                    async with asyncio.timeout(1.0):
+                        await process.wait()
+                if process.stdin is not None:
+                    with suppress(BaseException):
+                        async with asyncio.timeout(0.5):
+                            await process.stdin.wait_closed()
+            finally:
+                if job is not None:
+                    job.close()
+        if clean_model is not None and not any(ch in clean_model for ch in ("*", "?", "[")):
+            return clean_model
+        return None
+
+    @classmethod
     async def run_ephemeral_subagent(
         cls,
         executable: Path,
@@ -982,6 +1077,7 @@ class PiAgentRuntime(AgentRuntime):
         timeout_seconds: float | None = DEFAULT_EPHEMERAL_TIMEOUT_SECONDS,
         extra_directories: Sequence[Path] = (),
         read_only: bool = False,
+        max_cost_usd: float | None = None,
     ) -> EphemeralSubagentResult:
         """Execute `pi -p --mode json --no-session --no-approve --no-mcp`."""
         excluded = [
@@ -1022,19 +1118,36 @@ class PiAgentRuntime(AgentRuntime):
             cmd.extend(["--model", model])
         if effort is not None:
             cmd.extend(["--thinking", effort])
+        accumulator = PiEphemeralStreamAccumulator(
+            fallback_model=model,
+            max_cost_usd=max_cost_usd,
+            pricing_overrides=load_pricing_overrides(),
+        )
         stdout, stderr, code, timed_out = await run_headless_cli(
             cmd,
             cwd=cwd,
             stdin_text=prompt,
             env=apply_harness_profile_environment("pi"),
             timeout_seconds=timeout_seconds,
+            stop_on_stdout_line=accumulator.observe_line,
         )
-        parsed, error_detail = parse_pi_ephemeral_jsonl_with_error(stdout, fallback_model=model)
+        if accumulator.unpriced_model is not None and max_cost_usd is not None:
+            raise unpriced_budget_model_error(repr(accumulator.unpriced_model))
+        parsed = accumulator.build_result(stdout)
+        if parsed.budget_exceeded:
+            return parsed
         if timed_out:
             return replace(parsed, timed_out=True)
-        if not parsed.output and (code != 0 or error_detail):
-            detail = error_detail or (stderr or stdout).strip()[-1200:] or f"exit status {code}"
-            raise ToolError(f"Ephemeral `pi -p` failed: {detail}")
+        if accumulator.last_error or (code != 0 and not parsed.output):
+            detail = (
+                accumulator.last_error
+                or (stderr or stdout).strip()[-1200:]
+                or f"exit status {code}"
+            )
+            raise EphemeralSubagentError(
+                f"Ephemeral `pi -p` failed: {detail}",
+                partial_result=parsed,
+            )
         return parsed
 
 
@@ -1059,83 +1172,3 @@ def pi_list_models_matches(
         if parts[0].lower() == provider_lower and parts[1].lower() == model_lower:
             return True
     return False
-
-
-def parse_pi_ephemeral_jsonl(
-    stdout: str,
-    *,
-    fallback_model: str | None = None,
-) -> EphemeralSubagentResult:
-    """Extract assistant output text and usage from `pi -p --mode json` stdout."""
-    result, _ = parse_pi_ephemeral_jsonl_with_error(stdout, fallback_model=fallback_model)
-    return result
-
-
-def parse_pi_ephemeral_jsonl_with_error(
-    stdout: str,
-    *,
-    fallback_model: str | None = None,
-) -> tuple[EphemeralSubagentResult, str]:
-    """Extract `(EphemeralSubagentResult, last_error_message)` from `pi -p --mode json` stdout."""
-    detected_model = fallback_model
-    texts: list[str] = []
-    last_error = ""
-    inp = 0
-    cr = 0
-    cw = 0
-    out = 0
-    cost_sum = 0.0
-    saw_json = False
-    for record in iter_jsonl_dicts(stdout):
-        saw_json = True
-        msg = record.get("message")
-        if isinstance(msg, dict) and msg.get("role") == "assistant":
-            if isinstance(msg.get("model"), str) and msg["model"]:
-                prov = msg.get("provider")
-                detected_model = (
-                    f"{prov}/{msg['model']}"
-                    if isinstance(prov, str) and prov and "/" not in msg["model"]
-                    else str(msg["model"])
-                )
-            content = msg.get("content")
-            if isinstance(content, str) and content.strip():
-                texts.append(content.strip())
-            elif isinstance(content, list):
-                chunks = [
-                    str(part.get("text") or "").strip()
-                    for part in content
-                    if isinstance(part, dict) and part.get("type") == "text"
-                ]
-                if any(chunks):
-                    texts.append("\n".join(c for c in chunks if c))
-            if msg.get("stopReason") in ("error", "aborted"):
-                raw_err = msg.get("errorMessage")
-                last_error = (
-                    raw_err.strip()
-                    if isinstance(raw_err, str) and raw_err.strip()
-                    else f"Pi request {msg.get('stopReason')}"
-                )
-            if isinstance(usage := msg.get("usage"), dict):
-                inp += max(0, int_field(usage, "input"))
-                cr += max(0, int_field(usage, "cacheRead"))
-                cw += max(0, int_field(usage, "cacheWrite"))
-                out += max(0, int_field(usage, "output"))
-                if isinstance(cost_obj := usage.get("cost"), dict) and isinstance(
-                    cost_obj.get("total"), (int, float)
-                ):
-                    cost_sum += max(0.0, float(cost_obj["total"]))
-
-    final_output = texts[-1] if texts else ("" if saw_json else stdout.strip())
-    return (
-        EphemeralSubagentResult(
-            harness="pi",
-            model=detected_model,
-            output=final_output,
-            input_tokens=inp,
-            cache_read_tokens=cr,
-            cache_write_tokens=cw,
-            output_tokens=out,
-            provider_cost_usd=cost_sum if cost_sum > 0.0 else None,
-        ),
-        last_error,
-    )
