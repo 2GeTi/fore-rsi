@@ -936,13 +936,12 @@ class ExplorerAgent(BaseAgent):
         parent_notes: dict[str, str] | None = None,
         supersede_queued_ids: list[str] | None = None,
         parent_exploration_ids: list[str] | None = None,
-        continue_exploring: bool = False,
         disproof_summary: str | None = None,
         mechanism_family: str | None = None,
         external_refs: list[str] | None = None,
         working_mode_reflection: WorkingModeReflectionInput = "",
     ) -> dict[str, object]:
-        """Complete `IMPLEMENT_AND_PROBE` by queueing for measurement, checkpointing, or retiring on local probe disproof."""
+        """Complete `IMPLEMENT_AND_PROBE` by queueing for measurement, retiring on local probe disproof, or concluding."""
         self.require_tool_submission("submit_exploration_update")
         eid = exploration_id.strip()
         item = self.workflow.exploration_pool.get(eid)
@@ -992,28 +991,6 @@ class ExplorerAgent(BaseAgent):
         if spec_md:
             updates["experiment_spec"] = spec_md
 
-        def retire_superseded_queued_siblings() -> None:
-            if not supersede_queued_ids:
-                return
-            for raw_sup_id in supersede_queued_ids:
-                clean_sup_id = raw_sup_id.strip()
-                if not clean_sup_id or clean_sup_id == eid:
-                    continue
-                with suppress(FileNotFoundError):
-                    sup_item = self.workflow.exploration_pool.get(clean_sup_id)
-                    if sup_item.status == "queued_for_experiment":
-                        self.workflow.experiments.return_queued_item(
-                            clean_sup_id,
-                            reason=f"Superseded by #{eid}",
-                            retire=True,
-                        )
-
-        if continue_exploring and not has_experiment:
-            retire_superseded_queued_siblings()
-            self.workflow.exploration_pool.update(eid, updates, record_entry=record_md or None)
-            self.step_next_state = ExplorerStep.IMPLEMENT_AND_PROBE
-            return {"exploration_id": eid, "status": "exploring", "checkpointed": True}
-
         if not has_experiment and disproof_summary and eid != BASELINE_ID:
             reason_text = disproof_summary.strip()
             self.workflow.exploration_pool.update(
@@ -1059,7 +1036,19 @@ class ExplorerAgent(BaseAgent):
         except ValueError as error:
             raise ToolError(str(error)) from error
 
-        retire_superseded_queued_siblings()
+        if supersede_queued_ids:
+            for raw_sup_id in supersede_queued_ids:
+                clean_sup_id = raw_sup_id.strip()
+                if not clean_sup_id or clean_sup_id == eid:
+                    continue
+                with suppress(FileNotFoundError):
+                    sup_item = self.workflow.exploration_pool.get(clean_sup_id)
+                    if sup_item.status == "queued_for_experiment":
+                        self.workflow.experiments.return_queued_item(
+                            clean_sup_id,
+                            reason=f"Superseded by #{eid}",
+                            retire=True,
+                        )
         if has_experiment and self.workflow.has_team_experimenter():
             updates["status"] = "queued_for_experiment"
             self.workflow.exploration_pool.update(eid, updates, record_entry=record_md or None)

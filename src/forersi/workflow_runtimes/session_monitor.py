@@ -125,7 +125,6 @@ class PoolCounters:
     reused_settled_items: int = 0
     mature_items: int = 0
     stage_evaluations_count: int = 0
-    completed_stages_count: int = 0
     failed_attempts: int = 0
     non_advancing_streak: int = 0
     external_reference_lag_count: int = 0
@@ -168,7 +167,6 @@ class SessionSnapshot:
     reused_settled_items: int = 0
     mature_items: int = 0
     stage_evaluations_count: int = 0
-    completed_stages_count: int = 0
     failed_attempts: int = 0
     non_advancing_streak: int = 0
     external_reference_lag_count: int = 0
@@ -693,7 +691,6 @@ def capture_session_snapshot(output_dir: Path, session_ref: str) -> SessionSnaps
         reused_settled_items=counters.reused_settled_items,
         mature_items=counters.mature_items,
         stage_evaluations_count=counters.stage_evaluations_count,
-        completed_stages_count=counters.completed_stages_count,
         failed_attempts=counters.failed_attempts,
         non_advancing_streak=counters.non_advancing_streak,
         external_reference_lag_count=counters.external_reference_lag_count,
@@ -773,7 +770,6 @@ def read_cached_pool_counters(session_dir: Path) -> PoolCounters:
     reused_settled_items = 0
     mature_items = 0
     stage_evaluations_count = 0
-    completed_stages_count = 0
     failed_attempts = 0
     baseline_settled = False
     experiment_blocker: str | None = None
@@ -835,7 +831,6 @@ def read_cached_pool_counters(session_dir: Path) -> PoolCounters:
                 if dur is not None and dur > 0:
                     settled_durations.append(float(dur))
             stage_evaluations_count += len(item.prior_stage_evaluations)
-            completed_stages_count += len(item.prior_stage_durations)
             if exploration_id:
                 failed_attempts += pool.archived_attempt_count(exploration_id, name=item.name)
         session_landmarks = read_reference_landmarks(session_dir)
@@ -867,7 +862,6 @@ def read_cached_pool_counters(session_dir: Path) -> PoolCounters:
         reused_settled_items=reused_settled_items,
         mature_items=mature_items,
         stage_evaluations_count=stage_evaluations_count,
-        completed_stages_count=completed_stages_count,
         failed_attempts=failed_attempts,
         non_advancing_streak=non_advancing_streak,
         external_reference_lag_count=external_reference_lag_count,

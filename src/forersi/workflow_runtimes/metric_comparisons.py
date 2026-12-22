@@ -545,20 +545,10 @@ def group_measurements(
                 stage_duration = (
                     stage_record.duration_seconds if stage_record.duration_seconds > 0 else None
                 )
-                stage_index = stage_record.stage - 1
-                raw_stage_units = (
-                    item.prior_stage_unit_durations[stage_index]
-                    if 0 <= stage_index < len(item.prior_stage_unit_durations)
-                    else 0
-                )
                 stage_unit_seconds = (
-                    raw_stage_units
-                    if raw_stage_units > 0
-                    else (
-                        stage_record.duration_seconds * unit_scale
-                        if stage_record.duration_seconds > 0
-                        else None
-                    )
+                    stage_record.duration_seconds * unit_scale
+                    if stage_record.duration_seconds > 0
+                    else None
                 )
                 for result in stage_record.measurements:
                     groups[comparison_key(result)].append(

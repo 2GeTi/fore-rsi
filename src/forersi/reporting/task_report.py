@@ -953,15 +953,10 @@ def experiment_outcome(item: ExplorationItem, *, is_zh: bool = False, paused: bo
         if paused:
             return "排队待测（已暂停）" if is_zh else "Queued (paused)"
         return "排队待测" if is_zh else "Queued"
-    if item.prior_stage_durations:
-        count = len(item.prior_stage_durations)
-        durations = [format_seconds(s) for s in item.prior_stage_durations if s > 0]
-        if is_zh:
-            if durations:
-                return f"已完成 {count} 轮阶段实验（{' → '.join(durations)}）"
-            return f"已完成 {count} 个阶段"
-        suffix = f" ({' -> '.join(durations)})" if durations else ""
-        return f"Completed {count} stage(s){suffix}"
+    if any(stage.measurements for stage in item.prior_stage_evaluations):
+        return "见下方测量表" if is_zh else "See measurements"
+    if item.prior_stage_evaluations:
+        return "见探索记录" if is_zh else "See exploration record"
     if item.status in {"rejected", "retired", "mature"}:
         return "未测量" if is_zh else "Not measured"
     return "待测量" if is_zh else "Not measured"

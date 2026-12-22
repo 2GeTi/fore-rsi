@@ -1115,20 +1115,10 @@ def build_resource_ledger(
         specs: list[tuple[int | None, bool, float | None, int | None, int | None, int, int]] = []
         if include_stage_history and item.prior_stage_evaluations:
             for stage_rec in item.prior_stage_evaluations:
-                stage_idx = stage_rec.stage - 1
-                raw_u = (
-                    item.prior_stage_unit_durations[stage_idx]
-                    if 0 <= stage_idx < len(item.prior_stage_unit_durations)
-                    else 0
-                )
                 comp_u = (
-                    raw_u
-                    if raw_u > 0
-                    else (
-                        stage_rec.duration_seconds * unit_scale
-                        if stage_rec.duration_seconds > 0
-                        else 0
-                    )
+                    stage_rec.duration_seconds * unit_scale
+                    if stage_rec.duration_seconds > 0
+                    else 0
                 )
                 specs.append(
                     (

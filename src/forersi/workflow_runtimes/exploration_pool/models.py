@@ -246,14 +246,6 @@ class ExplorationItem(ExplorationSubmission):
         default=None,
         description="Pre-run wall-clock runtime estimate in seconds determined by the Experimenter.",
     )
-    prior_stage_durations: list[int] = Field(
-        default_factory=list,
-        description="Completed exploratory stage durations (in seconds) archived before the current stage.",
-    )
-    prior_stage_unit_durations: list[int] = Field(
-        default_factory=list,
-        description="Completed exploratory stage resource-unit-seconds archived before the current stage.",
-    )
     experiment_duration_seconds: int | None = Field(
         default=None,
         ge=0,
@@ -315,25 +307,22 @@ class ExplorationItem(ExplorationSubmission):
         )
 
     def total_experiment_seconds(self) -> int:
-        """Return cumulative measured benchmark wall-clock seconds across all completed stages."""
-        return sum(s for s in self.prior_stage_durations if s > 0) + (
-            self.experiment_duration_seconds or 0
+        """Return cumulative measured benchmark wall-clock seconds across all evaluations on this node."""
+        prior_seconds = sum(
+            stage.duration_seconds
+            for stage in self.prior_stage_evaluations
+            if stage.duration_seconds > 0
         )
+        return prior_seconds + max(0, self.experiment_duration_seconds or 0)
 
     def total_experiment_unit_seconds(self) -> int:
-        """Return cumulative measured resource-unit-seconds across all completed stages."""
+        """Return cumulative measured resource-unit-seconds across all evaluations on this node."""
         unit_scale = max(1, self.required_units)
-        prior_units = 0
-        for idx, stage_secs in enumerate(self.prior_stage_durations):
-            stage_unit_secs = (
-                self.prior_stage_unit_durations[idx]
-                if idx < len(self.prior_stage_unit_durations)
-                else 0
-            )
-            if stage_unit_secs > 0:
-                prior_units += stage_unit_secs
-            elif stage_secs > 0:
-                prior_units += stage_secs * unit_scale
+        prior_units = sum(
+            stage.duration_seconds * unit_scale
+            for stage in self.prior_stage_evaluations
+            if stage.duration_seconds > 0
+        )
         latest_units = (
             self.experiment_unit_seconds
             if self.experiment_unit_seconds is not None
@@ -481,16 +470,9 @@ def progress_markdown(item: ExplorationItem) -> str:
     timing_details: list[str] = []
     if item.estimated_seconds is not None:
         timing_details.append(f"estimated: {format_seconds(item.estimated_seconds)}")
-    if item.experiment_duration_seconds is not None:
-        timing_details.append(f"actual: {format_seconds(item.experiment_duration_seconds)}")
-    if item.prior_stage_durations:
-        prior_labels = [format_seconds(s) for s in item.prior_stage_durations if s > 0]
-        prior_text = (
-            " -> ".join(prior_labels)
-            if prior_labels
-            else f"{len(item.prior_stage_durations)} stage(s)"
-        )
-        timing_details.append(f"prior stages: {prior_text}")
+    exp_secs = item.total_experiment_seconds()
+    if item.experiment_duration_seconds is not None or exp_secs > 0:
+        timing_details.append(f"actual: {format_seconds(exp_secs)}")
     timing_line = f"- Experiment duration: {', '.join(timing_details)}\n" if timing_details else ""
     summary = f"- Experiment: {item.experiment_summary}\n" if item.experiment_summary else ""
     reused = f"- Reused from: `{item.reused_from}`\n" if item.reused_from else ""

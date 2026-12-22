@@ -738,7 +738,7 @@ def commit_reference_adoption(
                 reference_dirs={ref.name: ref.directory for ref in workflow.reference_sessions},
             )
 
-            # Reset `estimated_seconds`, `prior_stage_durations`, and `experiment_duration_seconds`
+            # Reset `estimated_seconds` and `experiment_duration_seconds`
             # so `sum_experiment_compute` attributes 0s of prior-session GPU time to this session.
             adopted_targets = (
                 [t.model_copy(update={"expected_value": None}) for t in src_item.target_metrics]
@@ -756,8 +756,6 @@ def commit_reference_adoption(
                 experiment_spec=adopted_exp_spec,
                 experiment_commands=adopted_exp_commands,
                 estimated_seconds=None,
-                prior_stage_durations=[],
-                prior_stage_unit_durations=[],
                 experiment_duration_seconds=None,
                 experiment_unit_seconds=None,
                 active_work_seconds=None,

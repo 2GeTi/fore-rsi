@@ -132,7 +132,6 @@ EXPLORER_STATE_GRAPH: StateGraph[ExplorerStep] = StateGraph(
             allowed_next=frozenset(
                 {
                     ExplorerStep.STUDY_PRIMARY,
-                    ExplorerStep.IMPLEMENT_AND_PROBE,
                     ExplorerStep.AWAIT_EXPERIMENT,
                     ExplorerStep.CONCLUDE_EXPLORATION,
                     ExplorerStep.SELECT_DIRECTION,
