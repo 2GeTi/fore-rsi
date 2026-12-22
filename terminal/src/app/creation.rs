@@ -448,6 +448,10 @@ impl App {
             tokens: terminal.metadata_tokens.values(),
             agent_session: terminal_agent_session_info(terminal),
             scroll: None,
+            last_input_unix_ms: self
+                .terminal_runtimes
+                .get(&pane.attached_terminal_id)
+                .and_then(|runtime| runtime.last_input_unix_ms()),
             revision: terminal.revision,
         })
     }

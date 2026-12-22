@@ -39,13 +39,16 @@ from forersi.workflow_runtimes.loader import (
 )
 from forersi.workflow_runtimes.run_state import WorkflowState
 from forersi.workflow_runtimes.session_location import (
+    cleanup_session_agent_working_directories,
     is_directory_usable_for_cache,
     is_foreign_os_path,
     is_inside,
     is_relocated_session_directory,
+    read_session_workflow_record,
     rebase_session_internal_path,
     rebase_task_file_path,
     rebase_workflow_spec,
+    resolve_session_agent_working_directory,
 )
 from forersi.workflow_runtimes.session_portability import (
     rebase_relocated_session_directory,
@@ -203,6 +206,16 @@ class WorkflowRunner:
             workflow_config,
             session_directory=self.session_dir,
             cache_directory=resolved_cache,
+        )
+        (
+            self.workflow.session_uuid,
+            self.workflow.agent_working_directory,
+            self.workflow.context_scope_root,
+        ) = resolve_session_agent_working_directory(
+            self.session_dir,
+            binds_launch_repository_cwd=self.workflow.binds_launch_repository_cwd,
+            launch_working_directory=self.working_directory,
+            record=read_session_workflow_record(self.session_dir) if resume else None,
         )
         if shared_tool_mcp_host is not None:
             self.workflow.tool_mcp_host = shared_tool_mcp_host
@@ -632,6 +645,14 @@ class WorkflowRunner:
             session["stop_reason"] = stop_reason
         if isinstance(working_dir := record.get("working_directory"), str) and working_dir:
             session["working_directory"] = working_dir
+        if isinstance(session_uuid := record.get("session_uuid"), str) and session_uuid:
+            session["session_uuid"] = session_uuid
+        if isinstance(agent_cwd := record.get("agent_working_directory"), str) and agent_cwd:
+            session["agent_working_directory"] = agent_cwd
+        if isinstance(scope_root := record.get("context_scope_root"), str) and scope_root:
+            session["context_scope_root"] = scope_root
+        if isinstance(binds_repo := record.get("binds_launch_repository_cwd"), bool):
+            session["binds_launch_repository_cwd"] = binds_repo
         if isinstance(saved_cache := record.get("cache_dir"), str) and saved_cache:
             session["cache_dir"] = saved_cache
         if is_ssh_mirror:
@@ -1353,6 +1374,7 @@ class WorkflowRunner:
         for target_dir in cleanup_targets:
             for runtime_class in runtime_classes:
                 await runtime_class.remove_workflow_storage(target_dir)
+        cleanup_session_agent_working_directories(session_dir)
         remove_directory_tree(session_dir)
         for common_dir in external_git_common_dirs:
             prune_git_common_dir(common_dir)
@@ -1566,8 +1588,12 @@ class WorkflowRunner:
             "auto_resume_on_quota_reset": workflow_config.auto_resume_on_quota_reset,
             "supports_progress_charts": self.workflow.has_progress_charts(),
             "task": str(workflow_config.task) if workflow_config.task is not None else None,
+            "session_uuid": self.workflow.session_uuid,
             "cache_dir": str(self.workflow.cache_directory),
             "working_directory": str(self.working_directory),
+            "agent_working_directory": str(self.workflow.agent_working_directory),
+            "context_scope_root": str(self.workflow.context_scope_root),
+            "binds_launch_repository_cwd": self.workflow.binds_launch_repository_cwd,
             "python_executable": sys.executable,
             "state": state,
         }

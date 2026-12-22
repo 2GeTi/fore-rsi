@@ -274,6 +274,7 @@ async def teardown_kicked_explorer_slot_lease(
     active_item_id: str | None,
     explorer_member_name: str,
     kick_reason: str,
+    preserve_node: bool = False,
 ) -> None:
     """Tear down any queued or running experiment lease held by an `ExplorerSlot` being kicked."""
     if not active_item_id or active_item_id == BASELINE_ID:
@@ -285,12 +286,24 @@ async def teardown_kicked_explorer_slot_lease(
             or active_item_id in table.fifo_queue
             or item.status in ("queued_for_experiment", "experimenting")
         ):
-            await teardown_experiment_lease(
-                table,
-                active_item_id,
-                reason=f"Watchdog kick on {explorer_member_name}: {kick_reason}",
-                retire_reason=f"Watchdog circuit-breaker respawn: {kick_reason}",
-            )
+            if preserve_node:
+                table.workflow.exploration_pool.update(active_item_id, experiment_result=None)
+                await teardown_experiment_lease(
+                    table,
+                    active_item_id,
+                    reason=f"Watchdog preserve_node kick on {explorer_member_name}: {kick_reason}",
+                    bounce_reason=(
+                        f"Interrupted for clean Turn-1 continuation ({explorer_member_name}): "
+                        f"{kick_reason}"
+                    ),
+                )
+            else:
+                await teardown_experiment_lease(
+                    table,
+                    active_item_id,
+                    reason=f"Watchdog kick on {explorer_member_name}: {kick_reason}",
+                    retire_reason=f"Watchdog circuit-breaker respawn: {kick_reason}",
+                )
 
 
 async def teardown_invalidated_node_lease(

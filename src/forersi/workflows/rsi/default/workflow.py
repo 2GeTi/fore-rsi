@@ -1088,10 +1088,11 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
         briefing: Turn1Briefing,
         reason: str,
         requires_restudy: bool,
+        preserve_node: bool = False,
         sender: str,
     ) -> bool:
         """Execute `<1s` `kick_and_respawn` on `Supervisor` and reset the outer loop to `DIAGNOSE_INNER`."""
-        _ = requires_restudy
+        _ = requires_restudy, preserve_node
         target = target_member.strip().strip("\"'`").strip()
         group = self.workgroups.workgroups_by_name.get(self.lead_workgroup_name)
         if group is None:

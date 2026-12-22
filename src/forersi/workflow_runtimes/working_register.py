@@ -56,7 +56,6 @@ __all__ = [
     "match_sensitive_principle_paths",
     "read_active_operator_intent_lines",
     "read_operator_intent_snapshot",
-    "read_working_register_text",
     "should_replenish_full_principles",
     "working_register_path",
 ]
@@ -79,16 +78,6 @@ def working_register_path(session_directory: Path) -> Path:
         / WorkflowConfig.RUNTIME_DIR_NAME
         / WORKING_REGISTER_FILENAME
     )
-
-
-def read_working_register_text(session_directory: Path) -> str:
-    """Read `<session>/runtime/working_register.md` if present on disk."""
-    target = working_register_path(session_directory)
-    if not target.is_file():
-        return ""
-    with suppress(OSError, UnicodeDecodeError):
-        return target.read_text(encoding="utf-8", errors="replace").strip()
-    return ""
 
 
 def match_sensitive_principle_paths(

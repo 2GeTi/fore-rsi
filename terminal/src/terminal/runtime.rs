@@ -1,4 +1,8 @@
-use std::sync::Arc;
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Arc,
+};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::render_signal::RenderSignal;
 
@@ -14,9 +18,28 @@ use crate::layout::PaneId;
 /// The PTY implementation still delegates to the legacy pane runtime while the
 /// migration proceeds, but production code now depends on this terminal-layer
 /// type instead of the pane module's implementation detail.
-pub struct TerminalRuntime(crate::pane::PaneRuntime);
+pub struct TerminalRuntime(crate::pane::PaneRuntime, AtomicU64);
 
 impl TerminalRuntime {
+    fn new(runtime: crate::pane::PaneRuntime) -> Self {
+        Self(runtime, AtomicU64::new(0))
+    }
+
+    pub fn record_user_input(&self) {
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .ok()
+            .and_then(|elapsed| u64::try_from(elapsed.as_millis()).ok())
+            .unwrap_or(1)
+            .max(1);
+        self.1.store(now_ms, Ordering::Relaxed);
+    }
+
+    pub fn last_input_unix_ms(&self) -> Option<u64> {
+        let recorded = self.1.load(Ordering::Relaxed);
+        (recorded > 0).then_some(recorded)
+    }
+
     pub fn shutdown(self) {
         self.0.shutdown();
     }
@@ -78,7 +101,7 @@ impl TerminalRuntime {
             render_notify,
             render_dirty,
         )
-        .map(Self)
+        .map(Self::new)
     }
 
     // Wrapper mirrors pane runtime construction arguments.
@@ -111,7 +134,7 @@ impl TerminalRuntime {
             render_notify,
             render_dirty,
         )
-        .map(Self)
+        .map(Self::new)
     }
 
     // Wrapper mirrors pane runtime construction arguments.
@@ -146,7 +169,7 @@ impl TerminalRuntime {
             render_notify,
             render_dirty,
         )
-        .map(Self)
+        .map(Self::new)
     }
 
     // Wrapper mirrors pane runtime construction arguments.
@@ -181,7 +204,7 @@ impl TerminalRuntime {
             render_notify,
             render_dirty,
         )
-        .map(Self)
+        .map(Self::new)
     }
 
     // Wrapper mirrors pane runtime construction arguments, including detection policy.
@@ -216,7 +239,7 @@ impl TerminalRuntime {
             render_notify,
             render_dirty,
         )
-        .map(Self)
+        .map(Self::new)
     }
 
     pub fn apply_host_terminal_theme(&self, theme: crate::terminal_theme::TerminalTheme) {
@@ -633,12 +656,12 @@ impl TerminalRuntime {
 
     pub(crate) fn test_with_channel(cols: u16, rows: u16) -> (Self, mpsc::Receiver<Bytes>) {
         let (runtime, rx) = crate::pane::PaneRuntime::test_with_channel(cols, rows);
-        (Self(runtime), rx)
+        (Self::new(runtime), rx)
     }
 
     #[cfg(unix)]
     pub(crate) fn test_with_actor(actor: crate::pty::actor::PtyIoActorHandle) -> Self {
-        Self(crate::pane::PaneRuntime::test_with_actor(actor))
+        Self::new(crate::pane::PaneRuntime::test_with_actor(actor))
     }
 
     pub(crate) fn test_with_channel_capacity(
@@ -648,11 +671,11 @@ impl TerminalRuntime {
     ) -> (Self, mpsc::Receiver<Bytes>) {
         let (runtime, rx) =
             crate::pane::PaneRuntime::test_with_channel_capacity(cols, rows, capacity);
-        (Self(runtime), rx)
+        (Self::new(runtime), rx)
     }
 
     pub(crate) fn test_with_screen_bytes(cols: u16, rows: u16, bytes: &[u8]) -> Self {
-        Self(crate::pane::PaneRuntime::test_with_screen_bytes(
+        Self::new(crate::pane::PaneRuntime::test_with_screen_bytes(
             cols, rows, bytes,
         ))
     }
@@ -667,7 +690,7 @@ impl TerminalRuntime {
         scrollback_limit_bytes: usize,
         bytes: &[u8],
     ) -> Self {
-        Self(crate::pane::PaneRuntime::test_with_scrollback_bytes(
+        Self::new(crate::pane::PaneRuntime::test_with_scrollback_bytes(
             cols,
             rows,
             scrollback_limit_bytes,
@@ -689,6 +712,6 @@ impl TerminalRuntime {
             bytes,
             channel_capacity,
         );
-        (Self(runtime), rx)
+        (Self::new(runtime), rx)
     }
 }

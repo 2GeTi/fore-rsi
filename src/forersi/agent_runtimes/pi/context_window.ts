@@ -2,8 +2,8 @@
 // SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 // Configure Pi's session model window so native auto-compaction triggers at the ForeRSI token target.
-import { existsSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
+import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import {
   DEFAULT_COMPACTION_SETTINGS,
   getAgentDir,
@@ -32,8 +32,46 @@ type ModelSettings = {
 };
 
 const compactTokensFlag = "forersi-auto-compact-tokens";
+const contextScopeRootEnv = "FORERSI_CONTEXT_SCOPE_ROOT";
 
-/** Register ForeRSI's compaction-threshold flag and model-window lifecycle hooks on `pi`. */
+/** Canonicalize `targetPath` on disk, falling back to `resolve()` when absent. */
+function canonicalizeDirectory(targetPath: string): string {
+  const resolved = resolve(targetPath);
+  try {
+    return realpathSync.native(resolved);
+  } catch {
+    return resolved;
+  }
+}
+
+/** Return `true` when `candidateDir` is equal to or nested under `rootDir`. */
+function isDirectoryWithin(candidateDir: string, rootDir: string): boolean {
+  const left = process.platform === "win32" ? rootDir.toLowerCase() : rootDir;
+  const right = process.platform === "win32" ? candidateDir.toLowerCase() : candidateDir;
+  const rel = relative(left, right);
+  return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
+}
+
+/** Filter out ancestor `AGENTS.md` / `CLAUDE.md` files located outside `FORERSI_CONTEXT_SCOPE_ROOT`. */
+function filterScopedContextFiles(
+  contextFiles: Array<{ path: string; content: string }> | undefined,
+): void {
+  if (!Array.isArray(contextFiles) || contextFiles.length === 0) return;
+  const rawScopeRoot = process.env[contextScopeRootEnv]?.trim();
+  if (!rawScopeRoot) return;
+  const scopeRoot = canonicalizeDirectory(rawScopeRoot);
+  const globalAgentDir = canonicalizeDirectory(getAgentDir());
+  const filtered = contextFiles.filter(entry => {
+    if (!entry || typeof entry.path !== "string" || !entry.path) return false;
+    const entryDir = canonicalizeDirectory(dirname(entry.path));
+    return isDirectoryWithin(entryDir, scopeRoot) || isDirectoryWithin(entryDir, globalAgentDir);
+  });
+  if (filtered.length !== contextFiles.length) {
+    contextFiles.splice(0, contextFiles.length, ...filtered);
+  }
+}
+
+/** Register ForeRSI's compaction-threshold flag, ancestor context filter, and model-window hooks on `pi`. */
 export default function configureContextWindow(pi: ExtensionAPI): void {
   pi.registerFlag(compactTokensFlag, {
     type: "string",
@@ -44,7 +82,10 @@ export default function configureContextWindow(pi: ExtensionAPI): void {
   pi.on("session_start", selectWindow);
   pi.on("model_select", selectWindow);
   // A session opened before login can acquire its model only when its first turn starts.
-  pi.on("before_agent_start", selectWindow);
+  pi.on("before_agent_start", async (event, context) => {
+    filterScopedContextFiles(event.systemPromptOptions?.contextFiles);
+    await selectWindow(event, context);
+  });
 }
 
 /** Set `model.contextWindow` to `min(capacity, target + reserveTokens)` on startup, resume, and model changes. */

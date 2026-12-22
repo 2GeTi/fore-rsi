@@ -183,7 +183,9 @@ super().__init__(
 
 - `self.session_directory`：面向用户的报告和最终产物，位于 `<output-dir>/<session>/`。
 - `self.workflow_runtime_directory`：工作流内部断点文件，位于 `<session>/runtime/workflow/`。
-- `self.shared_cache`：跨会话复用的仓库镜像（`SharedCache.repos_dir`）、论文全文缓存（`SharedCache.literature_dir`）、权重与编译缓存。运行 `forersi delete` 只删除会话目录，保留 `self.shared_cache`。
+- `self.shared_cache`：跨会话复用的仓库镜像（`SharedCache.repos_dir`）、论文全文缓存（`SharedCache.literature_dir`）、权重与编译缓存。运行 `forersi delete` 只删除会话目录与隔离工作目录，保留 `self.shared_cache`。
+
+默认情况下，各角色终端在 ForeRSI 状态目录下的独立 `self.agent_working_directory` 中启动，避免外层仓库的 `AGENTS.md` 或 `CLAUDE.md` 混入任务上下文；宿主启动目录仍保留在 `self.working_directory` 中用于相对路径解析与代码副本检出。只有当工作流本身就是为了直接维护启动目录所在仓库并继承其规则时（例如 `forersi-maintain`），才在 `BaseWorkflow` 子类上声明 `binds_launch_repository_cwd = True`。
 
 跨工作组传递长篇评测结果或代码改动时，把内容写进磁盘文件并在下一轮提示词里传文件路径，不要把整段聊天记录塞进另一个角色的上下文。一个工作单元稳定结清后，调用 `await author.rotate_conversation_if_needed()` 在压缩累积前平滑轮换会话。
 

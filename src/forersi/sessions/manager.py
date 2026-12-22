@@ -24,6 +24,7 @@ from forersi.utils.paths import resolve_project_path
 from forersi.utils.terminal import run_terminal, terminal_attached_clients
 from forersi.workflow_runtimes.run_state import WorkflowState
 from forersi.workflow_runtimes.session_location import (
+    cleanup_session_agent_working_directories,
     is_relocated_session_directory,
     is_valid_terminal_session_name,
 )
@@ -233,6 +234,7 @@ async def delete_session(
     if session is not None:
         await run_terminal(["session", "delete", "--", name], capture_output=True)
 
+    cleanup_session_agent_working_directories(session_dir)
     await WorkflowRunner.delete_workflow_session(name, output_dir)
     if bound_output_dir is not None and (honor_binding or matches_binding):
         unbind_session_storage(name, bound_output_dir)

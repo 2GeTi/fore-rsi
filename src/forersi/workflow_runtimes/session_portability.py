@@ -49,6 +49,7 @@ from forersi.workflow_runtimes.session_location import (
     rebase_workspace_path_string,
     resolve_archived_workflow_source,
     resolve_local_workflow_spec_dir,
+    resolve_session_agent_working_directory,
     resolve_session_workspace_subpath,
     split_workflow_spec_class_suffix,
 )
@@ -642,16 +643,40 @@ def rebase_workflow_record_fields(
                     record["working_directory"] = resolved_working_dir
                     record_changed = True
             else:
-                from forersi.workflow_runtimes.starter_tasks import (
-                    prepare_builtin_starter_working_directory,
-                )
-
-                starter_working_dir = str(prepare_builtin_starter_working_directory(session_root))
-                if starter_working_dir != saved_working_dir:
-                    record["working_directory"] = starter_working_dir
+                fallback_working_dir = str(Path.cwd().resolve())
+                if fallback_working_dir != saved_working_dir:
+                    record["working_directory"] = fallback_working_dir
                     record_changed = True
         elif not Path(saved_working_dir).is_dir():
             record["working_directory"] = str(Path.cwd().resolve())
+            record_changed = True
+
+    if any(
+        key in record
+        for key in ("agent_working_directory", "session_uuid", "binds_launch_repository_cwd")
+    ):
+        effective_wd_str = record.get("working_directory")
+        effective_wd = (
+            Path(effective_wd_str).expanduser().resolve()
+            if isinstance(effective_wd_str, str)
+            and effective_wd_str.strip()
+            and Path(effective_wd_str).expanduser().is_dir()
+            else Path.cwd().resolve()
+        )
+        healed_uuid, healed_agent_cwd, healed_scope = resolve_session_agent_working_directory(
+            session_root,
+            binds_launch_repository_cwd=bool(record.get("binds_launch_repository_cwd")),
+            launch_working_directory=effective_wd,
+            record=record,
+        )
+        if record.get("session_uuid") != healed_uuid:
+            record["session_uuid"] = healed_uuid
+            record_changed = True
+        if record.get("agent_working_directory") != str(healed_agent_cwd):
+            record["agent_working_directory"] = str(healed_agent_cwd)
+            record_changed = True
+        if record.get("context_scope_root") != str(healed_scope):
+            record["context_scope_root"] = str(healed_scope)
             record_changed = True
 
     saved_cache = record.get("cache_dir")

@@ -62,6 +62,7 @@ class ForersiMaintainWorkflow(
     lead_checkpoint_field = "maintainer_name"
     session_concluded_reason = "ForeRSI repository maintenance and review session concluded."
     uses_resident_coordinator: ClassVar[bool] = True
+    binds_launch_repository_cwd: ClassVar[bool] = True
 
     # ------------------------------------------------------------------
     # Primary lifecycle entry
@@ -150,10 +151,11 @@ class ForersiMaintainWorkflow(
         briefing: Turn1Briefing,
         reason: str,
         requires_restudy: bool,
+        preserve_node: bool = False,
         sender: str,
     ) -> bool:
         """Execute `<1s` `kick_and_respawn` on `Maintainer` when `Watchdog` flags Priority-0 drift."""
-        _ = requires_restudy
+        _ = requires_restudy, preserve_node
         target = target_member.strip()
         group = self.workgroups.workgroups_by_name.get(self.lead_workgroup_name)
         if group is None:

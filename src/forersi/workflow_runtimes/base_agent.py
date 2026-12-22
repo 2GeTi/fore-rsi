@@ -72,6 +72,7 @@ from forersi.workflow_runtimes.turn_errors import (
     AgentQuotaExhaustedError,
     archive_and_reset_git_workspace,
     classify_turn_error,
+    snapshot_git_workspace_patch,
 )
 from forersi.workflow_runtimes.working_register import (
     OPERATOR_INTENT_CONTEXT_HEADING,
@@ -170,6 +171,8 @@ class BaseAgent:
         self.preempt_lock = asyncio.Lock()
         self.turn_attempt_generation: int = 0
         self.pending_kick: tuple[int, KickDirective] | None = None
+        self._last_attempt_dispatched: bool = False
+        self.post_submission_quota_error: AgentQuotaExhaustedError | None = None
         self.registered_step_models: dict[type[BaseModel], str] = {}
         self.active_step_validators: dict[type[BaseModel], StepModelValidator[Any]] = {}
         self.active_step_result: BaseModel | None = None
@@ -205,6 +208,8 @@ class BaseAgent:
             tool_mcp_host=workflow.tool_mcp_host,
             tools=self.core_observed_tools,
             extra_directories=self.extra_accessible_directories(),
+            agent_working_directory=workflow.agent_working_directory,
+            context_scope_root=workflow.context_scope_root,
         )
         self.agent_runtime.operator_chat_owned = self.operator_chat_owned
         self.agent_runtime.bind_terminal_scope(
@@ -536,6 +541,7 @@ class BaseAgent:
                             await self.set_state(self.idle_state)
                         raise
                     except TURN_RUNTIME_EXCEPTIONS as error:
+                        sent_this_attempt = sent_this_attempt or self._last_attempt_dispatched
                         await self.raise_if_turn_kicked(active_generation, cause=error)
                         (
                             already_completed,
@@ -623,9 +629,41 @@ class BaseAgent:
                     self.get_full_name(),
                 )
                 self.last_dispatched_handoff = False
+            detail = str(error).strip() or type(error).__name__
+            label = (
+                f"{self.get_full_name()} ({self.agent_runtime.agent_config.model})"
+                if self.agent_runtime.agent_config.model
+                else self.get_full_name()
+            )
+            rotated_expired_auth = False
+            if SESSION_AUTH_EXPIRED_RE.search(detail):
+                rotated_expired_auth = await self.try_rotate_expired_auth_profile(detail)
+                if not rotated_expired_auth:
+                    self.base_workflow.set_harness_auth_required(
+                        self.agent_runtime.harness_name, True
+                    )
+            elif INVALID_API_KEY_RE.search(detail):
+                self.base_workflow.set_harness_auth_required(self.agent_runtime.harness_name, True)
+            post_submit_quota_error: AgentQuotaExhaustedError | None = None
+            if not rotated_expired_auth:
+                typed_error, _ = classify_turn_error(
+                    label, error, model_verified=self.model_verified
+                )
+                if isinstance(typed_error, AgentQuotaExhaustedError):
+                    typed_error.agent = self
+                    post_submit_quota_error = typed_error
+                    self.post_submission_quota_error = typed_error
+                    await self.agent_scheduler.report_quota_exhausted(
+                        self, reason=str(typed_error)
+                    )
             target_idle = self.idle_state
-            if not self.base_workflow.shutting_down and (
-                self.agent_runtime.has_pending_prompt or not await self.agent_runtime.is_healthy()
+            if (
+                post_submit_quota_error is None
+                and not self.base_workflow.shutting_down
+                and (
+                    self.agent_runtime.has_pending_prompt
+                    or not await self.agent_runtime.is_healthy()
+                )
             ):
                 with suppress(*TURN_RUNTIME_EXCEPTIONS):
                     if await self.agent_runtime.reconnect(initial_state=target_idle.value):
@@ -750,6 +788,7 @@ class BaseAgent:
                             await self.set_state(self.idle_state)
                         raise
                     except TURN_RUNTIME_EXCEPTIONS as error:
+                        sent_this_attempt = sent_this_attempt or self._last_attempt_dispatched
                         await self.raise_if_turn_kicked(active_generation, cause=error)
                         try:
                             transient_failures, resume = await self.recover_after_turn_error(
@@ -800,6 +839,7 @@ class BaseAgent:
         completion_check: Callable[[], bool] | None = None,
     ) -> tuple[bool, float, str | None]:
         """Dispatch `active_prompt` (unless resuming a late start), await settle, and mark quota healthy."""
+        self._last_attempt_dispatched = sent_this_attempt
         with self.track_turn_active_work():
             if not sent_this_attempt:
                 turn_started_epoch = time.time()
@@ -811,6 +851,7 @@ class BaseAgent:
                 )
                 dispatched_inbox_for_overflow[:] = self.last_dispatched_inbox
                 sent_this_attempt = True
+                self._last_attempt_dispatched = True
                 stamp = self.agent_runtime.launched_profile_stamp
                 turn_profile = stamp[0] if stamp is not None else None
                 if stamp != prior_stamp:
@@ -846,6 +887,11 @@ class BaseAgent:
                                          +-- queued     --> set_state(RUNNING)
         """
         if mode == "queue":
+            if self.post_submission_quota_error is not None:
+                pending_quota_error = self.post_submission_quota_error
+                self.post_submission_quota_error = None
+                await self.set_state(AgentState.FAILED)
+                raise pending_quota_error
             self.sync_accessible_directories()
             await self.refresh_tools_if_needed()
             await self.agent_runtime.wait_for_operator_turn()
@@ -1199,6 +1245,9 @@ class BaseAgent:
                     node_ids=self.active_usage_node_ids() or self.temporary_bound_node_ids,
                 )
 
+            base_checkout = (
+                Path(directive.base_workspace_path) if directive.base_workspace_path else None
+            )
             if directive.reset_workspace_path:
                 archive_target = (
                     Path(directive.archive_patch_path) if directive.archive_patch_path else None
@@ -1207,6 +1256,16 @@ class BaseAgent:
                     archive_and_reset_git_workspace,
                     Path(directive.reset_workspace_path),
                     archive_target,
+                    base_checkout=base_checkout,
+                    base_git_commit=directive.base_git_commit,
+                )
+            elif directive.snapshot_workspace_path and directive.archive_patch_path:
+                await asyncio.to_thread(
+                    snapshot_git_workspace_patch,
+                    Path(directive.snapshot_workspace_path),
+                    Path(directive.archive_patch_path),
+                    base_checkout=base_checkout,
+                    base_git_commit=directive.base_git_commit,
                 )
 
             self.clear_pending_inbox()

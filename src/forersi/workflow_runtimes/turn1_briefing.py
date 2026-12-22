@@ -110,6 +110,7 @@ __all__ = [
     "observe_agent_prompt_tokens",
     "read_kick_respawn_counts",
     "read_planned_rotation_counts",
+    "rebind_pending_turn1_briefing",
     "render_turn1_briefing_markdown",
     "rotate_agent_conversation",
     "should_rotate_conversation",
@@ -235,7 +236,10 @@ class KickDirective(BaseModel):
     sender: str = "workflow"
     briefing: Turn1Briefing = Field(default_factory=Turn1Briefing)
     reset_workspace_path: str | None = None
+    snapshot_workspace_path: str | None = None
     archive_patch_path: str | None = None
+    base_workspace_path: str | None = None
+    base_git_commit: str | None = None
 
     @field_validator("reason")
     @classmethod
@@ -535,6 +539,7 @@ def write_pending_turn1_briefing(
     reason: str = "",
     role: str = "",
     planned: bool = False,
+    slot_reserved: bool = False,
     briefing: Turn1Briefing | None = None,
 ) -> Path:
     """Persist a crash-safe pending Turn-1 briefing marker on disk and record rotations/kicks."""
@@ -549,6 +554,8 @@ def write_pending_turn1_briefing(
         "member": clean_member,
         "role": role,
     }
+    if slot_reserved:
+        payload["slot_reserved"] = True
     if briefing is not None:
         payload["briefing"] = briefing.model_dump(mode="json")
     write_private_text(marker, json.dumps(payload, ensure_ascii=False) + "\n")
@@ -591,7 +598,7 @@ def has_pending_turn1_briefing(agent: BaseAgent) -> bool:
     for cand in sorted(briefings_dir.glob("*.pending.json")):
         with suppress(OSError, json.JSONDecodeError, TypeError):
             raw = json.loads(cand.read_text(encoding="utf-8"))
-            if not isinstance(raw, dict):
+            if not isinstance(raw, dict) or raw.get("slot_reserved"):
                 continue
             old_member = str(raw.get("member") or "").strip("/")
             if "/" in old_member:
@@ -655,7 +662,7 @@ def consume_pending_turn1_briefing(
         for cand in sorted(briefings_dir.glob("*.pending.json")):
             with suppress(OSError, json.JSONDecodeError, TypeError):
                 raw = json.loads(cand.read_text(encoding="utf-8"))
-                if not isinstance(raw, dict):
+                if not isinstance(raw, dict) or raw.get("slot_reserved"):
                     continue
                 old_member = str(raw.get("member") or "").strip("/")
                 if "/" in old_member:
@@ -730,6 +737,34 @@ def clear_pending_turn1_briefing(runtime_dir: Path, member: str) -> None:
     stem = SAFE_BRIEFING_TOKEN_RE.sub("--", member.strip().strip("/")) or "member"
     with suppress(OSError):
         (runtime_dir / BRIEFINGS_DIR_NAME / f"{stem}.pending.json").unlink(missing_ok=True)
+
+
+def rebind_pending_turn1_briefing(
+    runtime_dir: Path,
+    from_member: str,
+    to_member: str,
+) -> bool:
+    """Atomically transfer a slot's `.pending.json` marker from `from_member` to `to_member`."""
+    clean_from = from_member.strip().strip("/")
+    clean_to = to_member.strip().strip("/")
+    if not clean_from or not clean_to or clean_from == clean_to:
+        return False
+    briefings_dir = runtime_dir / BRIEFINGS_DIR_NAME
+    src_stem = SAFE_BRIEFING_TOKEN_RE.sub("--", clean_from) or "member"
+    dst_stem = SAFE_BRIEFING_TOKEN_RE.sub("--", clean_to) or "member"
+    src_marker = briefings_dir / f"{src_stem}.pending.json"
+    dst_marker = briefings_dir / f"{dst_stem}.pending.json"
+    if not src_marker.is_file():
+        return False
+    with suppress(OSError, json.JSONDecodeError, TypeError):
+        raw = json.loads(src_marker.read_text(encoding="utf-8"))
+        if isinstance(raw, dict):
+            raw["member"] = clean_to
+            raw.pop("slot_reserved", None)
+            write_private_text(src_marker, json.dumps(raw, ensure_ascii=False) + "\n")
+        replace_path(src_marker, dst_marker)
+        return True
+    return False
 
 
 def read_planned_rotation_counts(runtime_dir: Path) -> dict[str, int]:

@@ -90,7 +90,7 @@ async def run_agy_headless_turn_loop(runtime: AntigravityAgentRuntime) -> None:
             )
             process, job = await spawn_headless_tree(
                 command,
-                cwd=Path.cwd(),
+                cwd=runtime.agent_working_directory,
                 env=env,
                 stdin_mode=asyncio.subprocess.PIPE,
                 stdout_mode=asyncio.subprocess.PIPE,

@@ -30,7 +30,6 @@ from forersi.workflow_runtimes.workflow_check import (
 )
 from forersi.workflow_runtimes.working_register import (
     append_working_register_reminder,
-    read_working_register_text,
     working_register_path,
 )
 from forersi.workflows.maintain.default.state_machine import (
@@ -735,7 +734,7 @@ async def test_forersi_maintain_worktree_lifecycle_slice_relay_and_fast_pulse(
             repository_root=forersi_root,
         )
         assert "Before you settle this step:" in second_prompt
-        disk_register = read_working_register_text(sess_dir)
+        disk_register = working_register_path(sess_dir).read_text(encoding="utf-8")
         assert "slice-old" not in disk_register
         assert "slice-2: verify pulse" in disk_register
         assert str((sess_dir / "shared" / "operator_intent.md").resolve()) in disk_register

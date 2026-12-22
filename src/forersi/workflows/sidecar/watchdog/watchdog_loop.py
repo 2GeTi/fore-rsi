@@ -87,6 +87,7 @@ if TYPE_CHECKING:
 
 type WatchdogActionKind = Literal["observe", "preempt_steer", "kick_respawn", "repair_pool"]
 type WatchdogHorizonMode = Literal["tight", "normal", "relaxed"]
+type WatchdogKickDisposition = Literal["preserve_node", "reset_and_retire"]
 
 WATCHDOG_CAUSAL_RESET_FILENAME = ".watchdog-causal-reset"
 FRONTIER_STALL_THRESHOLD = 3
@@ -100,6 +101,7 @@ __all__ = [
     "WatchdogActionKind",
     "WatchdogDecision",
     "WatchdogHorizonMode",
+    "WatchdogKickDisposition",
     "normalize_watchdog_member_key",
     "run_watchdog_loop",
 ]
@@ -151,6 +153,15 @@ class WatchdogDecision(BaseModel):
     kick_requires_restudy: bool = Field(
         default=False,
         description="When `True`, reset the respawned Explorer slot into `STUDY_PRIMARY` instead of `SELECT_DIRECTION`.",
+    )
+    kick_disposition: WatchdogKickDisposition = Field(
+        default="reset_and_retire",
+        description=(
+            "Workspace and candidate-node handling for `kick_respawn`: `'preserve_node'` exports a "
+            "safety patch without resetting the checkout or retiring the active node so a fresh "
+            "Turn-1 window continues in place with preserved drafts, whereas `'reset_and_retire'` "
+            "exports the specimen diff, resets the checkout, and retires the active candidate."
+        ),
     )
     kick_briefing: Turn1Briefing | None = Field(
         default=None,
@@ -344,6 +355,7 @@ class AuditorAgent(BaseAgent):
         steers: dict[str, str] | None = None,
         kick_target_member: str | None = None,
         kick_requires_restudy: bool = False,
+        kick_disposition: WatchdogKickDisposition = "reset_and_retire",
         kick_briefing: Turn1Briefing | None = None,
         intent_ambiguity_notice: str | None = None,
         invalidate_node_ids: list[str] | None = None,
@@ -365,6 +377,7 @@ class AuditorAgent(BaseAgent):
                 steers=steers or {},
                 kick_target_member=kick_target_member,
                 kick_requires_restudy=kick_requires_restudy,
+                kick_disposition=kick_disposition,
                 kick_briefing=kick_briefing,
                 intent_ambiguity_notice=intent_ambiguity_notice,
                 invalidate_node_ids=invalidate_node_ids or [],
@@ -1171,19 +1184,25 @@ async def apply_watchdog_decision(
         assert decision.kick_target_member is not None and decision.kick_briefing is not None
         kick_hook = getattr(parent, "execute_watchdog_kick", None)
         kicked_ok = False
+        preserve_node = decision.kick_disposition == "preserve_node"
         if callable(kick_hook):
-            kicked_ok = await kick_hook(
-                decision.kick_target_member,
-                briefing=decision.kick_briefing,
-                reason=decision.summary,
-                requires_restudy=decision.kick_requires_restudy,
-                sender=auditor.get_full_name(),
-            )
+            kick_kwargs: dict[str, object] = {
+                "briefing": decision.kick_briefing,
+                "reason": decision.summary,
+                "requires_restudy": decision.kick_requires_restudy,
+                "sender": auditor.get_full_name(),
+            }
+            with suppress(TypeError, ValueError):
+                if "preserve_node" in inspect.signature(kick_hook).parameters:
+                    kick_kwargs["preserve_node"] = preserve_node
+            kicked_ok = await kick_hook(decision.kick_target_member, **kick_kwargs)
         applied_meta["kicked_member"] = decision.kick_target_member
+        applied_meta["kick_disposition"] = decision.kick_disposition
         applied_meta["kick_applied"] = kicked_ok
         report_lines.append(
             f"- Direct `<1s` `kick_and_respawn` on `{decision.kick_target_member}` "
-            f"(applied={kicked_ok}, reset_to={'STUDY_PRIMARY' if decision.kick_requires_restudy else 'SELECT_DIRECTION'})"
+            f"(applied={kicked_ok}, disposition={decision.kick_disposition}, "
+            f"reset_to={'STUDY_PRIMARY' if decision.kick_requires_restudy else 'SELECT_DIRECTION'})"
         )
 
     elif decision.action == "repair_pool" and parent is not None:
@@ -1323,6 +1342,21 @@ def resolve_steerable_target_members(
                 canonical_names.append(full_name)
             alias_map[full_name] = full_name
             alias_map.setdefault(member.agent_name, full_name)
+        explorers_driver = getattr(parent, "explorers", None)
+        raw_slots = getattr(explorers_driver, "slots", None)
+        if "Explorer" in preemptable_roles and isinstance(raw_slots, Sequence):
+            for slot in raw_slots:
+                if getattr(slot, "agent", None) is not None:
+                    continue
+                if getattr(slot, "active_item_id", None) is None:
+                    continue
+                slot_idx = int(getattr(slot, "slot_index", 0))
+                short_name = str(getattr(slot, "saved_agent_name", None) or f"explorer-{slot_idx + 1}")
+                full_name = f"explorers/{short_name}"
+                if full_name not in canonical_names:
+                    canonical_names.append(full_name)
+                alias_map.setdefault(full_name, full_name)
+                alias_map.setdefault(short_name, full_name)
         canonical_names.sort()
         return alias_map, canonical_names
 

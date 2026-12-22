@@ -58,13 +58,16 @@ from forersi.utils.terminal import (
     run_terminal,
     terminal_executable,
 )
+from forersi.workflow_runtimes.session_location import CONTEXT_SCOPE_ROOT_ENV
 
 type MessageDeliveryMode = Literal["queue", "steer"]
 
 AGENT_STATE_METADATA_KEY = "forersi_state"
+LOOPBACK_MCP_TIMEOUT_SECONDS = 86_400
 
 __all__ = [
     "AGENT_STATE_METADATA_KEY",
+    "LOOPBACK_MCP_TIMEOUT_SECONDS",
     "AgentRuntime",
     "InboxMessage",
     "MessageDeliveryMode",
@@ -110,6 +113,7 @@ class BudgetCapableEphemeralRuntime(Protocol):
         read_only: bool = False,
         max_cost_usd: float | None = None,
         auto_compact_tokens: int = AgentConfig.AUTO_COMPACT_TOKENS,
+        context_scope_root: Path | None = None,
     ) -> EphemeralSubagentResult:
         """Execute a headless ephemeral subagent enforcing `max_cost_usd` mid-run."""
         ...
@@ -144,6 +148,8 @@ class AgentRuntime(ABC):
         tool_mcp_host: ToolMcpHost,
         tools: Sequence[AgentTool] = (),
         extra_directories: Sequence[Path] = (),
+        agent_working_directory: Path | None = None,
+        context_scope_root: Path | None = None,
     ) -> None:
         """Bind member identity, MCP tool definitions, and storage paths without starting processes.
 
@@ -160,6 +166,10 @@ class AgentRuntime(ABC):
         # Native session pickers list conversations across workflows; prefix with session and workgroup.
         self.session_display_name = f"{workflow_directory.name}/{workgroup_name}/{agent_name}"
         self.workflow_directory = workflow_directory
+        self.agent_working_directory = (agent_working_directory or Path.cwd()).expanduser().resolve()
+        self.context_scope_root = (
+            context_scope_root or self.agent_working_directory
+        ).expanduser().resolve()
         self.extra_directories: tuple[Path, ...] = tuple(
             dict.fromkeys(Path(directory).expanduser().resolve() for directory in extra_directories)
         )
@@ -755,6 +765,22 @@ class AgentRuntime(ABC):
         """Return whether an interactive operator turn or queued workflow dispatch is active."""
         return self.turn_active
 
+    async def latest_operator_input_unix_ms(self) -> int | None:
+        """Return the latest real human PTY/editor input epoch timestamp (`ms`) on this pane."""
+        if self.closed or self.dormant or self.headless_active or self.pane_id is None:
+            return None
+        with suppress(OSError, RuntimeError, ValueError):
+            payload = await call_terminal_rpc(
+                self.terminal_session_name,
+                "pane.get",
+                {"pane_id": self.pane_id},
+            )
+            pane = payload.get("pane") if isinstance(payload, dict) else None
+            raw_ms = pane.get("last_input_unix_ms") if isinstance(pane, dict) else None
+            if isinstance(raw_ms, int) and not isinstance(raw_ms, bool) and raw_ms > 0:
+                return raw_ms
+        return None
+
     @property
     def has_unsettled_steers(self) -> bool:
         """Include instructions in transit until the native handoff succeeds."""
@@ -878,6 +904,9 @@ class AgentRuntime(ABC):
         """Return whether a foreground tool call is still executing inside the native CLI."""
         return False
 
+    async def refresh_foreground_work_state(self) -> None:
+        """Refresh cached foreground tool or compaction flags when polling a completed step."""
+
     def latest_stream_activity(
         self, *, started_wall: float, started_mono: float
     ) -> tuple[float, float]:
@@ -917,6 +946,7 @@ class AgentRuntime(ABC):
             if not self.step_completed or completed_at is None:
                 await self.step_completed_event.wait()
                 continue
+            await self.refresh_foreground_work_state()
             if self.has_active_foreground_work():
                 continue
             now = time.monotonic()
@@ -1422,7 +1452,7 @@ class AgentRuntime(ABC):
         pane = await ensure_terminal_pane(
             self.terminal_session_name,
             key=self.pane_key,
-            working_directory=Path.cwd(),
+            working_directory=self.agent_working_directory,
             workspace_id=workspace_id,
             label=self.pane_label,
             tokens=pane_metadata,
@@ -1476,12 +1506,15 @@ class AgentRuntime(ABC):
         pane = await ensure_terminal_pane(
             self.terminal_session_name,
             key=self.pane_key,
-            working_directory=Path.cwd(),
+            working_directory=self.agent_working_directory,
             workspace_id=workspace_id,
             command=command,
             label=self.pane_label,
             tokens=pane_metadata,
-            environment=self.launch_environment(),
+            environment={
+                CONTEXT_SCOPE_ROOT_ENV: str(self.context_scope_root),
+                **self.launch_environment(),
+            },
         )
         if pane.get("created"):
             self.failed_pane_id = pane["terminal_id"]
@@ -1721,6 +1754,7 @@ class AgentRuntime(ABC):
         extra_directories: Sequence[Path] = (),
         read_only: bool = False,
         auto_compact_tokens: int = AgentConfig.AUTO_COMPACT_TOKENS,
+        context_scope_root: Path | None = None,
     ) -> EphemeralSubagentResult:
         """Execute a one-shot headless non-interactive subagent turn without persisting sessions."""
         _ = (
@@ -1733,6 +1767,7 @@ class AgentRuntime(ABC):
             extra_directories,
             read_only,
             auto_compact_tokens,
+            context_scope_root,
         )
         raise NotImplementedError(
             f"{cls.harness_name!r} does not expose a headless ephemeral subagent mode."
@@ -1752,6 +1787,7 @@ class AgentRuntime(ABC):
         read_only: bool = False,
         max_cost_usd: float | None = None,
         auto_compact_tokens: int = AgentConfig.AUTO_COMPACT_TOKENS,
+        context_scope_root: Path | None = None,
     ) -> EphemeralSubagentResult:
         """Execute `run_ephemeral_subagent`, preserving remaining time and USD budget across profile failover."""
         if max_cost_usd is not None and not cls.supports_ephemeral_budget:
@@ -1861,6 +1897,7 @@ class AgentRuntime(ABC):
                         read_only=read_only,
                         max_cost_usd=remaining_budget,
                         auto_compact_tokens=auto_compact_tokens,
+                        context_scope_root=context_scope_root,
                     )
                 else:
                     attempt_result = await cls.run_ephemeral_subagent(
@@ -1873,6 +1910,7 @@ class AgentRuntime(ABC):
                         extra_directories=extra_directories,
                         read_only=read_only,
                         auto_compact_tokens=auto_compact_tokens,
+                        context_scope_root=context_scope_root,
                     )
                 return merge_ephemeral_results(prior_usage, attempt_result)
             except ToolError as error:

@@ -25,7 +25,7 @@ When attached in-process, `sidecar-watchdog` inherits the parent's `Watchdog` ro
 
 - Inputs: Target session directory (attached parent or `--reference`), `shared/operator_intent.md`, `explorations/lineage.sqlite3`, candidate workspaces, `shared/` harnesses, raw `artifacts/`, and agent transcripts.
 - Hierarchical layer visibility: Inside a single-layer task session (`task-default`, `task-inference`, `forersi-maintain`), `Watchdog` oversees task workers and cross-checks `Checker`-approved `mature` nodes against full source modules and raw `artifacts/` without seeing any outer Workflow layer. Inside `rsi-default`, an outer `Watchdog` oversees both the outer `Supervisor`/`Checker` and the managed inner task session.
-- Outputs and interventions: Published audit reports under `watchdog/` (`published.json`), objective `preempt_and_steer` factual updates to healthy in-flight roles, `<1s` `kick_and_respawn` clean Turn-1 handoff resets for drifted slots, and pool repairs (`invalidate_node_ids`, `demote_mature_node_ids`, or `role_quotas` rebalancing).
+- Outputs and interventions: Published audit reports under `watchdog/` (`published.json`), objective `preempt_and_steer` factual updates to healthy in-flight roles, `<1s` `kick_and_respawn` clean Turn-1 handoff resets for drifted slots (`kick_disposition="preserve_node"` to snapshot a safety patch and continue an active candidate and its slot drafts in place, or `kick_disposition="reset_and_retire"` to archive and retire a falsified candidate), and pool repairs (`invalidate_node_ids`, `demote_mature_node_ids`, or `role_quotas` rebalancing).
 
 ## Operating boundaries
 

@@ -188,8 +188,9 @@ pub(super) fn apply_terminal_attach_input(
     runtime: &crate::terminal::TerminalRuntime,
     data: Vec<u8>,
 ) -> Result<(), String> {
+    let non_empty = !data.is_empty();
     runtime.scroll_reset();
-    if let Some(text) = crate::raw_input::complete_text_bracketed_paste(&data) {
+    let result = if let Some(text) = crate::raw_input::complete_text_bracketed_paste(&data) {
         runtime
             .try_send_paste(text.to_owned())
             .map_err(|err| format!("terminal attach paste failed: {err}"))
@@ -197,7 +198,11 @@ pub(super) fn apply_terminal_attach_input(
         runtime
             .try_send_bytes(Bytes::from(data))
             .map_err(|err| format!("terminal attach input failed: {err}"))
+    };
+    if result.is_ok() && non_empty {
+        runtime.record_user_input();
     }
+    result
 }
 
 #[cfg(test)]
@@ -329,21 +334,32 @@ pub(super) fn apply_client_terminal_input_events(
                     runtime
                         .try_send_bytes(Bytes::from(bytes))
                         .map_err(|err| format!("targeted pane key input failed: {err}"))?;
-                    *keyboard_forwarded |= key_event.kind != KeyEventKind::Release;
+                    if key_event.kind != KeyEventKind::Release {
+                        runtime.record_user_input();
+                        *keyboard_forwarded = true;
+                    }
                 }
             }
             crate::raw_input::RawInputEvent::Text(text) => {
                 runtime.scroll_reset();
+                let non_empty = !text.as_str().is_empty();
                 runtime
                     .try_send_bytes(Bytes::copy_from_slice(text.as_str().as_bytes()))
                     .map_err(|err| format!("targeted pane text input failed: {err}"))?;
-                *keyboard_forwarded |= !text.as_str().is_empty();
+                if non_empty {
+                    runtime.record_user_input();
+                    *keyboard_forwarded = true;
+                }
             }
             crate::raw_input::RawInputEvent::Paste(text) => {
                 runtime.scroll_reset();
+                let non_empty = !text.is_empty();
                 runtime
                     .try_send_paste(text)
                     .map_err(|err| format!("targeted pane paste failed: {err}"))?;
+                if non_empty {
+                    runtime.record_user_input();
+                }
             }
             crate::raw_input::RawInputEvent::Mouse(_)
             | crate::raw_input::RawInputEvent::OuterFocusGained

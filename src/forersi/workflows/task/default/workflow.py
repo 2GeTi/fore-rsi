@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import math
 import os
 import traceback
 import weakref
@@ -63,6 +62,7 @@ from forersi.workflow_runtimes.run_state import WorkflowState
 from forersi.workflow_runtimes.session_location import (
     PORTABLE_ACTIVE_WORKFLOW_DIR_NAME,
     PORTABLE_WORKFLOW_DIR_NAME,
+    read_session_workflow_record,
     rebase_session_internal_path,
     resolve_archived_workflow_source,
     resolve_local_workflow_spec_dir,
@@ -79,14 +79,25 @@ from forersi.workflow_runtimes.task_state import (
     read_reference_landmarks,
 )
 from forersi.workflow_runtimes.turn1_briefing import (
+    DeadEndAutopsy,
     KickDirective,
     Turn1Briefing,
+    VerifiedFact,
+    write_pending_turn1_briefing,
 )
 from forersi.workflow_runtimes.turn_errors import (
+    AgentKickedTurnError,
     AgentTurnError,
+    archive_and_reset_git_workspace,
     first_recoverable_fault,
+    snapshot_git_workspace_patch,
 )
 from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
+from forersi.workflow_runtimes.workspace_change_ledger import (
+    collect_workspace_numstat_lines,
+    resolve_clean_parent_git_commit,
+)
+from forersi.workflow_runtimes.workspace_provisioning import resolve_git_head
 from forersi.workflow_runtimes.workspace_reclamation import (
     reclaim_retired_workspaces,
 )
@@ -132,7 +143,7 @@ from .promotion_hooks import (
     MaturePromotionHookRunner,
     execute_default_mature_promotion_hook,
 )
-from .state_machine import ExplorerStep
+from .state_machine import ExplorerSlot, ExplorerStep
 from .tools import CoordinatorAgent, ExperimenterAgent, ExplorerAgent
 
 __all__ = [
@@ -1202,6 +1213,134 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             self.experiments.notify_queue()
         return delivered
 
+    def _match_watchdog_explorer_slot(self, target: str) -> ExplorerSlot | None:
+        """Resolve an `ExplorerSlot` by live agent, saved agent name, slot alias, or `#<item_id>`."""
+        if ExplorerAgent.role_name not in self.watchdog_preemptable_role_names:
+            return None
+        clean = target.strip().strip("\"'`").strip()
+        if not clean:
+            return None
+        item_token = clean.lstrip("#") if clean.startswith("#") else ""
+        for slot in self.explorers.slots:
+            if slot.agent is not None and clean in (
+                slot.agent.get_full_name(),
+                slot.agent.agent_name,
+            ):
+                return slot
+            default_short = slot.saved_agent_name or f"explorer-{slot.slot_index + 1}"
+            aliases = {
+                default_short,
+                f"{EXPLORERS_WORKGROUP_NAME}/{default_short}",
+                f"slot-{slot.slot_index}",
+                f"{EXPLORERS_WORKGROUP_NAME}/slot-{slot.slot_index}",
+                f"explorer-{slot.slot_index + 1}",
+                f"{EXPLORERS_WORKGROUP_NAME}/explorer-{slot.slot_index + 1}",
+            }
+            if clean in aliases:
+                return slot
+            if item_token and slot.active_item_id == item_token:
+                return slot
+        return None
+
+    def _resolve_item_patch_base(self, item: ExplorationItem) -> tuple[str | None, str | None]:
+        """Resolve `(base_workspace_path, base_git_commit)` from `item`'s clean parent node or root checkout."""
+        item_ws = (
+            Path(item.code_workspace_path).resolve()
+            if item.code_workspace_path and Path(item.code_workspace_path).is_dir()
+            else None
+        )
+        parent_ids: list[str] = []
+        if item.provisioned_from_parent_id:
+            parent_ids.append(item.provisioned_from_parent_id)
+        for pid in item.parent_exploration_ids:
+            if pid and pid not in parent_ids:
+                parent_ids.append(pid)
+        if item.exploration_id != BASELINE_ID and BASELINE_ID not in parent_ids:
+            parent_ids.append(BASELINE_ID)
+        for pid in parent_ids:
+            with suppress(FileNotFoundError):
+                parent_item = self.exploration_pool.get(pid)
+                parent_ws_path = (
+                    Path(parent_item.code_workspace_path).resolve()
+                    if parent_item.code_workspace_path
+                    and Path(parent_item.code_workspace_path).is_dir()
+                    else None
+                )
+                parent_fp = (
+                    parent_item.verified_workspace_fingerprint
+                    or parent_item.submitted_workspace_fingerprint
+                )
+                parent_commit = (
+                    resolve_clean_parent_git_commit(
+                        item_ws,
+                        baseline_workspace_path=parent_ws_path,
+                        baseline_fingerprint=parent_fp,
+                    )
+                    if item_ws is not None
+                    else (resolve_git_head(parent_ws_path) if parent_ws_path is not None else None)
+                )
+                if parent_ws_path is not None or parent_commit is not None:
+                    return (
+                        str(parent_ws_path) if parent_ws_path is not None else None,
+                        parent_commit,
+                    )
+        record = read_session_workflow_record(self.session_directory) or {}
+        raw_wd = record.get("working_directory")
+        if isinstance(raw_wd, str) and raw_wd.strip():
+            root_path = Path(raw_wd.strip()).expanduser()
+            if root_path.is_dir():
+                resolved_root = root_path.resolve()
+                return str(resolved_root), resolve_git_head(resolved_root)
+        return None, None
+
+    def _enrich_preserved_node_briefing(
+        self,
+        slot: ExplorerSlot,
+        briefing: Turn1Briefing,
+        *,
+        archive_patch: str | None,
+    ) -> Turn1Briefing:
+        """Append live workspace diff summary, safety patch path, and preserved slot drafts to `briefing`."""
+        facts = list(briefing.verified_code_and_env_facts)
+        if slot.active_item_id:
+            with suppress(FileNotFoundError):
+                item = self.exploration_pool.get(slot.active_item_id)
+                item_dir = self.exploration_pool.item_directory(slot.active_item_id, item.name)
+                ws_block = ""
+                if item.code_workspace_path and Path(item.code_workspace_path).is_dir():
+                    ws_lines = collect_workspace_numstat_lines(Path(item.code_workspace_path))
+                    if ws_lines:
+                        ws_block = "\n" + "\n".join(ws_lines)
+                patch_note = (
+                    f" | safety_patch=`{archive_patch}`" if archive_patch else ""
+                )
+                facts.append(
+                    VerifiedFact(
+                        source=str((item_dir / item.exploration_record_path).resolve()),
+                        fact=(
+                            f"Preserved candidate `#{slot.active_item_id}` (`{item.name}`) in step "
+                            f"`{slot.state}` (workspace=`{item.code_workspace_path}`{patch_note}). "
+                            f"Inspect existing edits before modifying or submitting.{ws_block}"
+                        ),
+                    )
+                )
+        draft_dir = self.workflow_runtime_directory / "drafts" / f"slot-{slot.slot_index}"
+        for draft_name in ("record_draft.md", "spec_draft.md"):
+            draft_path = draft_dir / draft_name
+            if draft_path.is_file():
+                with suppress(OSError):
+                    if draft_path.stat().st_size > 0:
+                        facts.append(
+                            VerifiedFact(
+                                source=str(draft_path.resolve()),
+                                fact=(
+                                    f"Preserved slot draft `{draft_name}` (`{draft_path.resolve()}`): "
+                                    f"review and update before calling the step submission tool."
+                                ),
+                            )
+                        )
+        return briefing.model_copy(update={"verified_code_and_env_facts": tuple(facts)})
+
     async def execute_watchdog_kick(
         self,
         target_member: str,
@@ -1209,29 +1348,45 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         briefing: Turn1Briefing,
         reason: str,
         requires_restudy: bool,
+        preserve_node: bool = False,
         sender: str,
     ) -> bool:
         """Execute `<1s` decentralized `kick_and_respawn` on `target_member` and tear down held leases."""
         target = target_member.strip().strip("\"'`").strip()
-        slot = next(
-            (
-                s
-                for s in self.explorers.slots
-                if s.agent is not None
-                and s.agent.role_name in self.watchdog_preemptable_role_names
-                and target in (s.agent.get_full_name(), s.agent.agent_name)
-            ),
-            None,
-        )
-        if slot is not None and slot.agent is not None:
+        slot = self._match_watchdog_explorer_slot(target)
+        if slot is not None:
+            if slot.state == ExplorerStep.BLIND_CHECK:
+                return False
+            if slot.state == ExplorerStep.AWAIT_EXPERIMENT and slot.active_item_id == BASELINE_ID:
+                return False
+
+            slot_short_name = (
+                slot.agent.agent_name
+                if slot.agent is not None
+                else (slot.saved_agent_name or f"explorer-{slot.slot_index + 1}")
+            )
+            slot_member_name = (
+                slot.agent.get_full_name()
+                if slot.agent is not None
+                else f"{EXPLORERS_WORKGROUP_NAME}/{slot_short_name}"
+            )
+            effective_preserve = (
+                True
+                if slot.active_item_id == BASELINE_ID
+                else (preserve_node and slot.active_item_id is not None)
+            )
             reset_ws: str | None = None
+            snapshot_ws: str | None = None
             archive_patch: str | None = None
-            if slot.active_item_id and slot.active_item_id != BASELINE_ID:
+            base_ws: str | None = None
+            base_commit: str | None = None
+
+            if slot.active_item_id:
                 active_eid = slot.active_item_id
                 with suppress(FileNotFoundError):
                     item = self.exploration_pool.get(active_eid)
+                    base_ws, base_commit = self._resolve_item_patch_base(item)
                     if item.code_workspace_path and Path(item.code_workspace_path).is_dir():
-                        reset_ws = item.code_workspace_path
                         attempts_dir = (
                             self.exploration_pool.item_directory(active_eid, item.name) / "attempts"
                         )
@@ -1241,27 +1396,153 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                             else 1
                         )
                         archive_patch = str(attempts_dir / f"attempt-{seq}.patch")
+                        if effective_preserve:
+                            snapshot_ws = item.code_workspace_path
+                        else:
+                            reset_ws = item.code_workspace_path
+
+            if effective_preserve:
+                slot.preserve_existing_drafts_once = True
+                slot.kick_preserve_node = True
+                slot.kick_reset_target = (
+                    slot.state
+                    if slot.active_item_id == BASELINE_ID
+                    else (
+                        ExplorerStep.CONCLUDE_EXPLORATION
+                        if slot.state == ExplorerStep.CONCLUDE_EXPLORATION
+                        else ExplorerStep.IMPLEMENT_AND_PROBE
+                    )
+                )
+                briefing = self._enrich_preserved_node_briefing(
+                    slot,
+                    briefing,
+                    archive_patch=archive_patch,
+                )
+            else:
+                slot.preserve_existing_drafts_once = False
+                slot.kick_preserve_node = False
+                if requires_restudy or (preserve_node and slot.state == ExplorerStep.STUDY_PRIMARY):
+                    reset_target = ExplorerStep.STUDY_PRIMARY
+                elif not self.has_baseline_item():
+                    if preserve_node and slot.state in (
+                        ExplorerStep.ADOPT_REFERENCE,
+                        ExplorerStep.PREPARE_BASELINE,
+                    ):
+                        reset_target = slot.state
+                    else:
+                        reset_target = self.explorers.default_reset_origin()
+                else:
+                    reset_target = ExplorerStep.SELECT_DIRECTION
+                slot.kick_reset_target = reset_target
+
+            if slot.active_item_id and slot.active_item_id != BASELINE_ID:
                 await teardown_kicked_explorer_slot_lease(
                     self.experiments,
-                    active_item_id=active_eid,
-                    explorer_member_name=slot.agent.get_full_name(),
+                    active_item_id=slot.active_item_id,
+                    explorer_member_name=slot_member_name,
                     kick_reason=reason,
+                    preserve_node=effective_preserve,
                 )
 
-            slot.kick_reset_target = (
-                ExplorerStep.STUDY_PRIMARY if requires_restudy else ExplorerStep.SELECT_DIRECTION
-            )
-            kicked = await slot.agent.kick_and_respawn(
-                KickDirective(
+            if slot.agent is not None:
+                directive = KickDirective(
                     reason=reason,
                     sender=sender,
                     briefing=briefing,
                     reset_workspace_path=reset_ws,
+                    snapshot_workspace_path=snapshot_ws,
                     archive_patch_path=archive_patch,
+                    base_workspace_path=base_ws,
+                    base_git_commit=base_commit,
                 )
+                was_mid_turn = (
+                    slot.agent.foreground_turn_lock.locked()
+                    or slot.agent.agent_runtime.turn_active
+                )
+                kicked = await slot.agent.kick_and_respawn(directive)
+                if kicked and not was_mid_turn and slot.state != ExplorerStep.AWAIT_EXPERIMENT:
+                    self.explorers.apply_in_flight_kick_reset(
+                        slot,
+                        AgentKickedTurnError(directive, agent=slot.agent),
+                    )
+                    if slot.state == ExplorerStep.STUDY_PRIMARY:
+                        if self.explorers.primary_study_owner_slot in (None, slot.slot_index):
+                            self.explorers.primary_study_owner_slot = slot.slot_index
+                    elif self.explorers.primary_study_owner_slot == slot.slot_index:
+                        self.explorers.primary_study_owner_slot = None
+                    if slot.state in (ExplorerStep.PREPARE_BASELINE, ExplorerStep.ADOPT_REFERENCE):
+                        if self.explorers.baseline_claim_owner_slot in (None, slot.slot_index):
+                            self.explorers.baseline_claim_owner_slot = slot.slot_index
+                    elif self.explorers.baseline_claim_owner_slot == slot.slot_index:
+                        self.explorers.baseline_claim_owner_slot = None
+                    self.save_checkpoint()
+                self.explorers.wake_all()
+                return kicked
+
+            base_checkout = Path(base_ws) if base_ws else None
+            if reset_ws:
+                await asyncio.to_thread(
+                    archive_and_reset_git_workspace,
+                    Path(reset_ws),
+                    Path(archive_patch) if archive_patch else None,
+                    base_checkout=base_checkout,
+                    base_git_commit=base_commit,
+                )
+            elif snapshot_ws and archive_patch:
+                await asyncio.to_thread(
+                    snapshot_git_workspace_patch,
+                    Path(snapshot_ws),
+                    Path(archive_patch),
+                    base_checkout=base_checkout,
+                    base_git_commit=base_commit,
+                )
+
+            if not effective_preserve and slot.active_item_id and slot.active_item_id != BASELINE_ID:
+                eid = slot.active_item_id
+                with suppress(FileNotFoundError):
+                    item = self.exploration_pool.get(eid)
+                    if item.status in ("exploring", "pending_confirmation"):
+                        self.exploration_pool.update(
+                            eid,
+                            status="retired",
+                            branch_stop_reason=f"Watchdog circuit-breaker respawn: {reason}",
+                        )
+                        slot.dead_ends.append(
+                            DeadEndAutopsy(
+                                attempted_route=f"#{eid} ({item.name})",
+                                physical_falsification=reason,
+                                archived_patch_path=archive_patch,
+                            )
+                        )
+                slot.active_item_id = None
+                slot.pending_conclusion = None
+                slot.prose_fix_used = False
+                slot.live_focus = None
+                slot.feedback = None
+            elif effective_preserve and slot.active_item_id:
+                with suppress(FileNotFoundError):
+                    item = self.exploration_pool.get(slot.active_item_id)
+                    if item.status == "pending_confirmation":
+                        self.exploration_pool.update(slot.active_item_id, status="exploring")
+
+            next_target = slot.kick_reset_target or self.explorers.default_reset_origin()
+            slot.kick_reset_target = None
+            slot.kick_preserve_node = False
+            if slot.state != ExplorerStep.AWAIT_EXPERIMENT:
+                slot.state = next_target
+            write_pending_turn1_briefing(
+                self.workflow_runtime_directory,
+                slot_member_name,
+                kind=briefing.kind,
+                reason=reason,
+                role=ExplorerAgent.role_name,
+                slot_reserved=True,
+                briefing=briefing,
             )
+            slot.pending_failover_briefing_member = slot_member_name
+            self.save_checkpoint()
             self.explorers.wake_all()
-            return kicked
+            return True
 
         exp_member = next(
             (
@@ -1990,35 +2271,6 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         without rolling back promotion on non-zero exit.
         """
         return await execute_default_mature_promotion_hook(self, item)
-
-    def effective_watchdog_interval_seconds(
-        self,
-        interval_seconds: int | None,
-        *,
-        time_budget: float | None = None,
-    ) -> float:
-        """Retained public SDK hook returning Watchdog fallback interval bounds."""
-        overlay = self.dispatch_overlay(self.active_overlay)
-        if overlay is None:
-            return self.base_watchdog_interval_seconds(interval_seconds, time_budget=time_budget)
-        result = self.invoke_overlay_hook(
-            "effective_watchdog_interval_seconds",
-            self.base_watchdog_interval_seconds,
-            interval_seconds,
-            overlay=overlay,
-            time_budget=time_budget,
-        )
-        if (
-            not isinstance(result, bool)
-            and isinstance(result, (int, float))
-            and math.isfinite(result)
-            and result >= 60.0
-        ):
-            return float(result)
-        self.rollback_overlay(
-            overlay, "effective_watchdog_interval_seconds", ValueError("Invalid interval")
-        )
-        return self.base_watchdog_interval_seconds(interval_seconds, time_budget=time_budget)
 
     def extra_prompt_context(self) -> dict[str, object]:
         """Return workflow-scoped Jinja2 variables merged into `render_role_prompt`."""

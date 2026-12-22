@@ -12,16 +12,10 @@ the ForeRSI repository.
 from __future__ import annotations
 
 import functools
-import subprocess
 from collections.abc import Mapping
 from contextlib import suppress
 from importlib.metadata import PackageNotFoundError, distribution
 from pathlib import Path
-
-from forersi.config import WorkflowConfig
-from forersi.utils.paths import write_private_text
-from forersi.workflow_runtimes.session_location import STARTER_CWD_DIR_NAME
-from forersi.workflow_runtimes.workspace_provisioning import run_git
 
 __all__ = [
     "available_builtin_task_names",
@@ -29,7 +23,6 @@ __all__ = [
     "builtin_task_data_files",
     "builtin_task_name_for_path",
     "discover_builtin_tasks",
-    "prepare_builtin_starter_working_directory",
     "resolve_task_path",
 ]
 
@@ -187,30 +180,6 @@ def builtin_task_data_files(task_path: Path) -> tuple[Path, ...]:
         if not candidate.is_symlink() and candidate.is_file():
             files.append(candidate)
     return tuple(files)
-
-
-def prepare_builtin_starter_working_directory(session_directory: Path) -> Path:
-    """Create `<session_directory>/runtime/starter_cwd` with an empty Git boundary for starter runs.
-
-    Called by `sessions.host` when launching a built-in starter task so agent CLIs (`pi`, `codex`,
-    `claude`, `agy`) never walk upward into an enclosing repository (such as a `fore-rsi` checkout)
-    to auto-load unrelated `AGENTS.md` / `CLAUDE.md` files or snapshot unrelated code.
-    """
-    starter_cwd = (
-        session_directory.resolve() / WorkflowConfig.RUNTIME_DIR_NAME / STARTER_CWD_DIR_NAME
-    )
-    starter_cwd.mkdir(mode=0o700, parents=True, exist_ok=True)
-    git_marker = starter_cwd / ".git"
-    if not git_marker.exists():
-        initialized = False
-        with suppress(OSError, subprocess.SubprocessError):
-            result = run_git(starter_cwd, ["init", "-q"], timeout=10)
-            initialized = result.returncode == 0 and git_marker.exists()
-        if not initialized and not git_marker.exists():
-            (git_marker / "objects").mkdir(mode=0o700, parents=True, exist_ok=True)
-            (git_marker / "refs").mkdir(mode=0o700, parents=True, exist_ok=True)
-            write_private_text(git_marker / "HEAD", "ref: refs/heads/main\n")
-    return starter_cwd
 
 
 def read_normalized_task_bytes(path: Path) -> bytes | None:

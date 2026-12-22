@@ -33,8 +33,6 @@ __all__ = [
     "compute_desired_active_explorers",
 ]
 
-FRUGAL_BUDGET_REMAINING_RATIO = 0.20
-
 
 class ExplorerStep(StrEnum):
     """Explicit small-step cognitive states for each autonomous `ExplorerSlot`."""
@@ -280,6 +278,9 @@ class ExplorerSlot:
     prose_fix_used: bool = False
     no_viable_direction_parked: bool = False
     kick_reset_target: ExplorerStep | None = None
+    kick_preserve_node: bool = False
+    preserve_existing_drafts_once: bool = False
+    pending_failover_briefing_member: str | None = None
     pending_conclusion: PendingConclusionSubmission | None = None
     latest_working_mode_reflection: str = ""
     dead_ends: list[DeadEndAutopsy] = field(default_factory=list)
@@ -314,7 +315,6 @@ def compute_desired_active_explorers(
     total_experiment_units: int,
     queued_experiments_count: int,
     in_flight_bound_slots: int,
-    remaining_budget_ratio: float | None,
 ) -> int:
     """Compute the live desired active `Explorer` slot count (`1..authorized_max_slots`).
 
@@ -323,11 +323,9 @@ def compute_desired_active_explorers(
       2. Cold-start foundation & impasse restudy = `1` elite slot: while `#0`, `target_profile.md`,
          or `experiment_runbook.md` are unfinished, or single-writer `STUDY_PRIMARY` is active,
          keep peer slots asleep at 0 tokens so workers never duplicate codebase bring-up tuition.
-      3. Frugal budget tail (`< 20%` remaining time/tokens/USD) = `1` elite slot (never interrupting
-         already-bound `in_flight_bound_slots` mid-node).
-      4. Hardware queue saturation throttle: when `queued_for_experiment` already fills all
+      3. Hardware queue saturation throttle: when `queued_for_experiment` already fills all
          `total_experiment_units`, avoid waking new uncommitted slots to pile up unmeasured code.
-      5. Dynamic scale-out (`1 -> 2..K`): when foundation is solid, hardware has headroom, and AI
+      4. Dynamic scale-out (`1 -> 2..K`): when foundation is solid, hardware has headroom, and AI
          identifies multiple orthogonal tracks (or open requested directions), expand active slots.
     """
     cap = max(1, int(authorized_max_slots))
@@ -335,11 +333,6 @@ def compute_desired_active_explorers(
         return 1
     if not foundation_ready or primary_study_in_progress:
         return max(1, in_flight_bound_slots) if in_flight_bound_slots > 1 else 1
-    if (
-        remaining_budget_ratio is not None
-        and remaining_budget_ratio <= FRUGAL_BUDGET_REMAINING_RATIO
-    ):
-        return max(1, in_flight_bound_slots)
 
     unit_cap = max(1, int(total_experiment_units))
     if queued_experiments_count >= unit_cap:

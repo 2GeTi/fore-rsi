@@ -5,6 +5,8 @@ import { readFileSync } from "node:fs";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { resolveEffectiveAutoCompactTokens } from "./context_window.ts";
 
+const LOOPBACK_MCP_TIMEOUT_SECONDS = 86_400;
+
 /** Register the workflow's member endpoint before Pi discovers direct tools for its first prompt. */
 export default function registerToolMcp(pi: ExtensionAPI): void {
   const flag = "forersi-mcp-file";
@@ -61,7 +63,11 @@ export default function registerToolMcp(pi: ExtensionAPI): void {
     if (url.protocol !== "http:" || url.hostname !== "127.0.0.1") {
       throw new Error("ForeRSI tools require a local workflow host.");
     }
-    pi.registerMcpServer("forersi", { url: url.href, exposure: "direct" });
+    pi.registerMcpServer("forersi", {
+      url: url.href,
+      exposure: "direct",
+      timeout: LOOPBACK_MCP_TIMEOUT_SECONDS,
+    });
     if (context.mode === "tui" || context.mode === "rpc") {
       modelUrl = new URL("model", url);
       await reportSelection(event, context);

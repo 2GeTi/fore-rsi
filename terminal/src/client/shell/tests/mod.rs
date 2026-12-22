@@ -205,6 +205,7 @@ fn pane_scroll_result(
                 max_offset_from_bottom,
                 viewport_rows,
             }),
+            last_input_unix_ms: None,
             revision: 0,
         },
     }

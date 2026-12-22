@@ -48,6 +48,7 @@ __all__ = [
     "collect_workspace_file_deltas",
     "collect_workspace_numstat_lines",
     "compute_session_tree_review_digest",
+    "resolve_clean_parent_git_commit",
 ]
 
 

@@ -104,6 +104,10 @@ async def run_agy_ephemeral_subagent(
         ephemeral_ws = tmp_dir / "workspace"
         agents_dir = ephemeral_ws / ".agents"
         agents_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        ephemeral_git_dir = ephemeral_ws / ".git"
+        (ephemeral_git_dir / "objects").mkdir(mode=0o700, parents=True, exist_ok=True)
+        (ephemeral_git_dir / "refs").mkdir(mode=0o700, parents=True, exist_ok=True)
+        write_private_text(ephemeral_git_dir / "HEAD", "ref: refs/heads/main\n")
 
         staged_hook = stage_agy_script("turn_events.py")
         hook_command = agy_python_command("FORERSI_AGY_TURN_HOOK")

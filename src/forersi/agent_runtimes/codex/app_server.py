@@ -111,6 +111,7 @@ class CodexAppServer:
         self.thread_id: str | None = None
         # Maps each registered `clientUserMessageId` to the native `turnId` consuming it (`None` until started).
         self.pending_inputs: dict[str, str | None] = {}
+        self.active_turn_ids: set[str] = set()
         self.completed_step_turns: set[str] = set()
         self.preempted_turns: set[str] = set()
         self.in_flight_items: dict[str, str] = {}
@@ -146,6 +147,7 @@ class CodexAppServer:
         settings: Sequence[str],
         *,
         codex_home: str | None = None,
+        cwd: Path | None = None,
     ) -> None:
         """Spawn `codex app-server` on an ephemeral loopback port and complete `initialize`.
 
@@ -174,6 +176,7 @@ class CodexAppServer:
             "capability-token",
             "--ws-token-sha256",
             sha256(self.token.encode()).hexdigest(),
+            cwd=str((cwd or Path.cwd()).expanduser().resolve()),
             env=child_env,
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.DEVNULL,
@@ -229,6 +232,7 @@ class CodexAppServer:
         model: str | None,
         effort: str | None,
         auto_compact_tokens: int = AgentConfig.AUTO_COMPACT_TOKENS,
+        working_directory: Path | None = None,
     ) -> CodexThread:
         """Resume `thread_id` or start a new paginated thread and return `CodexThread`.
 
@@ -239,7 +243,8 @@ class CodexAppServer:
                 +-- `thread_id` present --> `thread/resume(excludeTurns=True)`
                 +-- fresh member        --> `thread/start(historyMode="paginated")`
         """
-        cwd = str(Path.cwd())
+        cwd = str((working_directory or Path.cwd()).expanduser().resolve())
+        self.active_turn_ids.clear()
         native = (await self.request("config/read", {"cwd": cwd}))["config"]
         self.native_config = dict(native) if isinstance(native, dict) else None
         active_model = await self.resolve_active_model(
@@ -531,6 +536,18 @@ class CodexAppServer:
         if self.on_prompt_accepted is not None:
             self.on_prompt_accepted()
 
+    def has_manual_active_turn(self) -> bool:
+        """Return whether a non-workflow operator turn is currently executing on `self.thread_id`."""
+        workflow_turns = {tid for tid in self.pending_inputs.values() if tid}
+        return bool(self.active_turn_ids - workflow_turns) and None not in self.pending_inputs
+
+    async def wait_for_manual_turns(self) -> None:
+        """Block until any running manual operator turn on `self.thread_id` settles."""
+        async with self.settled:
+            await self.settled.wait_for(
+                lambda: self.connection is None or not self.has_manual_active_turn()
+            )
+
     async def wait_for_settle(self) -> None:
         """Block until `pending_inputs` is empty or `turn_failure` is latched by `read_messages`."""
         async with self.settled:
@@ -623,6 +640,7 @@ class CodexAppServer:
         finally:
             self.connection = None
             self.in_flight_items.clear()
+            self.active_turn_ids.clear()
             self.active_subagent_turns.clear()
             self.collab_running_threads.clear()
             for response in self.requests.values():
@@ -675,7 +693,17 @@ class CodexAppServer:
             if self.on_model_selection is not None and isinstance(settings, dict):
                 self.on_model_selection(settings.get("model"), settings.get("effort"))
             return
+        if method == "turn/started":
+            turn = parameters.get("turn")
+            if isinstance(turn, dict) and isinstance(tid := turn.get("id"), str) and tid:
+                self.active_turn_ids.add(tid)
+                self.bind_turn_inputs(turn)
+                async with self.settled:
+                    self.settled.notify_all()
+            return
         if method == "item/started":
+            if isinstance(started_tid := parameters.get("turnId"), str) and started_tid:
+                self.active_turn_ids.add(started_tid)
             item = parameters["item"]
             item_type = item.get("type")
             if item_type == "collabAgentToolCall":
@@ -736,6 +764,7 @@ class CodexAppServer:
         else:
             return
 
+        self.active_turn_ids.discard(turn_id)
         self.clear_turn_items(turn_id)
         completed = [client for client, target in self.pending_inputs.items() if target == turn_id]
         if (
@@ -757,6 +786,9 @@ class CodexAppServer:
                     self.pending_inputs.pop(client, None)
                 if error is not None:
                     self.turn_failure = CodexAppServerError(f"Codex turn {turn_id}: {error}")
+                self.settled.notify_all()
+        else:
+            async with self.settled:
                 self.settled.notify_all()
 
     def clear_turn_items(self, turn_id: str) -> None:

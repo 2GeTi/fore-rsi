@@ -1246,6 +1246,7 @@ mod tests {
             tokens: HashMap::new(),
             agent_session: None,
             scroll: None,
+            last_input_unix_ms: None,
             revision: 0,
         }
     }

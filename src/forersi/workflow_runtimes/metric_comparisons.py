@@ -185,11 +185,6 @@ class AnchorGapSummary:
     vs_target: AnchorDelta | None = None
     all_deltas: tuple[AnchorDelta, ...] = ()
 
-    @property
-    def has_landmarks(self) -> bool:
-        """Return True when at least one external landmark matches `key`."""
-        return bool(self.matched_landmarks)
-
 
 WILDCARD_LANDMARK_CONDITIONS: frozenset[str] = frozenset({"", "default", "*"})
 

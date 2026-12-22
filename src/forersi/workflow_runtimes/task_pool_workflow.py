@@ -1381,27 +1381,6 @@ class TaskPoolWorkflow(BaseWorkflow):
             exclude=SCHEDULING_TASK_FIELDS
         ) == second.task_submission.model_dump(exclude=SCHEDULING_TASK_FIELDS)
 
-    def base_watchdog_interval_seconds(
-        self,
-        interval_seconds: int | None,
-        *,
-        time_budget: float | None = None,
-    ) -> float:
-        """Return default Watchdog audit cadence in seconds (`<= time_budget / 3` when bounded)."""
-        base_interval = float(interval_seconds if interval_seconds is not None else 1800)
-        if time_budget is not None:
-            return min(base_interval, max(300.0, time_budget / 3.0))
-        return base_interval
-
-    def effective_watchdog_interval_seconds(
-        self,
-        interval_seconds: int | None,
-        *,
-        time_budget: float | None = None,
-    ) -> float:
-        """Return effective Watchdog audit cadence in seconds (`<= time_budget / 3` when bounded)."""
-        return self.base_watchdog_interval_seconds(interval_seconds, time_budget=time_budget)
-
 
 class BaseCoordinatorAgent(BaseAgent):
     """Shared user-facing `Coordinator` entry agent for `TaskPoolWorkflow` subclasses."""

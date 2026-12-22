@@ -41,6 +41,10 @@ from forersi.utils.paths import (
     write_private_text,
 )
 from forersi.workflow_runtimes.run_state import WorkflowState
+from forersi.workflow_runtimes.session_location import (
+    read_session_workflow_record,
+    resolve_session_agent_working_directory,
+)
 from forersi.workflow_runtimes.shared_docs import SharedDocs, SharedVisibilityScope
 from forersi.workflow_runtimes.turn1_briefing import HandoffSection, should_rotate_conversation
 from forersi.workflow_runtimes.types import BASELINE_ID
@@ -120,7 +124,6 @@ class SharedCache:
     Directory namespaces (created lazily by their consumers):
         `<root>/repos/`              — shared base Git clones/mirrors backing candidate worktrees & external baselines
         `<root>/literature/`         — shared unpacked full-text papers (LaTeX/HTML/PDF) and primary specs
-        `<root>/build/`              — compiler, kernel, JIT, and package caches
         `<root>/envs/`               — reusable native virtual environments and toolchains
         `<root>/workflows/<name>/`   — isolated cross-session cache owned by workflow `<name>`
     """
@@ -136,11 +139,6 @@ class SharedCache:
     def literature_dir(self) -> Path:
         """Return `<cache-dir>/literature` for reusable unpacked full-text papers and specs."""
         return self.root / "literature"
-
-    @property
-    def build_dir(self) -> Path:
-        """Return `<cache-dir>/build` for persistent compiler, JIT, and package caches."""
-        return self.root / "build"
 
     @property
     def envs_dir(self) -> Path:
@@ -209,6 +207,10 @@ class BaseWorkflow(ABC):
     supports_standby: ClassVar[bool] = False
     supports_progress_charts: ClassVar[bool] = False
     uses_resident_coordinator: ClassVar[bool] = False
+    # Only workflows that operate directly on the launch repository checkout (such as
+    # `ForersiMaintainWorkflow`) bind `agent_working_directory` to that checkout root; all other
+    # workflows isolate CLI agents under `<user_state_dir>/session-cwds/<session_uuid>/`.
+    binds_launch_repository_cwd: ClassVar[bool] = False
     PORTABLE_SNAPSHOT_MIN_INTERVAL_SECONDS: ClassVar[float] = 180.0
     COORDINATOR_ROTATE_REQUEST_NAME: ClassVar[str] = "coordinator_rotate.request"
 
@@ -226,6 +228,16 @@ class BaseWorkflow(ABC):
         self.runtime_directory = self.session_directory / WorkflowConfig.RUNTIME_DIR_NAME
         self.workflow_runtime_directory = (
             self.runtime_directory / WorkflowConfig.WORKFLOW_RUNTIME_DIR_NAME
+        )
+        (
+            self.session_uuid,
+            self.agent_working_directory,
+            self.context_scope_root,
+        ) = resolve_session_agent_working_directory(
+            self.session_directory,
+            binds_launch_repository_cwd=self.binds_launch_repository_cwd,
+            launch_working_directory=Path.cwd().resolve(),
+            record=read_session_workflow_record(self.session_directory),
         )
         self.cache_directory = (
             cache_directory.resolve()
