@@ -191,6 +191,7 @@ def write_task_report(
                 baseline_name=baseline_name,
                 reference_landmarks=read_reference_landmarks(directory),
                 cache_directory=assets_directory,
+                session_directory=directory,
             )
             if staging is not None and groups
             else []
@@ -410,6 +411,7 @@ def render_comparisons(
     baseline_name: str = "",
     reference_landmarks: Sequence[ReferenceLandmark] = (),
     cache_directory: Path | None = None,
+    session_directory: Path | None = None,
 ) -> list[dict[str, object]]:
     """Generate milestone and search PNG/SVG charts and template context dicts into `staging`.
 
@@ -426,6 +428,7 @@ def render_comparisons(
         usage=usage,
         baseline_name=baseline_name,
         include_stage_history=True,
+        session_directory=session_directory,
     )
     if total_explorations > base_meta.total_explorations:
         base_meta = replace(base_meta, total_explorations=total_explorations)

@@ -295,6 +295,20 @@ class InnerSessionPaneRegistry:
                 model_badge,
                 transcript_path,
             ) in roster:
+                is_live_coordinator = (
+                    inner_session.live
+                    and workgroup_name == "global"
+                    and agent_name == "coordinator"
+                )
+                has_transcript = (workgroup_name, agent_name) in saved_pairs or (
+                    bool(transcript_path) and not is_ssh_mirror and Path(transcript_path).is_file()
+                )
+                if (
+                    not has_transcript
+                    and not is_live_coordinator
+                    and not (inner_session.live and member_state == "running")
+                ):
+                    continue
                 pane_key = (
                     f"forersi.inner.{inner_session.name}."
                     f"{member_pane_key(workgroup_name, agent_name)}"
@@ -303,11 +317,6 @@ class InnerSessionPaneRegistry:
                 existing_pane = panes_by_key.get(pane_key)
                 existing_pane_id = existing_pane[0] if existing_pane is not None else ""
                 existing_dormant = existing_pane[2] if existing_pane is not None else True
-                is_live_coordinator = (
-                    inner_session.live
-                    and workgroup_name == "global"
-                    and agent_name == "coordinator"
-                )
                 attach_live_now = bool(
                     is_live_coordinator and existing_pane_id and existing_pane_id in viewed_pane_ids
                 )
@@ -402,7 +411,9 @@ class InnerSessionPaneRegistry:
                         error,
                     )
             for stale_key in set(mounted_state.pane_terminals) - active_pane_keys:
-                mounted_state.pane_terminals.pop(stale_key, None)
+                stale_tid = mounted_state.pane_terminals.pop(stale_key, "")
+                if stale_tid:
+                    await remove_server_pane(terminal_session, stale_key, stale_tid)
             if all_mounted:
                 mounted_state.session_signature = combined_signature
 

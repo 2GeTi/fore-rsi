@@ -1159,6 +1159,7 @@ class ExperimenterAgent(BaseAgent):
     """Execution-host environment and isolated benchmark measurement owner."""
 
     role_name = "Experimenter"
+    activity_kind = "measuring"
 
     def __init__(
         self,

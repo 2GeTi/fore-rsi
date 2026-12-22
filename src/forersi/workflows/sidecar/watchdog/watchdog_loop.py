@@ -300,6 +300,7 @@ class AuditorAgent(BaseAgent):
     """Zero-idle-token Priority-0 work-logic supervisor (`Watchdog`)."""
 
     role_name = "Watchdog"
+    activity_kind = "oversight"
     audit_tools = ExpectedToolCalls(
         step="watchdog_review",
         tools=frozenset({"submit_watchdog_audit"}),
@@ -449,6 +450,7 @@ class AuditorAgent(BaseAgent):
             )
 
         self.pending_decision = decision
+        self.turn_recorded_intervention = decision.action != "observe"
         return {"recorded": True, "action": decision.action}
 
 

@@ -30,6 +30,8 @@ DYNAMIC_LAYER_GIDS: tuple[str, ...] = (
     "forersi-nodes-major",
     "forersi-peak-halo",
     "forersi-peak-node",
+    "forersi-activity-leases",
+    "forersi-activity-bars",
 )
 
 SVG_VIEWBOX_RE = re.compile(r'viewBox="0\s+0\s+([0-9.]+)\s+([0-9.]+)"')

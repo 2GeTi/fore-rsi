@@ -33,6 +33,7 @@ from pathlib import Path
 from typing import Any
 
 __all__ = [
+    "INNER_MIRROR_PREFIX",
     "REMOTE_PROTOCOL_PREFIX",
     "resolve_workflow_record_python",
     "run_remote_stdio_responder",
@@ -58,7 +59,9 @@ if os.name == "nt":
     WINDOWS_KERNEL32.CloseHandle.restype = wintypes.BOOL
 
 REMOTE_PROTOCOL_PREFIX = "FORERSI_SYNC:"
+INNER_MIRROR_PREFIX = "@inner/"
 TRANSCRIPT_TAIL_BYTE_CAP = 524_288
+APPEND_STREAM_CHUNK_BYTES = 524_288
 MAX_SYNCED_FILE_BYTES = 2_097_152
 MAX_DELTA_FRAME_ENCODED_BYTES = 1_048_576
 HEARTBEAT_INTERVAL_SECONDS = 15.0
@@ -256,11 +259,12 @@ def run_remote_stdio_responder(encoded_argument: str | None = None) -> None:
     threading.Thread(target=read_stdin_lines, daemon=True).start()
 
     known_signatures: dict[str, tuple[int, ...]] = {}
+    streamed_offsets: dict[str, tuple[int, int, int]] = {}
     codex_rollout_cache: dict[str, tuple[Path | None, float]] = {}
-    initial_updates, initial_removed = collect_session_delta(
-        session_directory, known_signatures, codex_rollout_cache
+    initial_updates, initial_appends, initial_removed = collect_session_delta(
+        session_directory, known_signatures, streamed_offsets, codex_rollout_cache
     )
-    emit_delta_frames(initial_updates, initial_removed, initial=True)
+    emit_delta_frames(initial_updates, initial_appends, initial_removed, initial=True)
     last_heartbeat_at = time.monotonic()
 
     while True:
@@ -290,11 +294,11 @@ def run_remote_stdio_responder(encoded_argument: str | None = None) -> None:
                 ack_frame["error"] = command_error
             emit_protocol_frame(ack_frame)
 
-        updates, removed = collect_session_delta(
-            session_directory, known_signatures, codex_rollout_cache
+        updates, appends, removed = collect_session_delta(
+            session_directory, known_signatures, streamed_offsets, codex_rollout_cache
         )
-        if updates or removed:
-            emit_delta_frames(updates, removed, initial=False)
+        if updates or appends or removed:
+            emit_delta_frames(updates, appends, removed, initial=False)
             last_heartbeat_at = time.monotonic()
         elif time.monotonic() - last_heartbeat_at >= HEARTBEAT_INTERVAL_SECONDS:
             emit_protocol_frame({"type": "keepalive"})
@@ -352,13 +356,14 @@ def resolve_workflow_record_python(
 
 def emit_delta_frames(
     updates: Mapping[str, str],
+    appends: Sequence[tuple[str, str]],
     removed: Sequence[str],
     *,
     initial: bool,
 ) -> None:
-    """Split `updates` and `removed` into bounded `delta` frames tagged with `batch_complete`."""
+    """Split `updates`, `appends`, and `removed` into bounded `delta` frames tagged with `batch_complete`."""
     removed_list = list(removed)
-    if not updates:
+    if not updates and not appends:
         emit_protocol_frame(
             {
                 "type": "delta",
@@ -370,31 +375,43 @@ def emit_delta_frames(
         )
         return
 
-    update_batches: list[dict[str, str]] = []
-    current_batch: dict[str, str] = {}
+    packed_batches: list[tuple[dict[str, str], list[list[str]]]] = []
+    current_updates: dict[str, str] = {}
+    current_appends: list[list[str]] = []
     current_encoded_bytes = 0
-    for relative_posix, encoded_blob in updates.items():
-        entry_bytes = len(relative_posix) + len(encoded_blob) + 8
-        if current_batch and current_encoded_bytes + entry_bytes > MAX_DELTA_FRAME_ENCODED_BYTES:
-            update_batches.append(current_batch)
-            current_batch = {}
+    all_entries: list[tuple[bool, str, str]] = [
+        *((False, k, v) for k, v in updates.items()),
+        *((True, k, v) for k, v in appends),
+    ]
+    for is_append, relative_posix, encoded_blob in all_entries:
+        entry_bytes = len(relative_posix) + len(encoded_blob) + 12
+        if (
+            current_updates or current_appends
+        ) and current_encoded_bytes + entry_bytes > MAX_DELTA_FRAME_ENCODED_BYTES:
+            packed_batches.append((current_updates, current_appends))
+            current_updates = {}
+            current_appends = []
             current_encoded_bytes = 0
-        current_batch[relative_posix] = encoded_blob
+        if is_append:
+            current_appends.append([relative_posix, encoded_blob])
+        else:
+            current_updates[relative_posix] = encoded_blob
         current_encoded_bytes += entry_bytes
-    if current_batch:
-        update_batches.append(current_batch)
+    if current_updates or current_appends:
+        packed_batches.append((current_updates, current_appends))
 
-    total_batches = len(update_batches)
-    for batch_index, batch_updates in enumerate(update_batches):
-        emit_protocol_frame(
-            {
-                "type": "delta",
-                "initial": initial,
-                "batch_complete": batch_index == total_batches - 1,
-                "updates": batch_updates,
-                "removed": removed_list if batch_index == 0 else [],
-            }
-        )
+    total_batches = len(packed_batches)
+    for batch_index, (batch_updates, batch_appends) in enumerate(packed_batches):
+        frame: dict[str, object] = {
+            "type": "delta",
+            "initial": initial,
+            "batch_complete": batch_index == total_batches - 1,
+            "updates": batch_updates,
+            "removed": removed_list if batch_index == 0 else [],
+        }
+        if batch_appends:
+            frame["appends"] = batch_appends
+        emit_protocol_frame(frame)
 
 
 def drain_pending_commands(
@@ -419,64 +436,85 @@ def drain_pending_commands(
 def collect_session_delta(
     session_directory: Path,
     known_signatures: dict[str, tuple[int, ...]],
+    streamed_offsets: dict[str, tuple[int, int, int]],
     codex_rollout_cache: dict[str, tuple[Path | None, float]],
-) -> tuple[dict[str, str], list[str]]:
-    """Scan `session_directory` and external Codex rollouts, returning compressed delta updates."""
+) -> tuple[dict[str, str], list[tuple[str, str]], list[str]]:
+    """Scan `session_directory`, managed inner sessions, and Codex rollouts into compressed deltas."""
     updates: dict[str, str] = {}
+    appends: list[tuple[str, str]] = []
     current_paths: set[str] = set()
+    managed_inners = discover_remote_managed_inner_directories(session_directory)
+    scan_targets: list[tuple[Path, str]] = [
+        (session_directory, ""),
+        *((inner_dir, f"{INNER_MIRROR_PREFIX}{inner_name}/") for inner_name, inner_dir in managed_inners),
+    ]
     rollout_files, history_payloads = collect_codex_virtual_entries(
-        session_directory, codex_rollout_cache
+        scan_targets, codex_rollout_cache
     )
 
-    for walk_root, directory_names, file_names in os.walk(session_directory):
-        walk_path = Path(walk_root)
-        relative_root = walk_path.relative_to(session_directory)
-        if walk_path.name == "workflow_archive":
-            directory_names[:] = []
-        elif walk_path.name == ".system_generated":
-            directory_names[:] = ["logs"] if "logs" in directory_names else []
-        elif relative_root.parts[-2:] == (".system_generated", "logs"):
-            directory_names[:] = []
-        else:
-            directory_names[:] = [
-                name for name in sorted(directory_names) if is_syncable_directory_name(name)
-            ]
-        for file_name in sorted(file_names):
-            relative_path = (relative_root / file_name) if relative_root.parts else Path(file_name)
-            if not should_sync_relative_path(relative_path.parts):
-                continue
-            relative_posix = relative_path.as_posix()
-            if relative_posix in rollout_files:
-                continue
-            full_path = Path(walk_root) / file_name
-            try:
-                file_stat = full_path.stat()
-            except OSError:
-                continue
-            signature = build_file_signature(full_path, relative_path.parts, file_stat)
-            current_paths.add(relative_posix)
-            if known_signatures.get(relative_posix) == signature:
-                continue
-            pre_wal_signature = (
-                read_sqlite_wal_signature(full_path) if file_name == "lineage.sqlite3" else ()
-            )
-            payload_bytes = read_syncable_file_bytes(
-                full_path, relative_path.parts, file_stat.st_size
-            )
-            if payload_bytes is None:
-                continue
-            if (
-                file_name == "lineage.sqlite3"
-                and read_sqlite_wal_signature(full_path) == pre_wal_signature
-            ):
-                with suppress(OSError):
-                    signature = build_file_signature(
-                        full_path, relative_path.parts, full_path.stat()
+    for root_dir, virtual_prefix in scan_targets:
+        for walk_root, directory_names, file_names in os.walk(root_dir):
+            walk_path = Path(walk_root)
+            relative_root = walk_path.relative_to(root_dir)
+            if walk_path.name == "workflow_archive":
+                directory_names[:] = []
+            elif walk_path.name == ".system_generated":
+                directory_names[:] = ["logs"] if "logs" in directory_names else []
+            elif relative_root.parts[-2:] == (".system_generated", "logs"):
+                directory_names[:] = []
+            else:
+                directory_names[:] = [
+                    name for name in sorted(directory_names) if is_syncable_directory_name(name)
+                ]
+            for file_name in sorted(file_names):
+                relative_path = (
+                    (relative_root / file_name) if relative_root.parts else Path(file_name)
+                )
+                if not should_sync_relative_path(relative_path.parts):
+                    continue
+                local_posix = relative_path.as_posix()
+                relative_posix = f"{virtual_prefix}{local_posix}"
+                if relative_posix in rollout_files:
+                    continue
+                full_path = walk_path / file_name
+                try:
+                    file_stat = full_path.stat()
+                except OSError:
+                    continue
+                signature = build_file_signature(full_path, relative_path.parts, file_stat)
+                current_paths.add(relative_posix)
+                if known_signatures.get(relative_posix) == signature:
+                    continue
+                if is_append_stream_path(relative_path.parts):
+                    streamed = read_append_stream_chunks(
+                        full_path, relative_posix, file_stat.st_size, streamed_offsets
                     )
-            known_signatures[relative_posix] = signature
-            updates[relative_posix] = base64.b64encode(
-                zlib.compress(payload_bytes, level=3)
-            ).decode("ascii")
+                    if streamed is None:
+                        continue
+                    base_blob, extra_chunks = streamed
+                    if base_blob is not None:
+                        updates[relative_posix] = base_blob
+                    appends.extend(extra_chunks)
+                    known_signatures[relative_posix] = signature
+                    continue
+                pre_wal_signature = (
+                    read_sqlite_wal_signature(full_path) if file_name == "lineage.sqlite3" else ()
+                )
+                payload_bytes = read_syncable_file_bytes(
+                    full_path, relative_path.parts, file_stat.st_size
+                )
+                if payload_bytes is None:
+                    continue
+                if (
+                    file_name == "lineage.sqlite3"
+                    and read_sqlite_wal_signature(full_path) == pre_wal_signature
+                ):
+                    with suppress(OSError):
+                        signature = build_file_signature(
+                            full_path, relative_path.parts, full_path.stat()
+                        )
+                known_signatures[relative_posix] = signature
+                updates[relative_posix] = encode_compressed_blob(payload_bytes)
 
     for virtual_history_posix, history_bytes in history_payloads.items():
         history_signature = (len(history_bytes), zlib.crc32(history_bytes))
@@ -484,9 +522,7 @@ def collect_session_delta(
         if known_signatures.get(virtual_history_posix) == history_signature:
             continue
         known_signatures[virtual_history_posix] = history_signature
-        updates[virtual_history_posix] = base64.b64encode(
-            zlib.compress(history_bytes, level=3)
-        ).decode("ascii")
+        updates[virtual_history_posix] = encode_compressed_blob(history_bytes)
 
     for virtual_posix, rollout_path in rollout_files.items():
         try:
@@ -502,28 +538,150 @@ def collect_session_delta(
         if rollout_bytes is None:
             continue
         known_signatures[virtual_posix] = rollout_signature
-        updates[virtual_posix] = base64.b64encode(zlib.compress(rollout_bytes, level=3)).decode(
-            "ascii"
-        )
+        updates[virtual_posix] = encode_compressed_blob(rollout_bytes)
 
     removed_paths = sorted(set(known_signatures) - current_paths)
     for removed_key in removed_paths:
         known_signatures.pop(removed_key, None)
-    return updates, removed_paths
+        streamed_offsets.pop(removed_key, None)
+    return updates, appends, removed_paths
+
+
+def encode_compressed_blob(raw_bytes: bytes) -> str:
+    """Compress `raw_bytes` with zlib level 3 and return an ASCII Base64 string."""
+    return base64.b64encode(zlib.compress(raw_bytes, level=3)).decode("ascii")
+
+
+def is_append_stream_path(relative_parts: Sequence[str]) -> bool:
+    """Return `True` for append-only `runtime/activity.jsonl` ledgers across root and sidecars."""
+    return (
+        len(relative_parts) >= 2
+        and relative_parts[-1] == "activity.jsonl"
+        and relative_parts[-2] == "runtime"
+    )
+
+
+def read_append_stream_chunks(
+    full_path: Path,
+    relative_posix: str,
+    file_size: int,
+    streamed_offsets: dict[str, tuple[int, int, int]],
+) -> tuple[str | None, list[tuple[str, str]]] | None:
+    """Read incremental or chunked-initial compressed slices for an append-only ledger."""
+    try:
+        with full_path.open("rb") as handle:
+            head_bytes = handle.read(min(256, max(0, file_size)))
+            head_crc = zlib.crc32(head_bytes)
+            head_len = len(head_bytes)
+            prev = streamed_offsets.get(relative_posix)
+            can_append = False
+            if prev is not None:
+                prev_offset, prev_crc, prev_hlen = prev
+                can_append = file_size >= prev_offset and (
+                    prev_hlen == 0
+                    or (head_len >= prev_hlen and zlib.crc32(head_bytes[:prev_hlen]) == prev_crc)
+                )
+            if can_append and prev is not None:
+                prev_offset, prev_crc, prev_hlen = prev
+                if file_size == prev_offset:
+                    return (None, [])
+                handle.seek(prev_offset)
+                extra_chunks: list[tuple[str, str]] = []
+                added = 0
+                while added < file_size - prev_offset:
+                    chunk = handle.read(
+                        min(APPEND_STREAM_CHUNK_BYTES, file_size - prev_offset - added)
+                    )
+                    if not chunk:
+                        break
+                    extra_chunks.append((relative_posix, encode_compressed_blob(chunk)))
+                    added += len(chunk)
+                eff_crc = head_crc if prev_hlen == 0 else prev_crc
+                eff_hlen = head_len if prev_hlen == 0 else prev_hlen
+                streamed_offsets[relative_posix] = (prev_offset + added, eff_crc, eff_hlen)
+                return (None, extra_chunks)
+
+            handle.seek(0)
+            first_chunk = handle.read(APPEND_STREAM_CHUNK_BYTES)
+            base_blob = encode_compressed_blob(first_chunk)
+            total_read = len(first_chunk)
+            extra_chunks = []
+            while True:
+                chunk = handle.read(APPEND_STREAM_CHUNK_BYTES)
+                if not chunk:
+                    break
+                extra_chunks.append((relative_posix, encode_compressed_blob(chunk)))
+                total_read += len(chunk)
+            streamed_offsets[relative_posix] = (total_read, head_crc, head_len)
+            return (base_blob, extra_chunks)
+    except OSError:
+        return None
+
+
+def discover_remote_managed_inner_directories(session_directory: Path) -> list[tuple[str, Path]]:
+    """Return up to 2 recent managed inner `(session_name, directory)` pairs for outer RSI sessions."""
+    ckpt = read_json_dictionary(session_directory / "runtime" / "workflow" / "checkpoint.json")
+    if not ckpt:
+        return []
+    refs: list[str] = []
+    raw_managed = ckpt.get("managed_inner_sessions")
+    if isinstance(raw_managed, list):
+        for item in raw_managed:
+            if isinstance(item, str) and item.strip():
+                refs.append(item.strip())
+    active_ref = ckpt.get("active_inner_session")
+    if isinstance(active_ref, str) and active_ref.strip() and active_ref.strip() not in refs:
+        refs.append(active_ref.strip())
+    if not refs:
+        return []
+
+    output_root = session_directory.parent
+    sub_root = session_directory / "subworkflows"
+    found: list[tuple[str, Path]] = []
+    seen_dirs: set[Path] = set()
+    seen_names: set[str] = set()
+    for raw_ref in refs:
+        leaf = raw_ref.replace("\\", "/").rstrip("/").rsplit("/", 1)[-1]
+        cand = Path(raw_ref).expanduser()
+        candidates = (cand, output_root / leaf) if cand.is_absolute() else (output_root / leaf,)
+        for cpath in candidates:
+            with suppress(OSError):
+                resolved = cpath.resolve()
+                if (
+                    resolved != session_directory.resolve()
+                    and not remote_path_is_inside(resolved, sub_root)
+                    and resolved not in seen_dirs
+                    and resolved.name
+                    and resolved.name not in seen_names
+                    and resolved.is_dir()
+                    and (
+                        (resolved / "runtime" / "workflow.json").is_file()
+                        or (resolved / "explorations" / "lineage.sqlite3").is_file()
+                    )
+                ):
+                    seen_dirs.add(resolved)
+                    seen_names.add(resolved.name)
+                    found.append((resolved.name, resolved))
+                    break
+    return found[-2:]
 
 
 def collect_codex_virtual_entries(
-    session_directory: Path,
+    scan_targets: Sequence[tuple[Path, str]],
     codex_rollout_cache: dict[str, tuple[Path | None, float]],
 ) -> tuple[dict[str, Path], dict[str, bytes]]:
     """Collect external Codex rollout JSONL paths and `.history-ids`/`.subagent-ids` virtual blobs."""
-    workflow_roots: list[Path] = [session_directory]
-    subworkflows_directory = session_directory / "subworkflows"
-    if subworkflows_directory.is_dir():
-        with suppress(OSError):
-            for child_directory in sorted(subworkflows_directory.iterdir()):
-                if child_directory.is_dir():
-                    workflow_roots.append(child_directory)
+    workflow_roots: list[tuple[Path, str]] = []
+    for base_root, virtual_prefix in scan_targets:
+        workflow_roots.append((base_root, virtual_prefix))
+        subworkflows_directory = base_root / "subworkflows"
+        if subworkflows_directory.is_dir():
+            with suppress(OSError):
+                for child_directory in sorted(subworkflows_directory.iterdir()):
+                    if child_directory.is_dir():
+                        workflow_roots.append(
+                            (child_directory, f"{virtual_prefix}subworkflows/{child_directory.name}/")
+                        )
 
     (
         owned_homes,
@@ -536,7 +694,7 @@ def collect_codex_virtual_entries(
     rollout_entries: dict[str, Path] = {}
     history_entries: dict[str, bytes] = {}
 
-    for workflow_root in workflow_roots:
+    for workflow_root, root_prefix in workflow_roots:
         codex_directory = workflow_root / "runtime" / "harnesses" / "codex"
         workflow_keys = {str(workflow_root), str(workflow_root.resolve())}
         owns_native_storage = not is_remote_relocated_session_directory(
@@ -605,11 +763,7 @@ def collect_codex_virtual_entries(
         ):
             continue
 
-        relative_codex_posix = (
-            (workflow_root.relative_to(session_directory) / "runtime" / "harnesses" / "codex")
-            if workflow_root != session_directory
-            else Path("runtime/harnesses/codex")
-        ).as_posix()
+        relative_codex_posix = f"{root_prefix}runtime/harnesses/codex"
 
         for suffix, target_threads in (
             (".history-ids", matched_member_threads),
@@ -1026,12 +1180,27 @@ def handle_remote_control_command(
 def resolve_target_workflow_directory(
     session_directory: Path, raw_subworkflow: object
 ) -> Path | None:
-    """Resolve root `session_directory` or a validated `subworkflows/<name>` child directory."""
+    """Resolve root `session_directory`, `subworkflows/<name>`, or `@inner/<name>[/subworkflows/<child>]`."""
     if raw_subworkflow is None or raw_subworkflow == "":
         return session_directory
     if not isinstance(raw_subworkflow, str):
         return None
-    subworkflow_name = raw_subworkflow.strip()
+    scope = raw_subworkflow.strip().strip("/")
+    if not scope:
+        return session_directory
+    base_dir = session_directory
+    if scope.startswith(INNER_MIRROR_PREFIX):
+        rest = scope[len(INNER_MIRROR_PREFIX) :]
+        inner_name, _, tail = rest.partition("/")
+        managed_map = dict(discover_remote_managed_inner_directories(session_directory))
+        inner_dir = managed_map.get(inner_name)
+        if inner_dir is None:
+            return None
+        if not tail:
+            return inner_dir
+        base_dir = inner_dir
+        scope = tail.removeprefix("subworkflows/")
+    subworkflow_name = scope.removeprefix("subworkflows/")
     if (
         not subworkflow_name
         or subworkflow_name in (".", "..")
@@ -1039,8 +1208,8 @@ def resolve_target_workflow_directory(
         or "\\" in subworkflow_name
     ):
         return None
-    candidate = (session_directory / "subworkflows" / subworkflow_name).resolve()
-    subworkflows_root = (session_directory / "subworkflows").resolve()
+    candidate = (base_dir / "subworkflows" / subworkflow_name).resolve()
+    subworkflows_root = (base_dir / "subworkflows").resolve()
     if candidate.parent != subworkflows_root or not candidate.is_dir():
         return None
     return candidate

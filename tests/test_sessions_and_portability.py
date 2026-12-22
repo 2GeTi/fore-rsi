@@ -20,6 +20,7 @@ import pytest
 
 from forersi import BaseWorkflow, WorkflowConfig, WorkflowState
 from forersi.config import user_state_dir
+from forersi.reporting.activity_lanes import extract_session_activity_timeline
 from forersi.sessions.manager import (
     bind_session_storage,
     read_session_bindings,
@@ -27,6 +28,7 @@ from forersi.sessions.manager import (
 )
 from forersi.sessions.remote_mirror import (
     RemoteSessionMirror,
+    local_mirror_identity,
     read_next_protocol_frame,
 )
 from forersi.utils.paths import write_private_text
@@ -242,6 +244,40 @@ async def test_remote_session_mirror_batch_atomic_deltas_and_control_forwarding(
         json.dumps(
             {
                 "session_name": "remote-exp",
+                "workflow_name": "rsi-default",
+                "state": "running",
+                "pid": os.getpid(),
+                "standby_pid": os.getpid(),
+            }
+        )
+        + "\n",
+    )
+    write_private_text(
+        remote_runtime / "task" / "elapsed.json",
+        '{"elapsed_seconds": 300.0}\n',
+    )
+    write_private_text(
+        remote_runtime / "activity.jsonl",
+        '{"workgroup":"supervisor","agent":"supervisor","role":"Supervisor","kind":"supervising","step":"diagnose","node_ids":["1"],"start_seconds":10.0,"end_seconds":90.0}\n',
+    )
+    write_private_text(
+        remote_runtime / "workflow" / "checkpoint.json",
+        json.dumps(
+            {
+                "managed_inner_sessions": ["remote-exp-inner-r1"],
+                "active_inner_session": "remote-exp-inner-r1",
+            }
+        )
+        + "\n",
+    )
+    inner_remote = remote_outputs / "remote-exp-inner-r1"
+    inner_runtime = inner_remote / "runtime"
+    inner_runtime.mkdir(mode=0o700, parents=True, exist_ok=True)
+    write_private_text(
+        inner_runtime / "workflow.json",
+        json.dumps(
+            {
+                "session_name": "remote-exp-inner-r1",
                 "workflow_name": "task-default",
                 "state": "running",
                 "pid": os.getpid(),
@@ -250,6 +286,21 @@ async def test_remote_session_mirror_batch_atomic_deltas_and_control_forwarding(
         )
         + "\n",
     )
+    write_private_text(
+        inner_runtime / "harnesses" / "pi" / "member-explorers__explorer-1.jsonl",
+        '{"type":"message","role":"assistant","text":"inner transcript synced"}\n',
+    )
+    write_private_text(
+        inner_runtime / "task" / "elapsed.json",
+        '{"elapsed_seconds": 280.0}\n',
+    )
+    large_activity_line = (
+        '{"workgroup":"explorer","agent":"explorer-1","role":"Explorer","kind":"working",'
+        '"step":"implement","node_ids":["1"],"start_seconds":20.0,"end_seconds":260.0}\n'
+    )
+    initial_inner_activity = large_activity_line * 15000
+    assert len(initial_inner_activity.encode("utf-8")) > 2_200_000
+    write_private_text(inner_runtime / "activity.jsonl", initial_inner_activity)
 
     ssh_shim = isolated_forersi_sandbox.root / "local_ssh_transport.py"
     write_private_text(
@@ -265,6 +316,11 @@ async def test_remote_session_mirror_batch_atomic_deltas_and_control_forwarding(
     mirror.mirror_directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     write_private_text(mirror.mirror_directory / "runtime" / ".client-light", "1\n")
     write_private_text(mirror.mirror_directory / "stale.txt", "remove-on-initial\n")
+    inner_local_pre, inner_output_pre = local_mirror_identity("gpu-host", "remote-exp-inner-r1")
+    inner_pre_dir = inner_output_pre / inner_local_pre
+    inner_pre_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    write_private_text(inner_pre_dir / "runtime" / ".client-light", "0\n")
+    write_private_text(inner_pre_dir / "stale_inner.txt", "remove-inner-on-initial\n")
 
     with scoped_ssh_transport(ssh_shim):
         is_live = await asyncio.wait_for(mirror.start(resume_remote=False), timeout=15.0)
@@ -336,6 +392,64 @@ async def test_remote_session_mirror_batch_atomic_deltas_and_control_forwarding(
             assert (mirror.mirror_directory / "frontier_brief.md").read_text(
                 encoding="utf-8"
             ) == "# Live Frontier\n"
+
+            # Verify `@inner/` sibling mirror, `harnesses/` sync, stale purge, controls, and `> 2 MB` append streaming.
+            inner_local, inner_output_dir = local_mirror_identity("gpu-host", "remote-exp-inner-r1")
+            inner_mirror_dir = inner_output_dir / inner_local
+            assert not (inner_mirror_dir / "stale_inner.txt").exists()
+            assert (inner_mirror_dir / "runtime" / ".client-light").is_file()
+            assert (
+                inner_mirror_dir
+                / "runtime"
+                / "harnesses"
+                / "pi"
+                / "member-explorers__explorer-1.jsonl"
+            ).is_file()
+            mirrored_inner_activity = inner_mirror_dir / "runtime" / "activity.jsonl"
+            assert mirrored_inner_activity.is_file()
+            assert mirrored_inner_activity.stat().st_size == len(
+                initial_inner_activity.encode("utf-8")
+            )
+            write_private_text(
+                inner_mirror_dir / "runtime" / "task" / "revision_2.json",
+                '{"revision_number": 2}\n',
+            )
+            write_private_text(WorkflowRunner.stop_request_path(inner_mirror_dir), "pause\n")
+            await mirror.forward_local_controls()
+            inner_acks: list[str] = []
+            while len(inner_acks) < 2:
+                frame = await read_next_protocol_frame(
+                    mirror.process,
+                    ssh_target="gpu-host",
+                    timeout_seconds=10.0,
+                )
+                if frame.get("type") == "ack":
+                    assert frame.get("error") is None
+                    inner_acks.append(str(frame.get("cmd")))
+                elif frame.get("type") == "delta":
+                    mirror.apply_delta_frame(frame, initial=False)
+            assert inner_acks == ["push_task_revision", "stop_request"]
+            assert (inner_runtime / "task" / "revision_2.json").read_text(
+                encoding="utf-8"
+            ) == '{"revision_number": 2}\n'
+            assert (inner_runtime / ".stop-request").read_text(encoding="utf-8") == "pause\n"
+            tail_record = (
+                '{"workgroup":"checker","agent":"checker","role":"Checker","kind":"reviewing",'
+                '"step":"verify","node_ids":["1"],"start_seconds":260.0,"end_seconds":280.0}\n'
+            )
+            with (inner_runtime / "activity.jsonl").open("a", encoding="utf-8") as stream:
+                stream.write(tail_record)
+            while tail_record not in mirrored_inner_activity.read_text(encoding="utf-8")[-512:]:
+                frame = await read_next_protocol_frame(
+                    mirror.process,
+                    ssh_target="gpu-host",
+                    timeout_seconds=10.0,
+                )
+                if frame.get("type") == "delta":
+                    mirror.apply_delta_frame(frame, initial=False)
+            mirrored_tl = extract_session_activity_timeline(mirror.mirror_directory, is_zh=False)
+            assert mirrored_tl.is_two_layer is True
+            assert {ln.kind for ln in mirrored_tl.lanes} >= {"supervising", "working", "reviewing"}
         finally:
             await mirror.close()
 

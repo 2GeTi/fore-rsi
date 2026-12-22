@@ -259,6 +259,7 @@ class CheckerAgent(BaseAgent):
 
     role_name = "Checker"
     mounts_session_skills = False
+    activity_kind = "reviewing"
     reference_tools = ExpectedToolCalls(
         step="check_reference_adoption",
         tools=frozenset({"submit_reference_check"}),
@@ -292,6 +293,10 @@ class CheckerAgent(BaseAgent):
         ]
         super().__init__(agent_name, workgroup, agent_config, workflow=workflow, tools=tools)
         self.refresh_system_prompt()
+
+    def active_usage_node_ids(self) -> tuple[str, ...]:
+        """Expose candidate exploration ID(s) under blind review in the active turn."""
+        return tuple(self.expected_candidate_specs)
 
     def build_publication_verification_prompt(
         self,

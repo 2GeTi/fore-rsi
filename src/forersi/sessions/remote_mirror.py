@@ -24,6 +24,7 @@ import subprocess
 import tempfile
 import time
 import zlib
+from collections import defaultdict
 from collections.abc import Mapping
 from contextlib import closing, suppress
 from pathlib import Path
@@ -40,7 +41,7 @@ from forersi.agent_runtimes.saved_transcript import (
 )
 from forersi.config import WorkflowConfig, read_ui_language, ui_language_path, user_state_dir
 from forersi.sessions.manager import unbind_session_storage
-from forersi.sessions.remote_responder import REMOTE_PROTOCOL_PREFIX
+from forersi.sessions.remote_responder import INNER_MIRROR_PREFIX, REMOTE_PROTOCOL_PREFIX
 from forersi.utils.paths import remove_directory_tree, replace_path, write_private_bytes
 from forersi.utils.process import read_stream_line
 from forersi.utils.terminal import (
@@ -50,6 +51,10 @@ from forersi.utils.terminal import (
 )
 from forersi.workflow_runtimes.quota_recovery import quota_auto_resume_preference
 from forersi.workflow_runtimes.run_state import WorkflowState
+from forersi.workflow_runtimes.session_location import (
+    discover_managed_inner_session_dirs,
+    session_logical_name,
+)
 from forersi.workflow_runtimes.session_portability import rebase_relocated_session_directory
 from forersi.workflow_runtimes.task_state import TASK_DIR_NAME
 from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
@@ -117,6 +122,7 @@ class RemoteSessionMirror:
         self.member_pane_signatures: dict[tuple[str, str], tuple[object, ...]] = {}
         self.pending_initial_paths: set[str] | None = None
         self.pending_batch_updates: dict[str, str] = {}
+        self.pending_batch_appends: list[tuple[str, str]] = []
         self.pending_batch_removed: set[str] = set()
         self.batch_in_progress = False
         self.pane_sync_task: asyncio.Task[None] | None = None
@@ -196,14 +202,47 @@ class RemoteSessionMirror:
         record = WorkflowRunner.read_workflow_session(self.mirror_directory)
         return record is not None and str(record.get("state")) == WorkflowState.RUNNING.value
 
+    def resolve_mirror_entry(self, relative_string: str) -> tuple[Path, str, str, str, Path] | None:
+        """Map `relative_string` (or `@inner/<name>/<rel>`) to `(root_dir, local_name, remote_name, rel, target)`."""
+        if relative_string.startswith(INNER_MIRROR_PREFIX):
+            rest = relative_string[len(INNER_MIRROR_PREFIX) :]
+            parts = rest.split("/", 1)
+            if len(parts) != 2 or not parts[0] or parts[0] in (".", ".."):
+                return None
+            inner_remote, inner_rel = parts
+            inner_local, _ = local_mirror_identity(self.ssh_target, inner_remote)
+            inner_root = (self.mirror_output_dir / inner_local).resolve()
+            if not inner_root.is_relative_to(self.mirror_output_dir.resolve()):
+                return None
+            target = resolve_safe_mirror_path(inner_root, inner_rel)
+            return (
+                (inner_root, inner_local, inner_remote, inner_rel, target)
+                if target is not None
+                else None
+            )
+        target = resolve_safe_mirror_path(self.mirror_directory, relative_string)
+        return (
+            (
+                self.mirror_directory,
+                self.local_session_name,
+                self.remote_session_name,
+                relative_string,
+                target,
+            )
+            if target is not None
+            else None
+        )
+
     def apply_delta_frame(self, frame: Mapping[str, object], *, initial: bool = False) -> set[str]:
         """Stage `delta` frames in memory and materialize + rebase atomically on `batch_complete=True`."""
         raw_updates = frame.get("updates")
+        raw_appends = frame.get("appends")
         raw_removed = frame.get("removed")
         batch_complete = bool(frame.get("batch_complete", True))
         if initial and self.pending_initial_paths is None:
             self.pending_initial_paths = set()
             self.pending_batch_updates.clear()
+            self.pending_batch_appends.clear()
             self.pending_batch_removed.clear()
 
         if isinstance(raw_removed, list):
@@ -211,6 +250,10 @@ class RemoteSessionMirror:
                 relative_string = str(entry)
                 self.pending_batch_removed.add(relative_string)
                 self.pending_batch_updates.pop(relative_string, None)
+                if self.pending_batch_appends:
+                    self.pending_batch_appends = [
+                        pair for pair in self.pending_batch_appends if pair[0] != relative_string
+                    ]
 
         if isinstance(raw_updates, Mapping):
             for relative_posix, encoded_blob in raw_updates.items():
@@ -220,6 +263,25 @@ class RemoteSessionMirror:
                 if isinstance(encoded_blob, str):
                     self.pending_batch_updates[relative_string] = encoded_blob
                     self.pending_batch_removed.discard(relative_string)
+                    if self.pending_batch_appends:
+                        self.pending_batch_appends = [
+                            pair
+                            for pair in self.pending_batch_appends
+                            if pair[0] != relative_string
+                        ]
+
+        if isinstance(raw_appends, list):
+            for pair in raw_appends:
+                if (
+                    isinstance(pair, list | tuple)
+                    and len(pair) == 2
+                    and isinstance(pair[0], str)
+                    and isinstance(pair[1], str)
+                ):
+                    if self.pending_initial_paths is not None:
+                        self.pending_initial_paths.add(pair[0])
+                    self.pending_batch_removed.discard(pair[0])
+                    self.pending_batch_appends.append((pair[0], pair[1]))
 
         if not batch_complete:
             self.batch_in_progress = True
@@ -228,8 +290,10 @@ class RemoteSessionMirror:
         self.batch_in_progress = False
         staged_removed = set(self.pending_batch_removed)
         staged_updates = dict(self.pending_batch_updates)
+        staged_appends = list(self.pending_batch_appends)
         self.pending_batch_removed.clear()
         self.pending_batch_updates.clear()
+        self.pending_batch_appends.clear()
         completed_initial = self.pending_initial_paths is not None
         initial_paths = self.pending_initial_paths
         self.pending_initial_paths = None
@@ -239,37 +303,76 @@ class RemoteSessionMirror:
             self.synced_preferences.clear()
 
         changed_paths: set[str] = set()
+        touched_roots: set[Path] = {self.mirror_directory} if completed_initial else set()
         for relative_string in staged_removed:
-            target = resolve_safe_mirror_path(self.mirror_directory, relative_string)
-            if target is not None and target.is_file():
+            resolved = self.resolve_mirror_entry(relative_string)
+            if resolved is not None and resolved[4].is_file():
                 with suppress(OSError):
-                    target.unlink(missing_ok=True)
+                    resolved[4].unlink(missing_ok=True)
                 changed_paths.add(relative_string)
 
         for relative_string, encoded_blob in staged_updates.items():
-            target = resolve_safe_mirror_path(self.mirror_directory, relative_string)
-            if target is None:
+            resolved = self.resolve_mirror_entry(relative_string)
+            if resolved is None:
                 continue
+            root_dir, local_name, remote_name, local_rel, target = resolved
+            root_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+            touched_roots.add(root_dir)
             raw_bytes = zlib.decompress(base64.b64decode(encoded_blob))
             if target.name == "lineage.sqlite3":
                 apply_sqlite_snapshot(target, raw_bytes)
-            elif is_mirrored_workflow_record_path(relative_string):
+            elif is_mirrored_workflow_record_path(local_rel):
                 raw_bytes = rewrite_mirrored_workflow_record(
                     raw_bytes,
-                    local_session_name=self.local_session_name,
+                    local_session_name=local_name,
                     ssh_target=self.ssh_target,
-                    remote_session_name=self.remote_session_name,
-                    is_root=(relative_string == "runtime/workflow.json"),
+                    remote_session_name=remote_name,
+                    is_root=(local_rel == "runtime/workflow.json"),
                 )
                 write_private_bytes(target, raw_bytes)
             else:
-                if is_mirrored_task_revision_path(relative_string):
+                if is_mirrored_task_revision_path(local_rel):
                     self.synced_revisions.add(relative_string)
                 write_private_bytes(target, raw_bytes)
             changed_paths.add(relative_string)
 
+        for relative_string, encoded_blob in staged_appends:
+            resolved = self.resolve_mirror_entry(relative_string)
+            if resolved is None:
+                continue
+            root_dir, _, _, _, target = resolved
+            raw_bytes = zlib.decompress(base64.b64decode(encoded_blob))
+            target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            with suppress(OSError), target.open("ab") as handle:
+                handle.write(raw_bytes)
+            touched_roots.add(root_dir)
+            changed_paths.add(relative_string)
+
         if completed_initial and initial_paths is not None:
-            purge_unlisted_mirror_files(self.mirror_directory, initial_paths)
+            outer_initial: set[str] = set()
+            inner_initial: dict[str, set[str]] = defaultdict(set)
+            for path_str in initial_paths:
+                if path_str.startswith(INNER_MIRROR_PREFIX):
+                    rest = path_str[len(INNER_MIRROR_PREFIX) :]
+                    inner_name, sep, inner_rel = rest.partition("/")
+                    if sep and inner_name and inner_rel:
+                        inner_initial[inner_name].add(inner_rel)
+                else:
+                    outer_initial.add(path_str)
+            purge_unlisted_mirror_files(self.mirror_directory, outer_initial)
+            known_inners = {
+                session_logical_name(d): d
+                for d in discover_managed_inner_session_dirs(self.mirror_directory)
+            }
+            for inner_name in set(inner_initial) | set(known_inners):
+                resolved_inner = self.resolve_mirror_entry(
+                    f"{INNER_MIRROR_PREFIX}{inner_name}/runtime/workflow.json"
+                )
+                inner_root = known_inners.get(inner_name) or (
+                    resolved_inner[0] if resolved_inner is not None else None
+                )
+                if inner_root is not None and inner_root.is_dir():
+                    purge_unlisted_mirror_files(inner_root, inner_initial.get(inner_name, set()))
 
         needs_rebase = completed_initial or any(
             path.endswith(
@@ -283,13 +386,15 @@ class RemoteSessionMirror:
             for path in changed_paths
         )
         if needs_rebase:
-            rebase_relocated_session_directory(
-                self.mirror_directory,
-                output_dir=self.mirror_output_dir,
-                force=True,
-            )
+            for root_dir in sorted(touched_roots):
+                if root_dir.is_dir():
+                    rebase_relocated_session_directory(
+                        root_dir,
+                        output_dir=self.mirror_output_dir,
+                        force=True,
+                    )
         for subworkflow_name, target_root in iter_mirror_workflow_roots(self.mirror_directory):
-            prefix = f"subworkflows/{subworkflow_name}/" if subworkflow_name else ""
+            prefix = workflow_scope_prefix(subworkflow_name)
             if (
                 completed_initial
                 or f"{prefix}runtime/workflow.json" in changed_paths
@@ -319,10 +424,11 @@ class RemoteSessionMirror:
             return
         workflow_roots = iter_mirror_workflow_roots(self.mirror_directory)
         for subworkflow_name, target_root in workflow_roots:
+            prefix = workflow_scope_prefix(subworkflow_name)
             task_directory = target_root / WorkflowConfig.RUNTIME_DIR_NAME / TASK_DIR_NAME
             if task_directory.is_dir():
                 for candidate in sorted(task_directory.glob("revision_*.json")):
-                    relative_key = candidate.relative_to(self.mirror_directory).as_posix()
+                    relative_key = f"{prefix}{candidate.relative_to(target_root).as_posix()}"
                     if relative_key in self.synced_revisions:
                         continue
                     with suppress(OSError):
@@ -490,6 +596,12 @@ class RemoteSessionMirror:
             is_live_coordinator = (
                 session_live and workgroup_name == "global" and agent_name == "coordinator"
             )
+            if (
+                (workgroup_name, agent_name) not in saved_pairs
+                and not is_live_coordinator
+                and not (session_live and member_state == "running")
+            ):
+                continue
             attach_live_now = bool(
                 is_live_coordinator and existing_pane_id and existing_pane_id in viewed_pane_ids
             )
@@ -627,6 +739,7 @@ class RemoteSessionMirror:
         """Close the persistent SSH stdio connection without stopping the remote workflow."""
         self.pending_initial_paths = None
         self.pending_batch_updates.clear()
+        self.pending_batch_appends.clear()
         self.pending_batch_removed.clear()
         self.batch_in_progress = False
         await self.cancel_member_pane_sync()
@@ -868,8 +981,15 @@ def read_local_workflow_preferences(
     return (auto_resume, harness_name, entry_model)
 
 
+def workflow_scope_prefix(scope: str) -> str:
+    """Return mirrored delta key prefix for root (`''`), `subworkflows/<name>/`, or `@inner/<name>/`."""
+    if not scope:
+        return ""
+    return f"{scope}/" if scope.startswith(INNER_MIRROR_PREFIX) else f"subworkflows/{scope}/"
+
+
 def iter_mirror_workflow_roots(mirror_directory: Path) -> list[tuple[str, Path]]:
-    """Return `[("", mirror_directory)]` plus `[("<subworkflow>", <subworkflow_dir>), ...]`."""
+    """Return root, `subworkflows/*`, and mirrored `@inner/*` workflow roots for control routing."""
     roots: list[tuple[str, Path]] = [("", mirror_directory)]
     subworkflows_root = mirror_directory / WorkflowConfig.SUBWORKFLOWS_DIR_NAME
     if subworkflows_root.is_dir():
@@ -877,6 +997,15 @@ def iter_mirror_workflow_roots(mirror_directory: Path) -> list[tuple[str, Path]]
             for child in sorted(subworkflows_root.iterdir()):
                 if child.is_dir():
                     roots.append((child.name, child))
+    for inner_root in discover_managed_inner_session_dirs(mirror_directory):
+        inner_scope = f"{INNER_MIRROR_PREFIX}{session_logical_name(inner_root)}"
+        roots.append((inner_scope, inner_root))
+        inner_sub_root = inner_root / WorkflowConfig.SUBWORKFLOWS_DIR_NAME
+        if inner_sub_root.is_dir():
+            with suppress(OSError):
+                for child in sorted(inner_sub_root.iterdir()):
+                    if child.is_dir():
+                        roots.append((f"{inner_scope}/subworkflows/{child.name}", child))
     return roots
 
 

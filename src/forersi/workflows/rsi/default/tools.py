@@ -319,6 +319,7 @@ class SupervisorAgent(BaseAgent):
     """Workflow-layer `Supervisor` diagnosing inner runs and staging live `.workflow-switch` overlays."""
 
     role_name = "Supervisor"
+    activity_kind = "supervising"
 
     def __init__(
         self,
@@ -963,6 +964,7 @@ class CheckerAgent(BaseAgent):
 
     role_name = "Checker"
     mounts_session_skills = False
+    activity_kind = "reviewing"
     pass1_tools = ExpectedToolCalls(
         step="rsi_checker_pass1",
         tools=frozenset({"submit_workflow_code_and_craft_audit"}),

@@ -366,6 +366,7 @@ class CheckerAgent(BaseAgent):
 
     role_name = "Checker"
     mounts_session_skills = False
+    activity_kind = "reviewing"
     step_models = (KnowledgeCheckDecision,)
 
     def __init__(

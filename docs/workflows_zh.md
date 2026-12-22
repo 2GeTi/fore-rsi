@@ -82,6 +82,7 @@ class AuthorAgent(BaseAgent):
 
 class ReviewerAgent(BaseAgent):
     role_name = "Reviewer"
+    activity_kind = "reviewing"
     step_models = (VerdictDecision,)
 
     def __init__(
@@ -145,6 +146,17 @@ forersi --session review-1 --workflow review_workflow:ReviewWorkflow --task task
 ```
 
 启动后终端会打开工作区并聚焦 Author 窗格；Author 提交初稿后，Reviewer 在后台接手检查。Reviewer 批准后，`run_workflow` 返回 `None`，会话结束并标为已完成。若返回 `WorkflowState.STOPPED`，会话会保存断点，之后可用 `forersi resume` 接着跑。
+
+定义 `BaseAgent` 子类时还可以声明 `activity_kind`（默认为 `"working"`），让进展图表按职责自动排列和着色成员活动泳道，无需硬编码角色名称：
+
+| `activity_kind` | 常见职责 |
+| --- | --- |
+| `coordinating` | 任务解析、团队编排与收尾汇总 |
+| `supervising` | 外层工作流诊断与在线热替换演进 |
+| `working` | 编码实现、方案探索与起草（默认） |
+| `measuring` | 实验执行与基准评测窗口 |
+| `reviewing` | 独立盲审与晋升核验 |
+| `oversight` | 异常唤醒巡检与熔断纠偏 |
 
 ## 添加自定义 MCP 工具
 

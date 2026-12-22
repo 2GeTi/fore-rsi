@@ -20,11 +20,13 @@ from mcp.server.mcpserver.exceptions import ToolError
 
 import forersi
 from forersi.config import AgentConfig, WorkflowConfig
+from forersi.reporting.activity_lanes import extract_session_activity_timeline
 from forersi.reporting.frontier_brief import write_frontier_brief
 from forersi.reporting.frontier_lineage import rank_mature_frontier_nodes
 from forersi.utils.paths import write_private_text
 from forersi.utils.process import BACKGROUND_PROCESS_FLAGS
 from forersi.workflow_runtimes import WorkflowRunner
+from forersi.workflow_runtimes.activity_log import read_activity_records
 from forersi.workflow_runtimes.experiment_report import ExperimentMetricResult, MetricTarget
 from forersi.workflow_runtimes.exploration_pool import (
     ExplorationItem,
@@ -39,6 +41,7 @@ from forersi.workflow_runtimes.loader import (
     discover_builtin_workflows,
     load_workflow_class_from_directory,
 )
+from forersi.workflow_runtimes.task import read_task_active_windows
 from forersi.workflow_runtimes.telemetry_header import (
     build_zero_prose_telemetry_header,
     collect_session_telemetry_metrics,
@@ -424,6 +427,10 @@ async def test_task_default_full_lifecycle_with_attached_checker_and_watchdog(
 
         sess_name = "e2e-task-default"
         sess_dir = isolated_forersi_sandbox.output_dir / sess_name
+        write_private_text(
+            sess_dir / "runtime" / "task" / "elapsed.json",
+            '{"elapsed_seconds": 120.0}\n',
+        )
         claude_launcher = stage_zero_api_claude_workflow_driver(
             isolated_forersi_sandbox.root / "claude_bin",
             sess_dir,
@@ -504,6 +511,46 @@ async def test_task_default_full_lifecycle_with_attached_checker_and_watchdog(
         kb_dir = sess_dir / "knowledge_base"
         assert (kb_dir / "knowledge" / "kernels" / "tiled-sm80-ceiling.md").is_file()
         validate_knowledge_tree(kb_dir, source="session")
+
+        # 1b. Verify structured `runtime/activity.jsonl`, attached `sidecar-watchdog` clock delegation,
+        #     `elapsed.json` active windows, and zero-write extraction on a `0o500` read-only snapshot.
+        activity_records = read_activity_records(sess_dir)
+        recorded_kinds = {rec.role: rec.kind for rec in activity_records}
+        assert recorded_kinds.get("Coordinator") == "coordinating"
+        assert recorded_kinds.get("Explorer") == "working"
+        assert recorded_kinds.get("Experimenter") == "measuring"
+        assert recorded_kinds.get("Checker") == "reviewing"
+        assert recorded_kinds.get("Watchdog") == "oversight"
+        wd_records = [rec for rec in activity_records if rec.role == "Watchdog"]
+        assert wd_records and all(rec.start_seconds >= 120.0 for rec in wd_records)
+        elapsed_total, active_windows = read_task_active_windows(sess_dir)
+        assert elapsed_total is not None and elapsed_total >= 120.0
+        assert len(active_windows) >= 1
+        timeline = extract_session_activity_timeline(sess_dir, is_zh=False)
+        assert timeline.has_lanes is True
+        assert {ln.kind for ln in timeline.lanes} >= {
+            "working",
+            "measuring",
+            "reviewing",
+            "oversight",
+        }
+        if os.name != "nt":
+            ro_snapshot = isolated_forersi_sandbox.root / "ro-snapshot"
+            shutil.copytree(sess_dir, ro_snapshot)
+            locked_dirs: list[Path] = []
+            try:
+                for root_str, _, files in os.walk(ro_snapshot, topdown=False):
+                    root_p = Path(root_str)
+                    for fname in files:
+                        (root_p / fname).chmod(0o400)
+                    root_p.chmod(0o500)
+                    locked_dirs.append(root_p)
+                ro_timeline = extract_session_activity_timeline(ro_snapshot, is_zh=True)
+                assert ro_timeline.has_lanes is True
+                assert len(ro_timeline.lanes) == len(timeline.lanes)
+            finally:
+                for locked_p in reversed(locked_dirs):
+                    locked_p.chmod(0o700)
 
         # 2. Verify attached `sidecar-watchdog` persisted adaptive horizon & expectation evidence.
         wd_dir = sess_dir / "subworkflows" / "sidecar-watchdog"

@@ -38,6 +38,7 @@ from forersi.reporting import (
     improvement_percent,
 )
 from forersi.workflow_runtimes.exploration_pool import ExplorationItem, ExplorationPool
+from forersi.workflow_runtimes.session_location import session_logical_name
 from forersi.workflow_runtimes.task_state import (
     REFERENCE_LANDMARKS_FILENAME,
     read_reference_landmarks,
@@ -527,7 +528,7 @@ def read_inner_experiment_pulse(session_directory: Path) -> InnerExperimentPulse
 
     obs_cid = str(outer_ckpt.get("observing_candidate_id") or "").strip() or None
     pulse = InnerExperimentPulse(
-        session_name=target_dir.name,
+        session_name=session_logical_name(target_dir),
         directory=target_dir,
         observing_candidate_id=obs_cid,
         total_count=len(inner_items),

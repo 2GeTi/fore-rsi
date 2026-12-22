@@ -242,6 +242,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         self.graph_tabs_ready = False
         self.details_visible = True
         self.split_ratio = 0.42
+        self.charts_split_ratio = 0.68
         self.applied_split_key: tuple[int, bool, int] | None = None
         self.resizing_split = False
         self.initial_redraw_done = False
@@ -1644,6 +1645,8 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
                 self.details.pane_signatures.clear()
                 await self.details.refresh_file()
                 self.details.show_selection()
+            if hasattr(self, "charts_view"):
+                self.charts_view.refresh()
             with suppress(NoMatches, WrongType):
                 self.query_one("#empty", EmptyBrandState).refresh()
             self.redraw()
@@ -1787,7 +1790,12 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             return
         if show_details:
             minimum = min(4, available // 2)
-            upper = max(minimum, min(available - minimum, round(available * self.split_ratio)))
+            active_ratio = (
+                self.charts_split_ratio
+                if getattr(self, "active_graph_mode", "exploration") == "charts"
+                else self.split_ratio
+            )
+            upper = max(minimum, min(available - minimum, round(available * active_ratio)))
         else:
             upper = available
         split_key = (available, show_details, upper)
@@ -1814,7 +1822,10 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         upper = max(minimum, min(available - minimum, screen_y - panels.content_region.y))
         if self.applied_split_key == (available, self.details_visible, upper):
             return
-        self.split_ratio = upper / available
+        if getattr(self, "active_graph_mode", "exploration") == "charts":
+            self.charts_split_ratio = upper / available
+        else:
+            self.split_ratio = upper / available
         self.apply_split()
 
     @on(Button.Pressed, "#toggle-details")

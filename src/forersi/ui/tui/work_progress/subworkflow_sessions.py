@@ -32,6 +32,7 @@ from forersi.workflow_runtimes.knowledge_base import (
 from forersi.workflow_runtimes.session_location import (
     match_session_workspace_node_id,
     read_session_workflow_record,
+    resolve_sibling_or_subworkflow_session_dir,
 )
 from forersi.workflow_runtimes.subworkflows import (
     SubworkflowBinding,
@@ -499,47 +500,24 @@ def resolve_session_ref_dir(
     output_root: Path,
     sub_root: Path | None = None,
 ) -> Path | None:
-    """Resolve `raw_ref` against explicit paths, `<session>/subworkflows/`, or `<output_root>/`."""
+    """Resolve `raw_ref` against `--ssh` mirror siblings, `<session>/subworkflows/`, or `<output_root>/`."""
     if not raw_ref or not raw_ref.strip():
         return None
-    cleaned = raw_ref.strip()
-    normalized = cleaned.replace("\\", "/").rstrip("/")
-    leaf_name = normalized.rsplit("/", 1)[-1]
-    candidate = Path(cleaned).expanduser()
-    target_dir: Path | None = None
-    if candidate.is_absolute() or len(candidate.parts) > 1 or "/" in normalized:
-        resolved_candidate = candidate.resolve()
-        if resolved_candidate.is_dir():
-            target_dir = resolved_candidate
-    if target_dir is None and leaf_name:
-        if sub_root is not None and (sub_candidate := (sub_root / leaf_name).resolve()).is_dir():
-            target_dir = sub_candidate
-        elif (sibling_candidate := (output_root / leaf_name).resolve()).is_dir():
-            target_dir = sibling_candidate
-        else:
-            raw_outer = read_session_workflow_record(session_root) or {}
-            remote_name = str(raw_outer.get("remote_session_name") or "").strip()
-            if (
-                remote_name
-                and session_root.name.endswith(f"-{remote_name}")
-                and (
-                    mirror_sibling := (
-                        output_root / f"{session_root.name[: -len(remote_name)]}{leaf_name}"
-                    ).resolve()
-                ).is_dir()
-            ):
-                target_dir = mirror_sibling
-            else:
-                bound_candidate: Path | None = None
-                with suppress(OSError):
-                    bound_root = resolve_session_storage(leaf_name, output_root).resolve()
-                    if (candidate_bound := (bound_root / leaf_name).resolve()).is_dir():
-                        bound_candidate = candidate_bound
-                target_dir = (
-                    bound_candidate
-                    if bound_candidate is not None
-                    else (output_root / leaf_name).resolve()
-                )
+    target_dir = resolve_sibling_or_subworkflow_session_dir(
+        raw_ref,
+        session_root=session_root,
+        output_root=output_root,
+        sub_root=sub_root,
+    )
+    if target_dir is None:
+        leaf_name = raw_ref.strip().replace("\\", "/").rstrip("/").rsplit("/", 1)[-1]
+        if leaf_name:
+            with suppress(OSError):
+                bound_root = resolve_session_storage(leaf_name, output_root).resolve()
+                if (candidate_bound := (bound_root / leaf_name).resolve()).is_dir():
+                    target_dir = candidate_bound
+            if target_dir is None:
+                target_dir = (output_root / leaf_name).resolve()
     if target_dir is None or target_dir == session_root or not target_dir.name:
         return None
     return target_dir

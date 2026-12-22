@@ -293,7 +293,7 @@ Keyboard shortcuts when `Work progress` is focused:
 | `Esc` or `Backspace` | Return from an inner session view to its parent session |
 | `Ctrl+B` then `q` | Detach back to your shell while keeping active agents running |
 
-Inside Progress charts, switch the X-axis across active runtime, evaluation step, USD cost, LLM calls, total tokens, or experiment compute time, and click the PNG button to open a high-resolution chart in your OS viewer. On terminals without Kitty graphics (such as macOS Terminal.app or iTerm2), click any metric column header in the Overview benchmark table to open its PNG chart directly.
+Inside Progress charts, the default active-runtime view pairs the score curve with time-aligned member activity lanes underneath, showing which member worked on each node, benchmark compute windows, configured roles that stayed idle, Watchdog checks and interventions, offline pause boundaries, and outer-plus-inner lanes on two-layer workflow runs. You can also switch the X-axis across evaluation step, USD cost, LLM calls, total tokens, or experiment compute time, and click the PNG button to open a high-resolution chart in your OS viewer. On terminals without Kitty graphics (such as macOS Terminal.app or iTerm2), click any metric column header in the Overview benchmark table to open its PNG chart directly.
 
 ### Live report.md and charts
 
@@ -302,4 +302,4 @@ ForeRSI refreshes `<output-dir>/<session>/report.md` and `report_assets/` automa
 - Overview and metric progress: Summarizes the task goal, latest Watchdog report link, and baseline versus strongest verified score per condition.
 - Efficiency and cost: Breaks down active runtime, experiment compute time, deduplicated token usage across branch forks, call counts, and estimated USD spend by role, model, and node.
 - Explorations, knowledge, and measurements: Lists baseline, active, leading, mature, and recent nodes (full unpruned history lives in `explorations/lineage.sqlite3`), promoted knowledge articles, condition-grouped benchmark tables, and any pending resource cleanup notices.
-- Milestone and trajectory charts: Renders adopted milestone progression alongside the full search trajectory in animated SVG and high-DPI PNG formats, with collapsible alternate views plotted against active runtime and evaluation steps.
+- Milestone and trajectory charts: Renders adopted milestone progression alongside the full search trajectory in animated SVG and high-DPI PNG formats, pairing active-runtime curves with synchronized per-member activity and spend lanes underneath and providing collapsible alternate views across active runtime and evaluation steps.

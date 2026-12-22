@@ -82,6 +82,7 @@ class AuthorAgent(BaseAgent):
 
 class ReviewerAgent(BaseAgent):
     role_name = "Reviewer"
+    activity_kind = "reviewing"
     step_models = (VerdictDecision,)
 
     def __init__(
@@ -145,6 +146,17 @@ forersi --session review-1 --workflow review_workflow:ReviewWorkflow --task task
 ```
 
 ForeRSI opens the terminal workspace focused on Author, runs the implementation turn, and wakes Reviewer in the background with the draft summary. Once Reviewer approves, `run_workflow` returns `None` and the session finishes as completed. Returning `WorkflowState.STOPPED` instead saves the checkpoint so you can continue later with `forersi resume`.
+
+Each `BaseAgent` subclass can also set `activity_kind` (default `"working"`) so active-runtime progress charts order and color member activity lanes without hardcoding role names:
+
+| `activity_kind` | Typical role responsibility |
+| --- | --- |
+| `coordinating` | Task intake, team setup, and final wrap-up |
+| `supervising` | Outer workflow diagnosis and live overlay evolution |
+| `working` | Implementation, exploration, and drafting (default) |
+| `measuring` | Benchmark execution and evaluation windows |
+| `reviewing` | Blind verification and promotion checks |
+| `oversight` | Anomaly-triggered health checks and circuit-breaker interventions |
 
 ## Add custom MCP tools
 

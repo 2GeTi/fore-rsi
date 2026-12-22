@@ -74,6 +74,7 @@ from forersi.workflow_runtimes.turn_errors import (
     classify_turn_error,
     snapshot_git_workspace_patch,
 )
+from forersi.workflow_runtimes.types import RoleActivityKind
 from forersi.workflow_runtimes.working_register import (
     OPERATOR_INTENT_CONTEXT_HEADING,
     append_working_register_reminder,
@@ -91,6 +92,7 @@ __all__ = [
     "BaseAgent",
     "ExpectedToolCalls",
     "InboxMessage",
+    "RoleActivityKind",
     "StepToolCalls",
     "TurnActiveWorkTracker",
 ]
@@ -118,6 +120,7 @@ class BaseAgent:
     """
 
     role_name: ClassVar[str]
+    activity_kind: ClassVar[RoleActivityKind] = "working"
     operator_chat_owned: ClassVar[bool] = False
     mounts_session_skills: ClassVar[bool] = True
     step_models: ClassVar[tuple[type[BaseModel], ...]] = ()
@@ -181,6 +184,7 @@ class BaseAgent:
         self.active_step_validators: dict[type[BaseModel], StepModelValidator[Any]] = {}
         self.active_step_result: BaseModel | None = None
         self.active_turn_work: TurnActiveWorkTracker | None = None
+        self.turn_recorded_intervention: bool = False
         self.temporary_bound_node_ids: tuple[str, ...] = ()
         self.accumulated_turn_seconds: float = 0.0
         self.subagent_condition = asyncio.Condition()
@@ -649,9 +653,7 @@ class BaseAgent:
             calls.outcome = "submitted"
             self.model_verified = True
             if self.last_dispatched_operator_intent_digest:
-                self.delivered_operator_intent_digest = (
-                    self.last_dispatched_operator_intent_digest
-                )
+                self.delivered_operator_intent_digest = self.last_dispatched_operator_intent_digest
                 self.last_dispatched_operator_intent_digest = ""
             if self.last_dispatched_handoff:
                 clear_pending_turn1_briefing(
@@ -1730,14 +1732,16 @@ class BaseAgent:
         tracker = self.active_turn_work
         if tracker is None:
             return
+        self.turn_recorded_intervention = False
         track_nodes = self.participates_in_node_active_work()
         if track_nodes:
             self.base_workflow.on_member_turn_attempt_started(self)
         tracker.begin_attempt(
             self.base_workflow,
-            self.resolved_active_work_node_ids() if track_nodes else (),
+            self.resolved_active_work_node_ids(),
             track_node_work=track_nodes,
         )
+        self.base_workflow.publish_agent_states()
 
     def sync_turn_active_work_bindings(self) -> None:
         """Transition 1D pool active-work spans immediately when a tool changes node bindings mid-turn."""
@@ -1745,9 +1749,10 @@ class BaseAgent:
             track_nodes = self.participates_in_node_active_work()
             self.active_turn_work.sync_bindings(
                 self.base_workflow,
-                self.resolved_active_work_node_ids() if track_nodes else (),
+                self.resolved_active_work_node_ids(),
                 track_node_work=track_nodes,
             )
+            self.base_workflow.publish_agent_states()
 
     def attribute_unbound_turn_work(self, exploration_id: str) -> None:
         """Flush any currently unbound turn segment onto `exploration_id` (one-shot triage/return/#0)."""
@@ -1762,10 +1767,21 @@ class BaseAgent:
         track_nodes = self.participates_in_node_active_work()
         reported, started_clock, ended_clock = tracker.end_attempt(
             self.base_workflow,
-            self.resolved_active_work_node_ids() if track_nodes else (),
+            self.resolved_active_work_node_ids(),
             track_node_work=track_nodes,
         )
         self.accumulated_turn_seconds += max(0.0, float(ended_clock) - float(started_clock))
+        step_name = self.active_step_name or ""
+        was_intervention = self.turn_recorded_intervention
+        for slice_node_ids, slice_start, slice_end in tracker.drain_activity_slices():
+            self.base_workflow.record_member_activity_span(
+                self,
+                step=step_name,
+                node_ids=slice_node_ids,
+                started_clock=slice_start,
+                ended_clock=slice_end,
+                is_intervention=was_intervention,
+            )
         if track_nodes:
             self.base_workflow.on_member_turn_attempt_finished(
                 self,
@@ -2009,9 +2025,7 @@ class BaseAgent:
             self.compaction_detected_since_last_step = True
         if turn_settled:
             if accepted and self.last_dispatched_operator_intent_digest:
-                self.delivered_operator_intent_digest = (
-                    self.last_dispatched_operator_intent_digest
-                )
+                self.delivered_operator_intent_digest = self.last_dispatched_operator_intent_digest
             self.last_dispatched_operator_intent_digest = ""
             if accepted and self.last_dispatched_handoff:
                 clear_pending_turn1_briefing(

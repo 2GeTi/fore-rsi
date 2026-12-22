@@ -9,13 +9,35 @@ control bytes are rejected uniformly while embedded line breaks normalize to sin
 """
 
 import re
-from typing import Annotated
+from typing import Annotated, Literal
 
 from pydantic import BeforeValidator, StringConstraints
 
+type RoleActivityKind = Literal[
+    "coordinating",
+    "supervising",
+    "working",
+    "measuring",
+    "reviewing",
+    "oversight",
+]
+
+VALID_ROLE_ACTIVITY_KINDS: frozenset[str] = frozenset(
+    {
+        "coordinating",
+        "supervising",
+        "working",
+        "measuring",
+        "reviewing",
+        "oversight",
+    }
+)
+
 __all__ = [
     "BASELINE_ID",
+    "VALID_ROLE_ACTIVITY_KINDS",
     "RequiredText",
+    "RoleActivityKind",
     "SingleLineText",
 ]
 

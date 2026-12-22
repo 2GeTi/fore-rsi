@@ -1390,6 +1390,7 @@ class BaseCoordinatorAgent(BaseAgent):
     """Shared user-facing `Coordinator` entry agent for `TaskPoolWorkflow` subclasses."""
 
     role_name = "Coordinator"
+    activity_kind = "coordinating"
     operator_chat_owned = True
     parse_task_tools = ExpectedToolCalls(step="parse_task", tools=frozenset({"submit_task"}))
     ROTATION_QUIET_SETTLE_SECONDS: ClassVar[float] = 1.2

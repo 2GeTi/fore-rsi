@@ -419,6 +419,7 @@ class CheckerAgent(BaseAgent):
 
     role_name = "Checker"
     mounts_session_skills = False
+    activity_kind = "reviewing"
     step_models = (BlindTechnicalReview, MaintenanceCheckDecision)
 
     def __init__(

@@ -16,7 +16,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from subprocess import CalledProcessError
-from time import monotonic
+from time import monotonic, time
 from typing import TYPE_CHECKING, Annotated
 
 from pydantic import BaseModel, ConfigDict, Field, FiniteFloat, PositiveInt
@@ -69,6 +69,7 @@ __all__ = [
     "TASK_DIR_NAME",
     "TASK_ELAPSED_FILENAME",
     "TASK_STOP_FILENAME",
+    "ActiveClockWindow",
     "AgentTeam",
     "ExperimentResources",
     "HarnessBudget",
@@ -88,10 +89,21 @@ __all__ = [
     "find_unpriced_budget_models",
     "parse_task_budgets",
     "read_reference_landmarks",
+    "read_task_active_windows",
     "read_task_budgets",
     "read_task_stop",
     "write_discovered_landmarks",
 ]
+
+
+@dataclass(frozen=True, slots=True)
+class ActiveClockWindow:
+    """One contiguous active-clock interval `[start_elapsed, end_elapsed]` paired with wall epochs."""
+
+    start_elapsed: float
+    end_elapsed: float
+    wall_start: float
+    wall_end: float
 
 
 class ExperimentResources(BaseModel):
@@ -339,6 +351,9 @@ class Task:
         self.used_unpriced_tokens = 0
         self.used_cost_usd = 0.0
         self.by_harness_usage: dict[str, TokenUsage] = {}
+        self.active_windows: list[ActiveClockWindow] = []
+        self.active_window_start_elapsed: float | None = None
+        self.active_window_wall_start: float | None = None
         self.active_since: float | None = None
         self.auto_start_clock = auto_start_clock
         self.recorded_stop: TaskStop | None = None
@@ -632,6 +647,13 @@ class Task:
             self.submissions_closed = True
             self.notify_observers()
 
+    def open_clock_window(self) -> None:
+        """Begin a new live monotonic active-clock window anchored to current wall time."""
+        if self.active_since is None:
+            self.active_since = monotonic()
+            self.active_window_start_elapsed = self.base_elapsed_seconds
+            self.active_window_wall_start = time()
+
     def start_clock(self) -> None:
         """Start or resume accumulating active runtime seconds once a task revision is active."""
         self.auto_start_clock = True
@@ -640,22 +662,65 @@ class Task:
             and self.recorded_stop is None
             and self.active_since is None
         ):
-            self.active_since = monotonic()
+            self.open_clock_window()
+            self.flush_elapsed()
 
     def pause_clock(self) -> None:
-        """Freeze `base_elapsed_seconds`, stop ticking, and persist `runtime/task/elapsed.json`."""
+        """Freeze `base_elapsed_seconds`, close the active clock window, and persist `elapsed.json`."""
         if self.active_since is not None:
-            self.base_elapsed_seconds = self.elapsed_seconds
+            now_elapsed = self.elapsed_seconds
+            now_wall = time()
+            win_start = (
+                self.active_window_start_elapsed
+                if self.active_window_start_elapsed is not None
+                else self.base_elapsed_seconds
+            )
+            wall_start = (
+                self.active_window_wall_start
+                if self.active_window_wall_start is not None
+                else max(0.0, now_wall - max(0.0, now_elapsed - win_start))
+            )
+            if now_elapsed > win_start:
+                self.active_windows.append(
+                    ActiveClockWindow(
+                        start_elapsed=round(win_start, 3),
+                        end_elapsed=round(now_elapsed, 3),
+                        wall_start=round(wall_start, 3),
+                        wall_end=round(max(wall_start, now_wall), 3),
+                    )
+                )
+            self.base_elapsed_seconds = now_elapsed
             self.active_since = None
+            self.active_window_start_elapsed = None
+            self.active_window_wall_start = None
         self.flush_elapsed()
 
     def flush_elapsed(self) -> None:
-        """Persist total accumulated active seconds to `<session>/runtime/task/elapsed.json`."""
+        """Persist total accumulated active seconds and `active_windows` to `elapsed.json`."""
         if not self.task_revisions or not self.directory.is_dir():
             return
+        now_elapsed = round(self.elapsed_seconds, 3)
+        windows_out = list(self.active_windows)
+        if (
+            self.active_since is not None
+            and self.active_window_start_elapsed is not None
+            and self.active_window_wall_start is not None
+        ):
+            now_wall = round(max(self.active_window_wall_start, time()), 3)
+            windows_out.append(
+                ActiveClockWindow(
+                    start_elapsed=round(self.active_window_start_elapsed, 3),
+                    end_elapsed=max(round(self.active_window_start_elapsed, 3), now_elapsed),
+                    wall_start=round(self.active_window_wall_start, 3),
+                    wall_end=now_wall,
+                )
+            )
+        payload: dict[str, object] = {"elapsed_seconds": now_elapsed}
+        if windows_out:
+            payload["active_windows"] = [asdict(w) for w in windows_out]
         write_private_text(
             self.directory / TASK_ELAPSED_FILENAME,
-            json.dumps({"elapsed_seconds": round(self.elapsed_seconds, 3)}, indent=2) + "\n",
+            json.dumps(payload, indent=2) + "\n",
         )
 
     def clear_stop(self) -> None:
@@ -915,8 +980,9 @@ class Task:
             elapsed = data.get("elapsed_seconds", 0.0)
             if isinstance(elapsed, (int, float)) and elapsed > 0:
                 self.base_elapsed_seconds = float(elapsed)
+            self.active_windows = parse_active_clock_windows(data.get("active_windows"))
         if self.auto_start_clock and self.task_revisions and self.recorded_stop is None:
-            self.active_since = monotonic()
+            self.open_clock_window()
 
     def record_stop(self, stop: TaskStop) -> None:
         """Latch `stop`, pause the active clock, wake observers, and persist `runtime/task/stop.json`."""
@@ -1051,6 +1117,61 @@ def load_persisted_task_submission(path: Path) -> TaskSubmission:
             updated_team["auto_compact_tokens"] = max(100_000, legacy_window * pct // 100)
         raw_text = json.dumps({**raw, "agent_team": updated_team})
     return TaskSubmission.model_validate_json(raw_text)
+
+
+def parse_active_clock_windows(raw: object) -> list[ActiveClockWindow]:
+    """Parse persisted `active_windows` from `elapsed.json`, ignoring malformed rows."""
+    if not isinstance(raw, list):
+        return []
+    windows: list[ActiveClockWindow] = []
+    for entry in raw:
+        if not isinstance(entry, Mapping):
+            continue
+        se = entry.get("start_elapsed")
+        ee = entry.get("end_elapsed")
+        ws = entry.get("wall_start")
+        we = entry.get("wall_end")
+        if (
+            isinstance(se, int | float)
+            and isinstance(ee, int | float)
+            and isinstance(ws, int | float)
+            and isinstance(we, int | float)
+            and float(ee) >= float(se) >= 0.0
+            and float(we) >= float(ws)
+        ):
+            windows.append(
+                ActiveClockWindow(
+                    start_elapsed=float(se),
+                    end_elapsed=float(ee),
+                    wall_start=float(ws),
+                    wall_end=float(we),
+                )
+            )
+    return windows
+
+
+def read_task_active_windows(
+    session_directory: Path,
+) -> tuple[float | None, tuple[ActiveClockWindow, ...]]:
+    """Read `(elapsed_seconds, active_windows)` read-only from `<session>/runtime/task/elapsed.json`."""
+    elapsed_path = (
+        session_directory / WorkflowConfig.RUNTIME_DIR_NAME / TASK_DIR_NAME / TASK_ELAPSED_FILENAME
+    )
+    if not elapsed_path.is_file():
+        return (None, ())
+    try:
+        data = json.loads(elapsed_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        return (None, ())
+    if not isinstance(data, Mapping):
+        return (None, ())
+    raw_elapsed = data.get("elapsed_seconds")
+    elapsed = (
+        float(raw_elapsed)
+        if isinstance(raw_elapsed, int | float) and not isinstance(raw_elapsed, bool)
+        else None
+    )
+    return (elapsed, tuple(parse_active_clock_windows(data.get("active_windows"))))
 
 
 def format_usd_bound(amount: float) -> str:

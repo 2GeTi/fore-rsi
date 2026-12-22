@@ -35,6 +35,7 @@ __all__ = [
     "cleanup_session_agent_working_directories",
     "current_host_name",
     "detect_unmarked_session_relocation",
+    "discover_managed_inner_session_dirs",
     "ensure_isolated_session_cwd",
     "ensure_saved_session_agent_working_directory",
     "is_directory_usable_for_cache",
@@ -56,6 +57,8 @@ __all__ = [
     "resolve_local_workflow_spec_dir",
     "resolve_session_agent_working_directory",
     "resolve_session_workspace_subpath",
+    "resolve_sibling_or_subworkflow_session_dir",
+    "session_logical_name",
     "split_workflow_spec_class_suffix",
 ]
 
@@ -1077,3 +1080,113 @@ def cleanup_session_agent_working_directories(session_directory: Path) -> None:
                     for entry in sorted(sub_root.iterdir())
                     if entry.is_dir() and not entry.is_symlink()
                 )
+
+
+def discover_managed_inner_session_dirs(session_directory: Path) -> list[Path]:
+    """Return existing managed inner session directories referenced by `runtime/workflow/checkpoint.json`."""
+    ckpt_path = (
+        session_directory.expanduser().resolve()
+        / WorkflowConfig.RUNTIME_DIR_NAME
+        / "workflow"
+        / "checkpoint.json"
+    )
+    if not ckpt_path.is_file():
+        return []
+    raw_ckpt: object = None
+    with suppress(OSError, UnicodeError, json.JSONDecodeError):
+        raw_ckpt = json.loads(ckpt_path.read_text(encoding="utf-8"))
+    if not isinstance(raw_ckpt, Mapping):
+        return []
+    refs: list[str] = []
+    if isinstance(managed := raw_ckpt.get("managed_inner_sessions"), list):
+        refs.extend(item.strip() for item in managed if isinstance(item, str) and item.strip())
+    if (
+        isinstance(active := raw_ckpt.get("active_inner_session"), str)
+        and active.strip()
+        and active.strip() not in refs
+    ):
+        refs.append(active.strip())
+    if not refs:
+        return []
+
+    sub_root = session_directory / WorkflowConfig.SUBWORKFLOWS_DIR_NAME
+    found: list[Path] = []
+    seen: set[Path] = set()
+    for ref in refs:
+        resolved = resolve_sibling_or_subworkflow_session_dir(
+            ref,
+            session_root=session_directory,
+            output_root=session_directory.parent,
+            sub_root=sub_root,
+        )
+        if (
+            resolved is not None
+            and resolved != session_directory
+            and resolved not in seen
+            and (
+                (resolved / WorkflowConfig.RUNTIME_DIR_NAME / "workflow.json").is_file()
+                or (resolved / "explorations" / "lineage.sqlite3").is_file()
+            )
+        ):
+            seen.add(resolved)
+            found.append(resolved)
+    return found
+
+
+def session_logical_name(session_directory: Path) -> str:
+    """Return `remote_session_name` for `--ssh` mirror directories, else `session_directory.name`."""
+    record = read_session_workflow_record(session_directory)
+    if record is not None and record.get("remote_ssh_target"):
+        remote_name = str(record.get("remote_session_name") or "").strip()
+        if remote_name:
+            return remote_name
+    return session_directory.name
+
+
+def resolve_sibling_or_subworkflow_session_dir(
+    raw_ref: str | None,
+    *,
+    session_root: Path,
+    output_root: Path | None = None,
+    sub_root: Path | None = None,
+) -> Path | None:
+    """Resolve `raw_ref` across `<session>/subworkflows/`, `<output_root>/`, and `--ssh` mirror siblings."""
+    if not raw_ref or not raw_ref.strip():
+        return None
+    cleaned = raw_ref.strip()
+    normalized = cleaned.replace("\\", "/").rstrip("/")
+    leaf_name = normalized.rsplit("/", 1)[-1]
+    eff_output = (output_root if output_root is not None else session_root.parent).resolve()
+
+    raw_outer = read_session_workflow_record(session_root) or {}
+    remote_name = str(raw_outer.get("remote_session_name") or "").strip()
+    has_mirror_prefix = bool(remote_name) and session_root.name.endswith(f"-{remote_name}")
+    is_ssh_mirror = bool(raw_outer.get("remote_ssh_target")) and has_mirror_prefix
+
+    if is_ssh_mirror and leaf_name:
+        if sub_root is not None and (sub_cand := (sub_root / leaf_name).resolve()).is_dir():
+            return sub_cand
+        mirror_prefix = session_root.name[: -len(remote_name)]
+        mirror_sibling = (eff_output / f"{mirror_prefix}{leaf_name}").resolve()
+        if mirror_sibling.is_dir():
+            return mirror_sibling
+
+    if not is_foreign_os_path(cleaned):
+        candidate = Path(cleaned).expanduser()
+        if candidate.is_absolute() or len(candidate.parts) > 1 or "/" in normalized:
+            with suppress(OSError):
+                resolved_candidate = candidate.resolve()
+                if resolved_candidate.is_dir():
+                    return resolved_candidate
+
+    if leaf_name:
+        if sub_root is not None and (sub_cand := (sub_root / leaf_name).resolve()).is_dir():
+            return sub_cand
+        if (sibling_cand := (eff_output / leaf_name).resolve()).is_dir():
+            return sibling_cand
+        if has_mirror_prefix:
+            mirror_prefix = session_root.name[: -len(remote_name)]
+            mirror_sibling = (eff_output / f"{mirror_prefix}{leaf_name}").resolve()
+            if mirror_sibling.is_dir():
+                return mirror_sibling
+    return None
