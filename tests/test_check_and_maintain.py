@@ -79,6 +79,7 @@ def stage_zero_api_check_clis(bin_dir: Path, invocations_log: Path) -> dict[str,
     write_private_text(
         agy_script,
         "import json, pathlib, sys\n"
+        "from forersi.utils.paths import write_private_text\n"
         "args = sys.argv[1:]\n"
         "if args == ['models']:\n"
         "    print('gemini-4-carbon\\tGemini 4 Carbon')\n"
@@ -102,7 +103,7 @@ def stage_zero_api_check_clis(bin_dir: Path, invocations_log: Path) -> dict[str,
         f"log_p = pathlib.Path({json.dumps(str(invocations_log))})\n"
         "records = json.loads(log_p.read_text(encoding='utf-8')) if log_p.is_file() else []\n"
         "records.append('agy')\n"
-        "log_p.write_text(json.dumps(records), encoding='utf-8')\n"
+        "write_private_text(log_p, json.dumps(records))\n"
         "result_obj = {\n"
         "    'model': 'gemini-4-carbon',\n"
         "    'status': 'SUCCESS',\n"
@@ -134,6 +135,7 @@ def stage_zero_api_check_clis(bin_dir: Path, invocations_log: Path) -> dict[str,
     write_private_text(
         pi_script,
         "import json, os, pathlib, sys\n"
+        "from forersi.utils.paths import write_private_text\n"
         "args = sys.argv[1:]\n"
         "if '--list-models' in args:\n"
         "    print('openai/gpt-5.4')\n"
@@ -157,7 +159,7 @@ def stage_zero_api_check_clis(bin_dir: Path, invocations_log: Path) -> dict[str,
         f"log_p = pathlib.Path({json.dumps(str(invocations_log))})\n"
         "records = json.loads(log_p.read_text(encoding='utf-8')) if log_p.is_file() else []\n"
         "records.append('pi')\n"
-        "log_p.write_text(json.dumps(records), encoding='utf-8')\n"
+        "write_private_text(log_p, json.dumps(records))\n"
         "print(json.dumps({\n"
         "    'type': 'message',\n"
         "    'message': {\n"
