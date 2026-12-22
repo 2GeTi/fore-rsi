@@ -20,6 +20,7 @@ mirrors, and managed `rsi-default` inner sessions stay self-contained.
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import json
 import os
@@ -30,6 +31,7 @@ import sysconfig
 from collections.abc import Iterable, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
+from importlib.metadata import PackageNotFoundError, distribution
 from pathlib import Path
 
 from forersi.config import WorkflowConfig, user_config_dir
@@ -137,6 +139,10 @@ def candidate_skill_roots(
 
     raw_candidates.append(("user", user_config_dir() / "skills"))
 
+    if (_SOURCE_REPO_ROOT / "pyproject.toml").is_file():
+        raw_candidates.append(("builtin", _SOURCE_REPO_ROOT / "skills"))
+    if packaged_dir := _packaged_skills_directory():
+        raw_candidates.append(("builtin", packaged_dir))
     data_roots: list[Path] = [Path(sys.prefix), Path(sys.base_prefix)]
     if data_path := sysconfig.get_path("data"):
         data_roots.append(Path(data_path))
@@ -154,6 +160,31 @@ def candidate_skill_roots(
                     seen.add(canonical)
                     resolved.append((tier, canonical))
     return tuple(resolved)
+
+
+@functools.cache
+def _packaged_skills_directory() -> Path | None:
+    """Locate packaged `share/forersi/skills` via `importlib.metadata` across wheel overlays."""
+    try:
+        package = distribution("forersi")
+    except PackageNotFoundError:
+        return None
+
+    marker = ("share", "forersi", "skills")
+    for record in package.files or ():
+        parts = record.parts
+        for idx in range(len(parts) - len(marker) + 1):
+            if parts[idx : idx + len(marker)] == marker:
+                located = Path(str(package.locate_file(record)))
+                tail_depth = len(parts) - (idx + len(marker))
+                candidate = located
+                for _ in range(tail_depth):
+                    candidate = candidate.parent
+                with suppress(OSError):
+                    if candidate.is_dir():
+                        return candidate.resolve()
+                break
+    return None
 
 
 def parse_skill_frontmatter(skill_file: Path) -> tuple[str, str]:

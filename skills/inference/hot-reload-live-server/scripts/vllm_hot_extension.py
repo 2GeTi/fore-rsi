@@ -1,9 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
+# Adapted from vLLM WorkerExtension collective-RPC patterns and Apache-2.0 hot-reload
+# safeguards in open-agent-infra/RSInfer and sgl-project/sglang.
 
 """Zero-patch vLLM & vLLM-Ascend hot-rebinding worker extension and `/collective_rpc` CLI client.
 
-Attach to any vLLM server via:
+Attach to any vLLM server across NVIDIA CUDA, AMD ROCm, MetaX MACA, and Huawei Ascend NPU via:
     PYTHONPATH="/path/to/this/dir:$PYTHONPATH" VLLM_SERVER_DEV_MODE=1 \\
       vllm serve <model> --worker-extension-cls vllm_hot_extension.ForeRSIHotWorkerExtension ...
 
@@ -13,6 +15,7 @@ Then hot-apply or roll back candidate edits across all TP/PP/DP workers via `POS
 from __future__ import annotations
 
 import argparse
+import contextlib
 import gc
 import json
 import sys
@@ -25,7 +28,13 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-from ast_hot_rebind import ColdRestartRequiredError, HotRebindTransaction
+from ast_hot_rebind import (
+    ColdRestartRequiredError,
+    HotRebindTransaction,
+    ProcessStateGuard,
+    device_empty_cache,
+    device_synchronize,
+)
 from sglang_hot_hook import diff_python_modules
 
 __all__ = [
@@ -34,18 +43,11 @@ __all__ = [
 ]
 
 VLLM_TRANSACTIONS: list[tuple[HotRebindTransaction, bool]] = []
+_VLLM_STATE_GUARD = ProcessStateGuard()
 
 
 class ForeRSIHotWorkerExtension:
-    """Mixin inherited dynamically by vLLM workers via `--worker-extension-cls`.
-
-    RPC flow:
-        POST /collective_rpc {"method": "forersi_hot_control", "args": [json_cmd]}
-            --> HotRebindTransaction (with idempotent @CustomOp.register guard)
-            --> clear CUDAGraphWrapper / ACLGraphWrapper & refresh global graph pool
-            --> model_runner.capture_model()
-            --> detect VLLM_COMPILE FX-inlined 0-call classes or commit/rollback
-    """
+    """Mixin inherited dynamically by vLLM workers via `--worker-extension-cls`."""
 
     def forersi_hot_control(self, raw_command: str) -> dict[str, Any]:
         """Execute `hot_code`, `rollback`, `stats`, `reset_counts`, or `commit` on this worker rank."""
@@ -54,13 +56,20 @@ class ForeRSIHotWorkerExtension:
         rank = getattr(self, "rank", 0)
         try:
             if action in ("ping", "stats"):
-                return {"ok": True, "rank": rank, **self.collect_hot_stats()}
+                return {
+                    "ok": _VLLM_STATE_GUARD.tainted_reason is None,
+                    "rank": rank,
+                    **self.collect_hot_stats(),
+                }
             if action == "reset_counts":
                 for tx, _ in VLLM_TRANSACTIONS:
                     tx.reset_counts()
                 return {"ok": True, "rank": rank, **self.collect_hot_stats()}
             if action == "commit":
+                runner = getattr(self, "model_runner", None)
+                _VLLM_STATE_GUARD.verify_parameter_layout(getattr(runner, "model", None))
                 VLLM_TRANSACTIONS.clear()
+                _VLLM_STATE_GUARD._reference_state = _VLLM_STATE_GUARD.snapshot_process_state()
                 return {"ok": True, "rank": rank, "committed": True}
             if action == "rollback":
                 return {
@@ -83,6 +92,13 @@ class ForeRSIHotWorkerExtension:
 
     def apply_vllm_hot_code(self, payload: dict[str, Any]) -> dict[str, Any]:
         """Rebind changed symbols with `@CustomOp` registry guards and recapture vLLM graphs."""
+        if _VLLM_STATE_GUARD.tainted_reason:
+            raise ColdRestartRequiredError(_VLLM_STATE_GUARD.tainted_reason)
+        runner = getattr(self, "model_runner", None)
+        model = getattr(runner, "model", None)
+        if not VLLM_TRANSACTIONS:
+            _VLLM_STATE_GUARD.ensure_reference(model)
+
         guards: list[tuple[Any, str, dict[str, Any]]] = []
         custom_op_mod = sys.modules.get("vllm.model_executor.custom_op")
         if custom_op_mod is not None:
@@ -92,20 +108,36 @@ class ForeRSIHotWorkerExtension:
                 if reg_cls is not None and isinstance(reg_dict, dict):
                     guards.append((reg_cls, "register", reg_dict))
 
+        extra_prefixes = tuple(
+            str(p).strip() for p in (payload.get("extra_package_prefixes") or ()) if str(p).strip()
+        )
         tx = HotRebindTransaction(alias_package_prefixes=("vllm", "vllm_ascend"))
-        summary = tx.apply(list(payload.get("modules") or []), registry_guards=guards)
+        summary = tx.apply(
+            list(payload.get("modules") or []),
+            registry_guards=guards,
+            extra_package_prefixes=extra_prefixes,
+        )
+        try:
+            _VLLM_STATE_GUARD.verify_parameter_layout(model)
+        except ColdRestartRequiredError as exc:
+            tx.rollback()
+            _VLLM_STATE_GUARD.tainted_reason = str(exc)
+            raise
 
         recaptured = False
         cleared_wrappers = 0
         if bool(payload.get("recapture_graphs", True)) and summary["rebound_symbols"]:
             try:
                 recaptured, cleared_wrappers = self.clear_and_recapture_vllm_graphs()
-            except Exception:
+                _VLLM_STATE_GUARD.verify_parameter_layout(model)
+            except Exception as exc:
                 tx.rollback()
+                with contextlib.suppress(Exception):
+                    self.clear_and_recapture_vllm_graphs()
+                if isinstance(exc, ColdRestartRequiredError):
+                    _VLLM_STATE_GUARD.tainted_reason = str(exc)
                 raise
 
-            # If capture_model() ran dummy forwards across modified nn.Module classes yet
-            # call_counts stayed 0 while torch.compile is active, Dynamo FX baked old bytecode.
             comp_cfg = getattr(self, "compilation_config", None)
             comp_mode = str(getattr(comp_cfg, "mode", getattr(comp_cfg, "level", 0)) or 0)
             fx_compiled = comp_mode not in ("0", "NONE", "CompilationMode.NONE", "")
@@ -139,11 +171,15 @@ class ForeRSIHotWorkerExtension:
         if runner is None or not hasattr(runner, "capture_model"):
             return False, 0
 
+        device_synchronize()
         cleared = 0
-        cg_mod = sys.modules.get("vllm.compilation.cuda_graph")
-        if cg_mod is not None and hasattr(cg_mod, "CUDAGraphWrapper"):
-            wrapper_cls = cg_mod.CUDAGraphWrapper
-            if hasattr(wrapper_cls, "clear_all_graphs"):
+        for cg_mod_name, wrapper_name in (
+            ("vllm.compilation.cuda_graph", "CUDAGraphWrapper"),
+            ("vllm_ascend.compilation.acl_graph", "ACLGraphWrapper"),
+        ):
+            cg_mod = sys.modules.get(cg_mod_name)
+            wrapper_cls = getattr(cg_mod, wrapper_name, None) if cg_mod is not None else None
+            if wrapper_cls is not None and callable(getattr(wrapper_cls, "clear_all_graphs", None)):
                 wrapper_cls.clear_all_graphs()
                 cleared += 1
 
@@ -177,6 +213,7 @@ class ForeRSIHotWorkerExtension:
                     obj.first_run_finished = False
 
         gc.collect()
+        device_empty_cache()
         plat_mod = sys.modules.get("vllm.platforms")
         cur_plat = getattr(plat_mod, "current_platform", None) if plat_mod is not None else None
         if cur_plat is not None and hasattr(cur_plat, "get_global_graph_pool"):
@@ -188,11 +225,16 @@ class ForeRSIHotWorkerExtension:
                     mgr.pool = fresh_pool
 
         runner.capture_model()
+        device_synchronize()
         return True, cleared
 
     def rollback_hot_transactions(self, *, all_transactions: bool = False) -> dict[str, Any]:
         """Revert the latest (or all) hot transactions and recapture clean vLLM graphs if needed."""
+        runner = getattr(self, "model_runner", None)
+        model = getattr(runner, "model", None)
         if not VLLM_TRANSACTIONS:
+            _VLLM_STATE_GUARD.verify_parameter_layout(model)
+            _VLLM_STATE_GUARD.verify_process_state()
             return {"rolled_back": 0, "graph_recaptured": False}
         need_recapture = False
         count = 0
@@ -206,10 +248,17 @@ class ForeRSIHotWorkerExtension:
         recaptured = False
         if need_recapture:
             recaptured, _ = self.clear_and_recapture_vllm_graphs()
+        try:
+            _VLLM_STATE_GUARD.verify_parameter_layout(model)
+            if not VLLM_TRANSACTIONS:
+                _VLLM_STATE_GUARD.verify_process_state()
+        except ColdRestartRequiredError as exc:
+            _VLLM_STATE_GUARD.tainted_reason = str(exc)
+            raise
         return {"rolled_back": count, "graph_recaptured": recaptured}
 
     def collect_hot_stats(self) -> dict[str, Any]:
-        """Return merged `call_counts` and `dead_symbols` across active worker transactions."""
+        """Return merged `call_counts`, `dead_symbols`, and `state_drift` across worker transactions."""
         merged: dict[str, int] = {}
         dead: list[str] = []
         for tx, _ in VLLM_TRANSACTIONS:
@@ -220,6 +269,12 @@ class ForeRSIHotWorkerExtension:
             "active_transactions": len(VLLM_TRANSACTIONS),
             "call_counts": merged,
             "dead_symbols": sorted(set(dead)),
+            "state_drift": _VLLM_STATE_GUARD.state_drift(),
+            **(
+                {"cold_restart_required": True, "tainted_reason": _VLLM_STATE_GUARD.tainted_reason}
+                if _VLLM_STATE_GUARD.tainted_reason
+                else {}
+            ),
         }
 
 
@@ -236,16 +291,27 @@ def main(argv: list[str] | None = None) -> int:
 
     p_app = sub.add_parser("apply", help="Hot-rebind modified .py files from --candidate-dir")
     p_app.add_argument("--url", default="http://127.0.0.1:8000")
-    p_app.add_argument("--base-dir", type=Path, required=True)
-    p_app.add_argument("--candidate-dir", type=Path, required=True)
+    p_app.add_argument("--base-dir", type=Path, action="append", required=True)
+    p_app.add_argument("--candidate-dir", type=Path, action="append", required=True)
+    p_app.add_argument("--extra-package-prefixes", default="")
     p_app.add_argument("--no-recapture", action="store_true")
 
     args = parser.parse_args(argv)
     if args.cmd == "apply":
-        modules = diff_python_modules(args.base_dir.resolve(), args.candidate_dir.resolve())
+        if len(args.base_dir) != len(args.candidate_dir):
+            parser.error("Pass the same number of --base-dir and --candidate-dir arguments.")
+        base_roots = [p.resolve() for p in args.base_dir]
+        cand_roots = [p.resolve() for p in args.candidate_dir]
+        extra_prefixes = [
+            part.strip()
+            for part in str(args.extra_package_prefixes).replace(":", ",").split(",")
+            if part.strip()
+        ]
+        modules = diff_python_modules(base_roots, cand_roots)
         cmd_payload: dict[str, Any] = {
             "action": "hot_code",
             "modules": modules,
+            "extra_package_prefixes": extra_prefixes,
             "recapture_graphs": not args.no_recapture,
         }
     elif args.cmd == "rollback":

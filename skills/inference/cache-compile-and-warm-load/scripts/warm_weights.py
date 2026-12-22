@@ -1,15 +1,20 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
+# Adapted from weight-loading verification and state-reuse patterns in
+# InferMatrixLab/InferRSI (Apache-2.0), foundation-model-stack/fastsafetensors
+# (Apache-2.0), and sgl-project/sglang weight_cache (Apache-2.0).
 
-"""Resident GPU IPC WeightCache daemon manager and Host-RAM PageCache pre-warmer.
+"""Checkpoint shard verifier, Host-RAM PageCache pre-warmer, and GPU IPC weight daemon manager.
 
-Accelerates repeated serving-engine restarts across optimization waves:
-  1. `prewarm-pagecache`: Checks reclaimable host DRAM (`/proc/meminfo` `MemAvailable` & `Shmem`),
-     hints `POSIX_FADV_WILLNEED`, and streams checkpoint shards in parallel 16 MiB sequential reads
-     so topology-resharding restarts read from >35 GB/s DDR5 PageCache instead of cold disk.
-  2. `sglang-daemon`: Spawns, health-checks, reuses, or tears down SGLang's per-GPU zero-copy
+Eliminates repeated multi-minute cold disk reads and startup stalls across optimization trials:
+  1. `verify-shards`: Validates `*.safetensors.index.json` `weight_map` completeness, separating
+     in-flight `.incomplete` downloads from missing shards or unindexed files.
+  2. `prewarm-pagecache`: Checks reclaimable host DRAM (`/proc/meminfo` `MemAvailable` on Linux or
+     `vm_stat` / `os.sysconf` on POSIX hosts), hints `POSIX_FADV_WILLNEED`, and streams checkpoint
+     shards in parallel 16 MiB sequential reads into OS PageCache.
+  3. `sglang-daemon`: Spawns, health-checks, reuses, or stops SGLang's zero-copy IPC
      `sglang.srt.weight_cache.daemon` across matching `(model, tp, dp, pp, ep, dtype, quant)` runs.
-  3. `vllm-daemon`: Spawns, tracks, or stops `vllm preload` daemons for `--load-format ipc_cache`.
+  4. `vllm-daemon`: Spawns, tracks, or stops `vllm preload` daemons for `--load-format ipc_cache`.
 
 Zero third-party dependencies; compatible with Python 3.10+.
 """
@@ -34,10 +39,69 @@ __all__ = [
     "manage_sglang_daemon",
     "manage_vllm_daemon",
     "prewarm_checkpoint_pagecache",
+    "verify_safetensors_shards",
 ]
 
 CHUNK_BYTES = 16 * 1024 * 1024
 CHECKPOINT_PATTERNS = ("*.safetensors", "*.bin", "*.pt")
+
+
+def verify_safetensors_shards(model_path: Path) -> dict[str, Any]:
+    """Verify structural shard completeness against `*.safetensors.index.json` `weight_map`."""
+    resolved = model_path.resolve()
+    if not resolved.is_dir():
+        return {"ok": False, "reason": f"Model directory not found: {resolved}"}
+
+    incomplete = sorted(p.name for p in resolved.rglob("*.incomplete") if p.is_file())
+    index_files = sorted(resolved.glob("*.safetensors.index.json"))
+    present_safetensors = {p.name: p.stat().st_size for p in sorted(resolved.glob("*.safetensors")) if p.is_file()}
+
+    if index_files:
+        idx_fp = index_files[0]
+        raw = json.loads(idx_fp.read_text(encoding="utf-8"))
+        weight_map = raw.get("weight_map") if isinstance(raw, dict) else None
+        if not isinstance(weight_map, dict) or not weight_map:
+            return {"ok": False, "index_file": idx_fp.name, "reason": "Empty or invalid weight_map"}
+        expected_shards = sorted({str(v) for v in weight_map.values() if v})
+        missing = [name for name in expected_shards if not (resolved / name).is_file()]
+        zero_byte = [
+            name for name in expected_shards if (resolved / name).is_file() and (resolved / name).stat().st_size == 0
+        ]
+        total_bytes = sum(
+            (resolved / name).stat().st_size for name in expected_shards if (resolved / name).is_file()
+        )
+        ok = not missing and not zero_byte and not incomplete
+        return {
+            "ok": ok,
+            "indexed": True,
+            "index_file": idx_fp.name,
+            "expected_shards": len(expected_shards),
+            "present_shards": len(expected_shards) - len(missing),
+            "tensor_entries": len(weight_map),
+            "total_gib": round(total_bytes / (1024**3), 3),
+            "missing_shards": missing,
+            "zero_byte_shards": zero_byte,
+            "in_flight_incomplete": incomplete,
+        }
+
+    all_weights: list[Path] = []
+    for pattern in CHECKPOINT_PATTERNS:
+        all_weights.extend(sorted(resolved.glob(pattern)))
+    seen: set[Path] = set()
+    unique = [p for p in all_weights if p.is_file() and not (p in seen or seen.add(p))]
+    zero_byte = [p.name for p in unique if p.stat().st_size == 0]
+    total_bytes = sum(p.stat().st_size for p in unique)
+    ok = bool(unique) and not zero_byte and not incomplete
+    return {
+        "ok": ok,
+        "indexed": False,
+        "present_shards": len(unique),
+        "safetensors_shards": len(present_safetensors),
+        "total_gib": round(total_bytes / (1024**3), 3),
+        "zero_byte_shards": zero_byte,
+        "in_flight_incomplete": incomplete,
+        **({} if unique else {"reason": f"No weight files matching {CHECKPOINT_PATTERNS} in {resolved}"}),
+    }
 
 
 def prewarm_checkpoint_pagecache(
@@ -47,25 +111,27 @@ def prewarm_checkpoint_pagecache(
     min_headroom_ratio: float = 1.30,
     force: bool = False,
 ) -> dict[str, Any]:
-    """Fault checkpoint weight files into Linux Host-RAM PageCache via sequential parallel reads.
+    """Fault checkpoint weight files into Host-RAM PageCache via sequential parallel reads.
 
     Prewarm flow:
-        enumerate weight shards --> inspect /proc/meminfo MemAvailable (unless --force)
-                                --> skip safely if free reclaimable RAM < total_bytes * headroom
-                                --> parallel POSIX_FADV_WILLNEED + 16 MiB sequential os.read
-                                --> return byte total, duration, and effective GB/s
+        verify_safetensors_shards --> inspect host available RAM (unless --force)
+                                  --> skip safely if reclaimable RAM < total_bytes * headroom
+                                  --> parallel POSIX_FADV_WILLNEED + 16 MiB sequential os.read
+                                  --> return byte total, duration, and effective GiB/s
     """
     resolved = model_path.resolve()
+    shard_check = verify_safetensors_shards(resolved)
+    if not shard_check.get("ok"):
+        return {"ok": False, "skipped": True, "shard_check": shard_check}
+
     shards: list[Path] = []
     for pattern in CHECKPOINT_PATTERNS:
         shards.extend(sorted(resolved.glob(pattern)))
     seen: set[Path] = set()
     unique_shards = [p for p in shards if p.is_file() and not (p in seen or seen.add(p))]
-    if not unique_shards:
-        return {"ok": False, "skipped": True, "reason": f"No weight files found in {resolved}"}
 
     total_bytes = sum(p.stat().st_size for p in unique_shards)
-    mem_info = read_linux_meminfo()
+    mem_info = read_host_meminfo()
     avail_bytes = mem_info.get("MemAvailable", 0)
     required_bytes = int(total_bytes * min_headroom_ratio)
     if not force and avail_bytes > 0 and avail_bytes < required_bytes:
@@ -124,7 +190,7 @@ def manage_sglang_daemon(
     timeout_seconds: float = 240.0,
     idle_ttl_seconds: float = 3600.0,
 ) -> dict[str, Any]:
-    """Start, reuse, inspect, or stop SGLang's zero-copy CUDA IPC `weight_cache.daemon`."""
+    """Start, reuse, inspect, or stop SGLang's zero-copy IPC `weight_cache.daemon`."""
     state_dir = state_dir.resolve()
     state_dir.mkdir(parents=True, exist_ok=True)
     meta_file = state_dir / "sglang_weight_cache.json"
@@ -158,7 +224,6 @@ def manage_sglang_daemon(
         touch_daemon_activity(meta_file, idle_ttl_seconds=idle_ttl_seconds)
         return {"ok": True, "reused": True, **existing}
 
-    # Signature changed or partial death: stop any prior daemon before reallocating HBM.
     stop_tracked_daemons(meta_file)
 
     sock_prefix = str(state_dir / f"sgl_wc_{signature}")
@@ -326,7 +391,6 @@ def manage_vllm_daemon(
             start_new_session=True,
         )
 
-    # Wait briefly to verify preload did not immediately exit on unsupported CLI/flags.
     deadline = time.monotonic() + ready_wait_seconds
     while time.monotonic() < deadline:
         if proc.poll() is not None:
@@ -353,26 +417,25 @@ def manage_vllm_daemon(
     return {"ok": True, "reused": False, "alive": True, **record}
 
 
-# ------------------------------------------------------------------
-# Low-Level Host Memory, Process-Group, and Fingerprint Helpers
-# ------------------------------------------------------------------
-
-
-def read_linux_meminfo() -> dict[str, int]:
-    """Parse `/proc/meminfo` fields in bytes (returns empty dict on non-Linux hosts)."""
+def read_host_meminfo() -> dict[str, int]:
+    """Parse `/proc/meminfo` in bytes on Linux, with POSIX `sysconf` fallback on macOS/BSD."""
     meminfo = Path("/proc/meminfo")
-    if not meminfo.is_file():
-        return {}
-    out: dict[str, int] = {}
-    for line in meminfo.read_text(encoding="utf-8", errors="ignore").splitlines():
-        if ":" not in line:
-            continue
-        key, rest = line.split(":", 1)
-        parts = rest.strip().split()
-        if parts and parts[0].isdigit():
-            scale = 1024 if len(parts) > 1 and parts[1].lower() == "kb" else 1
-            out[key.strip()] = int(parts[0]) * scale
-    return out
+    if meminfo.is_file():
+        out: dict[str, int] = {}
+        for line in meminfo.read_text(encoding="utf-8", errors="ignore").splitlines():
+            if ":" not in line:
+                continue
+            key, rest = line.split(":", 1)
+            parts = rest.strip().split()
+            if parts and parts[0].isdigit():
+                scale = 1024 if len(parts) > 1 and parts[1].lower() == "kb" else 1
+                out[key.strip()] = int(parts[0]) * scale
+        return out
+    if hasattr(os, "sysconf") and "SC_PAGE_SIZE" in os.sysconf_names:
+        page_sz = int(os.sysconf("SC_PAGE_SIZE"))
+        if "SC_AVPHYS_PAGES" in os.sysconf_names:
+            return {"MemAvailable": int(os.sysconf("SC_AVPHYS_PAGES")) * page_sz}
+    return {}
 
 
 def check_sglang_ipc_quant_allowlist(model_path: Path, explicit_quant: str) -> tuple[bool, str]:
@@ -533,14 +596,19 @@ def stop_tracked_daemons(meta_file: Path) -> dict[str, Any]:
 
 
 def main(argv: list[str] | None = None) -> int:
-    """CLI entry point for PageCache pre-warming and SGLang/vLLM IPC daemon management."""
+    """CLI entry point for shard checks, PageCache pre-warming, and IPC weight daemons."""
     parser = argparse.ArgumentParser(
-        description="Resident GPU IPC WeightCache & Host PageCache Helper"
+        description="Checkpoint Shard Verifier, Host PageCache Pre-Warmer & GPU IPC Weight Daemon"
     )
     sub = parser.add_subparsers(dest="cmd", required=True)
 
+    p_vs = sub.add_parser(
+        "verify-shards", help="Validate safetensors.index.json weight_map completeness"
+    )
+    p_vs.add_argument("--model-path", type=Path, required=True)
+
     p_pw = sub.add_parser(
-        "prewarm-pagecache", help="Fault model shards into Linux Host-RAM PageCache"
+        "prewarm-pagecache", help="Fault model shards into Host-RAM PageCache"
     )
     p_pw.add_argument("--model-path", type=Path, required=True)
     p_pw.add_argument("--threads", type=int, default=12)
@@ -578,7 +646,9 @@ def main(argv: list[str] | None = None) -> int:
     p_reap.add_argument("--meta-file", type=Path, required=True)
 
     args = parser.parse_args(argv)
-    if args.cmd == "prewarm-pagecache":
+    if args.cmd == "verify-shards":
+        res = verify_safetensors_shards(args.model_path)
+    elif args.cmd == "prewarm-pagecache":
         res = prewarm_checkpoint_pagecache(
             args.model_path,
             threads=args.threads,

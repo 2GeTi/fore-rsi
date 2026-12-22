@@ -5,7 +5,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 # Reduce Replica Recovery Latency Through Sleep-Wake Offload and State Reuse
 
-Tearing down and cold-starting an entire inference engine process from disk wastes minutes re-initializing CUDA contexts, reparsing `safetensors` shards, and recapturing execution graphs whenever multi-model controllers time-share GPUs or optimization harnesses restart candidate servers. Multi-level engine sleep-wake offloading, persistent zero-copy CUDA inter-process communication (IPC) weight daemons, and host-RAM PageCache pre-warming trade host DRAM or sidecar HBM retention for sub-second to single-digit-second restarts. Upstream vLLM, SGLang, NVIDIA Dynamo GPU Memory Service (GMS), and ServerlessLLM establish the exact state-survival contracts, and the companion [warm_weights.py](recovery-state-reuse/warm_weights.py) script automates IPC daemon lifecycle and PageCache pre-warming.
+Tearing down and cold-starting an entire inference engine process from disk wastes minutes re-initializing CUDA contexts, reparsing `safetensors` shards, and recapturing execution graphs whenever multi-model controllers time-share GPUs or optimization harnesses restart candidate servers. Multi-level engine sleep-wake offloading, persistent zero-copy CUDA inter-process communication (IPC) weight daemons, and host-RAM PageCache pre-warming trade host DRAM or sidecar HBM retention for sub-second to single-digit-second restarts. Upstream vLLM, SGLang, NVIDIA Dynamo GPU Memory Service (GMS), and ServerlessLLM establish the exact state-survival contracts, and `warm_weights.py` in `<session>/runtime/skills/skills/cache-compile-and-warm-load/scripts/warm_weights.py` automates shard verification, IPC daemon lifecycle, and PageCache pre-warming.
 
 ## Motivation
 
@@ -27,14 +27,14 @@ Recovering active in-flight user streams across replica migration is completely 
 
 ## Method
 
-Use the companion [warm_weights.py](recovery-state-reuse/warm_weights.py) tool to pre-warm host PageCache once per node and manage topology-keyed SGLang or vLLM IPC weight daemons across restarts.
+Use `<session>/runtime/skills/skills/cache-compile-and-warm-load/scripts/warm_weights.py` (`skills/inference/cache-compile-and-warm-load/scripts/warm_weights.py`) to verify checkpoint shards, pre-warm host PageCache once per node, and manage topology-keyed SGLang or vLLM IPC weight daemons across restarts.
 
 ### 1. Host-RAM PageCache Pre-Warming (Universal Fallback Across All Engines and Reshards)
 
-Run once at session start (automatically checks `/proc/meminfo` `MemAvailable` and skips safely if host RAM is tight):
+Run once at session start (automatically verifies shards, checks `/proc/meminfo` `MemAvailable`, and skips safely if host RAM is tight):
 
 ```bash
-WARM_BIN="<path-to-this-category>/recovery-state-reuse/warm_weights.py"
+WARM_BIN="$SESSION_SKILLS_DIR/cache-compile-and-warm-load/scripts/warm_weights.py"
 python3 "$WARM_BIN" prewarm-pagecache --model-path "$MODEL_PATH" --threads 12
 ```
 
@@ -85,7 +85,7 @@ python3 "$WARM_BIN" vllm-daemon stop --state-dir "$SHARED_DIR/wc_state"
 
 ## References
 
-- Companion tool: [warm_weights.py](recovery-state-reuse/warm_weights.py).
+- Bundled skill script: `<session>/runtime/skills/skills/cache-compile-and-warm-load/scripts/warm_weights.py` (`skills/inference/cache-compile-and-warm-load/`).
 - [vLLM Preload / `ipc_cache` and Sleep Mode guides](https://docs.vllm.ai/en/latest/features/sleep_mode/) and [`vllm/model_executor/model_loader/weight_cache/ipc_loader.py`](https://github.com/vllm-project/vllm/blob/6849ca696ac9fbecec29a8a8c47f6ee18aea1ee9/vllm/model_executor/model_loader/weight_cache/ipc_loader.py).
 - [SGLang Weight Cache Daemon (`sglang/srt/weight_cache/daemon.py`)](https://github.com/sgl-project/sglang).
 - [NVIDIA Dynamo GPU Memory Service (GMS) (`weight_artifact.py`)](https://github.com/ai-dynamo/dynamo/blob/7708f041a965e35374af976ab8ad610b95374af/lib/gpu_memory_service/v1/snapshot/weight_artifact.py) and [ServerlessLLM (arXiv:2401.14351v1)](https://arxiv.org/html/2401.14351v1).

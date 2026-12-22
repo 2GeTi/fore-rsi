@@ -1,13 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
+# Adapted from Apache-2.0 live hot-reload and process-state guard mechanisms in
+# sgl-project/sglang (examples/plugins/forward_hot_reload) and open-agent-infra/RSInfer.
 
-"""AST-scoped incremental Python/Triton hot-rebinding transaction engine for resident workers.
+"""AST-scoped incremental Python/Triton/TileLang hot-rebinding engine for resident workers.
 
 Compiles only modified function/class definitions without re-running module-level registrations,
 mutates existing class methods in place so already-instantiated `nn.Module` and `Scheduler`
 objects switch immediately, updates `from pkg.mod import fn` aliases across `sys.modules`, clears
-sibling `@triton.jit` caches, wraps rebound callables with execution counters to detect `0`-call
-dead edits, and provides deterministic reverse rollback.
+sibling `@triton.jit` and `@tilelang.jit` caches, wraps rebound callables with execution counters
+to detect `0`-call dead edits, and provides deterministic reverse rollback across CUDA, ROCm,
+MetaX MACA, Ascend NPU (`torch_npu`), and CPU runtimes.
 
 Compatible with Python 3.10+ target inference environments with zero third-party dependencies.
 """
@@ -18,19 +21,25 @@ import ast
 import contextlib
 import enum
 import functools
+import hashlib
 import importlib
 import inspect
+import os
 import sys
 import time
-from collections.abc import Callable
-from types import CodeType, ModuleType
+from collections.abc import Callable, Iterable
+from types import CodeType, FunctionType, ModuleType
 from typing import Any
 
 __all__ = [
     "ColdRestartRequiredError",
     "HotRebindTransaction",
+    "ProcessStateGuard",
+    "capture_parameter_layout",
     "code_semantics_equal",
     "compile_incremental_diff",
+    "device_empty_cache",
+    "device_synchronize",
 ]
 
 SKIPPED_CLASS_ATTRS = frozenset(
@@ -47,6 +56,48 @@ SKIPPED_CLASS_ATTRS = frozenset(
 )
 
 
+def device_synchronize(torch_mod: Any | None = None) -> None:
+    """Synchronize active CUDA/ROCm/MACA or Huawei Ascend NPU streams when available."""
+    mod = torch_mod if torch_mod is not None else sys.modules.get("torch")
+    if mod is None:
+        return
+    cuda_mod = getattr(mod, "cuda", None)
+    if (
+        cuda_mod is not None
+        and callable(getattr(cuda_mod, "is_available", None))
+        and cuda_mod.is_available()
+    ):
+        cuda_mod.synchronize()
+    npu_mod = getattr(mod, "npu", None)
+    if (
+        npu_mod is not None
+        and callable(getattr(npu_mod, "is_available", None))
+        and npu_mod.is_available()
+    ):
+        npu_mod.synchronize()
+
+
+def device_empty_cache(torch_mod: Any | None = None) -> None:
+    """Release cached allocator blocks across CUDA/ROCm/MACA and Huawei Ascend NPU runtimes."""
+    mod = torch_mod if torch_mod is not None else sys.modules.get("torch")
+    if mod is None:
+        return
+    cuda_mod = getattr(mod, "cuda", None)
+    if (
+        cuda_mod is not None
+        and callable(getattr(cuda_mod, "is_available", None))
+        and cuda_mod.is_available()
+    ):
+        cuda_mod.empty_cache()
+    npu_mod = getattr(mod, "npu", None)
+    if (
+        npu_mod is not None
+        and callable(getattr(npu_mod, "is_available", None))
+        and npu_mod.is_available()
+    ):
+        npu_mod.empty_cache()
+
+
 class ColdRestartRequiredError(RuntimeError):
     """Raised before mutating worker state when an edit cannot safely hot-rebind in place."""
 
@@ -58,13 +109,18 @@ class HotRebindTransaction:
         apply(modules) --> compile_incremental_diff per module (abort before mutation on structural edits)
                        --> invalidate import caches & wrap op registries idempotently
                        --> mutate class methods / module symbols / cross-module aliases
-                       --> clear sibling @triton.jit caches & attach call_counts wrappers
+                       --> clear sibling @triton.jit / @tilelang.jit caches & attach call_counts
                        --> [on error or rejected eval] rollback() runs restorers in LIFO order
     """
 
-    def __init__(self, *, alias_package_prefixes: tuple[str, ...] = ("sglang", "vllm")) -> None:
+    def __init__(
+        self,
+        *,
+        alias_package_prefixes: tuple[str, ...] = ("sglang", "vllm", "vllm_ascend"),
+    ) -> None:
         """Initialize an empty transaction with call counters and a LIFO restorer stack."""
-        self.alias_package_prefixes = alias_package_prefixes
+        self.alias_package_prefixes = _normalize_package_prefixes(alias_package_prefixes)
+        self._effective_package_prefixes = self.alias_package_prefixes
         self.call_counts: dict[str, int] = {}
         self.rebound_symbols: list[str] = []
         self.touched_classes: list[str] = []
@@ -75,16 +131,26 @@ class HotRebindTransaction:
         modules: list[dict[str, str]],
         *,
         registry_guards: list[tuple[Any, str, dict[str, Any]]] | None = None,
+        extra_package_prefixes: Iterable[str] = (),
     ) -> dict[str, Any]:
-        """Compile and rebind changed definitions across `modules` atomically.
-
-        Each item in `modules` provides `module_name`, `new_source`, and optional
-        `original_source`. Rolls back partial mutations automatically if any module fails.
-        """
+        """Compile and rebind changed definitions across `modules` atomically."""
         started = time.monotonic()
         importlib.invalidate_caches()
+        env_ext_pkgs = [
+            part.strip()
+            for raw in (os.environ.get("SGLANG_EXTERNAL_MODEL_PACKAGE", ""),)
+            for part in raw.replace(":", ",").split(",")
+            if part.strip()
+        ]
+        mod_root_pkgs = [
+            str(entry["module_name"]).split(".", 1)[0]
+            for entry in modules
+            if entry.get("module_name")
+        ]
+        self._effective_package_prefixes = _normalize_package_prefixes(
+            (*self.alias_package_prefixes, *extra_package_prefixes, *env_ext_pkgs, *mod_root_pkgs)
+        )
 
-        # Stage 1: Parse and compile all module diffs upfront before mutating live state.
         compiled_plan: list[tuple[ModuleType, CodeType]] = []
         for entry in modules:
             mod_name = str(entry["module_name"])
@@ -101,10 +167,8 @@ class HotRebindTransaction:
             )
             compiled_plan.append((mod, code_obj))
 
-        # Stage 2: Guard duplicate operator registries (such as vLLM CustomOp.register).
         registry_restorers = install_idempotent_registries(registry_guards or [])
 
-        # Stage 3: Execute compiled definitions and rebind changed attributes in place.
         try:
             for mod, code_obj in compiled_plan:
                 self.rebind_module(mod, code_obj)
@@ -118,11 +182,12 @@ class HotRebindTransaction:
         return {
             "rebound_symbols": list(self.rebound_symbols),
             "touched_classes": list(self.touched_classes),
+            "alias_package_prefixes": list(self._effective_package_prefixes),
             "elapsed_seconds": round(time.monotonic() - started, 4),
         }
 
     def rollback(self) -> None:
-        """Restore every mutated class method, module symbol, alias, and Triton cache in LIFO order."""
+        """Restore every mutated class method, module symbol, alias, and JIT cache in LIFO order."""
         while self.restorers:
             restore_fn = self.restorers.pop()
             with contextlib.suppress(AttributeError, TypeError, RuntimeError):
@@ -161,34 +226,35 @@ class HotRebindTransaction:
             if code_semantics_equal(old_val, new_val):
                 continue
 
+            rebound_val = _rebind_callable_globals(new_val, mod.__dict__)
             sym_tag = f"{mod_short}:{name}"
-            bound_val = self.wrap_with_counter(new_val, sym_tag)
+            bound_val = self.wrap_with_counter(rebound_val, sym_tag)
             mod.__dict__[name] = bound_val
             self.rebound_symbols.append(sym_tag)
 
-            if is_triton_jit_function(new_val):
-                clear_sibling_triton_caches(mod)
+            if is_dsl_jit_function(new_val):
+                clear_sibling_jit_caches(mod)
 
-            needs_triton_clear = is_triton_jit_function(old_val) or is_triton_jit_function(new_val)
+            needs_jit_clear = is_dsl_jit_function(old_val) or is_dsl_jit_function(new_val)
 
             def restore_module_symbol(
                 *,
                 target_mod: ModuleType = mod,
                 attr_name: str = name,
                 previous: Any = old_val,
-                clear_triton: bool = needs_triton_clear,
+                clear_jit: bool = needs_jit_clear,
             ) -> None:
                 if previous is inspect.Parameter.empty:
                     target_mod.__dict__.pop(attr_name, None)
                 else:
                     target_mod.__dict__[attr_name] = previous
-                if clear_triton:
-                    clear_sibling_triton_caches(target_mod)
+                if clear_jit:
+                    clear_sibling_jit_caches(target_mod)
 
             self.restorers.append(restore_module_symbol)
 
             if old_val is not inspect.Parameter.empty and (
-                callable(old_val) or is_triton_jit_function(old_val)
+                callable(old_val) or is_dsl_jit_function(old_val)
             ):
                 self.rebind_module_aliases(mod, name, old_val, bound_val)
 
@@ -201,6 +267,7 @@ class HotRebindTransaction:
         new_cls: type[Any],
     ) -> None:
         """Mutate changed methods/descriptors directly on `old_cls` so live instances update."""
+        mod_globals = sys.modules[mod_name].__dict__ if mod_name in sys.modules else None
         touched = False
         for attr_name, new_attr in new_cls.__dict__.items():
             if attr_name in SKIPPED_CLASS_ATTRS:
@@ -210,8 +277,13 @@ class HotRebindTransaction:
             if prev_attr is new_attr or descriptor_semantics_equal(prev_attr, new_attr):
                 continue
 
+            rebound_attr = (
+                _rebind_callable_globals(new_attr, mod_globals)
+                if mod_globals is not None
+                else new_attr
+            )
             sym_tag = f"{mod_short}:{cls_name}.{attr_name}"
-            wrapped = self.wrap_descriptor_or_callable(new_attr, sym_tag)
+            wrapped = self.wrap_descriptor_or_callable(rebound_attr, sym_tag)
             setattr(old_cls, attr_name, wrapped)
             self.rebound_symbols.append(sym_tag)
             touched = True
@@ -240,19 +312,19 @@ class HotRebindTransaction:
         old_val: Any,
         new_val: Any,
     ) -> None:
-        """Update `from origin_mod import symbol_name` bindings across loaded engine modules."""
+        """Update `from origin_mod import symbol_name` bindings across loaded engine and plugin modules."""
         for other_name, other_mod in list(sys.modules.items()):
             if (
                 other_mod is None
                 or other_mod is origin_mod
-                or not other_name.startswith(self.alias_package_prefixes)
+                or not _matches_package_prefixes(other_name, self._effective_package_prefixes)
             ):
                 continue
             other_dict = getattr(other_mod, "__dict__", None)
             if isinstance(other_dict, dict) and other_dict.get(symbol_name) is old_val:
                 other_dict[symbol_name] = new_val
-                if is_triton_jit_function(new_val):
-                    clear_sibling_triton_caches(other_mod)
+                if is_dsl_jit_function(new_val):
+                    clear_sibling_jit_caches(other_mod)
 
                 def restore_alias(
                     target_dict: dict[str, Any] = other_dict,
@@ -261,8 +333,8 @@ class HotRebindTransaction:
                     previous: Any = old_val,
                 ) -> None:
                     target_dict[key] = previous
-                    if is_triton_jit_function(previous):
-                        clear_sibling_triton_caches(target_mod)
+                    if is_dsl_jit_function(previous):
+                        clear_sibling_jit_caches(target_mod)
 
                 self.restorers.append(restore_alias)
 
@@ -290,11 +362,7 @@ class HotRebindTransaction:
 
 
 def compile_incremental_diff(original_source: str, new_source: str, filename: str) -> CodeType:
-    """Compile only changed top-level definitions without re-running unchanged module setup.
-
-    Raises `ColdRestartRequiredError` if an existing top-level class/function/global is deleted
-    or if arbitrary top-level imperative statements changed.
-    """
+    """Compile only changed top-level definitions without re-running unchanged module setup."""
     before = ast.parse(original_source, filename=filename)
     after = ast.parse(new_source, filename=filename)
 
@@ -432,17 +500,17 @@ def bytecode_signature(code_obj: CodeType) -> tuple[Any, ...]:
     )
 
 
-def is_triton_jit_function(obj: Any) -> bool:
-    """Duck-type check for `@triton.jit` `JITFunction` objects without importing Triton."""
-    return hasattr(obj, "cache") and hasattr(obj, "run")
+def is_dsl_jit_function(obj: Any) -> bool:
+    """Duck-type check for `@triton.jit` or `@tilelang.jit` objects without importing DSLs."""
+    return (hasattr(obj, "cache") and hasattr(obj, "run")) or hasattr(obj, "_kernel_cache")
 
 
-def clear_sibling_triton_caches(mod: ModuleType) -> None:
-    """Clear `.cache` and `.device_caches` on all `@triton.jit` functions in `mod`."""
+def clear_sibling_jit_caches(mod: ModuleType) -> None:
+    """Clear `.cache`, `.device_caches`, and `._kernel_cache` across DSL JIT functions in `mod`."""
     for val in list(mod.__dict__.values()):
-        if not is_triton_jit_function(val):
+        if not is_dsl_jit_function(val):
             continue
-        for attr_name in ("cache", "device_caches"):
+        for attr_name in ("cache", "device_caches", "_kernel_cache"):
             cache_dict = getattr(val, attr_name, None)
             if isinstance(cache_dict, dict):
                 cache_dict.clear()
@@ -473,3 +541,216 @@ def install_idempotent_registries(
             lambda cls=owner_cls, attr=register_attr, desc=raw_descriptor: setattr(cls, attr, desc)
         )
     return restorers
+
+
+def _normalize_package_prefixes(prefixes: Iterable[str]) -> tuple[str, ...]:
+    """Deduplicate non-empty package prefixes while stripping trailing dots."""
+    seen: dict[str, None] = {}
+    for raw in prefixes:
+        cleaned = str(raw).strip().strip(".")
+        if cleaned:
+            seen.setdefault(cleaned, None)
+    return tuple(seen)
+
+
+def _rebind_callable_globals(obj: Any, target_globals: dict[str, Any]) -> Any:
+    """Bind compiled functions, descriptors, or `@triton.jit` wrappers to live `mod.__dict__`."""
+    if inspect.isfunction(obj):
+        if obj.__globals__ is target_globals:
+            return obj
+        rebound = FunctionType(
+            obj.__code__,
+            target_globals,
+            name=obj.__name__,
+            argdefs=obj.__defaults__,
+            closure=obj.__closure__,
+        )
+        rebound.__kwdefaults__ = obj.__kwdefaults__
+        rebound.__annotations__ = dict(getattr(obj, "__annotations__", {}))
+        rebound.__doc__ = obj.__doc__
+        rebound.__qualname__ = obj.__qualname__
+        rebound.__module__ = obj.__module__
+        rebound.__dict__.update(obj.__dict__)
+        return rebound
+    if isinstance(obj, staticmethod):
+        return staticmethod(_rebind_callable_globals(obj.__func__, target_globals))
+    if isinstance(obj, classmethod):
+        return classmethod(_rebind_callable_globals(obj.__func__, target_globals))
+    if isinstance(obj, property):
+        return property(
+            _rebind_callable_globals(obj.fget, target_globals) if obj.fget else None,
+            _rebind_callable_globals(obj.fset, target_globals) if obj.fset else None,
+            _rebind_callable_globals(obj.fdel, target_globals) if obj.fdel else None,
+            obj.__doc__,
+        )
+    if is_dsl_jit_function(obj) and inspect.isfunction(getattr(obj, "fn", None)):
+        obj.fn = _rebind_callable_globals(obj.fn, target_globals)
+    return obj
+
+
+def _matches_package_prefixes(module_name: str, prefixes: tuple[str, ...]) -> bool:
+    """Return True if `module_name` belongs to any package in `prefixes`."""
+    return any(module_name == pkg or module_name.startswith(f"{pkg}.") for pkg in prefixes)
+
+
+def capture_parameter_layout(
+    model: Any,
+) -> tuple[tuple[str, int, tuple[int, ...], tuple[int, ...], str], ...]:
+    """Snapshot `(name, data_ptr, shape, stride, dtype)` across `model.named_parameters()`."""
+    if model is None or not hasattr(model, "named_parameters"):
+        return ()
+    return tuple(
+        (
+            str(name),
+            int(param.data_ptr()),
+            tuple(int(dim) for dim in param.shape),
+            tuple(int(st) for st in param.stride()),
+            str(param.dtype),
+        )
+        for name, param in model.named_parameters()
+    )
+
+
+class ProcessStateGuard:
+    """Guard resident worker `torch` precision/stream flags, `sys.path`, and model parameter layout."""
+
+    def __init__(self, torch_module: Any | None = None) -> None:
+        self._torch_override = torch_module
+        self._reference_state: dict[str, Any] | None = None
+        self._reference_layout: (
+            tuple[tuple[str, int, tuple[int, ...], tuple[int, ...], str], ...] | None
+        ) = None
+        self.tainted_reason: str | None = None
+
+    def _torch(self) -> Any | None:
+        if self._torch_override is not None:
+            return self._torch_override
+        return sys.modules.get("torch")
+
+    def snapshot_process_state(self) -> dict[str, Any]:
+        """Fingerprint global `torch` precision/determinism/stream flags, `sys.path`, and env keys."""
+        torch_mod = self._torch()
+        flags: dict[str, Any] = {}
+        if torch_mod is not None:
+            backends = getattr(torch_mod, "backends", None)
+            cuda_be = getattr(backends, "cuda", None)
+            matmul_be = getattr(cuda_be, "matmul", None)
+            cudnn_be = getattr(backends, "cudnn", None)
+            cuda_mod = getattr(torch_mod, "cuda", None)
+            npu_mod = getattr(torch_mod, "npu", None)
+
+            _read_flag(flags, "default_dtype", lambda: str(torch_mod.get_default_dtype()))
+            _read_flag(flags, "matmul_precision", torch_mod.get_float32_matmul_precision)
+            _read_flag(flags, "tf32_matmul", lambda: bool(matmul_be.allow_tf32))
+            _read_flag(
+                flags,
+                "fp16_reduced_precision_reduction",
+                lambda: bool(matmul_be.allow_fp16_reduced_precision_reduction),
+            )
+            _read_flag(
+                flags,
+                "bf16_reduced_precision_reduction",
+                lambda: bool(matmul_be.allow_bf16_reduced_precision_reduction),
+            )
+            _read_flag(flags, "tf32_cudnn", lambda: bool(cudnn_be.allow_tf32))
+            _read_flag(flags, "cudnn_deterministic", lambda: bool(cudnn_be.deterministic))
+            _read_flag(flags, "cudnn_benchmark", lambda: bool(cudnn_be.benchmark))
+            _read_flag(
+                flags,
+                "deterministic_algorithms",
+                lambda: bool(torch_mod.are_deterministic_algorithms_enabled()),
+            )
+            _read_flag(flags, "grad_enabled", lambda: bool(torch_mod.is_grad_enabled()))
+            _read_flag(flags, "inference_mode", lambda: bool(torch_mod.is_inference_mode_enabled()))
+            _read_flag(
+                flags,
+                "current_stream",
+                lambda: (
+                    int(cuda_mod.current_stream().cuda_stream)
+                    if cuda_mod is not None and cuda_mod.is_available()
+                    else None
+                ),
+            )
+            _read_flag(
+                flags,
+                "current_npu_stream",
+                lambda: (
+                    int(npu_mod.current_stream().npu_stream)
+                    if npu_mod is not None
+                    and callable(getattr(npu_mod, "is_available", None))
+                    and npu_mod.is_available()
+                    else None
+                ),
+            )
+        return {
+            "flags": flags,
+            "env": {
+                key: hashlib.sha256(val.encode("utf-8", errors="replace")).hexdigest()[:12]
+                for key, val in os.environ.items()
+            },
+            "path": hashlib.sha256(
+                "\0".join(sys.path).encode("utf-8", errors="replace")
+            ).hexdigest()[:12],
+        }
+
+    def ensure_reference(self, model: Any = None) -> None:
+        """Capture baseline process flags and model parameter layout once before hot mutations."""
+        if self._reference_state is None:
+            self._reference_state = self.snapshot_process_state()
+        if self._reference_layout is None and model is not None:
+            self._reference_layout = capture_parameter_layout(model)
+
+    def state_drift(self) -> dict[str, list[str]]:
+        """Compare current process flags, `sys.path`, and env digests against baseline reference."""
+        if self._reference_state is None:
+            return {"flags": [], "path": [], "env": []}
+        before = self._reference_state
+        after = self.snapshot_process_state()
+        moved: dict[str, list[str]] = {"flags": [], "path": [], "env": []}
+        for key in sorted(set(before["flags"]) | set(after["flags"])):
+            was, now = before["flags"].get(key), after["flags"].get(key)
+            if was != now:
+                moved["flags"].append(f"{key}: {was!r} -> {now!r}")
+        if before["path"] != after["path"]:
+            moved["path"].append("sys.path modified")
+        for key in sorted(set(before["env"]) | set(after["env"])):
+            was, now = before["env"].get(key), after["env"].get(key)
+            if was != now:
+                kind = "added" if was is None else ("removed" if now is None else "changed")
+                moved["env"].append(f"{key} ({kind})")
+        return moved
+
+    def verify_parameter_layout(self, model: Any) -> None:
+        """Raise `ColdRestartRequiredError` if `model.named_parameters()` pointers or shapes changed."""
+        if model is None or self._reference_layout is None:
+            return
+        current = capture_parameter_layout(model)
+        if current == self._reference_layout:
+            return
+        detail = f"parameter count {len(self._reference_layout)} -> {len(current)}"
+        for exp, got in zip(self._reference_layout, current, strict=False):
+            if exp != got:
+                detail = f"parameter {exp[0]!r} changed from {exp[1:]} to {got[1:]}"
+                break
+        raise ColdRestartRequiredError(
+            f"Candidate mutated resident model parameter layout ({detail}); cold restart required."
+        )
+
+    def verify_process_state(self) -> None:
+        """Raise `ColdRestartRequiredError` if global `torch` flags, stream, or `sys.path` drifted."""
+        moved = self.state_drift()
+        fatal = moved["flags"] + moved["path"]
+        if fatal:
+            raise ColdRestartRequiredError(
+                "Resident worker process state drifted after hot transaction ("
+                + "; ".join(fatal)
+                + "); cold restart required."
+            )
+
+
+def _read_flag(target: dict[str, Any], name: str, getter: Callable[[], Any]) -> None:
+    """Read one process-state getter safely across CUDA, MACA, ROCm, Ascend NPU, and CPU builds."""
+    try:
+        target[name] = getter()
+    except Exception as exc:
+        target[name] = f"unavailable:{type(exc).__name__}"

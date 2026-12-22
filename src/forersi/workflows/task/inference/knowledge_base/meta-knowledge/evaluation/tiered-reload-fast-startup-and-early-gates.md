@@ -26,11 +26,12 @@ Route every candidate to the cheapest sound verification tier according to what 
 | Edit Scope | Fastest Sound Verification Path | Expected Overhead | Bundled Tool / Knowledge Entry |
 | --- | --- | --- | --- |
 | New C++/CUDA extension or structural memory/graph dry-run | Pre-compile `.so` on CPU (`0 s` GPU wait); optional `--load-format dummy` graph/VRAM check (`reference`) | `0–10 s` | [startup-precompile-and-graph-bucket-pruning.md](../../knowledge/compiler-runtime/startup-precompile-and-graph-bucket-pruning.md) |
-| Isolated custom Triton/CUDA operator | Standalone 1-GPU shape-locked CUDA Graph harness (`shared/benchmarks/`, L2 flushed, `reference`) | `5–15 s` | [steady-state-attribution-warm-reuse-and-anti-gaming.md](steady-state-attribution-warm-reuse-and-anti-gaming.md) |
-| Out-of-graph scheduler / batching policy | Live worker attribute refresh + optional `tensor.resize_()` pool expansion (`reference`) | `<1 s` update | [sglang_hot_hook.py](../../knowledge/compiler-runtime/in-process-hot-rebinding-and-graph-recapture/sglang_hot_hook.py) (`policy`) |
-| Localized Python/Triton/C++ layer or spec-verify code (non-FX-inlined) | All-rank AST hot-rebind + `call_counts > 0` dead-code check + selective CUDA/ACL Graph recapture (`reference`) | `2–8 s` swap | [in-process-hot-rebinding-and-graph-recapture.md](../../knowledge/compiler-runtime/in-process-hot-rebinding-and-graph-recapture.md) |
-| `torch.compile` FX-inlined model layer or clean `valid` promotion (same TP/DP/EP) | Cached restart with persistent FX/JIT caches + zero-copy GPU IPC WeightCache daemon (`<1 s` weights) | `15–35 s` boot | [warm_weights.py](../../knowledge/model-loading-storage/recovery-state-reuse/warm_weights.py) (`sglang-daemon` / `vllm-daemon`) |
-| Parallel topology change (`TP/DP/EP/PP` reshard) | Tear down old IPC daemon; restart from pre-warmed Host-RAM PageCache (`>35 GB/s`) or `fastsafetensors` | `20–50 s` boot | [warm_weights.py](../../knowledge/model-loading-storage/recovery-state-reuse/warm_weights.py) (`prewarm-pagecache`) |
+| Isolated custom Triton/TileLang/CUDA/AscendC operator or sublayer | Single-device `<5 s` replay over captured Rank-0 strided tensors & live MoE/DSA/speculative routing snapshots (`reference`) | `2–5 s` | `replay-layer-in-seconds/scripts/layer_capture_replay.py` (`replay`) |
+| Standalone shape-locked microbenchmark without live captures | Standalone 1-GPU shape-locked CUDA Graph harness (`shared/benchmarks/`, L2 flushed, `reference`) | `5–15 s` | [steady-state-attribution-warm-reuse-and-anti-gaming.md](steady-state-attribution-warm-reuse-and-anti-gaming.md) |
+| Out-of-graph scheduler / batching policy | Live worker attribute refresh + optional `tensor.resize_()` pool expansion (`reference`) | `<1 s` update | `hot-reload-live-server/scripts/sglang_hot_hook.py` (`policy`) |
+| Localized Python/Triton/TileLang/C++ layer or spec-verify code (non-FX-inlined) | All-rank AST hot-rebind + `call_counts > 0` dead-code check + selective device graph recapture (`reference`) | `2–8 s` swap | [in-process-hot-rebinding-and-graph-recapture.md](../../knowledge/compiler-runtime/in-process-hot-rebinding-and-graph-recapture.md) |
+| `torch.compile` FX-inlined model layer or clean `valid` promotion (same TP/DP/EP) | Cached restart with persistent FX/JIT caches + zero-copy GPU IPC WeightCache daemon (`<1 s` weights) | `15–35 s` boot | `cache-compile-and-warm-load/scripts/warm_weights.py` (`sglang-daemon` / `vllm-daemon`) |
+| Parallel topology change (`TP/DP/EP/PP` reshard) | Tear down old IPC daemon; restart from pre-warmed Host-RAM PageCache (`>35 GB/s`) or `fastsafetensors` | `20–50 s` boot | `cache-compile-and-warm-load/scripts/warm_weights.py` (`prewarm-pagecache`) |
 
 ## Practice
 
@@ -38,9 +39,9 @@ Scale how much of the five-tier stack you wire during `Experimenter`'s `study_en
 
 1. Set up persistent caches and startup-sweep pruning immediately, adding weight residency when the budget will amortize it:
    - Export all persistent compiler/FX caches under `<cache-dir>/workflows/task-inference/` (isolating per-worker `TORCH_EXTENSIONS_DIR` build folders) and set `SGLANG_JIT_DEEPGEMM_PRECOMPILE=0`, `SGLANG_SKIP_SGL_KERNEL_VERSION_CHECK=1`, `FLASHINFER_DISABLE_VERSION_CHECK=1`, `TORCHINDUCTOR_FX_GRAPH_CACHE=1` as detailed in [startup-precompile-and-graph-bucket-pruning.md](../../knowledge/compiler-runtime/startup-precompile-and-graph-bucket-pruning.md).
-   - On longer or unbounded runs (or later waves when cold weight loading becomes the dominant bottleneck), fault checkpoint files into Linux DDR5 PageCache and start the matching GPU IPC weight daemon via [warm_weights.py](../../knowledge/model-loading-storage/recovery-state-reuse/warm_weights.py); on tight or short budgets, skip upfront daemon bring-up so `#0` and early candidates run right away:
+   - On longer or unbounded runs (or later waves when cold weight loading becomes the dominant bottleneck), fault checkpoint files into Linux DDR5 PageCache and start the matching GPU IPC weight daemon via `cache-compile-and-warm-load/scripts/warm_weights.py`; on tight or short budgets, skip upfront daemon bring-up so `#0` and early candidates run right away:
      ```bash
-     WARM_PY="<inference_kb>/knowledge/model-loading-storage/recovery-state-reuse/warm_weights.py"
+     WARM_PY="$SESSION_SKILLS_DIR/cache-compile-and-warm-load/scripts/warm_weights.py"
      python3 "$WARM_PY" prewarm-pagecache --model-path "$MODEL_PATH" --threads 12
 
      # For SGLang (--weight-cache-mode client) or vLLM (--load-format ipc_cache):
@@ -49,16 +50,16 @@ Scale how much of the five-tier stack you wire during `Experimenter`'s `study_en
      ```
 
 2. Lock `#0` golden numerical fidelity and concurrency noise floor once (`~3 s`):
-   - On baseline `#0`'s live server, run [fast_eval_gates.py](tiered-reload-fast-startup-and-early-gates/fast_eval_gates.py) `calibrate` to freeze deterministic `input_ids` outputs and self-calibrate single-vs-batched teacher-forced probability drift (`eps_mean_dp`, `eps_p95_dp`):
+   - On baseline `#0`'s live server, run `fast-screen-and-kl-verify/scripts/fast_eval_gates.py` `calibrate` to freeze deterministic `input_ids` outputs and self-calibrate single-vs-batched teacher-forced probability drift (`eps_mean_dp`, `eps_p95_dp`):
      ```bash
-     GATE_PY="<inference_kb>/meta-knowledge/evaluation/tiered-reload-fast-startup-and-early-gates/fast_eval_gates.py"
+     GATE_PY="$SESSION_SKILLS_DIR/fast-screen-and-kl-verify/scripts/fast_eval_gates.py"
      python3 "$GATE_PY" calibrate --engine sglang --url http://127.0.0.1:30000 \
        --model-path "$MODEL_PATH" --out "$SHARED_DIR/golden_ref.json"
      ```
 
 3. Screen candidates fast (`0`-GPU build -> hot-swap or trimmed-bucket boot -> 2s fidelity & liveness gate):
-   - Compile any custom C++/CUDA extension on CPU (`CUDA_VISIBLE_DEVICES=""`) before claiming GPU units; bounce build/syntax errors immediately via `return_queued_experiment(..., retire=false)`.
-   - Apply localized edits via [sglang_hot_hook.py](../../knowledge/compiler-runtime/in-process-hot-rebinding-and-graph-recapture/sglang_hot_hook.py) or [vllm_hot_extension.py](../../knowledge/compiler-runtime/in-process-hot-rebinding-and-graph-recapture/vllm_hot_extension.py) (or boot with trimmed screening buckets `--cuda-graph-bs 1 2 4 8 16` / `cudagraph_capture_sizes` against the IPC weight daemon).
+   - Compile any custom C++/CUDA/ROCm/MACA/Ascend extension on CPU (`CUDA_VISIBLE_DEVICES=""`) before claiming accelerator units; bounce build/syntax errors immediately via `return_queued_experiment(..., retire=false)`.
+   - Apply localized edits via `hot-reload-live-server/scripts/sglang_hot_hook.py` or `vllm_hot_extension.py` (or boot with trimmed screening buckets `--cuda-graph-bs 1 2 4 8 16` / `cudagraph_capture_sizes` against the IPC weight daemon).
    - Run the 2-second lossless gate before starting multi-minute traffic sweeps, using `--mode exact` for scheduler/cache/host edits (strict byte-exact token parity) and `--mode kernel` for low-precision kernel/graph edits (byte-exact fast path + teacher-forced probability alignment fallback):
      ```bash
      python3 "$GATE_PY" verify --engine sglang --url http://127.0.0.1:30000 \
@@ -86,6 +87,6 @@ Never record measurements taken with `--load-format dummy`, trimmed CUDA Graph b
 
 On an 8-GPU FP8 MoE serving task where cold disk reload + full DeepGEMM sweep + 32-bucket CUDA Graph capture takes `143 s` per boot and a two-concurrency benchmark takes `180 s`, cold-restarting per concurrency costs `~10.7 minutes` per candidate (~5 trials/hour). Running `warm_weights.py` (`<1 s` IPC weight attach + PageCache fallback), setting `SGLANG_JIT_DEEPGEMM_PRECOMPILE=0` + `TORCHINDUCTOR_FX_GRAPH_CACHE=1`, screening localized edits via `sglang_hot_hook.py` / `vllm_hot_extension.py` (`2–6 s` graph swap), gating traffic behind `fast_eval_gates.py verify` (`~2 s`) and `check-stream` anytime-valid early stopping (`<25 s` median cost on dead/regressed edits), and running clean single-boot multi-concurrency `valid` confirmation only on survivors multiplies effective exploration throughput by `4x–8x` with zero survivorship or mutation-drift pollution.
 
-- Companion tool: [fast_eval_gates.py](tiered-reload-fast-startup-and-early-gates/fast_eval_gates.py).
-- Companion domain entries: [in-process-hot-rebinding-and-graph-recapture.md](../../knowledge/compiler-runtime/in-process-hot-rebinding-and-graph-recapture.md), [startup-precompile-and-graph-bucket-pruning.md](../../knowledge/compiler-runtime/startup-precompile-and-graph-bucket-pruning.md), [recovery-state-reuse.md](../../knowledge/model-loading-storage/recovery-state-reuse.md), and [divergence-prefix-comparison.md](../../knowledge/measurement-simulation/divergence-prefix-comparison.md).
+- Bundled skill script: `<session>/runtime/skills/skills/fast-screen-and-kl-verify/scripts/fast_eval_gates.py` (`skills/inference/fast-screen-and-kl-verify/`).
+- Companion domain entries: [sublayer-capture-replay-and-stage-inventory.md](../../knowledge/measurement-simulation/sublayer-capture-replay-and-stage-inventory.md), [in-process-hot-rebinding-and-graph-recapture.md](../../knowledge/compiler-runtime/in-process-hot-rebinding-and-graph-recapture.md), [startup-precompile-and-graph-bucket-pruning.md](../../knowledge/compiler-runtime/startup-precompile-and-graph-bucket-pruning.md), [recovery-state-reuse.md](../../knowledge/model-loading-storage/recovery-state-reuse.md), and [divergence-prefix-comparison.md](../../knowledge/measurement-simulation/divergence-prefix-comparison.md).
 - External references: [RSInfer (arXiv:2612.05815)](https://arxiv.org/abs/2612.05815), [InferRSI confidence-sequence & service-reuse harness (`InferMatrixLab/InferRSI`)](https://github.com/InferMatrixLab/InferRSI), [Waudby-Smith & Ramdas anytime-valid betting confidence sequences (arXiv:2006.04347)](https://arxiv.org/abs/2006.04347), and [RedRSI-Serve (`redai-studio/RedRSI-Serve`)](https://github.com/redai-studio/RedRSI-Serve).

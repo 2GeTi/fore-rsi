@@ -57,3 +57,15 @@ forersi resume --session sglang-opt --skill ./custom-kernel-skill
 ```
 
 Each session snapshots mounted skills into `<session>/runtime/skills/` so detached runs, `forersi resume`, relocated session folders, and managed `rsi-default` inner runs stay self-contained. Blind `Checker` reviews and read-only `forersi check` walkthroughs never mount optional task skills.
+
+## Packaged inference acceleration skills
+
+ForeRSI ships five zero-dependency inference experiment-acceleration skills under `skills/inference/`, mounted automatically by `--workflow task-inference` (and available on demand in any workflow via `--skill inference` or by individual skill name):
+
+| Skill | Purpose and Bundled Assets |
+| --- | --- |
+| `inference/cache-compile-and-warm-load` | Bind persistent compiler/JIT caches across restarts and containers, verify `safetensors` shard indices, pre-warm Host-RAM PageCache, and manage GPU IPC weight daemons (`scripts/warm_weights.py`). |
+| `inference/profile-stage-bottlenecks` | Capture and parse stage-separated prefill/decode PyTorch traces across CUDA, ROCm, MetaX MACA, and Ascend NPU, run three-table fusion/overlap triage against upstream catalogs, scan real env gates, and compute GEMM Roofline saveable bounds (`scripts/stage_trace_inventory.py`, `scripts/analyze_llm_torch_profile.py`, `scripts/diff_inventory.py`, `scripts/scan_env_gates.py`, `references/`). |
+| `inference/replay-layer-in-seconds` | Capture Rank-0 target and speculative draft sublayer activations, physical strides, and MoE/sparse routing skew, apply universal kernel correctness rules, and replay candidate kernels on 1 accelerator in `<5 s` (`scripts/layer_capture_replay.py`). |
+| `inference/hot-reload-live-server` | Hot-rebind modified Python, Triton, TileLang, and precompiled C++ callables across all SGLang (engine + external plugins + speculative multi-graphs) and vLLM/vLLM-Ascend worker ranks in `2-8 s` with `ProcessStateGuard` and atomic rollback (`scripts/sglang_hot_hook.py`, `scripts/vllm_hot_extension.py`, `scripts/ast_hot_rebind.py`). |
+| `inference/fast-screen-and-kl-verify` | Run 2-second greedy, teacher-forced probability, and `k3` KL parity gates across flushed and prefix-cached states, and abort trailing benchmarks early via Ville's inequality confidence sequences (`scripts/fast_eval_gates.py`). |

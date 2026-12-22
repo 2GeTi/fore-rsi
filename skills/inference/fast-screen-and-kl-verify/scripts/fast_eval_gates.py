@@ -1,17 +1,21 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
+# Adapted from Apache-2.0 KL-consistency, serving-gate, and anytime-valid confidence-sequence
+# protocols in sgl-project/sglang, Truth-Ke/InferRSI-Serving, and InferMatrixLab/InferRSI.
 
-"""Two-stage HTTP lossless numerical verifier and anytime-valid early-stopping gate.
+"""Two-stage HTTP lossless / KL numerical verifier and anytime-valid early-stopping gate.
 
-Provides two zero-dependency tools for `Experimenter` harnesses on SGLang and vLLM:
+Provides two zero-dependency tools for `Experimenter` harnesses on SGLang, vLLM, and OpenAI servers:
   1. `calibrate` / `verify`:
-     - Flushes prefix caches, runs deterministic `input_ids` greedy decoding (`temperature=0`),
-       and self-calibrates the unmodified baseline binary's single-vs-batched teacher-forced
-       token-probability noise floor (`eps_mean_dp`, `eps_p95_dp`).
+     - Flushes prefix caches, runs deterministic `input_ids` greedy decoding (`temperature=0`)
+       across short and long context prompts, and self-calibrates the unmodified baseline binary's
+       single-vs-batched teacher-forced token-probability noise floor (`eps_mean_dp`, `eps_p95_dp`).
      - Screens candidates in ~1-3s: accepts exact greedy token-ID matches immediately, enforces
-       strict zero-tolerance parity (`--mode exact`) on scheduler/routing/cache edits, and uses
-       teacher-forced probability alignment (`--mode kernel`) when low-precision kernels flip a
-       near-tie greedy token.
+       strict zero-tolerance parity (`--mode exact`) on scheduler/routing/cache edits, supports
+       `--cache-mode prefill_hit` to isolate prefix/RadixCache/recurrent state restoration bugs
+       from arithmetic noise, and computes teacher-forced probability drift plus `k3` KL divergence
+       (`exp(logr) - 1 - logr`, mean and max tail) for low-precision kernels and speculative
+       decoding (`--mode kernel`).
   2. `check-stream` (`BettingConfidenceSequence`):
      - Computes time-uniform `(1 - alpha)` confidence intervals over paired throughput/latency
        observations in `[0, 1]` using Ville's inequality betting martingales so continuous
@@ -116,7 +120,6 @@ class BettingConfidenceSequence:
             if denom <= 1e-12 or bern_var <= 1e-12:
                 bet = 0.0
             else:
-                # Predictable Laplace-smoothed Kelly bet (Waudby-Smith & Ramdas, 2020 Sec. 3.1).
                 hat_mu = (0.5 + past_sum) / (idx + 1)
                 edge = (hat_mu - cond_mean) if positive_side else (cond_mean - hat_mu)
                 raw_kelly = (edge / bern_var) if edge > 0.0 else 0.0
@@ -132,11 +135,6 @@ class BettingConfidenceSequence:
         return wealth > threshold
 
 
-# ------------------------------------------------------------------
-# 1. Two-Stage HTTP Lossless Numerical Gate (`calibrate` / `verify`)
-# ------------------------------------------------------------------
-
-
 def calibrate_golden_reference(
     *,
     engine: str,
@@ -149,15 +147,7 @@ def calibrate_golden_reference(
     calibration_batch: int = 8,
     min_floor: float = 1e-4,
 ) -> dict[str, Any]:
-    """Lock deterministic golden token IDs and self-calibrate same-binary concurrency noise.
-
-    Calibration flow:
-        flush prefix cache --> build deterministic token-ID prompts within model vocab
-                           --> greedy decode (`temperature=0`) to lock golden_output_ids
-                           --> single-request teacher-forced pass over [prompt + golden_output]
-                           --> concurrent batch teacher-forced pass on same unmodified server
-                           --> set eps_mean_dp & eps_p95_dp from intrinsic batching noise
-    """
+    """Lock deterministic golden token IDs and self-calibrate same-binary concurrency noise."""
     vocab_cap = detect_safe_vocab_cap(model_path)
     resolved_model = model_name or resolve_served_model(engine, base_url, model_path)
     flush_engine_cache(engine, base_url)
@@ -200,7 +190,6 @@ def calibrate_golden_reference(
             }
         )
 
-    # Measure intrinsic concurrency noise floor on the unmodified baseline binary.
     flush_engine_cache(engine, base_url)
 
     def run_batched_case(item_idx: int) -> list[float]:
@@ -227,7 +216,6 @@ def calibrate_golden_reference(
     deltas_sorted = sorted(deltas) if deltas else [0.0]
     raw_mean = sum(deltas_sorted) / len(deltas_sorted)
     raw_p95 = percentile_sorted(deltas_sorted, 0.95)
-    # Allow a modest 2.5x safety multiplier above measured same-binary batch noise (floored at min_floor).
     eps_mean = max(min_floor, round(raw_mean * 2.5, 6))
     eps_p95 = max(min_floor * 2.5, round(raw_p95 * 2.5, 6))
 
@@ -258,16 +246,14 @@ def verify_candidate_fidelity(
     base_url: str,
     golden_path: Path,
     mode: str = "kernel",
+    cache_mode: str = "flush",
     model_name: str = "",
 ) -> dict[str, Any]:
-    """Run two-stage lossless numerical verification against `golden_path`.
+    """Run two-stage lossless / KL numerical verification against `golden_path`.
 
-    Verification flow:
-        flush prefix cache --> Stage 1: greedy decode (`temperature=0`)
-                               +-- all output_ids match golden --> PASS (`tier="byte_exact"`)
-                               +-- mismatch & mode == "exact"  --> FAIL immediately (host/scheduler edit)
-                               +-> mismatch & mode == "kernel" --> Stage 2: teacher-forced logprobs
-                                     check mean(|dp|) <= eps_mean_dp & p95(|dp|) <= eps_p95_dp
+    When `cache_mode == "prefill_hit"`, warms each prompt prefix in the server cache once before
+    running greedy and teacher-forced scoring so RadixCache, Mamba/KDA/GDN conv/recurrent state,
+    and SWA prefix-restoration bugs surface immediately even when `cache_mode == "flush"` passes.
     """
     bundle = json.loads(golden_path.read_text(encoding="utf-8"))
     resolved_model = model_name or str(bundle.get("model_name") or "")
@@ -279,6 +265,14 @@ def verify_candidate_fidelity(
     flush_engine_cache(engine, base_url)
     mismatched_cases: list[int] = []
     for case in cases:
+        if cache_mode == "prefill_hit":
+            infer_greedy_tokens(
+                engine=engine,
+                base_url=base_url,
+                model_name=resolved_model,
+                prompt_ids=case["prompt_ids"],
+                max_new_tokens=1,
+            )
         greedy = infer_greedy_tokens(
             engine=engine,
             base_url=base_url,
@@ -291,6 +285,7 @@ def verify_candidate_fidelity(
             return {
                 "ok": False,
                 "tier": "length_mismatch",
+                "cache_mode": cache_mode,
                 "case_id": case["case_id"],
                 "expected_len": len(case["golden_output_ids"]),
                 "got_len": len(cand_ids),
@@ -299,21 +294,38 @@ def verify_candidate_fidelity(
             mismatched_cases.append(int(case["case_id"]))
 
     if not mismatched_cases:
-        return {"ok": True, "tier": "byte_exact", "mean_dp": 0.0, "p95_dp": 0.0}
+        return {
+            "ok": True,
+            "tier": "byte_exact",
+            "cache_mode": cache_mode,
+            "mean_dp": 0.0,
+            "p95_dp": 0.0,
+            "k3_kl_mean": 0.0,
+            "k3_kl_max": 0.0,
+        }
 
     if mode == "exact":
         return {
             "ok": False,
             "tier": "byte_exact_required",
+            "cache_mode": cache_mode,
             "mismatched_cases": mismatched_cases,
-            "reason": "Host/scheduler/routing edits require strict byte-exact greedy token parity.",
+            "reason": "Host/scheduler/cache edits require strict byte-exact greedy token parity.",
         }
 
-    # Stage 2: Teacher-forced probability distribution alignment on frozen reference prefixes.
     flush_engine_cache(engine, base_url)
     all_dp: list[float] = []
-    kl_terms: list[float] = []
+    k3_kl_terms: list[float] = []
+    nll_terms: list[float] = []
     for case in cases:
+        if cache_mode == "prefill_hit":
+            infer_greedy_tokens(
+                engine=engine,
+                base_url=base_url,
+                model_name=resolved_model,
+                prompt_ids=case["prompt_ids"],
+                max_new_tokens=1,
+            )
         cand_lps = score_teacher_forced_logprobs(
             engine=engine,
             base_url=base_url,
@@ -326,6 +338,7 @@ def verify_candidate_fidelity(
             return {
                 "ok": False,
                 "tier": "teacher_forced_invalid",
+                "cache_mode": cache_mode,
                 "case_id": case["case_id"],
                 "reason": "Non-finite or truncated teacher-forced logprobs.",
             }
@@ -333,28 +346,30 @@ def verify_candidate_fidelity(
             p_g = math.exp(max(-60.0, min(0.0, lp_g)))
             p_c = math.exp(max(-60.0, min(0.0, lp_c)))
             all_dp.append(abs(p_g - p_c))
-            kl_terms.append(p_g * max(0.0, lp_g - lp_c))
+            nll_terms.append(p_g * max(0.0, lp_g - lp_c))
+            logr = max(-20.0, min(20.0, lp_c - lp_g))
+            k3_kl_terms.append(max(0.0, math.exp(logr) - 1.0 - logr))
 
     dp_sorted = sorted(all_dp)
     mean_dp = round(sum(dp_sorted) / len(dp_sorted), 7)
     p95_dp = round(percentile_sorted(dp_sorted, 0.95), 7)
-    mean_kl_proxy = round(sum(kl_terms) / len(kl_terms), 7)
+    k3_mean = round(sum(k3_kl_terms) / len(k3_kl_terms), 7)
+    k3_max = round(max(k3_kl_terms), 7)
+    mean_kl_proxy = round(sum(nll_terms) / len(nll_terms), 7)
     passed = mean_dp <= eps_mean and p95_dp <= eps_p95
     return {
         "ok": passed,
         "tier": "teacher_forced",
+        "cache_mode": cache_mode,
         "mismatched_greedy_cases": mismatched_cases,
         "mean_dp": mean_dp,
         "p95_dp": p95_dp,
         "eps_mean_dp": eps_mean,
         "eps_p95_dp": eps_p95,
+        "k3_kl_mean": k3_mean,
+        "k3_kl_max": k3_max,
         "ref_weighted_nll_drift": mean_kl_proxy,
     }
-
-
-# ------------------------------------------------------------------
-# 2. Anytime-Valid Sequential Early-Stopping (`BettingConfidenceSequence`)
-# ------------------------------------------------------------------
 
 
 def evaluate_paired_stream(
@@ -368,13 +383,7 @@ def evaluate_paired_stream(
     min_steps_before_stop: int = 4,
     alpha: float = 0.05,
 ) -> dict[str, Any]:
-    """Compare paired block metrics `(cand_i, ref_i)` via `BettingConfidenceSequence`.
-
-    Maps each block's relative gain `(ratio - min_gain_ratio)` onto `[0, 1]` via winsorized
-    clipping around `min_gain_ratio +/- swing_band` (`u = 0.5` at exact `min_gain_ratio` parity).
-    Safely returns `ABORT_LOSER` once `upper < 0.5`, `CLEAR_WINNER` once `lower > 0.5`, or
-    `CONTINUE`.
-    """
+    """Compare paired block metrics `(cand_i, ref_i)` via `BettingConfidenceSequence`."""
     if swing_band <= 0:
         raise ValueError("swing_band must be positive")
     n_pairs = min(len(candidate_samples), len(reference_samples))
@@ -418,7 +427,7 @@ def evaluate_paired_stream(
 def main(argv: list[str] | None = None) -> int:
     """CLI entry point for `calibrate`, `verify`, and `check-stream`."""
     parser = argparse.ArgumentParser(
-        description="Fast Inference Lossless & Sequential Early-Stop Gates"
+        description="Fast Inference Lossless / KL & Sequential Early-Stop Gates"
     )
     sub = parser.add_subparsers(dest="cmd", required=True)
 
@@ -437,6 +446,12 @@ def main(argv: list[str] | None = None) -> int:
     p_ver.add_argument("--url", required=True)
     p_ver.add_argument("--golden", type=Path, required=True)
     p_ver.add_argument("--mode", choices=("exact", "kernel"), default="kernel")
+    p_ver.add_argument(
+        "--cache-mode",
+        choices=("flush", "prefill_hit"),
+        default="flush",
+        help="flush: clean no-cache check; prefill_hit: warm prefix first to catch cache/state restore bugs",
+    )
     p_ver.add_argument("--model-name", default="")
 
     p_cs = sub.add_parser(
@@ -472,6 +487,7 @@ def main(argv: list[str] | None = None) -> int:
             base_url=args.url,
             golden_path=args.golden.resolve(),
             mode=args.mode,
+            cache_mode=args.cache_mode,
             model_name=args.model_name,
         )
         print(json.dumps(res, indent=2))
@@ -490,11 +506,6 @@ def main(argv: list[str] | None = None) -> int:
     )
     print(json.dumps(res, indent=2))
     return 2 if res["verdict"] == "ABORT_LOSER" else 0
-
-
-# ------------------------------------------------------------------
-# Engine HTTP Helpers (`sglang` & `vllm`)
-# ------------------------------------------------------------------
 
 
 def http_post_json(url: str, payload: dict[str, Any] | None = None, timeout: float = 90.0) -> Any:
@@ -644,7 +655,6 @@ def score_teacher_forced_logprobs(
             },
         )
         in_lps = (resp.get("meta_info") or {}).get("input_token_logprobs") or []
-        # SGLang returns logprobs starting from logprob_start_len; the target tokens sit at the tail.
         extracted = [float(item[0]) for item in in_lps[-len(target_ids) :] if item[0] is not None]
         if len(extracted) != len(target_ids):
             raise RuntimeError(
