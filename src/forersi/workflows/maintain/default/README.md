@@ -19,7 +19,7 @@ forersi --session consolidate-runtime \
   --reference rsi-inference
 ```
 
-Depending on the task goal, `forersi-maintain` supports isolated worktree evolution (`evolve`), read-only architecture and session audits (`audit`), and independent pull-request reviews (`review_pr`). Optional `Watchdog` oversight can be allocated in the team specification for large structural refactors.
+Depending on the task goal, `forersi-maintain` supports isolated worktree evolution (`evolve`), read-only architecture and session audits (`audit`), and independent pull-request reviews (`review_pr`). `Watchdog` oversight can be allocated in the team specification at startup, and activates automatically with `quota: 1` whenever `Maintainer` freezes a `major_structural` plan in `evolve` mode while `Watchdog` is `0`.
 
 ## Inputs and outputs
 

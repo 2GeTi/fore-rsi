@@ -6,15 +6,26 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from pathlib import Path
 from typing import ClassVar
 
+from forersi.agent_runtimes import canonical_harness_name
+from forersi.config import WorkflowConfig
+from forersi.reporting import BASELINE_ID
 from forersi.utils.paths import prune_covered_directories
+from forersi.workflow_runtimes.agent_scheduler import AgentAllocation
 from forersi.workflow_runtimes.base_agent import BaseAgent
 from forersi.workflow_runtimes.lead_checker_workflow import LeadCheckerPoolWorkflow
+from forersi.workflow_runtimes.task import (
+    TaskRevision,
+    check_team_backends_ready,
+    find_unpriced_budget_models,
+)
 from forersi.workflow_runtimes.turn1_briefing import KickDirective, Turn1Briefing
+from forersi.workflow_runtimes.workspace_patches import archive_retired_workspace
+from forersi.workflow_runtimes.workspace_provisioning import remove_provisioned_workspace
 from forersi.workflows.sidecar.watchdog.attach import run_attached_watchdog_sidecar
 
 from . import KNOWLEDGE_BASE_DIR, PROMPTS_DIR
@@ -25,7 +36,8 @@ from .checkpoint import (
     ForersiMaintainCheckpoint,
 )
 from .maintenance_loop import run_maintenance_subflow
-from .tools import CheckerAgent, CoordinatorAgent, MaintainerAgent
+from .tools import CheckerAgent, CoordinatorAgent, MaintainerAgent, ScopeAndDesignPlan
+from .worktree import resolve_parent_worktree_path
 
 __all__ = [
     "CHECKERS_WORKGROUP_NAME",
@@ -68,6 +80,19 @@ class ForersiMaintainWorkflow(
     # Primary lifecycle entry
     # ------------------------------------------------------------------
 
+    def __init__(
+        self,
+        config: WorkflowConfig,
+        session_directory: Path,
+        *,
+        cache_directory: Path | None = None,
+    ) -> None:
+        super().__init__(config, session_directory, cache_directory=cache_directory)
+        self.watchdog_sidecar_running = False
+        self.watchdog_wake = asyncio.Event()
+        self._watchdog_wake_reasons: list[str] = []
+        self._watchdog_accountability_queue: list[tuple[str, str]] = []
+
     async def run_lead_subflow(self, workspace_id: str) -> None:
         """Drive `MAINTAIN_STATE_GRAPH` concurrently with optional attached `sidecar-watchdog`."""
         watchdog_task = asyncio.create_task(run_attached_watchdog_sidecar(self))
@@ -79,14 +104,50 @@ class ForersiMaintainWorkflow(
             with suppress(asyncio.CancelledError):
                 await watchdog_task
 
+    async def close_workflow(self) -> None:
+        """Wake any attached `sidecar-watchdog` loop before closing workflow resources."""
+        self.watchdog_wake.set()
+        await super().close_workflow()
+
     # ------------------------------------------------------------------
-    # Read-only directory, compaction, and checkpoint-reset queries
+    # Read-only directory, team-quota, compaction, and checkpoint-reset queries
     # ------------------------------------------------------------------
 
     @classmethod
     def extra_paused_checkpoint_reset(cls) -> dict[str, object]:
         """Clear `active_candidate_id` when a paused maintenance session is finalized offline."""
         return {"active_candidate_id": None}
+
+    def effective_team_roles(
+        self,
+        roles: Mapping[str, list[AgentAllocation]],
+    ) -> dict[str, list[AgentAllocation]]:
+        """Keep `Maintainer` and `Checker` active, plus auto-enabled `Watchdog` on `major_structural` runs."""
+        normalized = super().effective_team_roles(roles)
+        auto_watchdog = self.checkpoint.watchdog_auto_allocation
+        if auto_watchdog is None:
+            return normalized
+        existing_watchdog = normalized.get("Watchdog", [])
+        if any(alloc.quota != 0 for alloc in existing_watchdog):
+            return normalized
+        standby_tail = [
+            alloc
+            for alloc in existing_watchdog
+            if (alloc.harness, alloc.model) != (auto_watchdog.harness, auto_watchdog.model)
+        ]
+        normalized["Watchdog"] = [auto_watchdog.model_copy(update={"quota": 1}), *standby_tail]
+        return normalized
+
+    def build_coordinator_candidate_context(self, candidate_id: str | None) -> str:
+        """Include the frozen Stage-1 `plan_cycle_<n>.json` path alongside candidate worktree pointers."""
+        base = super().build_coordinator_candidate_context(candidate_id)
+        plan_file = (
+            self.workflow_runtime_directory / f"plan_cycle_{self.checkpoint.review_number}.json"
+        )
+        if not plan_file.is_file():
+            return base
+        plan_clause = f"frozen_plan=`{plan_file}`"
+        return f"{base}, {plan_clause}" if base else f"Active cycle {plan_clause}"
 
     def workflow_accessible_directories(self) -> tuple[Path, ...]:
         """Include `checkpoint.repository_root` when maintaining an external checkout."""
@@ -118,6 +179,105 @@ class ForersiMaintainWorkflow(
         """Clear `active_candidate_id` when retiring unfinished maintenance worktree candidates."""
         self.checkpoint.active_candidate_id = None
 
+    def sync_watchdog_override_on_revision(
+        self,
+        previous_roles: Mapping[str, Sequence[AgentAllocation]] | None,
+        next_roles: Mapping[str, Sequence[AgentAllocation]],
+    ) -> None:
+        """Clear `watchdog_auto_allocation` when a newer task revision explicitly disables `Watchdog`."""
+        if previous_roles is None or "Watchdog" not in next_roles:
+            return
+        next_watchdog = list(next_roles.get("Watchdog", ()))
+        if any(alloc.quota != 0 for alloc in next_watchdog):
+            return
+        if next_watchdog != list(previous_roles.get("Watchdog", ())):
+            self.checkpoint.watchdog_auto_allocation = None
+
+    async def on_external_task_revision(self, revision: TaskRevision) -> None:
+        """Respect explicit external `Watchdog` `quota: 0` edits before applying updated quotas."""
+        prior_revision = (
+            self.task.task_revisions[-2] if len(self.task.task_revisions) >= 2 else None
+        )
+        self.sync_watchdog_override_on_revision(
+            prior_revision.task_submission.agent_team.roles if prior_revision is not None else None,
+            revision.task_submission.agent_team.roles,
+        )
+        await super().on_external_task_revision(revision)
+
+    async def ensure_watchdog_for_major_evolve(self, plan: ScopeAndDesignPlan) -> bool:
+        """Auto-enable `Watchdog` (`quota: 1`) when `Maintainer` freezes an `evolve` + `major_structural` plan.
+
+        Called by `run_maintainer_graph_cycle` once Stage-1 `ScopeAndDesignPlan` settles. Wakes the
+        sleeping `run_attached_watchdog_sidecar` coroutine via `apply_saved_task_quotas`
+        (`agent_scheduler.quota_changed`) whenever `Coordinator` left `Watchdog` at `quota: 0`
+        before `Maintainer` classified scope:
+
+            plan.mode == "evolve" & plan.scope == "major_structural"
+                +-- [Watchdog already has quota != 0] --> ensure scheduler synced & return False
+                +-> [Watchdog quota == 0] --> select verified allocation (preferring ready `Watchdog`
+                                              standby entry, else cross-family `Checker`)
+                                          --> persist `checkpoint.watchdog_auto_allocation`
+                                          --> `apply_saved_task_quotas` pulses `quota_changed`
+        """
+        if plan.mode != "evolve" or plan.scope != "major_structural":
+            return False
+        revision = self.task.current_task
+        if revision is None:
+            return False
+        effective_now = self.effective_team_roles(revision.task_submission.agent_team.roles)
+        if any(alloc.quota != 0 for alloc in effective_now.get("Watchdog", ())):
+            if not any(
+                alloc.quota != 0
+                for alloc in self.agent_scheduler.companion_allocations.get("Watchdog", ())
+            ):
+                await self.apply_saved_task_quotas(revision)
+            return False
+
+        chosen_alloc = await self._select_auto_watchdog_allocation(revision, effective_now)
+        if chosen_alloc is None:
+            return False
+        self.checkpoint.watchdog_auto_allocation = chosen_alloc
+        self.save_checkpoint()
+        await self.apply_saved_task_quotas(revision)
+        return True
+
+    def mark_watchdog_sidecar_running(self, *, running: bool) -> None:
+        """Record whether the attached `sidecar-watchdog` subworkflow is currently running."""
+        self.watchdog_sidecar_running = running
+
+    def request_watchdog_review(self, reason: str) -> None:
+        """Wake attached `sidecar-watchdog` on a blind `Checker` directional rejection."""
+        cleaned = reason.strip()
+        if cleaned and cleaned not in self._watchdog_wake_reasons:
+            self._watchdog_wake_reasons.append(cleaned)
+        self.watchdog_wake.set()
+
+    def consume_watchdog_wake_reasons(self) -> tuple[str, ...]:
+        """Drain pending explicit anomaly wake reasons for attached `sidecar-watchdog`."""
+        self.watchdog_wake.clear()
+        reasons = tuple(self._watchdog_wake_reasons)
+        self._watchdog_wake_reasons.clear()
+        return reasons
+
+    def record_checker_directional_rejection(self, exploration_id: str, reason: str) -> None:
+        """Queue a `premise_or_bloat` `Checker` rejection for `Watchdog` missed-interception review."""
+        self._watchdog_accountability_queue.append((exploration_id, reason))
+        if self.watchdog_sidecar_running:
+            self.request_watchdog_review(
+                f"Blind Checker rejected maintenance candidate #{exploration_id} on "
+                "premise_or_bloat; check joint accountability."
+            )
+
+    def consume_watchdog_accountability_faults(
+        self,
+        observed_node_ids: Sequence[str],
+    ) -> list[tuple[str, str]]:
+        """Pop `(node_id, reason)` pairs where `Watchdog` previously passed `node_id` via `observe`."""
+        observed = set(observed_node_ids)
+        matched = [pair for pair in self._watchdog_accountability_queue if pair[0] in observed]
+        self._watchdog_accountability_queue.clear()
+        return matched
+
     async def execute_watchdog_steers(
         self,
         steers: Mapping[str, str],
@@ -126,10 +286,12 @@ class ForersiMaintainWorkflow(
     ) -> list[str]:
         """Deliver objective `Watchdog` preemption notices to live `Maintainer` members."""
         delivered: list[str] = []
+        woke_sleeping_maintainer = False
         group = self.workgroups.workgroups_by_name.get(self.lead_workgroup_name)
         if group is None:
             return delivered
-        for target, text in steers.items():
+        for raw_target, text in steers.items():
+            target = raw_target.strip().strip("\"'`").strip()
             member = next(
                 (
                     m
@@ -140,8 +302,12 @@ class ForersiMaintainWorkflow(
                 None,
             )
             if member is not None:
-                await member.preempt_and_steer(text, sender=sender)
+                steered_in_turn = await member.preempt_and_steer(text, sender=sender)
                 delivered.append(member.get_full_name())
+                if not steered_in_turn:
+                    woke_sleeping_maintainer = True
+        if woke_sleeping_maintainer:
+            self.operator_interrupt.set()
         return delivered
 
     async def execute_watchdog_kick(
@@ -155,8 +321,8 @@ class ForersiMaintainWorkflow(
         sender: str,
     ) -> bool:
         """Execute `<1s` `kick_and_respawn` on `Maintainer` when `Watchdog` flags Priority-0 drift."""
-        _ = requires_restudy, preserve_node
-        target = target_member.strip()
+        _ = requires_restudy
+        target = target_member.strip().strip("\"'`").strip()
         group = self.workgroups.workgroups_by_name.get(self.lead_workgroup_name)
         if group is None:
             return False
@@ -171,10 +337,106 @@ class ForersiMaintainWorkflow(
         )
         if member is None:
             return False
-        return await member.kick_and_respawn(
+        kicked = await member.kick_and_respawn(
             KickDirective(
                 reason=reason,
                 sender=sender,
                 briefing=briefing,
             )
         )
+        if kicked and not preserve_node:
+            self._retire_kicked_candidate(member, reason=reason, sender=sender)
+        return kicked
+
+    async def _select_auto_watchdog_allocation(
+        self,
+        revision: TaskRevision,
+        effective_roles: Mapping[str, Sequence[AgentAllocation]],
+    ) -> AgentAllocation | None:
+        """Pick a verified, budget-priced `quota: 1` `Watchdog` allocation preferring cross-family `Checker`."""
+        default_harness = canonical_harness_name(self.default_agent_config.harness)
+        verified_pairs = {
+            (
+                canonical_harness_name(alloc.harness)
+                if alloc.harness is not None
+                else default_harness,
+                alloc.model,
+            )
+            for role_name in (CheckerAgent.role_name, MaintainerAgent.role_name)
+            for alloc in effective_roles.get(role_name, ())
+            if alloc.quota != 0
+        }
+        require_priced = revision.task_submission.constraints.cost_budget is not None
+        usage_snapshot = self.collect_usage() if require_priced else None
+
+        for raw_wd in effective_roles.get("Watchdog", ()):
+            candidate = raw_wd.model_copy(update={"quota": 1, "specialty": "", "skills": ()})
+            pair = (
+                canonical_harness_name(candidate.harness)
+                if candidate.harness is not None
+                else default_harness,
+                candidate.model,
+            )
+            if pair in verified_pairs:
+                return candidate
+            if (
+                require_priced
+                and usage_snapshot is not None
+                and find_unpriced_budget_models(self, {"Watchdog": [candidate]}, usage_snapshot)
+            ):
+                continue
+            if await check_team_backends_ready(self, {"Watchdog": [candidate]}) is None:
+                return candidate
+
+        for donor_role in (CheckerAgent.role_name, MaintainerAgent.role_name):
+            for alloc in effective_roles.get(donor_role, ()):
+                if alloc.quota != 0:
+                    return alloc.model_copy(update={"quota": 1, "specialty": "", "skills": ()})
+        return None
+
+    def _retire_kicked_candidate(
+        self,
+        member: MaintainerAgent,
+        *,
+        reason: str,
+        sender: str,
+    ) -> None:
+        """Archive and retire a poisoned candidate worktree on `kick_disposition='reset_and_retire'`."""
+        cid = (member.active_candidate_id or self.checkpoint.active_candidate_id or "").strip()
+        self.checkpoint.pending_cycle_state.clear()
+        self.checkpoint.completed_slice_ids.clear()
+        self.checkpoint.active_candidate_id = None
+        member.active_candidate_id = None
+        if cid and cid != BASELINE_ID:
+            with suppress(FileNotFoundError):
+                cand = self.exploration_pool.get(cid)
+                if cand.status not in ("mature", "retired"):
+                    base_repo = (
+                        Path(self.checkpoint.repository_root)
+                        if (
+                            self.checkpoint.repository_root
+                            and Path(self.checkpoint.repository_root).is_dir()
+                        )
+                        else None
+                    )
+                    if cand.code_workspace_path and Path(cand.code_workspace_path).is_dir():
+                        wt_path = Path(cand.code_workspace_path)
+                        patch_target = (
+                            self.exploration_pool.item_directory(cid, cand.name) / "workspace.patch"
+                        )
+                        parent_checkout = (
+                            resolve_parent_worktree_path(self, wt_path, cand) or base_repo
+                        )
+                        archive_retired_workspace(
+                            wt_path,
+                            patch_target,
+                            base_checkout=parent_checkout,
+                        )
+                        remove_provisioned_workspace(wt_path, base_repo)
+                    self.exploration_pool.update(
+                        cid,
+                        status="retired",
+                        branch_stop_reason=f"Retired on Watchdog `{sender}` reset: {reason}",
+                        analysis_summary=f"Watchdog `{sender}` reset poisoned attempt: {reason}",
+                    )
+        self.save_checkpoint()

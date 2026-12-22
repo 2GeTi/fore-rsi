@@ -34,6 +34,7 @@ from forersi.workflow_runtimes.task_pool_workflow import (
     TaskSubmissionInput,
     decision_ledger_file_path,
     operator_intent_file_path,
+    resolve_coordinator_task_submission,
     resume_pool_workflow,
     stop_pool_workflow,
 )
@@ -305,7 +306,18 @@ class CoordinatorAgent(BaseCoordinatorAgent):
         allow_remote_pr_actions: bool = False,
         workflow: ForersiMaintainWorkflow,
     ) -> dict[str, object]:
-        """Publish a repository maintenance or PR review task (`Maintainer` + `Checker` + optional `Watchdog`)."""
+        """Publish or revise a repository maintenance or PR review task (`Maintainer` + `Checker` + `Watchdog`)."""
+        prior_revision = workflow.task.current_task
+        if prior_revision is not None:
+            resolved = resolve_coordinator_task_submission(
+                task_submission,
+                submission_file,
+                session_directory=workflow.session_directory,
+            )
+            workflow.sync_watchdog_override_on_revision(
+                prior_revision.task_submission.agent_team.roles,
+                resolved.agent_team.roles,
+            )
         workflow.checkpoint.allow_remote_pr_actions = bool(allow_remote_pr_actions)
         workflow.save_checkpoint()
         result = await submit_lead_checker_task(
@@ -313,7 +325,7 @@ class CoordinatorAgent(BaseCoordinatorAgent):
             submission_file,
             workflow=workflow,
             role_guidance=(
-                "(allocate `Maintainer` and `Checker`, plus optional `Watchdog` on `major_structural` "
+                "(allocate `Maintainer` and `Checker`, plus `Watchdog` on `major_structural` "
                 "runs; omit `Watchdog` on `small_local` and `review_pr`)."
             ),
         )

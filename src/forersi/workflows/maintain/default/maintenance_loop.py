@@ -345,6 +345,7 @@ async def run_maintainer_graph_cycle(
                 ),
             )
             maintainer.current_plan = plan
+            await workflow.ensure_watchdog_for_major_evolve(plan)
             plan_path = (
                 workflow.workflow_runtime_directory / f"plan_cycle_{maintainer.review_number}.json"
             )
@@ -698,6 +699,10 @@ async def execute_maintenance_decision(
         if not verdict.approved:
             workflow.checkpoint.zero_code_disproofs.pop(decision.candidate_id, None)
             if verdict.rejection_kind == "premise_or_bloat":
+                workflow.record_checker_directional_rejection(
+                    decision.candidate_id,
+                    verdict.reason,
+                )
                 if cand.code_workspace_path and worktree_path.is_dir():
                     resolved_wt = worktree_path.resolve()
                     reset_maintenance_worktree_to_base(
@@ -961,7 +966,7 @@ async def run_blind_check_passes(
             **common_ctx,
             "pass1_blocking_defects": pass1.blocking_defects,
             "pass1_followup_notes": pass1.followup_notes,
-            "tool": MaintenanceCheckDecision.tool_name,
+            "step_tool": MaintenanceCheckDecision.tool_name,
         }
         return await checker.ask(
             workflow.render_role_prompt("checker/pass2_verdict.j2", pass2_ctx),

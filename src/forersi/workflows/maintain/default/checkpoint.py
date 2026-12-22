@@ -9,6 +9,7 @@ from typing import Literal
 
 from pydantic import ConfigDict, Field
 
+from forersi.workflow_runtimes.agent_scheduler import AgentAllocation
 from forersi.workflow_runtimes.lead_checker_workflow import (
     CHECKERS_WORKGROUP_NAME,
     CHECKPOINT_FILENAME,
@@ -45,3 +46,4 @@ class ForersiMaintainCheckpoint(LeadCheckerCheckpoint):
     external_primary_references: list[str] = Field(default_factory=list)
     readonly_prototype_path: str | None = None
     slice_relay_count: int = 0
+    watchdog_auto_allocation: AgentAllocation | None = None
