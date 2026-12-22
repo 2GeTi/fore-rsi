@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Headless Matplotlib milestone and search-trajectory dynamic SVG + Animated PNG (APNG) figures.
+"""Headless Matplotlib milestone and search-trajectory dynamic SVG + high-DPI PNG figures.
 
-Produces paired direct-output kinetic figures (`.svg` vector animation + `.png` 240-DPI APNG with
-full `IDAT` poster fallback) per comparable `(condition, metric, unit, direction)` series on open
-editorial axes with luminous sapphire-cyan vertical gradient fills and external reference lines:
+Produces paired figures (`.svg` vector animation + `.png` 240-DPI static high-DPI image) per
+comparable `(condition, metric, unit, direction)` series on open editorial axes with luminous
+sapphire-cyan vertical gradient fills and external reference lines:
   1. `<stem>-milestones.{png,svg}` (`<stem>-time-milestones.{png,svg}`) — Monotonic milestone
      curve with raw metric Y-values, top-right borderless legend, crowned peak record beacon,
      gliding photonic comet, and two-tier score + mechanism shorthand callouts.
@@ -34,7 +34,7 @@ import numpy as np
 from forersi.utils.paths import write_private_bytes, write_private_text
 
 from . import BASELINE_ID, MeasuredBaseline, Observation
-from .chart_animation import encode_animated_apng, enrich_animated_svg
+from .chart_animation import enrich_animated_svg
 from .chart_layout import (
     CONTINUOUS_X_AXES,
     FONT_SEMIBOLD,
@@ -119,9 +119,9 @@ def render_progress_charts(
     Chart rendering & caching flow:
         build quantized series & axis cache keys --> check in-memory LRU & disk `.chart-manifest.json`
             --> [cache miss] acquire `CHART_RENDER_LOCK` & configure Matplotlib Agg canvas
-                --> draw static backdrop (`rgba_base`) + frontier/scatter/callout artists
-                --> capture raw RGBA & SVG buffers and clear Figure inside lock
-            --> encode APNG & animated SVG outside lock --> atomically write PNG/SVG & manifest
+                --> draw backdrop + frontier/scatter/callout artists
+                --> capture static PNG & raw SVG buffers and clear Figure inside lock
+            --> enrich animated SVG outside lock --> atomically write PNG/SVG & manifest
     """
     effective_meta = meta or infer_fallback_meta(title, observations)
     has_time = has_meaningful_time_axis(observations, baseline, effective_meta)
@@ -204,7 +204,7 @@ def render_chart_pair(
     dpi: int = 240,
     cache_directory: Path | None = None,
 ) -> tuple[str, str]:
-    """Render or serve from LRU/disk cache one `(milestones, search)` PNG/APNG + optional SVG pair."""
+    """Render or serve from LRU/disk cache one `(milestones, search)` PNG + optional SVG pair."""
     milestones_path = directory / milestones_name
     search_path = directory / search_name
 
@@ -221,7 +221,7 @@ def render_chart_pair(
     )
     mode_tag = f"{'kinetic' if animate else 'static'}-{dpi}-{'svg' if write_svg else 'nosvg'}"
     milestones_key = (
-        f"milestones-{mode_tag}-v17",
+        f"milestones-{mode_tag}-v18",
         milestones_path.stem if write_svg else "",
         milestones_axis,
         base_sig,
@@ -234,7 +234,7 @@ def render_chart_pair(
         ),
     )
     search_key = (
-        f"search-{mode_tag}-v17",
+        f"search-{mode_tag}-v18",
         search_path.stem if write_svg else "",
         search_axis,
         base_sig,
@@ -349,7 +349,7 @@ def render_milestones_chart(
     write_svg: bool = True,
     dpi: int = 240,
 ) -> Callable[[], tuple[bytes, bytes]]:
-    """Render an animated APNG (or single-frame static PNG) + optional SVG milestone curve."""
+    """Render a static high-DPI PNG + optional animated SVG milestone curve."""
     figure, canvas, axis = create_chart_figure(meta, fallback_title, dpi=dpi)
     stops = select_milestone_chain(observations, baseline, baseline_index, scale, meta)
     if not stops:
@@ -423,7 +423,7 @@ def render_milestones_chart(
         axis.set_xticks([xs[i] for i in tick_idx], [str(i) for i in tick_idx])
     style_clean_axes(axis, x_label=x_label)
 
-    renderer, ref_line_ys, ref_boxes, rgba_base = capture_chart_backdrop(
+    renderer, ref_line_ys, ref_boxes = capture_chart_backdrop(
         canvas,
         axis,
         visible_refs,
@@ -487,17 +487,11 @@ def render_milestones_chart(
         annotated_indices=annotated_indices,
     )
     callout_delays = tag_callout_artists(axis, x_min=xs[0], x_max=xs[-1])
-
-    curve_data_pts = [*zip(xs, ys, strict=True)]
-    if tail_end is not None:
-        curve_data_pts.append(tail_end)
     return finalize_kinetic_bundle(
         figure,
         canvas,
         axis,
-        rgba_base=rgba_base,
         scope_key=scope_key,
-        frontier_data_pts=curve_data_pts,
         peak_data_pt=(xs[peak_idx], ys[peak_idx]),
         callout_delays=callout_delays,
         animate=animate,
@@ -519,7 +513,7 @@ def render_search_chart(
     write_svg: bool = True,
     dpi: int = 240,
 ) -> Callable[[], tuple[bytes, bytes]]:
-    """Render an animated APNG (or single-frame static PNG) + optional SVG search trajectory figure."""
+    """Render a static high-DPI PNG + optional animated SVG search trajectory figure."""
     from matplotlib.ticker import MaxNLocator
 
     figure, canvas, axis = create_chart_figure(meta, fallback_title, dpi=dpi)
@@ -634,7 +628,7 @@ def render_search_chart(
         is_zh=meta.is_zh,
     )
 
-    renderer, ref_line_ys, ref_boxes, rgba_base = capture_chart_backdrop(
+    renderer, ref_line_ys, ref_boxes = capture_chart_backdrop(
         canvas,
         axis,
         visible_refs,
@@ -644,7 +638,6 @@ def render_search_chart(
         direction=direction,
     )
 
-    step_poly_pts: list[tuple[float, float]] = []
     if len(step_xs) >= 2:
         if scale.baseline_y is not None:
             draw_gradient_area(
@@ -656,10 +649,6 @@ def render_search_chart(
                 step_post=True,
             )
         draw_frontier_curve(axis, step_xs, step_ys, step_post=True, zorder_base=4.2)
-        for idx in range(len(step_xs) - 1):
-            step_poly_pts.append((float(step_xs[idx]), float(step_ys[idx])))
-            step_poly_pts.append((float(step_xs[idx + 1]), float(step_ys[idx])))
-        step_poly_pts.append((float(step_xs[-1]), float(step_ys[-1])))
 
     if non_frontier_trials:
         sc_trials = axis.scatter(
@@ -753,9 +742,7 @@ def render_search_chart(
         figure,
         canvas,
         axis,
-        rgba_base=rgba_base,
         scope_key=scope_key,
-        frontier_data_pts=step_poly_pts,
         peak_data_pt=peak_data_pt,
         callout_delays=callout_delays,
         animate=animate,
@@ -881,8 +868,8 @@ def capture_chart_backdrop(
     x_left: float,
     x_right: float,
     direction: str,
-) -> tuple[RendererBase, list[float], list[Bbox], np.ndarray]:
-    """Draw external reference lines onto the static backdrop and return `(renderer, ref_ys, ref_boxes, rgba_base)`."""
+) -> tuple[RendererBase, list[float], list[Bbox]]:
+    """Draw external reference lines onto the backdrop and return `(renderer, ref_ys, ref_boxes)`."""
     canvas.draw()
     renderer = canvas.get_renderer()
     fig_w = float(axis.figure.bbox.width)
@@ -913,7 +900,7 @@ def capture_chart_backdrop(
     if ref_line_ys:
         canvas.draw()
         renderer = canvas.get_renderer()
-    return renderer, ref_line_ys, ref_boxes, np.asarray(canvas.buffer_rgba()).copy()
+    return renderer, ref_line_ys, ref_boxes
 
 
 def draw_frontier_nodes_and_peak(
@@ -1002,47 +989,28 @@ def finalize_kinetic_bundle(
     canvas: FigureCanvasAgg,
     axis: Axes,
     *,
-    rgba_base: np.ndarray,
     scope_key: str,
-    frontier_data_pts: Sequence[tuple[float, float]],
     peak_data_pt: tuple[float, float] | None,
     callout_delays: dict[str, float],
     animate: bool = True,
     write_svg: bool = True,
 ) -> Callable[[], tuple[bytes, bytes]]:
-    """Capture Matplotlib buffers under lock and return a GIL-releasing encoder closure."""
-    if not animate:
+    """Capture static PNG + raw SVG buffers under lock and return a GIL-releasing SVG enrichment closure."""
+    if not animate or not write_svg:
         return export_static_chart_bundle(figure, canvas, write_svg=write_svg)
 
-    canvas.draw()
-    rgba_final = np.asarray(canvas.buffer_rgba()).copy()
+    png_buf = io.BytesIO()
+    canvas.print_png(png_buf)
+    static_png = png_buf.getvalue()
     fig_h = float(figure.bbox.height)
-    fig_w = float(figure.bbox.width)
     px_to_pt = 72.0 / float(figure.dpi)
 
-    frontier_img_pts = [
-        (float(px), float(fig_h - py_mpl))
-        for dx, dy in frontier_data_pts
-        for px, py_mpl in (axis.transData.transform((dx, dy)),)
-    ]
-
-    peak_img_pt: tuple[float, float] | None = None
     peak_svg_pt: tuple[float, float] | None = None
     if peak_data_pt is not None:
         p_px, p_py_mpl = axis.transData.transform(peak_data_pt)
         img_y = float(fig_h - p_py_mpl)
-        peak_img_pt = (float(p_px), img_y)
         peak_svg_pt = (float(p_px) * px_to_pt, img_y * px_to_pt)
 
-    ax_x0 = round(axis.bbox.x0)
-    ax_x1 = round(axis.bbox.x1)
-    ax_y_bot = round(fig_h - axis.bbox.y0)
-    reveal_bounds_px = (
-        max(0, ax_x0 - 24),
-        max(0, round(fig_h * 0.115)),
-        min(round(fig_w), ax_x1 + 32),
-        min(round(fig_h), ax_y_bot + 16),
-    )
     reveal_x0_pt = float(axis.bbox.x0) * px_to_pt
 
     svg_buf = io.StringIO()
@@ -1051,25 +1019,14 @@ def finalize_kinetic_bundle(
     figure.clear()
 
     def encode_outside_lock() -> tuple[bytes, bytes]:
-        animated_svg = (
-            enrich_animated_svg(
-                svg_raw,
-                scope_key=scope_key,
-                reveal_x0_pt=reveal_x0_pt,
-                peak_pt=peak_svg_pt,
-                callout_delays=callout_delays,
-            )
-            if write_svg
-            else b""
+        animated_svg = enrich_animated_svg(
+            svg_raw,
+            scope_key=scope_key,
+            reveal_x0_pt=reveal_x0_pt,
+            peak_pt=peak_svg_pt,
+            callout_delays=callout_delays,
         )
-        animated_apng = encode_animated_apng(
-            rgba_base,
-            rgba_final,
-            frontier_img_pts=frontier_img_pts,
-            peak_img_pt=peak_img_pt,
-            reveal_bounds_px=reveal_bounds_px,
-        )
-        return animated_apng, animated_svg
+        return static_png, animated_svg
 
     return encode_outside_lock
 
@@ -1102,7 +1059,7 @@ def write_chart_bundle(
     *,
     write_svg: bool,
 ) -> None:
-    """Atomically write cached `(apng_bytes, svg_bytes)` to `png_path` and optionally `svg_path`."""
+    """Atomically write cached `(png_bytes, svg_bytes)` to `png_path` and optionally `svg_path`."""
     png_bytes, svg_bytes = bundle
     write_private_bytes(png_path, png_bytes)
     if write_svg:
@@ -1661,7 +1618,7 @@ def build_axis_budget_key(
 
 
 def lookup_cached_chart_bundle(key: tuple[object, ...]) -> tuple[bytes, bytes] | None:
-    """Return cached `(apng_bytes, svg_bytes)` for `key` if already rendered in this process."""
+    """Return cached `(png_bytes, svg_bytes)` for `key` if already rendered in this process."""
     with CHART_CACHE_LOCK:
         cached = CHART_BUNDLE_CACHE.get(key)
         if cached is not None:
@@ -1670,7 +1627,7 @@ def lookup_cached_chart_bundle(key: tuple[object, ...]) -> tuple[bytes, bytes] |
 
 
 def store_cached_chart_bundle(key: tuple[object, ...], bundle: tuple[bytes, bytes]) -> None:
-    """Store rendered `(apng_bytes, svg_bytes)` for `key` in the bounded in-memory LRU cache."""
+    """Store rendered `(png_bytes, svg_bytes)` for `key` in the bounded in-memory LRU cache."""
     with CHART_CACHE_LOCK:
         CHART_BUNDLE_CACHE[key] = bundle
         CHART_BUNDLE_CACHE.move_to_end(key)

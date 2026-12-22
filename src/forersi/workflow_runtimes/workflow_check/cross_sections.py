@@ -238,6 +238,7 @@ def render_neutral_cross_sections(
             advisories.extend(drift_a)
 
     env = get_cached_prompt_environment(prompts_dirs) if prompts_dirs else None
+    core_principles_text = render_core_principles_text(prompts_dirs)
     render_role_fn = getattr(workflow_obj, "render_role_prompt", None)
     common_system_text = ""
 
@@ -256,6 +257,12 @@ def render_neutral_cross_sections(
         raw_system = (agent.system_prompt or "").strip()
         if not raw_system:
             continue
+        if core_principles_text and raw_system.count(core_principles_text) > 1:
+            violations.append(
+                f"[{workflow_name}::{role_name} :: SYSTEM (M0)] Duplicate "
+                f"`principles/core_principles.j2` inclusion ({raw_system.count(core_principles_text)}x) "
+                "in merged role system prompt; include it once in `common/system.j2`."
+            )
         if common_system_text and common_system_text in raw_system:
             role_only_prompt = raw_system.replace(common_system_text, "").strip()
             display_prompt = f"[Inherits Team :: COMMON_SYSTEM (M0)]\n\n{role_only_prompt}"
@@ -286,6 +293,13 @@ def render_neutral_cross_sections(
         )
 
     for spec in companion_specs:
+        raw_comp_sys = (spec.agent_instance.system_prompt or "").strip()
+        if core_principles_text and raw_comp_sys.count(core_principles_text) > 1:
+            violations.append(
+                f"[{workflow_name}::{spec.role_name} :: SYSTEM] Duplicate "
+                f"`principles/core_principles.j2` inclusion ({raw_comp_sys.count(core_principles_text)}x) "
+                "in merged companion sidecar system prompt."
+            )
         render_companion_sidecar_sections(
             spec=spec,
             parent_workflow_obj=workflow_obj,
@@ -307,7 +321,6 @@ def render_neutral_cross_sections(
         telemetry_probe_root=telemetry_probe_root,
     )
 
-    core_principles_text = render_core_principles_text(prompts_dirs)
     deduped_sections, _ = deduplicate_shared_principle_blocks(raw_sections, core_principles_text)
     return deduped_sections, violations, advisories
 

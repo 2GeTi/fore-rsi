@@ -7,7 +7,6 @@ from __future__ import annotations
 
 from .cognitive_runner import (
     DEFAULT_COGNITIVE_CHECK_TIMEOUT_SECONDS,
-    build_cognitive_check_prompt,
     resolve_check_harness,
     run_workflow_cognitive_check,
 )
@@ -74,7 +73,6 @@ __all__ = [
     "WorkflowCognitiveCheckResult",
     "WorkflowIntrospectionUnit",
     "audit_rendered_prompt_tool_drift",
-    "build_cognitive_check_prompt",
     "collect_check_context_documents",
     "collect_schema_vocabulary",
     "extract_and_lint_mcp_schemas",

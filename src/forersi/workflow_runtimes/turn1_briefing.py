@@ -620,7 +620,7 @@ def has_pending_turn1_briefing(agent: BaseAgent) -> bool:
 def consume_pending_turn1_briefing(
     agent: BaseAgent,
     *,
-    include_core_principles: bool = True,
+    include_core_principles: bool = False,
 ) -> str | None:
     """Render a fresh Turn-1 briefing from `.pending.json` + live stores when armed for `agent`."""
     runtime_dir = agent.base_workflow.workflow_runtime_directory
@@ -883,13 +883,22 @@ def build_default_boundary_briefing(
     bound_nodes = tuple(nid for nid in agent.active_usage_node_ids() if nid)
     if bound_nodes:
         goal_parts.append("on active candidate(s) " + ", ".join(f"`#{nid}`" for nid in bound_nodes))
+    shared_dir = getattr(base, "shared_directory", None)
+    intent_exists = (
+        isinstance(shared_dir, Path) and (shared_dir / "operator_intent.md").is_file()
+    )
     if current_rev is not None:
-        clean_goal = " ".join(current_rev.task_submission.goal.split())
-        goal_parts.append(f"for task revision r{current_rev.revision_number}: {clean_goal}")
+        if intent_exists:
+            goal_parts.append(
+                f"for task revision r{current_rev.revision_number} "
+                f"(full charter in `{(shared_dir / 'operator_intent.md').resolve()}`)"
+            )
+        else:
+            clean_goal = " ".join(current_rev.task_submission.goal.split())
+            goal_parts.append(f"for task revision r{current_rev.revision_number}: {clean_goal}")
     clarified_goal = " ".join(goal_parts).strip()
 
     facts: list[VerifiedFact] = []
-    shared_dir = getattr(base, "shared_directory", None)
     if isinstance(shared_dir, Path) and shared_dir.is_dir():
         for doc_name, desc in (
             (
@@ -1002,10 +1011,7 @@ def build_agent_turn1_briefing(
         list_saved_member_transcript_files,
     )
     from forersi.workflow_runtimes.working_register import (
-        format_working_register_reminder,
-        read_active_operator_intent_lines,
         read_task_goal_and_constraints,
-        read_working_register_text,
     )
 
     session_dir = agent.base_workflow.session_directory.expanduser().resolve()
@@ -1078,13 +1084,7 @@ def build_agent_turn1_briefing(
         briefing=effective_briefing,
         include_core_principles=include_core_principles,
     )
-    if kind in ("boundary", "overflow") and agent.role_name not in ("Checker", "Watchdog"):
-        register_md = read_working_register_text(session_dir)
-        if register_md:
-            reminder = format_working_register_reminder(register_md)
-            if reminder:
-                rendered = f"{rendered.rstrip()}\n\n{reminder}"
-    elif kind == "kick" and agent.role_name != "Checker":
+    if kind == "kick" and agent.role_name != "Checker":
         target_session_fn = getattr(agent.base_workflow, "resolve_target_session_dir", None)
         intent_session_dir = session_dir
         if callable(target_session_fn):
@@ -1093,23 +1093,13 @@ def build_agent_turn1_briefing(
                 if isinstance(candidate_target, Path) and candidate_target.is_dir():
                     intent_session_dir = candidate_target.resolve()
         goal, constraint_lines = read_task_goal_and_constraints(intent_session_dir)
-        intent_lines = read_active_operator_intent_lines(intent_session_dir / "shared")
         intent_blocks: list[str] = []
         if goal:
             intent_blocks.append(f"- North-star goal: {goal}")
         intent_blocks.extend(constraint_lines)
-        intent_file = (intent_session_dir / "shared" / "operator_intent.md").resolve()
-        if intent_file.is_file():
-            intent_blocks.append(
-                f"- Mandatory Turn-1 reread: open and read `{intent_file}` in full on disk before "
-                "deciding or editing."
-            )
-        if intent_lines:
-            intent_blocks.append(f"- Active operator intent (`{intent_file}`):")
-            intent_blocks.extend(f"  {ln}" for ln in intent_lines)
         if intent_blocks:
             objective_intent = (
-                "## Verbatim Operator Intent & Hard Constraints (Zero Predecessor Reasoning)\n"
+                "## Authoritative Hard Constraints (Zero Predecessor Reasoning)\n"
                 + "\n".join(intent_blocks)
             )
             rendered = f"{rendered.rstrip()}\n\n{objective_intent}"

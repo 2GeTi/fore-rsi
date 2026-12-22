@@ -1177,9 +1177,7 @@ def resolve_active_inner_dir(workflow: RsiDefaultWorkflow) -> Path | None:
         if target.is_dir():
             return target
     if workflow.reference_sessions:
-        ref_dir = workflow.reference_sessions[0].directory.resolve()
-        workflow.bind_active_inner_session(ref_dir.name)
-        return ref_dir
+        return workflow.reference_sessions[0].directory.resolve()
     return None
 
 

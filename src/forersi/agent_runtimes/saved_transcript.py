@@ -62,7 +62,6 @@ __all__ = [
     "extract_human_dialogue_heritage",
     "extract_settled_step_heritage",
     "format_dormant_member_transcript",
-    "format_jsonl_sequence",
     "format_transcript_markdown_ansi",
     "infer_member_role_name",
     "inspect_transcript_principle_reads",
@@ -755,46 +754,6 @@ def read_tail_lines(path: Path, max_bytes: int | None) -> tuple[list[str], bool]
     if newline_idx != -1:
         chunk = chunk[newline_idx + 1 :]
     return chunk.decode("utf-8", errors="replace").splitlines(), True
-
-
-def format_jsonl_sequence(
-    paths: Sequence[Path],
-    *,
-    max_total_bytes: int = DORMANT_JSONL_TAIL_BYTES,
-) -> str:
-    """Concatenate chronological JSONL transcript segments up to `max_total_bytes` with unique fold IDs."""
-    deduped: list[Path] = []
-    seen: set[Path] = set()
-    for raw_path in paths:
-        if not raw_path.is_file():
-            continue
-        resolved = raw_path.resolve()
-        if resolved not in seen:
-            seen.add(resolved)
-            deduped.append(raw_path)
-    if not deduped:
-        return ""
-
-    selected_reversed: list[tuple[Path, int]] = []
-    remaining = max_total_bytes
-    for path in reversed(deduped):
-        if remaining <= 0:
-            break
-        try:
-            file_size = path.stat().st_size
-        except OSError:
-            continue
-        budget = min(file_size, remaining)
-        selected_reversed.append((path, max(1, budget)))
-        remaining -= file_size
-
-    segments: list[str] = []
-    next_fold_id = 1
-    for path, budget in reversed(selected_reversed):
-        if text := format_jsonl_messages(path, max_bytes=budget, fold_id_start=next_fold_id):
-            next_fold_id += text.count(DORMANT_FOLD_OSC_PREFIX) + 1
-            segments.append(text)
-    return "\n\n".join(segments)
 
 
 def clean_transcript_links(text: str) -> str:

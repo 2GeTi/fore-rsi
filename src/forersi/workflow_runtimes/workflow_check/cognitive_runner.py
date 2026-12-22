@@ -37,7 +37,6 @@ from .models import (
 
 __all__ = [
     "DEFAULT_COGNITIVE_CHECK_TIMEOUT_SECONDS",
-    "build_cognitive_check_prompt",
     "resolve_check_harness",
     "run_workflow_cognitive_check",
 ]
@@ -289,18 +288,6 @@ async def resolve_check_harness(
     raise RuntimeError(
         "No signed-in ForeRSI CLI harness available; pass `--static-only` for 0-token checks."
     )
-
-
-def build_cognitive_check_prompt(
-    bundle: WorkflowCheckBundle,
-    context_documents: Sequence[ContextDocument],
-) -> str:
-    """Assemble the 100% untruncated four-trajectory adversarial equilibrium & STPA prompt text."""
-    return prepare_cognitive_check_payload(
-        bundle,
-        context_documents,
-        shard_directory=None,
-    ).prompt
 
 
 def prepare_cognitive_check_payload(

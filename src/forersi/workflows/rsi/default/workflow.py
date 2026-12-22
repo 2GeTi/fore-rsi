@@ -58,6 +58,7 @@ from forersi.workflow_runtimes.task_pool_workflow import (
     decision_ledger_file_path,
     enqueue_coordinator_inbox_notice,
     operator_intent_file_path,
+    split_operator_intent_document,
 )
 from forersi.workflow_runtimes.task_state import read_latest_task_revision, read_task_stop
 from forersi.workflow_runtimes.turn1_briefing import KickDirective, Turn1Briefing
@@ -530,10 +531,24 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
             "decision_ledger_path": decision_ledger_file_path(self.session_directory),
         }
 
+    def reference_session_directories(self) -> frozenset[Path]:
+        """Return resolved read-only `--reference` source directories attached to this session."""
+        resolved_refs: set[Path] = {ref.directory.resolve() for ref in self.reference_sessions}
+        session_record = WorkflowRunner.read_workflow_session(self.session_directory)
+        raw_refs = session_record.get("references") if isinstance(session_record, Mapping) else None
+        if isinstance(raw_refs, list):
+            for entry in raw_refs:
+                raw_dir = entry.get("directory") if isinstance(entry, Mapping) else None
+                if isinstance(raw_dir, str) and raw_dir.strip():
+                    with suppress(OSError):
+                        resolved_refs.add(Path(raw_dir).expanduser().resolve())
+        return frozenset(resolved_refs)
+
     def list_existing_managed_inner_directories(self) -> tuple[Path, ...]:
-        """Return deduplicated on-disk directories for active and managed inner sessions."""
+        """Return deduplicated on-disk directories for active and managed non-reference inner sessions."""
         output_root = self.session_directory.parent.resolve()
         outer_resolved = self.session_directory.resolve()
+        readonly_refs = self.reference_session_directories()
         found: list[Path] = []
         for raw_ref in (
             self.checkpoint.active_inner_session or "",
@@ -548,13 +563,14 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
                 if (
                     resolved_inner.is_dir()
                     and resolved_inner != outer_resolved
+                    and resolved_inner not in readonly_refs
                     and resolved_inner not in found
                 ):
                     found.append(resolved_inner)
         return tuple(found)
 
     def sync_outer_operator_intent_to_inner(self, inner_dir: Path | None = None) -> None:
-        """Atomically mirror outer `shared/operator_intent.md` entries into `<inner>/shared/operator_intent.md` and notify inner `Coordinator`."""
+        """Atomically mirror outer `shared/operator_intent.md` entries into managed `<inner>/shared/operator_intent.md` without mutating `--reference` sessions."""
         outer_intent_path = operator_intent_file_path(self.session_directory)
         if not outer_intent_path.is_file():
             return
@@ -565,18 +581,19 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
         if not outer_text:
             return
 
+        readonly_refs = self.reference_session_directories()
         targets = (
             (inner_dir.resolve(),)
             if inner_dir is not None
             else self.list_existing_managed_inner_directories()
         )
-        outer_blocks = [
-            block.strip()
-            for block in re.split(r"(?m)(?=^## \[)", outer_text)
-            if block.strip().startswith("## [")
-        ]
+        outer_preamble, outer_parsed = split_operator_intent_document(outer_text)
         for target_inner in targets:
-            if not target_inner.is_dir() or target_inner == self.session_directory.resolve():
+            if (
+                not target_inner.is_dir()
+                or target_inner == self.session_directory.resolve()
+                or target_inner in readonly_refs
+            ):
                 continue
             inner_intent_path = operator_intent_file_path(target_inner)
             inner_record_exists = (
@@ -589,7 +606,7 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
                     bump_operator_intent_revision(target_inner)
                     if inner_record_exists:
                         latest_preview = (
-                            outer_blocks[-1][:600] if outer_blocks else outer_text[:600]
+                            outer_parsed[-1][0][:600] if outer_parsed else outer_text[:600]
                         )
                         enqueue_coordinator_inbox_notice(
                             target_inner,
@@ -604,9 +621,32 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
                         )
                     continue
                 existing_inner = inner_intent_path.read_text(encoding="utf-8")
-                missing_blocks = [blk for blk in outer_blocks if blk not in existing_inner]
+                inner_preamble, inner_parsed = split_operator_intent_document(existing_inner)
+                existing_bodies = {" ".join(body.split()) for _, _, body in inner_parsed}
+                existing_charter_sources = {
+                    src
+                    for _, src, _ in inner_parsed
+                    if src.startswith("Coordinator expanded task charter (revision #")
+                }
+                missing_blocks: list[str] = []
+                for full_block, outer_source, outer_body in outer_parsed:
+                    norm_body = " ".join(outer_body.split())
+                    if norm_body in existing_bodies:
+                        continue
+                    if (
+                        outer_source.startswith("Coordinator expanded task charter (revision #")
+                        and outer_source in existing_charter_sources
+                    ):
+                        continue
+                    missing_blocks.append(full_block)
+                    existing_bodies.add(norm_body)
                 if missing_blocks:
-                    merged = existing_inner.rstrip() + "\n\n" + "\n\n".join(missing_blocks) + "\n"
+                    preamble = inner_preamble or outer_preamble
+                    merged_blocks = [blk for blk, _, _ in inner_parsed] + missing_blocks
+                    merged = (
+                        "\n\n".join([preamble, *merged_blocks] if preamble else merged_blocks).rstrip()
+                        + "\n"
+                    )
                     write_private_text(inner_intent_path, merged)
                     bump_operator_intent_revision(target_inner)
                     latest_preview = "\n\n".join(missing_blocks)[-900:]

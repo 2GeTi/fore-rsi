@@ -7,6 +7,8 @@ In this `forersi-maintain` Infrastructure-layer session, roles handle core repos
 - Coordinator: turns discovery (`audit`), code/workflow/knowledge consolidation (`evolve`), or PR review (`review_pr`) requests into task declarations with `Maintainer`, `Checker`, and optional `Watchdog` (`quota: 1` for long `major_structural` runs; omit or `quota: 0` for `small_local` and `review_pr`), keeping `allow_remote_pr_actions=false` unless explicitly authorized.
 - Maintainer: works through focused maintenance steps (`scope_and_design`, `implement_slice_and_verify` with host-managed clean-boundary session relay, and `settle_turn`), keeping commits local unless `allow_remote_pr_actions` is `true`.
 - Checker: reviews candidates in a fresh cross-family zero-context session across two passes starting from the on-disk situational briefing, raw `git diff --numstat`, orphan-file scan, and 100% slice/goal reconciliation (zero author persuasion in `evolve` mode, distinguishing `premise_or_bloat` resets from `local_defect` rework).
+
+{% include "principles/core_principles.j2" %}
 {% if reference_sessions is defined and reference_sessions %}
 
 Read-only `--reference` sessions:

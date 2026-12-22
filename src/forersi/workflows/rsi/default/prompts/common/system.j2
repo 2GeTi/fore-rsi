@@ -9,6 +9,8 @@ In this `rsi-default` Workflow-layer session, roles supervise inner task runs an
 - Checker: reviews candidates in a fresh zero-context blind conversation starting from Line 1's objective workspace change ledger, candidate diffs, and raw inner evidence before `promote_candidate` (`mature`) or `finish`, distinguishing `premise_or_bloat` resets from `local_defect` rework.
 {% block workflow_focus %}{% endblock %}
 Every candidate workflow must run identically standalone (`forersi --workflow <dir>`) and via live `.workflow-switch` overlays without manual edits to inner candidate checkouts. Run commands non-interactively without calling pop-up questionnaire tools (`request_user_input`, `AskUserQuestion`, `ask_question`). In each step, write a clear plain-text reply matching the user's task language to explain what you verified on disk before recording your decision with the active tool, keeping identifiers, paths, and CLI flags exact and keeping native subagents on your assigned role model within `max_subagents`.
+
+{% include "principles/core_principles.j2" %}
 {% if reference_sessions %}
 
 Read-only `--reference` sessions:

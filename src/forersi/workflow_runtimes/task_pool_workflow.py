@@ -17,6 +17,7 @@ import asyncio
 import hashlib
 import json
 import os
+import re
 import sqlite3
 import time
 from collections.abc import Awaitable, Callable, Coroutine, Mapping, Sequence
@@ -141,6 +142,7 @@ __all__ = [
     "record_operator_intent",
     "resolve_coordinator_task_submission",
     "resume_pool_workflow",
+    "split_operator_intent_document",
     "stop_pool_workflow",
 ]
 
@@ -965,7 +967,7 @@ class TaskPoolWorkflow(BaseWorkflow):
         When the background `publish_task_reports` loop is active (and `wait_for_full_report` is
         not `True`), updates `explorations/frontier_brief.md` under its lightweight
         `frontier_brief_lock` (`<20ms`) and wakes `publish_task_reports` asynchronously so
-        agent turns and MCP tools never block behind Matplotlib/APNG chart rendering. When no
+        agent turns and MCP tools never block behind Matplotlib chart rendering. When no
         background publisher is active or during shutdown/finalization, flushes `publish_task_report`
         synchronously.
         """
@@ -1875,6 +1877,24 @@ def bump_operator_intent_revision(session_directory: Path) -> int:
     return next_revision
 
 
+def split_operator_intent_document(raw_text: str) -> tuple[str, list[tuple[str, str, str]]]:
+    """Split `operator_intent.md` into `(preamble, [(full_block, source_title, body_text), ...])`."""
+    parts = re.split(r"(?m)(?=^## \[)", raw_text)
+    preamble = ""
+    blocks: list[tuple[str, str, str]] = []
+    for part in parts:
+        cleaned = part.strip()
+        if not cleaned:
+            continue
+        if cleaned.startswith("## ["):
+            heading, _, body = cleaned.partition("\n")
+            _, _, raw_source = heading.partition("] ")
+            blocks.append((cleaned, raw_source.strip(), body.strip()))
+        elif not preamble:
+            preamble = cleaned
+    return preamble, blocks
+
+
 def record_operator_intent(
     session_directory: Path,
     *,
@@ -1883,7 +1903,7 @@ def record_operator_intent(
     interpreted_intent: str | None = None,
     expanded_checks: Sequence[str] | None = None,
 ) -> Path | None:
-    """Append verbatim user words, interpreted motivation, and expanded checks to `shared/operator_intent.md`."""
+    """Write or update one clean entry per real revision in `shared/operator_intent.md`."""
     cleaned = note.strip()
     if not cleaned:
         return None
@@ -1895,14 +1915,17 @@ def record_operator_intent(
         "Durable log of operator-to-Coordinator remarks, interpreted underlying motivations, and "
         "expanded symmetric/sibling acceptance checks. Users often speak concisely by pointing at "
         "one visible symptom; `Coordinator`, `Supervisor`, `Watchdog`, and blind `Checker` expand "
-        "and re-verify every entry across all subsequent turns and milestone promotions.\n"
+        "and re-verify every entry across all subsequent turns and milestone promotions."
     )
     existing = ""
     if target.is_file():
         with suppress(OSError):
             existing = target.read_text(encoding="utf-8")
-    body = existing.rstrip() if existing.strip() else header.rstrip()
+    preamble, existing_blocks = split_operator_intent_document(existing)
+    if not preamble:
+        preamble = header
 
+    clean_source = source.strip()
     clean_intent = (interpreted_intent or "").strip()
     clean_checks = [
         item.strip() for item in (expanded_checks or ()) if isinstance(item, str) and item.strip()
@@ -1920,10 +1943,30 @@ def record_operator_intent(
             "expand it in place across all sibling surfaces and symmetric lifecycle states, and "
             "re-verify every item against primary evidence on subsequent turns."
         )
-    joined_sections = "\n\n".join(sections)
-    entry = f"\n\n## [{stamp}] {source}\n\n{joined_sections}\n"
+    joined_sections = "\n\n".join(sections).strip()
+    normalized_body = " ".join(joined_sections.split())
+    new_block = f"## [{stamp}] {clean_source}\n\n{joined_sections}"
+
+    # Skip pure duplicate appends whose body already exists verbatim (ignoring timestamp).
+    if any(" ".join(prev_body.split()) == normalized_body for _, _, prev_body in existing_blocks):
+        return target
+
+    is_charter_revision = clean_source.startswith("Coordinator expanded task charter (revision #")
+    kept_blocks: list[str] = []
+    replaced = False
+    for full_block, prev_source, _ in existing_blocks:
+        if is_charter_revision and prev_source == clean_source:
+            if not replaced:
+                kept_blocks.append(new_block)
+                replaced = True
+            continue
+        kept_blocks.append(full_block)
+    if not replaced:
+        kept_blocks.append(new_block)
+
+    rendered = "\n\n".join([preamble, *kept_blocks]).rstrip() + "\n"
     with suppress(OSError):
-        write_private_text(target, body + entry)
+        write_private_text(target, rendered)
         bump_operator_intent_revision(session_directory)
         return target
     return None

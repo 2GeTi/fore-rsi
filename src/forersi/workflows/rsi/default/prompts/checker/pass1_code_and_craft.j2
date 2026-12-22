@@ -20,8 +20,6 @@ Workflow candidates in the outer pool:
 {% for item in pool_items %}- `#{{ item.exploration_id }}` ({{ item.name }}, status `{{ item.status }}`, parents: {{ item.parent_exploration_ids | human_list(prefix="#", code=true) }}, directory `{{ item.code_workspace_path }}`)
 {% endfor %}{% endif %}
 
-{% include "principles/core_principles.j2" %}
-
 Note that `Supervisor`'s narratives and `record.md` are deliberately withheld so you can inspect the workflow package firsthand:
 1. Weigh Line 1's objective change ledger against the real causal problem size (flagging unmotivated code bloat, sharded micro-files, append-only prompt patch walls that fail to delete superseded prose, brittle keyword/numeric gates, or weakened inner `Experimenter`/`Checker`/`Watchdog` duties), then read `{{ task_file }}` and every candidate `.py`, `.j2`, and `knowledge_base/` file in full (`inspected_candidate_files`).
 2. Run zero-GPU synchronous Bash checks (`verification_commands_run`), including 0-token `forersi check --static-only --workflow <candidate_dir>` (plus synchronous headless `forersi check --detach --workflow <candidate_dir> --task <inner_task>` when structural prompt or state-graph changes warrant checking cross-role contracts), standalone import/load, full `.j2` prompt rendering outside `git diff`, and step/tool invariants (`ExpectedToolCalls`, `retry_prompt`, turn-start inbox notes) from a collaborator's perspective.

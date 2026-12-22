@@ -153,7 +153,7 @@ forersi stop --ssh gpu-box --session sglang-opt
 ```text
 <output-dir>/<session>/
 ├── report.md                 # 实时更新的任务进展、成本与节点汇总报告
-├── report_assets/            # 自动生成的 SVG 与动画 PNG 进展图表
+├── report_assets/            # 自动生成的 SVG 与 PNG 进展图表
 ├── explorations/             # 探索节点记录、frontier_brief.md 摘要与 lineage.sqlite3 图谱库
 ├── workspaces/               # 按候选节点隔离的独立 Git 工作目录
 ├── knowledge_base/           # 跨节点与跨轮次复用的领域和工作流知识条目

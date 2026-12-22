@@ -64,7 +64,7 @@ def resolve_principle_paths(
 ) -> tuple[Path, ...]:
     """Return deduplicated on-disk paths for `topics`, preferring repo `docs/` when available.
 
-    Called by workflow agents and Socratic challenge builders so every layer references the
+    Called by workflow agents and re-anchor builders so every layer references the
     exact same standalone standard files without copying prose into prompts.
     """
     resolved_root = repository_root.expanduser().resolve() if repository_root is not None else None

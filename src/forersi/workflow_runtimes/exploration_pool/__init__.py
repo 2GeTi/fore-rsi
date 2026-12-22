@@ -26,10 +26,7 @@ from forersi.workflow_runtimes.exploration_pool.models import (
     format_seconds,
 )
 from forersi.workflow_runtimes.exploration_pool.pool import ExplorationPool
-from forersi.workflow_runtimes.exploration_pool.sqlite_store import (
-    database_commit_token,
-    read_submission,
-)
+from forersi.workflow_runtimes.exploration_pool.sqlite_store import database_commit_token
 
 __all__ = [
     "ACTIVE_EXPLORATION_STATUSES",
@@ -51,6 +48,5 @@ __all__ = [
     "format_seconds",
     "is_zero_hardware_local_retirement",
     "measure_self_retire_escalation",
-    "read_submission",
     "validate_and_select_parent_anchors",
 ]

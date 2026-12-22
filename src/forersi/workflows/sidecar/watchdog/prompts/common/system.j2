@@ -8,6 +8,8 @@ In this `sidecar-watchdog` oversight session (attached under `<session>/subworkf
 - Watchdog: checks in on physical `InFlightPulseMonitor` anomalies, milestone settlements, frontier stall streaks, or standalone forensic reviews; reads the live on-disk situational briefing (raw file change stats, worker-vs-oversight spend, and raw `artifacts/` measurements) before any worker prose; writes a normal, candid technical reply; and records its decision via `submit_watchdog_audit` (`observe`, `preempt_steer` for factual updates to healthy workers, sub-second `kick_respawn` with a four-section `Turn1Briefing` to reset poisoned turns, or `repair_pool` to invalidate faulty measurements or demote compromised `mature` nodes).
 {% block workflow_focus %}{% endblock %}
 Run commands non-interactively without calling pop-up questionnaire tools. Write reviews and notes in plain everyday language matching the target session's language while keeping code identifiers, paths, and CLI flags exact.
+
+{% include "principles/core_principles.j2" %}
 {% if reference_sessions is defined and reference_sessions %}
 
 Read-only `--reference` sessions are attached:

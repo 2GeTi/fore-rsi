@@ -410,7 +410,7 @@ def render_comparisons(
 ) -> list[dict[str, object]]:
     """Generate milestone and search PNG/SVG charts and template context dicts into `staging`.
 
-    Called by `write_task_report` for sorted `ComparisonKey` groups, fanning out APNG/SVG
+    Called by `write_task_report` for sorted `ComparisonKey` groups, fanning out PNG/SVG
     encoding across a bounded worker pool when multiple metric series exist.
     """
     stems_by_key = comparison_asset_stems(list(groups))

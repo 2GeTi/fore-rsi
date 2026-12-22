@@ -281,30 +281,6 @@ class AttachedCheckerSidecar:
                     self.synced_revision_number = active_rev.revision_number
             await sub_wf.agent_scheduler.sync_exhaustion_from(self.parent.agent_scheduler)
 
-    async def reconcile_idle_members(self) -> None:
-        """Synchronize quotas and close unleased idle `Checker` members exceeding active quota."""
-        sub_wf = self.subworkflow
-        if sub_wf is None or sub_wf.shutting_down:
-            return
-        await self.sync_with_parent(self.parent.task.current_task)
-        group = sub_wf.workgroups.workgroups_by_name.get(sub_wf.checker_workgroup_name)
-        if group is None:
-            return
-        async with self.pool_condition:
-            max_cap = sub_wf.agent_scheduler.max_concurrent_role(CheckerAgent)
-            idle = [
-                m
-                for m in group.members_of_role(CheckerAgent)
-                if m not in self.busy_checkers and m.state != AgentState.RUNNING
-            ]
-            while (
-                max_cap != "unlimited"
-                and len(group.members_of_role(CheckerAgent)) > int(max_cap)
-                and idle
-            ):
-                victim = idle.pop()
-                await group.discard_member(victim)
-
     async def acquire_checker(self, *, author: BaseAgent | None = None) -> CheckerAgent:
         """Lease a cross-family `CheckerAgent` up to active `Checker` quota."""
         sub_wf = await self.ensure_started()

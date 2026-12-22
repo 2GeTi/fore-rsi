@@ -16,8 +16,6 @@ Batches in our curation pool so far:
 {% endfor %}{% else %}- Pool is empty; let's initialize baseline `#0` first via `{{ create_tool }}`.
 {% endif %}
 {% if not pool_items %}
-{% include "principles/core_principles.j2" %}
-
 Since this is our initial bootstrap turn, let's get `#0` snapshotted and open our first real curation batch cleanly:
 1. Read `{{ task_file }}`, any `--reference` raw `artifacts/`, `lineage.sqlite3`, candidate checkouts/patches, and existing `knowledge_base/` files directly on disk (never trusting `--reference` `report.md` or `record.md` claims without checking the underlying code and raw outputs), plus any target formal workflow `knowledge_base/` named in the charter so we know what is already covered, what overlaps, and what is missing.
 2. Call `{{ create_tool }}` with `parent_exploration_ids=[]` (passing `source_knowledge` when curating into an existing workflow or repository `knowledge_base/`, or omitting `source_knowledge` for a brand-new tree).

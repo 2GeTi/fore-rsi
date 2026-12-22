@@ -30,8 +30,6 @@ Workflow candidates in our pool:
 {% endfor %}{% else %}- Pool is empty; please initialize `#0` first via `{{ create_tool | default("create_workflow_candidate") }}`.
 {% endif %}{% block extra_supervise_context %}{% endblock %}
 
-{% include "principles/core_principles.j2" %}
-
 How to set up `#0` and get the inner run moving cleanly:
 1. Read `{{ task_file }}`, the primary principle guides (`workflows/principles/` and `docs/code-style.md`), any `--reference` primary `shared/{research_corpus.md,target_profile.md,reference_landmarks.json}`, candidate business source files, `lineage.sqlite3`, raw `artifacts/`, and any existing sessions under `{{ output_directory }}`.
 2. Register `#0` via `{{ create_tool | default("create_workflow_candidate") }}`:

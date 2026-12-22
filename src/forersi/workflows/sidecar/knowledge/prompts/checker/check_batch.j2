@@ -21,8 +21,6 @@ Batches in the curation pool:
 {% for item in pool_items %}- `#{{ item.exploration_id }}` ({{ item.name }}, status `{{ item.status }}`, parents: {{ item.parent_exploration_ids | human_list(prefix="#", code=true) }}){% if item.experiment_summary %}: {{ item.experiment_summary }}{% endif %}
 {% endfor %}
 
-{% include "principles/core_principles.j2" %}
-
 Note that `Curator`'s persuasive summary and `record.md` are deliberately withheld so you can judge the tree firsthand:
 - Open `{{ task_file }}` and read every added, updated, and pruned Markdown article in full (running `diff -ru` against {% if parent_kb_dirs and (parent_kb_dirs | length) > 1 %}every parent `knowledge_base/` directory{% else %}`{{ parent_kb_dir or baseline_kb_dir }}`{% endif %}, while reading the complete resulting articles rather than diff hunks alone).
 - Cross-check cited upstream source code, papers (via `research_search` / `research_fetch_fulltext` or cached literature/repos), and raw `--reference` `artifacts/`, `lineage.sqlite3`, and workspaces directly on disk.

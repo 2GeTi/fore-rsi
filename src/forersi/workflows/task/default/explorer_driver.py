@@ -42,6 +42,7 @@ from forersi.workflow_runtimes.session_monitor import (
 from forersi.workflow_runtimes.task_pool_workflow import (
     append_decision_ledger_entry,
     decision_ledger_file_path,
+    operator_intent_digest,
     operator_intent_file_path,
 )
 from forersi.workflow_runtimes.task_state import (
@@ -553,13 +554,21 @@ class ExplorerPoolDriver:
         wf = self.workflow
         facts: list[VerifiedFact] = []
         rev = wf.task.current_task
+        intent_path = operator_intent_file_path(wf.session_directory)
+        intent_exists = intent_path.is_file()
         if rev is not None:
             sub = rev.task_submission
+            goal_line = (
+                f"Active task revision r{rev.revision_number} (`{rev.revision_file_path.resolve()}`; "
+                f"full goal and constraints in `{intent_path.resolve()}`)"
+                if intent_exists
+                else f"Task goal: {sub.goal.strip()}"
+            )
             facts.append(
                 VerifiedFact(
                     source=str(rev.revision_file_path.resolve()),
                     fact=(
-                        f"Task goal: {sub.goal.strip()}\n"
+                        f"{goal_line}\n"
                         f"Workspaces root: `{wf.workspaces_directory.resolve()}` | "
                         f"Shared directory: `{wf.shared_directory.resolve()}` | "
                         f"Shared cache: `{wf.shared_cache.root.resolve()}`"
@@ -590,17 +599,23 @@ class ExplorerPoolDriver:
                         ),
                     )
                 )
-        intent_path = operator_intent_file_path(wf.session_directory)
-        if intent_path.is_file():
-            with suppress(OSError, UnicodeError):
-                full_intent = intent_path.read_text(encoding="utf-8", errors="replace").strip()
-                if full_intent:
-                    facts.append(
-                        VerifiedFact(
-                            source=str(intent_path.resolve()),
-                            fact=f"Complete original operator charter & constraints (`operator_intent.md`):\n{full_intent}",
-                        )
-                    )
+        if intent_exists:
+            digest = operator_intent_digest(intent_path)
+            size_bytes = 0
+            with suppress(OSError):
+                size_bytes = intent_path.stat().st_size
+            facts.append(
+                VerifiedFact(
+                    source=str(intent_path.resolve()),
+                    fact=(
+                        f"Authoritative single-owner operator charter & active steering updates "
+                        f"(`shared/operator_intent.md`, sha256=`{digest}`, {size_bytes:,} bytes). "
+                        f"Open and read `{intent_path.resolve()}` in full on Turn 1 before selecting "
+                        "or implementing a direction, and state the user's complete original "
+                        "requirements, underlying motivation, and unmet acceptance targets aloud."
+                    ),
+                )
+            )
         for doc_path, label, limit in (
             (
                 wf.target_profile_path,

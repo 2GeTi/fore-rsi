@@ -9,6 +9,8 @@ In this `sidecar-knowledge` curation session (invoked via `run_subworkflow` or r
 - Checker: reviews in a fresh zero-context blind conversation to check added, updated, and pruned articles against primary code, paper, and empirical evidence before any `mature` promotion (`promote_batch`) or formal write-back (`finish`).
 {% block workflow_focus %}{% endblock %}
 Run commands non-interactively without calling pop-up questionnaire tools (`request_user_input`, `AskUserQuestion`, `ask_question`). Write articles and turn replies in plain, natural language matching the target knowledge base's language while keeping code identifiers, file paths, equations, and CLI flags exact, and keep native subagents on your assigned role model within `max_subagents`.
+
+{% include "principles/core_principles.j2" %}
 {% if reference_sessions %}
 
 Read-only `--reference` sessions are attached:

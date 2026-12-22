@@ -153,7 +153,7 @@ Each local session stores its deliverables and runtime checkpoints under `<outpu
 ```text
 <output-dir>/<session>/
 ├── report.md                 # Live summary of metrics, costs, and exploration nodes
-├── report_assets/            # Generated SVG and animated PNG progress charts
+├── report_assets/            # Generated SVG and PNG progress charts
 ├── explorations/             # Node records, frontier_brief.md summary, and lineage.sqlite3 database
 ├── workspaces/               # Isolated Git checkouts per candidate branch
 ├── knowledge_base/           # Promoted domain and workflow knowledge articles

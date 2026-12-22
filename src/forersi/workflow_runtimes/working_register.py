@@ -15,6 +15,7 @@ three 100% prefix-KV-cache-safe physical boundaries across all four CLI harnesse
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import sqlite3
@@ -42,19 +43,25 @@ from forersi.workflow_runtimes.types import BASELINE_ID
 from forersi.workflows.principles import PrincipleTopic, resolve_principle_paths
 
 __all__ = [
+    "OPERATOR_INTENT_CONTEXT_HEADING",
     "PERIODIC_PRINCIPLE_REPLENISH_STRIDE",
     "WORKING_REGISTER_FILENAME",
     "WORKING_REGISTER_HEADING",
     "WORKING_REGISTER_NOTE_FILENAME",
     "append_working_register_reminder",
     "build_and_persist_working_register",
+    "build_operator_intent_pointer_lines",
+    "format_operator_intent_context_block",
     "format_working_register_reminder",
     "match_sensitive_principle_paths",
+    "read_active_operator_intent_lines",
+    "read_operator_intent_snapshot",
     "read_working_register_text",
     "should_replenish_full_principles",
     "working_register_path",
 ]
 
+OPERATOR_INTENT_CONTEXT_HEADING = "## Authoritative Operator Intent (`shared/operator_intent.md`)"
 PERIODIC_PRINCIPLE_REPLENISH_STRIDE = 3
 WORKING_REGISTER_FILENAME = "working_register.md"
 WORKING_REGISTER_NOTE_FILENAME = "working_register_notes.md"
@@ -169,7 +176,7 @@ def extract_live_probe_commands(shared_dir: Path) -> list[str]:
 
 
 def read_task_goal_and_constraints(session_dir: Path) -> tuple[str, list[str]]:
-    """Read the latest `TaskRevision` goal, stop conditions, and invariants without truncation."""
+    """Read the latest `TaskRevision` goal and stop conditions without duplicating `operator_intent.md`."""
     task_dir = session_dir / WorkflowConfig.RUNTIME_DIR_NAME / "task"
     if not task_dir.is_dir():
         return "", []
@@ -178,27 +185,53 @@ def read_task_goal_and_constraints(session_dir: Path) -> tuple[str, list[str]]:
         return "", []
     with suppress(OSError, json.JSONDecodeError):
         payload = json.loads(revisions[-1].read_text(encoding="utf-8"))
-        sub = payload.get("task_submission") if isinstance(payload, Mapping) else None
+        sub: Mapping[str, object] | None = None
+        if isinstance(payload, Mapping):
+            nested = payload.get("task_submission")
+            sub = nested if isinstance(nested, Mapping) else payload
         if not isinstance(sub, Mapping):
             return "", []
-        goal = str(sub.get("goal") or "").strip()
+        intent_exists = (session_dir / SHARED_DIR_NAME / "operator_intent.md").is_file()
+        goal = "" if intent_exists else " ".join(str(sub.get("goal") or "").split())
         details: list[str] = []
-        comments = sub.get("task_comments")
-        if isinstance(comments, list):
-            for note in comments:
-                cleaned = str(note).strip()
-                if cleaned:
-                    details.append(f"- Task note: {cleaned}")
         constraints = sub.get("constraints")
         if isinstance(constraints, Mapping):
             stops = constraints.get("stop_conditions")
             if isinstance(stops, list) and stops:
                 details.append(f"- Stop conditions: {stops}")
             common = constraints.get("common_constraints")
-            if isinstance(common, Mapping) and common:
+            if not intent_exists and isinstance(common, Mapping) and common:
                 details.append(f"- Common invariants: {dict(common)}")
         return goal, details
     return "", []
+
+
+def read_operator_intent_snapshot(session_dir: Path) -> tuple[Path, str, int, str]:
+    """Return `(resolved_path, sha256_prefix, revision, full_text)` for `shared/operator_intent.md`."""
+    intent_path = (session_dir.expanduser().resolve() / SHARED_DIR_NAME / "operator_intent.md").resolve()
+    if not intent_path.is_file():
+        return intent_path, "", 0, ""
+    raw_bytes = b""
+    with suppress(OSError):
+        raw_bytes = intent_path.read_bytes()
+    if not raw_bytes:
+        return intent_path, "", 0, ""
+    raw_text = raw_bytes.decode("utf-8", errors="replace").strip()
+    if not raw_text:
+        return intent_path, "", 0, ""
+    digest = hashlib.sha256(raw_bytes).hexdigest()[:16]
+    rev_state_path = (
+        session_dir.expanduser().resolve()
+        / WorkflowConfig.RUNTIME_DIR_NAME
+        / ".operator-intent-revision.json"
+    )
+    revision = 0
+    if rev_state_path.is_file():
+        with suppress(OSError, UnicodeError, json.JSONDecodeError, ValueError, TypeError):
+            parsed = json.loads(rev_state_path.read_text(encoding="utf-8"))
+            if isinstance(parsed, Mapping) and isinstance(parsed.get("revision"), int):
+                revision = max(0, int(parsed["revision"]))
+    return intent_path, digest, revision, raw_text
 
 
 def read_active_operator_intent_lines(shared_dir: Path) -> list[str]:
@@ -241,6 +274,54 @@ def read_active_operator_intent_lines(shared_dir: Path) -> list[str]:
                 kept_lines.extend(unique_body)
         return kept_lines
     return []
+
+
+def format_operator_intent_context_block(session_dir: Path) -> tuple[str, str]:
+    """Render the complete verbatim `shared/operator_intent.md` block for key-moment injection.
+
+    Returns `(rendered_block, sha256_prefix)` when `shared/operator_intent.md` exists and is
+    non-empty, or `("", "")` otherwise.
+    """
+    intent_path, digest, revision, full_text = read_operator_intent_snapshot(session_dir)
+    if not full_text:
+        return "", ""
+    rev_clause = f"revision={revision}, " if revision > 0 else ""
+    active_lines = read_active_operator_intent_lines(intent_path.parent)
+    body = "\n".join(active_lines).strip() if active_lines else full_text
+    block = (
+        f"{OPERATOR_INTENT_CONTEXT_HEADING}\n"
+        f"- Source: `{intent_path}` ({rev_clause}sha256=`{digest}`)\n"
+        "- State aloud in your reply and structured reflection the user's complete original "
+        "requirements, deeper motivation, and unmet acceptance targets below without compressing "
+        "them into shorthand labels.\n\n"
+        f"{body}"
+    )
+    return block, digest
+
+
+def build_operator_intent_pointer_lines(session_dir: Path) -> list[str]:
+    """Build single-owner `shared/operator_intent.md` pointer lines for ordinary intermediate steps."""
+    intent_path, digest, revision, raw_text = read_operator_intent_snapshot(session_dir)
+    if not raw_text:
+        return []
+    raw_bytes_len = len(raw_text.encode("utf-8"))
+    headings = [
+        line.strip()[3:].strip()
+        for line in raw_text.splitlines()
+        if line.strip().startswith("## [")
+    ]
+    latest_clause = f"; latest entry `{headings[-1]}`" if headings else ""
+    rev_clause = f"revision={revision}, " if revision > 0 else ""
+    return [
+        (
+            f"- Authoritative operator charter (`{intent_path}`, "
+            f"{rev_clause}sha256=`{digest}`, {raw_bytes_len:,} bytes{latest_clause}): "
+            "the complete verbatim charter and active steering directives were delivered into "
+            "this conversation on Turn 1 (and are re-injected automatically after any context "
+            "compaction, rotation, kick respawn, or charter revision); re-open the file on disk "
+            "anytime you want to cross-check exact wording."
+        ),
+    ]
 
 
 def collect_pool_register_state(
@@ -365,7 +446,7 @@ def build_and_persist_working_register(
             items = ExplorationPool(resolved_session, read_only=True).list()
 
     goal, task_constraint_lines = read_task_goal_and_constraints(resolved_session)
-    intent_lines = read_active_operator_intent_lines(shared_dir)
+    intent_pointer_lines = build_operator_intent_pointer_lines(resolved_session)
     probe_cmds = extract_live_probe_commands(shared_dir)
     dead_ends, footprint_lines, resolved_ws = collect_pool_register_state(
         resolved_session,
@@ -419,15 +500,12 @@ def build_and_persist_working_register(
     focus_bits.append(f"reanchor_due={'yes' if compaction_reanchor_due else 'no'}")
     lines.append("- Live focus: " + " | ".join(focus_bits))
 
-    if goal or task_constraint_lines or intent_lines:
+    if goal or task_constraint_lines or intent_pointer_lines:
         lines.append("\n## 1. Active North-Star Goal, Operator Intent & Hard Invariants")
         if goal:
             lines.append(f"- North-star goal: {goal}")
         lines.extend(task_constraint_lines)
-        if intent_lines:
-            lines.append(f"- Operator charter (`{shared_dir / 'operator_intent.md'}`):")
-            for ln in intent_lines:
-                lines.append(f"  {ln}")
+        lines.extend(intent_pointer_lines)
 
     clean_steers = [s.strip() for s in latest_steers if s and s.strip()]
     if clean_steers:
@@ -514,9 +592,13 @@ def format_working_register_reminder(
         return ""
     intro = (
         "One more thing before you continue. Below is this session's live working register. It is "
-        "rewritten in place every step, so stale history drops out while the full operator intent, "
-        "open slices, invariants, fast probes, and known dead ends stay intact. Treat it as the "
-        "current state of the work."
+        "rewritten in place every step so stale history drops out while your live member state, "
+        "open slices, invariants, fast probes, known dead ends, and pointer to "
+        "`shared/operator_intent.md` stay current (with the complete verbatim charter delivered "
+        "into context on Turn 1 and after any compaction, rotation, kick respawn, or charter "
+        "revision). Keep every decision grounded in the user's full goal and constraints, and "
+        "speak the full user intent, confirmed facts, open bottlenecks, and applied principles "
+        "aloud in your reply."
     )
     self_check_line = ""
     if require_self_read and reanchor_paths:

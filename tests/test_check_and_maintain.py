@@ -693,6 +693,18 @@ async def test_forersi_maintain_worktree_lifecycle_slice_relay_and_fast_pulse(
         assert "# Live Working Register" in first_prompt
         assert "One more thing before you continue." in first_prompt
         assert "Before you settle this step:" in first_prompt
+        assert str((sess_dir / "shared" / "operator_intent.md").resolve()) in first_prompt
+        assert "Constraint 44:" not in first_prompt
+
+        untouched_middle_prompt = append_working_register_reminder(
+            "Middle step without touched core surfaces.",
+            sess_dir,
+            active_step="audit_evidence",
+            active_member="maintainers/maintainer-1",
+            compaction_events=0,
+            repository_root=forersi_root,
+        )
+        assert "Before you settle this step:" not in untouched_middle_prompt
 
         second_prompt = append_working_register_reminder(
             "Step 2 instructions.",
@@ -706,10 +718,12 @@ async def test_forersi_maintain_worktree_lifecycle_slice_relay_and_fast_pulse(
             ),
             repository_root=forersi_root,
         )
+        assert "Before you settle this step:" in second_prompt
         disk_register = read_working_register_text(sess_dir)
         assert "slice-old" not in disk_register
         assert "slice-2: verify pulse" in disk_register
-        assert "Constraint 44:" in disk_register
+        assert str((sess_dir / "shared" / "operator_intent.md").resolve()) in disk_register
+        assert "Constraint 44:" not in disk_register
         assert "compactions=1" in second_prompt
 
         reg_file = working_register_path(sess_dir)
@@ -733,6 +747,6 @@ async def test_forersi_maintain_worktree_lifecycle_slice_relay_and_fast_pulse(
         assert completed.returncode == 0, completed.stderr
         assert elapsed < 2.0
         assert "ForeRSI Fast Pulse" in completed.stdout
-        assert "Constraint 44:" in completed.stdout
+        assert str((sess_dir / "shared" / "operator_intent.md").resolve()) in completed.stdout
         assert "Zero-Caller Orphan New Python Files" in completed.stdout
         await wf.close_workflow()

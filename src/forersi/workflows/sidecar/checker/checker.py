@@ -41,7 +41,7 @@ from forersi.workflow_runtimes.workspace_provisioning import (
     provision_workspace_checkout_readonly,
     remove_provisioned_workspace,
 )
-from forersi.workflows.principles import read_core_principles_text, resolve_principle_paths
+from forersi.workflows.principles import resolve_principle_paths
 
 if TYPE_CHECKING:
     from .workflow import SidecarCheckerWorkflow
@@ -326,8 +326,7 @@ class CheckerAgent(BaseAgent):
             f"Please run a fresh, zero-context blind verification on session `{target_dir}`. "
             f"{task_file_line}, the operator charter is at `{operator_intent_file_path(target_dir)}`, "
             f"declared whole-task stop conditions are {stops_txt}, and our verification standards on "
-            f"disk are {standards}.\n",
-            read_core_principles_text(),
+            f"disk are {standards}."
         ]
 
         # 2. Objective on-disk telemetry, shared reference frame, raw source checkouts, and artifacts/.

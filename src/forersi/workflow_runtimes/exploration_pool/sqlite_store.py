@@ -18,8 +18,6 @@ from os import SEEK_END
 from pathlib import Path
 from stat import S_ISREG
 
-from pydantic import BaseModel, ValidationError
-
 from forersi.utils.paths import write_private_text
 from forersi.workflow_runtimes.experiment_report import (
     EXPERIMENT_REPORT_FILENAME,
@@ -47,7 +45,6 @@ __all__ = [
     "item_from_row",
     "next_evaluation_step",
     "read_items",
-    "read_submission",
     "row_values",
     "sync_progress_file",
     "sync_report_json_measurements",
@@ -379,21 +376,6 @@ def require_record_file(path: Path) -> None:
         raise OSError(
             f"Expected a regular file at the assigned path, not a link or directory: {path}"
         )
-
-
-def read_submission[Submission: BaseModel](path: Path, model: type[Submission]) -> Submission:
-    """Validate a JSON deliverable file at `path` against `model`, rejecting symlinks and formatting errors."""
-    try:
-        require_record_file(path)
-        return model.model_validate_json(path.read_bytes())
-    except OSError as error:
-        raise ValueError(f"Cannot read submission at {path}: {error.strerror or error}.") from error
-    except ValidationError as error:
-        problems = "; ".join(
-            f"{'.'.join(map(str, entry['loc'])) or 'file'}: {entry['msg']}"
-            for entry in error.errors(include_input=False, include_url=False)
-        )
-        raise ValueError(f"Invalid submission at {path}: {problems}") from error
 
 
 def allocate_item_workspace(workspace_root: Path, directory_name: str, undo: ExitStack) -> Path:

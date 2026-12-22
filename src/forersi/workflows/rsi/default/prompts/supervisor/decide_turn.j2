@@ -12,10 +12,7 @@ Let's follow through on Step 2 for task revision {{ revision }} (`{{ task_file }
 {% endif %}{% if principle_reanchor_paths is defined and principle_reanchor_paths %}- Primary principle and code-style guides on disk (re-read in full before editing and during self-review): {% for p in principle_reanchor_paths %}`{{ p }}`{% if not loop.last %}, {% endif %}{% endfor %}.
 {% endif %}- Declared whole-task stop conditions: {{ (stop_conditions | default([])) | human_list(empty="none declared", code=true) }}.
 - Combined outer + inner spend status: {{ budget_status | human_budget }}.
-{% if pre_edit_challenge is defined and pre_edit_challenge %}
-Independent `Checker` premise challenge to resolve before editing candidate files:
-{{ pre_edit_challenge }}
-{% endif %}
+
 {% include "principles/periodic_principles_refresh.j2" %}
 {% if review is defined and review and review.requires_workflow_change %}
 Since Step 1 scoped a workflow-mechanism change, let's author a clean delta-only overlay and self-review the complete files and rendered prompts outside `git diff`:

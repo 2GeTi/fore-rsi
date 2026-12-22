@@ -18,8 +18,6 @@ Please run Pass 1 of 2 of our fresh, zero-context blind Infrastructure review (p
 {% endif %}{% if principle_paths is defined and principle_paths %}- Topic standards on disk: {{ principle_paths | human_list(code=true) }}
 {% endif %}
 
-{% include "principles/core_principles.j2" %}
-
 Note that `Maintainer`'s narrative is withheld in `evolve` mode so you can inspect the worktree firsthand:
 - Examine the situational briefing, diff stat, and orphan-module scan above first; use `git diff` strictly to locate which files changed (never review from diff hunks alone), read matched topic standards in full, read complete post-edit target source files together with their upstream callers and downstream consumers (`complete_modules_read`, checking single-owner state, ordering, and dead code), read complete rendered prompts and full doc chapters outside the diff, and inspect raw probe/runtime outputs directly.
 - Start with Pass 0: confirm the problem is real, state lives at one natural owner, Route A or B was chosen over brittle Route-C gates or magic numbers, and reconcile the delivered changes 100% item-by-item against `{{ task_file }}`{% if operator_intent_path is defined and operator_intent_path %}, `{{ operator_intent_path }}`,{% endif %} and the frozen slices (setting `all_target_items_reconciled=false` and raising blocking defects if anything was quietly deferred to "future work", stubbed with `TODO`, or orphaned without callers).

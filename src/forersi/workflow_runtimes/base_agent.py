@@ -73,8 +73,12 @@ from forersi.workflow_runtimes.turn_errors import (
     archive_and_reset_git_workspace,
     classify_turn_error,
 )
-from forersi.workflow_runtimes.working_register import append_working_register_reminder
-from forersi.workflows.principles import read_core_principles_text
+from forersi.workflow_runtimes.working_register import (
+    OPERATOR_INTENT_CONTEXT_HEADING,
+    append_working_register_reminder,
+    format_operator_intent_context_block,
+    read_operator_intent_snapshot,
+)
 
 if TYPE_CHECKING:
     from forersi.workflow_runtimes.base_workflow import BaseWorkflow
@@ -152,6 +156,8 @@ class BaseAgent:
         self.compaction_detected_since_last_step: bool = False
         self.last_dispatched_compaction_reanchor: bool = False
         self.last_dispatched_handoff: bool = False
+        self.delivered_operator_intent_digest: str = ""
+        self.last_dispatched_operator_intent_digest: str = ""
         self.last_unexpected_tool_error: str | None = None
         self.inbox: list[InboxMessage] = workgroup.pop_saved_inbox(
             agent_name,
@@ -295,6 +301,51 @@ class BaseAgent:
     def handoff_state_lines(self) -> tuple[str, ...]:
         """Return optional live role state bullets included in this agent's rotation handoff card."""
         return ()
+
+    def resolve_operator_intent_session_dir(self) -> Path:
+        """Resolve the authoritative session directory owning `shared/operator_intent.md` for this role."""
+        target_fn = getattr(self.base_workflow, "resolve_target_session_dir", None)
+        if callable(target_fn):
+            with suppress(OSError, ValueError, RuntimeError):
+                candidate = target_fn()
+                if isinstance(candidate, Path) and candidate.is_dir():
+                    return candidate.resolve()
+        return self.base_workflow.session_directory.expanduser().resolve()
+
+    def compose_operator_intent_and_reanchor(
+        self,
+        message: str,
+        *,
+        pending_handoff: str | None,
+        reanchor_triggered: bool,
+        intent_context_block: str,
+    ) -> str:
+        """Assemble `message` with key-moment `operator_intent.md` and Turn-1/compaction framing."""
+        composed = message
+        if intent_context_block and OPERATOR_INTENT_CONTEXT_HEADING not in composed:
+            composed = f"{intent_context_block}\n\n{composed}"
+        if pending_handoff:
+            composed = f"{pending_handoff}\n\n{composed}"
+        elif reanchor_triggered:
+            reanchor_note = build_agent_compaction_note(
+                self, max_bytes=self.MAX_REANCHOR_NOTE_BYTES
+            ).strip()
+            if reanchor_note:
+                composed = f"{reanchor_note}\n\n{composed}"
+            if not self.agent_runtime.operator_chat_owned and self.role_name not in (
+                "Coordinator",
+                "Checker",
+                "Watchdog",
+            ):
+                composed = append_working_register_reminder(
+                    composed,
+                    self.base_workflow.session_directory,
+                    active_step=self.active_step_name,
+                    active_member=self.get_full_name(),
+                    compaction_events=self.observed_compaction_events,
+                    compaction_reanchor_due=True,
+                )
+        return composed
 
     def pending_inbox(self) -> list[InboxMessage]:
         """Snapshot unread messages without taking ownership from an active dispatch."""
@@ -561,6 +612,11 @@ class BaseAgent:
         ):
             calls.outcome = "submitted"
             self.model_verified = True
+            if self.last_dispatched_operator_intent_digest:
+                self.delivered_operator_intent_digest = (
+                    self.last_dispatched_operator_intent_digest
+                )
+                self.last_dispatched_operator_intent_digest = ""
             if self.last_dispatched_handoff:
                 clear_pending_turn1_briefing(
                     self.base_workflow.workflow_runtime_directory,
@@ -842,43 +898,73 @@ class BaseAgent:
         previous_reanchored_events = self.last_reanchored_compaction_events
         reanchor_triggered = False
         pending_handoff: str | None = None
+        intent_context_block = ""
         if mode == "queue":
             self.last_dispatched_inbox = pending
             self.agent_runtime.last_prompt_accepted = False
+            if (
+                not self.agent_runtime.operator_chat_owned
+                and not self.delivered_operator_intent_digest
+                and not self.model_verified
+                and self.last_observed_prompt_tokens == 0
+                and self.observed_compaction_events == 0
+                and self.observed_call_count == 0
+                and self.agent_runtime.has_saved_conversation()
+            ):
+                self.base_workflow.hydrate_member_prompt_trace(self)
+                if (
+                    self.last_observed_prompt_tokens > 0
+                    or self.observed_compaction_events > 0
+                    or self.observed_call_count > 0
+                ):
+                    _, seeded_digest, _, _ = read_operator_intent_snapshot(
+                        self.resolve_operator_intent_session_dir()
+                    )
+                    if seeded_digest:
+                        self.delivered_operator_intent_digest = seeded_digest
             pending_handoff = consume_pending_turn1_briefing(
                 self,
-                include_core_principles=(read_core_principles_text() not in message),
+                include_core_principles=False,
             )
             if not self.agent_runtime.operator_chat_owned:
                 reanchor_triggered = self.consume_compaction_notice()
                 self.last_reanchored_compaction_events = self.observed_compaction_events
+                intent_session_dir = self.resolve_operator_intent_session_dir()
+                _, current_digest, _, _ = read_operator_intent_snapshot(intent_session_dir)
+                is_fresh_turn1 = (
+                    not self.delivered_operator_intent_digest
+                    and not self.model_verified
+                    and self.observed_call_count == 0
+                    and not self.agent_runtime.has_saved_conversation()
+                )
+                revision_changed = bool(
+                    current_digest and current_digest != self.delivered_operator_intent_digest
+                )
+                if current_digest and (
+                    is_fresh_turn1
+                    or pending_handoff is not None
+                    or reanchor_triggered
+                    or revision_changed
+                ):
+                    intent_context_block, _ = format_operator_intent_context_block(
+                        intent_session_dir
+                    )
+                    self.last_dispatched_operator_intent_digest = current_digest
+                else:
+                    self.last_dispatched_operator_intent_digest = ""
+            else:
+                self.last_dispatched_operator_intent_digest = ""
             self.last_dispatched_compaction_reanchor = (
                 reanchor_triggered and pending_handoff is None
             )
             self.last_dispatched_handoff = pending_handoff is not None
         try:
-            composed = message
-            if pending_handoff:
-                composed = f"{pending_handoff}\n\n{composed}"
-            elif reanchor_triggered:
-                reanchor_note = build_agent_compaction_note(
-                    self, max_bytes=self.MAX_REANCHOR_NOTE_BYTES
-                ).strip()
-                if reanchor_note:
-                    composed = f"{reanchor_note}\n\n{composed}"
-                if not self.agent_runtime.operator_chat_owned and self.role_name not in (
-                    "Coordinator",
-                    "Checker",
-                    "Watchdog",
-                ):
-                    composed = append_working_register_reminder(
-                        composed,
-                        self.base_workflow.session_directory,
-                        active_step=self.active_step_name,
-                        active_member=self.get_full_name(),
-                        compaction_events=self.observed_compaction_events,
-                        compaction_reanchor_due=True,
-                    )
+            composed = self.compose_operator_intent_and_reanchor(
+                message,
+                pending_handoff=pending_handoff,
+                reanchor_triggered=reanchor_triggered,
+                intent_context_block=intent_context_block,
+            )
             if pending:
                 now = datetime.now(UTC).astimezone().isoformat(sep=" ", timespec="seconds")
                 inbox_notes = format_bounded_inbox_notes(
@@ -901,6 +987,7 @@ class BaseAgent:
                 self.last_reanchored_compaction_events = previous_reanchored_events
                 self.last_dispatched_compaction_reanchor = False
                 self.last_dispatched_handoff = False
+                self.last_dispatched_operator_intent_digest = ""
                 if reanchor_triggered and pending_handoff is None:
                     self.compaction_detected_since_last_step = True
             self.inbox = coalesce_inbox_messages(
@@ -1697,6 +1784,8 @@ class BaseAgent:
         self.compaction_detected_since_last_step = False
         self.last_dispatched_compaction_reanchor = False
         self.last_dispatched_handoff = False
+        self.delivered_operator_intent_digest = ""
+        self.last_dispatched_operator_intent_digest = ""
 
     async def refresh_tools_if_needed(self) -> bool:
         """Reconnect the live CLI in place when MCP tools, runtime config, or account profile changed."""
@@ -1830,12 +1919,19 @@ class BaseAgent:
         if not accepted and self.last_dispatched_compaction_reanchor:
             self.compaction_detected_since_last_step = True
         if turn_settled:
+            if accepted and self.last_dispatched_operator_intent_digest:
+                self.delivered_operator_intent_digest = (
+                    self.last_dispatched_operator_intent_digest
+                )
+            self.last_dispatched_operator_intent_digest = ""
             if accepted and self.last_dispatched_handoff:
                 clear_pending_turn1_briefing(
                     self.base_workflow.workflow_runtime_directory,
                     self.get_full_name(),
                 )
             self.last_dispatched_handoff = False
+        elif not accepted:
+            self.last_dispatched_operator_intent_digest = ""
         self.last_dispatched_compaction_reanchor = False
         pending = self.pending_inbox()
         self.clear_pending_inbox()
