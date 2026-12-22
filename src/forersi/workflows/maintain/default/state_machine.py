@@ -297,10 +297,10 @@ def build_slice_relay_turn1_briefing(
         "or counters), re-read full primary principle and code/doc style files without waiting for "
         "external reminders, and explicitly state the governing principles aloud in your slice and "
         "settlement summaries.",
-        "Stand on proven upstream specs and flagship open-source designs rather than reinventing "
-        "rough wheels from memory; keep modules cohesive and single-owner without `_foo` leading-"
-        "underscore helper names, compatibility shims, fallback stacks, or single-line code-golf "
-        "compression, deleting superseded paths and trial remnants in one cut.",
+        "Stand on proven upstream specs, current official framework tutorials, and flagship open-source designs rather than reinventing "
+        "rough wheels from memory; keep modules cohesive and single-owner with PEP 8 `_name` private internals paired with `__all__`, without shallow single-caller "
+        "micro-helpers, compatibility shims, fallback stacks, or single-line code-golf "
+        "compression, deleting superseded paths and trial remnants in one cut while preserving `git log` invariants and keeping bilingual docs in sync.",
         "Run `<3s` real-data capability probes (`fast_probe_command`) per slice to dissect actual "
         "output payloads and state transitions (never empty `import` smoke checks), add zero "
         "isolated unit tests or mocks to `tests/` (applying equal test subtraction), and run full "

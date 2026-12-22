@@ -124,7 +124,7 @@ class WatchdogDecision(BaseModel):
             "acceptance targets from `shared/operator_intent.md`; (2) confirmed valid progress alongside remaining "
             "unresolved bottlenecks, target gaps, or dead ends; and (3) concrete governing principles re-read and "
             "applied (effectiveness/efficiency/cost value, standing on the strongest floor and driving training to "
-            "full target convergence, deep single-owner code without leading-underscore helpers or isolated unit "
+            "full target convergence, deep single-owner code without shallow single-caller micro-helpers or isolated unit "
             "tests) together with verified raw source/artifact facts, plus any cross-slot blind spot for outer Supervisor."
         ),
     )
@@ -1054,7 +1054,7 @@ async def maybe_rotate_watchdog_causally(
                 "Never stop at `git diff` snippets, `numstat` counters, or `record.md` narratives: read modified core workspace source files and their upstream/downstream call chains in full, inspect `shared/` behavioral probes, and open raw `artifacts/` outputs and execution logs directly while re-reading `workflows/principles/` on every check-in.",
                 "Audit both yourself and visible roles against corruption: verify your own prior expectations and guard against rubber-stamp `observe`, missed interceptions, or nitpicking; cross-check `Checker`-approved `mature` nodes at Layer 1 (demoting/invalidating flawed promotions via `repair_pool`), and at Layer 2 audit both `Supervisor`/outer `Checker` and managed Layer-1 workers, inner `Watchdog`, and inner `Checker`.",
                 "Judge work by real user outcome per unit time and compute cost: stand on the strongest available open-source floor first, verify that the core mechanism genuinely fires by unpacking real output behavior distributions, and stay in tight tracking posture until training genuinely converges along its trajectory to the expected target level rather than relaxing after non-crashing smoke checks or mid-run plateaus.",
-                "Enforce clean single-owner deep modules with unabbreviated names, zero leading-underscore helper functions, plain everyday documentation free of insider buzzwords, real end-to-end verification with zero new isolated unit tests, and full principle-first `Turn1Briefing` handoffs with zero local code patch recipes.",
+                "Enforce clean single-owner deep modules with unabbreviated names, PEP 8 `_name` private internals paired with explicit `__all__` public contracts, zero shallow single-caller micro-helpers, plain everyday documentation free of insider buzzwords, real end-to-end verification with zero new isolated unit tests, and full principle-first `Turn1Briefing` handoffs with zero local code patch recipes.",
             ),
             observed_defect_phenomena=tuple(reset_reasons),
             verified_code_and_env_facts=principle_facts,

@@ -79,12 +79,13 @@ CORE_HANDOFF_PRINCIPLES: tuple[str, ...] = (
     "ceilings with fast probes beyond wiring smoke checks; track convergence trajectories all the "
     "way to the expected target level; and dissect raw `artifacts/` behavior distributions and "
     "loss breakdowns after every run.",
-    "Maintain single-owner deep modules, zero leading-single-underscore helper names, and zero new "
-    "unit tests: solve root causes at one natural state owner without `_foo` helpers, compatibility "
-    "shims, fallback stacks, magic thresholds, or code-golf compression, delete superseded code "
-    "and trial remnants in one cut, and verify via ephemeral real-data probes (deleted before "
-    "commit), full-module causal logic checks, and existing E2E flows without adding isolated unit "
-    "tests or mocks.",
+    "Maintain single-owner deep modules, PEP 8 `_name` private boundaries, and zero new "
+    "unit tests: solve root causes at one natural state owner without shallow single-caller "
+    "micro-helpers, compatibility shims, fallback stacks, magic thresholds, or code-golf "
+    "compression, delete superseded code and trial remnants in one cut while preserving `git log` "
+    "physical invariants, and verify via ephemeral real-data probes (deleted before commit), "
+    "full-module causal logic checks, and existing E2E flows without adding isolated unit tests "
+    "or mocks.",
 )
 
 type HandoffSection = tuple[str, tuple[str, ...]]
@@ -839,7 +840,7 @@ def ensure_turn1_verification_contract(
     ):
         principles.append(CORE_HANDOFF_PRINCIPLES[1])
     if (
-        "zero leading-single-underscore" not in existing_lower
+        "single-owner deep modules" not in existing_lower
         and "zero new unit tests" not in existing_lower
     ):
         principles.append(CORE_HANDOFF_PRINCIPLES[2])
