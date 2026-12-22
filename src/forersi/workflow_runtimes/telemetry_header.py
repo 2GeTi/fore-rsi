@@ -23,6 +23,8 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+import threading
+from collections import OrderedDict
 from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from pathlib import Path
@@ -110,6 +112,136 @@ __all__ = [
     "summarize_full_evaluation_durations",
 ]
 
+_SETTLED_CACHE_MAXSIZE = 512
+_SETTLED_CACHE_LOCK = threading.Lock()
+_SETTLED_FILE_DELTAS_CACHE: OrderedDict[tuple[object, ...], tuple[tuple[str, int, int], ...]] = (
+    OrderedDict()
+)
+_SETTLED_NUMSTAT_CACHE: OrderedDict[tuple[object, ...], tuple[str, ...]] = OrderedDict()
+
+
+def _immutable_item_fingerprint(item: ExplorationItem | None) -> str | None:
+    """Return a stable content fingerprint strictly for settled `mature` or `retired` nodes."""
+    if item is None or item.status not in ("mature", "retired"):
+        return None
+    fp = (item.verified_workspace_fingerprint or item.submitted_workspace_fingerprint or "").strip()
+    return fp or None
+
+
+def _workspace_file_deltas(
+    item: ExplorationItem,
+    *,
+    ws_path: Path | None,
+    parent_item: ExplorationItem | None,
+    base_ws: Path | None,
+    base_fp: str | None,
+    archived_patch_path: Path | None,
+) -> tuple[tuple[str, int, int], ...]:
+    """Compute `(relative_path, added_lines, deleted_lines)` with O(1) memoization on immutable settled nodes."""
+    node_fp = _immutable_item_fingerprint(item)
+    parent_fp = _immutable_item_fingerprint(parent_item)
+    can_cache = bool(node_fp) and (parent_item is None or bool(parent_fp))
+    ws_alive = bool(ws_path is not None and ws_path.is_dir())
+    base_alive = bool(base_ws is not None and base_ws.is_dir())
+    patch_file = (
+        archived_patch_path
+        if (archived_patch_path is not None and archived_patch_path.is_file())
+        else None
+    )
+    cache_key: tuple[object, ...] | None = None
+    if can_cache and (ws_alive or patch_file is not None):
+        patch_mtime = 0
+        if not ws_alive and patch_file is not None:
+            with suppress(OSError):
+                patch_mtime = patch_file.stat().st_mtime_ns
+        cache_key = (
+            str(ws_path) if ws_path is not None else "",
+            ws_alive,
+            node_fp,
+            str(base_ws) if base_ws is not None else "",
+            base_alive,
+            parent_fp or (base_fp or ""),
+            str(patch_file) if patch_file is not None else "",
+            patch_mtime,
+        )
+        with _SETTLED_CACHE_LOCK:
+            if (cached := _SETTLED_FILE_DELTAS_CACHE.get(cache_key)) is not None:
+                _SETTLED_FILE_DELTAS_CACHE.move_to_end(cache_key)
+                return cached
+
+    computed = collect_workspace_file_deltas(
+        ws_path,
+        baseline_workspace_path=base_ws,
+        baseline_fingerprint=base_fp,
+        archived_patch_path=patch_file,
+    )
+    if cache_key is not None:
+        with _SETTLED_CACHE_LOCK:
+            _SETTLED_FILE_DELTAS_CACHE[cache_key] = computed
+            _SETTLED_FILE_DELTAS_CACHE.move_to_end(cache_key)
+            while len(_SETTLED_FILE_DELTAS_CACHE) > _SETTLED_CACHE_MAXSIZE:
+                _SETTLED_FILE_DELTAS_CACHE.popitem(last=False)
+    return computed
+
+
+def _workspace_numstat_lines(
+    item: ExplorationItem,
+    *,
+    ws_path: Path,
+    parent_item: ExplorationItem | None,
+    base_ws: Path | None,
+    base_fp: str | None,
+    archived_patch_path: Path | None,
+    baseline_label: str,
+) -> list[str]:
+    """Render per-file `+added/-deleted` numstat lines with O(1) memoization on immutable settled nodes."""
+    node_fp = _immutable_item_fingerprint(item)
+    parent_fp = _immutable_item_fingerprint(parent_item)
+    can_cache = bool(node_fp) and (parent_item is None or bool(parent_fp))
+    ws_alive = ws_path.is_dir()
+    base_alive = bool(base_ws is not None and base_ws.is_dir())
+    patch_file = (
+        archived_patch_path
+        if (archived_patch_path is not None and archived_patch_path.is_file())
+        else None
+    )
+    cache_key: tuple[object, ...] | None = None
+    if can_cache and (ws_alive or patch_file is not None):
+        patch_mtime = 0
+        if not ws_alive and patch_file is not None:
+            with suppress(OSError):
+                patch_mtime = patch_file.stat().st_mtime_ns
+        cache_key = (
+            str(ws_path),
+            ws_alive,
+            node_fp,
+            str(base_ws) if base_ws is not None else "",
+            base_alive,
+            parent_fp or (base_fp or ""),
+            str(patch_file) if patch_file is not None else "",
+            patch_mtime,
+            baseline_label,
+        )
+        with _SETTLED_CACHE_LOCK:
+            if (cached := _SETTLED_NUMSTAT_CACHE.get(cache_key)) is not None:
+                _SETTLED_NUMSTAT_CACHE.move_to_end(cache_key)
+                return list(cached)
+
+    rendered = collect_workspace_numstat_lines(
+        ws_path,
+        baseline_workspace_path=base_ws,
+        baseline_fingerprint=base_fp,
+        archived_patch_path=patch_file,
+        baseline_label=baseline_label,
+    )
+    if cache_key is not None:
+        with _SETTLED_CACHE_LOCK:
+            _SETTLED_NUMSTAT_CACHE[cache_key] = tuple(rendered)
+            _SETTLED_NUMSTAT_CACHE.move_to_end(cache_key)
+            while len(_SETTLED_NUMSTAT_CACHE) > _SETTLED_CACHE_MAXSIZE:
+                _SETTLED_NUMSTAT_CACHE.popitem(last=False)
+    return rendered
+
 
 # ------------------------------------------------------------------
 # Primary first-screen situational briefing and global Stigmergy builders
@@ -186,7 +318,10 @@ def build_zero_prose_telemetry_header(
     baseline_item = next((it for it in items if it.exploration_id == BASELINE_ID), None)
     base_ws_lines: int | None = None
     if baseline_item and baseline_item.code_workspace_path:
-        base_fp = collect_workspace_code_footprint(Path(baseline_item.code_workspace_path))
+        base_fp = collect_workspace_code_footprint(
+            Path(baseline_item.code_workspace_path),
+            workspace_fingerprint=_immutable_item_fingerprint(baseline_item),
+        )
         if coerce_int(base_fp["source_files"]) > 0:
             base_ws_lines = coerce_int(base_fp["total_lines"])
     lead_item = next(
@@ -224,16 +359,22 @@ def build_zero_prose_telemetry_header(
         )
         parent_ws_lines: int | None = None
         if parent_ws is not None and parent_ws.is_dir():
-            parent_fp = collect_workspace_code_footprint(parent_ws)
+            parent_fp = collect_workspace_code_footprint(
+                parent_ws,
+                workspace_fingerprint=_immutable_item_fingerprint(lead_parent),
+            )
             if coerce_int(parent_fp["source_files"]) > 0:
                 parent_ws_lines = coerce_int(parent_fp["total_lines"])
         lead_deltas = (
-            collect_workspace_file_deltas(
-                lead_ws,
-                baseline_workspace_path=parent_ws,
-                baseline_fingerprint=(
+            _workspace_file_deltas(
+                lead_item,
+                ws_path=lead_ws,
+                parent_item=lead_parent,
+                base_ws=parent_ws,
+                base_fp=(
                     lead_parent.verified_workspace_fingerprint if lead_parent is not None else None
                 ),
+                archived_patch_path=None,
             )
             if lead_item.exploration_id != BASELINE_ID
             else ()
@@ -245,6 +386,7 @@ def build_zero_prose_telemetry_header(
             baseline_total_lines=base_ws_lines,
             parent_total_lines=parent_ws_lines,
             touched_relative_paths=touched_rels,
+            workspace_fingerprint=_immutable_item_fingerprint(lead_item),
         )
         raw_top = fp["top_largest_files"]
         top_txt = (
@@ -625,11 +767,13 @@ def build_zero_prose_telemetry_header(
                     WORKSPACE_PATCH_FILENAME,
                     name=item.name,
                 )
-                for diff_line in collect_workspace_numstat_lines(
-                    Path(item.code_workspace_path),
-                    baseline_workspace_path=baseline_workspace,
-                    baseline_fingerprint=baseline_fingerprint,
-                    archived_patch_path=archived_patch if archived_patch.is_file() else None,
+                for diff_line in _workspace_numstat_lines(
+                    item,
+                    ws_path=Path(item.code_workspace_path),
+                    parent_item=parent_item,
+                    base_ws=baseline_workspace,
+                    base_fp=baseline_fingerprint,
+                    archived_patch_path=archived_patch,
                     baseline_label=baseline_tag,
                 ):
                     lines.append("  " + diff_line)
@@ -650,10 +794,13 @@ def build_zero_prose_telemetry_header(
                         or root_baseline.submitted_workspace_fingerprint
                     )
                     if (root_ws is not None and root_ws.is_dir()) or root_fp:
-                        for cum_line in collect_workspace_numstat_lines(
-                            Path(item.code_workspace_path),
-                            baseline_workspace_path=root_ws,
-                            baseline_fingerprint=root_fp,
+                        for cum_line in _workspace_numstat_lines(
+                            item,
+                            ws_path=Path(item.code_workspace_path),
+                            parent_item=root_baseline,
+                            base_ws=root_ws,
+                            base_fp=root_fp,
+                            archived_patch_path=None,
                             baseline_label="baseline #0 (cumulative)",
                         ):
                             lines.append("  " + cum_line)
@@ -1452,11 +1599,13 @@ def summarize_settled_file_touches(
         base_fp = parent_item.verified_workspace_fingerprint if parent_item is not None else None
         patch_path = pool.item_file(eid, WORKSPACE_PATCH_FILENAME, name=item.name)
         ws_path = Path(item.code_workspace_path) if item.code_workspace_path else None
-        deltas = collect_workspace_file_deltas(
-            ws_path,
-            baseline_workspace_path=base_ws,
-            baseline_fingerprint=base_fp,
-            archived_patch_path=patch_path if patch_path.is_file() else None,
+        deltas = _workspace_file_deltas(
+            item,
+            ws_path=ws_path,
+            parent_item=parent_item,
+            base_ws=base_ws,
+            base_fp=base_fp,
+            archived_patch_path=patch_path,
         )
         for rel_file, _, _ in deltas:
             distinct_files.add(rel_file)

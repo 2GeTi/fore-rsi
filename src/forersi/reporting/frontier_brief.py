@@ -1052,10 +1052,16 @@ def render_mechanism_and_corpus_lines(
     )
     fp_line = ""
     if lead_item is not None and lead_item.code_workspace_path:
+        lead_static_fp = (
+            (lead_item.verified_workspace_fingerprint or lead_item.submitted_workspace_fingerprint)
+            if lead_item.status in ("mature", "retired")
+            else None
+        )
         fp = collect_workspace_code_footprint(
             Path(lead_item.code_workspace_path),
             shared_directory=session_directory / "shared",
             baseline_total_lines=base_ws_lines,
+            workspace_fingerprint=lead_static_fp,
         )
         raw_top = fp["top_largest_files"]
         top_txt = (

@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -301,6 +302,8 @@ class CheckerAgent(BaseAgent):
     def build_publication_verification_prompt(
         self,
         specs: Sequence[PublicationCandidateSpec],
+        *,
+        telemetry_header_override: str | None = None,
     ) -> str:
         """Assemble the de-primed blind-check prompt: principles -> raw evidence -> on-disk claim to falsify -> restated principles."""
         target_dir = self.workflow.resolve_target_session_dir()
@@ -333,9 +336,13 @@ class CheckerAgent(BaseAgent):
         ]
 
         # 2. Objective on-disk telemetry, shared reference frame, raw source checkouts, and artifacts/.
-        header = build_zero_prose_telemetry_header(
-            target_dir,
-            candidate_ids=[s.exploration_id for s in specs],
+        header = (
+            telemetry_header_override
+            if telemetry_header_override is not None
+            else build_zero_prose_telemetry_header(
+                target_dir,
+                candidate_ids=[s.exploration_id for s in specs],
+            )
         )
         blocks.append(f"\n### Raw On-Disk Evidence & Source Checkouts (Inspect First)\n\n{header}")
         ref_frame_items = collect_shared_reference_frame_paths(target_dir)
@@ -466,7 +473,16 @@ class CheckerAgent(BaseAgent):
         self.pending_publication_check = None
         self.expected_candidate_specs = {s.exploration_id: s for s in specs}
         self.active_conclusion_validator = validate_conclusion_fn
-        prompt = self.build_publication_verification_prompt(specs)
+        target_dir = self.workflow.resolve_target_session_dir()
+        precomputed_header = await asyncio.to_thread(
+            build_zero_prose_telemetry_header,
+            target_dir,
+            candidate_ids=[s.exploration_id for s in specs],
+        )
+        prompt = self.build_publication_verification_prompt(
+            specs,
+            telemetry_header_override=precomputed_header,
+        )
         prior_bound = self.temporary_bound_node_ids
         self.temporary_bound_node_ids = tuple(
             s.exploration_id for s in specs if s.exploration_id != BASELINE_ID
@@ -504,8 +520,9 @@ class CheckerAgent(BaseAgent):
             f"- {label}: `{path}`\n"
             for label, path in collect_shared_reference_frame_paths(target_dir)
         )
+        telemetry_hdr = await asyncio.to_thread(build_zero_prose_telemetry_header, target_dir)
         prompt = (
-            f"{build_zero_prose_telemetry_header(target_dir)}\n\n"
+            f"{telemetry_hdr}\n\n"
             f"Please run a fresh, zero-context blind check on the proposed `--reference` frontier "
             f"adoption plan for session `{target_dir}` (operator charter: `{intent_path}`; "
             f"standards on disk: {standards}).\n"

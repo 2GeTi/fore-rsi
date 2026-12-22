@@ -17,6 +17,7 @@ and `<session>/runtime/.workflow-switch` with `<1ms` automatic fault rollback:
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import os
 import traceback
@@ -596,6 +597,38 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             return True
         except FileNotFoundError:
             return False
+
+    def _current_target_profile_sha256(self) -> str:
+        """Return the SHA-256 hex digest of `shared/target_profile.md`, or `''` if absent/empty."""
+        if not self.target_profile_path.is_file():
+            return ""
+        with suppress(OSError):
+            raw = self.target_profile_path.read_bytes()
+            if raw.strip():
+                return hashlib.sha256(raw).hexdigest()
+        return ""
+
+    def record_baseline_measured_profile_digest(self) -> None:
+        """Snapshot `shared/target_profile.md`'s digest when `#0` measurement lands on disk."""
+        if self.checkpoint.target_profile_baseline_calibrated:
+            return
+        self.checkpoint.baseline_measured_profile_sha256 = self._current_target_profile_sha256()
+
+    def refresh_baseline_profile_calibration(self) -> bool:
+        """Latch `target_profile_baseline_calibrated` once `target_profile.md` is written or updated after `#0` is measured."""
+        if self.checkpoint.target_profile_baseline_calibrated:
+            return True
+        if (
+            self.reference_profile_needs_refresh
+            or self.checkpoint.reference_profile_needs_refresh
+            or self.checkpoint.baseline_measured_profile_sha256 is None
+        ):
+            return False
+        current_sha = self._current_target_profile_sha256()
+        if current_sha and current_sha != self.checkpoint.baseline_measured_profile_sha256:
+            self.checkpoint.target_profile_baseline_calibrated = True
+            return True
+        return False
 
     def has_team_experimenter(self) -> bool:
         """Return `True` when `Experimenter` holds active quota in the current `TaskRevision`."""
@@ -1480,7 +1513,11 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                 slot.preserve_existing_drafts_once = False
                 slot.kick_preserve_node = False
                 if requires_restudy or (preserve_node and slot.state == ExplorerStep.STUDY_PRIMARY):
-                    reset_target = ExplorerStep.STUDY_PRIMARY
+                    reset_target = (
+                        ExplorerStep.STUDY_PRIMARY
+                        if self.explorers.primary_study_owner_slot in (None, slot.slot_index)
+                        else self.explorers.default_reset_origin()
+                    )
                 elif not self.has_baseline_item():
                     if preserve_node and slot.state in (
                         ExplorerStep.ADOPT_REFERENCE,

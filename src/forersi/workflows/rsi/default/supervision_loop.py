@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import shlex
 import sqlite3
@@ -286,7 +287,8 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
             *supervisor_principle_file_paths(),
         ]
         inner_header = (
-            build_zero_prose_telemetry_header(
+            await asyncio.to_thread(
+                build_zero_prose_telemetry_header,
                 inner_dir,
                 pulses=pulses,
                 wake_reasons=wake_reasons,
@@ -322,10 +324,18 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
         intent_path = operator_intent_file_path(workflow.session_directory)
         _, inner_full_eval_durations = read_inner_full_evaluation_summary(inner_dir)
         compacted_now = supervisor.reanchor_due
+        rsi_inflection = bool(
+            feedback
+            or any(
+                token in reason
+                for reason in wake_reasons
+                for token in ("rolled_back", "rejected", "kick", "rework", "stagnation")
+            )
+        )
         replenish_principles = should_replenish_full_principles(
             turn_index=workflow.checkpoint.supervisor_review_number + 1,
             compacted=compacted_now,
-            stage_inflection=bool(first_lap_summary or feedback),
+            stage_inflection=rsi_inflection,
         )
         common_ctx: dict[str, Any] = {
             "revision": rev.revision_number,
@@ -344,11 +354,7 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
             "first_lap_hypothesis": first_lap_summary,
             "compaction_reanchor_due": compacted_now,
             "replenish_full_principles": replenish_principles,
-            "principle_reanchor_due": (
-                compacted_now
-                or workflow.checkpoint.supervisor_review_number >= 1
-                or bool(wake_reasons)
-            ),
+            "principle_reanchor_due": replenish_principles,
             "principle_reanchor_paths": rsi_principle_paths,
             "wake_reasons": wake_reasons,
             "feedback": feedback,
@@ -374,7 +380,6 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
         }
 
         try:
-            reanchor_due = bool(common_ctx["principle_reanchor_due"])
             if state == RsiStep.BOOTSTRAP_BASELINE:
                 supervisor.pending_turn_decision = None
                 body = workflow.render_role_prompt(
@@ -385,18 +390,20 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
                         "tool": "submit_supervision_turn",
                     },
                 )
+                bootstrap_prompt = await asyncio.to_thread(
+                    append_rsi_working_register,
+                    merge_prompts([user_hdr, body]),
+                    workflow=workflow,
+                    supervisor=supervisor,
+                    step_label=RsiStep.BOOTSTRAP_BASELINE.value,
+                    inner_dir=inner_dir,
+                    wake_reasons=wake_reasons,
+                    first_lap_summary=first_lap_summary,
+                    compaction_reanchor_due=compacted_now,
+                    feedback=feedback,
+                )
                 await supervisor.request_submission(
-                    append_rsi_working_register(
-                        merge_prompts([user_hdr, body]),
-                        workflow=workflow,
-                        supervisor=supervisor,
-                        step_label=RsiStep.BOOTSTRAP_BASELINE.value,
-                        inner_dir=inner_dir,
-                        wake_reasons=wake_reasons,
-                        first_lap_summary=first_lap_summary,
-                        principle_reanchor_due=reanchor_due,
-                        feedback=feedback,
-                    ),
+                    bootstrap_prompt,
                     RSI_STATE_GRAPH.get(RsiStep.BOOTSTRAP_BASELINE).expected_tool_calls(),
                     retry_prompt=(
                         "Your visible analysis is already in context: register `#0` via "
@@ -416,18 +423,20 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
                         "step_tool": "submit_evidence_and_dynamics_review",
                     },
                 )
+                s1_prompt = await asyncio.to_thread(
+                    append_rsi_working_register,
+                    merge_prompts([user_hdr, s1_body]),
+                    workflow=workflow,
+                    supervisor=supervisor,
+                    step_label=RsiStep.DIAGNOSE_INNER.value,
+                    inner_dir=inner_dir,
+                    wake_reasons=wake_reasons,
+                    first_lap_summary=first_lap_summary,
+                    compaction_reanchor_due=compacted_now,
+                    feedback=feedback,
+                )
                 await supervisor.request_submission(
-                    append_rsi_working_register(
-                        merge_prompts([user_hdr, s1_body]),
-                        workflow=workflow,
-                        supervisor=supervisor,
-                        step_label=RsiStep.DIAGNOSE_INNER.value,
-                        inner_dir=inner_dir,
-                        wake_reasons=wake_reasons,
-                        first_lap_summary=first_lap_summary,
-                        principle_reanchor_due=reanchor_due,
-                        feedback=feedback,
-                    ),
+                    s1_prompt,
                     RSI_STATE_GRAPH.get(RsiStep.DIAGNOSE_INNER).expected_tool_calls(),
                     retry_prompt=(
                         "Your visible diagnosis is already in context: call "
@@ -474,16 +483,8 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
                 s2_ctx = {
                     **common_ctx,
                     "compaction_reanchor_due": compacted_stage2,
-                    "replenish_full_principles": should_replenish_full_principles(
-                        turn_index=workflow.checkpoint.supervisor_review_number + 1,
-                        compacted=compacted_stage2,
-                        stage_inflection=bool(first_lap_summary or feedback),
-                    ),
-                    "principle_reanchor_due": (
-                        compacted_stage2
-                        or workflow.checkpoint.supervisor_review_number >= 1
-                        or bool(wake_reasons)
-                    ),
+                    "replenish_full_principles": compacted_stage2,
+                    "principle_reanchor_due": compacted_stage2,
                 }
                 s2_body = workflow.render_role_prompt(
                     "supervisor/decide_turn.j2",
@@ -500,18 +501,20 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
                         "tool": "submit_supervision_turn",
                     },
                 )
+                s2_prompt = await asyncio.to_thread(
+                    append_rsi_working_register,
+                    s2_body,
+                    workflow=workflow,
+                    supervisor=supervisor,
+                    step_label=RsiStep.EVOLVE_OR_OBSERVE.value,
+                    inner_dir=inner_dir,
+                    wake_reasons=wake_reasons,
+                    first_lap_summary=first_lap_summary,
+                    compaction_reanchor_due=compacted_stage2,
+                    feedback=feedback,
+                )
                 await supervisor.request_submission(
-                    append_rsi_working_register(
-                        s2_body,
-                        workflow=workflow,
-                        supervisor=supervisor,
-                        step_label=RsiStep.EVOLVE_OR_OBSERVE.value,
-                        inner_dir=inner_dir,
-                        wake_reasons=wake_reasons,
-                        first_lap_summary=first_lap_summary,
-                        principle_reanchor_due=bool(s2_ctx["principle_reanchor_due"]),
-                        feedback=feedback,
-                    ),
+                    s2_prompt,
                     ExpectedToolCalls(
                         step="evolve_or_observe",
                         tools=frozenset({"submit_supervision_turn"}),
@@ -758,7 +761,8 @@ async def run_blind_rsi_checker(
     base_dir = workflow.baseline_workspace_path()
     ledger_headline = "Objective change ledger: session finish review"
     if cand_dir is not None and base_dir is not None and cand_dir != base_dir:
-        ledger = compute_directory_overlay_ledger(
+        ledger = await asyncio.to_thread(
+            compute_directory_overlay_ledger,
             cand_dir,
             base_dir,
             effective_j2_delta_bytes=None,
@@ -767,7 +771,7 @@ async def run_blind_rsi_checker(
 
     inner_dir = resolve_active_inner_dir(workflow)
     inner_header = (
-        build_zero_prose_telemetry_header(inner_dir)
+        await asyncio.to_thread(build_zero_prose_telemetry_header, inner_dir)
         if inner_dir is not None
         else "No active inner task session is present on disk yet."
     )
@@ -1321,23 +1325,27 @@ def append_rsi_working_register(
     inner_dir: Path | None,
     wake_reasons: Sequence[str],
     first_lap_summary: dict[str, object] | None,
-    principle_reanchor_due: bool,
+    compaction_reanchor_due: bool,
     feedback: str | None,
 ) -> str:
     """Append the Workflow-layer live working register as a plain closing note to `Supervisor` step prompts."""
     active_cand_ws: Path | None = None
     active_cand_touched: list[Path] = []
     cand_id = supervisor.active_candidate_id or workflow.checkpoint.observing_candidate_id
+    authoring_overlay = bool(
+        supervisor.active_candidate_id or step_label == RsiStep.EVOLVE_OR_OBSERVE.value
+    )
     if cand_id:
         with suppress(FileNotFoundError):
             reg_cand = workflow.exploration_pool.get(cand_id)
             if reg_cand.code_workspace_path and Path(reg_cand.code_workspace_path).is_dir():
                 active_cand_ws = Path(reg_cand.code_workspace_path).resolve()
-                active_cand_touched = [
-                    p
-                    for p in active_cand_ws.rglob("*")
-                    if p.is_file() and p.suffix in {".py", ".j2", ".md"}
-                ][:24]
+                if authoring_overlay:
+                    active_cand_touched = [
+                        p
+                        for p in active_cand_ws.rglob("*")
+                        if p.is_file() and p.suffix in {".py", ".j2", ".md"}
+                    ][:24]
 
     rsi_dyn_rows: list[str] = [
         (
@@ -1363,10 +1371,11 @@ def append_rsi_working_register(
         active_step=step_label,
         active_member=supervisor.get_full_name(),
         compaction_events=supervisor.observed_compaction_events,
-        compaction_reanchor_due=principle_reanchor_due,
+        compaction_reanchor_due=compaction_reanchor_due,
         latest_steers=[feedback] if feedback else (),
         dynamic_sections=(("Workflow-Layer Supervision State", rsi_dyn_rows),),
         touched_paths=active_cand_touched,
         active_workspace=active_cand_ws,
         default_topics=("oversight", "eval", "code_style"),
+        items=tuple(workflow.exploration_pool.list()),
     )

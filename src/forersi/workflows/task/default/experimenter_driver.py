@@ -939,6 +939,7 @@ class ExperimentLeaseTable:
         *,
         experimenter_name: str,
         experimenter_model: str | None,
+        verified_workspace_fingerprint: str | None = None,
     ) -> ExperimentReportSubmission:
         """Validate `<item_dir>/experiment_report.json` + `.md`, update `ExplorationPool`, and free lease."""
         eid = exploration_id.strip()
@@ -969,11 +970,12 @@ class ExperimentLeaseTable:
         )
         self.workflow.validate_experiment_report(item, report)
 
-        verified_fp = (
-            compute_workspace_fingerprint(Path(item.code_workspace_path))
-            if item.code_workspace_path and Path(item.code_workspace_path).is_dir()
-            else item.submitted_workspace_fingerprint
-        )
+        if verified_workspace_fingerprint is not None:
+            verified_fp: str | None = verified_workspace_fingerprint
+        elif item.code_workspace_path and Path(item.code_workspace_path).is_dir():
+            verified_fp = compute_workspace_fingerprint(Path(item.code_workspace_path))
+        else:
+            verified_fp = item.submitted_workspace_fingerprint
         self.active_leases.pop(eid, None)
         if eid in self.fifo_queue:
             self.fifo_queue.remove(eid)
@@ -994,10 +996,36 @@ class ExperimentLeaseTable:
             },
             parent_entries=report.parent_record_entries(),
         )
+        if eid == BASELINE_ID and any(
+            m.status != "failed" and m.value is not None for m in submission.measurements
+        ):
+            self.workflow.record_baseline_measured_profile_digest()
         if ev := self.item_events.get(eid):
             ev.set()
         self.notify_queue()
         return submission
+
+    async def publish_report_from_disk_async(
+        self,
+        exploration_id: str,
+        *,
+        experimenter_name: str,
+        experimenter_model: str | None,
+    ) -> ExperimentReportSubmission:
+        """Compute workspace fingerprint off the event loop before committing `publish_report_from_disk`."""
+        eid = exploration_id.strip()
+        item = self.workflow.exploration_pool.get(eid)
+        verified_fp = (
+            await asyncio.to_thread(compute_workspace_fingerprint, Path(item.code_workspace_path))
+            if item.code_workspace_path and Path(item.code_workspace_path).is_dir()
+            else item.submitted_workspace_fingerprint
+        )
+        return self.publish_report_from_disk(
+            eid,
+            experimenter_name=experimenter_name,
+            experimenter_model=experimenter_model,
+            verified_workspace_fingerprint=verified_fp,
+        )
 
     async def wait_for_due_leases(
         self,

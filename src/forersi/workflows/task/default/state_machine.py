@@ -315,31 +315,46 @@ def compute_desired_active_explorers(
     total_experiment_units: int,
     queued_experiments_count: int,
     in_flight_bound_slots: int,
+    parallel_cold_start_baseline: bool = False,
+    mid_run_study_slots: int = 0,
 ) -> int:
     """Compute the live desired active `Explorer` slot count (`1..authorized_max_slots`).
 
     Scaling rules (`Effectiveness x Efficiency / Cost`):
       1. Respect user ceiling: never exceed `authorized_max_slots` (`>= 1`).
-      2. Cold-start foundation & impasse restudy = `1` elite slot: while `#0`, `target_profile.md`,
-         or `experiment_runbook.md` are unfinished, or single-writer `STUDY_PRIMARY` is active,
-         keep peer slots asleep at 0 tokens so workers never duplicate codebase bring-up tuition.
+      2. Foundation bring-up: on fresh multi-slot runs (`parallel_cold_start_baseline=True`),
+         allow 2 slots so `STUDY_PRIMARY(cold_start)` and unedited `PREPARE_BASELINE(#0)` overlap;
+         keep `--reference` ceiling refresh and fallback `#0` calibration single-slot until
+         `foundation_ready` holds. Mid-run single-writer restudy (`mid_run_study_slots`) never
+         freezes healthy peer exploration slots.
       3. Hardware queue saturation throttle: when `queued_for_experiment` already fills all
          `total_experiment_units`, avoid waking new uncommitted slots to pile up unmeasured code.
-      4. Dynamic scale-out (`1 -> 2..K`): when foundation is solid, hardware has headroom, and AI
-         identifies multiple orthogonal tracks (or open requested directions), expand active slots.
+      4. Dynamic scale-out (`1 -> 2..K`) with 1-slot lookahead pipeline headroom: when foundation
+         is solid and `queued_experiments_count < total_experiment_units`, allow 1 lookahead
+         coding slot beyond free execution units so single-GPU multi-slot runs double-buffer
+         direction selection and implementation without a startup bubble.
     """
     cap = max(1, int(authorized_max_slots))
     if cap == 1:
         return 1
     if not foundation_ready or primary_study_in_progress:
-        return max(1, in_flight_bound_slots) if in_flight_bound_slots > 1 else 1
+        floor_slots = 2 if parallel_cold_start_baseline else 1
+        return min(cap, max(floor_slots, in_flight_bound_slots))
 
+    study_extra = max(0, int(mid_run_study_slots))
     unit_cap = max(1, int(total_experiment_units))
     if queued_experiments_count >= unit_cap:
-        return max(1, in_flight_bound_slots)
+        return min(cap, max(1, in_flight_bound_slots + study_extra))
 
     default_parallel = min(cap, max(2, unit_cap))
     ai_tracks = suggested_orthogonal_tracks if suggested_orthogonal_tracks > 0 else default_parallel
-    demand = max(1, ai_tracks, requested_directions_count + in_flight_bound_slots)
-    hardware_headroom = max(1, unit_cap - queued_experiments_count + in_flight_bound_slots)
+    demand = max(
+        1,
+        ai_tracks + study_extra,
+        requested_directions_count + in_flight_bound_slots + study_extra,
+    )
+    hardware_headroom = max(
+        1,
+        unit_cap + 1 - queued_experiments_count + in_flight_bound_slots + study_extra,
+    )
     return max(1, min(cap, demand, hardware_headroom))

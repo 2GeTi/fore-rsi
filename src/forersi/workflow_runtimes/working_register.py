@@ -45,6 +45,7 @@ from forersi.workflows.principles import PrincipleTopic, resolve_principle_paths
 __all__ = [
     "OPERATOR_INTENT_CONTEXT_HEADING",
     "PERIODIC_PRINCIPLE_REPLENISH_STRIDE",
+    "STAGNATION_PRINCIPLE_REPLENISH_STEP",
     "WORKING_REGISTER_FILENAME",
     "WORKING_REGISTER_HEADING",
     "WORKING_REGISTER_NOTE_FILENAME",
@@ -61,7 +62,8 @@ __all__ = [
 ]
 
 OPERATOR_INTENT_CONTEXT_HEADING = "## Authoritative Operator Intent (`shared/operator_intent.md`)"
-PERIODIC_PRINCIPLE_REPLENISH_STRIDE = 3
+PERIODIC_PRINCIPLE_REPLENISH_STRIDE = 6
+STAGNATION_PRINCIPLE_REPLENISH_STEP = 4
 WORKING_REGISTER_FILENAME = "working_register.md"
 WORKING_REGISTER_NOTE_FILENAME = "working_register_notes.md"
 WORKING_REGISTER_HEADING = "# Live Working Register"
@@ -339,7 +341,18 @@ def collect_pool_register_state(
     baseline_item = next((it for it in items if it.exploration_id == BASELINE_ID), None)
     baseline_lines: int | None = None
     if baseline_item and baseline_item.code_workspace_path:
-        base_fp = collect_workspace_code_footprint(Path(baseline_item.code_workspace_path))
+        base_static_fp = (
+            (
+                baseline_item.verified_workspace_fingerprint
+                or baseline_item.submitted_workspace_fingerprint
+            )
+            if baseline_item.status in ("mature", "retired")
+            else None
+        )
+        base_fp = collect_workspace_code_footprint(
+            Path(baseline_item.code_workspace_path),
+            workspace_fingerprint=base_static_fp,
+        )
         raw_files = base_fp.get("source_files")
         raw_total = base_fp.get("total_lines")
         if isinstance(raw_files, int) and raw_files > 0 and isinstance(raw_total, int):
@@ -347,6 +360,7 @@ def collect_pool_register_state(
 
     target_ws = active_workspace_override
     target_label = "worktree"
+    target_static_fp: str | None = None
     if target_ws is None:
         lead_item = next(
             (
@@ -362,6 +376,11 @@ def collect_pool_register_state(
         if lead_item is not None and lead_item.code_workspace_path:
             target_ws = Path(lead_item.code_workspace_path)
             target_label = f"#{lead_item.exploration_id}"
+            if lead_item.status in ("mature", "retired"):
+                target_static_fp = (
+                    lead_item.verified_workspace_fingerprint
+                    or lead_item.submitted_workspace_fingerprint
+                )
 
     shared_dir = session_dir / SHARED_DIR_NAME
     footprint_lines: list[str] = []
@@ -370,6 +389,7 @@ def collect_pool_register_state(
             target_ws,
             shared_directory=shared_dir,
             baseline_total_lines=baseline_lines,
+            workspace_fingerprint=target_static_fp,
         )
         raw_top = fp.get("top_largest_files")
         top_desc = (
@@ -420,6 +440,7 @@ def build_and_persist_working_register(
     active_workspace: Path | None = None,
     repository_root: Path | None = None,
     default_topics: Sequence[PrincipleTopic] = (),
+    items: Sequence[ExplorationItem] | None = None,
 ) -> tuple[str, tuple[Path, ...]]:
     """Overwrite `<session>/runtime/working_register.md` in place with live non-compressed truths.
 
@@ -431,22 +452,26 @@ def build_and_persist_working_register(
     resolved_session = session_directory.expanduser().resolve()
     shared_dir = resolved_session / SHARED_DIR_NAME
     db_path = resolved_session / EXPLORATIONS_DIR_NAME / EXPLORATION_DB_FILENAME
-    items: list[ExplorationItem] = []
-    if db_path.is_file():
-        with suppress(OSError, sqlite3.Error, ValueError):
-            items = ExplorationPool(resolved_session, read_only=True).list()
+    resolved_items: list[ExplorationItem]
+    if items is not None:
+        resolved_items = list(items)
+    else:
+        resolved_items = []
+        if db_path.is_file():
+            with suppress(OSError, sqlite3.Error, ValueError):
+                resolved_items = ExplorationPool(resolved_session, read_only=True).list()
 
     goal, task_constraint_lines = read_task_goal_and_constraints(resolved_session)
     intent_pointer_lines = build_operator_intent_pointer_lines(resolved_session)
     probe_cmds = extract_live_probe_commands(shared_dir)
     dead_ends, footprint_lines, resolved_ws = collect_pool_register_state(
         resolved_session,
-        items,
+        resolved_items,
         active_workspace_override=active_workspace,
     )
 
     corpus_path = shared_dir / "research_corpus.md"
-    untested_leads = extract_session_untested_leads(corpus_path, items)
+    untested_leads = extract_session_untested_leads(corpus_path, resolved_items)
     literature_dir, repos_dir = resolve_cache_subdirs(resolved_session)
     cached_papers, cached_repos = count_cached_corpus_entries(
         literature_dir=literature_dir,
@@ -562,10 +587,16 @@ def should_replenish_full_principles(
     """Return `True` when a multi-turn conversation should receive a full 5-principle refresh.
 
     Fires on periodic cadence (`turn_index > 1` and divisible by `stride`), immediately after any
-    context compaction or reconnect, on major stage inflections, or when frontier progress stalls
-    for `>= 2` settled nodes, preventing gradual principle erosion over long unattended runs.
+    context compaction or reconnect, on genuine stage inflections (such as bounce feedback or
+    ceiling/impasse restudy), or at stepped frontier-stall boundaries (`stagnant_streak > 0` and
+    divisible by `STAGNATION_PRINCIPLE_REPLENISH_STEP`), avoiding per-step prompt bloat while
+    preventing principle erosion over long unattended runs.
     """
-    if compacted or stage_inflection or stagnant_streak >= 2:
+    if (
+        compacted
+        or stage_inflection
+        or (stagnant_streak > 0 and stagnant_streak % STAGNATION_PRINCIPLE_REPLENISH_STEP == 0)
+    ):
         return True
     effective_stride = max(2, stride)
     return turn_index > 1 and (turn_index % effective_stride == 0)
@@ -626,6 +657,7 @@ def append_working_register_reminder(
     active_workspace: Path | None = None,
     repository_root: Path | None = None,
     default_topics: Sequence[PrincipleTopic] = (),
+    items: Sequence[ExplorationItem] | None = None,
 ) -> str:
     """Build/persist the session working register and append it to the tail of `prompt`."""
     if WORKING_REGISTER_HEADING in prompt:
@@ -643,6 +675,7 @@ def append_working_register_reminder(
         active_workspace=active_workspace,
         repository_root=repository_root,
         default_topics=default_topics,
+        items=items,
     )
     require_read = bool(compaction_reanchor_due or touched_paths or planned_paths)
     reminder = format_working_register_reminder(

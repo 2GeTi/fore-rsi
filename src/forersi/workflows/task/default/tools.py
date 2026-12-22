@@ -278,7 +278,7 @@ class CoordinatorAgent(BaseCoordinatorAgent):
             report_submission.model_dump_json(indent=2) + "\n",
         )
         try:
-            workflow.experiments.publish_report_from_disk(
+            await workflow.experiments.publish_report_from_disk_async(
                 eid,
                 experimenter_name="coordinator",
                 experimenter_model=self.agent_runtime.agent_config.model,
@@ -570,18 +570,24 @@ class ExplorerAgent(BaseAgent):
             self.workflow.checkpoint.target_profile_baseline_calibrated = True
         elif study_mode == "restudy_impasse":
             self.workflow.checkpoint.impasse_restudy_pending = False
+        self.workflow.refresh_baseline_profile_calibration()
         if orthogonal_parallel_tracks is not None and orthogonal_parallel_tracks >= 1:
             self.workflow.checkpoint.suggested_orthogonal_tracks = int(orthogonal_parallel_tracks)
 
         has_baseline = self.workflow.has_baseline_item()
-        if not has_baseline and self.workflow.reference_sessions:
+        slot_index = self.bound_slot.slot_index if self.bound_slot is not None else None
+        baseline_claimed_by_peer = self.workflow.explorers.baseline_claim_owner_slot not in (
+            None,
+            slot_index,
+        )
+        if not has_baseline and not baseline_claimed_by_peer and self.workflow.reference_sessions:
             self.step_next_state = ExplorerStep.ADOPT_REFERENCE
-            if self.bound_slot is not None:
-                self.workflow.explorers.baseline_claim_owner_slot = self.bound_slot.slot_index
-        elif not has_baseline:
+            if slot_index is not None:
+                self.workflow.explorers.baseline_claim_owner_slot = slot_index
+        elif not has_baseline and not baseline_claimed_by_peer:
             self.step_next_state = ExplorerStep.PREPARE_BASELINE
-            if self.bound_slot is not None:
-                self.workflow.explorers.baseline_claim_owner_slot = self.bound_slot.slot_index
+            if slot_index is not None:
+                self.workflow.explorers.baseline_claim_owner_slot = slot_index
         else:
             self.step_next_state = ExplorerStep.SELECT_DIRECTION
             self.workflow.explorers.wake_all()
@@ -783,7 +789,7 @@ class ExplorerAgent(BaseAgent):
                     "and pass its path in `code_workspace_path`."
                 )
             ws_path = Path(code_workspace_path).expanduser().resolve()
-            fp = compute_workspace_fingerprint(ws_path)
+            fp = await asyncio.to_thread(compute_workspace_fingerprint, ws_path)
             has_eval = spec_md is not None or bool(sub.target_metrics)
             queues_experiment = has_eval and self.workflow.has_team_experimenter()
             initial_status = "queued_for_experiment" if queues_experiment else "exploring"
@@ -833,7 +839,8 @@ class ExplorerAgent(BaseAgent):
             return {"exploration_id": eid, "status": initial_status}
 
         has_parent_source = (
-            resolve_parent_checkout_source(
+            await asyncio.to_thread(
+                resolve_parent_checkout_source,
                 self.workflow.exploration_pool,
                 chosen_parent,
             )
@@ -866,11 +873,13 @@ class ExplorerAgent(BaseAgent):
             ).resolve()
         )
         if not target_ws.exists() and has_parent_source:
-            if not provision_workspace_from_parent(
+            provisioned_ok = await asyncio.to_thread(
+                provision_workspace_from_parent,
                 self.workflow.exploration_pool,
                 chosen_parent,
                 target_ws,
-            ):
+            )
+            if not provisioned_ok:
                 target_ws.mkdir(mode=0o700, parents=True, exist_ok=True)
         elif not target_ws.exists():
             target_ws.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -916,7 +925,8 @@ class ExplorerAgent(BaseAgent):
         if not item.code_workspace_path:
             raise ToolError(f"Candidate `#{exploration_id.strip()}` has no workspace path.")
         ws = Path(item.code_workspace_path)
-        replacement = WorkspaceReplacement.prepare(
+        replacement = await asyncio.to_thread(
+            WorkspaceReplacement.prepare,
             self.workflow.exploration_pool,
             chosen_primary,
             ws,
@@ -929,9 +939,9 @@ class ExplorerAgent(BaseAgent):
         try:
             self.workflow.exploration_pool.update(exploration_id.strip(), updates)
         except DOMAIN_TOOL_ERRORS as error:
-            replacement.restore()
+            await asyncio.to_thread(replacement.restore)
             raise ToolError(f"Failed to switch primary parent checkout: {error}") from error
-        replacement.discard()
+        await asyncio.to_thread(replacement.discard)
         return {"switched_to": chosen_primary, "reason": reason.strip()}
 
     async def submit_exploration_update(
@@ -994,8 +1004,9 @@ class ExplorerAgent(BaseAgent):
                 raise ToolError(str(error)) from error
             updates["parent_exploration_ids"] = updated_parents
         if item.code_workspace_path and Path(item.code_workspace_path).is_dir():
-            updates["submitted_workspace_fingerprint"] = compute_workspace_fingerprint(
-                Path(item.code_workspace_path)
+            updates["submitted_workspace_fingerprint"] = await asyncio.to_thread(
+                compute_workspace_fingerprint,
+                Path(item.code_workspace_path),
             )
         if spec_md:
             updates["experiment_spec"] = spec_md
@@ -1121,6 +1132,8 @@ class ExplorerAgent(BaseAgent):
             self.workflow.exploration_pool.update(eid, record_entry=record_md)
 
         if action in ("retry_experiment", "advance_experiment") and not publish:
+            if eid == BASELINE_ID and not self.workflow.checkpoint.target_profile_baseline_calibrated:
+                self.workflow.checkpoint.baseline_measured_profile_sha256 = None
             self.workflow.exploration_pool.update(
                 eid,
                 status="exploring",
@@ -1131,6 +1144,8 @@ class ExplorerAgent(BaseAgent):
             return {"exploration_id": eid, "next_step": "implement_and_probe"}
 
         if publish or action == "finish" or eid == BASELINE_ID:
+            if eid == BASELINE_ID:
+                self.workflow.refresh_baseline_profile_calibration()
             self.workflow.exploration_pool.update(eid, status="pending_confirmation")
             slot.pending_conclusion = PendingConclusionSubmission(
                 exploration_id=eid,
@@ -1533,7 +1548,7 @@ class ExperimenterAgent(BaseAgent):
         self.require_tool_submission("submit_experiment_report", allow_multiple=True)
         eid = exploration_id.strip()
         try:
-            report = self.workflow.experiments.publish_report_from_disk(
+            report = await self.workflow.experiments.publish_report_from_disk_async(
                 eid,
                 experimenter_name=self.agent_name,
                 experimenter_model=self.agent_runtime.agent_config.model,

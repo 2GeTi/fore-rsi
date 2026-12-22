@@ -567,7 +567,8 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
             "changed_files": all_changed_since,
             "unchanged_count": max(0, len(current_file_digests) - len(changed_since_last_review)),
         }
-        header = build_zero_prose_telemetry_header(
+        header = await asyncio.to_thread(
+            build_zero_prose_telemetry_header,
             target_dir,
             pulses=pulses,
             wake_reasons=wake_reasons,
@@ -581,7 +582,8 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
                 workflow.target_monitor.pulse_monitor.sample_session,
                 inner_target_dir,
             )
-            inner_telemetry_header = build_zero_prose_telemetry_header(
+            inner_telemetry_header = await asyncio.to_thread(
+                build_zero_prose_telemetry_header,
                 inner_target_dir,
                 pulses=inner_pulses,
                 companion_session_directory=target_dir,
@@ -675,7 +677,11 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
                 pulses=pulses,
                 review_number=rev_num,
             )
-            metrics_now = collect_session_telemetry_metrics(target_dir, pulses=pulses)
+            metrics_now = await asyncio.to_thread(
+                collect_session_telemetry_metrics,
+                target_dir,
+                pulses=pulses,
+            )
             resolved_horizon = (
                 decision.next_check_after_seconds
                 if decision.next_check_after_seconds is not None

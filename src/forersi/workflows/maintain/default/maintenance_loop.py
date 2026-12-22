@@ -309,7 +309,6 @@ async def run_maintainer_graph_cycle(
         "compaction_reanchor_due": compacted_stage1,
         "replenish_full_principles": should_replenish_full_principles(
             turn_index=maintainer.review_number,
-            stride=2,
             compacted=compacted_stage1,
             stage_inflection=bool(feedback),
         ),

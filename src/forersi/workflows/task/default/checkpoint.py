@@ -97,6 +97,7 @@ class TaskDefaultWorkflowCheckpoint(BaseModel):
     coordinator_name: str | None = None
     baseline_settled: bool = False
     target_profile_baseline_calibrated: bool = False
+    baseline_measured_profile_sha256: str | None = None
     reference_profile_needs_refresh: bool = False
     inherited_target_profile_sha256: str = ""
     impasse_restudy_pending: bool = False
