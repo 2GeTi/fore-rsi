@@ -29,5 +29,6 @@ Custom Python workflows built on `BaseWorkflow` can also attach `AttachedChecker
 
 ## Operating boundaries
 
-- Zero-history isolation: `Checker` starts every audit from zero prior conversation context, never receives author narrative summaries before inspecting primary files, and prefers a different model family from the authoring workers whenever available.
+- Zero-history isolation: `Checker` starts every audit from zero prior conversation context, omits team-messaging tools so working-team channels stay physically isolated, never receives author narrative summaries before inspecting primary files, and prefers a different model family from the authoring workers whenever available.
+- Unattended probe guard: Each blind verification turn runs under a 30-minute unattended wall-clock guard that terminates any hung probe subprocess tree, archives usage, and retries cleanly.
 - Read-only reviewer role: `sidecar-checker` verifies deliverables and `KnowledgeNoteProposal` grounding, but never edits candidate workspaces or writes directly into `shared/` runbooks.

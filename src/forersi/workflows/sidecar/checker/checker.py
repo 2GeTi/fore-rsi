@@ -51,6 +51,7 @@ type RejectionKind = Literal["none", "prose_only", "premise_or_bloat"]
 type ConclusionValidator = Callable[[ExplorationItem, Sequence[str], bool, str], None]
 
 __all__ = [
+    "UNATTENDED_CHECKER_TURN_TIMEOUT_SECONDS",
     "CheckerAgent",
     "ConclusionValidator",
     "CoordinatorAgent",
@@ -64,6 +65,8 @@ __all__ = [
     "collect_shared_reference_frame_paths",
     "provision_verification_workspace",
 ]
+
+UNATTENDED_CHECKER_TURN_TIMEOUT_SECONDS = 1800.0
 
 SHARED_REFERENCE_FRAME_SPECS: tuple[tuple[str, str], ...] = (
     ("Target bottleneck & capability-probe profile", "target_profile.md"),
@@ -260,6 +263,9 @@ class CheckerAgent(BaseAgent):
 
     role_name = "Checker"
     mounts_session_skills = False
+    allows_team_messaging = False
+    turn_timeout_seconds = UNATTENDED_CHECKER_TURN_TIMEOUT_SECONDS
+    turn_timeout_retry_limit = 0
     activity_kind = "reviewing"
     reference_tools = ExpectedToolCalls(
         step="check_reference_adoption",

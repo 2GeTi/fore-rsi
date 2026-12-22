@@ -103,6 +103,7 @@ __all__ = [
     "WatchdogHorizonMode",
     "WatchdogKickDisposition",
     "normalize_watchdog_member_key",
+    "resolve_target_task_declaration_path",
     "run_watchdog_loop",
 ]
 
@@ -518,13 +519,21 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
             else None
         )
         inner_target_dir = workflow.resolve_managed_inner_session_dir(target_dir)
+        intent_path = operator_intent_file_path(target_dir)
+        intent_exists = intent_path.is_file()
+        raw_task_decl_path = resolve_target_task_declaration_path(target_dir) or (
+            target_dir / WorkflowConfig.RUNTIME_DIR_NAME / "task" / "revision_1.json"
+        )
+        inner_charter_paths: list[str] = []
+        if inner_target_dir is not None:
+            inner_intent = operator_intent_file_path(inner_target_dir)
+            if inner_intent.is_file():
+                inner_charter_paths.append(str(inner_intent))
+            elif (inner_decl := resolve_target_task_declaration_path(inner_target_dir)) is not None:
+                inner_charter_paths.append(str(inner_decl))
         reanchor_paths = [
-            str(operator_intent_file_path(target_dir)),
-            *(
-                [str(operator_intent_file_path(inner_target_dir))]
-                if inner_target_dir is not None
-                else []
-            ),
+            str(intent_path if intent_exists else raw_task_decl_path),
+            *inner_charter_paths,
             *(str(p) for p in resolve_principle_paths(("oversight", "eval", "code_style"))),
         ]
         header_lead_ws: Path | None = None
@@ -627,7 +636,9 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
                 "inner_session_directory": inner_target_dir,
                 "inner_telemetry_header": inner_telemetry_header,
                 "combined_spend_telemetry": combined_spend,
-                "operator_intent_path": operator_intent_file_path(target_dir),
+                "operator_intent_path": intent_path,
+                "operator_intent_exists": intent_exists,
+                "raw_task_declaration_path": raw_task_decl_path,
                 "wake_reasons": wake_reasons,
                 "prior_expectation": prior_expectation,
                 "principle_paths": standards,
@@ -1459,6 +1470,36 @@ def derive_watchdog_checkin_horizon_seconds(
         active_estimated_seconds=live_estimates,
         fallback_elapsed_seconds=fallback_elapsed_seconds,
     )
+
+
+def resolve_target_task_declaration_path(target_dir: Path | None) -> Path | None:
+    """Resolve the latest persisted raw task declaration file inside `target_dir`, if present."""
+    if target_dir is None or not target_dir.is_dir():
+        return None
+    resolved_root = target_dir.resolve()
+    for rev_dir in (
+        resolved_root / WorkflowConfig.RUNTIME_DIR_NAME / "task",
+        resolved_root / "revisions",
+    ):
+        if not rev_dir.is_dir():
+            continue
+        numbered: list[tuple[int, Path]] = []
+        for entry in rev_dir.glob("revision_*.json"):
+            if not entry.is_file():
+                continue
+            stem_num = entry.stem.removeprefix("revision_")
+            if stem_num.isdigit():
+                numbered.append((int(stem_num), entry.resolve()))
+        if numbered:
+            numbered.sort(key=lambda pair: pair[0])
+            return numbered[-1][1]
+    for fallback in (
+        resolved_root / WorkflowConfig.RUNTIME_DIR_NAME / "task" / "source_task.md",
+        resolved_root / "task.json",
+    ):
+        if fallback.is_file():
+            return fallback.resolve()
+    return None
 
 
 def normalize_watchdog_member_key(raw_key: str) -> str:

@@ -49,7 +49,12 @@ from .checkpoint import (
     CHECKPOINT_FILENAME,
     SidecarWatchdogCheckpoint,
 )
-from .watchdog_loop import AuditorAgent, CoordinatorAgent, run_watchdog_loop
+from .watchdog_loop import (
+    AuditorAgent,
+    CoordinatorAgent,
+    resolve_target_task_declaration_path,
+    run_watchdog_loop,
+)
 
 if TYPE_CHECKING:
     from forersi.workflow_runtimes.task_pool_workflow import TaskPoolWorkflow
@@ -275,12 +280,19 @@ class SidecarWatchdogWorkflow(
                 inherited.update(raw)
         target_root = (self.resolve_target_session_dir() or self.session_directory).resolve()
         inner_dir = self.resolve_managed_inner_session_dir(target_root)
+        intent_path = operator_intent_file_path(target_root)
+        raw_decl_path = resolve_target_task_declaration_path(target_root) or (
+            target_root / WorkflowConfig.RUNTIME_DIR_NAME / "task" / "revision_1.json"
+        )
         return {
             **inherited,
             "session_directory": self.session_directory,
             "workspaces_directory": self.workspaces_directory,
             "target_session_directory": target_root,
             "managed_inner_session_directory": inner_dir,
+            "operator_intent_path": intent_path,
+            "operator_intent_exists": intent_path.is_file(),
+            "raw_task_declaration_path": raw_decl_path,
             "shared_directory": (target_root / "shared").resolve(),
             "shared_docs": self.target_shared_docs(),
             "knowledge_base": self.target_knowledge_base(),

@@ -17,8 +17,8 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 On-disk entry changes relative to parent tree:
 {% for line in tree_diff.to_markdown_lines() %}{{ line }}
 {% endfor %}{% endif %}
-Batches in the curation pool:
-{% for item in pool_items %}- `#{{ item.exploration_id }}` ({{ item.name }}, status `{{ item.status }}`, parents: {{ item.parent_exploration_ids | human_list(prefix="#", code=true) }}){% if item.experiment_summary %}: {{ item.experiment_summary }}{% endif %}
+Batches in the curation pool (neutral initial batch scope and objective on-disk entry diff stats only; `Curator` turn summaries withheld):
+{% for batch in neutral_pool_batches %}- `#{{ batch.exploration_id }}` ({{ batch.name }}, status `{{ batch.status }}`, parents: {{ batch.parent_exploration_ids | human_list(prefix="#", code=true) }}, scope: {{ batch.scope_description }}){% if batch.tree_diff_badge %}: {{ batch.tree_diff_badge }}{% endif %}
 {% endfor %}
 
 Note that `Curator`'s persuasive summary and `record.md` are deliberately withheld so you can judge the tree firsthand:

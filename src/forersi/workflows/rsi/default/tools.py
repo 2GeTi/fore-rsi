@@ -964,6 +964,7 @@ class CheckerAgent(BaseAgent):
 
     role_name = "Checker"
     mounts_session_skills = False
+    allows_team_messaging = False
     activity_kind = "reviewing"
     pass1_tools = ExpectedToolCalls(
         step="rsi_checker_pass1",

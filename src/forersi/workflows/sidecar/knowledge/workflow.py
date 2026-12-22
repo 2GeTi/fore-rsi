@@ -82,8 +82,11 @@ class SidecarKnowledgeWorkflow(
 
     @classmethod
     def extra_paused_checkpoint_reset(cls) -> dict[str, object]:
-        """Clear `active_candidate_id` when a paused curation session is finalized offline."""
-        return {"active_candidate_id": None}
+        """Clear `active_candidate_id` and its unsettled turn counter on offline finalization."""
+        return {
+            "active_candidate_id": None,
+            "active_candidate_continue_turns": 0,
+        }
 
     def workflow_accessible_directories(self) -> tuple[Path, ...]:
         """Include `checkpoint.sync_target_dir` when curating into an external formal knowledge tree."""
@@ -136,5 +139,6 @@ class SidecarKnowledgeWorkflow(
         super().bind_reference_sessions(reference_sessions)
 
     def extra_retire_cleanup(self) -> None:
-        """Clear `active_candidate_id` when retiring unfinished candidate batches."""
+        """Clear `active_candidate_id` and its unsettled turn counter when retiring open batches."""
         self.checkpoint.active_candidate_id = None
+        self.checkpoint.active_candidate_continue_turns = 0

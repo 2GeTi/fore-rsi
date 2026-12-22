@@ -150,7 +150,12 @@ async def execute_curation_decision(
 ) -> tuple[bool, tuple[str, ...]]:
     """Dispatch `decision` across batch continuation, retirement, promotion, or final completion."""
     if decision.action == "continue_curation":
+        if workflow.checkpoint.active_candidate_id:
+            workflow.checkpoint.active_candidate_continue_turns += 1
+        else:
+            workflow.checkpoint.active_candidate_continue_turns = 0
         return False, ("continue_curation",)
+    workflow.checkpoint.active_candidate_continue_turns = 0
     if decision.action == "retire_batch":
         return retire_curation_batch(workflow, decision, curator=curator)
     if decision.action == "promote_batch":
@@ -216,7 +221,11 @@ async def promote_curation_batch(
             decision.candidate_id,
             f"## Checker Rework Requested (`{checker_name}`)\n\n{verdict.summary}",
         )
-        pool.update(decision.candidate_id, status="exploring")
+        pool.update(
+            decision.candidate_id,
+            status="exploring",
+            experiment_summary=badge,
+        )
         workflow.checkpoint.active_candidate_id = decision.candidate_id
         workflow.checkpoint.pending_feedback = (
             f"Checker rejected batch #{decision.candidate_id} promotion:\n{verdict.summary}"

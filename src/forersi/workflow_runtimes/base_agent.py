@@ -111,6 +111,10 @@ class AgentState(StrEnum):
     FAILED = "failed"
 
 
+class _TurnWallClockTimeoutError(TimeoutError):
+    """Internal marker raised when a turn attempt exceeds its wall-clock `turn_timeout_seconds`."""
+
+
 class BaseAgent:
     """Base class for workflow agent roles backed by a native CLI runtime (`AgentRuntime`).
 
@@ -123,6 +127,9 @@ class BaseAgent:
     activity_kind: ClassVar[RoleActivityKind] = "working"
     operator_chat_owned: ClassVar[bool] = False
     mounts_session_skills: ClassVar[bool] = True
+    allows_team_messaging: ClassVar[bool] = True
+    turn_timeout_seconds: ClassVar[float | None] = None
+    turn_timeout_retry_limit: ClassVar[int] = 1
     step_models: ClassVar[tuple[type[BaseModel], ...]] = ()
     TURN_WAIT_LOG_INTERVAL_SECONDS: ClassVar[float] = 300.0
     INFLIGHT_USAGE_REFRESH_SECONDS: ClassVar[float] = 2.0
@@ -195,10 +202,11 @@ class BaseAgent:
             self.registered_step_models[model_cls] = t_name
             if not any(existing.__name__ == t_name for existing in bound_tools):
                 bound_tools.append(build_step_submission_tool(self, model_cls))
-        if not any(tool.__name__ == list_team_members.__name__ for tool in bound_tools):
-            bound_tools.append(register_agent_tool(list_team_members, caller=self))
-        if not any(tool.__name__ == send_team_message.__name__ for tool in bound_tools):
-            bound_tools.append(register_agent_tool(send_team_message, caller=self))
+        if self.allows_team_messaging:
+            if not any(tool.__name__ == list_team_members.__name__ for tool in bound_tools):
+                bound_tools.append(register_agent_tool(list_team_members, caller=self))
+            if not any(tool.__name__ == send_team_message.__name__ for tool in bound_tools):
+                bound_tools.append(register_agent_tool(send_team_message, caller=self))
         if not any(tool.__name__ == delegate_subagent.__name__ for tool in bound_tools):
             bound_tools.append(register_agent_tool(delegate_subagent, caller=self))
         self.core_tools: tuple[AgentTool, ...] = tuple(bound_tools)
@@ -422,6 +430,7 @@ class BaseAgent:
         validate: StepModelValidator[StepModelT] | None = None,
         max_attempts: int | None = None,
         retry_prompt: str | None = None,
+        turn_timeout_seconds: float | None = None,
         allow_incomplete: Literal[False] = False,
     ) -> StepModelT:
         """Overload returning a non-optional `StepModelT` when `allow_incomplete` is `False`."""
@@ -436,6 +445,7 @@ class BaseAgent:
         validate: StepModelValidator[StepModelT] | None = None,
         max_attempts: int | None = None,
         retry_prompt: str | None = None,
+        turn_timeout_seconds: float | None = None,
         allow_incomplete: Literal[True],
     ) -> StepModelT | None:
         """Overload returning `StepModelT | None` when `allow_incomplete` is `True`."""
@@ -449,6 +459,7 @@ class BaseAgent:
         validate: StepModelValidator[StepModelT] | None = None,
         max_attempts: int | None = None,
         retry_prompt: str | None = None,
+        turn_timeout_seconds: float | None = None,
         allow_incomplete: bool = False,
     ) -> StepModelT | None:
         """Request and return a validated `response_model` instance submitted through its MCP tool."""
@@ -470,6 +481,7 @@ class BaseAgent:
                 expected,
                 max_attempts=max_attempts,
                 retry_prompt=retry_prompt,
+                turn_timeout_seconds=turn_timeout_seconds,
             )
             result = self.active_step_result
             if submitted and isinstance(result, response_model):
@@ -489,6 +501,7 @@ class BaseAgent:
         max_attempts: int | None = None,
         retry_prompt: str | None = None,
         is_step_complete: Callable[[], bool] | None = None,
+        turn_timeout_seconds: float | None = None,
     ) -> bool:
         """Dispatch `prompt` and wait until `expected` MCP tool calls succeed or attempts run out.
 
@@ -520,6 +533,7 @@ class BaseAgent:
                 limit=limit,
                 retry_prompt=retry_prompt,
                 is_step_complete=is_step_complete,
+                turn_timeout_seconds=turn_timeout_seconds,
             )
 
     async def execute_locked_submission(
@@ -530,6 +544,7 @@ class BaseAgent:
         limit: int,
         retry_prompt: str | None = None,
         is_step_complete: Callable[[], bool] | None = None,
+        turn_timeout_seconds: float | None = None,
     ) -> bool:
         """Run one serialized `request_submission` attempt loop while holding `foreground_turn_lock`."""
         if self.step_tool_calls is not None and self.step_tool_calls.outcome is not None:
@@ -568,6 +583,7 @@ class BaseAgent:
                             dispatched_inbox_for_overflow=dispatched_inbox_for_overflow,
                             expected_tool_calls=expected,
                             completion_check=is_step_complete,
+                            turn_timeout_seconds=turn_timeout_seconds,
                         )
                         prompt_accepted = True
                     except AgentKickedTurnError:
@@ -712,11 +728,19 @@ class BaseAgent:
                 active_prompt,
                 settled_prompt_after_turn,
             )
+        is_wall_clock_timeout = isinstance(error, _TurnWallClockTimeoutError)
+        if is_wall_clock_timeout:
+            self.restore_overflow_inbox(dispatched_inbox_for_overflow)
+        retry_limit = (
+            self.turn_timeout_retry_limit
+            if is_wall_clock_timeout
+            else self.TRANSIENT_TURN_RETRY_LIMIT
+        )
         try:
             transient_failures, resume = await self.recover_after_turn_error(
                 error,
                 attempt=transient_failures + 1,
-                limit=self.TRANSIENT_TURN_RETRY_LIMIT,
+                limit=retry_limit,
                 step=expected.step,
             )
         except AgentContextOverflowError as overflow_error:
@@ -763,11 +787,11 @@ class BaseAgent:
         if sent_this_attempt and self.agent_runtime.last_prompt_accepted:
             prompt_accepted = True
         dispatched_inbox_for_overflow.clear()
-        if (
-            prompt_accepted
-            and active_prompt == settled_prompt_after_turn
-            and self.agent_runtime.has_saved_conversation()
-        ):
+        if not self.agent_runtime.has_saved_conversation():
+            prompt_accepted = False
+            active_prompt = initial_prompt
+            settled_prompt_after_turn = initial_prompt
+        elif prompt_accepted and active_prompt == settled_prompt_after_turn:
             active_prompt = TRANSIENT_CONTINUATION_PROMPT
         return (
             False,
@@ -779,12 +803,28 @@ class BaseAgent:
             settled_prompt_after_turn,
         )
 
-    async def run_unstructured_turn(self, prompt: str, *, step: str = "study") -> None:
+    async def run_unstructured_turn(
+        self,
+        prompt: str,
+        *,
+        step: str = "study",
+        turn_timeout_seconds: float | None = None,
+    ) -> None:
         """Execute an unstructured turn without required tool submissions."""
         async with self.foreground_turn_lock:
-            await self.execute_locked_unstructured_turn(prompt, step=step)
+            await self.execute_locked_unstructured_turn(
+                prompt,
+                step=step,
+                turn_timeout_seconds=turn_timeout_seconds,
+            )
 
-    async def execute_locked_unstructured_turn(self, prompt: str, *, step: str = "study") -> None:
+    async def execute_locked_unstructured_turn(
+        self,
+        prompt: str,
+        *,
+        step: str = "study",
+        turn_timeout_seconds: float | None = None,
+    ) -> None:
         """Run one serialized unstructured turn while holding `foreground_turn_lock`."""
         active_prompt = prompt
         prompt_accepted = False
@@ -813,6 +853,7 @@ class BaseAgent:
                             turn_started_epoch=turn_started_epoch,
                             turn_profile=turn_profile,
                             dispatched_inbox_for_overflow=dispatched_inbox_for_overflow,
+                            turn_timeout_seconds=turn_timeout_seconds,
                         )
                         return
                     except AgentKickedTurnError:
@@ -822,11 +863,19 @@ class BaseAgent:
                     except TURN_RUNTIME_EXCEPTIONS as error:
                         sent_this_attempt = sent_this_attempt or self._last_attempt_dispatched
                         await self.raise_if_turn_kicked(active_generation, cause=error)
+                        is_wall_clock_timeout = isinstance(error, _TurnWallClockTimeoutError)
+                        if is_wall_clock_timeout:
+                            self.restore_overflow_inbox(dispatched_inbox_for_overflow)
+                        retry_limit = (
+                            self.turn_timeout_retry_limit
+                            if is_wall_clock_timeout
+                            else self.TRANSIENT_TURN_RETRY_LIMIT
+                        )
                         try:
                             transient_failures, resume = await self.recover_after_turn_error(
                                 error,
                                 attempt=transient_failures + 1,
-                                limit=self.TRANSIENT_TURN_RETRY_LIMIT,
+                                limit=retry_limit,
                                 step=step,
                             )
                         except AgentContextOverflowError as overflow_error:
@@ -849,7 +898,10 @@ class BaseAgent:
                             prompt_accepted = True
                         dispatched_inbox_for_overflow.clear()
                         sent_this_attempt = False
-                        if prompt_accepted and self.agent_runtime.has_saved_conversation():
+                        if not self.agent_runtime.has_saved_conversation():
+                            prompt_accepted = False
+                            active_prompt = prompt
+                        elif prompt_accepted:
                             active_prompt = (
                                 "Your previous turn was interrupted by a transient API or connection error. "
                                 "Inspect any processes or files already modified so nothing is duplicated, "
@@ -869,6 +921,7 @@ class BaseAgent:
         dispatched_inbox_for_overflow: list[InboxMessage],
         expected_tool_calls: ExpectedToolCalls | None = None,
         completion_check: Callable[[], bool] | None = None,
+        turn_timeout_seconds: float | None = None,
     ) -> tuple[bool, float, str | None]:
         """Dispatch `active_prompt` (unless resuming a late start), await settle, and mark quota healthy."""
         self._last_attempt_dispatched = sent_this_attempt
@@ -888,7 +941,7 @@ class BaseAgent:
                 turn_profile = stamp[0] if stamp is not None else None
                 if stamp != prior_stamp:
                     turn_started_epoch = time.time()
-            await self.wait_for_settle()
+            await self.wait_for_settle(timeout_seconds=turn_timeout_seconds)
         await self.raise_if_turn_kicked(active_generation)
         dispatched_inbox_for_overflow.clear()
         self.model_verified = True
@@ -1083,9 +1136,12 @@ class BaseAgent:
             await self.set_state(AgentState.RUNNING)
         return True
 
-    async def wait_for_settle(self) -> None:
-        """Wait for the active native turn to complete, settling orphaned post-submission waiters in place."""
+    async def wait_for_settle(self, *, timeout_seconds: float | None = None) -> None:
+        """Wait for the active native turn to complete, enforcing any unattended wall-clock timeout."""
         started = time.monotonic()
+        effective_timeout = (
+            self.turn_timeout_seconds if timeout_seconds is None else timeout_seconds
+        )
 
         async def log_pending_turn() -> None:
             while True:
@@ -1110,17 +1166,64 @@ class BaseAgent:
         linger_settler = asyncio.create_task(self.agent_runtime.settle_lingering_completed_turn())
         usage_refresher = asyncio.create_task(self.stream_inflight_turn_usage())
         settled_cleanly = False
+        timed_out = False
         try:
-            await self.agent_runtime.wait_for_settle()
+            if effective_timeout is not None and effective_timeout > 0:
+                try:
+                    async with asyncio.timeout(effective_timeout) as turn_deadline:
+                        await self.agent_runtime.wait_for_settle()
+                except TimeoutError as exc:
+                    if turn_deadline.expired():
+                        timed_out = True
+                        calls = self.active_step_calls
+                        step_label = (
+                            calls.expected.step
+                            if calls is not None
+                            else (self.active_step_name or "unscoped")
+                        )
+                        raise _TurnWallClockTimeoutError(
+                            f"{self.get_full_name()} exceeded unattended turn wall-clock timeout "
+                            f"({effective_timeout:.0f}s) during `{step_label}`; terminated hung "
+                            "runtime process tree."
+                        ) from exc
+                    raise
+            else:
+                await self.agent_runtime.wait_for_settle()
             settled_cleanly = self.pending_kick is None
         finally:
             for helper in (watcher, linger_settler, usage_refresher):
                 helper.cancel()
                 with suppress(asyncio.CancelledError):
                     await helper
+            if timed_out:
+                await self._abort_timed_out_turn(timeout_seconds=effective_timeout or 0.0)
             self.collect_undelivered_messages(turn_settled=settled_cleanly)
         if self.state == AgentState.RUNNING:
             await self.set_state(self.idle_state)
+
+    async def _abort_timed_out_turn(self, *, timeout_seconds: float) -> None:
+        """Terminate a hung runtime process tree out-of-band, archive usage, and restore idle state."""
+        logger.warning(
+            "{} exceeded unattended turn timeout ({:.0f}s); killing runtime process tree and archiving transcript",
+            self.get_full_name(),
+            timeout_seconds,
+        )
+        if not self.agent_runtime.closed:
+            async with self.preempt_lock:
+                try:
+                    with suppress(*TURN_RUNTIME_EXCEPTIONS):
+                        await self.agent_runtime.kick_and_archive_conversation()
+                finally:
+                    with suppress(OSError, ValueError, sqlite3.Error):
+                        self.base_workflow.record_member_turn_usage(
+                            self,
+                            node_ids=self.active_usage_node_ids() or self.temporary_bound_node_ids,
+                        )
+                self.agent_runtime.failure = None
+                self.clear_prompt_observation_state()
+        if self.state == AgentState.RUNNING:
+            with suppress(*TURN_RUNTIME_EXCEPTIONS):
+                await self.set_state(self.idle_state)
 
     async def stream_inflight_turn_usage(self) -> None:
         """Refresh incremental token/USD billing mid-turn whenever live transcript bytes advance."""
