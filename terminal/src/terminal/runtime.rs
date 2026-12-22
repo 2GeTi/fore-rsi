@@ -463,7 +463,7 @@ impl TerminalRuntime {
         col: u16,
         row: u16,
         resolve: fn(&str, usize) -> Option<std::ops::Range<usize>>,
-    ) -> Vec<crate::api::schema::PaneLinkRegion> {
+    ) -> Vec<crate::api::types::PaneLinkRegion> {
         self.0.link_regions_at(col, row, resolve)
     }
 

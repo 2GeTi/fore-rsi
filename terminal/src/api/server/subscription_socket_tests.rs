@@ -1,5 +1,5 @@
 use super::*;
-use crate::api::schema::{
+use crate::api::types::{
     AgentStatus, EventData, EventEnvelope, EventKind, PaneInfo, PaneReadResult, ReadFormat,
     ReadSource,
 };

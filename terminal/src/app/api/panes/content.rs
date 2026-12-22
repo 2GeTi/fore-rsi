@@ -5,11 +5,11 @@ use bytes::Bytes;
 use super::super::super::api_helpers::encode_api_keys;
 use super::super::responses::{encode_error, encode_success};
 use super::pane_not_found;
-use crate::api::schema::{
+use crate::api::types::{
     PaneCopyMotion, PaneCopyMotionParams, PaneCopySearchDirection, PaneCopySearchParams,
-    PaneReadParams, PaneReadResult, PaneScrollParams, PaneSelectionReadParams, PaneSendInputParams,
-    PaneSendKeysParams, PaneSendTextParams, PaneTarget, PaneTextPoint, PaneTextRange,
-    ResponseResult,
+    PaneLinkActivateParams, PaneReadParams, PaneReadResult, PaneScrollParams,
+    PaneSelectionReadParams, PaneSendInputParams, PaneSendKeysParams, PaneSendTextParams,
+    PaneTarget, PaneTextPoint, PaneTextRange, ResponseResult,
 };
 use crate::app::App;
 
@@ -655,6 +655,169 @@ impl App {
         }
 
         encode_success(id, ResponseResult::Ok {})
+    }
+
+    pub(in crate::app::api) fn handle_pane_link_resolve(
+        &mut self,
+        id: String,
+        params: PaneLinkActivateParams,
+    ) -> String {
+        match self.read_checked_pane_link(
+            &id,
+            &params,
+            "resolution",
+            |runtime, col, row| {
+                runtime.link_regions_at(col, row, crate::app::actions::url_byte_range)
+            },
+            |raw, inner_rect, offset, col, row| {
+                crate::ui::resolve_dormant_link_at(
+                    raw,
+                    inner_rect,
+                    offset,
+                    col,
+                    row,
+                    crate::app::actions::url_byte_range,
+                )
+                .1
+            },
+        ) {
+            Ok((_, regions)) => encode_success(id, ResponseResult::PaneLinkResolved { regions }),
+            Err(error) => error,
+        }
+    }
+
+    pub(in crate::app::api) fn handle_pane_link_activate(
+        &mut self,
+        id: String,
+        params: PaneLinkActivateParams,
+    ) -> String {
+        let (_, url) = match self.read_checked_pane_link(
+            &id,
+            &params,
+            "activation",
+            |runtime, col, row| {
+                runtime
+                    .link_target_at(col, row)
+                    .and_then(crate::app::actions::url_from_link_target)
+            },
+            |raw, inner_rect, offset, col, row| {
+                crate::ui::resolve_dormant_link_at(
+                    raw,
+                    inner_rect,
+                    offset,
+                    col,
+                    row,
+                    crate::app::actions::url_byte_range,
+                )
+                .0
+                .and_then(|u| crate::app::actions::safe_web_url(&u).map(ToOwned::to_owned))
+            },
+        ) {
+            Ok(value) => value,
+            Err(error) => return error,
+        };
+        encode_success(
+            id,
+            ResponseResult::PaneLinkActivated {
+                url,
+                handled: false,
+            },
+        )
+    }
+
+    fn read_checked_pane_link<T>(
+        &self,
+        id: &str,
+        params: &PaneLinkActivateParams,
+        operation: &str,
+        read: impl FnOnce(&crate::terminal::TerminalRuntime, u16, u16) -> T,
+        read_dormant: impl FnOnce(&str, ratatui::layout::Rect, usize, u16, u16) -> T,
+    ) -> Result<(crate::layout::PaneId, T), String> {
+        let error = |code, message: &str| encode_error(id.to_owned(), code, message);
+        let Some((ws_idx, pane_id)) = self.parse_pane_id(&params.pane_id) else {
+            return Err(error("pane_not_found", "pane not found"));
+        };
+        if !self.state.pane_visible_on_active_surface(ws_idx, pane_id) {
+            return Err(error("stale_target", "pane is no longer visible"));
+        }
+        let Some(runtime) =
+            self.state
+                .runtime_for_pane_in_workspace(&self.terminal_runtimes, ws_idx, pane_id)
+        else {
+            if let Some((terminal, raw, inner_rect)) = self.dormant_pane_snapshot(ws_idx, pane_id) {
+                let (_, _, metrics) = crate::ui::dormant_pane_layout_and_metrics(
+                    raw,
+                    inner_rect,
+                    false,
+                    terminal.dormant_scroll_offset,
+                );
+                let current_offset = Some(metrics.offset_from_bottom as u64);
+                if params
+                    .offset_from_bottom
+                    .is_some_and(|expected| current_offset != Some(expected))
+                {
+                    return Err(error(
+                        "stale_content",
+                        &format!("pane viewport changed before link {operation}"),
+                    ));
+                }
+                let expected_rev = terminal.revision.saturating_mul(2);
+                if params
+                    .content_revision
+                    .is_some_and(|expected| expected != expected_rev)
+                {
+                    return Err(error(
+                        "stale_content",
+                        &format!("pane content changed before link {operation}"),
+                    ));
+                }
+                let value = read_dormant(
+                    raw,
+                    inner_rect,
+                    terminal.dormant_scroll_offset,
+                    params.col,
+                    params.viewport_row,
+                );
+                return Ok((pane_id, value));
+            }
+            return Err(error("pane_not_found", "pane runtime not found"));
+        };
+        let current_offset = runtime
+            .scroll_metrics()
+            .map(|metrics| metrics.offset_from_bottom as u64);
+        if params
+            .offset_from_bottom
+            .is_some_and(|expected| current_offset != Some(expected))
+        {
+            return Err(error(
+                "stale_content",
+                &format!("pane viewport changed before link {operation}"),
+            ));
+        }
+        let content_revision = runtime.content_seq();
+        if content_revision % 2 != 0
+            || params
+                .content_revision
+                .is_some_and(|expected| expected != content_revision)
+        {
+            return Err(error(
+                "stale_content",
+                &format!("pane content changed before link {operation}"),
+            ));
+        }
+        let value = read(runtime, params.col, params.viewport_row);
+        if runtime.content_seq() != content_revision
+            || runtime
+                .scroll_metrics()
+                .map(|metrics| metrics.offset_from_bottom as u64)
+                != current_offset
+        {
+            return Err(error(
+                "stale_content",
+                &format!("pane content or viewport changed during link {operation}"),
+            ));
+        }
+        Ok((pane_id, value))
     }
 }
 

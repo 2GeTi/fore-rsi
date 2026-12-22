@@ -11,7 +11,7 @@ pub(super) fn run_tab_command(args: &[String]) -> std::io::Result<i32> {
 mod tests {
     use std::collections::HashMap;
 
-    use crate::api::schema::{TabCreateParams, TabListParams};
+    use crate::api::types::{TabCreateParams, TabListParams};
 
     use super::*;
 

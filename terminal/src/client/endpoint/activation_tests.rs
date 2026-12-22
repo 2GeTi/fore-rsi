@@ -48,14 +48,8 @@ fn test_snapshot(boot_id: &str, revision: u64) -> crate::protocol::ClientShellSn
         boot_id: boot_id.into(),
         revision,
         config_diagnostic: None,
-        product_announcement: None,
-        update_available: None,
-        update_install_command: String::new(),
         server_keybindings_toml: None,
-        latest_release_notes_available: false,
         integration_updates_available: false,
-        worktree_directory: String::new(),
-        release_notes: None,
         focused_workspace_id: None,
         focused_tab_id: None,
         focused_pane_id: None,
@@ -124,9 +118,9 @@ fn shell_and_registry_with_source_failure(source_fail_after_write: bool) -> Test
 }
 
 fn surface_success(id: &str, active: bool, projection_revision: u64) -> Vec<u8> {
-    serde_json::to_vec(&crate::api::schema::SuccessResponse {
+    serde_json::to_vec(&crate::api::types::SuccessResponse {
         id: id.into(),
-        result: crate::api::schema::ResponseResult::ClientShellSurfaceSet {
+        result: crate::api::types::ResponseResult::ClientShellSurfaceSet {
             active,
             projection_revision,
         },
@@ -135,10 +129,10 @@ fn surface_success(id: &str, active: bool, projection_revision: u64) -> Vec<u8> 
 }
 
 fn workspace_focus_success(id: &str, workspace_id: &str) -> Vec<u8> {
-    serde_json::to_vec(&crate::api::schema::SuccessResponse {
+    serde_json::to_vec(&crate::api::types::SuccessResponse {
         id: id.into(),
-        result: crate::api::schema::ResponseResult::WorkspaceInfo {
-            workspace: crate::api::schema::WorkspaceInfo {
+        result: crate::api::types::ResponseResult::WorkspaceInfo {
+            workspace: crate::api::types::WorkspaceInfo {
                 workspace_id: workspace_id.into(),
                 number: 1,
                 label: workspace_id.into(),
@@ -146,7 +140,7 @@ fn workspace_focus_success(id: &str, workspace_id: &str) -> Vec<u8> {
                 pane_count: 1,
                 tab_count: 1,
                 active_tab_id: "tab".into(),
-                agent_status: crate::api::schema::AgentStatus::Unknown,
+                agent_status: crate::api::types::AgentStatus::Unknown,
                 tokens: Default::default(),
                 worktree: None,
             },
@@ -156,9 +150,9 @@ fn workspace_focus_success(id: &str, workspace_id: &str) -> Vec<u8> {
 }
 
 fn failure(id: &str, message: &str) -> Vec<u8> {
-    serde_json::to_vec(&crate::api::schema::ErrorResponse {
+    serde_json::to_vec(&crate::api::types::ErrorResponse {
         id: id.into(),
-        error: crate::api::schema::ErrorBody {
+        error: crate::api::types::ErrorBody {
             code: "surface_rejected".into(),
             message: message.into(),
         },
@@ -170,9 +164,9 @@ fn surface_set_active(message: &crate::protocol::ClientMessage) -> Option<bool> 
     let crate::protocol::ClientMessage::ClientShellEndpointRequest { request, .. } = message else {
         return None;
     };
-    let request: crate::api::schema::Request = serde_json::from_str(request).ok()?;
+    let request: crate::api::types::Request = serde_json::from_str(request).ok()?;
     match request.method {
-        crate::api::schema::Method::ClientShellSurfaceSet(params) => Some(params.active),
+        crate::api::types::Method::ClientShellSurfaceSet(params) => Some(params.active),
         _ => None,
     }
 }
@@ -415,14 +409,8 @@ fn activation_requires_an_exact_snapshot_surface_revision_pair() {
         boot_id: "remote-boot".into(),
         revision: 2,
         config_diagnostic: None,
-        product_announcement: None,
-        update_available: None,
-        update_install_command: String::new(),
         server_keybindings_toml: None,
-        latest_release_notes_available: false,
         integration_updates_available: false,
-        worktree_directory: String::new(),
-        release_notes: None,
         focused_workspace_id: None,
         focused_tab_id: None,
         focused_pane_id: None,
@@ -562,7 +550,7 @@ fn same_target_retarget_is_latest_wins() {
                 if surface_set_active(message).is_none() =>
             {
                 Some(
-                    serde_json::from_str::<crate::api::schema::Request>(request)
+                    serde_json::from_str::<crate::api::types::Request>(request)
                         .unwrap()
                         .id,
                 )
@@ -597,7 +585,7 @@ fn same_target_retarget_is_latest_wins() {
         .last()
         .and_then(|message| match message {
             crate::protocol::ClientMessage::ClientShellEndpointRequest { request, .. } => Some(
-                serde_json::from_str::<crate::api::schema::Request>(request)
+                serde_json::from_str::<crate::api::types::Request>(request)
                     .unwrap()
                     .id,
             ),
@@ -971,7 +959,7 @@ fn rapid_a_to_b_to_a_restores_source_before_a_fresh_latest_epoch() {
         matches!(
             message,
             crate::protocol::ClientMessage::ClientShellEndpointRequest { request, .. }
-                if serde_json::from_str::<crate::api::schema::Request>(request)
+                if serde_json::from_str::<crate::api::types::Request>(request)
                     .is_ok_and(|request| request.id == "client-shell-surface:21:on")
         )
     }));
@@ -1170,10 +1158,10 @@ fn local_selection_abandons_every_unfinished_remote_handoff_phase() {
             ClientEndpointId::Local,
             1,
             "local-boot".into(),
-            Box::new(crate::api::schema::Request {
+            Box::new(crate::api::types::Request {
                 id: "abandoned-workspace-focus".into(),
-                method: crate::api::schema::Method::WorkspaceFocus(
-                    crate::api::schema::WorkspaceTarget {
+                method: crate::api::types::Method::WorkspaceFocus(
+                    crate::api::types::WorkspaceTarget {
                         workspace_id: "stale-workspace".into(),
                     },
                 ),
@@ -1207,7 +1195,7 @@ fn local_selection_abandons_every_unfinished_remote_handoff_phase() {
             .is_empty());
         assert!(!local_sent.lock().unwrap().iter().any(|message| {
             matches!(message, crate::protocol::ClientMessage::ClientShellEndpointRequest { request, .. }
-                if serde_json::from_str::<crate::api::schema::Request>(request)
+                if serde_json::from_str::<crate::api::types::Request>(request)
                     .is_ok_and(|request| request.id == "abandoned-workspace-focus"))
         }), "a fresh activation must discard focus retained by an older target epoch");
         let activations = local_sent

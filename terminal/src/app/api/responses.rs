@@ -1,4 +1,4 @@
-use crate::api::schema::{ErrorBody, ErrorResponse, ResponseResult, SuccessResponse};
+use crate::api::types::{ErrorBody, ErrorResponse, ResponseResult, SuccessResponse};
 
 pub(crate) fn encode_success(id: String, result: ResponseResult) -> String {
     serde_json::to_string(&SuccessResponse { id, result }).unwrap()

@@ -2,8 +2,8 @@ use std::collections::HashMap;
 
 use clap::{ArgMatches, Command};
 
-use crate::api::schema::panes::*;
-use crate::api::schema::{
+use crate::api::types::panes::*;
+use crate::api::types::{
     Method, OutputMatch, PaneAgentState, PaneDirection, PaneTarget, PaneWaitForOutputParams,
     ReadFormat, ReadSource, Request, SplitDirection, READ_FORMATS, READ_SOURCES,
 };
@@ -101,7 +101,7 @@ pub(crate) fn input_target() -> Field<String> {
         .input(Input::flag("current", |_, _| Ok(())))
 }
 
-pub(crate) fn direction() -> Input<crate::api::schema::PaneDirection> {
+pub(crate) fn direction() -> Input<crate::api::types::PaneDirection> {
     Input::value("direction", "DIRECTION", |slot, value| {
         *slot = super::direction(value)?;
         Ok(())
@@ -110,7 +110,7 @@ pub(crate) fn direction() -> Input<crate::api::schema::PaneDirection> {
     .configure(|arg| choices(arg, DIRECTIONS))
 }
 
-pub(crate) fn optional_direction() -> Input<Option<crate::api::schema::PaneDirection>> {
+pub(crate) fn optional_direction() -> Input<Option<crate::api::types::PaneDirection>> {
     Input::value("direction", "DIRECTION", |slot, value| {
         *slot = Some(super::direction(value)?);
         Ok(())
@@ -775,17 +775,4 @@ pub(super) fn command() -> Command {
     Command::new("pane")
         .about("Control terminal panes")
         .subcommands(LEAVES.iter().map(Leaf::command))
-}
-
-#[cfg(test)]
-mod choice_tests {
-    use crate::cli::projection::assert_choices_cover_api_enum;
-
-    #[test]
-    fn pane_choices_cover_every_api_value() {
-        assert_choices_cover_api_enum(super::DIRECTIONS);
-        assert_choices_cover_api_enum(super::SPLITS);
-        assert_choices_cover_api_enum(super::RIGHT_CLICK);
-        assert_choices_cover_api_enum(super::STATES);
-    }
 }

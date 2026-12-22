@@ -39,7 +39,6 @@ pub(super) fn render_mode_bar(
     endpoint_error: Option<&str>,
     fore_rsi: bool,
     fore_rsi_stop_armed: bool,
-    update_available: bool,
     keybinds: &LiveKeybindConfig,
     palette: &Palette,
 ) -> Option<Rect> {
@@ -208,8 +207,8 @@ pub(super) fn render_mode_bar(
                 let copy_badge = if is_zh { " 复制 " } else { " COPY " };
                 if let Some(prompt) = copy_mode.search_prompt.as_ref() {
                     let marker = match prompt.direction {
-                        crate::api::schema::PaneCopySearchDirection::Forward => "/",
-                        crate::api::schema::PaneCopySearchDirection::Backward => "?",
+                        crate::api::types::PaneCopySearchDirection::Forward => "/",
+                        crate::api::types::PaneCopySearchDirection::Backward => "?",
                     };
                     buffer.set_stringn(
                         bar.x,
@@ -313,22 +312,6 @@ pub(super) fn render_mode_bar(
             u16::try_from(UnicodeWidthStr::width(text.as_str()))
                 .unwrap_or(u16::MAX)
                 .min(remaining),
-        );
-    }
-    if update_available && mode == ClientShellMode::Navigate {
-        let update_label = if is_zh { " 可更新" } else { " update ready" };
-        let width = display_width(update_label).min(bar.width);
-        let area = Rect::new(bar.right().saturating_sub(width), bar.y, width, 1);
-        buffer.set_style(area, Style::default().bg(palette.panel_bg));
-        put_right_text(
-            buffer,
-            area,
-            area.y,
-            update_label,
-            Style::default()
-                .fg(palette.accent)
-                .bg(palette.panel_bg)
-                .add_modifier(Modifier::BOLD),
         );
     }
     Some(bar)

@@ -1,12 +1,16 @@
 use std::fmt;
-use std::io::{self, BufRead, BufReader, Read, Write};
+#[cfg(test)]
+use std::io::Read;
+use std::io::{self, BufRead, BufReader, Write};
 use std::path::PathBuf;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(test)]
+use std::time::Instant;
 
 use interprocess::local_socket::traits::Stream as _;
 use serde::de::DeserializeOwned;
 
-use crate::api::schema::{
+use crate::api::types::{
     ErrorResponse, Method, PingParams, Request, ResponseResult, SuccessResponse,
 };
 use crate::ipc::LocalStream;
@@ -14,15 +18,14 @@ use crate::ipc::LocalStream;
 /// API connection target resolved by clients at the process edge.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConnectionTarget {
-    LocalSession(Option<String>),
+    LocalSession,
     SocketPath(PathBuf),
 }
 
 impl ConnectionTarget {
     fn socket_path(&self) -> PathBuf {
         match self {
-            Self::LocalSession(None) => crate::api::socket_path(),
-            Self::LocalSession(Some(name)) => crate::session::api_socket_path_for(Some(name)),
+            Self::LocalSession => crate::api::socket_path(),
             Self::SocketPath(path) => path.clone(),
         }
     }
@@ -36,7 +39,7 @@ pub struct ApiClient {
 
 impl ApiClient {
     pub fn local() -> Self {
-        Self::for_target(ConnectionTarget::LocalSession(None))
+        Self::for_target(ConnectionTarget::LocalSession)
     }
 
     pub fn for_target(target: ConnectionTarget) -> Self {
@@ -75,37 +78,42 @@ impl ApiClient {
     }
 
     pub fn status(&self) -> Result<crate::api::RuntimeStatus, ApiClientError> {
-        self.read_status(None)
+        let request = Request {
+            id: "api-client:status".into(),
+            method: Method::Ping(PingParams::default()),
+        };
+        let response = self.request(request)?;
+        match response.result {
+            ResponseResult::Pong {
+                version,
+                protocol,
+                capabilities,
+            } => Ok(crate::api::RuntimeStatus {
+                version: Some(version),
+                protocol: Some(protocol),
+                capabilities,
+            }),
+            result => Err(ApiClientError::UnexpectedResult(format!("{result:?}"))),
+        }
     }
 
+    #[cfg(test)]
     pub(crate) fn status_with_timeout(
         &self,
         timeout: Duration,
-    ) -> Result<crate::api::RuntimeStatus, ApiClientError> {
-        self.read_status(Some(timeout))
-    }
-
-    fn read_status(
-        &self,
-        timeout: Option<Duration>,
     ) -> Result<crate::api::RuntimeStatus, ApiClientError> {
         let request = Request {
             id: "api-client:status".into(),
             method: Method::Ping(PingParams::default()),
         };
-        let response = match timeout {
-            Some(timeout) => {
-                let mut stream = self.connect()?;
-                write_request(&mut stream, &request)?;
-                crate::ipc::set_local_stream_polling(&mut stream, true)?;
-                let mut reader = BufReader::new(DeadlineReader {
-                    stream: &mut stream,
-                    deadline: Instant::now() + timeout,
-                });
-                parse_response_value(read_json_line(&mut reader)?)?
-            }
-            None => self.request(request)?,
-        };
+        let mut stream = self.connect()?;
+        write_request(&mut stream, &request)?;
+        crate::ipc::set_local_stream_polling(&mut stream, true)?;
+        let mut reader = BufReader::new(DeadlineReader {
+            stream: &mut stream,
+            deadline: Instant::now() + timeout,
+        });
+        let response = parse_response_value(read_json_line(&mut reader)?)?;
         match response.result {
             ResponseResult::Pong {
                 version,
@@ -189,11 +197,13 @@ fn write_request(stream: &mut LocalStream, request: &Request) -> Result<(), ApiC
     Ok(())
 }
 
+#[cfg(test)]
 struct DeadlineReader<'a> {
     stream: &'a mut LocalStream,
     deadline: Instant,
 }
 
+#[cfg(test)]
 impl Read for DeadlineReader<'_> {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
         if buffer.is_empty() {
@@ -247,12 +257,6 @@ pub(crate) fn parse_response_value(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn local_session_target_resolves_named_session_socket() {
-        let client = ApiClient::for_target(ConnectionTarget::LocalSession(Some("work".into())));
-        assert!(client.socket_path().ends_with("sessions/work/herdr.sock"));
-    }
 
     #[test]
     fn status_timeout_closes_a_stalled_probe() {

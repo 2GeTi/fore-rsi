@@ -2,11 +2,11 @@ use std::collections::HashMap;
 
 use clap::{Arg, ArgMatches, Command};
 
-use crate::api::schema::workspaces::{
+use crate::api::types::workspaces::{
     WorkspaceCloseProjection, WorkspaceCreateProjection, WorkspaceMetadataProjection,
     WorkspaceRenameProjection,
 };
-use crate::api::schema::{EmptyParams, Method, Request, WorkspaceTarget};
+use crate::api::types::{EmptyParams, Method, Request, WorkspaceTarget};
 
 use super::projection::{cli_projection, Field, Input, ParseError};
 

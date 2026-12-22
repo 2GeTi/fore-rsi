@@ -346,13 +346,13 @@ impl HerdrPath {
                     boot_id, request, ..
                 } if matches!(
                     request.method,
-                    crate::api::schema::Method::PaneLinkActivate(_)
+                    crate::api::types::Method::PaneLinkActivate(_)
                 ) =>
                 {
                     let (_, actions) = self.state.handle_endpoint_result(
                         &boot_id,
                         &request.id,
-                        Ok(crate::api::schema::ResponseResult::PaneLinkActivated {
+                        Ok(crate::api::types::ResponseResult::PaneLinkActivated {
                             url: None,
                             handled: false,
                         }),
@@ -367,7 +367,7 @@ impl HerdrPath {
                 ClientShellAction::Endpoint { request, .. }
                     if matches!(
                         request.method,
-                        crate::api::schema::Method::PaneSelectionRead(_)
+                        crate::api::types::Method::PaneSelectionRead(_)
                     ) =>
                 {
                     owned = true;

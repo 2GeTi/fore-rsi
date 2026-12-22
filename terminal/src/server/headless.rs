@@ -114,11 +114,11 @@ fn sound_notify_message(sound: crate::sound::Sound) -> &'static str {
 fn notification_show_result(
     id: String,
     shown: bool,
-    reason: api::schema::NotificationShowReason,
+    reason: api::types::NotificationShowReason,
 ) -> String {
-    serde_json::to_string(&api::schema::SuccessResponse {
+    serde_json::to_string(&api::types::SuccessResponse {
         id,
-        result: api::schema::ResponseResult::NotificationShow { shown, reason },
+        result: api::types::ResponseResult::NotificationShow { shown, reason },
     })
     .unwrap_or_else(|_| "{}".to_string())
 }
@@ -1837,15 +1837,15 @@ impl HeadlessServer {
     }
 
     fn handle_client_window_title_api(&mut self, id: String, title: Option<String>) -> String {
-        use api::schema::{ClientWindowTitleReason, ResponseResult};
+        use api::types::{ClientWindowTitleReason, ResponseResult};
 
         let title = match title {
             Some(title) => match crate::config::sanitize_window_title_text(&title) {
                 Some(title) => Some(title),
                 None => {
-                    return serde_json::to_string(&api::schema::ErrorResponse {
+                    return serde_json::to_string(&api::types::ErrorResponse {
                         id,
-                        error: api::schema::ErrorBody {
+                        error: api::types::ErrorBody {
                             code: "invalid_params".into(),
                             message: "window title is empty".into(),
                         },
@@ -1866,7 +1866,7 @@ impl HeadlessServer {
             (true, false) => ClientWindowTitleReason::Cleared,
             (false, _) => ClientWindowTitleReason::NoForegroundClient,
         };
-        serde_json::to_string(&api::schema::SuccessResponse {
+        serde_json::to_string(&api::types::SuccessResponse {
             id,
             result: ResponseResult::ClientWindowTitle { changed, reason },
         })
@@ -2953,55 +2953,18 @@ impl HeadlessServer {
                 final_chunk,
                 data,
             } => {
-                let command_surface_revision = self.clients.get(&client_id).and_then(|client| {
-                    (matches!(client.mode, ClientConnectionMode::ClientShell)
+                let is_active_command = self.clients.get(&client_id).is_some_and(|client| {
+                    matches!(client.mode, ClientConnectionMode::ClientShell)
                         && client.shell_endpoint_command_in_flight
-                        && boot_id == self.client_shell_boot_id)
-                        .then_some(client.shell_endpoint_command_surface_revision)
-                        .flatten()
+                        && boot_id == self.client_shell_boot_id
                 });
-                let Some(command_surface_revision) = command_surface_revision else {
+                if !is_active_command {
                     return false;
-                };
-                let completed_deferred_response =
-                    self.clients.get_mut(&client_id).and_then(|client| {
-                        let response = client.shell_deferred_navigation_response.as_mut()?;
-                        response.extend_from_slice(&data);
-                        final_chunk
-                            .then(|| client.shell_deferred_navigation_response.take())
-                            .flatten()
-                    });
+                }
                 if final_chunk {
                     if let Some(client) = self.clients.get_mut(&client_id) {
                         client.shell_endpoint_command_in_flight = false;
-                        client.shell_endpoint_command_surface_revision = None;
-                        client.shell_deferred_navigation_request_id = None;
                     }
-                }
-                let deferred_tab_id = completed_deferred_response
-                    .as_deref()
-                    .and_then(Self::deferred_endpoint_navigation_tab_id);
-                let focus_before = self.shell_focus_target(client_id);
-                let focused_tabs_before = self.focused_shell_tabs();
-                let navigation_changed = self.clients.get(&client_id).is_some_and(|client| {
-                    client.is_active_shell_client()
-                        && client.shell_projection_revision == command_surface_revision
-                }) && deferred_tab_id
-                    .as_deref()
-                    .is_some_and(|tab_id| self.focus_shell_client_on_tab(client_id, tab_id));
-                let geometry_changed =
-                    navigation_changed && self.claim_shell_tab_geometry(client_id, false);
-                if navigation_changed {
-                    self.reconcile_client_shell_locations();
-                    let focus_after = self.shell_focus_target(client_id);
-                    let focused_tabs_after = self.focused_shell_tabs();
-                    self.app.accept_current_focus_without_events();
-                    self.send_shell_navigation_focus_events(
-                        focus_before.as_ref(),
-                        focus_after.as_ref(),
-                        &focused_tabs_before,
-                        &focused_tabs_after,
-                    );
                 }
                 self.send_to_client(
                     client_id,
@@ -3012,7 +2975,7 @@ impl HeadlessServer {
                         data,
                     },
                 );
-                navigation_changed | geometry_changed
+                false
             }
             ServerEvent::ClientDetach { client_id } => {
                 info!(client_id, "client detached");
@@ -3061,9 +3024,9 @@ impl HeadlessServer {
 
     fn agent_read_not_idle_error(
         &self,
-        request: &api::schema::Request,
-    ) -> Option<api::schema::ErrorBody> {
-        use api::schema::{Method, ReadFormat, ReadSource};
+        request: &api::types::Request,
+    ) -> Option<api::types::ErrorBody> {
+        use api::types::{Method, ReadFormat, ReadSource};
 
         let Method::AgentRead(params) = &request.method else {
             return None;
@@ -3097,7 +3060,7 @@ impl HeadlessServer {
             return None;
         }
         let status = crate::detect::manifest::agent_state_label(terminal.state);
-        Some(api::schema::ErrorBody {
+        Some(api::types::ErrorBody {
             code: "agent_not_idle".into(),
             message: format!(
                 "cannot read {requested} lines while {} is {status}: its alternate-screen history can only be captured by scrolling while idle. Wait and retry, or use --source visible",
@@ -3106,8 +3069,8 @@ impl HeadlessServer {
         })
     }
 
-    fn alt_screen_read_spec(&self, request: &api::schema::Request) -> Option<AltScreenReadSpec> {
-        use api::schema::{Method, ReadFormat, ReadIntent, ReadSource};
+    fn alt_screen_read_spec(&self, request: &api::types::Request) -> Option<AltScreenReadSpec> {
+        use api::types::{Method, ReadFormat, ReadIntent, ReadSource};
 
         let (target, source, lines, format) = match &request.method {
             Method::AgentRead(params) => (
@@ -3193,15 +3156,15 @@ impl HeadlessServer {
         }
     }
 
-    fn alt_screen_read_conflict(&self, request: &api::schema::Request) -> AltScreenReadConflict {
+    fn alt_screen_read_conflict(&self, request: &api::types::Request) -> AltScreenReadConflict {
         let (target, source, lines, format) = match &request.method {
-            api::schema::Method::AgentRead(params) => (
+            api::types::Method::AgentRead(params) => (
                 self.app.resolve_agent_target(&params.target).ok(),
                 params.source,
                 params.lines,
                 params.format,
             ),
-            api::schema::Method::PaneRead(params) => (
+            api::types::Method::PaneRead(params) => (
                 self.app.resolve_terminal_target(&params.pane_id).ok(),
                 params.source,
                 params.lines,
@@ -3219,7 +3182,7 @@ impl HeadlessServer {
         else {
             return AltScreenReadConflict::None;
         };
-        if format == api::schema::ReadFormat::Text {
+        if format == api::types::ReadFormat::Text {
             AltScreenReadConflict::Frozen(pending.frozen_snapshot(source, lines))
         } else {
             AltScreenReadConflict::Defer
@@ -3269,9 +3232,9 @@ impl HeadlessServer {
     }
 
     fn reject_api_request_for_shutdown(msg: api::ApiRequestMessage) {
-        let response = serde_json::to_string(&api::schema::ErrorResponse {
+        let response = serde_json::to_string(&api::types::ErrorResponse {
             id: msg.request.id,
-            error: api::schema::ErrorBody {
+            error: api::types::ErrorBody {
                 code: "server_unavailable".into(),
                 message: "server is shutting down".into(),
             },
@@ -3287,7 +3250,7 @@ impl HeadlessServer {
         &mut self,
         msg: api::ApiRequestMessage,
         skip_default_workspace_for_request: bool,
-        client_local: bool,
+        _client_local: bool,
     ) -> bool {
         if self.shutting_down || self.host_shutdown_requested() {
             // During shutdown, respond with server_unavailable.
@@ -3305,17 +3268,17 @@ impl HeadlessServer {
         };
 
         let metadata_expired = self.app.expire_due_metadata(Instant::now());
-        if let api::schema::Method::ServerLiveHandoff(params) = &msg.request.method {
+        if let api::types::Method::ServerLiveHandoff(params) = &msg.request.method {
             let handoff_result = self.perform_live_handoff(params.clone());
             let handoff_succeeded = handoff_result.is_ok();
             let response = match handoff_result {
-                Ok(()) => serde_json::to_string(&api::schema::SuccessResponse {
+                Ok(()) => serde_json::to_string(&api::types::SuccessResponse {
                     id: msg.request.id,
-                    result: api::schema::ResponseResult::Ok {},
+                    result: api::types::ResponseResult::Ok {},
                 }),
-                Err(err) => serde_json::to_string(&api::schema::ErrorResponse {
+                Err(err) => serde_json::to_string(&api::types::ErrorResponse {
                     id: msg.request.id,
-                    error: api::schema::ErrorBody {
+                    error: api::types::ErrorBody {
                         code: "handoff_failed".into(),
                         message: err.to_string(),
                     },
@@ -3330,7 +3293,7 @@ impl HeadlessServer {
             return true;
         }
 
-        if let api::schema::Method::NotificationShow(params) = &msg.request.method {
+        if let api::types::Method::NotificationShow(params) = &msg.request.method {
             let response =
                 self.handle_notification_show_api(msg.request.id.clone(), params.clone());
             let _ = msg.respond_to.send(response);
@@ -3338,7 +3301,7 @@ impl HeadlessServer {
         }
 
         match &msg.request.method {
-            api::schema::Method::ClientWindowTitleSet(params) => {
+            api::types::Method::ClientWindowTitleSet(params) => {
                 let response = self.handle_client_window_title_api(
                     msg.request.id.clone(),
                     Some(params.title.clone()),
@@ -3346,7 +3309,7 @@ impl HeadlessServer {
                 let _ = msg.respond_to.send(response);
                 return true;
             }
-            api::schema::Method::ClientWindowTitleClear(_) => {
+            api::types::Method::ClientWindowTitleClear(_) => {
                 let response = self.handle_client_window_title_api(msg.request.id.clone(), None);
                 let _ = msg.respond_to.send(response);
                 return true;
@@ -3358,7 +3321,7 @@ impl HeadlessServer {
         let skip_default_workspace = skip_default_workspace_for_request
             || matches!(
                 &msg.request.method,
-                api::schema::Method::ServerStop(_) | api::schema::Method::ServerLiveHandoff(_)
+                api::types::Method::ServerStop(_) | api::types::Method::ServerLiveHandoff(_)
             );
         changed |= self.drain_all_internal_events_with_forwarding();
         if self.host_shutdown_requested() {
@@ -3403,7 +3366,7 @@ impl HeadlessServer {
 
         self.sync_foreground_client_state();
         if let Some(error) = self.agent_read_not_idle_error(&msg.request) {
-            let response = serde_json::to_string(&api::schema::ErrorResponse {
+            let response = serde_json::to_string(&api::types::ErrorResponse {
                 id: msg.request.id.clone(),
                 error,
             })
@@ -3412,26 +3375,11 @@ impl HeadlessServer {
             return changed;
         }
         let alt_screen_read_spec = self.alt_screen_read_spec(&msg.request);
-        if matches!(&msg.request.method, api::schema::Method::AgentPrompt(_)) {
+        if matches!(&msg.request.method, api::types::Method::AgentPrompt(_)) {
             let deferred_changed = self
                 .app
                 .handle_deferred_agent_api_request(msg.request, msg.respond_to);
             return changed | deferred_changed;
-        }
-        if matches!(
-            &msg.request.method,
-            api::schema::Method::WorktreeCreate(_)
-                | api::schema::Method::WorktreeRemove(_)
-                | api::schema::Method::WorktreeList(_)
-                | api::schema::Method::WorktreeOpen(_)
-        ) {
-            let read_only = matches!(&msg.request.method, api::schema::Method::WorktreeList(_));
-            let deferred_changed = self.app.handle_deferred_worktree_api_request(
-                msg.request,
-                msg.respond_to,
-                client_local,
-            );
-            return changed | (deferred_changed && !read_only);
         }
         if self.foreground_client_id.is_some_and(|client_id| {
             self.clients
@@ -3443,20 +3391,20 @@ impl HeadlessServer {
         }
         let mut response = if matches!(
             &msg.request.method,
-            api::schema::Method::ServerReloadConfig(_)
+            api::types::Method::ServerReloadConfig(_)
         ) {
             let report = self.reload_server_config(true);
-            serde_json::to_string(&api::schema::SuccessResponse {
+            serde_json::to_string(&api::types::SuccessResponse {
                 id: msg.request.id.clone(),
-                result: api::schema::ResponseResult::ConfigReload {
+                result: api::types::ResponseResult::ConfigReload {
                     status: report.status,
                     diagnostics: report.diagnostics,
                 },
             })
             .unwrap_or_else(|err| {
-                serde_json::to_string(&api::schema::ErrorResponse {
+                serde_json::to_string(&api::types::ErrorResponse {
                     id: String::new(),
-                    error: api::schema::ErrorBody {
+                    error: api::types::ErrorBody {
                         code: "serialization_error".into(),
                         message: err.to_string(),
                     },
@@ -3468,9 +3416,9 @@ impl HeadlessServer {
                 .handle_api_request_after_internal_events_drained(msg.request)
         };
         if let Some(snapshot) = frozen_alt_screen_read {
-            if let Ok(mut success) = serde_json::from_str::<api::schema::SuccessResponse>(&response)
+            if let Ok(mut success) = serde_json::from_str::<api::types::SuccessResponse>(&response)
             {
-                if let api::schema::ResponseResult::PaneRead { read } = &mut success.result {
+                if let api::types::ResponseResult::PaneRead { read } = &mut success.result {
                     read.text = snapshot.text;
                     read.truncated = snapshot.truncated;
                     if let Ok(serialized) = serde_json::to_string(&success) {
@@ -3480,8 +3428,8 @@ impl HeadlessServer {
             }
         }
         if let Some(spec) = alt_screen_read_spec {
-            if let Ok(success) = serde_json::from_str::<api::schema::SuccessResponse>(&response) {
-                if let api::schema::ResponseResult::PaneRead { read } = success.result {
+            if let Ok(success) = serde_json::from_str::<api::types::SuccessResponse>(&response) {
+                if let api::types::ResponseResult::PaneRead { read } = success.result {
                     let pending = crate::server::alt_screen_read::PendingAltScreenRead::start(
                         spec.terminal_id,
                         success.id,
@@ -3598,7 +3546,7 @@ impl HeadlessServer {
                         let event_text = match kind {
                             crate::app::state::ToastKind::NeedsAttention => "needs attention",
                             crate::app::state::ToastKind::Finished => "finished",
-                            crate::app::state::ToastKind::UpdateInstalled => "updated",
+                            crate::app::state::ToastKind::Info => "updated",
                         };
                         let workspace_label = self.app.state.workspaces[*ws_idx].display_name_from(
                             &self.app.state.terminals,
@@ -3707,14 +3655,6 @@ impl HeadlessServer {
 
         if self.git_refresh_scheduled() {
             self.app.start_git_status_refresh_if_due(now);
-        }
-
-        if self
-            .app
-            .next_auto_update_check
-            .is_some_and(|deadline| now >= deadline)
-        {
-            self.app.run_auto_update_check();
         }
 
         if self

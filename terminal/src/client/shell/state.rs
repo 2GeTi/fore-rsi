@@ -156,8 +156,6 @@ pub(super) struct ShellHitMap {
     pub(super) navigator_rows: Vec<(Rect, ClientNavigatorTarget)>,
     pub(super) navigator_scrollbar: Rect,
     pub(super) navigator_scroll_metrics: Option<crate::pane::ScrollMetrics>,
-    pub(super) worktree_search: Rect,
-    pub(super) worktree_rows: Vec<(Rect, usize)>,
     pub(super) help_popup: Rect,
     pub(super) help_scrollbar: Rect,
     pub(super) help_scroll_metrics: Option<crate::pane::ScrollMetrics>,
@@ -165,12 +163,6 @@ pub(super) struct ShellHitMap {
     pub(super) settings_popup: Rect,
     pub(super) settings_tabs: Vec<(Rect, ClientSettingsSection)>,
     pub(super) settings_choices: Vec<(Rect, usize)>,
-    pub(super) product_announcement_scrollbar: Rect,
-    pub(super) product_announcement_scroll_metrics: Option<crate::pane::ScrollMetrics>,
-    pub(super) product_announcement_max_scroll: usize,
-    pub(super) release_notes_scrollbar: Rect,
-    pub(super) release_notes_scroll_metrics: Option<crate::pane::ScrollMetrics>,
-    pub(super) release_notes_max_scroll: usize,
 }
 
 #[derive(Clone)]
@@ -234,12 +226,6 @@ pub(super) enum ClientChromeDrag {
     NavigatorScrollbar {
         grab_row_offset: u16,
     },
-    ProductAnnouncementScrollbar {
-        grab_row_offset: u16,
-    },
-    ReleaseNotesScrollbar {
-        grab_row_offset: u16,
-    },
     Tab {
         tab_id: String,
         workspace_id: String,
@@ -277,7 +263,7 @@ pub(crate) enum ClientShellAction {
     Endpoint {
         endpoint_id: ClientEndpointId,
         boot_id: String,
-        request: Box<crate::api::schema::Request>,
+        request: Box<crate::api::types::Request>,
     },
     ClipboardWrite(Vec<u8>),
     OpenSafeWebUrl(String),
@@ -312,15 +298,10 @@ pub(super) enum ClientShellMode {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ClientShellOverlayKind {
     Onboarding,
-    ProductAnnouncement,
-    ReleaseNotes,
     Rename,
     ConfirmClose,
     Help,
     Navigator,
-    WorktreeCreate,
-    WorktreeOpen,
-    WorktreeRemove,
     ContextMenu,
     GlobalMenu,
     Settings,
@@ -387,7 +368,7 @@ pub(super) struct ClientNavigatorRow {
     pub(super) meta: String,
     pub(super) detail: String,
     pub(super) agent: Option<String>,
-    pub(super) status: Option<crate::api::schema::AgentStatus>,
+    pub(super) status: Option<crate::api::types::AgentStatus>,
     pub(super) stale: bool,
     pub(super) current: bool,
     pub(super) target: ClientNavigatorTarget,
@@ -454,105 +435,16 @@ pub(super) struct ClientSettingsOverlay {
     pub(super) selected: usize,
     pub(super) original_theme_name: String,
     pub(super) original_palette: Palette,
-    pub(super) integrations: Vec<crate::api::schema::IntegrationInfo>,
+    pub(super) integrations: Vec<crate::api::types::IntegrationInfo>,
     pub(super) integration_messages: Vec<String>,
     pub(super) loading_integrations: bool,
     pub(super) installing_integrations: bool,
-}
-
-#[derive(Debug)]
-pub(super) struct ClientWorktreeCreateOverlay {
-    pub(super) source_workspace_id: String,
-    pub(super) repo_name: String,
-    pub(super) branch: TextEditor,
-    pub(super) checkout_path: String,
-    pub(super) error: Option<String>,
-    pub(super) creating: bool,
-}
-
-#[derive(Debug, Clone)]
-pub(super) struct ClientWorktreeOpenEntry {
-    pub(super) path: String,
-    pub(super) branch: Option<String>,
-    pub(super) is_linked_worktree: bool,
-    pub(super) is_detached: bool,
-    pub(super) open_workspace_id: Option<String>,
-    pub(super) label: String,
-}
-
-impl ClientWorktreeOpenEntry {
-    pub(super) fn status_label(&self) -> &'static str {
-        if self.open_workspace_id.is_some() {
-            "open"
-        } else if self.branch.is_some() {
-            ""
-        } else if self.is_detached && self.is_linked_worktree {
-            "detached"
-        } else {
-            "root"
-        }
-    }
-
-    pub(super) fn matches_query(&self, query: &str) -> bool {
-        let query = query.trim().to_lowercase();
-        query.is_empty()
-            || format!(
-                "{} {} {} {}",
-                self.label,
-                self.branch.as_deref().unwrap_or_default(),
-                self.path,
-                self.status_label()
-            )
-            .to_lowercase()
-            .contains(&query)
-    }
-}
-
-#[derive(Debug)]
-pub(super) struct ClientWorktreeOpenOverlay {
-    pub(super) source_workspace_id: String,
-    pub(super) entries: Vec<ClientWorktreeOpenEntry>,
-    pub(super) selected: usize,
-    pub(super) query: TextEditor,
-    pub(super) search_focused: bool,
-    pub(super) error: Option<String>,
-    pub(super) opening: bool,
-}
-
-impl ClientWorktreeOpenOverlay {
-    pub(super) fn filtered_indices(&self) -> Vec<usize> {
-        self.entries
-            .iter()
-            .enumerate()
-            .filter_map(|(index, entry)| entry.matches_query(&self.query).then_some(index))
-            .collect()
-    }
-
-    pub(super) fn selected_entry_index(&self) -> Option<usize> {
-        let filtered = self.filtered_indices();
-        filtered
-            .contains(&self.selected)
-            .then_some(self.selected)
-            .or_else(|| filtered.first().copied())
-    }
-}
-
-#[derive(Debug)]
-pub(super) struct ClientWorktreeRemoveOverlay {
-    pub(super) workspace_id: String,
-    pub(super) path: String,
-    pub(super) error: Option<String>,
-    pub(super) removing: bool,
-    pub(super) force_confirmation: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ClientContextMenuAction {
     Rename,
     Close,
-    NewWorktree,
-    OpenWorktree,
-    RemoveWorktree,
     ToggleGroup,
     NewTab,
     RenamePane,
@@ -569,8 +461,6 @@ pub(super) enum ClientContextMenuAction {
 pub(super) enum ClientContextMenuTarget {
     Workspace {
         workspace_id: String,
-        is_git: bool,
-        is_linked_worktree: bool,
         has_worktree_children: bool,
         close_group: bool,
         collapsed: bool,
@@ -622,15 +512,10 @@ pub(super) struct ClientConfirmCloseOverlay {
 #[derive(Debug)]
 pub(super) enum ClientShellOverlay {
     Onboarding,
-    ProductAnnouncement(crate::app::state::ProductAnnouncementState),
-    ReleaseNotes(crate::app::state::ReleaseNotesState),
     Rename(ClientRenameOverlay),
     ConfirmClose(ClientConfirmCloseOverlay),
     Help(ClientHelpOverlay),
     Navigator(ClientNavigatorOverlay),
-    WorktreeCreate(ClientWorktreeCreateOverlay),
-    WorktreeOpen(ClientWorktreeOpenOverlay),
-    WorktreeRemove(ClientWorktreeRemoveOverlay),
     ContextMenu(ClientContextMenuOverlay),
     GlobalMenu(ClientGlobalMenuOverlay),
     Settings(ClientSettingsOverlay),
@@ -640,15 +525,10 @@ impl ClientShellOverlay {
     pub(super) fn kind(&self) -> ClientShellOverlayKind {
         match self {
             Self::Onboarding => ClientShellOverlayKind::Onboarding,
-            Self::ProductAnnouncement(_) => ClientShellOverlayKind::ProductAnnouncement,
-            Self::ReleaseNotes(_) => ClientShellOverlayKind::ReleaseNotes,
             Self::Rename(_) => ClientShellOverlayKind::Rename,
             Self::ConfirmClose(_) => ClientShellOverlayKind::ConfirmClose,
             Self::Help(_) => ClientShellOverlayKind::Help,
             Self::Navigator(_) => ClientShellOverlayKind::Navigator,
-            Self::WorktreeCreate(_) => ClientShellOverlayKind::WorktreeCreate,
-            Self::WorktreeOpen(_) => ClientShellOverlayKind::WorktreeOpen,
-            Self::WorktreeRemove(_) => ClientShellOverlayKind::WorktreeRemove,
             Self::ContextMenu(_) => ClientShellOverlayKind::ContextMenu,
             Self::GlobalMenu(_) => ClientShellOverlayKind::GlobalMenu,
             Self::Settings(_) => ClientShellOverlayKind::Settings,
@@ -659,29 +539,10 @@ impl ClientShellOverlay {
 #[derive(Debug)]
 pub(super) enum PendingEndpointKind {
     Generic,
-    ProductAnnouncementDismiss {
-        version: String,
-        id: String,
-    },
-    ReleaseNotesDismiss,
     PopupCommand,
     ReloadConfig,
     IntegrationList,
     IntegrationInstall,
-    PrepareWorktreeCreate {
-        workspace_id: String,
-    },
-    PrepareWorktreeOpen {
-        workspace_id: String,
-    },
-    PrepareWorktreeRemove {
-        workspace_id: String,
-    },
-    WorktreeCreate,
-    WorktreeOpen,
-    WorktreeRemove {
-        forced: bool,
-    },
     SelectionCopy,
     PaneScroll {
         pane_id: String,
@@ -702,14 +563,14 @@ pub(super) enum PendingEndpointKind {
     },
     CopyMotion {
         pane_id: String,
-        origin: crate::api::schema::PaneTextPoint,
+        origin: crate::api::types::PaneTextPoint,
         session_generation: u64,
     },
     CopySearch {
         pane_id: String,
-        origin: crate::api::schema::PaneTextPoint,
+        origin: crate::api::types::PaneTextPoint,
         query: String,
-        direction: crate::api::schema::PaneCopySearchDirection,
+        direction: crate::api::types::PaneCopySearchDirection,
         repeat: bool,
         generation: u64,
         session_generation: u64,
@@ -843,7 +704,7 @@ pub(super) struct ClientSelectionAutoscroll {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ClientCopySelection {
     Character {
-        anchor: crate::api::schema::PaneTextPoint,
+        anchor: crate::api::types::PaneTextPoint,
     },
     Linewise {
         anchor_row: u32,
@@ -852,23 +713,23 @@ pub(super) enum ClientCopySelection {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct ClientCopySearchPrompt {
-    pub(super) direction: crate::api::schema::PaneCopySearchDirection,
+    pub(super) direction: crate::api::types::PaneCopySearchDirection,
     pub(super) query: TextEditor,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum ClientCopyOperation {
-    Motion(crate::api::schema::PaneCopyMotion),
+    Motion(crate::api::types::PaneCopyMotion),
     Search {
         query: String,
-        direction: crate::api::schema::PaneCopySearchDirection,
+        direction: crate::api::types::PaneCopySearchDirection,
         repeat: bool,
     },
 }
 
 pub(super) struct ClientCopySearchResult {
     pub(super) content_revision: u64,
-    pub(super) matches: Vec<crate::api::schema::PaneTextRange>,
+    pub(super) matches: Vec<crate::api::types::PaneTextRange>,
     pub(super) total: u64,
     pub(super) current: Option<usize>,
     pub(super) current_global: Option<u64>,
@@ -880,15 +741,15 @@ pub(super) struct ClientCopyModeState {
     pub(super) content_revision: u64,
     pub(super) geometry: (u16, u16),
     pub(super) alternate_screen_active: bool,
-    pub(super) cursor: crate::api::schema::PaneTextPoint,
+    pub(super) cursor: crate::api::types::PaneTextPoint,
     pub(super) offset_from_bottom: usize,
     pub(super) max_offset_from_bottom: usize,
     pub(super) entry_offset_from_bottom: usize,
     pub(super) selection: Option<ClientCopySelection>,
     pub(super) search_prompt: Option<ClientCopySearchPrompt>,
     pub(super) search_query: String,
-    pub(super) search_direction: Option<crate::api::schema::PaneCopySearchDirection>,
-    pub(super) search_matches: Vec<crate::api::schema::PaneTextRange>,
+    pub(super) search_direction: Option<crate::api::types::PaneCopySearchDirection>,
+    pub(super) search_matches: Vec<crate::api::types::PaneTextRange>,
     pub(super) search_total: u64,
     pub(super) search_current: Option<usize>,
     pub(super) search_current_global: Option<u64>,
@@ -1002,32 +863,7 @@ pub(crate) struct ClientShellState {
     pub(super) endpoint_error_deadline: Option<std::time::Instant>,
     pub(super) fore_rsi_stop_armed_until: Option<std::time::Instant>,
     pub(super) fore_rsi_language_is_zh: bool,
-    pub(super) dismissed_product_announcement: Option<(String, String)>,
     pub(super) saw_fore_rsi_agents: bool,
-}
-
-pub(super) fn product_announcement_state(
-    announcement: &crate::protocol::ClientShellProductAnnouncement,
-) -> crate::app::state::ProductAnnouncementState {
-    crate::app::state::ProductAnnouncementState {
-        version: announcement.version.clone(),
-        id: announcement.id.clone(),
-        title: announcement.title.clone(),
-        body: announcement.body.clone(),
-        scroll: 0,
-        preview: announcement.preview,
-    }
-}
-
-pub(super) fn release_notes_state(
-    notes: &crate::protocol::ClientShellReleaseNotes,
-) -> crate::app::state::ReleaseNotesState {
-    crate::app::state::ReleaseNotesState {
-        version: notes.version.clone(),
-        body: notes.body.clone(),
-        scroll: 0,
-        preview: notes.preview,
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -1177,7 +1013,6 @@ impl ClientShellState {
             endpoint_error_deadline: None,
             fore_rsi_stop_armed_until: None,
             fore_rsi_language_is_zh,
-            dismissed_product_announcement: None,
             saw_fore_rsi_agents: false,
         }
     }
@@ -1388,7 +1223,6 @@ impl ClientShellState {
         self.copy_feedback = None;
         self.copy_feedback_deadline = None;
         self.host_mouse_pixels = None;
-        self.dismissed_product_announcement = None;
     }
 
     pub(super) fn apply_active_snapshot(
@@ -1626,61 +1460,6 @@ impl ClientShellState {
         self.pane_scroll_targets
             .retain(|pane_id, _| pane_exists(pane_id));
 
-        if !self.config.startup_onboarding {
-            match snapshot.product_announcement.as_ref() {
-                Some(announcement) => {
-                    let key = (announcement.version.clone(), announcement.id.clone());
-                    let already_open = matches!(
-                        self.overlay.as_ref(),
-                        Some(ClientShellOverlay::ProductAnnouncement(current))
-                            if current.version == announcement.version && current.id == announcement.id
-                    );
-                    let may_open = self.overlay.is_none()
-                        || matches!(
-                            self.overlay.as_ref(),
-                            Some(ClientShellOverlay::ProductAnnouncement(_))
-                        );
-                    if self.dismissed_product_announcement.as_ref() != Some(&key)
-                        && may_open
-                        && !already_open
-                    {
-                        self.overlay = Some(ClientShellOverlay::ProductAnnouncement(
-                            product_announcement_state(announcement),
-                        ));
-                    }
-                }
-                None if matches!(
-                    self.overlay.as_ref(),
-                    Some(ClientShellOverlay::ProductAnnouncement(_))
-                ) =>
-                {
-                    self.overlay = None;
-                    self.chrome_drag = None;
-                    self.dismissed_product_announcement = None;
-                }
-                None => {
-                    self.dismissed_product_announcement = None;
-                }
-            }
-        }
-        if let Some(ClientShellOverlay::ReleaseNotes(current)) = self.overlay.as_ref() {
-            match snapshot.release_notes.as_ref() {
-                Some(notes)
-                    if current.version != notes.version
-                        || current.body != notes.body
-                        || current.preview != notes.preview =>
-                {
-                    self.overlay =
-                        Some(ClientShellOverlay::ReleaseNotes(release_notes_state(notes)));
-                    self.chrome_drag = None;
-                }
-                None => {
-                    self.overlay = None;
-                    self.chrome_drag = None;
-                }
-                Some(_) => {}
-            }
-        }
         self.saw_fore_rsi_agents |= render::sidebar_fore_rsi::has_workflow_agent_panes(&snapshot);
         self.snapshot = Some(snapshot);
         self.reconcile_pending_workspace_highlight();
@@ -1775,10 +1554,7 @@ impl ClientShellState {
             }
             self.mode = ClientShellMode::Terminal;
             self.navigate_workspace_id = None;
-            if !matches!(
-                self.overlay.as_ref(),
-                Some(ClientShellOverlay::Onboarding | ClientShellOverlay::ProductAnnouncement(_))
-            ) {
+            if !matches!(self.overlay.as_ref(), Some(ClientShellOverlay::Onboarding)) {
                 self.overlay = self
                     .config
                     .startup_onboarding

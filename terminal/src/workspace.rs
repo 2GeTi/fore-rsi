@@ -19,11 +19,13 @@ mod aggregate;
 mod git;
 mod tab;
 
+#[cfg(test)]
+use self::git::git_branch;
 pub(crate) use self::{git::git_status_snapshot_for_cwd_with_demand, tab::MovedPane};
 pub use self::{
     git::{
-        derive_label_from_cwd, fallback_label_from_cwd, git_branch, git_space_metadata,
-        git_status_cache_key, GitSpaceMetadata, GitStatusCacheEntry, GitStatusRefreshDemand,
+        derive_label_from_cwd, fallback_label_from_cwd, git_space_metadata, git_status_cache_key,
+        GitSpaceMetadata, GitStatusCacheEntry, GitStatusRefreshDemand,
     },
     tab::{NewPane, Tab},
 };
@@ -1065,10 +1067,6 @@ impl Workspace {
 
     pub fn git_ahead_behind(&self) -> Option<(usize, usize)> {
         self.cached_git_ahead_behind
-    }
-
-    pub fn git_space(&self) -> Option<&GitSpaceMetadata> {
-        self.cached_git_space.as_ref()
     }
 
     pub fn worktree_space(&self) -> Option<&WorktreeSpaceMembership> {

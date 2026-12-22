@@ -75,12 +75,12 @@ fn extract_version_triple_orders_versions() {
 
 #[test]
 fn agent_version_requirement_only_set_for_kimi() {
-    let requirement = agent_version_requirement(crate::api::schema::IntegrationTarget::Kimi)
+    let requirement = agent_version_requirement(crate::api::types::IntegrationTarget::Kimi)
         .expect("kimi must have a version requirement");
     assert_eq!(requirement.binary, "kimi");
     assert_eq!(requirement.min_version, KIMI_MIN_VERSION);
-    assert!(agent_version_requirement(crate::api::schema::IntegrationTarget::Claude).is_none());
-    assert!(agent_version_requirement(crate::api::schema::IntegrationTarget::Codex).is_none());
+    assert!(agent_version_requirement(crate::api::types::IntegrationTarget::Claude).is_none());
+    assert!(agent_version_requirement(crate::api::types::IntegrationTarget::Codex).is_none());
 }
 
 #[test]
@@ -252,7 +252,7 @@ fn windows_devin_dir_uses_appdata_without_xdg_override() {
 #[cfg(windows)]
 #[test]
 fn windows_supports_portable_integrations() {
-    use crate::api::schema::IntegrationTarget;
+    use crate::api::types::IntegrationTarget;
 
     assert!(integration_target_supported(IntegrationTarget::Hermes));
     assert!(integration_target_supported(IntegrationTarget::Cursor));
@@ -276,7 +276,7 @@ fn windows_supports_portable_integrations() {
 #[cfg(windows)]
 #[test]
 fn windows_availability_includes_native_integrations() {
-    use crate::api::schema::IntegrationTarget;
+    use crate::api::types::IntegrationTarget;
 
     let _lock = integration_env_lock();
     let base = unique_base();
@@ -380,7 +380,7 @@ fn qodercli_availability_checks_windows_aliases() {
     fs::write(bin.join("qoder.cmd"), "@echo off\r\n").unwrap();
 
     assert!(integration_target_available(
-        crate::api::schema::IntegrationTarget::Qodercli
+        crate::api::types::IntegrationTarget::Qodercli
     ));
 
     if let Some(path) = original_path {
@@ -411,7 +411,7 @@ fn hermes_layout_makes_target_available() {
 
     assert!(hermes_install_layout_available());
     assert!(integration_target_available(
-        crate::api::schema::IntegrationTarget::Hermes
+        crate::api::types::IntegrationTarget::Hermes
     ));
 
     if let Some(hermes_home) = original_hermes_home {
@@ -455,7 +455,7 @@ fn codex_availability_finds_standalone_binary_under_codex_home() {
     std::env::set_var("PATH", "");
 
     assert!(integration_target_available(
-        crate::api::schema::IntegrationTarget::Codex
+        crate::api::types::IntegrationTarget::Codex
     ));
 
     if let Some(home) = original_home {
@@ -490,9 +490,7 @@ fn integration_recommendations_mark_standalone_codex_available() {
 
     let codex = integration_recommendations()
         .into_iter()
-        .find(|recommendation| {
-            recommendation.target == crate::api::schema::IntegrationTarget::Codex
-        })
+        .find(|recommendation| recommendation.target == crate::api::types::IntegrationTarget::Codex)
         .expect("codex recommendation should be present");
 
     assert!(codex.available);
@@ -515,7 +513,7 @@ fn integration_recommendations_mark_standalone_codex_available() {
 #[test]
 fn integration_recommendation_installs_available_or_outdated_targets() {
     let mut recommendation = IntegrationRecommendation {
-        target: crate::api::schema::IntegrationTarget::Claude,
+        target: crate::api::types::IntegrationTarget::Claude,
         label: "claude",
         command: "claude",
         available: false,
@@ -842,10 +840,7 @@ fn outdated_integrations_treat_missing_version_marker_as_legacy() {
     let outdated = outdated_installed_integrations();
 
     assert_eq!(outdated.len(), 1);
-    assert_eq!(
-        outdated[0].target,
-        crate::api::schema::IntegrationTarget::Pi
-    );
+    assert_eq!(outdated[0].target, crate::api::types::IntegrationTarget::Pi);
     assert_eq!(outdated[0].path, extension_path);
     assert_eq!(outdated[0].installed_version, None);
     assert_eq!(outdated[0].expected_version, PI_INTEGRATION_VERSION);
@@ -872,10 +867,7 @@ fn outdated_integrations_detect_previous_pi_version() {
     let outdated = outdated_installed_integrations();
 
     assert_eq!(outdated.len(), 1);
-    assert_eq!(
-        outdated[0].target,
-        crate::api::schema::IntegrationTarget::Pi
-    );
+    assert_eq!(outdated[0].target, crate::api::types::IntegrationTarget::Pi);
     assert_eq!(outdated[0].path, extension_path);
     assert_eq!(outdated[0].installed_version, Some(4));
     assert_eq!(outdated[0].expected_version, PI_INTEGRATION_VERSION);
@@ -904,7 +896,7 @@ fn outdated_integrations_detect_previous_omp_version() {
     assert_eq!(outdated.len(), 1);
     assert_eq!(
         outdated[0].target,
-        crate::api::schema::IntegrationTarget::Omp
+        crate::api::types::IntegrationTarget::Omp
     );
     assert_eq!(outdated[0].path, extension_path);
     assert_eq!(outdated[0].installed_version, Some(4));
@@ -1146,7 +1138,7 @@ fn claude_v9_integration_status_is_outdated_until_reinstalled() {
     let statuses = installed_integration_statuses();
     let claude = statuses
         .iter()
-        .find(|status| status.target == crate::api::schema::IntegrationTarget::Claude)
+        .find(|status| status.target == crate::api::types::IntegrationTarget::Claude)
         .unwrap();
 
     assert_eq!(claude.path, hook_path);
@@ -1156,7 +1148,7 @@ fn claude_v9_integration_status_is_outdated_until_reinstalled() {
 
     install_claude().unwrap();
     let status = integration_status_at(
-        crate::api::schema::IntegrationTarget::Claude,
+        crate::api::types::IntegrationTarget::Claude,
         hook_path,
         CLAUDE_INTEGRATION_VERSION,
     );
@@ -1185,7 +1177,7 @@ fn claude_v2_integration_status_is_outdated() {
     let statuses = installed_integration_statuses();
     let claude = statuses
         .iter()
-        .find(|status| status.target == crate::api::schema::IntegrationTarget::Claude)
+        .find(|status| status.target == crate::api::types::IntegrationTarget::Claude)
         .unwrap();
 
     assert_eq!(claude.path, hook_path);
@@ -1444,7 +1436,7 @@ fn codex_v2_integration_status_is_outdated() {
     let statuses = installed_integration_statuses();
     let codex = statuses
         .iter()
-        .find(|status| status.target == crate::api::schema::IntegrationTarget::Codex)
+        .find(|status| status.target == crate::api::types::IntegrationTarget::Codex)
         .unwrap();
 
     assert_eq!(codex.path, hook_path);
@@ -1926,7 +1918,7 @@ fn copilot_v1_integration_status_is_outdated() {
     let statuses = installed_integration_statuses();
     let copilot = statuses
         .iter()
-        .find(|status| status.target == crate::api::schema::IntegrationTarget::Copilot)
+        .find(|status| status.target == crate::api::types::IntegrationTarget::Copilot)
         .unwrap();
 
     assert_eq!(copilot.path, hook_path);
@@ -2385,7 +2377,7 @@ fn droid_v1_integration_status_is_outdated() {
     let statuses = installed_integration_statuses();
     let droid = statuses
         .iter()
-        .find(|status| status.target == crate::api::schema::IntegrationTarget::Droid)
+        .find(|status| status.target == crate::api::types::IntegrationTarget::Droid)
         .unwrap();
 
     assert_eq!(droid.path, hook_path);
@@ -2580,11 +2572,11 @@ fn install_opencode_and_kilo_use_xdg_config_home() {
     let statuses = installed_integration_statuses();
     for (target, path) in [
         (
-            crate::api::schema::IntegrationTarget::Opencode,
+            crate::api::types::IntegrationTarget::Opencode,
             &opencode.plugin_path,
         ),
         (
-            crate::api::schema::IntegrationTarget::Kilo,
+            crate::api::types::IntegrationTarget::Kilo,
             &kilo.plugin_path,
         ),
     ] {
@@ -2675,7 +2667,7 @@ fn opencode_reuses_json_registration_in_symlinked_config_directory() {
         assert_eq!(fs::read_to_string(&json_path).unwrap(), original);
         assert_eq!(
             integration_status_at(
-                crate::api::schema::IntegrationTarget::Opencode,
+                crate::api::types::IntegrationTarget::Opencode,
                 installed.plugin_path,
                 OPENCODE_INTEGRATION_VERSION,
             )
@@ -2755,7 +2747,7 @@ fn opencode_v2_install_status_and_uninstall_preserve_cli_preferences() {
     assert_eq!(installed.cli_config_path, Some(cli.clone()));
     let status = || {
         integration_status_at(
-            crate::api::schema::IntegrationTarget::Opencode,
+            crate::api::types::IntegrationTarget::Opencode,
             installed.plugin_path.clone(),
             OPENCODE_INTEGRATION_VERSION,
         )
@@ -2798,7 +2790,7 @@ fn opencode_hard_link_rejection_precedes_install_and_uninstall_asset_changes() {
     fs::write(&config, original).unwrap();
     let alias = base.join("linked-config");
     fs::hard_link(&config, &alias).unwrap();
-    let target = crate::api::schema::IntegrationTarget::Opencode;
+    let target = crate::api::types::IntegrationTarget::Opencode;
     for error in [
         install_target(target).unwrap_err(),
         uninstall_target(target).unwrap_err(),
@@ -2866,7 +2858,7 @@ fn opencode_recovery_copy_blocks_retry_before_parsing_or_asset_changes() {
     let backup = dir.join("cli.json.herdr-backup");
     let original = r#"{"plugins":["./herdr-opencode"],"theme":"system"}"#;
     fs::write(&backup, original).unwrap();
-    let target = crate::api::schema::IntegrationTarget::Opencode;
+    let target = crate::api::types::IntegrationTarget::Opencode;
     for contents in [Some("{"), Some(original), None] {
         if let Some(contents) = contents {
             fs::write(&config, contents).unwrap();
@@ -2932,7 +2924,7 @@ fn opencode_status_requires_the_tui_plugin_and_config_entry() {
     let installed = install_opencode().unwrap();
     let status = || {
         integration_status_at(
-            crate::api::schema::IntegrationTarget::Opencode,
+            crate::api::types::IntegrationTarget::Opencode,
             installed.plugin_path.clone(),
             OPENCODE_INTEGRATION_VERSION,
         )
@@ -4543,7 +4535,7 @@ fn cursor_v1_integration_status_is_outdated() {
     let statuses = installed_integration_statuses();
     let cursor = statuses
         .iter()
-        .find(|status| status.target == crate::api::schema::IntegrationTarget::Cursor)
+        .find(|status| status.target == crate::api::types::IntegrationTarget::Cursor)
         .expect("cursor integration status");
     assert_eq!(cursor.installed_version, Some(1));
     assert_eq!(cursor.expected_version, CURSOR_INTEGRATION_VERSION);
@@ -5056,7 +5048,7 @@ fn antigravity_cli_v3_install_is_outdated_until_reinstalled() {
     let status = || {
         installed_integration_statuses()
             .into_iter()
-            .find(|status| status.target == crate::api::schema::IntegrationTarget::AntigravityCli)
+            .find(|status| status.target == crate::api::types::IntegrationTarget::AntigravityCli)
             .expect("antigravity cli integration status")
     };
     let outdated = status();
@@ -5154,7 +5146,7 @@ fn grok_v1_integration_status_is_outdated() {
 
     let grok = installed_integration_statuses()
         .into_iter()
-        .find(|status| status.target == crate::api::schema::IntegrationTarget::Grok)
+        .find(|status| status.target == crate::api::types::IntegrationTarget::Grok)
         .expect("grok integration status");
     assert_eq!(grok.installed_version, Some(1));
     assert_eq!(grok.expected_version, GROK_INTEGRATION_VERSION);
@@ -5177,7 +5169,7 @@ fn grok_v2_integration_status_is_current() {
     let statuses = installed_integration_statuses();
     let grok = statuses
         .iter()
-        .find(|status| status.target == crate::api::schema::IntegrationTarget::Grok)
+        .find(|status| status.target == crate::api::types::IntegrationTarget::Grok)
         .expect("grok integration status");
     assert_eq!(grok.state, IntegrationStatusKind::Current);
     assert_eq!(grok.installed_version, Some(GROK_INTEGRATION_VERSION));
@@ -5199,7 +5191,7 @@ fn grok_status_reports_outdated_when_hook_config_missing_or_broken() {
     let grok_state = || {
         installed_integration_statuses()
             .into_iter()
-            .find(|status| status.target == crate::api::schema::IntegrationTarget::Grok)
+            .find(|status| status.target == crate::api::types::IntegrationTarget::Grok)
             .expect("grok integration status")
             .state
     };

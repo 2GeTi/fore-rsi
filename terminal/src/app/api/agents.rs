@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 
-use crate::api::schema::{
+use crate::api::types::{
     AgentPromptParams, AgentRenameParams, AgentSendKeysParams, AgentStartParams, AgentTarget,
     PaneReadResult, ResponseResult,
 };
@@ -81,10 +81,10 @@ impl App {
 
     pub(crate) fn handle_deferred_agent_api_request(
         &mut self,
-        request: crate::api::schema::Request,
+        request: crate::api::types::Request,
         respond_to: std::sync::mpsc::Sender<String>,
     ) -> bool {
-        let crate::api::schema::Method::AgentPrompt(params) = request.method else {
+        let crate::api::types::Method::AgentPrompt(params) = request.method else {
             return false;
         };
         let validated = match self.validate_agent_prompt(request.id, &params) {
@@ -98,7 +98,7 @@ impl App {
         // fails the request while nothing has been sent yet.
         let (handoff_tx, handoff_rx) = std::sync::mpsc::channel::<(
             String,
-            crate::api::schema::AgentInfo,
+            crate::api::types::AgentInfo,
             std::sync::mpsc::Receiver<std::io::Result<()>>,
         )>();
         let waiter_respond_to = respond_to.clone();
@@ -200,7 +200,7 @@ impl App {
         if params.require_idle
             && !matches!(
                 agent.agent_status,
-                crate::api::schema::AgentStatus::Idle | crate::api::schema::AgentStatus::Done
+                crate::api::types::AgentStatus::Idle | crate::api::types::AgentStatus::Done
             )
         {
             return Err(encode_error(
@@ -225,7 +225,7 @@ impl App {
     ) -> Result<
         (
             String,
-            crate::api::schema::AgentInfo,
+            crate::api::types::AgentInfo,
             std::sync::mpsc::Receiver<std::io::Result<()>>,
         ),
         String,
@@ -283,7 +283,7 @@ impl App {
     pub(super) fn handle_agent_read(
         &mut self,
         id: String,
-        params: crate::api::schema::AgentReadParams,
+        params: crate::api::types::AgentReadParams,
     ) -> String {
         let resolved = match self.resolve_agent_target(&params.target) {
             Ok(resolved) => resolved,
@@ -443,7 +443,7 @@ struct ValidatedAgentPrompt {
     ws_idx: usize,
     pane_id: crate::layout::PaneId,
     expected_agent: crate::detect::Agent,
-    agent: crate::api::schema::AgentInfo,
+    agent: crate::api::types::AgentInfo,
 }
 
 fn agent_not_ready(id: String, target: &str) -> String {
@@ -466,7 +466,7 @@ fn agent_not_found(id: String, target: &str) -> String {
 mod tests {
     use super::*;
     use crate::{
-        api::schema::{AgentStatus, SuccessResponse},
+        api::types::{AgentStatus, SuccessResponse},
         app::Mode,
         config::Config,
         detect::{Agent, AgentState},
@@ -497,9 +497,9 @@ mod tests {
     ) -> std::sync::mpsc::Receiver<String> {
         let (respond_to, response_rx) = std::sync::mpsc::channel();
         assert!(app.handle_deferred_agent_api_request(
-            crate::api::schema::Request {
+            crate::api::types::Request {
                 id: id.into(),
-                method: crate::api::schema::Method::AgentPrompt(params),
+                method: crate::api::types::Method::AgentPrompt(params),
             },
             respond_to,
         ));
@@ -683,7 +683,7 @@ mod tests {
                 wait: None,
             },
         );
-        let error: crate::api::schema::ErrorResponse = serde_json::from_str(&rejected).unwrap();
+        let error: crate::api::types::ErrorResponse = serde_json::from_str(&rejected).unwrap();
         assert_eq!(error.error.code, "agent_not_found");
         assert!(rx.try_recv().is_err());
     }
@@ -713,7 +713,7 @@ mod tests {
             },
         );
 
-        let error: crate::api::schema::ErrorResponse = serde_json::from_str(&response).unwrap();
+        let error: crate::api::types::ErrorResponse = serde_json::from_str(&response).unwrap();
         assert_eq!(error.error.code, "agent_prompt_failed");
         std::thread::sleep(AGENT_PROMPT_SUBMIT_DELAY * 2);
         assert!(rx.try_recv().is_err(), "a failed prompt must not be sent");
@@ -748,7 +748,7 @@ mod tests {
                 },
             );
 
-            let error: crate::api::schema::ErrorResponse = serde_json::from_str(&response).unwrap();
+            let error: crate::api::types::ErrorResponse = serde_json::from_str(&response).unwrap();
             assert_eq!(error.error.code, code);
             assert!(
                 crate::thread_spawn::spawn_named("probe", || {}).is_err(),
@@ -782,7 +782,7 @@ mod tests {
             },
         );
 
-        let error: crate::api::schema::ErrorResponse = serde_json::from_str(&response).unwrap();
+        let error: crate::api::types::ErrorResponse = serde_json::from_str(&response).unwrap();
         assert_eq!(error.error.code, "agent_blocked");
         assert!(
             tokio::time::timeout(
@@ -819,7 +819,7 @@ mod tests {
             },
         );
 
-        let error: crate::api::schema::ErrorResponse = serde_json::from_str(&response).unwrap();
+        let error: crate::api::types::ErrorResponse = serde_json::from_str(&response).unwrap();
         assert_eq!(error.error.code, "agent_busy");
         assert!(rx.try_recv().is_err());
     }
@@ -884,7 +884,7 @@ mod tests {
                 keys: vec!["enter".into(), "not-a-key".into()],
             },
         );
-        let error: crate::api::schema::ErrorResponse = serde_json::from_str(&rejected).unwrap();
+        let error: crate::api::types::ErrorResponse = serde_json::from_str(&rejected).unwrap();
         assert_eq!(error.error.code, "invalid_key");
         assert!(rx.try_recv().is_err());
 
@@ -931,7 +931,7 @@ mod tests {
                 wait: None,
             },
         );
-        let error: crate::api::schema::ErrorResponse = serde_json::from_str(&response).unwrap();
+        let error: crate::api::types::ErrorResponse = serde_json::from_str(&response).unwrap();
         assert_eq!(error.error.code, "agent_not_ready");
         assert!(rx.try_recv().is_err());
     }

@@ -1,10 +1,10 @@
 use clap::{ArgGroup, ArgMatches, Command};
 
-use crate::api::schema::agents::{
+use crate::api::types::agents::{
     AgentPromptProjection, AgentPromptWaitProjection, AgentReadProjection, AgentRenameProjection,
     AgentSendKeysProjection, AgentStartProjection, AgentWaitProjection,
 };
-use crate::api::schema::{
+use crate::api::types::{
     AgentPromptParams, AgentReadParams, AgentRenameParams, AgentSendKeysParams, AgentStartParams,
     AgentStatus, AgentTarget, AgentWaitParams, ReadFormat, ReadSource, READ_FORMATS, READ_SOURCES,
 };
@@ -195,9 +195,9 @@ pub(crate) fn clear_name() -> Input<Option<String>> {
     })
 }
 
-pub(crate) fn wait_presence() -> Input<Option<crate::api::schema::AgentPromptWaitOptions>> {
+pub(crate) fn wait_presence() -> Input<Option<crate::api::types::AgentPromptWaitOptions>> {
     Input::flag("wait", |slot, _| {
-        *slot = Some(crate::api::schema::AgentPromptWaitOptions {
+        *slot = Some(crate::api::types::AgentPromptWaitOptions {
             until: Vec::new(),
             timeout_ms: None,
             submission_deadline: None,
@@ -334,12 +334,4 @@ pub(crate) fn from_matches(matches: &ArgMatches) -> Result<Operation, ParseError
         "explain" => Operation::Explain(ExplainProjection::from_matches(matches)?),
         _ => return Err(ParseError::Usage(format!("unknown agent command: {name}"))),
     })
-}
-
-#[cfg(test)]
-mod choice_tests {
-    #[test]
-    fn agent_statuses_cover_every_api_value() {
-        crate::cli::projection::assert_choices_cover_api_enum(super::STATUSES);
-    }
 }

@@ -1,4 +1,4 @@
-use crate::api::schema::{
+use crate::api::types::{
     IntegrationInfo, IntegrationInstallResult, IntegrationState, IntegrationUninstallResult,
     ResponseResult,
 };
@@ -32,7 +32,7 @@ impl App {
     pub(super) fn handle_integration_install(
         &mut self,
         id: String,
-        params: crate::api::schema::IntegrationInstallParams,
+        params: crate::api::types::IntegrationInstallParams,
     ) -> String {
         let target = params.target;
         let messages = match crate::integration::install_target(target) {
@@ -53,7 +53,7 @@ impl App {
     pub(super) fn handle_integration_uninstall(
         &mut self,
         id: String,
-        params: crate::api::schema::IntegrationUninstallParams,
+        params: crate::api::types::IntegrationUninstallParams,
     ) -> String {
         let target = params.target;
         let messages = match crate::integration::uninstall_target(target) {

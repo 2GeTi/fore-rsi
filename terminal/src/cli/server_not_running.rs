@@ -1,7 +1,7 @@
 use std::fmt;
 use std::path::Path;
 
-use crate::api::schema::{ErrorBody, ErrorResponse};
+use crate::api::types::{ErrorBody, ErrorResponse};
 
 /// Marker error signalling a dead API socket. Carries the `ErrorResponse` that
 /// should be printed at the edge that finally surfaces the error, so callers

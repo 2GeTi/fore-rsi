@@ -1,4 +1,4 @@
-use crate::api::schema::IntegrationTarget;
+use crate::api::types::IntegrationTarget;
 
 pub(super) fn run_integration_command(args: &[String]) -> std::io::Result<i32> {
     let Some(subcommand) = args.first().map(|arg| arg.as_str()) else {

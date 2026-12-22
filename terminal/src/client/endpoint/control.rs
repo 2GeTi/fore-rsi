@@ -3,7 +3,7 @@ use super::ClientEndpointId;
 pub(crate) struct DecodedAgentViewProjection {
     pub(crate) boot_id: String,
     pub(crate) revision: u64,
-    pub(crate) view: Result<Option<crate::api::schema::AgentViewSetParams>, ()>,
+    pub(crate) view: Result<Option<crate::api::types::AgentViewSetParams>, ()>,
 }
 
 pub(crate) enum EndpointControlMessage {
@@ -109,7 +109,7 @@ mod tests {
 
     #[test]
     fn agent_view_projection_decodes_and_validates_the_view() {
-        let view = crate::api::schema::AgentViewSetParams {
+        let view = crate::api::types::AgentViewSetParams {
             source: "example.views".into(),
             label: Some("focus".into()),
             filter: None,

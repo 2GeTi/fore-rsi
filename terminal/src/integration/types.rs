@@ -150,7 +150,7 @@ pub(crate) struct LettaUninstallResult {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct IntegrationStatus {
-    pub target: crate::api::schema::IntegrationTarget,
+    pub target: crate::api::types::IntegrationTarget,
     pub path: PathBuf,
     pub state: IntegrationStatusKind,
     pub installed_version: Option<u32>,
@@ -177,7 +177,7 @@ pub(crate) struct ExperimentalIntegrationStatus {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct IntegrationRecommendation {
-    pub target: crate::api::schema::IntegrationTarget,
+    pub target: crate::api::types::IntegrationTarget,
     pub label: &'static str,
     pub command: &'static str,
     pub available: bool,

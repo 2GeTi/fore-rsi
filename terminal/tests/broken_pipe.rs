@@ -35,7 +35,7 @@ fn assert_quiet_sigpipe(output: Output) {
 
 #[test]
 fn cli_exits_via_sigpipe_without_panicking_when_stdout_closes() {
-    assert_quiet_sigpipe(run_with_closed_stdout(&["api", "schema", "--json"]));
+    assert_quiet_sigpipe(run_with_closed_stdout(&["--default-config"]));
 }
 
 #[test]

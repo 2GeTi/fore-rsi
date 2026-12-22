@@ -734,14 +734,14 @@ async def test_forersi_maintain_worktree_lifecycle_slice_relay_and_fast_pulse(
             repository_root=forersi_root,
         )
         assert "Before you settle this step:" in second_prompt
-        disk_register = working_register_path(sess_dir).read_text(encoding="utf-8")
+        reg_file = working_register_path(sess_dir)
+        disk_register = reg_file.read_text(encoding="utf-8").strip()
         assert "slice-old" not in disk_register
         assert "slice-2: verify pulse" in disk_register
         assert str((sess_dir / "shared" / "operator_intent.md").resolve()) in disk_register
         assert "Constraint 44:" not in disk_register
         assert "compactions=1" in second_prompt
 
-        reg_file = working_register_path(sess_dir)
         started = time.perf_counter()
         completed = subprocess.run(
             [

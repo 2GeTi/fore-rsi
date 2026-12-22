@@ -2,13 +2,13 @@ use std::io;
 use std::path::Path;
 use std::time::Duration;
 
-use crate::api::schema::{Method, Request, ResponseResult};
+use crate::api::types::{Method, Request, ResponseResult};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RuntimeStatus {
     pub version: Option<String>,
     pub protocol: Option<u32>,
-    pub capabilities: Option<crate::api::schema::ServerCapabilities>,
+    pub capabilities: Option<crate::api::types::ServerCapabilities>,
 }
 
 pub fn read_runtime_status_at(
@@ -24,7 +24,7 @@ pub fn read_runtime_status_at(
     );
     let request = Request {
         id: "runtime:status".into(),
-        method: Method::Ping(crate::api::schema::PingParams::default()),
+        method: Method::Ping(crate::api::types::PingParams::default()),
     };
     let response = client
         .request_value_with_timeout(&request, timeout)

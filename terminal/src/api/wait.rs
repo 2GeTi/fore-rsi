@@ -3,17 +3,17 @@ use std::sync::Arc;
 
 use regex::Regex;
 
-use crate::api::schema::{
-    ErrorBody, ErrorResponse, EventData, EventEnvelope, EventKind, EventMatch, EventsWaitParams,
-    Method, Request, ResponseResult, Subscription, SubscriptionEventData,
-    SubscriptionEventEnvelope, SuccessResponse,
-};
 use crate::api::server::{
     dispatch_to_app_with_caller_timeout, dispatch_to_app_with_timeout, should_stop_connection,
     APP_RESPONSE_TIMEOUT, CONNECTION_POLL_INTERVAL,
 };
 use crate::api::subscriptions::ActiveSubscription;
 use crate::api::subscriptions::{match_output, output_match_read_source};
+use crate::api::types::{
+    ErrorBody, ErrorResponse, EventData, EventEnvelope, EventKind, EventMatch, EventsWaitParams,
+    Method, Request, ResponseResult, Subscription, SubscriptionEventData,
+    SubscriptionEventEnvelope, SuccessResponse,
+};
 use crate::api::{ApiRequestSender, EventHub};
 use crate::ipc::LocalStream;
 
@@ -21,7 +21,7 @@ const AGENT_PROMPT_EFFECT_TIMEOUT_MS: u64 = 5_000;
 
 pub(super) fn wait_for_output(
     request_id: String,
-    params: crate::api::schema::PaneWaitForOutputParams,
+    params: crate::api::types::PaneWaitForOutputParams,
     stream: &mut LocalStream,
     api_tx: &ApiRequestSender,
     running: &Arc<AtomicBool>,
@@ -32,7 +32,7 @@ pub(super) fn wait_for_output(
         .map(|ms| std::time::Instant::now() + std::time::Duration::from_millis(ms));
 
     let regex = match &params.r#match {
-        crate::api::schema::OutputMatch::Regex { value } => match Regex::new(value) {
+        crate::api::types::OutputMatch::Regex { value } => match Regex::new(value) {
             Ok(regex) => Some(regex),
             Err(err) => {
                 return Ok(Some(
@@ -47,7 +47,7 @@ pub(super) fn wait_for_output(
                 ));
             }
         },
-        crate::api::schema::OutputMatch::Substring { .. } => None,
+        crate::api::types::OutputMatch::Substring { .. } => None,
     };
 
     loop {
@@ -58,13 +58,13 @@ pub(super) fn wait_for_output(
 
         let read_request = Request {
             id: format!("{request_id}:read"),
-            method: Method::PaneRead(crate::api::schema::PaneReadParams {
+            method: Method::PaneRead(crate::api::types::PaneReadParams {
                 pane_id: params.pane_id.clone(),
                 source: output_match_read_source(&params.source),
                 lines: params.lines,
-                format: crate::api::schema::ReadFormat::Text,
+                format: crate::api::types::ReadFormat::Text,
                 strip_ansi: params.strip_ansi,
-                intent: crate::api::schema::ReadIntent::Passive,
+                intent: crate::api::types::ReadIntent::Passive,
             }),
         };
         let response =
@@ -79,7 +79,7 @@ pub(super) fn wait_for_output(
         }
 
         let read_value = value["result"]["read"].clone();
-        let Ok(read) = serde_json::from_value::<crate::api::schema::PaneReadResult>(read_value)
+        let Ok(read) = serde_json::from_value::<crate::api::types::PaneReadResult>(read_value)
         else {
             return Ok(Some(
                 serde_json::to_string(&ErrorResponse {
@@ -131,7 +131,7 @@ pub(super) fn wait_for_output(
 
 pub(super) fn wait_for_agent(
     request_id: String,
-    params: crate::api::schema::AgentWaitParams,
+    params: crate::api::types::AgentWaitParams,
     stream: &mut LocalStream,
     api_tx: &ApiRequestSender,
     event_hub: &EventHub,
@@ -184,7 +184,7 @@ pub(super) fn wait_for_agent(
 
 pub(super) fn prompt_agent(
     request_id: String,
-    mut params: crate::api::schema::AgentPromptParams,
+    mut params: crate::api::types::AgentPromptParams,
     stream: &mut LocalStream,
     api_tx: &ApiRequestSender,
     event_hub: &EventHub,
@@ -217,7 +217,7 @@ pub(super) fn prompt_agent(
         }
     };
     let prompt_started_working =
-        before_prompt.agent_status == crate::api::schema::AgentStatus::Working;
+        before_prompt.agent_status == crate::api::types::AgentStatus::Working;
     let target = params.target.clone();
     if let Some(prompt_wait) = params.wait.as_mut() {
         prompt_wait.submission_deadline = wait
@@ -252,7 +252,7 @@ pub(super) fn prompt_agent(
     let prompt_activity_observed = prompt_started_working
         || matches!(
             prompted.agent_status,
-            crate::api::schema::AgentStatus::Working | crate::api::schema::AgentStatus::Blocked
+            crate::api::types::AgentStatus::Working | crate::api::types::AgentStatus::Blocked
         );
     let prompt_state_change_seq = prompted.state_change_seq;
     let until = agent_wait_statuses(wait.until);
@@ -344,7 +344,7 @@ fn remaining_timeout_ms(total_ms: Option<u64>, started: std::time::Instant) -> O
 
 fn agent_prompt_success(
     request_id: String,
-    agent: crate::api::schema::AgentInfo,
+    agent: crate::api::types::AgentInfo,
 ) -> std::io::Result<String> {
     serde_json::to_string(&SuccessResponse {
         id: request_id,
@@ -355,9 +355,9 @@ fn agent_prompt_success(
 
 struct ResolvedAgentWait {
     target: String,
-    until: Vec<crate::api::schema::AgentStatus>,
+    until: Vec<crate::api::types::AgentStatus>,
     timeout_ms: Option<u64>,
-    initial: crate::api::schema::AgentInfo,
+    initial: crate::api::types::AgentInfo,
     last_event_sequence: u64,
     after_state_change_seq: Option<u64>,
     until_ready: bool,
@@ -373,7 +373,7 @@ enum AgentWaitTimeoutKind {
 }
 
 enum AgentWaitOutcome {
-    Matched(Box<crate::api::schema::AgentInfo>),
+    Matched(Box<crate::api::types::AgentInfo>),
     Stopped,
     Response(String),
 }
@@ -553,21 +553,21 @@ fn wait_for_resolved_agent(
     }
 }
 
-fn prompt_activity_statuses() -> Vec<crate::api::schema::AgentStatus> {
+fn prompt_activity_statuses() -> Vec<crate::api::types::AgentStatus> {
     vec![
-        crate::api::schema::AgentStatus::Working,
-        crate::api::schema::AgentStatus::Blocked,
+        crate::api::types::AgentStatus::Working,
+        crate::api::types::AgentStatus::Blocked,
     ]
 }
 
 fn agent_wait_statuses(
-    until: Vec<crate::api::schema::AgentStatus>,
-) -> Vec<crate::api::schema::AgentStatus> {
+    until: Vec<crate::api::types::AgentStatus>,
+) -> Vec<crate::api::types::AgentStatus> {
     if until.is_empty() {
         vec![
-            crate::api::schema::AgentStatus::Idle,
-            crate::api::schema::AgentStatus::Done,
-            crate::api::schema::AgentStatus::Blocked,
+            crate::api::types::AgentStatus::Idle,
+            crate::api::types::AgentStatus::Done,
+            crate::api::types::AgentStatus::Blocked,
         ]
     } else {
         until
@@ -575,7 +575,7 @@ fn agent_wait_statuses(
 }
 
 fn agent_wait_identity_matches(
-    agent: &crate::api::schema::AgentInfo,
+    agent: &crate::api::types::AgentInfo,
     expected_terminal_id: &str,
     expected_name: Option<&str>,
     expected_agent: Option<&str>,
@@ -590,8 +590,8 @@ fn agent_wait_identity_matches(
 }
 
 fn agent_wait_matches(
-    agent: &crate::api::schema::AgentInfo,
-    until: &[crate::api::schema::AgentStatus],
+    agent: &crate::api::types::AgentInfo,
+    until: &[crate::api::types::AgentStatus],
     after_state_change_seq: Option<u64>,
 ) -> bool {
     until.contains(&agent.agent_status)
@@ -602,11 +602,11 @@ fn agent_get(
     request_id: &str,
     target: &str,
     api_tx: &ApiRequestSender,
-) -> Result<crate::api::schema::AgentInfo, ErrorResponse> {
+) -> Result<crate::api::types::AgentInfo, ErrorResponse> {
     let response = dispatch_to_app_with_timeout(
         Request {
             id: format!("{request_id}:agent"),
-            method: Method::AgentGet(crate::api::schema::AgentTarget {
+            method: Method::AgentGet(crate::api::types::AgentTarget {
                 target: target.to_string(),
             }),
         },
@@ -622,10 +622,10 @@ fn agent_get_for_prompt(
     api_tx: &ApiRequestSender,
     total_timeout_ms: Option<u64>,
     started: std::time::Instant,
-) -> Result<crate::api::schema::AgentInfo, ErrorResponse> {
+) -> Result<crate::api::types::AgentInfo, ErrorResponse> {
     let request = Request {
         id: format!("{request_id}:agent"),
-        method: Method::AgentGet(crate::api::schema::AgentTarget {
+        method: Method::AgentGet(crate::api::types::AgentTarget {
             target: target.to_string(),
         }),
     };
@@ -646,7 +646,7 @@ fn agent_get_for_prompt(
 fn agent_from_response(
     request_id: &str,
     response: &str,
-) -> Result<crate::api::schema::AgentInfo, ErrorResponse> {
+) -> Result<crate::api::types::AgentInfo, ErrorResponse> {
     let value: serde_json::Value = serde_json::from_str(response).map_err(|_| ErrorResponse {
         id: request_id.into(),
         error: ErrorBody {
@@ -678,7 +678,7 @@ fn agent_from_response(
 
 fn agent_wait_success(
     request_id: String,
-    agent: crate::api::schema::AgentInfo,
+    agent: crate::api::types::AgentInfo,
 ) -> std::io::Result<String> {
     serde_json::to_string(&SuccessResponse {
         id: request_id,
@@ -698,7 +698,7 @@ fn agent_wait_stopped(request_id: String) -> std::io::Result<String> {
 fn agent_wait_timeout(
     request_id: String,
     kind: AgentWaitTimeoutKind,
-    current: &crate::api::schema::AgentInfo,
+    current: &crate::api::types::AgentInfo,
 ) -> std::io::Result<String> {
     let (code, message) = match kind {
         AgentWaitTimeoutKind::Status => {

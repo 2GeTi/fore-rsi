@@ -42,14 +42,6 @@ fn temp_config_path(name: &str) -> std::path::PathBuf {
     std::env::temp_dir().join(unique).join("config.toml")
 }
 
-fn restore_xdg_state_home(original: Option<std::ffi::OsString>) {
-    if let Some(value) = original {
-        std::env::set_var("XDG_STATE_HOME", value);
-    } else {
-        std::env::remove_var("XDG_STATE_HOME");
-    }
-}
-
 #[test]
 fn git_refresh_deadline_is_suppressed_while_in_flight() {
     let mut app = test_app();
@@ -151,24 +143,24 @@ fn notification_show_api_creates_herdr_toast_with_position() {
     app.state.toast_config.delivery = crate::config::ToastDelivery::Herdr;
 
     let response =
-        app.handle_api_request_after_internal_events_drained(crate::api::schema::Request {
+        app.handle_api_request_after_internal_events_drained(crate::api::types::Request {
             id: "notify".into(),
-            method: crate::api::schema::Method::NotificationShow(
-                crate::api::schema::NotificationShowParams {
+            method: crate::api::types::Method::NotificationShow(
+                crate::api::types::NotificationShowParams {
                     title: "build failed".into(),
                     body: Some("api workspace".into()),
                     position: Some(crate::config::ToastHerdrPosition::TopLeft),
-                    sound: crate::api::schema::NotificationShowSound::None,
+                    sound: crate::api::types::NotificationShowSound::None,
                 },
             ),
         });
 
-    let parsed: crate::api::schema::SuccessResponse = serde_json::from_str(&response).unwrap();
+    let parsed: crate::api::types::SuccessResponse = serde_json::from_str(&response).unwrap();
     assert_eq!(
         parsed.result,
-        crate::api::schema::ResponseResult::NotificationShow {
+        crate::api::types::ResponseResult::NotificationShow {
             shown: true,
-            reason: crate::api::schema::NotificationShowReason::Shown,
+            reason: crate::api::types::NotificationShowReason::Shown,
         }
     );
     let toast = app.state.toast.as_ref().expect("api toast");
@@ -187,24 +179,24 @@ fn notification_show_api_respects_off_delivery() {
     app.state.toast_config.delivery = crate::config::ToastDelivery::Off;
 
     let response =
-        app.handle_api_request_after_internal_events_drained(crate::api::schema::Request {
+        app.handle_api_request_after_internal_events_drained(crate::api::types::Request {
             id: "notify".into(),
-            method: crate::api::schema::Method::NotificationShow(
-                crate::api::schema::NotificationShowParams {
+            method: crate::api::types::Method::NotificationShow(
+                crate::api::types::NotificationShowParams {
                     title: "build failed".into(),
                     body: None,
                     position: None,
-                    sound: crate::api::schema::NotificationShowSound::None,
+                    sound: crate::api::types::NotificationShowSound::None,
                 },
             ),
         });
 
-    let parsed: crate::api::schema::SuccessResponse = serde_json::from_str(&response).unwrap();
+    let parsed: crate::api::types::SuccessResponse = serde_json::from_str(&response).unwrap();
     assert_eq!(
         parsed.result,
-        crate::api::schema::ResponseResult::NotificationShow {
+        crate::api::types::ResponseResult::NotificationShow {
             shown: false,
-            reason: crate::api::schema::NotificationShowReason::Disabled,
+            reason: crate::api::types::NotificationShowReason::Disabled,
         }
     );
     assert!(app.state.toast.is_none());
@@ -223,24 +215,24 @@ fn notification_show_api_does_not_replace_existing_toast() {
     });
 
     let response =
-        app.handle_api_request_after_internal_events_drained(crate::api::schema::Request {
+        app.handle_api_request_after_internal_events_drained(crate::api::types::Request {
             id: "notify".into(),
-            method: crate::api::schema::Method::NotificationShow(
-                crate::api::schema::NotificationShowParams {
+            method: crate::api::types::Method::NotificationShow(
+                crate::api::types::NotificationShowParams {
                     title: "build failed".into(),
                     body: None,
                     position: None,
-                    sound: crate::api::schema::NotificationShowSound::None,
+                    sound: crate::api::types::NotificationShowSound::None,
                 },
             ),
         });
 
-    let parsed: crate::api::schema::SuccessResponse = serde_json::from_str(&response).unwrap();
+    let parsed: crate::api::types::SuccessResponse = serde_json::from_str(&response).unwrap();
     assert_eq!(
         parsed.result,
-        crate::api::schema::ResponseResult::NotificationShow {
+        crate::api::types::ResponseResult::NotificationShow {
             shown: false,
-            reason: crate::api::schema::NotificationShowReason::Busy,
+            reason: crate::api::types::NotificationShowReason::Busy,
         }
     );
     assert_eq!(
@@ -256,24 +248,24 @@ fn notification_show_api_is_rate_limited() {
     app.mark_api_notification_shown(Instant::now());
 
     let response =
-        app.handle_api_request_after_internal_events_drained(crate::api::schema::Request {
+        app.handle_api_request_after_internal_events_drained(crate::api::types::Request {
             id: "notify".into(),
-            method: crate::api::schema::Method::NotificationShow(
-                crate::api::schema::NotificationShowParams {
+            method: crate::api::types::Method::NotificationShow(
+                crate::api::types::NotificationShowParams {
                     title: "build failed".into(),
                     body: None,
                     position: None,
-                    sound: crate::api::schema::NotificationShowSound::None,
+                    sound: crate::api::types::NotificationShowSound::None,
                 },
             ),
         });
 
-    let parsed: crate::api::schema::SuccessResponse = serde_json::from_str(&response).unwrap();
+    let parsed: crate::api::types::SuccessResponse = serde_json::from_str(&response).unwrap();
     assert_eq!(
         parsed.result,
-        crate::api::schema::ResponseResult::NotificationShow {
+        crate::api::types::ResponseResult::NotificationShow {
             shown: false,
-            reason: crate::api::schema::NotificationShowReason::RateLimited,
+            reason: crate::api::types::NotificationShowReason::RateLimited,
         }
     );
     assert!(app.state.toast.is_none());
@@ -299,19 +291,26 @@ fn internal_event_drain_limits_work_per_tick() {
     let mut app = test_app();
     for i in 0..=APP_EVENT_DRAIN_LIMIT {
         app.event_tx
-            .try_send(AppEvent::UpdateReady {
-                version: format!("2.0.{i}"),
-                install_command: "herdr install".into(),
+            .try_send(AppEvent::AgentDetectionManifestsUpdated {
+                updated: Vec::new(),
+                activated: Vec::new(),
+                status: crate::detect::manifest_update::ManifestUpdateStatus {
+                    last_result: Some(format!("checked-{i}")),
+                    ..Default::default()
+                },
             })
             .unwrap();
     }
 
     assert!(app.drain_internal_events());
 
-    let expected_version = format!("2.0.{}", APP_EVENT_DRAIN_LIMIT - 1);
+    let expected_result = format!("checked-{}", APP_EVENT_DRAIN_LIMIT - 1);
     assert_eq!(
-        app.state.update_available.as_deref(),
-        Some(expected_version.as_str())
+        app.state
+            .agent_manifest_update_status
+            .last_result
+            .as_deref(),
+        Some(expected_result.as_str())
     );
     assert!(app.event_rx.try_recv().is_ok());
 }
@@ -321,24 +320,31 @@ fn api_request_drains_all_pending_internal_events_before_reading_state() {
     let mut app = test_app();
     for i in 0..=APP_EVENT_DRAIN_LIMIT {
         app.event_tx
-            .try_send(AppEvent::UpdateReady {
-                version: format!("3.0.{i}"),
-                install_command: "herdr install".into(),
+            .try_send(AppEvent::AgentDetectionManifestsUpdated {
+                updated: Vec::new(),
+                activated: Vec::new(),
+                status: crate::detect::manifest_update::ManifestUpdateStatus {
+                    last_result: Some(format!("checked-{i}")),
+                    ..Default::default()
+                },
             })
             .unwrap();
     }
 
-    let response = app.handle_api_request(crate::api::schema::Request {
+    let response = app.handle_api_request(crate::api::types::Request {
         id: "req_server_stop_after_events".into(),
-        method: crate::api::schema::Method::ServerStop(crate::api::schema::EmptyParams::default()),
+        method: crate::api::types::Method::ServerStop(crate::api::types::EmptyParams::default()),
     });
     let response: serde_json::Value = serde_json::from_str(&response).unwrap();
 
     assert_eq!(response["result"]["type"], "ok");
-    let expected_version = format!("3.0.{APP_EVENT_DRAIN_LIMIT}");
+    let expected_result = format!("checked-{APP_EVENT_DRAIN_LIMIT}");
     assert_eq!(
-        app.state.update_available.as_deref(),
-        Some(expected_version.as_str())
+        app.state
+            .agent_manifest_update_status
+            .last_result
+            .as_deref(),
+        Some(expected_result.as_str())
     );
     assert!(app.event_rx.try_recv().is_err());
 }
@@ -503,192 +509,6 @@ fn theme_auto_switch_layers_active_mode_overrides_last() {
 }
 
 #[test]
-fn startup_restores_preview_update_available_from_saved_notes() {
-    let _guard = config_env_lock().lock().unwrap();
-    let path = temp_config_path("startup-preview-update-available");
-    std::env::set_var(crate::config::CONFIG_PATH_ENV_VAR, &path);
-
-    // Use a bogus far-future version so preview=true regardless of current binary version.
-    crate::release_notes::save_pending("99.99.99", "### Changed\n- One").unwrap();
-
-    let app = test_app();
-
-    assert_eq!(app.state.update_available.as_deref(), Some("99.99.99"));
-    assert!(app.state.latest_release_notes_available);
-    assert_eq!(
-        app.state
-            .latest_release_notes
-            .as_ref()
-            .map(|notes| notes.version.as_str()),
-        Some("99.99.99")
-    );
-
-    std::env::remove_var(crate::config::CONFIG_PATH_ENV_VAR);
-    let _ = std::fs::remove_dir_all(path.parent().unwrap());
-}
-
-#[test]
-fn update_ready_refreshes_cached_release_notes() {
-    let _guard = config_env_lock().lock().unwrap();
-    let path = temp_config_path("update-ready-refreshes-release-notes");
-    std::env::set_var(crate::config::CONFIG_PATH_ENV_VAR, &path);
-    let mut app = test_app();
-    assert!(app.state.latest_release_notes.is_none());
-
-    crate::release_notes::save_pending("99.99.99", "### Changed\n- One").unwrap();
-    app.handle_internal_event(AppEvent::UpdateReady {
-        version: "99.99.99".into(),
-        install_command: "herdr update".into(),
-    });
-
-    assert_eq!(
-        app.state.latest_release_notes.as_ref().map(|notes| (
-            notes.version.as_str(),
-            notes.body.as_str(),
-            notes.preview
-        )),
-        Some(("99.99.99", "### Changed\n- One", true))
-    );
-
-    std::env::remove_var(crate::config::CONFIG_PATH_ENV_VAR);
-    let _ = std::fs::remove_dir_all(path.parent().unwrap());
-}
-
-#[test]
-fn release_notes_dismiss_api_marks_current_seen_but_keeps_preview_unseen() {
-    let _guard = config_env_lock().lock().unwrap();
-    let path = temp_config_path("release-notes-dismiss-persistence");
-    std::env::set_var(crate::config::CONFIG_PATH_ENV_VAR, &path);
-
-    let dismiss = |app: &mut App, version: &str| {
-        let response = app.handle_api_request(crate::api::schema::Request {
-            id: format!("dismiss-{version}"),
-            method: crate::api::schema::Method::ReleaseNotesDismiss(
-                crate::api::schema::ReleaseNotesDismissParams {
-                    version: version.to_owned(),
-                },
-            ),
-        });
-        let response: serde_json::Value = serde_json::from_str(&response).unwrap();
-        assert_eq!(response["result"]["type"], "ok");
-    };
-    let show_on_startup = || {
-        let stored: serde_json::Value = serde_json::from_str(
-            &std::fs::read_to_string(crate::release_notes::pending_path()).unwrap(),
-        )
-        .unwrap();
-        stored["show_on_startup"].as_bool()
-    };
-
-    let current = env!("CARGO_PKG_VERSION");
-    crate::release_notes::save_pending(current, "### Changed\n- Current").unwrap();
-    let mut app = test_app();
-    dismiss(&mut app, current);
-    assert_eq!(show_on_startup(), Some(false));
-
-    crate::release_notes::save_pending("99.99.99", "### Changed\n- Preview").unwrap();
-    let mut app = test_app();
-    dismiss(&mut app, "99.99.99");
-    assert_eq!(show_on_startup(), Some(true));
-
-    std::env::remove_var(crate::config::CONFIG_PATH_ENV_VAR);
-    let _ = std::fs::remove_dir_all(path.parent().unwrap());
-}
-
-#[test]
-fn startup_does_not_restore_update_available_from_older_saved_notes() {
-    let _guard = config_env_lock().lock().unwrap();
-    let path = temp_config_path("startup-stale-update-notes");
-    std::env::set_var(crate::config::CONFIG_PATH_ENV_VAR, &path);
-
-    crate::release_notes::save_pending("0.4.9", "### Changed\n- One").unwrap();
-
-    let app = test_app();
-
-    assert_eq!(app.state.update_available, None);
-    assert!(app.state.latest_release_notes_available);
-
-    std::env::remove_var(crate::config::CONFIG_PATH_ENV_VAR);
-    let _ = std::fs::remove_dir_all(path.parent().unwrap());
-}
-
-#[test]
-fn startup_keeps_pending_release_notes_available_without_auto_opening() {
-    let _guard = config_env_lock().lock().unwrap();
-    let path = temp_config_path("startup-pending-release-notes-no-auto-open");
-    std::env::set_var(crate::config::CONFIG_PATH_ENV_VAR, &path);
-
-    crate::release_notes::save_pending(env!("CARGO_PKG_VERSION"), "### Changed\n- One").unwrap();
-    let config = Config {
-        onboarding: Some(false),
-        ..Default::default()
-    };
-    let (_api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
-
-    let app = App::new(
-        &config,
-        crate::app::AppPolicy::TEST,
-        None,
-        api_rx,
-        crate::api::EventHub::default(),
-    );
-
-    assert_eq!(app.state.mode, Mode::Navigate);
-    assert!(app.state.latest_release_notes_available);
-
-    std::env::remove_var(crate::config::CONFIG_PATH_ENV_VAR);
-    let _ = std::fs::remove_dir_all(path.parent().unwrap());
-}
-
-#[test]
-fn startup_loads_unseen_product_announcement_for_clients() {
-    let _guard = config_env_lock().lock().unwrap();
-    let path = temp_config_path("startup-product-announcement-auto-open");
-    let state_home = path.parent().unwrap().join("state");
-    let original_xdg_state_home = std::env::var_os("XDG_STATE_HOME");
-    std::env::set_var(crate::config::CONFIG_PATH_ENV_VAR, &path);
-    std::env::set_var("XDG_STATE_HOME", &state_home);
-
-    crate::release_notes::save_pending(env!("CARGO_PKG_VERSION"), "### Changed\n- One").unwrap();
-    crate::product_announcements::save_manifest_announcement(
-        env!("CARGO_PKG_VERSION"),
-        Some(&crate::product_announcements::ManifestAnnouncement {
-            id: "startup-announcement".into(),
-            title: Some("Startup announcement".into()),
-            body: "### Announcement\n- One".into(),
-        }),
-    )
-    .unwrap();
-
-    let config = Config {
-        onboarding: Some(false),
-        ..Default::default()
-    };
-    let (_api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
-
-    let app = App::new(
-        &config,
-        crate::app::AppPolicy::TEST,
-        None,
-        api_rx,
-        crate::api::EventHub::default(),
-    );
-
-    assert_eq!(app.state.mode, Mode::Navigate);
-    assert_eq!(
-        app.state
-            .product_announcement
-            .as_ref()
-            .map(|announcement| announcement.id.as_str()),
-        Some("startup-announcement")
-    );
-
-    std::env::remove_var(crate::config::CONFIG_PATH_ENV_VAR);
-    restore_xdg_state_home(original_xdg_state_home);
-    let _ = std::fs::remove_dir_all(path.parent().unwrap());
-}
-
-#[test]
 fn reload_config_updates_live_state() {
     let _guard = config_env_lock().lock().unwrap();
     let path = temp_config_path("reload-config-success");
@@ -701,7 +521,6 @@ fn reload_config_updates_live_state() {
     std::env::set_var(crate::config::CONFIG_PATH_ENV_VAR, &path);
 
     let mut app = test_app();
-    app.next_auto_update_check = Some(Instant::now());
     app.next_agent_manifest_update_check = Some(Instant::now());
     let report = app.reload_config();
 
@@ -733,13 +552,11 @@ fn reload_config_updates_live_state() {
         app.state.new_terminal_cwd,
         crate::config::NewTerminalCwdConfig::Home
     );
-    assert!(!app.update_version_check_enabled);
     assert!(!app.update_manifest_check_enabled);
-    assert!(app.next_auto_update_check.is_none());
     assert!(app.next_agent_manifest_update_check.is_none());
     assert!(app.state.config_diagnostic.is_none());
     let toast = app.state.toast.as_ref().unwrap();
-    assert_eq!(toast.kind, crate::app::state::ToastKind::UpdateInstalled);
+    assert_eq!(toast.kind, crate::app::state::ToastKind::Info);
     assert_eq!(toast.title, "reloaded config");
     assert_eq!(toast.context, "using config.toml");
 
@@ -1149,110 +966,73 @@ fn reload_config_keeps_current_state_on_invalid_toml() {
 }
 #[test]
 fn read_only_api_requests_do_not_force_rerender() {
-    let read_only = crate::api::schema::Request {
+    let read_only = crate::api::types::Request {
         id: "req_1".into(),
-        method: crate::api::schema::Method::WorkspaceList(
-            crate::api::schema::EmptyParams::default(),
-        ),
+        method: crate::api::types::Method::WorkspaceList(crate::api::types::EmptyParams::default()),
     };
-    let mutating = crate::api::schema::Request {
+    let mutating = crate::api::types::Request {
         id: "req_2".into(),
-        method: crate::api::schema::Method::WorkspaceFocus(crate::api::schema::WorkspaceTarget {
+        method: crate::api::types::Method::WorkspaceFocus(crate::api::types::WorkspaceTarget {
             workspace_id: "w1".into(),
         }),
     };
-    let pane_rename = crate::api::schema::Request {
+    let pane_rename = crate::api::types::Request {
         id: "req_3".into(),
-        method: crate::api::schema::Method::PaneRename(crate::api::schema::PaneRenameParams {
+        method: crate::api::types::Method::PaneRename(crate::api::types::PaneRenameParams {
             pane_id: "w1:p1".into(),
             label: Some("logs".into()),
         }),
     };
-    let worktree_list = crate::api::schema::Request {
-        id: "req_4".into(),
-        method: crate::api::schema::Method::WorktreeList(
-            crate::api::schema::WorktreeListParams::default(),
-        ),
-    };
-    let worktree_create = crate::api::schema::Request {
-        id: "req_5".into(),
-        method: crate::api::schema::Method::WorktreeCreate(
-            crate::api::schema::WorktreeCreateParams::default(),
-        ),
-    };
-    let pane_swap = crate::api::schema::Request {
+    let pane_swap = crate::api::types::Request {
         id: "req_6".into(),
-        method: crate::api::schema::Method::PaneSwap(crate::api::schema::PaneSwapParams {
+        method: crate::api::types::Method::PaneSwap(crate::api::types::PaneSwapParams {
             pane_id: Some("w1:p1".into()),
-            direction: Some(crate::api::schema::PaneDirection::Right),
-            ..crate::api::schema::PaneSwapParams::default()
+            direction: Some(crate::api::types::PaneDirection::Right),
+            ..crate::api::types::PaneSwapParams::default()
         }),
     };
-    let pane_focus_direction = crate::api::schema::Request {
+    let pane_focus_direction = crate::api::types::Request {
         id: "req_7".into(),
-        method: crate::api::schema::Method::PaneFocusDirection(
-            crate::api::schema::PaneFocusDirectionParams {
+        method: crate::api::types::Method::PaneFocusDirection(
+            crate::api::types::PaneFocusDirectionParams {
                 pane_id: Some("w1:p1".into()),
-                direction: crate::api::schema::PaneDirection::Right,
+                direction: crate::api::types::PaneDirection::Right,
             },
         ),
     };
-    let pane_resize = crate::api::schema::Request {
+    let pane_resize = crate::api::types::Request {
         id: "req_8".into(),
-        method: crate::api::schema::Method::PaneResize(crate::api::schema::PaneResizeParams {
+        method: crate::api::types::Method::PaneResize(crate::api::types::PaneResizeParams {
             pane_id: Some("w1:p1".into()),
-            direction: crate::api::schema::PaneDirection::Right,
+            direction: crate::api::types::PaneDirection::Right,
             amount: Some(0.05),
         }),
     };
-    let agent_view = crate::api::schema::Request {
+    let agent_view = crate::api::types::Request {
         id: "req_9".into(),
-        method: crate::api::schema::Method::AgentViewClear(
-            crate::api::schema::AgentViewClearParams::default(),
+        method: crate::api::types::Method::AgentViewClear(
+            crate::api::types::AgentViewClearParams::default(),
         ),
     };
-    let command_invoke = crate::api::schema::Request {
+    let command_invoke = crate::api::types::Request {
         id: "req_10".into(),
-        method: crate::api::schema::Method::CommandInvoke(
-            crate::api::schema::CommandInvokeParams {
-                command_id: "cmd_boot_1_0".into(),
-                workspace_id: Some("w1".into()),
-                tab_id: Some("w1:t1".into()),
-                pane_id: Some("w1:p1".into()),
-                selection: None,
-            },
-        ),
-    };
-    let announcement_dismiss = crate::api::schema::Request {
-        id: "req_11".into(),
-        method: crate::api::schema::Method::ProductAnnouncementDismiss(
-            crate::api::schema::ProductAnnouncementDismissParams {
-                version: "0.8.2".into(),
-                id: "client-shell".into(),
-            },
-        ),
-    };
-    let release_notes_dismiss = crate::api::schema::Request {
-        id: "req_12".into(),
-        method: crate::api::schema::Method::ReleaseNotesDismiss(
-            crate::api::schema::ReleaseNotesDismissParams {
-                version: "0.8.2".into(),
-            },
-        ),
+        method: crate::api::types::Method::CommandInvoke(crate::api::types::CommandInvokeParams {
+            command_id: "cmd_boot_1_0".into(),
+            workspace_id: Some("w1".into()),
+            tab_id: Some("w1:t1".into()),
+            pane_id: Some("w1:p1".into()),
+            selection: None,
+        }),
     };
 
     assert!(!crate::api::request_changes_ui(&read_only));
-    assert!(!crate::api::request_changes_ui(&worktree_list));
     assert!(crate::api::request_changes_ui(&mutating));
     assert!(crate::api::request_changes_ui(&pane_rename));
-    assert!(crate::api::request_changes_ui(&worktree_create));
     assert!(crate::api::request_changes_ui(&pane_swap));
     assert!(crate::api::request_changes_ui(&pane_focus_direction));
     assert!(crate::api::request_changes_ui(&pane_resize));
     assert!(crate::api::request_changes_ui(&agent_view));
     assert!(crate::api::request_changes_ui(&command_invoke));
-    assert!(crate::api::request_changes_ui(&announcement_dismiss));
-    assert!(crate::api::request_changes_ui(&release_notes_dismiss));
 }
 
 #[test]
@@ -1263,7 +1043,7 @@ fn workspace_create_response_includes_initial_tab_and_root_pane() {
     app.state.active = Some(0);
     app.state.selected = 0;
 
-    let crate::api::schema::ResponseResult::WorkspaceCreated {
+    let crate::api::types::ResponseResult::WorkspaceCreated {
         workspace,
         tab,
         root_pane,
@@ -1290,7 +1070,7 @@ fn tab_create_response_includes_root_pane() {
     app.state.active = Some(0);
     app.state.selected = 0;
 
-    let crate::api::schema::ResponseResult::TabCreated { tab, root_pane } =
+    let crate::api::types::ResponseResult::TabCreated { tab, root_pane } =
         app.tab_created_result(0, 1).unwrap()
     else {
         panic!("expected tab_created response");
@@ -1412,9 +1192,9 @@ fn new_terminal_cwd_path_uses_configured_path() {
 fn server_stop_request_sets_should_quit_flag() {
     let mut app = test_app();
 
-    let response = app.handle_api_request(crate::api::schema::Request {
+    let response = app.handle_api_request(crate::api::types::Request {
         id: "req_server_stop".into(),
-        method: crate::api::schema::Method::ServerStop(crate::api::schema::EmptyParams::default()),
+        method: crate::api::types::Method::ServerStop(crate::api::types::EmptyParams::default()),
     });
     let response: serde_json::Value = serde_json::from_str(&response).unwrap();
 
@@ -1433,9 +1213,9 @@ fn pane_rename_request_sets_and_clears_manual_label() {
     app.state.selected = 0;
 
     let pane_id = app.pane_info(0, pane).unwrap().pane_id;
-    let response = app.handle_api_request(crate::api::schema::Request {
+    let response = app.handle_api_request(crate::api::types::Request {
         id: "req_pane_rename".into(),
-        method: crate::api::schema::Method::PaneRename(crate::api::schema::PaneRenameParams {
+        method: crate::api::types::Method::PaneRename(crate::api::types::PaneRenameParams {
             pane_id: pane_id.clone(),
             label: Some("reviewer".into()),
         }),
@@ -1459,9 +1239,9 @@ fn pane_rename_request_sets_and_clears_manual_label() {
         Some("reviewer")
     );
 
-    let response = app.handle_api_request(crate::api::schema::Request {
+    let response = app.handle_api_request(crate::api::types::Request {
         id: "req_pane_rename_clear".into(),
-        method: crate::api::schema::Method::PaneRename(crate::api::schema::PaneRenameParams {
+        method: crate::api::types::Method::PaneRename(crate::api::types::PaneRenameParams {
             pane_id,
             label: None,
         }),
@@ -1679,12 +1459,12 @@ async fn pane_split_request_focuses_new_pane_when_requested() {
     let target_pane_id = app.pane_info(0, target_pane).unwrap().pane_id;
     let target_tab_id = app.public_tab_id(0, background_tab).unwrap();
 
-    let response = app.handle_api_request(crate::api::schema::Request {
+    let response = app.handle_api_request(crate::api::types::Request {
         id: "req_pane_split_focus_background_tab".into(),
-        method: crate::api::schema::Method::PaneSplit(crate::api::schema::PaneSplitParams {
+        method: crate::api::types::Method::PaneSplit(crate::api::types::PaneSplitParams {
             workspace_id: None,
             target_pane_id: Some(target_pane_id),
-            direction: crate::api::schema::SplitDirection::Right,
+            direction: crate::api::types::SplitDirection::Right,
             ratio: None,
             cwd: None,
             focus: true,
@@ -1726,16 +1506,16 @@ async fn pane_split_request_applies_ratio() {
 
     let target_pane_id = app.pane_info(0, target_pane).unwrap().pane_id;
 
-    let response = app.handle_api_request(crate::api::schema::Request {
+    let response = app.handle_api_request(crate::api::types::Request {
         id: "req_pane_split_ratio".into(),
-        method: crate::api::schema::Method::PaneSplit(crate::api::schema::PaneSplitParams {
+        method: crate::api::types::Method::PaneSplit(crate::api::types::PaneSplitParams {
             workspace_id: None,
             target_pane_id: Some(target_pane_id),
-            direction: crate::api::schema::SplitDirection::Right,
+            direction: crate::api::types::SplitDirection::Right,
             ratio: Some(0.333),
             cwd: None,
             focus: false,
-            right_click: crate::api::schema::PaneRightClickTarget::Pane,
+            right_click: crate::api::types::PaneRightClickTarget::Pane,
             env: Default::default(),
         }),
     });
@@ -1811,12 +1591,12 @@ async fn hidden_panes_start_at_the_size_their_tab_layout_gives_them() {
     assert!(spawned.0 > 30, "hidden root spawned at {spawned:?}");
 
     let response =
-        app.handle_api_request_after_internal_events_drained(crate::api::schema::Request {
+        app.handle_api_request_after_internal_events_drained(crate::api::types::Request {
             id: "req_hidden_split_size".into(),
-            method: crate::api::schema::Method::PaneSplit(crate::api::schema::PaneSplitParams {
+            method: crate::api::types::Method::PaneSplit(crate::api::types::PaneSplitParams {
                 workspace_id: None,
                 target_pane_id: Some(app.pane_info(ws_idx, root).unwrap().pane_id),
-                direction: crate::api::schema::SplitDirection::Down,
+                direction: crate::api::types::SplitDirection::Down,
                 ratio: Some(0.3),
                 cwd: None,
                 focus: false,
@@ -1852,12 +1632,12 @@ async fn pane_split_request_uses_active_focused_pane_when_target_is_omitted() {
     app.state.selected = 0;
     app.state.focus_pane_in_workspace(0, target_pane);
 
-    let response = app.handle_api_request(crate::api::schema::Request {
+    let response = app.handle_api_request(crate::api::types::Request {
         id: "req_pane_split_current".into(),
-        method: crate::api::schema::Method::PaneSplit(crate::api::schema::PaneSplitParams {
+        method: crate::api::types::Method::PaneSplit(crate::api::types::PaneSplitParams {
             workspace_id: None,
             target_pane_id: None,
-            direction: crate::api::schema::SplitDirection::Right,
+            direction: crate::api::types::SplitDirection::Right,
             ratio: None,
             cwd: None,
             focus: false,
@@ -1895,9 +1675,9 @@ async fn unavailable_agent_start_does_not_mutate_topology() {
     app.state.selected = 0;
     let pane_id = app.pane_info(0, root).unwrap().pane_id;
 
-    let response = app.handle_api_request(crate::api::schema::Request {
+    let response = app.handle_api_request(crate::api::types::Request {
         id: "req_agent_start_target".into(),
-        method: crate::api::schema::Method::AgentStart(crate::api::schema::AgentStartParams {
+        method: crate::api::types::Method::AgentStart(crate::api::types::AgentStartParams {
             name: "worker".into(),
             kind: "pi".into(),
             pane_id,
@@ -1938,9 +1718,9 @@ async fn failed_agent_start_input_rolls_back_and_can_retry() {
         .unwrap();
     app.terminal_runtimes.insert(terminal_id.clone(), runtime);
 
-    let request = || crate::api::schema::Request {
+    let request = || crate::api::types::Request {
         id: "req_agent_start_input".into(),
-        method: crate::api::schema::Method::AgentStart(crate::api::schema::AgentStartParams {
+        method: crate::api::types::Method::AgentStart(crate::api::types::AgentStartParams {
             name: "worker".into(),
             kind: "codex".into(),
             pane_id: pane_id.clone(),
@@ -1981,9 +1761,9 @@ async fn failed_agent_start_input_rolls_back_and_can_retry() {
         app.state.terminals[&terminal_id].agent_name.as_deref(),
         Some("worker")
     );
-    let rename = app.handle_api_request(crate::api::schema::Request {
+    let rename = app.handle_api_request(crate::api::types::Request {
         id: "req_agent_rename_pending".into(),
-        method: crate::api::schema::Method::AgentRename(crate::api::schema::AgentRenameParams {
+        method: crate::api::types::Method::AgentRename(crate::api::types::AgentRenameParams {
             target: pane_id,
             name: Some("replacement".into()),
         }),
@@ -2010,9 +1790,9 @@ fn pane_close_request_closes_only_the_target_tab_when_other_tabs_exist() {
     let target_pane = app.state.workspaces[0].tabs[second_tab].root_pane;
     let target_pane_id = app.pane_info(0, target_pane).unwrap().pane_id;
 
-    let response = app.handle_api_request(crate::api::schema::Request {
+    let response = app.handle_api_request(crate::api::types::Request {
         id: "req_pane_close".into(),
-        method: crate::api::schema::Method::PaneClose(crate::api::schema::PaneTarget {
+        method: crate::api::types::Method::PaneClose(crate::api::types::PaneTarget {
             pane_id: target_pane_id,
         }),
     });
@@ -2036,9 +1816,9 @@ fn pane_close_request_closes_workspace_when_it_removes_the_last_pane() {
     let target_pane = app.state.workspaces[0].tabs[0].root_pane;
     let target_pane_id = app.pane_info(0, target_pane).unwrap().pane_id;
 
-    let response = app.handle_api_request(crate::api::schema::Request {
+    let response = app.handle_api_request(crate::api::types::Request {
         id: "req_pane_close_last".into(),
-        method: crate::api::schema::Method::PaneClose(crate::api::schema::PaneTarget {
+        method: crate::api::types::Method::PaneClose(crate::api::types::PaneTarget {
             pane_id: target_pane_id,
         }),
     });
@@ -2075,9 +1855,9 @@ fn pane_close_request_requires_confirmation_before_closing_parent_worktree_group
     let target_pane = app.state.workspaces[0].tabs[0].root_pane;
     let target_pane_id = app.pane_info(0, target_pane).unwrap().pane_id;
 
-    let response = app.handle_api_request(crate::api::schema::Request {
+    let response = app.handle_api_request(crate::api::types::Request {
         id: "req_pane_close_parent_group".into(),
-        method: crate::api::schema::Method::PaneClose(crate::api::schema::PaneTarget {
+        method: crate::api::types::Method::PaneClose(crate::api::types::PaneTarget {
             pane_id: target_pane_id,
         }),
     });
@@ -2105,7 +1885,7 @@ fn headless_next_loop_deadline_ignores_resize_poll() {
     let mut app = test_app();
     let now = Instant::now();
     app.session_save_deadline = Some(now + Duration::from_secs(2));
-    app.next_auto_update_check = Some(now + Duration::from_secs(6));
+    app.next_agent_manifest_update_check = Some(now + Duration::from_secs(6));
 
     assert_eq!(
         app.next_headless_loop_deadline_with_git_refresh(now, false, true),
@@ -2119,7 +1899,7 @@ fn headless_next_loop_deadline_returns_none_when_resize_poll_is_only_deadline() 
     let now = Instant::now();
     app.config_diagnostic_deadline = None;
     app.toast_deadline = None;
-    app.next_auto_update_check = None;
+    app.next_agent_manifest_update_check = None;
     app.session_save_deadline = None;
     app.state.workspaces.clear();
 
@@ -2409,9 +2189,13 @@ async fn full_internal_event_queue_eventually_applies_working_to_idle_transition
 
     for i in 0..APP_EVENT_CHANNEL_CAPACITY {
         app.event_tx
-            .try_send(AppEvent::UpdateReady {
-                version: format!("9.9.{i}"),
-                install_command: "herdr update".into(),
+            .try_send(AppEvent::AgentDetectionManifestsUpdated {
+                updated: Vec::new(),
+                activated: Vec::new(),
+                status: crate::detect::manifest_update::ManifestUpdateStatus {
+                    last_result: Some(format!("checked-{i}")),
+                    ..Default::default()
+                },
             })
             .unwrap();
     }

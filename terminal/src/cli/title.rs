@@ -1,7 +1,7 @@
 use clap::{ArgMatches, Command};
 
-use crate::api::schema::common::ClientWindowTitleSetProjection;
-use crate::api::schema::{EmptyParams, Method, Request};
+use crate::api::types::common::ClientWindowTitleSetProjection;
+use crate::api::types::{EmptyParams, Method, Request};
 
 use super::projection::{self, ParseError};
 

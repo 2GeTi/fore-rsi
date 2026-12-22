@@ -1,6 +1,6 @@
 use super::projection::{self, ParseError};
-use crate::api::schema::server::ServerLiveHandoffProjection;
-use crate::api::schema::{EmptyParams, Method, Request, ServerLiveHandoffParams};
+use crate::api::types::server::ServerLiveHandoffProjection;
+use crate::api::types::{EmptyParams, Method, Request, ServerLiveHandoffParams};
 
 pub(super) fn run_server_command(args: &[String]) -> std::io::Result<Option<i32>> {
     #[cfg(windows)]
@@ -47,10 +47,6 @@ fn server_stop(args: &[String]) -> std::io::Result<i32> {
     if !args.is_empty() {
         eprintln!("usage: herdr server stop");
         return Ok(2);
-    }
-
-    if super::target::is_remote() {
-        return super::send_ok_request(Method::ServerStop(EmptyParams::default()));
     }
 
     match crate::session::stop_active_server() {

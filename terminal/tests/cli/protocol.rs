@@ -94,7 +94,7 @@ fn server_live_handoff_bypasses_protocol_guard() {
 }
 
 #[test]
-fn plugin_list_preserves_protocol_mismatch_envelope() {
+fn workspace_list_preserves_protocol_mismatch_envelope() {
     let base = unique_test_dir();
     fs::create_dir_all(&base).unwrap();
     let socket_path = base.join("herdr.sock");
@@ -111,11 +111,11 @@ fn plugin_list_preserves_protocol_mismatch_envelope() {
         write_fake_pong(&mut stream, &request, "0.7.1", 14);
     });
 
-    let listed = run_cli(&socket_path, &["plugin", "list", "--json"]);
+    let listed = run_cli(&socket_path, &["workspace", "list"]);
     assert_eq!(listed.status.code(), Some(1));
     assert!(listed.stdout.is_empty());
     let error: serde_json::Value = serde_json::from_slice(&listed.stderr).unwrap();
-    assert_eq!(error["id"], "cli:plugin");
+    assert_eq!(error["id"], "cli:workspace:list");
     assert_eq!(error["error"]["code"], "protocol_mismatch");
     server.join().unwrap();
     cleanup_test_base(&base);

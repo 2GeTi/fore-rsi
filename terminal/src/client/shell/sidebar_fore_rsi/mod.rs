@@ -1211,13 +1211,13 @@ fn render_row(
                 _ => palette.subtext0,
             };
             let status = if agent_state == Some("auth_required") {
-                crate::api::schema::AgentStatus::Blocked
+                crate::api::types::AgentStatus::Blocked
             } else if matches!(agent_state, Some("paused" | "retired" | "sleeping")) {
-                crate::api::schema::AgentStatus::Unknown
+                crate::api::types::AgentStatus::Unknown
             } else {
                 agent
                     .map(|agent| agent.agent_status)
-                    .unwrap_or(crate::api::schema::AgentStatus::Unknown)
+                    .unwrap_or(crate::api::types::AgentStatus::Unknown)
             };
             let status_icon = status_icon(status, context.config.status_indicators);
             let status_icon_width = display_width(status_icon);

@@ -288,23 +288,19 @@ impl ClientShellState {
         {
             let method = match target {
                 ClientEndpointFocusTarget::Workspace(workspace_id) => {
-                    crate::api::schema::Method::WorkspaceFocus(
-                        crate::api::schema::WorkspaceTarget { workspace_id },
-                    )
+                    crate::api::types::Method::WorkspaceFocus(crate::api::types::WorkspaceTarget {
+                        workspace_id,
+                    })
                 }
                 ClientEndpointFocusTarget::Tab(tab_id) => {
-                    crate::api::schema::Method::TabFocus(crate::api::schema::TabTarget { tab_id })
+                    crate::api::types::Method::TabFocus(crate::api::types::TabTarget { tab_id })
                 }
                 ClientEndpointFocusTarget::Pane(pane_id) => {
-                    crate::api::schema::Method::PaneFocus(crate::api::schema::PaneTarget {
-                        pane_id,
-                    })
+                    crate::api::types::Method::PaneFocus(crate::api::types::PaneTarget { pane_id })
                 }
                 #[cfg(windows)]
                 ClientEndpointFocusTarget::Notification { pane_id, .. } => {
-                    crate::api::schema::Method::PaneFocus(crate::api::schema::PaneTarget {
-                        pane_id,
-                    })
+                    crate::api::types::Method::PaneFocus(crate::api::types::PaneTarget { pane_id })
                 }
             };
             self.push_endpoint_method(method, outcome);

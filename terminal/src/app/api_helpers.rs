@@ -83,36 +83,36 @@ pub(super) fn encode_api_input(
 }
 
 pub(super) fn detect_state_from_api(
-    state: crate::api::schema::PaneAgentState,
+    state: crate::api::types::PaneAgentState,
 ) -> crate::detect::AgentState {
     match state {
-        crate::api::schema::PaneAgentState::Idle => crate::detect::AgentState::Idle,
-        crate::api::schema::PaneAgentState::Working => crate::detect::AgentState::Working,
-        crate::api::schema::PaneAgentState::Blocked => crate::detect::AgentState::Blocked,
-        crate::api::schema::PaneAgentState::Unknown => crate::detect::AgentState::Unknown,
+        crate::api::types::PaneAgentState::Idle => crate::detect::AgentState::Idle,
+        crate::api::types::PaneAgentState::Working => crate::detect::AgentState::Working,
+        crate::api::types::PaneAgentState::Blocked => crate::detect::AgentState::Blocked,
+        crate::api::types::PaneAgentState::Unknown => crate::detect::AgentState::Unknown,
     }
 }
 
 pub(super) fn pane_agent_status(
     state: crate::detect::AgentState,
     seen: bool,
-) -> crate::api::schema::AgentStatus {
+) -> crate::api::types::AgentStatus {
     match (state, seen) {
-        (crate::detect::AgentState::Idle, false) => crate::api::schema::AgentStatus::Done,
-        (crate::detect::AgentState::Idle, true) => crate::api::schema::AgentStatus::Idle,
-        (crate::detect::AgentState::Working, _) => crate::api::schema::AgentStatus::Working,
-        (crate::detect::AgentState::Blocked, _) => crate::api::schema::AgentStatus::Blocked,
-        (crate::detect::AgentState::Unknown, _) => crate::api::schema::AgentStatus::Unknown,
+        (crate::detect::AgentState::Idle, false) => crate::api::types::AgentStatus::Done,
+        (crate::detect::AgentState::Idle, true) => crate::api::types::AgentStatus::Idle,
+        (crate::detect::AgentState::Working, _) => crate::api::types::AgentStatus::Working,
+        (crate::detect::AgentState::Blocked, _) => crate::api::types::AgentStatus::Blocked,
+        (crate::detect::AgentState::Unknown, _) => crate::api::types::AgentStatus::Unknown,
     }
 }
 
 pub(super) fn read_terminal_snapshot(
     terminal: &crate::terminal::TerminalRuntime,
-    source: crate::api::schema::ReadSource,
-    format: crate::api::schema::ReadFormat,
+    source: crate::api::types::ReadSource,
+    format: crate::api::types::ReadFormat,
     lines: Option<u32>,
 ) -> crate::pane::TerminalReadSnapshot {
-    use crate::api::schema::{ReadFormat, ReadSource};
+    use crate::api::types::{ReadFormat, ReadSource};
 
     let line_limit = lines.map(|lines| lines.min(1000) as usize);
     let recent_lines = line_limit.unwrap_or(80);

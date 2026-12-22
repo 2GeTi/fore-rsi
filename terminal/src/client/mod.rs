@@ -130,15 +130,9 @@ use frame_output::{
     contains_kitty_graphics_bytes, record_received_kitty_graphics,
     write_encoded_frame_with_graphics,
 };
-pub(crate) use handshake::probe_endpoint_negotiation;
-use handshake::{
-    client_shell_keybinding_source, do_handshake, is_remote_client_process,
-    HandshakePixelCapabilities,
-};
 #[cfg(test)]
-use handshake::{
-    direct_graphics_profile_values, handshake_read_timeout, REMOTE_HANDSHAKE_READ_TIMEOUT,
-};
+use handshake::direct_graphics_profile_values;
+use handshake::{client_shell_keybinding_source, do_handshake, HandshakePixelCapabilities};
 use notifications::{handle_notify, handle_shell_notification_effects};
 #[cfg(test)]
 use notifications::{handle_notify_with_notifiers, sound_from_notify_message};
@@ -263,15 +257,14 @@ fn run_client_with_mode(
     info!(path = %socket_path.display(), "{log_message}");
 
     // A ForeRSI client represents one Python-owned local session, not a machine picker.
-    let endpoint_catalog =
-        if fore_rsi_view.is_none() && client_rendered_shell && !is_remote_client_process() {
-            endpoint::EndpointCatalog::load().unwrap_or_else(|error| {
-                warn!(%error, "saved SSH endpoint catalog is unavailable");
-                endpoint::EndpointCatalog::default()
-            })
-        } else {
+    let endpoint_catalog = if fore_rsi_view.is_none() && client_rendered_shell {
+        endpoint::EndpointCatalog::load().unwrap_or_else(|error| {
+            warn!(%error, "saved SSH endpoint catalog is unavailable");
             endpoint::EndpointCatalog::default()
-        };
+        })
+    } else {
+        endpoint::EndpointCatalog::default()
+    };
     let federated = endpoint_catalog.has_enabled_ssh();
 
     let initial_stream = match crate::ipc::connect_local_stream(&socket_path) {
@@ -336,7 +329,7 @@ fn run_client_with_mode(
                 endpoint_keybindings,
                 loop_config.mouse_capture_active,
                 true,
-                !is_remote_client_process(),
+                true,
                 &AtomicBool::new(false),
             )
             .map_err(|error| io::Error::other(error.to_string()))?;
@@ -482,7 +475,7 @@ async fn run_client_loop(
     _terminal_guard: &TerminalGuard,
 ) -> Result<ClientExit, ClientError> {
     let draw_host_cursor = attach_escape.is_none() && should_draw_host_cursor(config.host_cursor);
-    let is_remote_client = is_remote_client_process();
+    let is_remote_client = false;
     let local_unavailable = initial.is_none();
 
     let mut state = ClientState {
@@ -1764,8 +1757,7 @@ async fn run_client_loop(
                     } => {
                         // Never interpret an SSH server's filesystem path on this host,
                         // including legacy peers that send files without negotiation.
-                        if !server_graphics_files_allowed(&endpoint_id, is_remote_client_process())
-                        {
+                        if !server_graphics_files_allowed(&endpoint_id, is_remote_client) {
                             write_stream.send_to(
                                 &endpoint_id,
                                 &ClientMessage::GraphicsTransmissionResult {

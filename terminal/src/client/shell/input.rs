@@ -322,14 +322,7 @@ impl ClientShellState {
                 }
                 RawInputEvent::Text(text) => {
                     let text = text.into_string();
-                    if matches!(
-                        self.overlay,
-                        Some(
-                            ClientShellOverlay::Onboarding
-                                | ClientShellOverlay::ProductAnnouncement(_)
-                                | ClientShellOverlay::ReleaseNotes(_)
-                        )
-                    ) {
+                    if matches!(self.overlay, Some(ClientShellOverlay::Onboarding)) {
                         self.reconcile_input_source();
                         continue;
                     }
@@ -355,14 +348,7 @@ impl ClientShellState {
                     }
                 }
                 RawInputEvent::Paste(text) => {
-                    if matches!(
-                        self.overlay,
-                        Some(
-                            ClientShellOverlay::Onboarding
-                                | ClientShellOverlay::ProductAnnouncement(_)
-                                | ClientShellOverlay::ReleaseNotes(_)
-                        )
-                    ) {
+                    if matches!(self.overlay, Some(ClientShellOverlay::Onboarding)) {
                         self.reconcile_input_source();
                         continue;
                     }
@@ -646,19 +632,6 @@ impl ClientShellState {
         matches!(
             self.overlay.as_ref(),
             Some(ClientShellOverlay::Rename(_))
-                | Some(ClientShellOverlay::WorktreeCreate(
-                    ClientWorktreeCreateOverlay {
-                        creating: false,
-                        ..
-                    }
-                ))
-                | Some(ClientShellOverlay::WorktreeOpen(
-                    ClientWorktreeOpenOverlay {
-                        search_focused: true,
-                        opening: false,
-                        ..
-                    }
-                ))
                 | Some(ClientShellOverlay::Navigator(ClientNavigatorOverlay {
                     search_focused: true,
                     ..
@@ -695,14 +668,7 @@ impl ClientShellState {
         {
             return None;
         }
-        if matches!(
-            self.overlay,
-            Some(
-                ClientShellOverlay::Onboarding
-                    | ClientShellOverlay::ProductAnnouncement(_)
-                    | ClientShellOverlay::ReleaseNotes(_)
-            )
-        ) {
+        if matches!(self.overlay, Some(ClientShellOverlay::Onboarding)) {
             if key.kind == KeyEventKind::Press {
                 self.route_overlay_key(key, outcome);
             }
@@ -1113,7 +1079,7 @@ impl ClientShellState {
         };
         let pane_id = surface.panes[next].pane_id.clone();
         self.push_endpoint_method(
-            crate::api::schema::Method::PaneFocus(crate::api::schema::PaneTarget { pane_id }),
+            crate::api::types::Method::PaneFocus(crate::api::types::PaneTarget { pane_id }),
             outcome,
         );
     }
@@ -1173,17 +1139,11 @@ impl ClientShellState {
     pub(crate) fn clipboard_image_target(
         &self,
     ) -> Option<crate::protocol::ClientClipboardImageTarget> {
-        if matches!(
-            self.overlay,
-            Some(
-                ClientShellOverlay::Onboarding
-                    | ClientShellOverlay::ProductAnnouncement(_)
-                    | ClientShellOverlay::ReleaseNotes(_)
-            )
-        ) || self
-            .copy_mode
-            .as_ref()
-            .is_some_and(|copy_mode| copy_mode.search_prompt.is_some())
+        if matches!(self.overlay, Some(ClientShellOverlay::Onboarding))
+            || self
+                .copy_mode
+                .as_ref()
+                .is_some_and(|copy_mode| copy_mode.search_prompt.is_some())
         {
             return None;
         }

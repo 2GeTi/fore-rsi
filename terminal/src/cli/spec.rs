@@ -1,27 +1,17 @@
 use std::io::Write;
 
-use clap::{Arg, ArgAction, Command, ValueHint};
+use clap::{Arg, ArgAction, Command};
 
 mod completion;
-mod machine;
 
 pub(super) fn command() -> Command {
     let command = Command::new("herdr")
-        .about("terminal workspace manager for AI coding agents")
+        .about("built-in terminal workspace manager for ForeRSI")
         .disable_help_flag(true)
         .disable_version_flag(true)
         .arg(help_flag())
         .arg(option("session", "NAME").help("Use or create a named persistent session"))
-        .arg(option("machine", "LABEL-OR-ID").help("Run an API command on a saved SSH machine"))
-        .arg(option("remote", "TARGET").help("Attach through SSH to a remote Herdr server"))
-        .arg(
-            option("remote-keybindings", "MODE")
-                .value_parser(["local", "server"])
-                .help("Choose local or server keybindings for remote attach"),
-        )
-        .arg(flag("handoff").help("Opt into live handoff for update or remote attach"))
         .arg(flag("default-config").help("Print default configuration and exit"))
-        .arg(flag("skill").help("Print the agent skill file and exit"))
         .arg(
             Arg::new("version")
                 .short('V')
@@ -30,23 +20,18 @@ pub(super) fn command() -> Command {
                 .help("Print version and exit"),
         )
         .subcommand(completion::command())
-        .subcommand(update_command())
         .subcommand(status_command())
         .subcommand(config_command())
-        .subcommand(channel_command())
-        .subcommand(machine::command())
         .subcommand(server_command())
         .subcommand(api_command())
         .subcommand(workspace_command())
-        .subcommand(worktree_command())
         .subcommand(tab_command())
         .subcommand(notification_command())
         .subcommand(agent_command())
         .subcommand(pane_command())
         .subcommand(terminal_command())
         .subcommand(session_command())
-        .subcommand(integration_command())
-        .subcommand(plugin_command());
+        .subcommand(integration_command());
     configure_help(command, 0)
 }
 
@@ -55,11 +40,6 @@ fn configure_help(command: Command, depth: usize) -> Command {
         command
     } else {
         command.disable_help_flag(false)
-    };
-    let command = if depth == 1 && command.has_subcommands() {
-        command.after_help(super::AGENT_HELP_FOOTER)
-    } else {
-        command
     };
     command
         .disable_help_subcommand(true)
@@ -113,12 +93,6 @@ fn write_requested_help(
     Ok(true)
 }
 
-fn update_command() -> Command {
-    Command::new("update")
-        .about("Download and install the latest version")
-        .arg(flag("handoff").help("Try live handoff after installing"))
-}
-
 fn status_command() -> Command {
     Command::new("status")
         .about("Show local client and running server status")
@@ -140,20 +114,6 @@ fn config_command() -> Command {
         .about("Manage local configuration")
         .subcommand(Command::new("check").about("Validate config.toml and print diagnostics"))
         .subcommand(Command::new("reset-keys").about("Reset custom keybindings"))
-}
-
-fn channel_command() -> Command {
-    Command::new("channel")
-        .about("Manage stable and preview update channels")
-        .subcommand(Command::new("show").about("Print the configured update channel"))
-        .subcommand(
-            Command::new("set").about("Choose the update channel").arg(
-                Arg::new("channel")
-                    .value_name("CHANNEL")
-                    .required(true)
-                    .value_parser(["stable", "preview"]),
-            ),
-        )
 }
 
 fn server_command() -> Command {
@@ -190,22 +150,12 @@ fn server_command() -> Command {
 
 fn api_command() -> Command {
     Command::new("api")
-        .about("Inspect socket API metadata and live runtime state")
+        .about("Inspect live runtime state over the socket API")
         .subcommand(Command::new("snapshot").about("Print the live session snapshot"))
-        .subcommand(
-            Command::new("schema")
-                .about("Print or write the bundled API schema")
-                .arg(json_flag())
-                .arg(path_option("output", "PATH")),
-        )
 }
 
 fn workspace_command() -> Command {
     super::workspace_bindings::command()
-}
-
-fn worktree_command() -> Command {
-    super::worktree::command()
 }
 
 fn tab_command() -> Command {
@@ -303,10 +253,6 @@ fn integration_command() -> Command {
         )
 }
 
-fn plugin_command() -> Command {
-    super::plugin::command()
-}
-
 fn integration_target_arg() -> Arg {
     Arg::new("target")
         .value_name("TARGET")
@@ -315,7 +261,7 @@ fn integration_target_arg() -> Arg {
 }
 
 fn integration_target_values() -> Vec<&'static str> {
-    let mut values: Vec<&'static str> = crate::api::schema::IntegrationTarget::ALL
+    let mut values: Vec<&'static str> = crate::api::types::IntegrationTarget::ALL
         .into_iter()
         .map(crate::integration::integration_target_label)
         .collect();
@@ -344,10 +290,6 @@ fn option(name: &'static str, value_name: &'static str) -> Arg {
         .long(name)
         .value_name(value_name)
         .action(ArgAction::Set)
-}
-
-fn path_option(name: &'static str, value_name: &'static str) -> Arg {
-    option(name, value_name).value_hint(ValueHint::AnyPath)
 }
 
 fn required(name: &'static str, value_name: &'static str) -> Arg {
@@ -488,7 +430,7 @@ mod tests {
     fn spec_matches_all_integration_targets() {
         let cmd = super::command();
         let install = command_path(&cmd, &["integration", "install"]);
-        let mut expected: Vec<String> = crate::api::schema::IntegrationTarget::ALL
+        let mut expected: Vec<String> = crate::api::types::IntegrationTarget::ALL
             .map(crate::integration::integration_target_label)
             .map(str::to_string)
             .to_vec();
@@ -580,33 +522,6 @@ mod tests {
     }
 
     #[test]
-    fn worktree_json_compatibility_flag_stays_out_of_public_help() {
-        let cmd = super::command();
-        for subcommand in ["list", "create", "open", "remove"] {
-            let worktree_command = command_path(&cmd, &["worktree", subcommand]);
-            assert!(option_arg(worktree_command, "json").is_hide_set());
-            assert!(
-                !worktree_command
-                    .clone()
-                    .render_long_help()
-                    .to_string()
-                    .contains("--json"),
-                "herdr worktree {subcommand} should not advertise --json"
-            );
-        }
-    }
-
-    #[test]
-    fn spec_includes_nested_plugin_pane_open_options() {
-        let cmd = super::command();
-        let open = command_path(&cmd, &["plugin", "pane", "open"]);
-        assert!(open
-            .get_arguments()
-            .any(|arg| arg.get_long() == Some("entrypoint")));
-        assert!(option_values(open, "placement").contains(&"zoomed".to_string()));
-    }
-
-    #[test]
     fn spec_keeps_agent_wait_status_free() {
         let cmd = super::command();
         let wait = command_path(&cmd, &["agent", "wait"]);
@@ -689,23 +604,6 @@ mod tests {
             path.join(" ")
         );
         String::from_utf8(output).unwrap()
-    }
-
-    #[test]
-    fn agent_resources_appear_on_command_groups_but_not_leaf_commands() {
-        for group in ["agent", "pane", "workspace", "terminal"] {
-            let help = long_help(&[group]);
-            assert!(
-                help.contains(super::super::AGENT_HELP_FOOTER),
-                "herdr {group} is missing agent resources: {help}"
-            );
-        }
-
-        let leaf = long_help(&["agent", "wait"]);
-        assert!(
-            !leaf.contains(super::super::AGENT_HELP_FOOTER),
-            "leaf help should stay focused: {leaf}"
-        );
     }
 
     #[test]

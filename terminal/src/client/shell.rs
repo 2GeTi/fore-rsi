@@ -35,7 +35,6 @@ mod state;
 mod surface_patch;
 mod text_editor;
 mod word_selection;
-mod worktrees;
 use text_editor::TextEditor;
 use word_selection::ClientWordSelection;
 
@@ -174,10 +173,10 @@ fn pane_surface_topology_signature(surface: &PaneSurfaceFrame) -> u64 {
 }
 
 fn status_icon(
-    status: crate::api::schema::AgentStatus,
+    status: crate::api::types::AgentStatus,
     style: crate::config::StatusIndicatorStyle,
 ) -> &'static str {
-    use crate::api::schema::AgentStatus;
+    use crate::api::types::AgentStatus;
     use crate::config::StatusIndicatorStyle;
     match (style, status) {
         (
@@ -194,12 +193,12 @@ fn status_icon(
     }
 }
 
-fn status_dot(status: crate::api::schema::AgentStatus) -> &'static str {
+fn status_dot(status: crate::api::types::AgentStatus) -> &'static str {
     status_icon(status, crate::config::StatusIndicatorStyle::Dots)
 }
 
-fn status_priority(status: crate::api::schema::AgentStatus) -> u8 {
-    use crate::api::schema::AgentStatus;
+fn status_priority(status: crate::api::types::AgentStatus) -> u8 {
+    use crate::api::types::AgentStatus;
     match status {
         AgentStatus::Blocked => 4,
         AgentStatus::Done => 3,
@@ -209,8 +208,8 @@ fn status_priority(status: crate::api::schema::AgentStatus) -> u8 {
     }
 }
 
-fn status_text(status: crate::api::schema::AgentStatus) -> &'static str {
-    use crate::api::schema::AgentStatus;
+fn status_text(status: crate::api::types::AgentStatus) -> &'static str {
+    use crate::api::types::AgentStatus;
     match status {
         AgentStatus::Working => "working",
         AgentStatus::Blocked => "blocked",
@@ -221,10 +220,10 @@ fn status_text(status: crate::api::schema::AgentStatus) -> &'static str {
 }
 
 fn status_color(
-    status: crate::api::schema::AgentStatus,
+    status: crate::api::types::AgentStatus,
     palette: &Palette,
 ) -> ratatui::style::Color {
-    use crate::api::schema::AgentStatus;
+    use crate::api::types::AgentStatus;
     match status {
         AgentStatus::Working => palette.yellow,
         AgentStatus::Blocked => palette.red,

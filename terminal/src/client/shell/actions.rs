@@ -12,7 +12,7 @@ impl ClientShellState {
         };
         if snapshot.focused_tab_id.as_ref() != Some(&progress.tab_id) {
             self.push_endpoint_method(
-                crate::api::schema::Method::TabFocus(crate::api::schema::TabTarget {
+                crate::api::types::Method::TabFocus(crate::api::types::TabTarget {
                     tab_id: progress.tab_id.clone(),
                 }),
                 outcome,
@@ -99,7 +99,6 @@ impl ClientShellState {
                         | crate::input::KeybindAction::OpenWorktree
                         | crate::input::KeybindAction::RemoveWorktree
                 ) {
-                    self.begin_worktree_action(action, outcome);
                     return;
                 }
                 if action == crate::input::KeybindAction::OpenNavigator {
@@ -127,8 +126,8 @@ impl ClientShellState {
                 }
                 if action == crate::input::KeybindAction::ReloadConfig {
                     self.push_endpoint_method_with_kind(
-                        crate::api::schema::Method::ServerReloadConfig(
-                            crate::api::schema::EmptyParams::default(),
+                        crate::api::types::Method::ServerReloadConfig(
+                            crate::api::types::EmptyParams::default(),
                         ),
                         PendingEndpointKind::ReloadConfig,
                         outcome,
@@ -144,8 +143,8 @@ impl ClientShellState {
                         self.open_new_workspace_overlay();
                     } else {
                         self.push_endpoint_method(
-                            crate::api::schema::Method::WorkspaceCreate(
-                                crate::api::schema::WorkspaceCreateParams {
+                            crate::api::types::Method::WorkspaceCreate(
+                                crate::api::types::WorkspaceCreateParams {
                                     source_workspace_id: self.workspace_action_id(),
                                     cwd: None,
                                     focus: true,
@@ -269,49 +268,18 @@ impl ClientShellState {
                 let Some(snapshot) = self.snapshot.as_deref() else {
                     return;
                 };
-                let selection = (action == crate::protocol::ClientShellCommandAction::PluginAction)
-                    .then(|| {
-                        let selection = self.selection.as_ref()?;
-                        if !selection.is_visible() {
-                            return None;
-                        }
-                        if snapshot.focused_pane_id.as_deref() != Some(selection.pane_id.as_str()) {
-                            return None;
-                        }
-                        let content_revision = self
-                            .pane_surface
-                            .as_ref()?
-                            .panes
-                            .iter()
-                            .find(|pane| pane.pane_id == selection.pane_id)?
-                            .content_revision;
-                        let (anchor, cursor) = selection.ordered_cells();
-                        Some(crate::api::schema::PaneSelectionReadParams {
-                            pane_id: selection.pane_id.clone(),
-                            anchor: crate::api::schema::PaneTextPoint {
-                                row: anchor.0,
-                                col: anchor.1,
-                            },
-                            cursor: crate::api::schema::PaneTextPoint {
-                                row: cursor.0,
-                                col: cursor.1,
-                            },
-                            content_revision: Some(content_revision),
-                        })
-                    })
-                    .flatten();
-                let params = crate::api::schema::CommandInvokeParams {
+                let params = crate::api::types::CommandInvokeParams {
                     command_id,
                     workspace_id: snapshot.focused_workspace_id.clone(),
                     tab_id: snapshot.focused_tab_id.clone(),
                     pane_id: snapshot.focused_pane_id.clone(),
-                    selection,
+                    selection: None,
                 };
                 if action == crate::protocol::ClientShellCommandAction::Popup {
                     self.popup_pending = true;
                     self.popup_pending_deadline = None;
                     if !self.push_endpoint_method_with_kind(
-                        crate::api::schema::Method::CommandInvoke(params),
+                        crate::api::types::Method::CommandInvoke(params),
                         PendingEndpointKind::PopupCommand,
                         outcome,
                     ) {
@@ -319,7 +287,7 @@ impl ClientShellState {
                     }
                 } else {
                     self.push_endpoint_method(
-                        crate::api::schema::Method::CommandInvoke(params),
+                        crate::api::types::Method::CommandInvoke(params),
                         outcome,
                     );
                 }
@@ -342,14 +310,14 @@ impl ClientShellState {
             .filter(|_| !live);
         let (anchor, cursor) = selection.ordered_cells();
         self.push_endpoint_method_with_kind(
-            crate::api::schema::Method::PaneSelectionRead(
-                crate::api::schema::PaneSelectionReadParams {
+            crate::api::types::Method::PaneSelectionRead(
+                crate::api::types::PaneSelectionReadParams {
                     pane_id,
-                    anchor: crate::api::schema::PaneTextPoint {
+                    anchor: crate::api::types::PaneTextPoint {
                         row: anchor.0,
                         col: anchor.1,
                     },
-                    cursor: crate::api::schema::PaneTextPoint {
+                    cursor: crate::api::types::PaneTextPoint {
                         row: cursor.0,
                         col: cursor.1,
                     },
@@ -363,7 +331,7 @@ impl ClientShellState {
 
     pub(super) fn push_endpoint_method(
         &mut self,
-        method: crate::api::schema::Method,
+        method: crate::api::types::Method,
         outcome: &mut ClientShellInput,
     ) {
         self.push_endpoint_method_with_kind(method, PendingEndpointKind::Generic, outcome);
@@ -413,18 +381,18 @@ impl ClientShellState {
 
     pub(super) fn push_endpoint_method_with_kind(
         &mut self,
-        method: crate::api::schema::Method,
+        method: crate::api::types::Method,
         kind: PendingEndpointKind,
         outcome: &mut ClientShellInput,
     ) -> bool {
         let changes_focus = match &method {
-            crate::api::schema::Method::WorkspaceFocus(_)
-            | crate::api::schema::Method::TabFocus(_)
-            | crate::api::schema::Method::PaneFocus(_)
-            | crate::api::schema::Method::PaneFocusDirection(_) => true,
-            crate::api::schema::Method::WorkspaceCreate(params) => params.focus,
-            crate::api::schema::Method::TabCreate(params) => params.focus,
-            crate::api::schema::Method::PaneSplit(params) => params.focus,
+            crate::api::types::Method::WorkspaceFocus(_)
+            | crate::api::types::Method::TabFocus(_)
+            | crate::api::types::Method::PaneFocus(_)
+            | crate::api::types::Method::PaneFocusDirection(_) => true,
+            crate::api::types::Method::WorkspaceCreate(params) => params.focus,
+            crate::api::types::Method::TabCreate(params) => params.focus,
+            crate::api::types::Method::PaneSplit(params) => params.focus,
             _ => false,
         };
         if changes_focus {
@@ -451,12 +419,12 @@ impl ClientShellState {
             return false;
         };
         let confirmation_workspace_id = match &method {
-            crate::api::schema::Method::TabClose(target) => snapshot
+            crate::api::types::Method::TabClose(target) => snapshot
                 .tabs
                 .iter()
                 .find(|tab| tab.tab_id == target.tab_id)
                 .map(|tab| tab.workspace_id.clone()),
-            crate::api::schema::Method::PaneClose(target) => snapshot
+            crate::api::types::Method::PaneClose(target) => snapshot
                 .panes
                 .iter()
                 .find(|pane| pane.pane_id == target.pane_id)
@@ -478,7 +446,7 @@ impl ClientShellState {
         outcome.actions.push(ClientShellAction::Endpoint {
             endpoint_id: self.active_endpoint_id.clone(),
             boot_id: snapshot.boot_id.clone(),
-            request: Box::new(crate::api::schema::Request {
+            request: Box::new(crate::api::types::Request {
                 id: request_id,
                 method,
             }),
@@ -514,19 +482,19 @@ impl ClientShellState {
         }
         let method = match target {
             ClientEndpointFocusTarget::Workspace(workspace_id) => {
-                crate::api::schema::Method::WorkspaceFocus(crate::api::schema::WorkspaceTarget {
+                crate::api::types::Method::WorkspaceFocus(crate::api::types::WorkspaceTarget {
                     workspace_id,
                 })
             }
             ClientEndpointFocusTarget::Tab(tab_id) => {
-                crate::api::schema::Method::TabFocus(crate::api::schema::TabTarget { tab_id })
+                crate::api::types::Method::TabFocus(crate::api::types::TabTarget { tab_id })
             }
             ClientEndpointFocusTarget::Pane(pane_id) => {
-                crate::api::schema::Method::PaneFocus(crate::api::schema::PaneTarget { pane_id })
+                crate::api::types::Method::PaneFocus(crate::api::types::PaneTarget { pane_id })
             }
             #[cfg(windows)]
             ClientEndpointFocusTarget::Notification { pane_id, .. } => {
-                crate::api::schema::Method::PaneFocus(crate::api::schema::PaneTarget { pane_id })
+                crate::api::types::Method::PaneFocus(crate::api::types::PaneTarget { pane_id })
             }
         };
         let mut outcome = ClientShellInput::default();
@@ -559,7 +527,7 @@ impl ClientShellState {
         &mut self,
         boot_id: &str,
         request_id: &str,
-        result: Result<crate::api::schema::ResponseResult, ClientShellEndpointError>,
+        result: Result<crate::api::types::ResponseResult, ClientShellEndpointError>,
     ) -> (bool, Vec<ClientShellAction>) {
         let Some(pending) = self.pending_requests.remove(request_id) else {
             return (false, Vec::new());
@@ -640,51 +608,6 @@ impl ClientShellState {
         match pending.kind {
             PendingEndpointKind::Generic => {}
             PendingEndpointKind::PaneLinkResolve { .. } => unreachable!("handled above"),
-            PendingEndpointKind::ProductAnnouncementDismiss { version, id } => {
-                return match result {
-                    Ok(_) => (false, Vec::new()),
-                    Err(_) => {
-                        let key = (version.clone(), id.clone());
-                        if self.dismissed_product_announcement.as_ref() == Some(&key) {
-                            self.dismissed_product_announcement = None;
-                        }
-                        if self.overlay.is_none() {
-                            if let Some(announcement) = self
-                                .snapshot
-                                .as_deref()
-                                .and_then(|snapshot| snapshot.product_announcement.as_ref())
-                                .filter(|announcement| {
-                                    announcement.version == version && announcement.id == id
-                                })
-                            {
-                                self.overlay = Some(ClientShellOverlay::ProductAnnouncement(
-                                    product_announcement_state(announcement),
-                                ));
-                            }
-                        }
-                        (true, Vec::new())
-                    }
-                };
-            }
-            PendingEndpointKind::ReleaseNotesDismiss => {
-                return match result {
-                    Ok(_) => (false, Vec::new()),
-                    Err(_) => {
-                        if self.overlay.is_none() {
-                            if let Some(notes) = self
-                                .snapshot
-                                .as_deref()
-                                .and_then(|snapshot| snapshot.release_notes.as_ref())
-                            {
-                                self.overlay = Some(ClientShellOverlay::ReleaseNotes(
-                                    release_notes_state(notes),
-                                ));
-                            }
-                        }
-                        (true, Vec::new())
-                    }
-                };
-            }
             PendingEndpointKind::PopupCommand => {
                 return match result {
                     Ok(_) => {
@@ -706,7 +629,7 @@ impl ClientShellState {
             }
             PendingEndpointKind::SelectionCopy => {
                 return match result {
-                    Ok(crate::api::schema::ResponseResult::PaneSelection { text, .. })
+                    Ok(crate::api::types::ResponseResult::PaneSelection { text, .. })
                         if !text.is_empty() =>
                     {
                         (
@@ -714,7 +637,7 @@ impl ClientShellState {
                             vec![ClientShellAction::ClipboardWrite(text.into_bytes())],
                         )
                     }
-                    Ok(crate::api::schema::ResponseResult::PaneSelection { .. }) => {
+                    Ok(crate::api::types::ResponseResult::PaneSelection { .. }) => {
                         (false, Vec::new())
                     }
                     Ok(_) => {
@@ -753,21 +676,21 @@ impl ClientShellState {
                         .collect()
                 };
                 return match result {
-                    Ok(crate::api::schema::ResponseResult::PaneLinkActivated {
+                    Ok(crate::api::types::ResponseResult::PaneLinkActivated {
                         handled: true,
                         ..
                     }) => {
                         self.url_click_consumes_until_up = completed_before_release;
                         (false, Vec::new())
                     }
-                    Ok(crate::api::schema::ResponseResult::PaneLinkActivated {
+                    Ok(crate::api::types::ResponseResult::PaneLinkActivated {
                         url: Some(url),
                         handled: false,
                     }) if crate::app::actions::safe_web_url(&url).is_some() && replay.is_some() => {
                         self.url_click_consumes_until_up = completed_before_release;
                         (false, vec![ClientShellAction::OpenSafeWebUrl(url)])
                     }
-                    Ok(crate::api::schema::ResponseResult::PaneLinkActivated { .. }) => {
+                    Ok(crate::api::types::ResponseResult::PaneLinkActivated { .. }) => {
                         (false, replay_action(replay))
                     }
                     Ok(_) => {
@@ -797,7 +720,7 @@ impl ClientShellState {
             } => {
                 let mut outcome = ClientShellInput::default();
                 let (repaint, continue_queue) = match result {
-                    Ok(crate::api::schema::ResponseResult::PaneCopyMotion {
+                    Ok(crate::api::types::ResponseResult::PaneCopyMotion {
                         pane_id: returned_pane_id,
                         cursor,
                         content_revision,
@@ -811,7 +734,7 @@ impl ClientShellState {
                         ),
                         true,
                     ),
-                    Ok(crate::api::schema::ResponseResult::PaneCopyMotion { .. }) => (false, false),
+                    Ok(crate::api::types::ResponseResult::PaneCopyMotion { .. }) => (false, false),
                     Ok(_) => {
                         self.set_endpoint_error(
                             "endpoint returned an unexpected copy-motion result",
@@ -834,7 +757,7 @@ impl ClientShellState {
             } => {
                 let mut outcome = ClientShellInput::default();
                 let (repaint, continue_queue) = match result {
-                    Ok(crate::api::schema::ResponseResult::PaneCopySearch {
+                    Ok(crate::api::types::ResponseResult::PaneCopySearch {
                         pane_id: returned_pane_id,
                         content_revision,
                         matches,
@@ -863,7 +786,7 @@ impl ClientShellState {
                         }
                         (repaint, repaint)
                     }
-                    Ok(crate::api::schema::ResponseResult::PaneCopySearch { .. }) => {
+                    Ok(crate::api::types::ResponseResult::PaneCopySearch { .. }) => {
                         self.cancel_deferred_copy_after_search(generation);
                         (false, false)
                     }
@@ -884,7 +807,7 @@ impl ClientShellState {
             }
             PendingEndpointKind::ReloadConfig => {
                 let repaint = match result {
-                    Ok(crate::api::schema::ResponseResult::ConfigReload { .. }) => false,
+                    Ok(crate::api::types::ResponseResult::ConfigReload { .. }) => false,
                     Ok(_) => {
                         self.set_endpoint_error(
                             "endpoint returned an unexpected config reload result",
@@ -898,11 +821,6 @@ impl ClientShellState {
             kind @ (PendingEndpointKind::IntegrationList
             | PendingEndpointKind::IntegrationInstall) => {
                 return self.handle_settings_endpoint_result(kind, result);
-            }
-            kind => {
-                let mut outcome = ClientShellInput::default();
-                let repaint = self.handle_worktree_endpoint_result(kind, result, &mut outcome);
-                return (repaint || outcome.repaint, outcome.actions);
             }
         }
         let repaint = match result {
@@ -925,8 +843,8 @@ impl ClientShellState {
     pub(super) fn endpoint_method_for_action(
         &mut self,
         action: crate::input::KeybindAction,
-    ) -> Option<crate::api::schema::Method> {
-        use crate::api::schema::{
+    ) -> Option<crate::api::types::Method> {
+        use crate::api::types::{
             Method, PaneDirection, PaneFocusDirectionParams, PaneResizeParams, PaneSplitParams,
             PaneSwapParams, PaneTarget, PaneZoomMode, PaneZoomParams, SplitDirection,
             TabCreateParams, TabMoveParams, TabTarget, WorkspaceTarget,

@@ -18,10 +18,7 @@ include terminal/Cargo.toml terminal/Cargo.lock terminal/build.rs
 include terminal/rust-toolchain.toml terminal/.cargo/config.toml
 include terminal/scripts/ensure_zig.py
 include terminal/assets/sounds/*.mp3
-include terminal/docs/next/api/herdr-api.schema.json
-include terminal/skills/herdr/SKILL.md
 recursive-include .agents/skills *.md
-include terminal/distribution/install.ps1 terminal/distribution/latest.json
 
 graft terminal/src
 graft terminal/crates

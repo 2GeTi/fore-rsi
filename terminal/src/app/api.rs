@@ -6,12 +6,10 @@ mod env;
 mod integrations;
 mod layouts;
 pub(crate) mod panes;
-pub(crate) mod plugins;
 pub(super) mod responses;
 mod session;
 mod tabs;
 mod workspaces;
-mod worktrees;
 
 use super::{api_helpers::pane_agent_status, App, Mode, OverlayPaneState, ToastKind};
 use crate::events::AppEvent;
@@ -38,14 +36,6 @@ impl App {
                 segment_index,
                 result,
             } => self.handle_tab_bar_command_finished(generation, segment_index, result),
-            AppEvent::WorktreeReadFinished(result) => {
-                let changes_workspace = matches!(
-                    &result.request.method,
-                    crate::api::schema::Method::WorktreeOpen(_)
-                );
-                self.handle_api_worktree_read_finished(*result);
-                changes_workspace
-            }
             ev @ AppEvent::TerminalBell { .. } => {
                 self.handle_internal_event(ev);
                 false
@@ -90,23 +80,6 @@ impl App {
         &mut self,
         ev: AppEvent,
     ) -> Vec<crate::app::actions::PaneStateUpdate> {
-        let mut worktree_restore_failed = false;
-        let ev = match ev {
-            AppEvent::WorktreeRuntimeRestoreFailed {
-                pane_id,
-                operation_id,
-            } => {
-                if !self.claim_worktree_runtime_restore_failure(pane_id, operation_id) {
-                    return Vec::new();
-                }
-                worktree_restore_failed = true;
-                AppEvent::PaneDied {
-                    pane_id,
-                    exit_reason: crate::platform::ChildExitReason::Exited,
-                }
-            }
-            ev => ev,
-        };
         if matches!(
             &ev,
             AppEvent::TerminalBell { .. } | AppEvent::ClipboardWrite { .. }
@@ -161,52 +134,6 @@ impl App {
             return Vec::new();
         }
 
-        if let AppEvent::PluginCommandFinished {
-            log_id,
-            finished_unix_ms,
-            exit_code,
-            stdout,
-            stderr,
-            error,
-        } = ev
-        {
-            self.state.plugin_commands_in_flight =
-                self.state.plugin_commands_in_flight.saturating_sub(1);
-            if let Some(log) = self
-                .state
-                .plugin_command_logs
-                .iter_mut()
-                .find(|log| log.log_id == log_id)
-            {
-                log.finished_unix_ms = Some(finished_unix_ms);
-                log.exit_code = exit_code;
-                log.stdout = Some(stdout);
-                log.stderr = Some(stderr);
-                log.error = error;
-                log.status = if log.error.is_none() && log.exit_code == Some(0) {
-                    crate::api::schema::PluginCommandStatus::Succeeded
-                } else {
-                    crate::api::schema::PluginCommandStatus::Failed
-                };
-            }
-            return Vec::new();
-        }
-
-        if let AppEvent::WorktreeReadFinished(result) = ev {
-            self.handle_api_worktree_read_finished(*result);
-            return Vec::new();
-        }
-
-        if let AppEvent::WorktreeAddFinished(result) = ev {
-            self.handle_api_worktree_add_finished(*result);
-            return Vec::new();
-        }
-
-        if let AppEvent::WorktreeRemoveFinished(result) = ev {
-            return self.handle_api_worktree_remove_finished(*result);
-        }
-
-        let mut worktree_restore_updates = Vec::new();
         if let AppEvent::PaneDied { pane_id, .. } = &ev {
             if self
                 .state
@@ -217,67 +144,49 @@ impl App {
                 self.close_popup_pane();
                 return Vec::new();
             }
-            if worktree_restore_failed {
-                worktree_restore_updates
-                    .extend(self.publish_worktree_runtime_agent_release(*pane_id));
-            } else {
-                let expected_exit = self
-                    .pending_worktree_remove_runtime_exits
+            if let Some(remove_entry) =
+                self.pending_expected_runtime_exits
                     .get_mut(pane_id)
                     .map(|remaining| {
                         *remaining -= 1;
                         *remaining == 0
-                    });
-                if let Some(remove_entry) = expected_exit {
-                    let restore_failed = if remove_entry {
-                        self.pending_worktree_remove_runtime_exits.remove(pane_id);
-                        let restore_requested = self
-                            .pending_worktree_remove_runtime_restores
-                            .remove(pane_id)
-                            .is_some();
-                        if restore_requested {
-                            worktree_restore_updates
-                                .extend(self.publish_worktree_runtime_agent_release(*pane_id));
-                        }
-                        restore_requested && !self.respawn_shell_for_launch_pane(*pane_id, false)
-                    } else {
-                        false
-                    };
-                    if !restore_failed {
-                        return worktree_restore_updates;
-                    }
-                }
-                if self
-                    .find_pane(*pane_id)
-                    .and_then(|(ws_idx, _)| self.state.terminal_id_for_pane(ws_idx, *pane_id))
-                    .is_some_and(|tid| {
-                        self.terminal_runtimes.get(&tid).is_none()
-                            && self
-                                .state
-                                .terminals
-                                .get(&tid)
-                                .is_some_and(|terminal| terminal.dormant)
                     })
-                {
-                    return worktree_restore_updates;
+            {
+                if remove_entry {
+                    self.pending_expected_runtime_exits.remove(pane_id);
                 }
-                let previous_toast = self.state.toast.clone();
-                if let Some(update) = self
-                    .state
-                    .publish_pane_process_exit_if_agent(*pane_id, false)
-                {
-                    self.sync_full_lifecycle_authority_detection_pauses();
-                    self.refresh_new_herdr_toast_context_for_update(&update, &previous_toast);
-                    self.emit_pane_state_update(&update);
-                }
-                if self.runtime_exit_action(*pane_id) == RuntimeExitAction::RespawnShell
-                    && self.respawn_shell_for_launch_pane(*pane_id, true)
-                {
-                    self.overlay_panes.remove(pane_id);
-                    self.render_dirty.request_generic();
-                    self.render_notify.notify_one();
-                    return worktree_restore_updates;
-                }
+                return Vec::new();
+            }
+            if self
+                .find_pane(*pane_id)
+                .and_then(|(ws_idx, _)| self.state.terminal_id_for_pane(ws_idx, *pane_id))
+                .is_some_and(|tid| {
+                    self.terminal_runtimes.get(&tid).is_none()
+                        && self
+                            .state
+                            .terminals
+                            .get(&tid)
+                            .is_some_and(|terminal| terminal.dormant)
+                })
+            {
+                return Vec::new();
+            }
+            let previous_toast = self.state.toast.clone();
+            if let Some(update) = self
+                .state
+                .publish_pane_process_exit_if_agent(*pane_id, false)
+            {
+                self.sync_full_lifecycle_authority_detection_pauses();
+                self.refresh_new_herdr_toast_context_for_update(&update, &previous_toast);
+                self.emit_pane_state_update(&update);
+            }
+            if self.runtime_exit_action(*pane_id) == RuntimeExitAction::RespawnShell
+                && self.respawn_shell_for_launch_pane(*pane_id, true)
+            {
+                self.overlay_panes.remove(pane_id);
+                self.render_dirty.request_generic();
+                self.render_notify.notify_one();
+                return Vec::new();
             }
         }
 
@@ -322,9 +231,9 @@ impl App {
         if let AppEvent::PaneDied { pane_id, .. } = &ev {
             if let Some((ws_idx, _)) = self.find_pane(*pane_id) {
                 if let Some(public_pane_id) = self.public_pane_id(ws_idx, *pane_id) {
-                    self.emit_event(crate::api::schema::EventEnvelope {
-                        event: crate::api::schema::EventKind::PaneExited,
-                        data: crate::api::schema::EventData::PaneExited {
+                    self.emit_event(crate::api::types::EventEnvelope {
+                        event: crate::api::types::EventKind::PaneExited,
+                        data: crate::api::types::EventData::PaneExited {
                             pane_id: public_pane_id,
                             workspace_id: self.public_workspace_id(ws_idx),
                         },
@@ -350,16 +259,6 @@ impl App {
         } else {
             None
         };
-
-        let update_ready = if let AppEvent::UpdateReady {
-            version,
-            install_command,
-        } = &ev
-        {
-            Some((version.clone(), install_command.clone()))
-        } else {
-            None
-        };
         let manifest_update_agents =
             if let AppEvent::AgentDetectionManifestsUpdated { activated, .. } = &ev {
                 Some(activated.clone())
@@ -368,10 +267,7 @@ impl App {
             };
         let terminal_cwd_reported = matches!(ev, AppEvent::TerminalCwdReported { .. });
         let previous_toast = self.state.toast.clone();
-        let mut pane_updates = self.state.handle_app_event(ev);
-        if update_ready.is_some() {
-            self.state.latest_release_notes = crate::release_notes::load_latest();
-        }
+        let pane_updates = self.state.handle_app_event(ev);
         if checkpointed_pane_exit {
             self.finish_checkpointed_pane_exit();
         }
@@ -422,7 +318,6 @@ impl App {
 
         self.sync_toast_deadline(previous_toast);
         self.shutdown_detached_terminal_runtimes();
-        pane_updates.extend(worktree_restore_updates);
         pane_updates
     }
 
@@ -661,51 +556,6 @@ impl App {
         true
     }
 
-    pub(crate) fn claim_worktree_runtime_restore_failure(
-        &mut self,
-        pane_id: crate::layout::PaneId,
-        operation_id: u64,
-    ) -> bool {
-        if self.pending_worktree_remove_runtime_restores.get(&pane_id) != Some(&operation_id) {
-            return false;
-        }
-        self.pending_worktree_remove_runtime_restores
-            .remove(&pane_id);
-        self.pending_worktree_remove_runtime_exits.remove(&pane_id);
-        true
-    }
-
-    pub(crate) fn publish_worktree_runtime_agent_release(
-        &mut self,
-        pane_id: crate::layout::PaneId,
-    ) -> Option<crate::app::actions::PaneStateUpdate> {
-        self.state.pending_agent_notifications.remove(&pane_id);
-        let previous_toast = self.state.toast.clone();
-        let update = self
-            .state
-            .publish_pane_process_exit_if_agent(pane_id, true)?;
-        self.sync_full_lifecycle_authority_detection_pauses();
-        self.refresh_new_herdr_toast_context_for_update(&update, &previous_toast);
-        self.emit_pane_state_update(&update);
-        Some(update)
-    }
-
-    fn queue_worktree_runtime_restore_failed(
-        &self,
-        pane_id: crate::layout::PaneId,
-        operation_id: u64,
-    ) {
-        let event_tx = self.event_tx.clone();
-        tokio::spawn(async move {
-            let _ = event_tx
-                .send(AppEvent::WorktreeRuntimeRestoreFailed {
-                    pane_id,
-                    operation_id,
-                })
-                .await;
-        });
-    }
-
     pub(crate) fn emit_pane_state_update(&mut self, update: &crate::app::actions::PaneStateUpdate) {
         let Some(pane_id) = self.public_pane_id(update.ws_idx, update.pane_id) else {
             return;
@@ -717,9 +567,9 @@ impl App {
         }
 
         if update.previous_agent_label != update.agent_label || update.agent_released {
-            self.emit_event(crate::api::schema::EventEnvelope {
-                event: crate::api::schema::EventKind::PaneAgentDetected,
-                data: crate::api::schema::EventData::PaneAgentDetected {
+            self.emit_event(crate::api::types::EventEnvelope {
+                event: crate::api::types::EventKind::PaneAgentDetected,
+                data: crate::api::types::EventData::PaneAgentDetected {
                     pane_id: pane_id.clone(),
                     workspace_id: workspace_id.clone(),
                     agent: update.agent_label.clone(),
@@ -742,9 +592,9 @@ impl App {
             || update.previous_presentation != update.presentation
         {
             let presentation = update.presentation.clone();
-            self.emit_event(crate::api::schema::EventEnvelope {
-                event: crate::api::schema::EventKind::PaneAgentStatusChanged,
-                data: crate::api::schema::EventData::PaneAgentStatusChanged {
+            self.emit_event(crate::api::types::EventEnvelope {
+                event: crate::api::types::EventKind::PaneAgentStatusChanged,
+                data: crate::api::types::EventData::PaneAgentStatusChanged {
                     pane_id,
                     workspace_id,
                     agent_status,
@@ -766,7 +616,7 @@ impl App {
                 let duration = match toast.kind {
                     ToastKind::NeedsAttention => Duration::from_secs(8),
                     ToastKind::Finished => Duration::from_secs(5),
-                    ToastKind::UpdateInstalled => Duration::from_secs(3),
+                    ToastKind::Info => Duration::from_secs(3),
                 };
                 Instant::now() + duration
             });
@@ -812,26 +662,32 @@ impl App {
         }
     }
 
-    pub(super) fn emit_event(&mut self, event: crate::api::schema::EventEnvelope) {
-        self.run_plugin_event_hooks(&event);
+    pub(super) fn emit_event(&mut self, event: crate::api::types::EventEnvelope) {
         self.event_hub.push(event);
     }
 
     pub(crate) fn emit_pane_updated(&mut self, ws_idx: usize, pane_id: crate::layout::PaneId) {
         if let Some(pane) = self.pane_info(ws_idx, pane_id) {
-            self.emit_event(crate::api::schema::EventEnvelope {
-                event: crate::api::schema::EventKind::PaneUpdated,
-                data: crate::api::schema::EventData::PaneUpdated { pane },
+            self.emit_event(crate::api::types::EventEnvelope {
+                event: crate::api::types::EventKind::PaneUpdated,
+                data: crate::api::types::EventData::PaneUpdated { pane },
             });
         }
     }
 
+    pub(super) fn emit_workspace_updated(&mut self, ws_idx: usize) {
+        self.emit_event(crate::api::types::EventEnvelope {
+            event: crate::api::types::EventKind::WorkspaceUpdated,
+            data: crate::api::types::EventData::WorkspaceUpdated {
+                workspace: self.workspace_info(ws_idx),
+            },
+        });
+    }
+
     pub(crate) fn emit_workspace_token_updated(&mut self, ws_idx: usize) {
-        // Token updates bypass plugin hooks so a hook cannot refresh its own
-        // token and recursively trigger workspace.updated.
-        self.event_hub.push(crate::api::schema::EventEnvelope {
-            event: crate::api::schema::EventKind::WorkspaceMetadataUpdated,
-            data: crate::api::schema::EventData::WorkspaceMetadataUpdated {
+        self.event_hub.push(crate::api::types::EventEnvelope {
+            event: crate::api::types::EventKind::WorkspaceMetadataUpdated,
+            data: crate::api::types::EventData::WorkspaceMetadataUpdated {
                 workspace: self.workspace_info(ws_idx),
             },
         });
@@ -867,25 +723,25 @@ impl App {
     }
 
     pub(crate) fn emit_focus_api_events(&mut self, ws_idx: usize, pane_id: crate::layout::PaneId) {
-        self.emit_event(crate::api::schema::EventEnvelope {
-            event: crate::api::schema::EventKind::WorkspaceFocused,
-            data: crate::api::schema::EventData::WorkspaceFocused {
+        self.emit_event(crate::api::types::EventEnvelope {
+            event: crate::api::types::EventKind::WorkspaceFocused,
+            data: crate::api::types::EventData::WorkspaceFocused {
                 workspace_id: self.public_workspace_id(ws_idx),
             },
         });
         if let Some(tab_id) = self.public_tab_id(ws_idx, self.state.workspaces[ws_idx].active_tab) {
-            self.emit_event(crate::api::schema::EventEnvelope {
-                event: crate::api::schema::EventKind::TabFocused,
-                data: crate::api::schema::EventData::TabFocused {
+            self.emit_event(crate::api::types::EventEnvelope {
+                event: crate::api::types::EventKind::TabFocused,
+                data: crate::api::types::EventData::TabFocused {
                     tab_id,
                     workspace_id: self.public_workspace_id(ws_idx),
                 },
             });
         }
         if let Some(public_pane_id) = self.public_pane_id(ws_idx, pane_id) {
-            self.emit_event(crate::api::schema::EventEnvelope {
-                event: crate::api::schema::EventKind::PaneFocused,
-                data: crate::api::schema::EventData::PaneFocused {
+            self.emit_event(crate::api::types::EventEnvelope {
+                event: crate::api::types::EventKind::PaneFocused,
+                data: crate::api::types::EventData::PaneFocused {
                     pane_id: public_pane_id,
                     workspace_id: self.public_workspace_id(ws_idx),
                 },
@@ -944,17 +800,17 @@ impl App {
     }
 
     #[cfg(test)]
-    pub(crate) fn handle_api_request(&mut self, request: crate::api::schema::Request) -> String {
+    pub(crate) fn handle_api_request(&mut self, request: crate::api::types::Request) -> String {
         self.drain_all_internal_events();
         self.handle_api_request_after_internal_events_drained(request)
     }
 
     pub(crate) fn handle_api_request_after_internal_events_drained(
         &mut self,
-        request: crate::api::schema::Request,
+        request: crate::api::types::Request,
     ) -> String {
         self.sync_pending_terminal_titles();
-        use crate::api::schema::{
+        use crate::api::types::{
             ErrorBody, ErrorResponse, Method, ResponseResult, SuccessResponse,
         };
 
@@ -1029,43 +885,6 @@ impl App {
             Method::NotificationShow(params) => {
                 return self.handle_notification_show(request.id, params);
             }
-            Method::ReleaseNotesDismiss(params) => {
-                let Some(notes) = self.state.latest_release_notes.as_ref() else {
-                    return responses::encode_error(
-                        request.id,
-                        "stale_release_notes",
-                        "the release notes are no longer current",
-                    );
-                };
-                if notes.version != params.version {
-                    return responses::encode_error(
-                        request.id,
-                        "stale_release_notes",
-                        "the release notes are no longer current",
-                    );
-                }
-                let preview = notes.preview;
-                self.mark_release_notes_seen(preview);
-                return responses::encode_success(request.id, ResponseResult::Ok {});
-            }
-            Method::ProductAnnouncementDismiss(params) => {
-                let matches_current =
-                    self.state
-                        .product_announcement
-                        .as_ref()
-                        .is_some_and(|announcement| {
-                            announcement.version == params.version && announcement.id == params.id
-                        });
-                if !matches_current {
-                    return responses::encode_error(
-                        request.id,
-                        "stale_announcement",
-                        "the product announcement is no longer current",
-                    );
-                }
-                self.dismiss_product_announcement();
-                return responses::encode_success(request.id, ResponseResult::Ok {});
-            }
             Method::CommandInvoke(params) => {
                 return self.handle_command_invoke(request.id, params);
             }
@@ -1074,7 +893,7 @@ impl App {
                     request.id,
                     ResponseResult::ClientWindowTitle {
                         changed: false,
-                        reason: crate::api::schema::ClientWindowTitleReason::NoForegroundClient,
+                        reason: crate::api::types::ClientWindowTitleReason::NoForegroundClient,
                     },
                 );
             }
@@ -1101,29 +920,6 @@ impl App {
             }
             Method::WorkspaceClose(target) => {
                 return self.handle_workspace_close(request.id, target);
-            }
-            Method::WorktreeList(_) | Method::WorktreeOpen(_) => {
-                return responses::encode_error(
-                    request.id,
-                    "invalid_request",
-                    "worktree discovery is handled asynchronously by the app runtime",
-                );
-            }
-            Method::WorktreeCreate(params) => {
-                let _ = params;
-                return responses::encode_error(
-                    request.id,
-                    "invalid_request",
-                    "worktree.create is handled asynchronously by the app runtime",
-                );
-            }
-            Method::WorktreeRemove(params) => {
-                let _ = params;
-                return responses::encode_error(
-                    request.id,
-                    "invalid_request",
-                    "worktree.remove is handled asynchronously by the app runtime",
-                );
             }
             Method::TabList(params) => return self.handle_tab_list(request.id, params),
             Method::TabGet(target) => return self.handle_tab_get(request.id, target),
@@ -1245,39 +1041,6 @@ impl App {
             Method::IntegrationUninstall(params) => {
                 return self.handle_integration_uninstall(request.id, params);
             }
-            Method::PluginLink(params) => {
-                return self.handle_plugin_link(request.id, params);
-            }
-            Method::PluginList(params) => {
-                return self.handle_plugin_list(request.id, params);
-            }
-            Method::PluginUnlink(params) => {
-                return self.handle_plugin_unlink(request.id, params);
-            }
-            Method::PluginEnable(params) => {
-                return self.handle_plugin_enable(request.id, params);
-            }
-            Method::PluginDisable(params) => {
-                return self.handle_plugin_disable(request.id, params);
-            }
-            Method::PluginActionList(params) => {
-                return self.handle_plugin_action_list(request.id, params);
-            }
-            Method::PluginActionInvoke(params) => {
-                return self.handle_plugin_action_invoke(request.id, params);
-            }
-            Method::PluginLogList(params) => {
-                return self.handle_plugin_log_list(request.id, params);
-            }
-            Method::PluginPaneOpen(params) => {
-                return self.handle_plugin_pane_open(request.id, params);
-            }
-            Method::PluginPaneFocus(params) => {
-                return self.handle_plugin_pane_focus(request.id, params);
-            }
-            Method::PluginPaneClose(params) => {
-                return self.handle_plugin_pane_close(request.id, params);
-            }
             _ => {
                 return responses::encode_error(
                     request.id,
@@ -1293,9 +1056,9 @@ impl App {
     fn handle_notification_show(
         &mut self,
         id: String,
-        params: crate::api::schema::NotificationShowParams,
+        params: crate::api::types::NotificationShowParams,
     ) -> String {
-        use crate::api::schema::{NotificationShowReason, ResponseResult};
+        use crate::api::types::{NotificationShowReason, ResponseResult};
 
         let Some(title) = sanitized_notification_text(&params.title, 80) else {
             return responses::encode_error(id, "invalid_params", "notification title is empty");
@@ -1316,7 +1079,7 @@ impl App {
                     let previous_toast = self.state.toast.clone();
                     self.mark_api_notification_shown(Instant::now());
                     self.state.toast = Some(crate::app::state::ToastNotification {
-                        kind: ToastKind::UpdateInstalled,
+                        kind: ToastKind::Info,
                         title,
                         context: body.unwrap_or_default(),
                         position: params.position,
@@ -1385,9 +1148,9 @@ fn sanitized_notification_text(value: &str, max_chars: usize) -> Option<String> 
 fn agent_manifest_info(
     summary: crate::detect::manifest::AgentManifestSummary,
     update_status: &crate::detect::manifest_update::ManifestUpdateStatus,
-) -> crate::api::schema::AgentManifestInfo {
+) -> crate::api::types::AgentManifestInfo {
     let remote = update_status.agent_status(summary.agent);
-    crate::api::schema::AgentManifestInfo {
+    crate::api::types::AgentManifestInfo {
         agent: crate::detect::agent_label(summary.agent).to_string(),
         source: summary.active_source.label(),
         source_kind: summary.active_source.kind().to_string(),
@@ -1507,92 +1270,6 @@ mod tests {
         .expect("matching agent detection runtime should be reset");
     }
 
-    #[test]
-    fn product_announcement_dismiss_requires_current_identity() {
-        let (_api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
-        let mut app = App::new(
-            &crate::config::Config::default(),
-            crate::app::AppPolicy::TEST,
-            None,
-            api_rx,
-            crate::api::EventHub::default(),
-        );
-        app.state.product_announcement = Some(crate::app::state::ProductAnnouncementState {
-            version: "0.8.2".into(),
-            id: "client-shell".into(),
-            title: "Client shell".into(),
-            body: "announcement".into(),
-            scroll: 0,
-            preview: true,
-        });
-
-        let stale = app.handle_api_request(crate::api::schema::Request {
-            id: "stale".into(),
-            method: crate::api::schema::Method::ProductAnnouncementDismiss(
-                crate::api::schema::ProductAnnouncementDismissParams {
-                    version: "0.8.2".into(),
-                    id: "old".into(),
-                },
-            ),
-        });
-        let stale: serde_json::Value = serde_json::from_str(&stale).unwrap();
-        assert_eq!(stale["error"]["code"], "stale_announcement");
-        assert!(app.state.product_announcement.is_some());
-
-        let dismissed = app.handle_api_request(crate::api::schema::Request {
-            id: "dismiss".into(),
-            method: crate::api::schema::Method::ProductAnnouncementDismiss(
-                crate::api::schema::ProductAnnouncementDismissParams {
-                    version: "0.8.2".into(),
-                    id: "client-shell".into(),
-                },
-            ),
-        });
-        let dismissed: serde_json::Value = serde_json::from_str(&dismissed).unwrap();
-        assert_eq!(dismissed["result"]["type"], "ok");
-        assert!(app.state.product_announcement.is_none());
-    }
-
-    #[test]
-    fn release_notes_dismiss_requires_current_version() {
-        let (_api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
-        let mut app = App::new(
-            &crate::config::Config::default(),
-            crate::app::AppPolicy::TEST,
-            None,
-            api_rx,
-            crate::api::EventHub::default(),
-        );
-        app.state.latest_release_notes = Some(crate::release_notes::ReleaseNotes {
-            version: "99.99.99".into(),
-            body: "release notes".into(),
-            preview: true,
-        });
-
-        let stale = app.handle_api_request(crate::api::schema::Request {
-            id: "stale".into(),
-            method: crate::api::schema::Method::ReleaseNotesDismiss(
-                crate::api::schema::ReleaseNotesDismissParams {
-                    version: "0.8.2".into(),
-                },
-            ),
-        });
-        let stale: serde_json::Value = serde_json::from_str(&stale).unwrap();
-        assert_eq!(stale["error"]["code"], "stale_release_notes");
-
-        let dismissed = app.handle_api_request(crate::api::schema::Request {
-            id: "dismiss".into(),
-            method: crate::api::schema::Method::ReleaseNotesDismiss(
-                crate::api::schema::ReleaseNotesDismissParams {
-                    version: "99.99.99".into(),
-                },
-            ),
-        });
-        let dismissed: serde_json::Value = serde_json::from_str(&dismissed).unwrap();
-        assert_eq!(dismissed["result"]["type"], "ok");
-        assert!(app.state.latest_release_notes.is_some());
-    }
-
     #[tokio::test]
     async fn server_reload_agent_manifests_resets_detection_runtimes() {
         let (_api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -1622,10 +1299,10 @@ mod tests {
         let reset_notify = runtime.agent_detection_reset_notify_for_test();
         app.terminal_runtimes.insert(terminal_id.clone(), runtime);
 
-        let response = app.handle_api_request(crate::api::schema::Request {
+        let response = app.handle_api_request(crate::api::types::Request {
             id: "reload_manifests".into(),
-            method: crate::api::schema::Method::ServerReloadAgentManifests(
-                crate::api::schema::EmptyParams::default(),
+            method: crate::api::types::Method::ServerReloadAgentManifests(
+                crate::api::types::EmptyParams::default(),
             ),
         });
         let response: serde_json::Value = serde_json::from_str(&response).unwrap();
@@ -1670,10 +1347,10 @@ mod tests {
         let reset_notify = runtime.agent_detection_reset_notify_for_test();
         app.terminal_runtimes.insert(terminal_id, runtime);
 
-        let response = app.handle_api_request(crate::api::schema::Request {
+        let response = app.handle_api_request(crate::api::types::Request {
             id: "manifest_status".into(),
-            method: crate::api::schema::Method::ServerAgentManifests(
-                crate::api::schema::EmptyParams::default(),
+            method: crate::api::types::Method::ServerAgentManifests(
+                crate::api::types::EmptyParams::default(),
             ),
         });
         let response: serde_json::Value = serde_json::from_str(&response).unwrap();
@@ -1722,9 +1399,9 @@ mod tests {
         app.terminal_runtimes.insert(terminal_id, runtime);
         let target = app.public_pane_id(0, pane_id).unwrap();
 
-        let response = app.handle_api_request(crate::api::schema::Request {
+        let response = app.handle_api_request(crate::api::types::Request {
             id: "agent_explain".into(),
-            method: crate::api::schema::Method::AgentExplain(crate::api::schema::AgentTarget {
+            method: crate::api::types::Method::AgentExplain(crate::api::types::AgentTarget {
                 target,
             }),
         });
@@ -1769,9 +1446,9 @@ mod tests {
         app.terminal_runtimes.insert(terminal_id, runtime);
         let target = app.public_pane_id(0, pane_id).unwrap();
 
-        let response = app.handle_api_request(crate::api::schema::Request {
+        let response = app.handle_api_request(crate::api::types::Request {
             id: "agent_explain_omp".into(),
-            method: crate::api::schema::Method::AgentExplain(crate::api::schema::AgentTarget {
+            method: crate::api::types::Method::AgentExplain(crate::api::types::AgentTarget {
                 target,
             }),
         });
@@ -1800,10 +1477,10 @@ mod tests {
         app.terminal_runtimes.insert(terminal_id, runtime);
         let target = app.public_pane_id(0, pane_id).unwrap();
 
-        let response = app.handle_api_request(crate::api::schema::Request {
+        let response = app.handle_api_request(crate::api::types::Request {
             id: "process_info".into(),
-            method: crate::api::schema::Method::PaneProcessInfo(
-                crate::api::schema::PaneProcessInfoParams {
+            method: crate::api::types::Method::PaneProcessInfo(
+                crate::api::types::PaneProcessInfoParams {
                     pane_id: Some(target.clone()),
                 },
             ),
@@ -1825,10 +1502,10 @@ mod tests {
             crate::api::EventHub::default(),
         );
 
-        let set = app.handle_api_request(crate::api::schema::Request {
+        let set = app.handle_api_request(crate::api::types::Request {
             id: "title_set".into(),
-            method: crate::api::schema::Method::ClientWindowTitleSet(
-                crate::api::schema::ClientWindowTitleSetParams {
+            method: crate::api::types::Method::ClientWindowTitleSet(
+                crate::api::types::ClientWindowTitleSetParams {
                     title: "plugin review".into(),
                 },
             ),
@@ -1838,10 +1515,10 @@ mod tests {
         assert_eq!(set["result"]["changed"], false);
         assert_eq!(set["result"]["reason"], "no_foreground_client");
 
-        let clear = app.handle_api_request(crate::api::schema::Request {
+        let clear = app.handle_api_request(crate::api::types::Request {
             id: "title_clear".into(),
-            method: crate::api::schema::Method::ClientWindowTitleClear(
-                crate::api::schema::EmptyParams::default(),
+            method: crate::api::types::Method::ClientWindowTitleClear(
+                crate::api::types::EmptyParams::default(),
             ),
         });
         let clear: serde_json::Value = serde_json::from_str(&clear).unwrap();
@@ -2093,16 +1770,16 @@ mod tests {
         let events = event_hub.events_after(0);
         let pane_exited = events
             .iter()
-            .position(|(_, event)| event.event == crate::api::schema::EventKind::PaneExited)
+            .position(|(_, event)| event.event == crate::api::types::EventKind::PaneExited)
             .expect("pane.exited should be emitted");
         let layout_updated = events
             .iter()
-            .position(|(_, event)| event.event == crate::api::schema::EventKind::LayoutUpdated)
+            .position(|(_, event)| event.event == crate::api::types::EventKind::LayoutUpdated)
             .expect("layout.updated should be emitted");
         assert!(pane_exited < layout_updated);
         assert!(matches!(
             &events[layout_updated].1.data,
-            crate::api::schema::EventData::LayoutUpdated { layout }
+            crate::api::types::EventData::LayoutUpdated { layout }
                 if layout.tab_id == tab_id && layout.panes.len() == 1
         ));
     }
@@ -2149,9 +1826,9 @@ mod tests {
             );
             assert!(event_hub.events_after(0).iter().any(|(_, event)| matches!(
                 &event.data,
-                crate::api::schema::EventData::PaneAgentDetected {
+                crate::api::types::EventData::PaneAgentDetected {
                     released: true,
-                    final_status: Some(crate::api::schema::AgentStatus::Idle),
+                    final_status: Some(crate::api::types::AgentStatus::Idle),
                     ..
                 }
             )));
@@ -2207,7 +1884,7 @@ mod tests {
         assert_eq!(terminal.agent_name.as_deref(), Some("reviewer"));
         assert!(event_hub.events_after(0).iter().any(|(_, event)| matches!(
             event.data,
-            crate::api::schema::EventData::PaneAgentDetected { released: true, .. }
+            crate::api::types::EventData::PaneAgentDetected { released: true, .. }
         )));
     }
 
@@ -2251,11 +1928,11 @@ mod tests {
         let events = event_hub.events_after(0);
         let layout_updated = events
             .iter()
-            .rposition(|(_, event)| event.event == crate::api::schema::EventKind::LayoutUpdated)
+            .rposition(|(_, event)| event.event == crate::api::types::EventKind::LayoutUpdated)
             .expect("layout.updated should be emitted");
         assert!(matches!(
             &events[layout_updated].1.data,
-            crate::api::schema::EventData::LayoutUpdated { layout }
+            crate::api::types::EventData::LayoutUpdated { layout }
                 if layout.tab_id == tab_id && layout.zoomed
         ));
     }
@@ -2410,66 +2087,6 @@ mod tests {
             app.runtime_exit_action(pane_id),
             RuntimeExitAction::ClosePane
         );
-    }
-
-    #[test]
-    fn stalled_worktree_runtime_exit_closes_pane() {
-        let (_api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
-        let mut app = App::new(
-            &crate::config::Config::default(),
-            crate::app::AppPolicy::TEST,
-            None,
-            api_rx,
-            crate::api::EventHub::default(),
-        );
-        let workspace = crate::workspace::Workspace::test_new("worktree");
-        let pane_id = workspace.tabs[0].root_pane;
-        let terminal_id = workspace.terminal_id(pane_id).cloned().unwrap();
-        app.state.workspaces = vec![workspace];
-        app.state.ensure_test_terminals();
-        #[cfg(windows)]
-        {
-            app.state.default_shell = "powershell.exe".into();
-            app.state.shell_mode = crate::config::ShellModeConfig::NonLogin;
-            let terminal = app.state.terminals.get_mut(&terminal_id).unwrap();
-            terminal.set_detected_state(Some(Agent::Codex), AgentState::Working);
-            terminal.set_detected_state_with_screen_signals_at(
-                Some(Agent::Codex),
-                AgentState::Idle,
-                false,
-                false,
-                false,
-                true,
-                std::time::Instant::now(),
-            );
-            assert_eq!(
-                app.runtime_exit_action(pane_id),
-                RuntimeExitAction::RespawnShell
-            );
-        }
-        app.pending_worktree_remove_runtime_exits.insert(pane_id, 1);
-        app.pending_worktree_remove_runtime_restores
-            .insert(pane_id, 8);
-
-        app.handle_internal_event(AppEvent::WorktreeRuntimeRestoreFailed {
-            pane_id,
-            operation_id: 7,
-        });
-        assert_eq!(
-            app.pending_worktree_remove_runtime_restores.get(&pane_id),
-            Some(&8)
-        );
-        assert!(app.event_rx.try_recv().is_err());
-
-        app.handle_internal_event(AppEvent::WorktreeRuntimeRestoreFailed {
-            pane_id,
-            operation_id: 8,
-        });
-
-        assert!(app.find_pane(pane_id).is_none());
-        assert!(app.terminal_runtimes.get(&terminal_id).is_none());
-        assert!(app.pending_worktree_remove_runtime_exits.is_empty());
-        assert!(app.pending_worktree_remove_runtime_restores.is_empty());
     }
 
     #[test]

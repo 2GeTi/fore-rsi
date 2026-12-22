@@ -160,38 +160,18 @@ mod tests {
     fn completions_hide_private_commands_arguments_and_values() {
         let mut root = crate::cli::spec::command();
         root.build();
-        let family = |name: &str| root.find_subcommand(name).expect("family");
-        let plugin = family("plugin");
-        let open = plugin
-            .find_subcommand("pane")
-            .and_then(|pane| pane.find_subcommand("open"))
-            .expect("plugin pane open");
-        let worktree = family("worktree");
+        let workspace = root.find_subcommand("workspace").expect("workspace");
+        let close = workspace.find_subcommand("close").expect("workspace close");
         for shell in super::SUPPORTED_SHELLS {
             let shell = super::parse_shell(shell).expect("supported shell");
             let full = script(shell, &root);
             assert!(!full.contains("live-handoff"), "{shell}: hidden command");
             assert!(!advertises(&full, "group"), "{shell}: hidden group");
             assert!(advertises(&full, "version"), "{shell}: public root flag");
-            let worktree = script(shell, worktree);
+            let close = script(shell, close);
             assert!(
-                !advertises(&worktree, "json"),
-                "{shell}: hidden worktree json"
-            );
-            assert!(
-                advertises(&worktree, "base"),
-                "{shell}: public worktree flag"
-            );
-            let plugin = script(shell, open);
-            for hidden in ["width", "height"] {
-                assert!(!advertises(&plugin, hidden), "{shell}: hidden {hidden}");
-            }
-            for hidden in ["popup", "fullscreen"] {
-                assert!(!plugin.contains(hidden), "{shell}: hidden {hidden}");
-            }
-            assert!(
-                advertises(&plugin, "placement"),
-                "{shell}: public placement"
+                !advertises(&close, "group"),
+                "{shell}: hidden workspace close group"
             );
         }
     }

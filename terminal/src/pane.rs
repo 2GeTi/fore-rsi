@@ -3674,7 +3674,7 @@ impl PaneRuntime {
         col: u16,
         row: u16,
         resolve: fn(&str, usize) -> Option<std::ops::Range<usize>>,
-    ) -> Vec<crate::api::schema::PaneLinkRegion> {
+    ) -> Vec<crate::api::types::PaneLinkRegion> {
         self.terminal.link_regions_at(col, row, resolve)
     }
 
@@ -6744,11 +6744,8 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(1);
         let pane_id = PaneId::from_raw(42);
 
-        tx.try_send(AppEvent::UpdateReady {
-            version: "9.9.9".into(),
-            install_command: "herdr update".into(),
-        })
-        .unwrap();
+        tx.try_send(AppEvent::TerminalBell { pane_id, count: 1 })
+            .unwrap();
 
         let publish = publish_state_changed_event(
             tx.clone(),
@@ -6775,7 +6772,7 @@ mod tests {
             .await
             .expect("queue should yield first event")
             .expect("sender still alive");
-        assert!(matches!(first, AppEvent::UpdateReady { .. }));
+        assert!(matches!(first, AppEvent::TerminalBell { .. }));
 
         tokio::time::timeout(std::time::Duration::from_millis(50), async {
             (&mut publish).await;

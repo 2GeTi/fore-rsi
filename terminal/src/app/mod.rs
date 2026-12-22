@@ -2,7 +2,7 @@
 //!
 //! - `state.rs` — `AppState`, `Mode`, and pure session data structures
 //! - `actions.rs` — deterministic state and event transitions without PTYs or async I/O
-//! - `config_reload.rs` — live `config.toml` reload diffing and announcement status persistence
+//! - `config_reload.rs` — live `config.toml` reload diffing
 //! - `theme_sync.rs` — theme runtime resolution and host-terminal appearance synchronization
 
 pub(crate) mod actions;
@@ -38,7 +38,6 @@ pub(crate) use theme_sync::{
 };
 mod window_title;
 pub(crate) mod workflow_panes;
-mod worktrees;
 
 use std::collections::HashMap;
 #[cfg(unix)]
@@ -81,7 +80,6 @@ pub(crate) struct AppPolicy {
     pub(crate) auto_shell_workspace: bool,
     pub(crate) restore_session: bool,
     pub(crate) persist_session: bool,
-    pub(crate) persist_plugin_registry: bool,
     pub(crate) background_updates: bool,
 }
 
@@ -90,7 +88,6 @@ impl AppPolicy {
         auto_shell_workspace: crate::build_info::FORERSI_VERSION.is_none(),
         restore_session: true,
         persist_session: true,
-        persist_plugin_registry: true,
         background_updates: true,
     };
 
@@ -99,7 +96,6 @@ impl AppPolicy {
         auto_shell_workspace: true,
         restore_session: false,
         persist_session: false,
-        persist_plugin_registry: false,
         background_updates: false,
     };
 
@@ -137,16 +133,8 @@ pub struct App {
         Vec<(String, crate::workspace::WorktreeSpaceMembership)>,
     pub(crate) restored_worktree_validation_retry_at: Option<Instant>,
     pub(crate) git_status_cache: HashMap<std::path::PathBuf, crate::workspace::GitStatusCacheEntry>,
-    pub(crate) pending_api_worktree_creates: HashMap<std::path::PathBuf, u64>,
-    pub(crate) worktree_read_slots: std::sync::Arc<tokio::sync::Semaphore>,
-    pub(crate) pending_api_worktree_removes: HashMap<String, u64>,
-    pub(crate) pending_api_worktree_remove_paths: HashMap<std::path::PathBuf, u64>,
-    pub(crate) pending_worktree_remove_runtime_exits: HashMap<crate::layout::PaneId, usize>,
-    pub(crate) pending_worktree_remove_runtime_restores: HashMap<crate::layout::PaneId, u64>,
-    pub(crate) next_api_worktree_operation_id: u64,
-    pub(crate) next_auto_update_check: Option<Instant>,
+    pub(crate) pending_expected_runtime_exits: HashMap<crate::layout::PaneId, usize>,
     pub(crate) next_agent_manifest_update_check: Option<Instant>,
-    pub(crate) update_version_check_enabled: bool,
     pub(crate) update_manifest_check_enabled: bool,
     pub(crate) loaded_host_cursor: crate::config::HostCursorModeConfig,
     pub(crate) agent_metadata_deadline: Option<Instant>,
@@ -179,14 +167,6 @@ pub struct App {
     pub(crate) config_reloaded_from_disk: bool,
     client_shell_keybindings_profile: Option<String>,
     endpoint_commands: custom_commands::EndpointCommandRegistry,
-    // Drop after terminal runtimes have shut down their processes. Command
-    // workers retain their own references until completion.
-    // ponytail: server-lifetime pins defer reclamation until restart; use
-    // per-pane leases only if reclamation during long-running sessions matters.
-    pub(crate) plugin_installation_leases: crate::plugin_installations::Leases,
-    // False when startup could not pin every installation; cleanup could
-    // otherwise reclaim files a restored consumer still uses.
-    pub(crate) plugin_installation_cleanup_allowed: bool,
 }
 
 impl App {
@@ -231,23 +211,6 @@ impl App {
         let mut restored_terminals = std::collections::HashMap::new();
         let mut restored_terminal_runtimes = crate::terminal::TerminalRuntimeRegistry::new();
         let snapshot = policy.restore_session.then(crate::persist::load).flatten();
-        let mut plugin_installation_leases = crate::plugin_installations::Leases::new();
-        let mut plugin_installation_cleanup_allowed = true;
-        if policy.persist_plugin_registry {
-            let restored_cwds = snapshot
-                .as_ref()
-                .into_iter()
-                .flat_map(|snapshot| &snapshot.workspaces)
-                .flat_map(|workspace| &workspace.tabs)
-                .flat_map(|tab| tab.panes.values())
-                .map(|pane| pane.cwd.clone())
-                .collect::<Vec<_>>();
-            plugin_installation_cleanup_allowed = crate::plugin_installations::retain_startup(
-                &mut plugin_installation_leases,
-                &restored_cwds,
-                false,
-            );
-        }
         let session_writer = Arc::new(std::sync::Mutex::new(crate::persist::SessionWriter::new(
             policy.restore_session && snapshot.is_none(),
         )));
@@ -288,23 +251,10 @@ impl App {
         let agent_panel_sort =
             config_reload::agent_panel_sort_from_config(config.ui.agent_panel_sort);
 
-        let worktree_directory =
-            crate::worktree::expand_tilde_absolute_path(&config.worktrees.directory);
-
         info!(
             pane_scrollback_limit_bytes = config.advanced.scrollback_limit_bytes,
             "using pane scrollback configuration"
         );
-
-        let latest_release_notes = crate::release_notes::load_latest();
-        let update_available = latest_release_notes
-            .as_ref()
-            .filter(|notes| notes.preview)
-            .map(|notes| notes.version.clone());
-        let latest_release_notes_available = latest_release_notes.is_some();
-        let update_install_command = crate::update::update_install_command().to_string();
-        let startup_product_announcement =
-            crate::product_announcements::load_unseen_for_current_version();
 
         let mode = if active.is_some() {
             state::Mode::Terminal
@@ -337,26 +287,10 @@ impl App {
             mode,
             should_quit: false,
             request_client_config_reload: false,
-            worktree_directory,
-            latest_release_notes,
-            product_announcement: startup_product_announcement.map(|announcement| {
-                state::ProductAnnouncementState {
-                    version: announcement.version,
-                    id: announcement.id,
-                    title: announcement.title,
-                    body: announcement.body,
-                    scroll: 0,
-                    preview: announcement.preview,
-                }
-            }),
             view: state::ViewState {
                 terminal_area: Rect::default(),
                 pane_infos: Vec::new(),
             },
-            update_available,
-            update_install_command,
-            latest_release_notes_available,
-            update_dismissed: false,
             config_diagnostic,
             toast: None,
             pending_agent_notifications: std::collections::HashMap::new(),
@@ -402,15 +336,7 @@ impl App {
             },
             agent_manifest_summaries,
             agent_manifest_update_status: crate::detect::manifest_update::load_status(),
-            installed_plugins: load_plugin_registry(
-                policy.persist_plugin_registry,
-                &mut plugin_installation_leases,
-            ),
-            plugin_panes: std::collections::HashMap::new(),
             popup_pane: None,
-            plugin_command_logs: Vec::new(),
-            next_plugin_command_log_id: 1,
-            plugin_commands_in_flight: 0,
             host_terminal_theme: crate::terminal_theme::TerminalTheme::default(),
             host_cell_size: crate::kitty_graphics::HostCellSize::default(),
             session_dirty: false,
@@ -419,23 +345,10 @@ impl App {
 
         state.terminals = restored_terminals;
 
-        // Background auto-update is disabled for non-persistent test apps
-        // and in debug/test builds so local development never mutates the
-        // running binary out from under spawned test processes.
-        let version_check_enabled =
-            background_update_check_enabled(policy.background_updates, config.update.version_check);
         let manifest_check_enabled = background_update_check_enabled(
             policy.background_updates,
             config.update.manifest_check,
         );
-        if version_check_enabled {
-            let update_tx = event_tx.clone();
-            if let Err(err) = crate::thread_spawn::spawn_named("herdr-update-check", move || {
-                crate::update::auto_update(update_tx)
-            }) {
-                tracing::warn!(err = %err, "failed to spawn update check thread");
-            }
-        }
         if manifest_check_enabled {
             let manifest_update_tx = event_tx.clone();
             if let Err(err) = crate::thread_spawn::spawn_named("herdr-manifest-check", move || {
@@ -456,8 +369,6 @@ impl App {
             custom_commands::EndpointCommandRegistry::new(&state.keybinds.custom_commands);
 
         let mut app = Self {
-            plugin_installation_leases,
-            plugin_installation_cleanup_allowed,
             config_diagnostic_deadline: None,
             toast_deadline: None,
             last_api_notification_at: None,
@@ -477,18 +388,9 @@ impl App {
             pending_restored_worktree_spaces: Vec::new(),
             restored_worktree_validation_retry_at: None,
             git_status_cache: HashMap::new(),
-            pending_api_worktree_creates: HashMap::new(),
-            worktree_read_slots: std::sync::Arc::new(tokio::sync::Semaphore::new(8)),
-            pending_api_worktree_removes: HashMap::new(),
-            pending_api_worktree_remove_paths: HashMap::new(),
-            pending_worktree_remove_runtime_exits: HashMap::new(),
-            pending_worktree_remove_runtime_restores: HashMap::new(),
-            next_api_worktree_operation_id: 1,
-            next_auto_update_check: version_check_enabled
-                .then_some(Instant::now() + AUTO_UPDATE_CHECK_INTERVAL),
+            pending_expected_runtime_exits: HashMap::new(),
             next_agent_manifest_update_check: manifest_check_enabled
                 .then_some(Instant::now() + AUTO_UPDATE_CHECK_INTERVAL),
-            update_version_check_enabled: config.update.version_check,
             update_manifest_check_enabled: config.update.manifest_check,
             loaded_host_cursor: config.ui.host_cursor,
             agent_metadata_deadline: None,
@@ -554,13 +456,6 @@ impl App {
             api_rx,
             event_hub,
         )?;
-        if !crate::plugin_installations::retain_startup(
-            &mut app.plugin_installation_leases,
-            &[],
-            true,
-        ) {
-            app.plugin_installation_cleanup_allowed = false;
-        }
         let (workspaces, terminals, runtimes) = crate::persist::restore_handoff(
             snapshot,
             config.advanced.scrollback_limit_bytes,
@@ -634,13 +529,6 @@ impl App {
     }
 }
 
-pub(crate) fn load_plugin_manifest(
-    path: &str,
-    enabled: bool,
-) -> Result<crate::api::schema::InstalledPluginInfo, (&'static str, String)> {
-    api::plugins::load_plugin_manifest(path, enabled)
-}
-
 fn auto_updates_enabled(background_updates: bool) -> bool {
     background_updates && !cfg!(debug_assertions) && crate::build_info::FORERSI_VERSION.is_none()
 }
@@ -650,24 +538,4 @@ pub(super) fn background_update_check_enabled(
     check_enabled: bool,
 ) -> bool {
     auto_updates_enabled(background_updates) && check_enabled
-}
-
-fn load_plugin_registry(
-    persist_plugin_registry: bool,
-    leases: &mut crate::plugin_installations::Leases,
-) -> crate::app::state::InstalledPluginRegistry {
-    if !persist_plugin_registry {
-        return std::collections::HashMap::new();
-    }
-    let entries = crate::plugin_installations::load(leases).unwrap_or_else(|err| {
-        tracing::warn!(%err, "failed to load plugin installations");
-        Vec::new()
-    });
-    let entries = crate::persist::plugin_registry::reload_manifests(entries, |path, enabled| {
-        crate::app::api::plugins::load_plugin_manifest(path, enabled).map_err(|(_, msg)| msg)
-    });
-    entries
-        .into_iter()
-        .map(|plugin| (plugin.plugin_id.clone(), plugin))
-        .collect()
 }

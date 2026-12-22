@@ -53,7 +53,7 @@ fn plus_commands_survive_snapshots_and_reload_for_both_keybinding_sources() {
                         outcome.actions
                     );
                 };
-                let crate::api::schema::Method::CommandInvoke(params) = &request.method else {
+                let crate::api::types::Method::CommandInvoke(params) = &request.method else {
                     panic!("expected command.invoke");
                 };
                 assert_eq!(params.command_id, command_id);
@@ -85,7 +85,7 @@ fn shell_new_controls_use_the_same_client_action_routes_as_keybinds() {
     };
     assert!(matches!(
         request.method,
-        crate::api::schema::Method::WorkspaceCreate(_)
+        crate::api::types::Method::WorkspaceCreate(_)
     ));
 
     let new_tab = state.hits.new_tab;
@@ -104,83 +104,6 @@ fn shell_new_controls_use_the_same_client_action_routes_as_keybinds() {
             ..
         }))
     ));
-}
-
-#[test]
-fn remote_client_preferences_keep_the_same_identity_across_bridge_processes() {
-    let first = ClientShellConfig::from_config(&Config::default()).with_endpoint_preferences(
-        std::path::Path::new("/tmp/herdr-remote-100-dev-agents.sock"),
-        Some(r#"["dev", "agents"]"#),
-    );
-    let next = ClientShellConfig::from_config(&Config::default()).with_endpoint_preferences(
-        std::path::Path::new("/tmp/herdr-remote-200-dev-agents.sock"),
-        Some(r#"["dev", "agents"]"#),
-    );
-    assert_eq!(first.preferences_path, next.preferences_path);
-    let root =
-        std::env::temp_dir().join(format!("herdr-remote-preferences-{}", std::process::id()));
-    let first_path = root.join(
-        first
-            .preferences_path
-            .as_ref()
-            .unwrap()
-            .file_name()
-            .unwrap(),
-    );
-    let next_path = root.join(next.preferences_path.as_ref().unwrap().file_name().unwrap());
-    let mut state = ClientShellState::new(first.with_preferences_path(first_path));
-    state.sidebar_width = 31;
-    state.sidebar_width_manual = true;
-    state.sidebar_collapsed = true;
-    state.sidebar_collapsed_manual = true;
-    state.persist_chrome_preferences(&mut ClientShellInput::default());
-    let restored = ClientShellState::new(next.with_preferences_path(next_path));
-    assert_eq!(restored.sidebar_width, 31);
-    assert!(restored.sidebar_collapsed);
-    std::fs::remove_dir_all(root).unwrap();
-
-    let local_socket = std::path::Path::new("/tmp/local.sock");
-    for identity in [
-        None,
-        Some("invalid"),
-        Some(r#"["dev", ""]"#),
-        Some(r#"["", "agents"]"#),
-    ] {
-        let config = ClientShellConfig::from_config(&Config::default())
-            .with_endpoint_preferences(local_socket, identity);
-        assert_eq!(
-            config.preferences_path,
-            Some(super::super::preferences::path_for_local_endpoint(
-                local_socket
-            ))
-        );
-    }
-}
-
-#[test]
-fn remote_client_preferences_process_child() {
-    if std::env::var("HERDR_TEST_PREFERENCES_CHILD").as_deref() != Ok("1") {
-        return;
-    }
-    let expected_path = super::super::preferences::path_for_remote_endpoint("dev", "agents");
-    if !expected_path.exists() {
-        super::super::preferences::store(
-            expected_path.as_path(),
-            super::super::preferences::ClientChromePreferences {
-                sidebar_width: Some(31),
-                sidebar_collapsed: Some(true),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-    }
-    let socket = crate::server::socket_paths::client_socket_path();
-    let config = ClientShellConfig::from_config(&Config::default())
-        .with_process_endpoint_preferences(&socket);
-    assert_eq!(config.preferences_path, Some(expected_path));
-    let restored = ClientShellState::new(config);
-    assert_eq!(restored.sidebar_width, 31);
-    assert!(restored.sidebar_collapsed);
 }
 
 #[test]
@@ -396,7 +319,7 @@ fn prefix_endpoint_action_uses_public_api_with_stable_ids() {
     };
     assert_eq!(boot_id, "boot-1");
     match &request.method {
-        crate::api::schema::Method::TabCreate(params) => {
+        crate::api::types::Method::TabCreate(params) => {
             assert_eq!(params.workspace_id.as_deref(), Some("ws_1"));
             assert!(params.focus);
         }
@@ -467,7 +390,7 @@ command = "local-only"
     let [ClientShellAction::Endpoint { request, .. }] = &command_outcome.actions[..] else {
         panic!("expected surviving endpoint command binding");
     };
-    let crate::api::schema::Method::CommandInvoke(params) = &request.method else {
+    let crate::api::types::Method::CommandInvoke(params) = &request.method else {
         panic!("expected command invocation");
     };
     assert_eq!(params.command_id, "cmd_loaded_endpoint");
@@ -567,7 +490,7 @@ fn custom_binding_invokes_only_the_endpoint_manifest_id() {
     let [ClientShellAction::Endpoint { request, .. }] = &outcome.actions[..] else {
         panic!("expected endpoint command invocation");
     };
-    let crate::api::schema::Method::CommandInvoke(params) = &request.method else {
+    let crate::api::types::Method::CommandInvoke(params) = &request.method else {
         panic!("expected command.invoke");
     };
     assert_eq!(params.command_id, "cmd_0123456789abcdef0123456789abcdef");
@@ -581,57 +504,6 @@ fn custom_binding_invokes_only_the_endpoint_manifest_id() {
 }
 
 #[test]
-fn plugin_command_carries_client_owned_selection_coordinates() {
-    let mut state = ClientShellState::new(ClientShellConfig::from_config(&Config::default()));
-    let binding = crate::config::CustomCommandKeybind {
-        bindings: crate::config::ActionKeybinds::prefix("p"),
-        label: "prefix+p".into(),
-        command: "plugin.action".into(),
-        action: crate::config::CustomCommandAction::PluginAction,
-        description: None,
-        width: None,
-        height: None,
-    };
-    let mut projection = snapshot();
-    projection
-        .commands
-        .push(crate::protocol::ClientShellCommand {
-            command_id: "cmd_plugin".into(),
-            binding_label: binding.label.clone(),
-            binding_labels: binding.bindings.labels(),
-            action: crate::protocol::ClientShellCommandAction::PluginAction,
-            description: None,
-        });
-    state.set_snapshot(Box::new(projection));
-    let mut pane_surface = surface();
-    pane_surface.panes[0].content_revision = 42;
-    state.set_pane_surface(pane_surface);
-    let mut selection =
-        crate::selection::Selection::absolute_range("pane_1".to_owned(), (2, 3), (4, 5));
-    assert!(selection.finish());
-    state.selection = Some(selection);
-
-    let mut outcome = ClientShellInput::default();
-    state.record_binding(crate::input::KeybindMatch::Command(binding), &mut outcome);
-
-    let [ClientShellAction::Endpoint { request, .. }] = &outcome.actions[..] else {
-        panic!("expected endpoint command invocation");
-    };
-    let crate::api::schema::Method::CommandInvoke(params) = &request.method else {
-        panic!("expected command.invoke");
-    };
-    assert_eq!(
-        params.selection,
-        Some(crate::api::schema::PaneSelectionReadParams {
-            pane_id: "pane_1".into(),
-            anchor: crate::api::schema::PaneTextPoint { row: 2, col: 3 },
-            cursor: crate::api::schema::PaneTextPoint { row: 4, col: 5 },
-            content_revision: Some(42),
-        })
-    );
-}
-
-#[test]
 fn unavailable_endpoint_method_is_disabled_without_disconnect() {
     let mut state = ClientShellState::new(ClientShellConfig::from_config(&Config::default()));
     state.set_snapshot(Box::new(snapshot()));
@@ -640,7 +512,7 @@ fn unavailable_endpoint_method_is_disabled_without_disconnect() {
     let mut outcome = ClientShellInput::default();
 
     state.push_endpoint_method(
-        crate::api::schema::Method::WorkspaceFocus(crate::api::schema::WorkspaceTarget {
+        crate::api::types::Method::WorkspaceFocus(crate::api::types::WorkspaceTarget {
             workspace_id: "missing".into(),
         }),
         &mut outcome,
@@ -659,7 +531,7 @@ fn unavailable_endpoint_method_is_disabled_without_disconnect() {
 
     let mut repeated = ClientShellInput::default();
     state.push_endpoint_method(
-        crate::api::schema::Method::WorkspaceFocus(crate::api::schema::WorkspaceTarget {
+        crate::api::types::Method::WorkspaceFocus(crate::api::types::WorkspaceTarget {
             workspace_id: "missing".into(),
         }),
         &mut repeated,
@@ -691,7 +563,7 @@ fn generic_endpoint_failures_and_control_errors_are_visible() {
     state.set_snapshot(Box::new(snapshot()));
     let mut outcome = ClientShellInput::default();
     state.push_endpoint_method(
-        crate::api::schema::Method::WorkspaceFocus(crate::api::schema::WorkspaceTarget {
+        crate::api::types::Method::WorkspaceFocus(crate::api::types::WorkspaceTarget {
             workspace_id: "missing".into(),
         }),
         &mut outcome,
@@ -747,7 +619,7 @@ fn endpoint_timeout_is_a_deduplicated_server_notice() {
     state.set_snapshot(Box::new(snapshot()));
     let mut outcome = ClientShellInput::default();
     state.push_endpoint_method(
-        crate::api::schema::Method::WorkspaceFocus(crate::api::schema::WorkspaceTarget {
+        crate::api::types::Method::WorkspaceFocus(crate::api::types::WorkspaceTarget {
             workspace_id: "work".into(),
         }),
         &mut outcome,
@@ -784,7 +656,7 @@ fn endpoint_notice_dedupe_resets_for_a_new_server_boot() {
     state.set_snapshot(Box::new(snapshot()));
     state.set_endpoint_methods(Some(Vec::new()));
     let method = || {
-        crate::api::schema::Method::WorkspaceFocus(crate::api::schema::WorkspaceTarget {
+        crate::api::types::Method::WorkspaceFocus(crate::api::types::WorkspaceTarget {
             workspace_id: "work".into(),
         })
     };
@@ -840,11 +712,11 @@ fn help_overlay_restores_released_search_scroll_and_custom_binding_behavior() {
     projection
         .commands
         .push(crate::protocol::ClientShellCommand {
-            command_id: "plugin-action".into(),
+            command_id: "custom-action".into(),
             binding_label: "prefix+z".into(),
             binding_labels: vec!["prefix+z".into()],
-            action: crate::protocol::ClientShellCommandAction::PluginAction,
-            description: Some("run plugin action".into()),
+            action: crate::protocol::ClientShellCommandAction::Shell,
+            description: Some("run custom action".into()),
         });
     state.set_snapshot(Box::new(projection));
     state.set_pane_surface(surface());
@@ -869,7 +741,7 @@ fn help_overlay_restores_released_search_scroll_and_custom_binding_behavior() {
     assert_ne!(state.hits.help_scrollbar, Rect::default());
 
     state.handle_input_bytes(b"/");
-    state.handle_input_bytes(b"plugin");
+    state.handle_input_bytes(b"custom");
     let custom = state.compose(106, 30).expect("custom help search");
     let text = custom
         .cells
@@ -882,7 +754,7 @@ fn help_overlay_restores_released_search_scroll_and_custom_binding_behavior() {
         .collect::<Vec<_>>()
         .join("\n");
     assert!(text.contains("custom"));
-    assert!(text.contains("run plugin action"));
+    assert!(text.contains("run custom action"));
     state.handle_input_bytes(b"\x1b");
 
     state.handle_input_bytes(b"/");
@@ -944,8 +816,8 @@ fn resize_mode_reuses_endpoint_resize_and_stays_active_until_done() {
         [ClientShellAction::Endpoint { request, .. }]
             if matches!(
                 &request.method,
-                crate::api::schema::Method::PaneResize(params)
-                    if params.direction == crate::api::schema::PaneDirection::Left
+                crate::api::types::Method::PaneResize(params)
+                    if params.direction == crate::api::types::PaneDirection::Left
             )
     ));
     assert_eq!(state.mode, ClientShellMode::Resize);
@@ -956,9 +828,9 @@ fn resize_mode_reuses_endpoint_resize_and_stays_active_until_done() {
     };
     assert!(matches!(
         &request.method,
-        crate::api::schema::Method::PaneResize(params)
+        crate::api::types::Method::PaneResize(params)
             if params.pane_id.as_deref() == Some("pane_1")
-                && params.direction == crate::api::schema::PaneDirection::Left
+                && params.direction == crate::api::types::PaneDirection::Left
     ));
     assert_eq!(state.mode, ClientShellMode::Resize);
 

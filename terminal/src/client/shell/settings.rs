@@ -26,9 +26,9 @@ fn toast_index(delivery: crate::config::ToastDelivery) -> usize {
     }
 }
 
-pub(super) fn integration_needs_install(info: &crate::api::schema::IntegrationInfo) -> bool {
-    info.state == crate::api::schema::IntegrationState::Outdated
-        || info.available && info.state == crate::api::schema::IntegrationState::NotInstalled
+pub(super) fn integration_needs_install(info: &crate::api::types::IntegrationInfo) -> bool {
+    info.state == crate::api::types::IntegrationState::Outdated
+        || info.available && info.state == crate::api::types::IntegrationState::NotInstalled
 }
 
 impl ClientShellState {
@@ -171,8 +171,8 @@ impl ClientShellState {
         }
         self.reload_client_config();
         self.push_endpoint_method_with_kind(
-            crate::api::schema::Method::ServerReloadConfig(
-                crate::api::schema::EmptyParams::default(),
+            crate::api::types::Method::ServerReloadConfig(
+                crate::api::types::EmptyParams::default(),
             ),
             PendingEndpointKind::ReloadConfig,
             outcome,
@@ -234,7 +234,7 @@ impl ClientShellState {
             }
         }
         if !self.push_endpoint_method_with_kind(
-            crate::api::schema::Method::IntegrationList(crate::api::schema::EmptyParams::default()),
+            crate::api::types::Method::IntegrationList(crate::api::types::EmptyParams::default()),
             PendingEndpointKind::IntegrationList,
             outcome,
         ) {
@@ -267,8 +267,8 @@ impl ClientShellState {
         self.pending_integration_installs = 0;
         for target in targets {
             if self.push_endpoint_method_with_kind(
-                crate::api::schema::Method::IntegrationInstall(
-                    crate::api::schema::IntegrationInstallParams { target },
+                crate::api::types::Method::IntegrationInstall(
+                    crate::api::types::IntegrationInstallParams { target },
                 ),
                 PendingEndpointKind::IntegrationInstall,
                 outcome,
@@ -287,16 +287,14 @@ impl ClientShellState {
     pub(super) fn handle_settings_endpoint_result(
         &mut self,
         kind: PendingEndpointKind,
-        result: Result<crate::api::schema::ResponseResult, ClientShellEndpointError>,
+        result: Result<crate::api::types::ResponseResult, ClientShellEndpointError>,
     ) -> (bool, Vec<ClientShellAction>) {
         match kind {
             PendingEndpointKind::IntegrationList => {
                 if let Some(ClientShellOverlay::Settings(settings)) = self.overlay.as_mut() {
                     settings.loading_integrations = false;
                     match result {
-                        Ok(crate::api::schema::ResponseResult::IntegrationList {
-                            integrations,
-                        }) => {
+                        Ok(crate::api::types::ResponseResult::IntegrationList { integrations }) => {
                             settings.integrations = integrations;
                             settings.selected = settings
                                 .selected
@@ -320,7 +318,7 @@ impl ClientShellState {
                     self.pending_integration_installs.saturating_sub(1);
                 if let Some(ClientShellOverlay::Settings(settings)) = self.overlay.as_mut() {
                     match result {
-                        Ok(crate::api::schema::ResponseResult::IntegrationInstall {
+                        Ok(crate::api::types::ResponseResult::IntegrationInstall {
                             details,
                             ..
                         }) => settings.integration_messages.extend(details.messages),

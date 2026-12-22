@@ -2,7 +2,7 @@
 
 use super::super::responses::{encode_error, encode_success};
 use super::pane_not_found;
-use crate::api::schema::{
+use crate::api::types::{
     EventData, EventEnvelope, EventKind, PaneDirection, PaneEdgesParams, PaneEdgesResult,
     PaneFocusDirectionParams, PaneFocusDirectionReason, PaneFocusDirectionResult, PaneInfo,
     PaneLayoutPane, PaneLayoutParams, PaneLayoutRect, PaneLayoutSnapshot, PaneLayoutSplit,
@@ -19,7 +19,7 @@ enum ResolvedPaneMoveDestination {
     ExistingTab {
         tab_id: String,
         target_pane_id: PaneId,
-        split: crate::api::schema::SplitDirection,
+        split: crate::api::types::SplitDirection,
         ratio: f32,
         cross_workspace: bool,
     },
@@ -194,11 +194,9 @@ impl App {
                 id: split_path_id(idx, &split.path),
                 direction: match split.direction {
                     ratatui::layout::Direction::Horizontal => {
-                        crate::api::schema::SplitDirection::Right
+                        crate::api::types::SplitDirection::Right
                     }
-                    ratatui::layout::Direction::Vertical => {
-                        crate::api::schema::SplitDirection::Down
-                    }
+                    ratatui::layout::Direction::Vertical => crate::api::types::SplitDirection::Down,
                 },
                 ratio: split.ratio,
                 rect: split.area.into(),
@@ -1147,11 +1145,11 @@ fn encode_unchanged_pane_move(
 }
 
 fn split_direction_to_layout(
-    direction: crate::api::schema::SplitDirection,
+    direction: crate::api::types::SplitDirection,
 ) -> ratatui::layout::Direction {
     match direction {
-        crate::api::schema::SplitDirection::Right => ratatui::layout::Direction::Horizontal,
-        crate::api::schema::SplitDirection::Down => ratatui::layout::Direction::Vertical,
+        crate::api::types::SplitDirection::Right => ratatui::layout::Direction::Horizontal,
+        crate::api::types::SplitDirection::Down => ratatui::layout::Direction::Vertical,
     }
 }
 

@@ -77,7 +77,7 @@ struct EndpointRequestHead {
 }
 
 enum DecodedEndpointRequest {
-    Dispatch(Box<crate::api::schema::Request>),
+    Dispatch(Box<crate::api::types::Request>),
     Error {
         request_id: String,
         code: &'static str,
@@ -104,7 +104,7 @@ fn decode_endpoint_request(request: &str) -> serde_json::Result<DecodedEndpointR
         });
     }
     Ok(
-        match serde_json::from_str::<crate::api::schema::Request>(request) {
+        match serde_json::from_str::<crate::api::types::Request>(request) {
             Ok(request) => DecodedEndpointRequest::Dispatch(Box::new(request)),
             Err(error) => DecodedEndpointRequest::Error {
                 request_id: head.id,
@@ -531,7 +531,7 @@ pub(crate) enum ServerEvent {
     ClientShellEndpointRequest {
         client_id: u64,
         boot_id: String,
-        request: Box<crate::api::schema::Request>,
+        request: Box<crate::api::types::Request>,
     },
     /// A well-framed endpoint request could not be dispatched by this server.
     ClientShellEndpointRequestError {

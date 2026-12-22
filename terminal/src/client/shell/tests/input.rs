@@ -277,7 +277,7 @@ fn delayed_link_fallback_does_not_replay_against_changed_geometry() {
             let (_, actions) = state.handle_endpoint_result(
                 "boot-1",
                 &request.id,
-                Ok(crate::api::schema::ResponseResult::PaneLinkActivated {
+                Ok(crate::api::types::ResponseResult::PaneLinkActivated {
                     url: url.map(str::to_owned),
                     handled: false,
                 }),
@@ -574,13 +574,13 @@ fn highlighted_search_match_copies_after_in_flight_repeat() {
         &mut enter,
     );
     let matches = vec![
-        crate::api::schema::PaneTextRange {
-            start: crate::api::schema::PaneTextPoint { row: 5, col: 2 },
-            end: crate::api::schema::PaneTextPoint { row: 5, col: 7 },
+        crate::api::types::PaneTextRange {
+            start: crate::api::types::PaneTextPoint { row: 5, col: 2 },
+            end: crate::api::types::PaneTextPoint { row: 5, col: 7 },
         },
-        crate::api::schema::PaneTextRange {
-            start: crate::api::schema::PaneTextPoint { row: 15, col: 1 },
-            end: crate::api::schema::PaneTextPoint { row: 15, col: 6 },
+        crate::api::types::PaneTextRange {
+            start: crate::api::types::PaneTextPoint { row: 15, col: 1 },
+            end: crate::api::types::PaneTextPoint { row: 15, col: 6 },
         },
     ];
 
@@ -629,7 +629,7 @@ fn highlighted_search_match_copies_after_in_flight_repeat() {
             ClientShellAction::Endpoint { request, .. }
                 if matches!(
                     request.method,
-                    crate::api::schema::Method::PaneSelectionRead(_)
+                    crate::api::types::Method::PaneSelectionRead(_)
                 ) =>
             {
                 Some(request.id.clone())
@@ -640,7 +640,7 @@ fn highlighted_search_match_copies_after_in_flight_repeat() {
     let (_, clipboard) = state.handle_endpoint_result(
         "boot-1",
         &selection_request_id,
-        Ok(crate::api::schema::ResponseResult::PaneSelection {
+        Ok(crate::api::types::ResponseResult::PaneSelection {
             pane_id: "pane_1".into(),
             text: "needle".into(),
         }),
@@ -852,7 +852,7 @@ fn rename_pane_empty_value_is_preserved_as_a_clear_request() {
     };
     assert!(matches!(
         &request.method,
-        crate::api::schema::Method::PaneRename(params)
+        crate::api::types::Method::PaneRename(params)
             if params.pane_id == "pane_1" && params.label.as_deref() == Some("")
     ));
 }
@@ -1031,7 +1031,7 @@ fn plain_text_in_navigate_mode_runs_the_navigate_binding_on_a_report_all_host() 
             ClientShellAction::Endpoint { request, .. }
                 if matches!(
                     &request.method,
-                    crate::api::schema::Method::WorkspaceFocus(target)
+                    crate::api::types::Method::WorkspaceFocus(target)
                         if target.workspace_id == "ws_2"
                 )
         )),
@@ -1087,7 +1087,7 @@ fn fore_rsi_confirms_live_ctrl_c_and_locks_window_topology() {
         title: None,
         terminal_title: None,
         terminal_title_stripped: None,
-        agent_status: crate::api::schema::AgentStatus::Working,
+        agent_status: crate::api::types::AgentStatus::Working,
         state_change_seq: 1,
         state_labels: Vec::new(),
         tokens: Vec::new(),
@@ -1388,12 +1388,12 @@ fn fore_rsi_sidebar_footer_actions_and_bilingual_chrome() {
         state.set_snapshot(Box::new(snap.clone()));
         state.set_pane_surface(surface());
 
-        // Check minimum sidebar width (18) with update attention badge: footer controls must
+        // Check minimum sidebar width (18) with integration attention badge: footer controls must
         // never overlap each other or the collapse toggle.
         state.sidebar_width = 18;
         state.sidebar_width_manual = true;
         let mut attention_snap = snap.clone();
-        attention_snap.update_available = Some("0.9.9".into());
+        attention_snap.integration_updates_available = true;
         state.set_snapshot(Box::new(attention_snap));
         let mut narrow_surface = surface();
         narrow_surface.projection_revision = snap.revision;

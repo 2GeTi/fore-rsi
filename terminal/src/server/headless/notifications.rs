@@ -78,11 +78,9 @@ impl HeadlessServer {
                 "finished",
                 Some(protocol::SemanticNotificationSound::Done),
             ),
-            crate::app::state::ToastKind::UpdateInstalled => (
-                protocol::SemanticNotificationKind::UpdateInstalled,
-                "updated",
-                None,
-            ),
+            crate::app::state::ToastKind::Info => {
+                (protocol::SemanticNotificationKind::Custom, "updated", None)
+            }
         };
         let workspace_id = workspace.id.clone();
         let tab_id = crate::workspace::public_tab_id_for_number(&workspace_id, tab_number);
@@ -155,7 +153,7 @@ impl HeadlessServer {
         let event_text = match kind {
             crate::app::state::ToastKind::NeedsAttention => "needs attention",
             crate::app::state::ToastKind::Finished => "finished",
-            crate::app::state::ToastKind::UpdateInstalled => "updated",
+            crate::app::state::ToastKind::Info => "updated",
         };
         let workspace_label =
             ws.display_name_from(&self.app.state.terminals, &self.app.terminal_runtimes);
@@ -222,14 +220,14 @@ impl HeadlessServer {
     pub(super) fn handle_notification_show_api(
         &mut self,
         id: String,
-        params: api::schema::NotificationShowParams,
+        params: api::types::NotificationShowParams,
     ) -> String {
-        use api::schema::NotificationShowReason;
+        use api::types::NotificationShowReason;
 
         let Some(title) = sanitize_notification_text(&params.title, 80) else {
-            return serde_json::to_string(&api::schema::ErrorResponse {
+            return serde_json::to_string(&api::types::ErrorResponse {
                 id,
-                error: api::schema::ErrorBody {
+                error: api::types::ErrorBody {
                     code: "invalid_params".into(),
                     message: "notification title is empty".into(),
                 },
@@ -254,11 +252,11 @@ impl HeadlessServer {
             return notification_show_result(id, false, NotificationShowReason::RateLimited);
         }
         let sound = match params.sound {
-            api::schema::NotificationShowSound::None => None,
-            api::schema::NotificationShowSound::Done => {
+            api::types::NotificationShowSound::None => None,
+            api::types::NotificationShowSound::Done => {
                 Some(protocol::SemanticNotificationSound::Done)
             }
-            api::schema::NotificationShowSound::Request => {
+            api::types::NotificationShowSound::Request => {
                 Some(protocol::SemanticNotificationSound::Request)
             }
         };
@@ -298,29 +296,10 @@ impl HeadlessServer {
     /// in the headless server — use this method instead.
     ///
     /// Returns true if the event changed visual state (requiring a re-render).
-    pub(super) fn handle_internal_event_with_forwarding(&mut self, mut ev: AppEvent) -> bool {
+    pub(super) fn handle_internal_event_with_forwarding(&mut self, ev: AppEvent) -> bool {
         if self.host_shutdown_requested() {
             return false;
         }
-        let focus_response = match &mut ev {
-            AppEvent::WorktreeAddFinished(result) => result
-                .api_request
-                .as_mut()
-                .filter(|request| request.focus)
-                .map(|request| &mut request.respond_to),
-            AppEvent::WorktreeReadFinished(result)
-                if matches!(&result.request.method,
-                api::schema::Method::WorktreeOpen(params) if params.focus) =>
-            {
-                Some(&mut result.respond_to)
-            }
-            _ => None,
-        };
-        let mut focused_worktree_response = focus_response.map(|respond_to| {
-            let (proxy_tx, proxy_rx) = std::sync::mpsc::channel();
-            let original = std::mem::replace(respond_to, proxy_tx);
-            (original, proxy_rx)
-        });
         match &ev {
             AppEvent::TerminalBell { pane_id, count } => {
                 if !self.send_to_foreground_client(ServerMessage::TerminalBell { count: *count }) {
@@ -523,131 +502,7 @@ impl HeadlessServer {
 
                 true
             }
-            AppEvent::UpdateReady {
-                version,
-                install_command,
-            } => {
-                let toast_before = self.app.state.toast.clone();
-                let version = version.clone();
-                let install_command = install_command.clone();
-
-                self.app.handle_internal_event(ev);
-                self.send_to_client_shells(ServerMessage::SemanticNotification(
-                    protocol::SemanticNotification {
-                        kind: protocol::SemanticNotificationKind::UpdateInstalled,
-                        title: format!("Herdr v{version} available"),
-                        body: Some(crate::update::update_install_instruction(&install_command)),
-                        sound: None,
-                        agent: None,
-                        workspace_id: None,
-                        tab_id: None,
-                        pane_id: None,
-                        position: None,
-                    },
-                ));
-
-                let toast_msg =
-                    if should_forward_toast_to_clients(self.app.state.toast_config.delivery) {
-                        if self.app.state.toast.is_some() && self.app.state.toast != toast_before {
-                            self.app
-                                .state
-                                .toast
-                                .as_ref()
-                                .map(|toast| format!("{}: {}", toast.title, toast.context))
-                        } else {
-                            Some(format!(
-                                "v{version} available: {}",
-                                crate::update::update_install_instruction(&install_command)
-                            ))
-                        }
-                    } else {
-                        None
-                    };
-
-                if let Some(msg) = toast_msg {
-                    self.send_flat_toast_to_foreground_client(
-                        toast_notify_kind(self.app.state.toast_config.delivery)
-                            .expect("toast forwarding requires a client notification kind"),
-                        msg,
-                    );
-                }
-
-                true
-            }
-            AppEvent::WorktreeReadFinished(result)
-                if matches!(&result.request.method, api::schema::Method::WorktreeList(_)) =>
-            {
-                self.app.handle_internal_event_with_render_impact(ev)
-            }
-            AppEvent::WorktreeAddFinished(_) | AppEvent::WorktreeReadFinished(_) => {
-                let deferred_request_id = match &ev {
-                    AppEvent::WorktreeAddFinished(result) => result
-                        .api_request
-                        .as_ref()
-                        .map(|request| request.id.as_str()),
-                    AppEvent::WorktreeReadFinished(result) => Some(result.request.id.as_str()),
-                    _ => None,
-                };
-                let client_local =
-                    matches!(&ev, AppEvent::WorktreeReadFinished(result) if result.client_local);
-                let shell_navigation_pending = client_local
-                    || deferred_request_id.is_some_and(|request_id| {
-                        self.clients.values().any(|client| {
-                            client.shell_deferred_navigation_request_id.as_deref()
-                                == Some(request_id)
-                        })
-                    });
-                let changed = self.app.handle_internal_event_with_render_impact(ev);
-                let api_focus_succeeded = super::client_views::forward_proxied_api_response(
-                    focused_worktree_response.take(),
-                )
-                .is_some();
-                self.reconcile_client_shell_locations();
-                if shell_navigation_pending {
-                    self.app.accept_current_focus_without_events();
-                } else if api_focus_succeeded {
-                    self.focus_all_shell_clients_on_default_target();
-                }
-                changed
-            }
-            AppEvent::WorktreeRemoveFinished(result) => {
-                let focus_before = self.shell_focus_targets();
-                let focused_tabs_before = self.focused_shell_tabs();
-                let shutdown_terminals = result
-                    .api_request
-                    .as_ref()
-                    .map(|request| {
-                        request
-                            .shutdown_panes
-                            .iter()
-                            .filter_map(|pane_id| {
-                                self.app.find_pane(*pane_id).map(|(_, pane)| {
-                                    (*pane_id, pane.attached_terminal_id.to_string())
-                                })
-                            })
-                            .collect::<Vec<_>>()
-                    })
-                    .unwrap_or_default();
-                let pane_updates = self.app.handle_internal_event_with_pane_updates(ev);
-                for update in &pane_updates {
-                    self.forward_semantic_agent_notification(update);
-                    self.forward_pane_state_update_notifications_to_clients(update);
-                }
-                self.reconcile_client_shell_locations();
-                self.finish_shell_location_reconciliation(focus_before, &focused_tabs_before);
-                self.reapply_controlled_shell_tab_geometry(false);
-                for (pane_id, terminal_id) in shutdown_terminals {
-                    if self.app.find_pane(pane_id).is_none() {
-                        self.shutdown_terminal_stream_clients(
-                            &terminal_id,
-                            format!("terminal {terminal_id} exited"),
-                        );
-                    }
-                }
-                true
-            }
-            AppEvent::PaneDied { pane_id, .. }
-            | AppEvent::WorktreeRuntimeRestoreFailed { pane_id, .. } => {
+            AppEvent::PaneDied { pane_id, .. } => {
                 let focus_before = self.shell_focus_targets();
                 let focused_tabs_before = self.focused_shell_tabs();
                 let pane_id_val = *pane_id;
@@ -658,11 +513,10 @@ impl HeadlessServer {
                             .map(|pane| pane.attached_terminal_id.to_string())
                     })
                 });
-                if matches!(&ev, AppEvent::PaneDied { .. })
-                    && !self
-                        .app
-                        .pending_worktree_remove_runtime_exits
-                        .contains_key(&pane_id_val)
+                if !self
+                    .app
+                    .pending_expected_runtime_exits
+                    .contains_key(&pane_id_val)
                 {
                     if let Some(update) = self
                         .app

@@ -479,10 +479,9 @@ pub(crate) fn restored_worktree_space_membership(
         crate::workspace::git_space_metadata(&space.checkout_path).is_none_or(|current| {
             // Discovery may find an ancestor repo, or fall back to a per-worktree
             // Git directory without objects when common-directory metadata is unreadable.
-            current.checkout_key
-                != crate::worktree::canonical_or_original(&space.checkout_path)
-                    .display()
-                    .to_string()
+            let canonical_checkout = std::fs::canonicalize(&space.checkout_path)
+                .unwrap_or_else(|_| space.checkout_path.clone());
+            current.checkout_key != canonical_checkout.display().to_string()
                 || current.key == space.key
                 || !std::path::Path::new(&current.key).join("objects").is_dir()
         })

@@ -3,24 +3,22 @@ use super::*;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ClientGlobalMenuAction {
     Binding(crate::input::KeybindAction),
-    WhatsNew,
 }
 
 pub(super) fn global_menu_attention(snapshot: &ClientShellSnapshot) -> bool {
-    snapshot.update_available.is_some() || snapshot.integration_updates_available
+    snapshot.integration_updates_available
 }
 
 pub(super) fn global_menu_item_has_badge(
     snapshot: &ClientShellSnapshot,
     action: ClientGlobalMenuAction,
 ) -> bool {
-    (action == ClientGlobalMenuAction::WhatsNew && snapshot.update_available.is_some())
-        || (action == ClientGlobalMenuAction::Binding(crate::input::KeybindAction::Settings)
-            && snapshot.integration_updates_available)
+    action == ClientGlobalMenuAction::Binding(crate::input::KeybindAction::Settings)
+        && snapshot.integration_updates_available
 }
 
 pub(super) fn global_menu_items(
-    snapshot: &ClientShellSnapshot,
+    _snapshot: &ClientShellSnapshot,
     fore_rsi: bool,
 ) -> Vec<(&'static str, ClientGlobalMenuAction)> {
     let is_zh = fore_rsi && super::render::sidebar_fore_rsi::ui_language_is_chinese();
@@ -42,22 +40,6 @@ pub(super) fn global_menu_items(
             ClientGlobalMenuAction::Binding(crate::input::KeybindAction::ReloadConfig),
         ),
     ];
-    if snapshot.update_available.is_some() || snapshot.latest_release_notes_available {
-        items.push((
-            if snapshot.update_available.is_some() {
-                if is_zh {
-                    "可更新"
-                } else {
-                    "update ready"
-                }
-            } else if is_zh {
-                "更新日志"
-            } else {
-                "what's new"
-            },
-            ClientGlobalMenuAction::WhatsNew,
-        ));
-    }
     if !fore_rsi {
         items.push((
             "detach",
@@ -105,21 +87,11 @@ impl ClientShellState {
         }) else {
             return;
         };
-        if action == ClientGlobalMenuAction::WhatsNew
-            && self
-                .snapshot
-                .as_deref()
-                .and_then(|snapshot| snapshot.release_notes.as_ref())
-                .is_none()
-        {
-            return;
-        }
         self.overlay = None;
         match action {
             ClientGlobalMenuAction::Binding(binding) => {
                 self.record_binding(crate::input::KeybindMatch::Action(binding), outcome)
             }
-            ClientGlobalMenuAction::WhatsNew => self.open_release_notes(),
         }
         outcome.repaint = true;
     }

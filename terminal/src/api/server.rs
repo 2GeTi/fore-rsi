@@ -10,10 +10,10 @@ use tracing::{debug, error, info, warn};
 #[cfg(all(test, unix))]
 use std::fs;
 
-use crate::api::schema::{
+use crate::api::subscriptions::ActiveSubscription;
+use crate::api::types::{
     ErrorBody, ErrorResponse, Method, Request, ResponseResult, ServerCapabilities, SuccessResponse,
 };
-use crate::api::subscriptions::ActiveSubscription;
 use crate::api::wait::{prompt_agent, wait_for_agent, wait_for_event, wait_for_output};
 use crate::api::{request_changes_ui, socket_path, ApiRequestMessage, ApiRequestSender, EventHub};
 use crate::ipc::{
@@ -897,7 +897,7 @@ mod windows_tests {
 fn stream_subscriptions(
     mut stream: LocalStream,
     request_id: String,
-    params: crate::api::schema::EventsSubscribeParams,
+    params: crate::api::types::EventsSubscribeParams,
     api_tx: &ApiRequestSender,
     event_hub: &EventHub,
     running: &Arc<AtomicBool>,
@@ -1105,7 +1105,7 @@ fn caller_timeout_dispatch_uses_timeout_error() {
     let response = dispatch_to_app_with_caller_timeout(
         Request {
             id: "prompt-timeout".into(),
-            method: Method::AgentPrompt(crate::api::schema::AgentPromptParams {
+            method: Method::AgentPrompt(crate::api::types::AgentPromptParams {
                 target: "reviewer".into(),
                 text: "review this".into(),
                 require_idle: false,
@@ -1201,7 +1201,7 @@ mod tests {
             &Request {
                 id: "agent-lease".into(),
                 method: Method::ServerSshAgentRegister(
-                    crate::api::schema::ServerSshAgentRegisterParams {
+                    crate::api::types::ServerSshAgentRegisterParams {
                         socket_path: agent.to_string_lossy().into_owned(),
                     },
                 ),
@@ -1221,9 +1221,9 @@ mod tests {
 
     fn pane_info(
         pane_id: &str,
-        agent_status: crate::api::schema::AgentStatus,
-    ) -> crate::api::schema::PaneInfo {
-        crate::api::schema::PaneInfo {
+        agent_status: crate::api::types::AgentStatus,
+    ) -> crate::api::types::PaneInfo {
+        crate::api::types::PaneInfo {
             managed_key: None,
             created: false,
             dormant: false,
@@ -1252,7 +1252,7 @@ mod tests {
     }
 
     fn spawn_pane_get_responder(
-        agent_status: crate::api::schema::AgentStatus,
+        agent_status: crate::api::types::AgentStatus,
     ) -> (ApiRequestSender, std::thread::JoinHandle<()>) {
         let (api_tx, mut api_rx) = mpsc::unbounded_channel::<ApiRequestMessage>();
         let responder = std::thread::spawn(move || {
@@ -1477,7 +1477,7 @@ mod tests {
         let response = handle_request(
             Request {
                 id: "req_1".into(),
-                method: Method::Ping(crate::api::schema::PingParams::default()),
+                method: Method::Ping(crate::api::types::PingParams::default()),
             },
             &tx,
             Some(ServerCapabilities {
@@ -1507,7 +1507,7 @@ mod tests {
         let response = handle_request(
             Request {
                 id: "priority_stop".into(),
-                method: Method::ServerStop(crate::api::schema::EmptyParams::default()),
+                method: Method::ServerStop(crate::api::types::EmptyParams::default()),
             },
             &tx,
             None,
@@ -1530,7 +1530,7 @@ mod tests {
         let rejected = handle_request(
             Request {
                 id: "after_stop".into(),
-                method: Method::WorkspaceList(crate::api::schema::EmptyParams::default()),
+                method: Method::WorkspaceList(crate::api::types::EmptyParams::default()),
             },
             &tx,
             None,
@@ -1548,7 +1548,7 @@ mod tests {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let request = Request {
             id: "req_2".into(),
-            method: Method::WorkspaceList(crate::api::schema::EmptyParams::default()),
+            method: Method::WorkspaceList(crate::api::types::EmptyParams::default()),
         };
 
         let request_for_thread = request.clone();
@@ -1614,8 +1614,7 @@ mod tests {
 
     #[test]
     fn events_wait_agent_status_returns_initial_match() {
-        let (api_tx, responder) =
-            spawn_pane_get_responder(crate::api::schema::AgentStatus::Blocked);
+        let (api_tx, responder) = spawn_pane_get_responder(crate::api::types::AgentStatus::Blocked);
 
         let (mut client, server, _path) = local_stream_pair("api-events-wait-initial");
         client
@@ -1641,8 +1640,7 @@ mod tests {
 
     #[test]
     fn events_wait_agent_status_times_out_server_side() {
-        let (api_tx, responder) =
-            spawn_pane_get_responder(crate::api::schema::AgentStatus::Unknown);
+        let (api_tx, responder) = spawn_pane_get_responder(crate::api::types::AgentStatus::Unknown);
 
         let (mut client, server, _path) = local_stream_pair("api-events-wait-timeout");
         client
@@ -1682,15 +1680,15 @@ mod tests {
                     serde_json::to_string(&SuccessResponse {
                         id: msg.request.id,
                         result: ResponseResult::PaneInfo {
-                            pane: pane_info("pane_1", crate::api::schema::AgentStatus::Unknown),
+                            pane: pane_info("pane_1", crate::api::types::AgentStatus::Unknown),
                         },
                     })
                     .unwrap()
                 } else {
                     if pane_get_count == 2 {
-                        responder_event_hub.push(crate::api::schema::EventEnvelope {
-                            event: crate::api::schema::EventKind::PaneClosed,
-                            data: crate::api::schema::EventData::PaneClosed {
+                        responder_event_hub.push(crate::api::types::EventEnvelope {
+                            event: crate::api::types::EventKind::PaneClosed,
+                            data: crate::api::types::EventData::PaneClosed {
                                 pane_id: "pane_1".into(),
                                 workspace_id: "ws_1".into(),
                             },
@@ -1741,12 +1739,12 @@ mod tests {
                         serde_json::to_string(&SuccessResponse {
                             id: msg.request.id,
                             result: ResponseResult::PaneRead {
-                                read: crate::api::schema::PaneReadResult {
+                                read: crate::api::types::PaneReadResult {
                                     pane_id: "pane_1".into(),
                                     workspace_id: "ws_1".into(),
                                     tab_id: "tab_1".into(),
-                                    source: crate::api::schema::ReadSource::RecentUnwrapped,
-                                    format: crate::api::schema::ReadFormat::Text,
+                                    source: crate::api::types::ReadSource::RecentUnwrapped,
+                                    format: crate::api::types::ReadFormat::Text,
                                     text: String::new(),
                                     revision: 0,
                                     truncated: false,
@@ -1837,9 +1835,9 @@ mod tests {
                 panic!("unexpected request: {:?}", msg.request.method);
             };
             assert_eq!(params.pane_id, "w999:p9");
-            responder_event_hub.push(crate::api::schema::EventEnvelope {
-                event: crate::api::schema::EventKind::PaneClosed,
-                data: crate::api::schema::EventData::PaneClosed {
+            responder_event_hub.push(crate::api::types::EventEnvelope {
+                event: crate::api::types::EventKind::PaneClosed,
+                data: crate::api::types::EventData::PaneClosed {
                     pane_id: "w999:p9".into(),
                     workspace_id: "w999".into(),
                 },

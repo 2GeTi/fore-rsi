@@ -377,7 +377,7 @@ pub(in crate::client::shell) fn displayed_workspace_status(
     snapshot: &ClientShellSnapshot,
     workspace: &ClientShellWorkspace,
     collapsed_groups: &HashSet<String>,
-) -> crate::api::schema::AgentStatus {
+) -> crate::api::types::AgentStatus {
     let Some(worktree) = workspace
         .worktree
         .as_ref()
@@ -405,7 +405,7 @@ pub(in crate::client::shell) fn displayed_workspace_status(
 
 pub(in crate::client::shell) fn workspace_rows(
     workspace: &ClientShellWorkspace,
-    status: crate::api::schema::AgentStatus,
+    status: crate::api::types::AgentStatus,
     indented: bool,
     config: &SpacesSidebarConfig,
 ) -> Vec<Vec<crate::ui::ResolvedToken>> {
@@ -435,7 +435,7 @@ pub(in crate::client::shell) fn workspace_rows(
 pub(in crate::client::shell) fn render_workspace_rows(
     buffer: &mut Buffer,
     area: Rect,
-    status: crate::api::schema::AgentStatus,
+    status: crate::api::types::AgentStatus,
     indicators: crate::config::StatusIndicatorStyle,
     entry: &WorkspaceEntry,
     rows: Vec<Vec<crate::ui::ResolvedToken>>,

@@ -8,10 +8,10 @@ pub(crate) struct AgentVersionRequirement {
 }
 
 pub(crate) fn agent_version_requirement(
-    target: crate::api::schema::IntegrationTarget,
+    target: crate::api::types::IntegrationTarget,
 ) -> Option<AgentVersionRequirement> {
     match target {
-        crate::api::schema::IntegrationTarget::Kimi => Some(AgentVersionRequirement {
+        crate::api::types::IntegrationTarget::Kimi => Some(AgentVersionRequirement {
             label: "kimi code",
             binary: "kimi",
             args: &["--version"],

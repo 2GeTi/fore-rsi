@@ -4,7 +4,7 @@ use super::{
     api_helpers::{pane_agent_status, tab_attention_priority},
     App, Mode,
 };
-use crate::api::schema::{EventData, EventEnvelope, EventKind};
+use crate::api::types::{EventData, EventEnvelope, EventKind};
 use crate::{config::NewTerminalCwdConfig, workspace::Workspace};
 
 pub(crate) fn resolve_new_terminal_cwd(
@@ -23,8 +23,26 @@ pub(crate) fn resolve_new_terminal_cwd(
         NewTerminalCwdConfig::Current => {
             std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"))
         }
-        NewTerminalCwdConfig::Path(path) => crate::worktree::expand_tilde_path(path),
+        NewTerminalCwdConfig::Path(path) => expand_tilde_path(path),
     }
+}
+
+fn expand_tilde_path(raw: &str) -> PathBuf {
+    let trimmed = raw.trim();
+    if trimmed == "~" {
+        return std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(trimmed));
+    }
+    if let Some(rest) = trimmed
+        .strip_prefix("~/")
+        .or_else(|| trimmed.strip_prefix("~\\"))
+    {
+        if let Some(home) = std::env::var_os("HOME") {
+            return PathBuf::from(home).join(rest);
+        }
+    }
+    PathBuf::from(trimmed)
 }
 
 impl App {
@@ -183,7 +201,7 @@ impl App {
     pub(super) fn collect_panes_for_workspace(
         &self,
         workspace_id: Option<&str>,
-    ) -> Result<Vec<crate::api::schema::PaneInfo>, (String, String)> {
+    ) -> Result<Vec<crate::api::types::PaneInfo>, (String, String)> {
         if let Some(workspace_id) = workspace_id {
             let Some(ws_idx) = self.parse_workspace_id(workspace_id) else {
                 return Err((
@@ -223,7 +241,7 @@ impl App {
         &self,
         ws_idx: usize,
         tab_idx: usize,
-    ) -> Option<crate::api::schema::TabInfo> {
+    ) -> Option<crate::api::types::TabInfo> {
         let ws = self.state.workspaces.get(ws_idx)?;
         let tab = ws.tabs.get(tab_idx)?;
         let (agg_state, seen) = tab
@@ -237,7 +255,7 @@ impl App {
             })
             .max_by_key(|(state, seen)| tab_attention_priority(*state, *seen))
             .unwrap_or((crate::detect::AgentState::Unknown, true));
-        Some(crate::api::schema::TabInfo {
+        Some(crate::api::types::TabInfo {
             tab_id: self.public_tab_id(ws_idx, tab_idx)?,
             workspace_id: self.public_workspace_id(ws_idx),
             number: tab.number,
@@ -279,8 +297,8 @@ impl App {
 
     fn emit_tab_and_pane_created_events(
         &mut self,
-        tab: crate::api::schema::TabInfo,
-        root_pane: crate::api::schema::PaneInfo,
+        tab: crate::api::types::TabInfo,
+        root_pane: crate::api::types::PaneInfo,
     ) {
         self.emit_event(EventEnvelope {
             event: EventKind::TabCreated,
@@ -295,8 +313,8 @@ impl App {
     pub(super) fn workspace_created_result(
         &self,
         ws_idx: usize,
-    ) -> Option<crate::api::schema::ResponseResult> {
-        Some(crate::api::schema::ResponseResult::WorkspaceCreated {
+    ) -> Option<crate::api::types::ResponseResult> {
+        Some(crate::api::types::ResponseResult::WorkspaceCreated {
             workspace: self.workspace_info(ws_idx),
             tab: self.tab_info(ws_idx, 0)?,
             root_pane: self.root_pane_info(ws_idx, 0)?,
@@ -307,8 +325,8 @@ impl App {
         &self,
         ws_idx: usize,
         tab_idx: usize,
-    ) -> Option<crate::api::schema::ResponseResult> {
-        Some(crate::api::schema::ResponseResult::TabCreated {
+    ) -> Option<crate::api::types::ResponseResult> {
+        Some(crate::api::types::ResponseResult::TabCreated {
             tab: self.tab_info(ws_idx, tab_idx)?,
             root_pane: self.root_pane_info(ws_idx, tab_idx)?,
         })
@@ -318,7 +336,7 @@ impl App {
         &self,
         ws_idx: usize,
         tab_idx: usize,
-    ) -> Option<crate::api::schema::PaneInfo> {
+    ) -> Option<crate::api::types::PaneInfo> {
         let ws = self.state.workspaces.get(ws_idx)?;
         let tab = ws.tabs.get(tab_idx)?;
         self.pane_info(ws_idx, tab.root_pane)
@@ -382,7 +400,7 @@ impl App {
         &self,
         ws_idx: usize,
         pane_id: crate::layout::PaneId,
-    ) -> Option<crate::api::schema::PaneInfo> {
+    ) -> Option<crate::api::types::PaneInfo> {
         let mut pane = self.pane_metadata(ws_idx, pane_id)?;
         pane.scroll = self
             .state
@@ -398,7 +416,7 @@ impl App {
                 );
                 Some(metrics)
             })
-            .map(|metrics| crate::api::schema::PaneScrollInfo {
+            .map(|metrics| crate::api::types::PaneScrollInfo {
                 offset_from_bottom: metrics.offset_from_bottom as u64,
                 max_offset_from_bottom: metrics.max_offset_from_bottom as u64,
                 viewport_rows: metrics.viewport_rows as u64,
@@ -410,7 +428,7 @@ impl App {
         &self,
         ws_idx: usize,
         pane_id: crate::layout::PaneId,
-    ) -> Option<crate::api::schema::PaneInfo> {
+    ) -> Option<crate::api::types::PaneInfo> {
         let ws = self.state.workspaces.get(ws_idx)?;
         let pane = ws.pane_state(pane_id)?;
         let terminal = self.state.terminals.get(&pane.attached_terminal_id)?;
@@ -421,7 +439,7 @@ impl App {
                 .focused_pane_id()
                 .is_some_and(|focused| focused == pane_id);
         let presentation = terminal.effective_presentation();
-        Some(crate::api::schema::PaneInfo {
+        Some(crate::api::types::PaneInfo {
             pane_id: self.public_pane_id(ws_idx, pane_id)?,
             terminal_id: terminal.id.to_string(),
             managed_key: terminal.managed_key.clone(),
@@ -476,10 +494,10 @@ impl App {
             .runtime_for_pane_in_workspace(&self.terminal_runtimes, ws_idx, pane_id)
     }
 
-    pub(super) fn workspace_info(&self, index: usize) -> crate::api::schema::WorkspaceInfo {
+    pub(super) fn workspace_info(&self, index: usize) -> crate::api::types::WorkspaceInfo {
         let ws = &self.state.workspaces[index];
         let (agg_state, seen) = ws.aggregate_state(&self.state.terminals);
-        crate::api::schema::WorkspaceInfo {
+        crate::api::types::WorkspaceInfo {
             workspace_id: self.public_workspace_id(index),
             number: index + 1,
             label: ws.display_name_from(&self.state.terminals, &self.terminal_runtimes),
@@ -493,7 +511,7 @@ impl App {
             tokens: ws.metadata_tokens.values(),
             worktree: ws
                 .worktree_space()
-                .map(|space| crate::api::schema::WorkspaceWorktreeInfo {
+                .map(|space| crate::api::types::WorkspaceWorktreeInfo {
                     repo_key: space.key.clone(),
                     repo_name: space.label.clone(),
                     repo_root: space.repo_root.display().to_string(),
@@ -506,10 +524,10 @@ impl App {
 
 fn terminal_agent_session_info(
     terminal: &crate::terminal::TerminalState,
-) -> Option<crate::api::schema::AgentSessionInfo> {
+) -> Option<crate::api::types::AgentSessionInfo> {
     if let Some(authority) = terminal.hook_authority.as_ref() {
         if let Some(session_ref) = authority.session_ref.as_ref() {
-            return Some(crate::api::schema::AgentSessionInfo {
+            return Some(crate::api::types::AgentSessionInfo {
                 source: authority.source.clone(),
                 agent: authority.agent_label.clone(),
                 kind: session_ref.kind,
@@ -521,7 +539,7 @@ fn terminal_agent_session_info(
     terminal
         .persisted_agent_session
         .as_ref()
-        .map(|session| crate::api::schema::AgentSessionInfo {
+        .map(|session| crate::api::types::AgentSessionInfo {
             source: session.source.clone(),
             agent: session.agent.clone(),
             kind: session.session_ref.kind,

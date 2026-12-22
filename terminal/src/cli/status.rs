@@ -74,7 +74,7 @@ enum ServerRuntimeStatus {
     Running {
         version: Option<String>,
         protocol: Option<u32>,
-        capabilities: Option<crate::api::schema::ServerCapabilities>,
+        capabilities: Option<crate::api::types::ServerCapabilities>,
     },
     NotRunning,
 }
@@ -86,7 +86,6 @@ fn print_full_status(json: bool) -> std::io::Result<i32> {
         print_json(&FullStatusJson {
             client: client_status_json(),
             server: server_status_json(&server),
-            update: update_status_json(&server),
         })?;
         return Ok(0);
     }
@@ -105,13 +104,6 @@ fn print_full_status(json: bool) -> std::io::Result<i32> {
     println!();
     println!("server:");
     print_server_status_body(&server, "  ");
-    println!();
-    println!("update:");
-    println!("  restart_needed: {}", restart_needed_label(&server));
-    println!(
-        "  server_binary_stale: {}",
-        server_binary_stale_label(&server)
-    );
 
     Ok(0)
 }
@@ -164,11 +156,11 @@ fn print_server_status_body(server: &ServerRuntimeStatus, indent: &str) {
                 "{indent}private_protocol_compatible: {}",
                 compatibility_label(*protocol)
             );
-            println!("{indent}socket: {}", super::target::socket_label());
+            println!("{indent}socket: {}", crate::api::socket_path().display());
         }
         ServerRuntimeStatus::NotRunning => {
             println!("{indent}status: not running");
-            println!("{indent}socket: {}", super::target::socket_label());
+            println!("{indent}socket: {}", crate::api::socket_path().display());
         }
     }
 }
@@ -180,9 +172,6 @@ fn read_server_runtime_status() -> std::io::Result<ServerRuntimeStatus> {
             protocol: status.protocol,
             capabilities: status.capabilities,
         }),
-        Err(err) if super::target::is_remote() => Err(super::target::remote_error(
-            super::api_client_error_to_io(err),
-        )),
         Err(ApiClientError::Io(err)) if super::server_not_running_error(&err) => {
             Ok(ServerRuntimeStatus::NotRunning)
         }
@@ -209,7 +198,7 @@ fn compatibility_label(protocol: Option<u32>) -> &'static str {
 }
 
 fn endpoint_compatibility_label(
-    capabilities: Option<&crate::api::schema::ServerCapabilities>,
+    capabilities: Option<&crate::api::types::ServerCapabilities>,
 ) -> &'static str {
     match capabilities.and_then(|value| value.endpoint_protocol_generation) {
         Some(generation)
@@ -222,27 +211,10 @@ fn endpoint_compatibility_label(
     }
 }
 
-fn restart_needed_label(server: &ServerRuntimeStatus) -> &'static str {
-    match restart_needed_bool(server) {
-        Some(true) => "yes",
-        Some(false) => "no",
-        None => "unknown",
-    }
-}
-
-fn server_binary_stale_label(server: &ServerRuntimeStatus) -> &'static str {
-    match server_binary_stale_bool(server) {
-        Some(true) => "yes",
-        Some(false) => "no",
-        None => "unknown",
-    }
-}
-
 #[derive(Serialize)]
 struct FullStatusJson {
     client: ClientStatusJson,
     server: ServerStatusJson,
-    update: UpdateStatusJson,
 }
 
 #[derive(Serialize)]
@@ -252,8 +224,6 @@ struct ClientStatusJson {
     protocol: u32,
     endpoint_protocol_generation: u32,
     endpoint_capabilities: Vec<&'static str>,
-    remote_host_bridge: bool,
-    remote_bridge_idle_timeout: bool,
     binary: String,
     session: Option<String>,
 }
@@ -283,12 +253,6 @@ struct ServerCapabilitiesJson {
     ssh_agent_registration: bool,
 }
 
-#[derive(Serialize)]
-struct UpdateStatusJson {
-    restart_needed: Option<bool>,
-    server_binary_stale: Option<bool>,
-}
-
 fn client_status_json() -> ClientStatusJson {
     ClientStatusJson {
         version: crate::build_info::version(),
@@ -300,15 +264,13 @@ fn client_status_json() -> ClientStatusJson {
             crate::protocol::endpoint::PRESENTATION_EFFECTS_FENCE_CAPABILITY,
             crate::protocol::endpoint::HEALTH_CHECK_CAPABILITY,
         ],
-        remote_host_bridge: true,
-        remote_bridge_idle_timeout: crate::platform::REMOTE_BRIDGE_IDLE_TIMEOUT_SUPPORTED,
         binary: current_exe_label(),
         session: crate::session::active_name(),
     }
 }
 
 fn server_status_json(server: &ServerRuntimeStatus) -> ServerStatusJson {
-    let mut status = match server {
+    match server {
         ServerRuntimeStatus::Running {
             version,
             protocol,
@@ -352,19 +314,6 @@ fn server_status_json(server: &ServerRuntimeStatus) -> ServerStatusJson {
             restart_needed: Some(false),
             server_binary_stale: Some(false),
         },
-    };
-    if let Some((_, session)) = super::target::remote_identity() {
-        status.socket = super::target::socket_label();
-        status.session = Some(session);
-        status.server_binary_stale = None;
-    }
-    status
-}
-
-fn update_status_json(server: &ServerRuntimeStatus) -> UpdateStatusJson {
-    UpdateStatusJson {
-        restart_needed: restart_needed_bool(server),
-        server_binary_stale: server_binary_stale_bool(server),
     }
 }
 
@@ -418,7 +367,7 @@ mod tests {
         ServerRuntimeStatus::Running {
             version: version.map(str::to_owned),
             protocol: Some(crate::protocol::PROTOCOL_VERSION),
-            capabilities: Some(crate::api::schema::ServerCapabilities {
+            capabilities: Some(crate::api::types::ServerCapabilities {
                 live_handoff: true,
                 detached_server_daemon: true,
                 endpoint_protocol_generation: endpoint_generation,

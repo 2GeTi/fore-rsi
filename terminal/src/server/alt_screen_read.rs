@@ -5,7 +5,7 @@ use bytes::Bytes;
 use crossterm::event::{KeyModifiers, MouseEventKind};
 use tracing::debug;
 
-use crate::api::schema::{PaneReadResult, ResponseResult, SuccessResponse};
+use crate::api::types::{PaneReadResult, ResponseResult, SuccessResponse};
 use crate::terminal::{ScreenSnapshot, TerminalId, TerminalRuntime, UpwardMerge};
 
 const INITIAL_QUIET: Duration = Duration::from_millis(10);
@@ -94,22 +94,22 @@ impl PendingAltScreenRead {
 
     pub(crate) fn frozen_snapshot(
         &self,
-        source: crate::api::schema::ReadSource,
+        source: crate::api::types::ReadSource,
         lines: Option<u32>,
     ) -> crate::pane::TerminalReadSnapshot {
         let line_limit = lines.map(|lines| lines.min(1000) as usize);
         match source {
-            crate::api::schema::ReadSource::Recent
-            | crate::api::schema::ReadSource::RecentUnwrapped => {
+            crate::api::types::ReadSource::Recent
+            | crate::api::types::ReadSource::RecentUnwrapped => {
                 let limit = line_limit.unwrap_or(80);
                 crate::terminal::snapshot_text(
                     &self.initial.rows,
                     limit,
-                    source == crate::api::schema::ReadSource::RecentUnwrapped,
+                    source == crate::api::types::ReadSource::RecentUnwrapped,
                     self.initial.rows.len() > limit,
                 )
             }
-            crate::api::schema::ReadSource::Visible | crate::api::schema::ReadSource::Detection => {
+            crate::api::types::ReadSource::Visible | crate::api::types::ReadSource::Detection => {
                 let snapshot = crate::terminal::snapshot_text(
                     &self.initial.rows,
                     self.initial.rows.len(),
@@ -469,7 +469,7 @@ fn send_wheel(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::api::schema::{ReadFormat, ReadSource};
+    use crate::api::types::{ReadFormat, ReadSource};
 
     fn draw(lines: &[&str], enter_alt_screen: bool) -> Vec<u8> {
         let mut bytes = Vec::new();

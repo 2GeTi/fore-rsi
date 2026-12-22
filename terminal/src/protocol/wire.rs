@@ -894,20 +894,20 @@ impl FrameData {
 
 fn deserialize_client_shell_agent_status<'de, D>(
     deserializer: D,
-) -> Result<crate::api::schema::AgentStatus, D::Error>
+) -> Result<crate::api::types::AgentStatus, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
     if !deserializer.is_human_readable() {
-        return crate::api::schema::AgentStatus::deserialize(deserializer);
+        return crate::api::types::AgentStatus::deserialize(deserializer);
     }
     let value = String::deserialize(deserializer)?;
     Ok(match value.as_str() {
-        "idle" => crate::api::schema::AgentStatus::Idle,
-        "working" => crate::api::schema::AgentStatus::Working,
-        "blocked" => crate::api::schema::AgentStatus::Blocked,
-        "done" => crate::api::schema::AgentStatus::Done,
-        _ => crate::api::schema::AgentStatus::Unknown,
+        "idle" => crate::api::types::AgentStatus::Idle,
+        "working" => crate::api::types::AgentStatus::Working,
+        "blocked" => crate::api::types::AgentStatus::Blocked,
+        "done" => crate::api::types::AgentStatus::Done,
+        _ => crate::api::types::AgentStatus::Unknown,
     })
 }
 
@@ -920,22 +920,10 @@ pub struct ClientShellSnapshot {
     pub revision: u64,
     /// Endpoint startup/reload config warning, filtered for client-owned keybindings.
     pub config_diagnostic: Option<String>,
-    /// Unseen announcement owned and persisted by this endpoint.
-    pub product_announcement: Option<ClientShellProductAnnouncement>,
-    /// Future-version update advertised by the endpoint.
-    pub update_available: Option<String>,
-    /// Endpoint-specific command shown in update instructions.
-    pub update_install_command: String,
     /// Endpoint's normalized built-in keybindings, used only when a remote client selects server bindings.
     pub server_keybindings_toml: Option<String>,
-    /// Whether the endpoint has a What's New entry, even if its body is unavailable.
-    pub latest_release_notes_available: bool,
     /// Whether endpoint-owned integration assets need an update.
     pub integration_updates_available: bool,
-    /// Endpoint-owned base directory used for new linked worktree checkouts.
-    pub worktree_directory: String,
-    /// Cached endpoint-owned notes used by the client-rendered overlay.
-    pub release_notes: Option<ClientShellReleaseNotes>,
     pub focused_workspace_id: Option<String>,
     pub focused_tab_id: Option<String>,
     pub focused_pane_id: Option<String>,
@@ -953,28 +941,11 @@ pub struct ClientShellSnapshot {
     pub protected_close_targets: std::collections::BTreeSet<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ClientShellProductAnnouncement {
-    pub version: String,
-    pub id: String,
-    pub title: String,
-    pub body: String,
-    pub preview: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ClientShellReleaseNotes {
-    pub version: String,
-    pub body: String,
-    pub preview: bool,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ClientShellCommandAction {
     Shell,
     Pane,
     Popup,
-    PluginAction,
     /// A future endpoint action kind that this client cannot execute.
     #[serde(other)]
     Unknown,
@@ -986,7 +957,6 @@ impl From<crate::config::CustomCommandAction> for ClientShellCommandAction {
             crate::config::CustomCommandAction::Shell => Self::Shell,
             crate::config::CustomCommandAction::Pane => Self::Pane,
             crate::config::CustomCommandAction::Popup => Self::Popup,
-            crate::config::CustomCommandAction::PluginAction => Self::PluginAction,
         }
     }
 }
@@ -999,7 +969,6 @@ impl TryFrom<ClientShellCommandAction> for crate::config::CustomCommandAction {
             ClientShellCommandAction::Shell => Ok(Self::Shell),
             ClientShellCommandAction::Pane => Ok(Self::Pane),
             ClientShellCommandAction::Popup => Ok(Self::Popup),
-            ClientShellCommandAction::PluginAction => Ok(Self::PluginAction),
             ClientShellCommandAction::Unknown => Err(()),
         }
     }
@@ -1034,7 +1003,7 @@ pub struct ClientShellWorkspace {
     pub worktree: Option<ClientShellWorktree>,
     pub focused: bool,
     #[serde(deserialize_with = "deserialize_client_shell_agent_status")]
-    pub agent_status: crate::api::schema::AgentStatus,
+    pub agent_status: crate::api::types::AgentStatus,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1054,7 +1023,7 @@ pub struct ClientShellTab {
     pub zoomed: bool,
     pub focused: bool,
     #[serde(deserialize_with = "deserialize_client_shell_agent_status")]
-    pub agent_status: crate::api::schema::AgentStatus,
+    pub agent_status: crate::api::types::AgentStatus,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1087,7 +1056,7 @@ pub struct ClientShellAgent {
     pub terminal_title: Option<String>,
     pub terminal_title_stripped: Option<String>,
     #[serde(deserialize_with = "deserialize_client_shell_agent_status")]
-    pub agent_status: crate::api::schema::AgentStatus,
+    pub agent_status: crate::api::types::AgentStatus,
     pub state_change_seq: u64,
     pub state_labels: Vec<(String, String)>,
     pub tokens: Vec<(String, String)>,
@@ -1362,7 +1331,6 @@ pub enum NotifyKind {
 pub enum SemanticNotificationKind {
     NeedsAttention,
     Finished,
-    UpdateInstalled,
     Custom,
 }
 
@@ -2799,24 +2767,8 @@ mod tests {
             boot_id: "boot-1".into(),
             revision: 1,
             config_diagnostic: Some("endpoint config warning".into()),
-            product_announcement: Some(ClientShellProductAnnouncement {
-                version: "0.8.2".into(),
-                id: "client-shell".into(),
-                title: "Client shell".into(),
-                body: "### New\n- Client-owned chrome".into(),
-                preview: false,
-            }),
-            update_available: Some("0.8.3".into()),
-            update_install_command: "herdr update".into(),
             server_keybindings_toml: Some("[keys]\nprefix = \"ctrl+a\"\n".into()),
-            latest_release_notes_available: true,
             integration_updates_available: true,
-            worktree_directory: "/tmp/herdr-worktrees".into(),
-            release_notes: Some(ClientShellReleaseNotes {
-                version: "0.8.3".into(),
-                body: "### New\n- Update ready".into(),
-                preview: true,
-            }),
             focused_workspace_id: Some("w1".into()),
             focused_tab_id: Some("w1:t1".into()),
             focused_pane_id: Some("w1:p1".into()),
@@ -2839,7 +2791,7 @@ mod tests {
                 tokens: Vec::new(),
                 worktree: None,
                 focused: true,
-                agent_status: crate::api::schema::AgentStatus::Idle,
+                agent_status: crate::api::types::AgentStatus::Idle,
             }],
             tabs: vec![ClientShellTab {
                 tab_id: "w1:t1".into(),
@@ -2849,7 +2801,7 @@ mod tests {
                 custom_label: true,
                 zoomed: false,
                 focused: true,
-                agent_status: crate::api::schema::AgentStatus::Idle,
+                agent_status: crate::api::types::AgentStatus::Idle,
             }],
             panes: vec![ClientShellPane {
                 terminal_id: "term_1".into(),

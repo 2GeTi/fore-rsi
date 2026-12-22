@@ -1226,9 +1226,9 @@ pub(crate) fn dormant_copy_motion_target(
     pane_inner: Rect,
     offset_from_bottom: usize,
     cursor: (u32, u16),
-    motion: crate::api::schema::PaneCopyMotion,
+    motion: crate::api::types::PaneCopyMotion,
 ) -> crate::pane::TerminalTextPoint {
-    use crate::api::schema::PaneCopyMotion;
+    use crate::api::types::PaneCopyMotion;
 
     let width = pane_inner.width.max(1);
     let height = pane_inner.height.max(1);
@@ -1430,12 +1430,12 @@ pub(crate) fn search_dormant_text(
     previous: Option<((u32, u16), (u32, u16))>,
     max_matches: usize,
 ) -> (
-    Vec<crate::api::schema::PaneTextRange>,
+    Vec<crate::api::types::PaneTextRange>,
     usize,
     Option<usize>,
     Option<usize>,
 ) {
-    use crate::api::schema::{PaneTextPoint, PaneTextRange};
+    use crate::api::types::{PaneTextPoint, PaneTextRange};
 
     let width = pane_inner.width.max(1);
     let height = pane_inner.height.max(1);
@@ -1585,7 +1585,7 @@ pub(crate) fn resolve_dormant_link_at(
     col: u16,
     viewport_row: u16,
     resolve: fn(&str, usize) -> Option<std::ops::Range<usize>>,
-) -> (Option<String>, Vec<crate::api::schema::PaneLinkRegion>) {
+) -> (Option<String>, Vec<crate::api::types::PaneLinkRegion>) {
     let width = pane_inner.width;
     let height = pane_inner.height;
     if width == 0 || height == 0 || raw.is_empty() || col >= width || viewport_row >= height {
@@ -1623,7 +1623,7 @@ pub(crate) fn resolve_dormant_link_at(
         .map_or(start_col, |&(_, _, ce)| ce);
     (
         url,
-        vec![crate::api::schema::PaneLinkRegion {
+        vec![crate::api::types::PaneLinkRegion {
             row: viewport_row,
             start_col,
             end_col,

@@ -3,7 +3,7 @@ use std::any::TypeId;
 use clap::builder::{StringValueParser, TypedValueParser};
 use clap::{parser::ValueSource, Arg, ArgAction, ArgMatches, Command, ValueHint};
 
-use crate::api::schema::{Method, Request};
+use crate::api::types::{Method, Request};
 
 #[derive(Debug)]
 pub(crate) enum ParseError {
@@ -472,32 +472,6 @@ pub(crate) fn parse_choice<T: Clone>(
         .find(|choice| choice.name == value)
         .map(|choice| choice.value.clone())
         .ok_or_else(|| ParseError::Usage(format!("invalid {label}: {value}")))
-}
-
-/// Fails when an API enum gains a value the CLI table cannot spell.
-#[cfg(test)]
-pub(crate) fn assert_choices_cover_api_enum<T: serde::Serialize + schemars::JsonSchema>(
-    table: &[Choice<T>],
-) {
-    use std::collections::BTreeSet;
-    let schema = serde_json::to_value(schemars::schema_for!(T)).expect("enum schema");
-    let api: BTreeSet<String> = schema["enum"]
-        .as_array()
-        .expect("unit enum schema")
-        .iter()
-        .map(|value| value.as_str().expect("string enum value").to_owned())
-        .collect();
-    let cli: BTreeSet<String> = table
-        .iter()
-        .map(|choice| {
-            serde_json::to_value(&choice.value)
-                .expect("serializable choice")
-                .as_str()
-                .expect("string enum value")
-                .to_owned()
-        })
-        .collect();
-    assert_eq!(cli, api, "{}", std::any::type_name::<T>());
 }
 
 pub(crate) fn choices<T>(argument: Arg, table: &[Choice<T>]) -> Arg {

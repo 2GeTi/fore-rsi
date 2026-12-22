@@ -602,7 +602,7 @@ impl AppState {
             .active
             .and_then(|idx| self.workspaces.get(idx))
             .map(|ws| ws.id.clone());
-        self.remove_plugin_pane_records(pane_ids);
+        self.clear_previous_focus_for_panes(pane_ids);
         for idx in close_indices.iter().rev() {
             self.workspaces.remove(*idx);
         }
@@ -656,7 +656,7 @@ impl AppState {
         let should_close_workspace = active
             .and_then(|i| self.workspaces.get_mut(i))
             .is_some_and(|ws| ws.close_focused());
-        self.remove_plugin_pane_records(pane_ids);
+        self.clear_previous_focus_for_panes(pane_ids);
         if should_close_workspace {
             if let Some(active) = active {
                 self.selected = active;
@@ -714,7 +714,7 @@ impl AppState {
             let closing_tab_id =
                 public_tab_id_for_index(ws, ws.active_tab).unwrap_or_else(|| workspace_id.clone());
             ws.close_active_tab();
-            self.remove_plugin_pane_records(pane_ids);
+            self.clear_previous_focus_for_panes(pane_ids);
             self.remove_unattached_terminal_ids(terminal_ids);
             crate::logging::tab_closed(&workspace_id, &closing_tab_id);
         }
@@ -742,7 +742,7 @@ impl AppState {
         }
     }
 
-    pub(crate) fn remove_plugin_pane_records(
+    pub(crate) fn clear_previous_focus_for_panes(
         &mut self,
         pane_ids: impl IntoIterator<Item = PaneId>,
     ) {
@@ -753,9 +753,6 @@ impl AppState {
             .is_some_and(|focus| pane_ids.contains(&focus.pane_id))
         {
             self.previous_pane_focus = None;
-        }
-        for pane_id in pane_ids {
-            self.plugin_panes.remove(&pane_id);
         }
     }
 }

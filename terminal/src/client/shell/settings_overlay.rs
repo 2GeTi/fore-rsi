@@ -70,7 +70,7 @@ pub(super) fn render_settings_overlay(
         || settings
             .integrations
             .iter()
-            .any(|integration| integration.state == crate::api::schema::IntegrationState::Outdated);
+            .any(|integration| integration.state == crate::api::types::IntegrationState::Outdated);
     let mut tab_x = inner.x;
     let mut tab_hits = Vec::new();
     for section in ClientSettingsSection::ALL {
@@ -406,12 +406,12 @@ fn render_integrations(
             break;
         }
         let (marker, color, status) = match integration.state {
-            crate::api::schema::IntegrationState::Current => (
+            crate::api::types::IntegrationState::Current => (
                 "✓",
                 palette.green,
                 if is_zh { "已安装" } else { "installed" },
             ),
-            crate::api::schema::IntegrationState::Outdated => (
+            crate::api::types::IntegrationState::Outdated => (
                 "↻",
                 palette.yellow,
                 if is_zh {
@@ -420,12 +420,12 @@ fn render_integrations(
                     "update available"
                 },
             ),
-            crate::api::schema::IntegrationState::NotInstalled if integration.available => (
+            crate::api::types::IntegrationState::NotInstalled if integration.available => (
                 "+",
                 palette.accent,
                 if is_zh { "可安装" } else { "available" },
             ),
-            crate::api::schema::IntegrationState::NotInstalled => (
+            crate::api::types::IntegrationState::NotInstalled => (
                 "–",
                 palette.overlay0,
                 if is_zh { "未检测到" } else { "not found" },

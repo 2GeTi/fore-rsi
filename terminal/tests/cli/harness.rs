@@ -20,46 +20,6 @@ pub(super) fn unique_test_dir() -> PathBuf {
     PathBuf::from(format!("/tmp/hcli-{}-{nanos}", std::process::id()))
 }
 
-pub(super) fn managed_github_plugin_dir(config_home: &Path) -> PathBuf {
-    config_home
-        .join("herdr-dev")
-        .join("plugins")
-        .join("github-installations")
-}
-
-pub(super) fn path_missing_or_empty(path: &Path) -> bool {
-    match fs::read_dir(path) {
-        Ok(mut entries) => entries.next().is_none(),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => true,
-        Err(err) => panic!("failed to read {}: {err}", path.display()),
-    }
-}
-
-pub(super) fn run_git(repo: &Path, args: &[&str]) {
-    let status = Command::new("git")
-        .arg("-C")
-        .arg(repo)
-        .args(args)
-        .status()
-        .unwrap();
-    assert!(
-        status.success(),
-        "git command failed: git -C {} {}",
-        repo.display(),
-        args.join(" ")
-    );
-}
-
-pub(super) fn create_committed_repo(path: &Path) {
-    fs::create_dir_all(path).unwrap();
-    run_git(path, &["init", "--quiet"]);
-    run_git(path, &["config", "user.email", "herdr@example.invalid"]);
-    run_git(path, &["config", "user.name", "Herdr Test"]);
-    fs::write(path.join("README.md"), "test\n").unwrap();
-    run_git(path, &["add", "README.md"]);
-    run_git(path, &["commit", "--quiet", "-m", "initial"]);
-}
-
 pub(super) struct SpawnedHerdr {
     _master: Box<dyn MasterPty + Send>,
     pub(super) child: Box<dyn Child + Send + Sync>,
@@ -210,15 +170,6 @@ pub(super) fn run_named_cli_with_socket_override(
     run_named_cli_with_env_and_socket_override(config_home, runtime_dir, args, &[], socket_override)
 }
 
-pub(super) fn run_named_cli_with_env(
-    config_home: &Path,
-    runtime_dir: &Path,
-    args: &[&str],
-    envs: &[(&str, &Path)],
-) -> std::process::Output {
-    run_named_cli_with_env_and_socket_override(config_home, runtime_dir, args, envs, None)
-}
-
 pub(super) fn run_named_cli_with_env_and_socket_override(
     config_home: &Path,
     runtime_dir: &Path,
@@ -329,18 +280,6 @@ pub(super) fn run_cli(socket_path: &Path, args: &[&str]) -> std::process::Output
     command.output().unwrap()
 }
 
-pub(super) fn run_cli_in_dir(
-    socket_path: &Path,
-    args: &[&str],
-    current_dir: &Path,
-) -> std::process::Output {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_forersi-terminal"));
-    command.args(args);
-    command.current_dir(current_dir);
-    command.env("HERDR_SOCKET_PATH", socket_path);
-    command.output().unwrap()
-}
-
 pub(super) fn pane_topology_snapshot(list_response: &serde_json::Value) -> Vec<serde_json::Value> {
     list_response["result"]["panes"]
         .as_array()
@@ -360,15 +299,6 @@ pub(super) fn pane_topology_snapshot(list_response: &serde_json::Value) -> Vec<s
 
 pub(super) fn run_cli_json(socket_path: &Path, args: &[&str]) -> serde_json::Value {
     let output = run_cli(socket_path, args);
-    parse_cli_json_output(args, output)
-}
-
-pub(super) fn run_cli_json_in_dir(
-    socket_path: &Path,
-    args: &[&str],
-    current_dir: &Path,
-) -> serde_json::Value {
-    let output = run_cli_in_dir(socket_path, args, current_dir);
     parse_cli_json_output(args, output)
 }
 

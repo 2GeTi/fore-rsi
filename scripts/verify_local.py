@@ -48,7 +48,9 @@ VERIFY_REMOTE_ACTIVE_ENV_VAR = "FORERSI_VERIFY_REMOTE_ACTIVE"
 VERIFY_LOCK_TIMEOUT_SECONDS = 3600.0
 DEFAULT_LOCAL_CARGO_JOBS = "2"
 DEFAULT_REMOTE_CARGO_JOBS = "24"
-REMOTE_WORKSPACE_RETENTION_DAYS = 7
+REMOTE_WORKSPACE_RETENTION_HOURS = 24
+REMOTE_MAX_UNLOCKED_BUILD_CACHES = 4
+REMOTE_STAGING_GRACE_SECONDS = 900
 MAX_AGENTS_MD_BYTES = 23_500
 SPDX_MARKER = "SPDX-License-Identifier: Apache-2.0"
 
@@ -704,6 +706,7 @@ def resolve_and_prepare_remote_root(
         f"{shlex.quote(normalized_root + '/.cache_home/matplotlib')} "
         f"{shlex.quote(normalized_root + '/.cache_home/xdg-data')} "
         f"{shlex.quote(normalized_root + '/.cache_home/xdg-state')}; "
+        f"touch {shlex.quote(remote_workspace + '.staging')}; "
         f"mount_target=$(df -Pk {quoted_root} | awk 'NR==2 {{print $NF}}'); "
         f"avail_kb=$(df -Pk {quoted_root} | awk 'NR==2 {{print $4}}'); "
         'if [ "$mount_target" = "/home" ] || [ "${mount_target#/home/}" != "$mount_target" ] || '
@@ -726,6 +729,224 @@ def resolve_and_prepare_remote_root(
     return normalized_root
 
 
+REMOTE_CACHE_RECLAIM_PYTHON = """from __future__ import annotations
+
+import errno
+import fcntl
+import os
+import shutil
+import stat
+import sys
+import time
+from pathlib import Path
+
+remote_root = Path(sys.argv[1])
+active_slug = sys.argv[2]
+max_age_seconds = float(sys.argv[3]) * 3600.0
+max_unlocked_caches = int(sys.argv[4])
+staging_grace_seconds = float(sys.argv[5])
+
+ws_root = remote_root / "dev-workspaces" / "forersi-verify"
+cache_root = remote_root / ".cache_home" / "forersi" / "worktree-build"
+uid = os.geteuid()
+now = time.time()
+
+
+def owned_lstat(path: Path) -> os.stat_result | None:
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return None
+    return st if st.st_uid == uid else None
+
+
+def is_actively_staging(staging_file: Path) -> bool:
+    st = owned_lstat(staging_file)
+    return st is not None and (now - st.st_mtime) < staging_grace_seconds
+
+
+def is_lock_held(lock_file: Path) -> bool:
+    if owned_lstat(lock_file) is None:
+        return False
+    try:
+        fd = os.open(str(lock_file), os.O_RDWR)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            if exc.errno in (errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK):
+                return True
+            return True
+        return False
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+def remove_owned_path(path: Path) -> None:
+    st = owned_lstat(path)
+    if st is None:
+        return
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        try:
+            path.unlink()
+        except OSError:
+            pass
+        return
+
+    def on_rm_error(func, failed_path, _exc_info):
+        try:
+            failed_st = os.lstat(failed_path)
+            if failed_st.st_uid != uid:
+                return
+            parent = os.path.dirname(failed_path)
+            if parent:
+                parent_st = os.lstat(parent)
+                if parent_st.st_uid == uid and not stat.S_ISLNK(parent_st.st_mode):
+                    os.chmod(parent, parent_st.st_mode | 0o700)
+            if not stat.S_ISLNK(failed_st.st_mode):
+                os.chmod(failed_path, failed_st.st_mode | 0o700)
+            func(failed_path)
+        except OSError:
+            pass
+
+    shutil.rmtree(path, onerror=on_rm_error)
+
+
+ws_root.mkdir(parents=True, exist_ok=True)
+try:
+    gc_lock_fd = os.open(str(ws_root / ".reclaim.lock"), os.O_CREAT | os.O_RDWR, 0o600)
+except OSError:
+    raise SystemExit(0)
+
+try:
+    try:
+        fcntl.flock(gc_lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        raise SystemExit(0)
+
+    candidate_slugs: set[str] = set()
+    if ws_root.is_dir():
+        for entry in ws_root.iterdir():
+            name = entry.name
+            if not name or name.startswith(".") or owned_lstat(entry) is None:
+                continue
+            if name.endswith(".lock"):
+                slug = name[:-5]
+            elif name.endswith(".staging"):
+                slug = name[:-8]
+            else:
+                slug = name
+            if slug and not slug.startswith(".") and "/" not in slug:
+                candidate_slugs.add(slug)
+
+    if cache_root.is_dir():
+        for entry in cache_root.iterdir():
+            name = entry.name
+            if not name or name.startswith(".") or "/" in name or owned_lstat(entry) is None:
+                continue
+            candidate_slugs.add(name)
+
+    unlocked_entries: list[tuple[float, str]] = []
+    stray_slugs: list[str] = []
+
+    for slug in sorted(candidate_slugs):
+        if slug == active_slug:
+            continue
+        ws_dir = ws_root / slug
+        cache_dir = cache_root / slug
+        lock_file = ws_root / f"{slug}.lock"
+        staging_file = ws_root / f"{slug}.staging"
+
+        foreign_entry = False
+        for guarded in (ws_dir, cache_dir, lock_file, staging_file):
+            try:
+                raw_st = os.lstat(guarded)
+            except FileNotFoundError:
+                continue
+            except OSError:
+                foreign_entry = True
+                break
+            if raw_st.st_uid != uid:
+                foreign_entry = True
+                break
+        if foreign_entry or is_actively_staging(staging_file) or is_lock_held(lock_file):
+            continue
+
+        ws_st = owned_lstat(ws_dir)
+        cache_st = owned_lstat(cache_dir)
+        has_dir = (ws_st is not None and stat.S_ISDIR(ws_st.st_mode)) or (
+            cache_st is not None and stat.S_ISDIR(cache_st.st_mode)
+        )
+        if not has_dir:
+            stray_slugs.append(slug)
+            continue
+
+        mtimes = [
+            pst.st_mtime
+            for probe in (
+                ws_dir,
+                lock_file,
+                cache_dir,
+                cache_dir / "cargo-target",
+                cache_dir / "zig-cache",
+            )
+            if (pst := owned_lstat(probe)) is not None
+        ]
+        unlocked_entries.append((max(mtimes) if mtimes else 0.0, slug))
+
+    unlocked_entries.sort(key=lambda item: (-item[0], item[1]))
+    to_reclaim = list(stray_slugs)
+    for idx, (last_mtime, slug) in enumerate(unlocked_entries):
+        if idx >= max_unlocked_caches or (now - last_mtime) > max_age_seconds:
+            to_reclaim.append(slug)
+
+    for slug in to_reclaim:
+        if slug == active_slug:
+            continue
+        ws_dir = ws_root / slug
+        cache_dir = cache_root / slug
+        lock_file = ws_root / f"{slug}.lock"
+        staging_file = ws_root / f"{slug}.staging"
+        if is_actively_staging(staging_file):
+            continue
+        lock_existed = owned_lstat(lock_file) is not None
+        try:
+            lock_fd = os.open(str(lock_file), os.O_CREAT | os.O_RDWR, 0o600)
+        except OSError:
+            continue
+        try:
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                continue
+            if is_actively_staging(staging_file):
+                if not lock_existed:
+                    remove_owned_path(lock_file)
+                continue
+            remove_owned_path(ws_dir)
+            remove_owned_path(cache_dir)
+            remove_owned_path(staging_file)
+            remove_owned_path(lock_file)
+        finally:
+            try:
+                os.close(lock_fd)
+            except OSError:
+                pass
+finally:
+    try:
+        os.close(gc_lock_fd)
+    except OSError:
+        pass
+"""
+
+
 def build_remote_verification_script(
     *,
     normalized_root: str,
@@ -736,11 +957,12 @@ def build_remote_verification_script(
     include_terminal_hooks: bool,
     remote_cargo_jobs: str,
 ) -> str:
-    """Build the remote shell payload with per-slug `flock`, `/dev/shm` reaping, and Git staging."""
+    """Build the remote shell payload with per-slug `flock`, `/dev/shm` reaping, dual-cap cache GC, and Git staging."""
     remote_flags = ["--skip-wheel-e2e"] if skip_wheel_e2e else []
     quoted_root = shlex.quote(normalized_root)
     quoted_workspace = shlex.quote(remote_workspace)
     quoted_slug = shlex.quote(slug)
+    quoted_reclaim_py = shlex.quote(REMOTE_CACHE_RECLAIM_PYTHON)
     quoted_flags = " ".join(shlex.quote(flag) for flag in remote_flags)
     quoted_added = " ".join(shlex.quote(rel_path) for rel_path in locally_added)
     caller_skip = os.environ.get("SKIP", "").strip()
@@ -753,6 +975,17 @@ REMOTE_ROOT={quoted_root}
 REMOTE_WS={quoted_workspace}
 SLUG={quoted_slug}
 SHORT_HASH="${{SLUG##*-}}"
+BUILD_CACHE_DIR="$REMOTE_ROOT/.cache_home/forersi/worktree-build/$SLUG"
+
+reclaim_remote_caches() {{
+  python3 -c {quoted_reclaim_py} \\
+    "$REMOTE_ROOT" \\
+    "${{1:-}}" \\
+    {REMOTE_WORKSPACE_RETENTION_HOURS} \\
+    {REMOTE_MAX_UNLOCKED_BUILD_CACHES} \\
+    {REMOTE_STAGING_GRACE_SECONDS}
+}}
+
 SHM_BASE="/dev/shm"
 if [ ! -d "$SHM_BASE" ] || [ ! -w "$SHM_BASE" ]; then
   mkdir -p "$REMOTE_ROOT/.cache_home/tmp"
@@ -780,6 +1013,10 @@ cleanup() {{
     kill "$WATCHDOG_PID" 2>/dev/null || true
   fi
   rm -rf "$RUN_TMP" 2>/dev/null || true
+  rm -f "$REMOTE_WS.staging" 2>/dev/null || true
+  touch -c "$REMOTE_WS" "$BUILD_CACHE_DIR" 2>/dev/null || true
+  exec 9>&- 2>/dev/null || true
+  reclaim_remote_caches "" || true
   exit "$status"
 }}
 trap cleanup EXIT
@@ -788,9 +1025,7 @@ trap 'trap - INT TERM HUP; kill -TERM -$$ 2>/dev/null || true; exit 143' INT TER
 WATCHDOG_PID=$!
 exec 7<&-
 
-BUILD_CACHE_DIR="$REMOTE_ROOT/.cache_home/forersi/worktree-build/$SLUG"
 mkdir -p "$REMOTE_WS" "$BUILD_CACHE_DIR/cargo-target" "$BUILD_CACHE_DIR/zig-cache"
-touch "$REMOTE_WS" "$BUILD_CACHE_DIR"
 
 if command -v flock >/dev/null 2>&1; then
   exec 9>"$REMOTE_WS.lock"
@@ -799,21 +1034,9 @@ if command -v flock >/dev/null 2>&1; then
     flock 9
   fi
 fi
-
-for old_ws in "$REMOTE_ROOT/dev-workspaces/forersi-verify"/*; do
-  [ -d "$old_ws" ] || continue
-  [ "$old_ws" = "$REMOTE_WS" ] && continue
-  if [ -n "$(find "$old_ws" -maxdepth 0 -mtime +{REMOTE_WORKSPACE_RETENTION_DAYS} 2>/dev/null)" ]; then
-    old_slug="$(basename "$old_ws")"
-    (
-      if command -v flock >/dev/null 2>&1; then
-        exec 8>"$old_ws.lock"
-        flock -n 8 || exit 0
-      fi
-      rm -rf "$old_ws" "$old_ws.lock" "$REMOTE_ROOT/.cache_home/forersi/worktree-build/$old_slug"
-    ) 2>/dev/null || true
-  fi
-done
+rm -f "$REMOTE_WS.staging"
+touch "$REMOTE_WS" "$REMOTE_WS.lock" "$BUILD_CACHE_DIR"
+reclaim_remote_caches "$SLUG"
 
 export TMPDIR="$RUN_TMP"
 export TMP="$RUN_TMP"
@@ -909,10 +1132,11 @@ def run_remote_verification(
     """Sync `resolved_root` to `target` and execute parallel verification in a monitored process group.
 
     Remote execution lifecycle:
-        resolve_and_prepare_remote_root (reject `/` & `/home` via `df -P`)
+        resolve_and_prepare_remote_root (reject `/` & `/home` via `df -P`, touch `<slug>.staging`)
           --> rsync worktree to `<remote_root>/dev-workspaces/forersi-verify/<slug>`
           --> launch `setsid bash` over open-stdin SSH pipe (stdin-EOF tears down remote PGID)
-          --> acquire per-slug `flock` + stage locally-added files as `A` + run `verify_local.py`
+          --> acquire per-slug `flock` + dual-cap cache GC (`<= 24h` & `<= 4` unlocked sets)
+          --> stage locally-added files as `A` + run `verify_local.py` + exit-hook cache GC
           --> `finally:` clean local transient build dirs & check clean-tree invariant
     """
     slug = compute_worktree_slug(resolved_root)
