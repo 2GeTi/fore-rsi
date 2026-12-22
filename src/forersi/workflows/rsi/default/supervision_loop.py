@@ -864,6 +864,7 @@ def build_inner_launch_defaults(workflow: RsiDefaultWorkflow) -> dict[str, objec
     cache_dir = str(workflow.cache_directory.resolve())
     harness = str(workflow.config.harness or workflow.default_agent_config.harness)
     entry_model = workflow.config.entry_model
+    entry_effort = workflow.config.entry_effort
     elastic_slots = bool(workflow.config.elastic_slots)
     auto_resume = bool(
         workflow.config.auto_resume_on_quota_reset
@@ -887,6 +888,8 @@ def build_inner_launch_defaults(workflow: RsiDefaultWorkflow) -> dict[str, objec
     ]
     if entry_model:
         cli_tokens.extend(["--model", entry_model])
+    if entry_effort:
+        cli_tokens.extend(["--effort", str(entry_effort)])
     if elastic_slots:
         cli_tokens.append("--elastic-slots")
     if auto_resume:
@@ -900,6 +903,7 @@ def build_inner_launch_defaults(workflow: RsiDefaultWorkflow) -> dict[str, objec
         "cache_dir": cache_dir,
         "harness": harness,
         "entry_model": entry_model,
+        "entry_effort": entry_effort,
         "elastic_slots": elastic_slots,
         "auto_resume_on_quota_reset": auto_resume,
         "cli_flags": " ".join(shlex.quote(token) for token in cli_tokens),

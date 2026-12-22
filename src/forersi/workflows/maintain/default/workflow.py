@@ -10,7 +10,7 @@ import json
 from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from pathlib import Path
-from typing import ClassVar
+from typing import ClassVar, Literal
 
 from forersi.agent_runtimes import canonical_harness_name
 from forersi.config import WorkflowConfig
@@ -427,6 +427,100 @@ class ForersiMaintainWorkflow(
         if kicked and not preserve_node:
             await self._retire_kicked_candidate(member, reason=reason, sender=sender)
         return kicked
+
+    async def execute_watchdog_pool_repair(
+        self,
+        *,
+        invalidate_node_ids: Sequence[str],
+        demote_mature_node_ids: Sequence[str],
+        role_quotas: Mapping[str, int | Literal["unlimited"]],
+        reason: str,
+    ) -> dict[str, object]:
+        """Invalidate flawed measurements, demote bad `mature` candidates, or update role quotas."""
+        invalidated, demoted = await asyncio.to_thread(
+            self._apply_watchdog_pool_mutations,
+            invalidate_node_ids=invalidate_node_ids,
+            demote_mature_node_ids=demote_mature_node_ids,
+            reason=reason,
+        )
+        updated_quotas: dict[str, int | Literal["unlimited"]] = {}
+        rev = self.task.current_task
+        if role_quotas and rev is not None:
+            allowed_roles = {*self.agent_roles, *self.companion_role_names} - {
+                CoordinatorAgent.role_name
+            }
+            roles_map = self.effective_team_roles(rev.task_submission.agent_team.roles)
+            for raw_role, raw_quota in role_quotas.items():
+                role_name = str(raw_role).strip()
+                if role_name not in allowed_roles:
+                    continue
+                min_quota = (
+                    1 if role_name in (MaintainerAgent.role_name, CheckerAgent.role_name) else 0
+                )
+                norm_quota: int | Literal["unlimited"] = (
+                    "unlimited" if raw_quota == "unlimited" else max(min_quota, int(raw_quota))
+                )
+                existing = roles_map.get(role_name, [])
+                if existing:
+                    roles_map[role_name] = [
+                        existing[0].model_copy(update={"quota": norm_quota}),
+                        *existing[1:],
+                    ]
+                else:
+                    roles_map[role_name] = [AgentAllocation.model_validate({"quota": norm_quota})]
+                updated_quotas[role_name] = norm_quota
+            if updated_quotas:
+                team = rev.task_submission.agent_team
+                effective = await self.with_standby_harness_allocations(
+                    roles_map,
+                    constraints=rev.task_submission.constraints,
+                )
+                async with self.agent_scheduler.role_quota_update(
+                    effective,
+                    auto_compact_tokens=team.effective_auto_compact_tokens,
+                    elastic_slots=team.elastic_slots,
+                ):
+                    pass
+        if invalidated or demoted or updated_quotas:
+            await asyncio.to_thread(self.save_checkpoint)
+            self.operator_interrupt.set()
+        return {
+            "invalidated_node_ids": invalidated,
+            "demoted_mature_node_ids": demoted,
+            "updated_role_quotas": updated_quotas,
+        }
+
+    def _apply_watchdog_pool_mutations(
+        self,
+        *,
+        invalidate_node_ids: Sequence[str],
+        demote_mature_node_ids: Sequence[str],
+        reason: str,
+    ) -> tuple[list[str], list[str]]:
+        """Mutate `ExplorationPool` entries synchronously off the asyncio event loop."""
+        invalidated: list[str] = []
+        demoted: list[str] = []
+        for raw_id in invalidate_node_ids:
+            eid = raw_id.strip().lstrip("#")
+            if eid and eid != BASELINE_ID:
+                with suppress(FileNotFoundError):
+                    self.exploration_pool.update(eid, measurements=[])
+                    invalidated.append(eid)
+        for raw_id in demote_mature_node_ids:
+            eid = raw_id.strip().lstrip("#")
+            if eid and eid != BASELINE_ID:
+                with suppress(FileNotFoundError):
+                    item = self.exploration_pool.get(eid)
+                    if item.status == "mature":
+                        self.exploration_pool.update(
+                            eid,
+                            status="retired",
+                            branch_stop_reason=f"Demoted by Watchdog: {reason}",
+                        )
+                        demoted.append(eid)
+                        if self.checkpoint.active_candidate_id == eid:
+                            self.checkpoint.active_candidate_id = None
+        return invalidated, demoted
 
     async def _select_auto_watchdog_allocation(
         self,

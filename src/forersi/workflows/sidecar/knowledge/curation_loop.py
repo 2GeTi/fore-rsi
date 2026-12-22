@@ -243,10 +243,11 @@ async def promote_curation_batch(
     workflow.request_report_refresh()
 
     sync_note = ""
+    sync_target = effective_sync_target_dir(workflow, decision)
     if decision.sync_target_dir is not None:
-        workflow.checkpoint.sync_target_dir = decision.sync_target_dir or None
-    if decision.sync_target_dir:
-        target_path = Path(decision.sync_target_dir).resolve()
+        workflow.checkpoint.sync_target_dir = sync_target
+    if sync_target:
+        target_path = Path(sync_target).resolve()
         await asyncio.to_thread(mirror_knowledge_tree, kb_dir, target_path)
         sync_note = f"\n\nSynced verified knowledge tree to `{target_path}`."
 

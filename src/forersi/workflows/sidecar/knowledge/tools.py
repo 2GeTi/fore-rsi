@@ -629,8 +629,8 @@ def commit_curation_turn(
                 decision = decision.model_copy(update={"sync_target_dir": str(resolved_sync)})
 
     if decision.action == "continue_curation":
-        if decision.sync_target_dir == "":
-            workflow.checkpoint.sync_target_dir = None
+        if decision.sync_target_dir is not None:
+            workflow.checkpoint.sync_target_dir = decision.sync_target_dir or None
         cid = (
             (
                 decision.candidate_id
@@ -974,7 +974,7 @@ def effective_sync_target_dir(
     """Resolve the formal write-back `knowledge_base/` path for `decision` (`''` clears stored target)."""
     if decision.sync_target_dir is not None:
         return decision.sync_target_dir or None
-    if decision.action == "finish":
+    if decision.action in ("promote_batch", "finish"):
         return workflow.checkpoint.sync_target_dir
     return None
 

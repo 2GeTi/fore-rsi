@@ -149,6 +149,7 @@ class AttachedCheckerSidecar:
         plan_summary: str,
     ) -> tuple[bool, str, str, str | None]:
         """Run a fresh blind `Checker` verification on a `--reference` frontier adoption plan."""
+        await self.ensure_started()
         await self.sync_with_parent(self.parent.task.current_task)
         checker, decision = await self.execute_with_failover(
             author=explorer,

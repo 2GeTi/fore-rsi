@@ -32,6 +32,7 @@ from forersi.workflow_runtimes.turn_errors import (
     AgentQuotaExhaustedError,
     AgentTransientTurnError,
 )
+from forersi.workflow_runtimes.watchdog_reports import WatchdogReports
 from forersi.workflow_runtimes.working_register import (
     append_working_register_reminder,
     should_replenish_full_principles,
@@ -331,8 +332,16 @@ async def run_maintainer_graph_cycle(
                 template=s1_spec.template,
                 context=stage1_ctx,
                 step=MaintainStep.SCOPE_AND_DESIGN.value,
-                validate=lambda item: validate_scope_and_design_plan(maintainer, item),
-                on_restored=lambda item: validate_scope_and_design_plan(maintainer, item),
+                validate=lambda item: asyncio.to_thread(
+                    validate_scope_and_design_plan,
+                    maintainer,
+                    item,
+                ),
+                on_restored=lambda item: validate_scope_and_design_plan(
+                    maintainer,
+                    item,
+                    is_restored=True,
+                ),
                 prompt_tail_builder=lambda raw_prompt: asyncio.to_thread(
                     attach_maintain_register_tail,
                     maintainer,
@@ -958,6 +967,12 @@ async def run_blind_check_passes(
             "confirmed_stop_condition": decision.confirmed_stop_condition,
             "stop_conditions": tuple(revision.task_submission.constraints.stop_conditions),
         }
+        effective_report_path: str | None = decision.report_path
+        if effective_report_path is None and active_mode in ("audit", "review_pr"):
+            reports_store = WatchdogReports(workflow.session_directory)
+            published = await asyncio.to_thread(reports_store.published_names)
+            if published:
+                effective_report_path = str((reports_store.directory / published[-1]).resolve())
         pass1_ctx: dict[str, object] = {
             **common_ctx,
             "revision": revision.revision_number,
@@ -970,7 +985,7 @@ async def run_blind_check_passes(
             "principle_paths": principle_paths,
             "is_finish": decision.action == "finish",
             "report_path": (
-                decision.report_path if active_mode in ("audit", "review_pr") else None
+                effective_report_path if active_mode in ("audit", "review_pr") else None
             ),
             "orphan_new_files": orphans,
             "planned_slices": workflow.checkpoint.planned_slices,

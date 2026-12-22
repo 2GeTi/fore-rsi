@@ -613,10 +613,16 @@ async def create_maintenance_candidate(
 def validate_scope_and_design_plan(
     maintainer: MaintainerAgent,
     plan: ScopeAndDesignPlan,
+    *,
+    is_restored: bool = False,
 ) -> ScopeAndDesignPlan:
     """Verify Stage-1 causal audit, primary archaeology, bidirectional tradeoffs, and frozen slices."""
     workflow = maintainer.workflow
-    repository_root = resolve_git_repository_root(Path(plan.repository_root))
+    raw_repo_path = Path(plan.repository_root).expanduser()
+    if is_restored and (raw_repo_path / ".git").exists():
+        repository_root = raw_repo_path.resolve()
+    else:
+        repository_root = resolve_git_repository_root(raw_repo_path)
     workflow.checkpoint.repository_root = str(repository_root)
     workflow.checkpoint.active_mode = plan.mode
     workflow.checkpoint.active_scope = plan.scope
@@ -678,9 +684,13 @@ def validate_scope_and_design_plan(
         item.exploration_id != BASELINE_ID and item.status == "mature"
         for item in workflow.exploration_pool.list()
     )
-    if not plan.requires_new_worktree_execution and not has_mature_derived:
+    if (
+        not plan.requires_new_worktree_execution
+        and not has_mature_derived
+        and plan.mode not in ("audit", "review_pr")
+    ):
         raise ToolError(
-            "`requires_new_worktree_execution=False` requires a `'mature'` derived candidate."
+            "`requires_new_worktree_execution=False` in `evolve` mode requires a `'mature'` derived candidate."
         )
 
     workflow.checkpoint.external_primary_references = cleaned_ext_refs
@@ -688,8 +698,9 @@ def validate_scope_and_design_plan(
     workflow.checkpoint.planned_slices = [
         slice_item.model_dump(mode="json") for slice_item in plan.planned_slices
     ]
-    workflow.checkpoint.completed_slice_ids = []
-    workflow.save_checkpoint()
+    if not is_restored:
+        workflow.checkpoint.completed_slice_ids = []
+        workflow.save_checkpoint()
     return plan.model_copy(
         update={
             "repository_root": str(repository_root),
@@ -929,19 +940,38 @@ def commit_maintenance_turn(
                         "zero-code disproof."
                     )
     elif decision.action == "finish":
+        active_mode = (
+            maintainer.current_plan.mode
+            if maintainer.current_plan is not None
+            else workflow.checkpoint.active_mode
+        )
         mature_items = [
             item
             for item in workflow.exploration_pool.list()
             if item.exploration_id != BASELINE_ID and item.status == "mature"
         ]
-        if not mature_items:
+        if not mature_items and active_mode not in ("audit", "review_pr"):
             raise ToolError("Promote at least one candidate to `mature` before calling `finish`.")
-        if cid:
-            chosen = require_maintenance_candidate_item(workflow, cid)
-            if chosen.exploration_id == BASELINE_ID or chosen.status != "mature":
+        if (
+            active_mode in ("audit", "review_pr")
+            and not mature_items
+            and not (decision.report_path and decision.report_path.strip())
+            and not maintainer.reports.published_names()
+        ):
+            raise ToolError(
+                f"In `{active_mode}` mode without a promoted candidate worktree, write your "
+                "findings report on disk and pass `report_path` (for example `review_path`) when "
+                "calling `finish` so blind `Checker` can verify it firsthand."
+            )
+        if mature_items:
+            if cid:
+                chosen = require_maintenance_candidate_item(workflow, cid)
+                if chosen.exploration_id == BASELINE_ID or chosen.status != "mature":
+                    cid = mature_items[-1].exploration_id
+            else:
                 cid = mature_items[-1].exploration_id
         else:
-            cid = mature_items[-1].exploration_id
+            cid = None
 
     clean_stop = validate_stop_condition(
         workflow,

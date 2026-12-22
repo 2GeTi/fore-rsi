@@ -281,6 +281,12 @@ class SidecarWatchdogWorkflow(
         target_root = (self.resolve_target_session_dir() or self.session_directory).resolve()
         inner_dir = self.resolve_managed_inner_session_dir(target_root)
         intent_path = operator_intent_file_path(target_root)
+        local_intent = operator_intent_file_path(self.session_directory)
+        local_intent_path = (
+            local_intent
+            if (self.session_directory.resolve() != target_root and local_intent.is_file())
+            else None
+        )
         raw_decl_path = resolve_target_task_declaration_path(target_root) or (
             target_root / WorkflowConfig.RUNTIME_DIR_NAME / "task" / "revision_1.json"
         )
@@ -290,8 +296,10 @@ class SidecarWatchdogWorkflow(
             "workspaces_directory": self.workspaces_directory,
             "target_session_directory": target_root,
             "managed_inner_session_directory": inner_dir,
+            "standalone_readonly_mode": self.attached_parent is None,
             "operator_intent_path": intent_path,
             "operator_intent_exists": intent_path.is_file(),
+            "local_operator_intent_path": local_intent_path,
             "raw_task_declaration_path": raw_decl_path,
             "shared_directory": (target_root / "shared").resolve(),
             "shared_docs": self.target_shared_docs(),

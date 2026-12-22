@@ -255,7 +255,8 @@ def build_navigation_index_markdown(
         "- Mounted source layout: `workflow/` (target package), `inherited/` (MRO base workflows & principles), "
         "`runtime_deps/` (direct runtime modules), `sidecars/` (companion sidecars), "
         "`coupled_inner/` (when outer supervises inner), `cross_sections/` (100% unfolded prompts + "
-        "`prompt_growth.md`), and `context/` (`--task` / `--reference` files).",
+        "`prompt_growth.md`), and `context/` (`--task` / `--reference` files). Use `grep -n` to confirm "
+        "exact line numbers before citing `path:line`.",
     ]
     if companion_sidecars:
         lines.append(f"- Companion sidecars: {', '.join(f'`{s}`' for s in companion_sidecars)}")

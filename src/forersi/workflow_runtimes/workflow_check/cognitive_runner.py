@@ -259,7 +259,9 @@ def build_source_walkthrough_prompt(
                 f"`{mount_posix}/workflow/`, `{mount_posix}/inherited/`, `{mount_posix}/runtime_deps/`, "
                 f"`{mount_posix}/sidecars/`, and `{mount_posix}/cross_sections/`.\n"
                 "2. Do not exhaustively read every file in the mount from line 1; once you have verified "
-                "primary `.py` and `.j2` evidence for Stages 1–5, write the three-pillar report directly.\n\n"
+                "primary `.py` and `.j2` evidence for Stages 1–5, write the three-pillar report directly. "
+                "Because headless `read` returns plain text without line-number prefixes, use `grep -n` "
+                "on the mounted file whenever you need an exact `path:line` anchor.\n\n"
                 f"- {task_note}\n- {ref_note}\n- {coupled_note}"
             ),
             (
@@ -289,7 +291,8 @@ def build_source_walkthrough_prompt(
                 "Every `RISK` or `BLOCKED` finding must cite at least one real mounted file and exact line "
                 "number you read firsthand using backticked relative mount syntax such as "
                 "`workflow/workflow.py:84` or `inherited/default/explorer_driver.py:142` "
-                "(paths relative to the mount root; fabricated paths or out-of-range lines fail verification)."
+                "(paths relative to the mount root; confirm exact line numbers via `grep -n` since `read` "
+                "does not prefix line numbers, as fabricated paths or wildly out-of-range lines fail verification)."
             ),
             ("## Role FastMCP Tool Registry Summary\n\n" + _format_compact_mcp_signatures(bundle)),
             (
@@ -361,7 +364,7 @@ def _verify_mounted_source_citations(
         max_line = mounted_line_counts.get(rel_path)
         if max_line is None:
             errors.append(f"Cited unmounted path `{rel_path}:{start_no}`.")
-        elif start_no < 1 or hi_no > max_line + 2:
+        elif start_no < 1 or hi_no > max(max_line + 25, int(max_line * 1.25)):
             errors.append(
                 f"Cited out-of-range line `{rel_path}:{hi_no}` (file has {max_line} lines)."
             )

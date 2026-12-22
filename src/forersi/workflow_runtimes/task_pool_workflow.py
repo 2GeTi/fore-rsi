@@ -75,7 +75,10 @@ from forersi.workflow_runtimes.exploration_pool import (
 )
 from forersi.workflow_runtimes.knowledge_base import KnowledgeBase
 from forersi.workflow_runtimes.metric_comparisons import FRONTIER_BRIEF_FILENAME
-from forersi.workflow_runtimes.oversight_spend import resolve_effective_session_budget_and_usage
+from forersi.workflow_runtimes.oversight_spend import (
+    read_parent_outer_session_dir,
+    resolve_effective_session_budget_and_usage,
+)
 from forersi.workflow_runtimes.pool_handoff import build_task_pool_handoff_sections
 from forersi.workflow_runtimes.run_state import WorkflowState
 from forersi.workflow_runtimes.session_snapshots import (
@@ -91,6 +94,7 @@ from forersi.workflow_runtimes.task import (
     TaskSubmission,
     check_team_backends_ready,
     find_unpriced_budget_models,
+    read_task_budgets,
     write_discovered_landmarks,
 )
 from forersi.workflow_runtimes.turn1_briefing import (
@@ -1944,7 +1948,15 @@ async def commit_coordinator_task_submission(
         priced_tokens=usage_summary.total.priced_tokens,
         unpriced_tokens=usage_summary.total.unpriced_tokens,
     )
-    if task_submission.constraints.cost_budget is not None and (
+    parent_outer_dir = (
+        read_parent_outer_session_dir(workflow.session_directory)
+        if workflow.task.current_task is None
+        else None
+    )
+    requires_priced_models = task_submission.constraints.cost_budget is not None or (
+        parent_outer_dir is not None and read_task_budgets(parent_outer_dir).cost_budget is not None
+    )
+    if requires_priced_models and (
         unpriced := find_unpriced_budget_models(workflow, effective_roles, usage_summary)
     ):
         models_text = ", ".join(repr(name) for name in unpriced)
@@ -1952,6 +1964,19 @@ async def commit_coordinator_task_submission(
             "Task declaration was not accepted: constraints.cost_budget requires USD pricing "
             f"for every active model, but no rate was found for {models_text}. Configure "
             f"per-1M-token USD rates in {user_pricing_path()} or use constraints.token_budget instead."
+        )
+    if parent_outer_dir is not None:
+        task_submission = task_submission.model_copy(
+            update={
+                "constraints": task_submission.constraints.model_copy(
+                    update={
+                        "cost_budget": None,
+                        "token_budget": None,
+                        "time_budget": None,
+                        "harness_budgets": {},
+                    }
+                )
+            }
         )
 
     if before_backend_check is not None:

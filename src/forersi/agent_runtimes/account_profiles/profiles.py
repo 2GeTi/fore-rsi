@@ -20,6 +20,7 @@ from .inspection import (
     ISOLATED_PROFILE_HARNESSES,
     SIGNED_OUT_PROFILE_ID,
     LocalHarnessAccountSnapshot,
+    configured_pi_providers,
     default_harness_config_dir,
     inspect_antigravity_account,
     inspect_profile_directory,
@@ -53,6 +54,7 @@ __all__ = [
     "finalize_staged_account_profile",
     "inspect_local_harness_account",
     "list_account_profiles",
+    "maybe_prefer_healthy_pi_oauth_profile",
     "select_healthy_backup_profile",
     "sign_out_active_profile",
 ]
@@ -175,6 +177,18 @@ def list_account_profiles(
             )
             isolated.append((profile, info.fingerprint))
 
+    if normalized == "pi":
+        isolated.sort(
+            key=lambda pair: (
+                0
+                if pair[0].config_directory is not None
+                and "google-ai-ultra"
+                in configured_pi_providers(pair[0].config_directory, include_ambient=False)
+                else 1,
+                pair[0].profile_id,
+            )
+        )
+
     results: list[SavedAccountProfile] = []
     matching_profiles = [
         profile
@@ -212,6 +226,38 @@ def list_account_profiles(
     return tuple(results)
 
 
+def _pi_profile_model_tier(profile: SavedAccountProfile, target_model: str | None) -> int | None:
+    """Rank Pi profile compatibility (`0` for `google-ai-ultra` OAuth / exact provider, `1` for `google` API key fallback, `None` when unsupported)."""
+    if profile.config_directory is None:
+        return 0
+    providers = configured_pi_providers(
+        profile.config_directory,
+        include_ambient=(profile.profile_id == "default"),
+    )
+    if not providers:
+        return 0
+    raw = (target_model or "").strip()
+    if "/" in raw:
+        requested_provider = raw.split("/", 1)[0].strip().lower()
+    elif raw.lower().startswith("gemini"):
+        requested_provider = "google-ai-ultra"
+    elif not raw:
+        settings = read_json_dict(profile.config_directory / "settings.json")
+        requested_provider = str(settings.get("defaultProvider") or "").strip().lower()
+    else:
+        requested_provider = ""
+
+    if requested_provider in ("google-ai-ultra", "google"):
+        if "google-ai-ultra" in providers:
+            return 0
+        if "google" in providers:
+            return 1
+        return None
+    if requested_provider:
+        return 0 if requested_provider in providers else None
+    return 0 if "google-ai-ultra" in providers else 1
+
+
 def select_healthy_backup_profile(
     harness_key: str,
     *,
@@ -221,18 +267,64 @@ def select_healthy_backup_profile(
     home: Path | None = None,
     now: float | None = None,
 ) -> SavedAccountProfile | None:
-    """Return the first signed-in backup profile on `harness_key` able to run at least one target model."""
+    """Return the highest-priority signed-in backup profile on `harness_key` able to run a target model."""
     normalized = normalize_budget_harness_key(harness_key)
     if normalized not in ISOLATED_PROFILE_HARNESSES:
         return None
     models_to_check = tuple(candidate_models) if candidate_models else (model,)
-    for candidate in list_account_profiles(normalized, home=home, now=now):
-        if candidate.profile_id != current_profile_id and any(
-            not any(models_match_quota_key(target, key) for key, _ in candidate.exhausted_models)
-            for target in models_to_check
+    best: tuple[int, int, SavedAccountProfile] | None = None
+    for idx, candidate in enumerate(list_account_profiles(normalized, home=home, now=now)):
+        if candidate.profile_id == current_profile_id:
+            continue
+        candidate_tier: int | None = None
+        for target in models_to_check:
+            if any(models_match_quota_key(target, key) for key, _ in candidate.exhausted_models):
+                continue
+            tier = _pi_profile_model_tier(candidate, target) if normalized == "pi" else 0
+            if tier is not None and (candidate_tier is None or tier < candidate_tier):
+                candidate_tier = tier
+        if candidate_tier is not None and (
+            best is None or (candidate_tier, idx) < (best[0], best[1])
         ):
-            return candidate
-    return None
+            best = (candidate_tier, idx, candidate)
+    return best[2] if best is not None else None
+
+
+def maybe_prefer_healthy_pi_oauth_profile(
+    *,
+    model: str | None = None,
+    home: Path | None = None,
+    now: float | None = None,
+) -> str:
+    """Prefer a healthy `google-ai-ultra` OAuth profile before falling back to `google` API Key profiles."""
+    current_id = active_account_profile_id("pi", home=home)
+    if current_id == SIGNED_OUT_PROFILE_ID:
+        return current_id
+    profiles = list_account_profiles("pi", home=home, now=now)
+    current_profile = next((item for item in profiles if item.profile_id == current_id), None)
+    current_exhausted = current_profile is None or any(
+        models_match_quota_key(model, key) for key, _ in current_profile.exhausted_models
+    )
+    current_tier = (
+        _pi_profile_model_tier(current_profile, model) if current_profile is not None else None
+    )
+    if not current_exhausted and current_tier == 0:
+        return current_id
+    backup = select_healthy_backup_profile(
+        "pi",
+        current_profile_id=current_id,
+        model=model,
+        home=home,
+        now=now,
+    )
+    if backup is None:
+        return current_id
+    backup_tier = _pi_profile_model_tier(backup, model)
+    if (
+        current_exhausted or current_tier is None or (backup_tier == 0 and (current_tier or 0) > 0)
+    ) and (activate_account_profile("pi", backup.profile_id, home=home)):
+        return backup.profile_id
+    return current_id
 
 
 def earliest_profile_quota_reset(

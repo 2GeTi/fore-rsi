@@ -701,9 +701,7 @@ class BaseAgent:
                     typed_error.agent = self
                     post_submit_quota_error = typed_error
                     self.post_submission_quota_error = typed_error
-                    await self.agent_scheduler.report_quota_exhausted(
-                        self, reason=str(typed_error)
-                    )
+                    await self.agent_scheduler.report_quota_exhausted(self, reason=str(typed_error))
             target_idle = self.idle_state
             if (
                 post_submit_quota_error is None
@@ -1467,11 +1465,9 @@ class BaseAgent:
             ):
                 raise error
             detail = str(error).strip() or type(error).__name__
-            if SESSION_AUTH_EXPIRED_RE.search(detail):
+            if SESSION_AUTH_EXPIRED_RE.search(detail) or INVALID_API_KEY_RE.search(detail):
                 if await self.try_rotate_expired_auth_profile(detail):
                     return max(0, attempt - 1), False
-                self.base_workflow.set_harness_auth_required(self.agent_runtime.harness_name, True)
-            elif INVALID_API_KEY_RE.search(detail):
                 self.base_workflow.set_harness_auth_required(self.agent_runtime.harness_name, True)
             typed_error, base_delay = classify_turn_error(
                 label, error, model_verified=self.model_verified
@@ -1488,7 +1484,10 @@ class BaseAgent:
                     await self.set_state(AgentState.READY)
                 raise typed_error from error
 
-            delay = min(self.MAX_TRANSIENT_BACKOFF_SECONDS, base_delay * (2 ** (attempt - 1)))
+            delay = max(
+                base_delay,
+                min(self.MAX_TRANSIENT_BACKOFF_SECONDS, base_delay * (2 ** (attempt - 1))),
+            )
             logger.warning(
                 "{agent} transient error during {step} (retry {attempt}/{limit}), retrying in {delay:.0f}s: {error}",
                 agent=self.get_full_name(),

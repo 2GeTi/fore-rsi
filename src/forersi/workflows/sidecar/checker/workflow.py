@@ -6,7 +6,9 @@
 from __future__ import annotations
 
 import asyncio
+import subprocess
 from collections.abc import Mapping
+from contextlib import suppress
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar
 
@@ -30,6 +32,7 @@ from forersi.workflow_runtimes.subworkflows import (
     resolve_enclosing_parent_session_dir,
 )
 from forersi.workflow_runtimes.watchdog_reports import WatchdogReports
+from forersi.workflow_runtimes.workspace_provisioning import remove_provisioned_workspace
 
 from . import PROMPTS_DIR
 from .checker import (
@@ -106,59 +109,81 @@ class SidecarCheckerWorkflow(
         db_path = target_dir / "explorations" / "lineage.sqlite3"
         if not db_path.is_file():
             return
-        pool = ExplorationPool(target_dir, read_only=True)
+        pool_items = await asyncio.to_thread(
+            lambda td: ExplorationPool(td, read_only=True).list(),
+            target_dir,
+        )
         candidates = [
             it
-            for it in pool.list()
+            for it in pool_items
             if it.exploration_id and it.exploration_id != BASELINE_ID and it.status == "mature"
         ][-3:]
         if not candidates:
-            candidates = [it for it in pool.list() if it.exploration_id][-1:]
+            candidates = [it for it in pool_items if it.exploration_id][-1:]
         if not candidates:
             return
 
-        specs: list[PublicationCandidateSpec] = []
-        for item in candidates:
-            assert item.exploration_id is not None
-            self.checkpoint.verification_number += 1
-            verify_ws = (
-                await asyncio.to_thread(
-                    provision_verification_workspace,
-                    self.workspaces_directory,
-                    Path(item.code_workspace_path),
-                    sequence_number=self.checkpoint.verification_number,
-                    exploration_id=item.exploration_id,
-                )
-                if item.code_workspace_path and Path(item.code_workspace_path).is_dir()
-                else None
-            )
-            specs.append(
-                PublicationCandidateSpec(
-                    exploration_id=item.exploration_id,
-                    is_baseline=(item.exploration_id == BASELINE_ID),
-                    publish=True,
-                    is_finish=False,
-                    requested_adopted_conditions=tuple(item.adopted_conditions),
-                    author_claim_headline=item.description,
-                    verification_workspace=verify_ws,
-                )
-            )
-        checker, result = await self.run_resilient_checker_turn(
-            workspace_id,
-            lambda c: c.verify_publication_batch(specs),
-        )
         reports = WatchdogReports(self.session_directory)
-        draft = reports.start_review(checker.agent_name, 1)
-        lines = [f"# Standalone Blind Checker Verification (`{target_dir.name}`)", ""]
-        for v in result.verdicts:
-            status = "APPROVED" if v.approved else f"REJECTED ({v.rejection_kind})"
-            lines.append(f"## Node `#{v.exploration_item_id}` — {status}")
-            lines.append(f"- Independent reconstruction: {v.independent_reconstruction}")
-            lines.append(f"- Adversarial probe: {v.adversarial_probe_attempted}")
-            lines.append(f"- Verdict reason: {v.reason}\n")
-        draft.write_text("\n".join(lines), encoding="utf-8")
-        reports.publish(draft, draft, is_intervention=False)
-        self.save_checkpoint()
+        published_count = len(await asyncio.to_thread(reports.published_names))
+        review_number = max(self.checkpoint.verification_number + 1, published_count + 1)
+
+        provisioned_dirs: list[Path] = []
+        specs: list[PublicationCandidateSpec] = []
+        try:
+            for idx, item in enumerate(candidates, start=1):
+                assert item.exploration_id is not None
+                verify_ws = (
+                    await asyncio.to_thread(
+                        provision_verification_workspace,
+                        self.workspaces_directory,
+                        Path(item.code_workspace_path),
+                        sequence_number=review_number * 100 + idx,
+                        exploration_id=item.exploration_id,
+                    )
+                    if item.code_workspace_path and Path(item.code_workspace_path).is_dir()
+                    else None
+                )
+                if verify_ws is not None:
+                    provisioned_dirs.append(verify_ws)
+                specs.append(
+                    PublicationCandidateSpec(
+                        exploration_id=item.exploration_id,
+                        is_baseline=(item.exploration_id == BASELINE_ID),
+                        publish=True,
+                        is_finish=False,
+                        requested_adopted_conditions=tuple(item.adopted_conditions),
+                        author_claim_headline=item.description,
+                        verification_workspace=verify_ws,
+                    )
+                )
+            checker, result = await self.run_resilient_checker_turn(
+                workspace_id,
+                lambda c: c.verify_publication_batch(specs),
+            )
+            lines = [
+                f"# Standalone Blind Checker Verification #{review_number} (`{target_dir.name}`)",
+                "",
+            ]
+            for v in result.verdicts:
+                status = "APPROVED" if v.approved else f"REJECTED ({v.rejection_kind})"
+                lines.append(f"## Node `#{v.exploration_item_id}` — {status}")
+                lines.append(f"- Independent reconstruction: {v.independent_reconstruction}")
+                lines.append(f"- Adversarial probe: {v.adversarial_probe_attempted}")
+                lines.append(f"- Verdict reason: {v.reason}\n")
+            report_text = "\n".join(lines)
+
+            def _publish_standalone_report() -> None:
+                draft = reports.start_review(checker.agent_name, review_number)
+                draft.write_text(report_text, encoding="utf-8")
+                reports.publish(draft, draft, is_intervention=False)
+
+            await asyncio.to_thread(_publish_standalone_report)
+            self.checkpoint.verification_number = review_number
+            await asyncio.to_thread(self.save_checkpoint)
+        finally:
+            for verify_dir in provisioned_dirs:
+                with suppress(OSError, subprocess.SubprocessError):
+                    await asyncio.to_thread(remove_provisioned_workspace, verify_dir)
 
     # ------------------------------------------------------------------
     # Read-only target pool, directory access, and prompt context queries

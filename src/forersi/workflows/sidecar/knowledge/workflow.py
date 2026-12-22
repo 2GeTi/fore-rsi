@@ -107,9 +107,13 @@ class SidecarKnowledgeWorkflow(
             return None
 
     def latest_mature_item(self) -> ExplorationItem | None:
-        """Return the most recently settled `'mature'` batch (including `#0` fallback), or `None`."""
+        """Return the unconsumed `'mature'` knowledge leaf batch (including `#0` fallback), or `None`."""
         mature = [it for it in self.exploration_pool.list() if it.status == "mature"]
-        return mature[-1] if mature else None
+        if not mature:
+            return None
+        consumed_parent_ids = {pid for it in mature for pid in it.parent_exploration_ids}
+        unconsumed = [it for it in mature if it.exploration_id not in consumed_parent_ids]
+        return unconsumed[-1] if unconsumed else mature[-1]
 
     def item_knowledge_dir(self, item: ExplorationItem) -> Path | None:
         """Return `<item.code_workspace_path>/knowledge_base` when present on disk, else `None`."""

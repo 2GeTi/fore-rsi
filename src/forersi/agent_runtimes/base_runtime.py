@@ -28,8 +28,11 @@ from forersi.agent_runtimes.account_profiles import (
     active_account_profile_stamp,
     classify_profile_quota_or_auth_fault,
     extract_quota_reset_timestamp,
+    is_burst_rate_limit_fault,
     list_account_profiles,
+    maybe_prefer_healthy_pi_oauth_profile,
     models_match_quota_key,
+    parse_burst_retry_delay_seconds,
     record_profile_quota_exhausted,
     select_healthy_backup_profile,
 )
@@ -167,10 +170,12 @@ class AgentRuntime(ABC):
         # Native session pickers list conversations across workflows; prefix with session and workgroup.
         self.session_display_name = f"{workflow_directory.name}/{workgroup_name}/{agent_name}"
         self.workflow_directory = workflow_directory
-        self.agent_working_directory = (agent_working_directory or Path.cwd()).expanduser().resolve()
+        self.agent_working_directory = (
+            (agent_working_directory or Path.cwd()).expanduser().resolve()
+        )
         self.context_scope_root = (
-            context_scope_root or self.agent_working_directory
-        ).expanduser().resolve()
+            (context_scope_root or self.agent_working_directory).expanduser().resolve()
+        )
         self.extra_directories: tuple[Path, ...] = tuple(
             dict.fromkeys(Path(directory).expanduser().resolve() for directory in extra_directories)
         )
@@ -1803,9 +1808,12 @@ class AgentRuntime(ABC):
             )
         started_at = time.monotonic()
         tried_profiles: set[str] = set()
+        burst_retries = 0
         harness_key = cls.harness_name
         supports_profiles = harness_key in ISOLATED_PROFILE_HARNESSES
         prior_usage: EphemeralSubagentResult | None = None
+        if harness_key == "pi":
+            maybe_prefer_healthy_pi_oauth_profile(model=model)
 
         while True:
             current_profile = (
@@ -1837,9 +1845,10 @@ class AgentRuntime(ABC):
                         timeout_seconds=remaining_timeout,
                     )
                 except TimeoutError as exc:
-                    if timeout_seconds is not None and (
-                        time.monotonic() - started_at
-                    ) >= timeout_seconds:
+                    if (
+                        timeout_seconds is not None
+                        and (time.monotonic() - started_at) >= timeout_seconds
+                    ):
                         return merge_ephemeral_results(
                             prior_usage,
                             EphemeralSubagentResult(
@@ -1930,7 +1939,10 @@ class AgentRuntime(ABC):
                     and (prior_usage.accumulated_cost_usd or 0.0) > max_cost_usd
                 ):
                     return replace(prior_usage, output="", budget_exceeded=True)
-                if timeout_seconds is not None and (time.monotonic() - started_at) >= timeout_seconds:
+                if (
+                    timeout_seconds is not None
+                    and (time.monotonic() - started_at) >= timeout_seconds
+                ):
                     return merge_ephemeral_results(
                         prior_usage,
                         EphemeralSubagentResult(
@@ -1941,6 +1953,27 @@ class AgentRuntime(ABC):
                         ),
                     )
                 detail = str(error)
+                if is_burst_rate_limit_fault(detail) and burst_retries < 4:
+                    burst_retries += 1
+                    retry_delay = parse_burst_retry_delay_seconds(detail) or min(
+                        45.0, 10.0 * (2 ** (burst_retries - 1))
+                    )
+                    if (
+                        timeout_seconds is None
+                        or (time.monotonic() - started_at) + retry_delay < timeout_seconds
+                    ):
+                        logger.warning(
+                            "Ephemeral {} subagent hit per-minute burst rate limit on profile '{}' "
+                            "(retry {}/4 in {:.0f}s): {}",
+                            harness_key,
+                            current_profile,
+                            burst_retries,
+                            retry_delay,
+                            detail[:240],
+                        )
+                        await asyncio.sleep(retry_delay)
+                        tried_profiles.discard(current_profile)
+                        continue
                 is_quota_fault, is_auth_fault = classify_profile_quota_or_auth_fault(detail)
                 if supports_profiles and (is_quota_fault or is_auth_fault):
                     now = time.time()

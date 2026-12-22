@@ -305,11 +305,39 @@ class CheckerAgent(BaseAgent):
         """Expose candidate exploration ID(s) under blind review in the active turn."""
         return tuple(self.expected_candidate_specs)
 
+    def _consume_local_steering_context(self, target_dir: Path) -> tuple[Path | None, str | None]:
+        """Drain standalone `steer_checker` feedback and resolve local `shared/operator_intent.md`."""
+        feedback_parts: list[str] = []
+        for entry in self.pending_inbox():
+            msg = str(entry.get("message") or "").strip()
+            if msg:
+                feedback_parts.append(msg)
+        self.inbox.clear()
+        if self.workflow.checkpoint.pending_feedback:
+            cleaned_pending = self.workflow.checkpoint.pending_feedback.strip()
+            if cleaned_pending and cleaned_pending not in feedback_parts:
+                feedback_parts.append(cleaned_pending)
+            self.workflow.checkpoint.pending_feedback = None
+            self.workflow.save_checkpoint()
+        local_intent = operator_intent_file_path(self.workflow.session_directory)
+        local_intent_path = (
+            local_intent
+            if (
+                self.workflow.session_directory.resolve() != target_dir.resolve()
+                and local_intent.is_file()
+            )
+            else None
+        )
+        merged_feedback = "\n\n".join(feedback_parts) if feedback_parts else None
+        return local_intent_path, merged_feedback
+
     def build_publication_verification_prompt(
         self,
         specs: Sequence[PublicationCandidateSpec],
         *,
         telemetry_header_override: str | None = None,
+        local_operator_intent_path: Path | None = None,
+        steering_feedback: str | None = None,
     ) -> str:
         """Assemble the de-primed blind-check prompt: principles -> raw evidence -> on-disk claim to falsify -> restated principles."""
         target_dir = self.workflow.resolve_target_session_dir()
@@ -394,6 +422,8 @@ class CheckerAgent(BaseAgent):
                 "target_session_directory": target_dir,
                 "task_file_line": task_file_line,
                 "operator_intent_path": operator_intent_file_path(target_dir),
+                "local_operator_intent_path": local_operator_intent_path,
+                "steering_feedback": steering_feedback,
                 "stop_conditions_text": stops_txt,
                 "standards_text": standards,
                 "telemetry_header": header,
@@ -421,13 +451,17 @@ class CheckerAgent(BaseAgent):
                     +-- approved --> validate conclusion hook & optional stop_confirmation
                     +-> rejected --> classify premise_or_bloat vs prose_only
         """
+        target_dir = self.workflow.resolve_target_session_dir()
+        local_intent_path, steering_feedback = await asyncio.to_thread(
+            self._consume_local_steering_context,
+            target_dir,
+        )
         await self.reset_conversation()
         primary_eid = specs[0].exploration_id if len(specs) == 1 else None
         self.refresh_system_prompt(exploration_id=primary_eid)
         self.pending_publication_check = None
         self.expected_candidate_specs = {s.exploration_id: s for s in specs}
         self.active_conclusion_validator = validate_conclusion_fn
-        target_dir = self.workflow.resolve_target_session_dir()
         precomputed_header = await asyncio.to_thread(
             build_zero_prose_telemetry_header,
             target_dir,
@@ -436,6 +470,8 @@ class CheckerAgent(BaseAgent):
         prompt = self.build_publication_verification_prompt(
             specs,
             telemetry_header_override=precomputed_header,
+            local_operator_intent_path=local_intent_path,
+            steering_feedback=steering_feedback,
         )
         prior_bound = self.temporary_bound_node_ids
         self.temporary_bound_node_ids = tuple(
@@ -462,10 +498,14 @@ class CheckerAgent(BaseAgent):
 
     async def verify_reference_adoption(self, plan_summary: str) -> ReferenceCheckDecision:
         """Run a fresh zero-context blind check on a `--reference` adoption plan."""
+        target_dir = self.workflow.resolve_target_session_dir()
+        local_intent_path, steering_feedback = await asyncio.to_thread(
+            self._consume_local_steering_context,
+            target_dir,
+        )
         await self.reset_conversation()
         self.refresh_system_prompt()
         self.pending_reference_decision = None
-        target_dir = self.workflow.resolve_target_session_dir()
         intent_path = operator_intent_file_path(target_dir)
         standards = ", ".join(
             f"`{p}`" for p in resolve_principle_paths(("eval", "code_review", "oversight"))
@@ -477,6 +517,8 @@ class CheckerAgent(BaseAgent):
                 "telemetry_header": telemetry_hdr,
                 "target_session_directory": target_dir,
                 "operator_intent_path": intent_path,
+                "local_operator_intent_path": local_intent_path,
+                "steering_feedback": steering_feedback,
                 "standards_text": standards,
                 "reference_frame_items": collect_shared_reference_frame_paths(target_dir),
                 "plan_summary": plan_summary,

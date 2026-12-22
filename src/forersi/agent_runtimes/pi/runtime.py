@@ -24,10 +24,12 @@ from starlette.responses import Response
 
 from forersi.agent_runtimes.account_profiles import (
     PI_AMBIENT_KEY_ENV_VARS,
+    adapt_pi_google_model_provider,
     apply_harness_profile_environment,
     default_harness_config_dir,
     harness_launch_environment_overrides,
     has_local_pi_credentials,
+    maybe_prefer_healthy_pi_oauth_profile,
     resolve_profile_config_dir,
 )
 from forersi.agent_runtimes.authentication import (
@@ -278,6 +280,7 @@ class PiAgentRuntime(AgentRuntime):
         )
         if executable is None:
             return False
+        maybe_prefer_healthy_pi_oauth_profile(model=model)
         environment = apply_harness_profile_environment("pi")
         try:
             ready, _ = await cls.check_credentials(executable, model=model, environment=environment)
@@ -344,8 +347,17 @@ class PiAgentRuntime(AgentRuntime):
             if skill_dir.is_dir():
                 launch_arguments.extend(["--skill", str(skill_dir)])
 
-        if self.agent_config.model is not None:
-            launch_arguments.extend(["--model", self.agent_config.model])
+        maybe_prefer_healthy_pi_oauth_profile(model=self.agent_config.model)
+        effective_env = apply_harness_profile_environment(
+            "pi",
+            extra_overrides=self.launch_environment(),
+        )
+        effective_model = adapt_pi_google_model_provider(
+            self.agent_config.model,
+            environment=effective_env,
+        )
+        if effective_model is not None:
+            launch_arguments.extend(["--model", effective_model])
         if self.agent_config.effort is not None:
             launch_arguments.extend(["--thinking", self.agent_config.effort])
         instructions = self.get_agent_file_path(".instructions.md")
@@ -1028,6 +1040,7 @@ class PiAgentRuntime(AgentRuntime):
         environment: dict[str, str],
     ) -> tuple[bool, str | None]:
         """Probe offline whether Pi has valid credentials, returning `(ready, required_provider)`."""
+        model = adapt_pi_google_model_provider(model, environment=environment)
         if model is not None:
             _, stdout, stderr = await run_auth_probe(
                 [str(executable), "auth", "check", "--model", model, "--no-refresh", "--json"],
@@ -1134,7 +1147,8 @@ class PiAgentRuntime(AgentRuntime):
         wildcards and `defaultProvider`/`defaultModel`), custom `models.json` catalogs, and
         fuzzy `--model` patterns with zero network calls and zero token spend.
         """
-        clean_model = model.strip() if model and model.strip() else None
+        environment = apply_harness_profile_environment("pi")
+        clean_model = adapt_pi_google_model_provider(model, environment=environment)
         probe_timeout = (
             min(15.0, max(0.1, timeout_seconds)) if timeout_seconds is not None else 15.0
         )
@@ -1157,7 +1171,7 @@ class PiAgentRuntime(AgentRuntime):
         process, job = await spawn_headless_tree(
             command,
             cwd=Path.cwd(),
-            env=apply_harness_profile_environment("pi"),
+            env=environment,
             stdin_mode=asyncio.subprocess.PIPE,
             stdout_mode=asyncio.subprocess.PIPE,
             stderr_mode=asyncio.subprocess.DEVNULL,
@@ -1272,24 +1286,26 @@ class PiAgentRuntime(AgentRuntime):
             *isolation_flags,
             *tool_flags,
         ]
-        if model is not None:
-            cmd.extend(["--model", model])
+        scope_root = (context_scope_root or cwd).expanduser().resolve()
+        environment = apply_harness_profile_environment(
+            "pi",
+            extra_overrides={CONTEXT_SCOPE_ROOT_ENV: str(scope_root)},
+        )
+        effective_model = adapt_pi_google_model_provider(model, environment=environment)
+        if effective_model is not None:
+            cmd.extend(["--model", effective_model])
         if effort is not None:
             cmd.extend(["--thinking", effort])
         accumulator = PiEphemeralStreamAccumulator(
-            fallback_model=model,
+            fallback_model=effective_model,
             max_cost_usd=max_cost_usd,
             pricing_overrides=load_pricing_overrides(),
         )
-        scope_root = (context_scope_root or cwd).expanduser().resolve()
         stdout, stderr, code, timed_out = await run_headless_cli(
             cmd,
             cwd=cwd,
             stdin_text=prompt,
-            env=apply_harness_profile_environment(
-                "pi",
-                extra_overrides={CONTEXT_SCOPE_ROOT_ENV: str(scope_root)},
-            ),
+            env=environment,
             timeout_seconds=timeout_seconds,
             stop_on_stdout_line=accumulator.observe_line,
         )

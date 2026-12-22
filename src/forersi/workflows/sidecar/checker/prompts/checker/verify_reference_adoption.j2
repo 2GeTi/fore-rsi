@@ -5,7 +5,12 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 {{ telemetry_header }}
 
-Please run a fresh, zero-context blind check on the proposed `--reference` frontier adoption plan for session `{{ target_session_directory }}` (operator charter: `{{ operator_intent_path }}`; standards on disk: {{ standards_text }}).
+Please run a fresh, zero-context blind check on the proposed `--reference` frontier adoption plan for session `{{ target_session_directory }}` (operator charter: `{{ operator_intent_path }}`{% if local_operator_intent_path %}; standalone checker directives: `{{ local_operator_intent_path }}`{% endif %}; standards on disk: {{ standards_text }}).
+{% if steering_feedback %}
+Operator verification focus note:
+{{ steering_feedback }}
+
+{% endif %}
 {% if reference_frame_items %}{% for ref_label, ref_path in reference_frame_items %}- {{ ref_label }}: `{{ ref_path }}`
 {% endfor %}
 {% endif %}{{ plan_summary }}

@@ -23,6 +23,9 @@ from forersi.agent_runtimes.account_profiles import (
     INVALID_API_KEY_RE,
     QUOTA_EXHAUSTED_RE,
     SESSION_AUTH_EXPIRED_RE,
+    classify_profile_quota_or_auth_fault,
+    is_burst_rate_limit_fault,
+    parse_burst_retry_delay_seconds,
 )
 from forersi.utils.paths import write_private_bytes
 from forersi.workflow_runtimes.git_lineage import (
@@ -211,10 +214,7 @@ def classify_turn_error(
     if isinstance(error, AgentNonRetryableTurnError):
         return error, 0.0
     detail = str(error).strip() or type(error).__name__
-    is_quota_phrase = bool(QUOTA_EXHAUSTED_RE.search(detail)) or (
-        bool(GENERIC_QUOTA_EXCEEDED_RE.search(detail))
-        and not bool(BURST_RATE_LIMIT_RE.search(detail))
-    )
+    is_quota_phrase, _ = classify_profile_quota_or_auth_fault(detail)
     if is_quota_phrase:
         return (
             AgentQuotaExhaustedError(
@@ -233,10 +233,17 @@ def classify_turn_error(
         not model_verified and INVALID_MODEL_RE.search(detail)
     ):
         return AgentNonRetryableTurnError(f"{agent_label} turn aborted: {detail}"), 0.0
+    burst_delay = (
+        parse_burst_retry_delay_seconds(detail) if is_burst_rate_limit_fault(detail) else None
+    )
     base_delay = (
-        5.0
-        if (UPSTREAM_TRANSIENT_RE.search(detail) or SESSION_AUTH_EXPIRED_RE.search(detail))
-        else 2.0
+        burst_delay
+        if burst_delay is not None
+        else (
+            5.0
+            if (UPSTREAM_TRANSIENT_RE.search(detail) or SESSION_AUTH_EXPIRED_RE.search(detail))
+            else 2.0
+        )
     )
     return AgentTransientTurnError(f"{agent_label} turn interrupted: {detail}"), base_delay
 
