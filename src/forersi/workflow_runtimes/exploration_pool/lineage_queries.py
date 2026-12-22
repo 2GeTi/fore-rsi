@@ -608,15 +608,22 @@ def collect_workspace_code_footprint(
     *,
     shared_directory: Path | None = None,
     baseline_total_lines: int | None = None,
+    parent_total_lines: int | None = None,
+    touched_relative_paths: Sequence[str] = (),
 ) -> dict[str, object]:
-    """Measure source file count, total lines, top-3 largest files, and `shared/` clutter O(files)."""
+    """Measure source file count, total lines, top largest files, touched-directory density, and `shared/` clutter."""
 
-    def scan_tree(root: Path, *, max_files: int = 800) -> tuple[int, int, list[tuple[str, int]]]:
+    def scan_tree(
+        root: Path,
+        *,
+        max_files: int = 800,
+    ) -> tuple[int, int, list[tuple[str, int]], dict[str, list[tuple[str, int]]]]:
         if not root.is_dir():
-            return 0, 0, []
+            return 0, 0, [], {}
         files_n = 0
         total_lines = 0
         ranked: list[tuple[str, int]] = []
+        by_dir: dict[str, list[tuple[str, int]]] = {}
         stack = [root]
         while stack and files_n < max_files:
             cur = stack.pop()
@@ -638,32 +645,67 @@ def collect_workspace_code_footprint(
                             total_lines += line_count
                             rel = str(entry.relative_to(root)).replace("\\", "/")
                             ranked.append((rel, line_count))
+                            parent_rel = str(Path(rel).parent).replace("\\", "/")
+                            dir_key = "." if parent_rel in ("", ".") else parent_rel
+                            by_dir.setdefault(dir_key, []).append((Path(rel).name, line_count))
         ranked.sort(key=lambda pair: (-pair[1], pair[0]))
-        return files_n, total_lines, ranked[:3]
+        return files_n, total_lines, ranked[:5], by_dir
 
-    ws_files, ws_lines, ws_top = (
+    ws_files, ws_lines, ws_top, ws_by_dir = (
         scan_tree(workspace_path.expanduser().resolve())
         if workspace_path is not None
-        else (0, 0, [])
+        else (0, 0, [], {})
     )
-    sh_files, sh_lines, sh_top = (
+    sh_files, sh_lines, sh_top, _ = (
         scan_tree(shared_directory.expanduser().resolve())
         if shared_directory is not None
-        else (0, 0, [])
+        else (0, 0, [], {})
     )
     delta_vs_baseline = (
         ws_lines - baseline_total_lines
         if (baseline_total_lines is not None and workspace_path is not None and ws_files > 0)
         else None
     )
+    delta_vs_parent = (
+        ws_lines - parent_total_lines
+        if (parent_total_lines is not None and workspace_path is not None and ws_files > 0)
+        else None
+    )
+
+    touched_dirs_order: list[str] = []
+    for raw_rel in touched_relative_paths:
+        norm_rel = str(raw_rel).replace("\\", "/").strip("/")
+        if not norm_rel:
+            continue
+        parent_rel = str(Path(norm_rel).parent).replace("\\", "/")
+        dir_key = "." if parent_rel in ("", ".") else parent_rel
+        if dir_key in ws_by_dir and dir_key not in touched_dirs_order:
+            touched_dirs_order.append(dir_key)
+    if not touched_dirs_order and "." in ws_by_dir and len(ws_by_dir) == 1:
+        touched_dirs_order.append(".")
+
+    touched_directories: list[dict[str, object]] = []
+    for dir_key in touched_dirs_order[:6]:
+        dir_entries = sorted(ws_by_dir.get(dir_key, ()), key=lambda pair: (-pair[1], pair[0]))
+        touched_directories.append(
+            {
+                "directory": dir_key,
+                "sibling_files": len(dir_entries),
+                "total_lines": sum(cnt for _, cnt in dir_entries),
+                "largest_files": dir_entries[:3],
+            }
+        )
+
     return {
         "source_files": ws_files,
         "total_lines": ws_lines,
         "delta_vs_baseline_lines": delta_vs_baseline,
+        "delta_vs_parent_lines": delta_vs_parent,
         "top_largest_files": ws_top,
+        "touched_directories": touched_directories,
         "shared_files": sh_files,
         "shared_total_lines": sh_lines,
-        "shared_top_files": sh_top,
+        "shared_top_files": sh_top[:3],
     }
 
 

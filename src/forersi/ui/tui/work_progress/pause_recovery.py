@@ -13,7 +13,6 @@ from typing import cast
 
 from forersi.agent_runtimes.usage import (
     SessionUsageSummary,
-    collect_session_usage,
     normalize_harness_usage_map,
 )
 from forersi.config import UiLanguage, WorkflowConfig
@@ -21,7 +20,7 @@ from forersi.workflow_runtimes.quota_recovery import (
     effective_quota_auto_resume_enabled,
     read_saved_paused_at_epoch,
 )
-from forersi.workflow_runtimes.task import HarnessBudget, Task, read_task_budgets
+from forersi.workflow_runtimes.task import HarnessBudget, Task
 from forersi.workflow_runtimes.task_state import (
     TaskBudgets,
     normalize_budget_harness_key,
@@ -253,11 +252,11 @@ def build_pause_bar_spec(
                 else (True, False)
             )
         if cost_exhausted and token_exhausted:
-            primary_label = "+$200/+500M 并恢复" if is_chinese else "+$200/+500M & Resume"
+            primary_label = "+$80/+500M 并恢复" if is_chinese else "+$80/+500M & Resume"
         elif token_exhausted:
             primary_label = "+500M 并恢复" if is_chinese else "+500M & Resume"
         else:
-            primary_label = "+$200 并恢复" if is_chinese else "+$200 & Resume"
+            primary_label = "+$80 并恢复" if is_chinese else "+$80 & Resume"
     elif diagnostic.kind == "auth":
         primary_label = "去登录 / 换号" if is_chinese else "Sign in / Switch"
     else:
@@ -295,33 +294,46 @@ async def extend_paused_session_budget(
     viewed_directory: Path,
     viewed_usage: SessionUsageSummary,
 ) -> str | None:
-    """Extend `+2h` deadline or `+$200` / `+500M` budget caps on `target_directory`.
+    """Extend `+2h` deadline or `+$80` / `+500M` budget caps on the authoritative session budget owner.
 
     Returns `None` on success or a user-facing validation error message if `publish_task` rejects
     the updated revision.
-
-    Extension flow:
-        load `Task(target_directory).current_task` & `SessionUsageSummary`
-          +-- `deadline` --> advance `time_budget` by `+7200s` beyond `max(time_budget, elapsed)`
-          +-- `budget` ----> increment exhausted global and per-backend USD (`+$200`) / token (`+500M`) caps
-          --> `task_store.sync_usage(...)` --> `task_store.publish_task(..., allow_clear_stop=True)`
     """
+    from forersi.workflow_runtimes.oversight_spend import (
+        DEFAULT_COMBINED_COST_BUDGET_USD,
+        resolve_effective_session_budget_and_usage,
+    )
+
     resolved_target = target_directory.resolve()
-    task_store = Task(resolved_target, auto_start_clock=False)
+    own_hint = viewed_usage if resolved_target == viewed_directory.resolve() else None
+    eff_budget = await asyncio.to_thread(
+        resolve_effective_session_budget_and_usage,
+        resolved_target,
+        own_usage=own_hint,
+    )
+    authoritative_dir = eff_budget.authoritative_session_directory
+    task_store = Task(authoritative_dir, auto_start_clock=False)
     current_revision = task_store.current_task
+    if current_revision is None and authoritative_dir != resolved_target:
+        authoritative_dir = resolved_target
+        task_store = Task(authoritative_dir, auto_start_clock=False)
+        current_revision = task_store.current_task
     if current_revision is None:
         return None
 
     constraints = current_revision.task_submission.constraints
-    target_usage = (
-        viewed_usage
-        if resolved_target == viewed_directory.resolve()
-        else await asyncio.to_thread(collect_session_usage, resolved_target)
-    )
-    target_budgets = read_task_budgets(resolved_target)
+    target_usage = eff_budget.combined_usage
+    target_budgets = eff_budget.budgets
 
     if diagnostic_kind == "deadline":
-        next_time_budget = max(constraints.time_budget or 0.0, task_store.elapsed_seconds) + 7200.0
+        next_time_budget = (
+            max(
+                constraints.time_budget or 0.0,
+                task_store.elapsed_seconds,
+                eff_budget.effective_elapsed_seconds,
+            )
+            + 7200.0
+        )
         updated_constraints = constraints.model_copy(
             update={"time_budget": round(next_time_budget, 1)}
         )
@@ -337,7 +349,7 @@ async def extend_paused_session_budget(
             cost_exhausted and constraints.cost_budget is not None
         ):
             constraint_updates["cost_budget"] = round(
-                max(constraints.cost_budget, total_cost) + 200.0,
+                max(constraints.cost_budget, total_cost) + DEFAULT_COMBINED_COST_BUDGET_USD,
                 2,
             )
         if (constraints.token_budget is not None and total_tokens >= constraints.token_budget) or (
@@ -358,7 +370,7 @@ async def extend_paused_session_budget(
             new_tokens = spec.token_budget
             if new_cost is not None and used_cost >= new_cost:
                 mutated_harness_budget = True
-                new_cost = round(max(new_cost, used_cost) + 200.0, 2)
+                new_cost = round(max(new_cost, used_cost) + DEFAULT_COMBINED_COST_BUDGET_USD, 2)
             if new_tokens is not None and used_tokens >= new_tokens:
                 mutated_harness_budget = True
                 new_tokens = max(new_tokens, used_tokens) + 500_000_000
@@ -375,7 +387,8 @@ async def extend_paused_session_budget(
                 )
             else:
                 constraint_updates["cost_budget"] = round(
-                    max(constraints.cost_budget or 0.0, total_cost) + 200.0,
+                    max(constraints.cost_budget or 0.0, total_cost)
+                    + DEFAULT_COMBINED_COST_BUDGET_USD,
                     2,
                 )
         updated_constraints = constraints.model_copy(update=constraint_updates)
@@ -390,6 +403,12 @@ async def extend_paused_session_budget(
         )
     except ValueError as error:
         return str(error)
+
+    for inner_dir in eff_budget.managed_inner_directories:
+        if inner_dir != authoritative_dir and inner_dir.is_dir():
+            inner_task = Task(inner_dir, auto_start_clock=False)
+            if inner_task.recorded_stop is not None and inner_task.recorded_stop.is_budget_limit:
+                inner_task.clear_stop()
     return None
 
 

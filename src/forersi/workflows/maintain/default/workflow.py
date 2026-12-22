@@ -61,6 +61,7 @@ class ForersiMaintainWorkflow(
     checker_workgroup_name = CHECKERS_WORKGROUP_NAME
     lead_checkpoint_field = "maintainer_name"
     session_concluded_reason = "ForeRSI repository maintenance and review session concluded."
+    uses_resident_coordinator: ClassVar[bool] = True
 
     # ------------------------------------------------------------------
     # Primary lifecycle entry

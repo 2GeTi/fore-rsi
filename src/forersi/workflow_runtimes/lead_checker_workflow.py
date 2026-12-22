@@ -34,6 +34,7 @@ from forersi.workflow_runtimes.agent_scheduler import (
     infer_model_family,
 )
 from forersi.workflow_runtimes.base_agent import AgentState, BaseAgent
+from forersi.workflow_runtimes.coordinator_loop import run_resident_coordinator_loop
 from forersi.workflow_runtimes.exploration_pool import (
     ACTIVE_EXPLORATION_STATUSES,
     EXPLORATION_DB_FILENAME,
@@ -43,10 +44,11 @@ from forersi.workflow_runtimes.exploration_pool import (
 )
 from forersi.workflow_runtimes.run_state import WorkflowState
 from forersi.workflow_runtimes.session_location import rebase_session_internal_path
-from forersi.workflow_runtimes.task import Task, TaskRevision, TaskSubmission
+from forersi.workflow_runtimes.task import Task, TaskRevision, TaskStop, TaskSubmission
 from forersi.workflow_runtimes.task_pool_workflow import (
     BaseCoordinatorAgent,
     TaskPoolWorkflow,
+    append_decision_ledger_entry,
     commit_coordinator_task_submission,
     record_operator_intent,
     resolve_coordinator_task_submission,
@@ -100,6 +102,12 @@ class LeadCheckerCheckpoint(BaseModel):
     retired_records: dict[str, list[str]] = Field(default_factory=dict)
     steering_revision: int = 0
     pending_cycle_state: dict[str, object] = Field(default_factory=dict)
+    pending_closeout_candidate_id: str | None = None
+    pending_closeout_stop_condition: str | None = None
+    pending_closeout_evidence: str | None = None
+    pending_closeout_due: bool = False
+    coordinator_decision_log: list[str] = Field(default_factory=list)
+    coordinator_open_watchpoints: list[str] = Field(default_factory=list)
 
 
 class LeadCheckerPoolWorkflow[
@@ -141,6 +149,8 @@ class LeadCheckerPoolWorkflow[
         super().__init__(config, session_directory, cache_directory=cache_directory)
         self.checkpoint: CheckpointT = cast("CheckpointT", self.checkpoint_cls())
         self.operator_interrupt = asyncio.Event()
+        self.closeout_verdict_event = asyncio.Event()
+        self._last_closeout_verdict: tuple[bool, str] | None = None
 
     def has_owned_exploration_pool(self) -> bool:
         """Return `True` when this workflow owns its local session `ExplorationPool` and reports."""
@@ -189,6 +199,177 @@ class LeadCheckerPoolWorkflow[
 
     def after_checkpoint_restored(self) -> None:
         """Run optional workflow-specific state sync after `restore_saved_checkpoint` completes."""
+        self.coordinator_decision_log = list(self.checkpoint.coordinator_decision_log)
+        self.coordinator_open_watchpoints = list(self.checkpoint.coordinator_open_watchpoints)
+
+    def has_pending_closeout_request(self) -> bool:
+        """Return `True` when a Lead/Checker closeout is persisted and awaiting `VERIFY_CLOSEOUT`."""
+        return bool(self.checkpoint.pending_closeout_due and self.task.recorded_stop is None)
+
+    def pending_closeout_candidate_id(self) -> str | None:
+        """Return the exploration item ID currently awaiting `VERIFY_CLOSEOUT`, if any."""
+        return self.checkpoint.pending_closeout_candidate_id
+
+    def describe_pending_closeout_request(self) -> str:
+        """Return the persisted closeout evidence summary for `VERIFY_CLOSEOUT` after resume."""
+        ev = (self.checkpoint.pending_closeout_evidence or "").strip()
+        cond = (self.checkpoint.pending_closeout_stop_condition or "").strip()
+        prefix = f"Stop condition `{cond}`: " if cond else "Open-ended closeout confirmation: "
+        return prefix + (ev or "Verify deliverables on disk against `shared/operator_intent.md`.")
+
+    def enqueue_coordinator_followup_directions(
+        self,
+        directions: Sequence[str],
+        *,
+        source_summary: str = "",
+    ) -> None:
+        """Feed resident `Coordinator` follow-up directions into `checkpoint.pending_feedback`."""
+        cleaned = [d.strip() for d in directions if d and d.strip()]
+        if not cleaned:
+            return
+        bullet_block = "\n".join(f"- {d}" for d in cleaned)
+        header = (
+            f"Coordinator follow-up ({source_summary}):\n"
+            if source_summary
+            else "Coordinator follow-up:\n"
+        )
+        combined = f"{header}{bullet_block}"
+        existing = (self.checkpoint.pending_feedback or "").strip()
+        self.checkpoint.pending_feedback = (
+            f"{existing}\n\n{combined}".strip() if existing else combined
+        )
+        self.checkpoint.pending_wake_reasons.append("coordinator_followup_direction")
+        self.operator_interrupt.set()
+
+    async def apply_coordinator_closeout_verdict(
+        self,
+        *,
+        approved: bool,
+        summary: str,
+        followup_directions: Sequence[str] = (),
+    ) -> dict[str, object]:
+        """Settle `VERIFY_CLOSEOUT` and wake the in-loop `await_coordinator_closeout_verdict` caller."""
+        cid = self.checkpoint.pending_closeout_candidate_id or "closeout"
+        stop_cond = self.checkpoint.pending_closeout_stop_condition
+        prior_evidence = (self.checkpoint.pending_closeout_evidence or "").strip()
+        self.checkpoint.pending_closeout_due = False
+        self.checkpoint.pending_closeout_candidate_id = None
+        self.checkpoint.pending_closeout_stop_condition = None
+        self.checkpoint.pending_closeout_evidence = None
+        self.checkpoint.coordinator_decision_log = list(self.coordinator_decision_log)
+        self.checkpoint.coordinator_open_watchpoints = list(self.coordinator_open_watchpoints)
+
+        if approved:
+            append_decision_ledger_entry(
+                self.session_directory,
+                candidate_id=cid,
+                title="Coordinator closeout verification",
+                outcome="approved_closeout",
+                rationale=summary,
+            )
+            if self.task.recorded_stop is None:
+                rev = self.task.current_task
+                merged_evidence = (
+                    f"{prior_evidence}\nCoordinator closeout verification: {summary}".strip()
+                    if prior_evidence
+                    else summary
+                )
+                self.task.record_stop(
+                    TaskStop(
+                        cause="condition",
+                        reason=stop_cond if stop_cond else "Coordinator verified final closeout",
+                        revision_number=rev.revision_number if rev is not None else 1,
+                        evidence=merged_evidence,
+                    )
+                )
+            feedback_text = summary
+        else:
+            cleaned_dirs = [d.strip() for d in followup_directions if d and d.strip()]
+            dir_text = "\n".join(f"- {d}" for d in cleaned_dirs) if cleaned_dirs else f"- {summary}"
+            feedback_text = (
+                f"Coordinator rejected premature closeout during `VERIFY_CLOSEOUT`:\n"
+                f"{summary}\nRequired deliverables / follow-up before closeout:\n{dir_text}"
+            )
+            append_decision_ledger_entry(
+                self.session_directory,
+                candidate_id=cid,
+                title="Coordinator closeout verification",
+                outcome="rejected_closeout",
+                rationale=summary,
+                invariant_note="; ".join(cleaned_dirs),
+            )
+            existing = (self.checkpoint.pending_feedback or "").strip()
+            self.checkpoint.pending_feedback = (
+                f"{existing}\n\n{feedback_text}".strip() if existing else feedback_text
+            )
+            self.checkpoint.pending_wake_reasons.append("coordinator_closeout_rejected")
+
+        self._last_closeout_verdict = (approved, feedback_text)
+        self.save_checkpoint()
+        self.closeout_verdict_event.set()
+        return {"approved": approved, "summary": summary}
+
+    async def await_coordinator_closeout_verdict(
+        self,
+        *,
+        candidate_id: str | None,
+        stop_condition: str | None,
+        evidence: str,
+        summary: str,
+    ) -> tuple[bool, str]:
+        """Request `VERIFY_CLOSEOUT` in-place inside `run_lead_subflow` without killing managed inner sessions."""
+        if not self.is_resident_coordinator_enabled() or self.coordinator is None:
+            if self.task.recorded_stop is None:
+                rev = self.task.current_task
+                self.task.record_stop(
+                    TaskStop(
+                        cause="condition",
+                        reason=stop_condition
+                        if stop_condition
+                        else "Workflow deliverable verified",
+                        revision_number=rev.revision_number if rev is not None else 1,
+                        evidence=evidence,
+                    )
+                )
+            return True, evidence
+
+        self.closeout_verdict_event.clear()
+        self._last_closeout_verdict = None
+        if not self.checkpoint.pending_closeout_due:
+            self.checkpoint.pending_closeout_candidate_id = candidate_id
+            self.checkpoint.pending_closeout_stop_condition = stop_condition
+            self.checkpoint.pending_closeout_evidence = evidence
+            self.checkpoint.pending_closeout_due = True
+            self.save_checkpoint()
+        self.emit_coordinator_event(
+            kind="closeout_request",
+            source=self.workflow_name,
+            candidate_id=self.checkpoint.pending_closeout_candidate_id,
+            coalesce_key="active_closeout",
+            summary=summary,
+        )
+
+        verdict_wait = asyncio.create_task(self.closeout_verdict_event.wait())
+        stop_req_wait = asyncio.create_task(self.stop_requested.wait())
+        task_stop_wait = asyncio.create_task(self.task.wait_for_stop())
+        try:
+            await asyncio.wait(
+                {verdict_wait, stop_req_wait, task_stop_wait},
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+        finally:
+            for waiter in (verdict_wait, stop_req_wait, task_stop_wait):
+                if not waiter.done():
+                    waiter.cancel()
+            await asyncio.gather(
+                verdict_wait, stop_req_wait, task_stop_wait, return_exceptions=True
+            )
+
+        if self._last_closeout_verdict is not None:
+            return self._last_closeout_verdict
+        if self.task.recorded_stop is not None:
+            return True, self.task.recorded_stop.reason
+        return False, "Closeout verification interrupted before verdict."
 
     def extra_retire_cleanup(self) -> None:
         """Run optional workflow-specific state resets during `retire_active_candidates`."""
@@ -383,7 +564,8 @@ class LeadCheckerPoolWorkflow[
             workspace_id and self.checkpoint.coordinator_name
         )
         skip_subworkflow_coordinator = (
-            (not workspace_id or self.subworkflow_pane_prefix is not None)
+            not self.is_resident_coordinator_enabled()
+            and (not workspace_id or self.subworkflow_pane_prefix is not None)
             and not has_interactive_subworkflow_coordinator
             and not self.standby
             and not needs_operator_update
@@ -413,11 +595,20 @@ class LeadCheckerPoolWorkflow[
         self.subflow_tasks.create_task(self.watch_resume_requests())
         if self.has_owned_exploration_pool():
             self.subflow_tasks.create_task(self.publish_task_reports())
-        receive_task_worker = (
-            self.subflow_tasks.create_task(coordinator.receive_task())
-            if coordinator is not None
-            else None
-        )
+        if coordinator is not None and self.is_resident_coordinator_enabled():
+            receive_task_worker = (
+                self.subflow_tasks.create_task(coordinator.receive_task())
+                if self.subworkflow_reparse_task
+                else None
+            )
+            if not self.subworkflow_reparse_task:
+                self.subflow_tasks.create_task(run_resident_coordinator_loop(self, coordinator))
+        else:
+            receive_task_worker = (
+                self.subflow_tasks.create_task(coordinator.receive_task())
+                if coordinator is not None
+                else None
+            )
         if not self.standby and needs_operator_update:
             self.subflow_tasks.create_task(self.prompt_coordinator_for_resume_decision())
 
@@ -440,6 +631,10 @@ class LeadCheckerPoolWorkflow[
                         raise receive_error
                     if not self.shutting_down and not self.stop_requested.is_set():
                         self.subworkflow_reparse_task = False
+                        if coordinator is not None and self.is_resident_coordinator_enabled():
+                            self.subflow_tasks.create_task(
+                                run_resident_coordinator_loop(self, coordinator)
+                            )
             finally:
                 stop_waiter.cancel()
                 with suppress(asyncio.CancelledError):
@@ -503,6 +698,8 @@ class LeadCheckerPoolWorkflow[
             self.save_checkpoint()
         self.task.close_submissions()
         self.stop_requested.set()
+        self.coordinator_wake_event.set()
+        self.closeout_verdict_event.set()
         self.active_event.set()
         self.operator_interrupt.set()
         self.report_requested.set()
@@ -1072,6 +1269,8 @@ class LeadCheckerPoolWorkflow[
                 ),
                 "pending_agent_inboxes": self.workgroups.snapshot_pending_inboxes(),
                 "retired_records": retired_records,
+                "coordinator_decision_log": list(self.coordinator_decision_log),
+                "coordinator_open_watchpoints": list(self.coordinator_open_watchpoints),
             }
         )
         save_pool_checkpoint(self.session_directory, self.checkpoint)

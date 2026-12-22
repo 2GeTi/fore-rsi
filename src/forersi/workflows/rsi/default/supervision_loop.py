@@ -44,7 +44,6 @@ from forersi.workflow_runtimes.task_pool_workflow import (
     operator_intent_file_path,
 )
 from forersi.workflow_runtimes.task_state import (
-    TaskStop,
     read_reference_landmarks,
     read_task_stop,
 )
@@ -188,6 +187,19 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
     wake_reasons: list[str] = ["initial_supervision_entry"]
     feedback: str | None = workflow.checkpoint.pending_feedback
     workflow.checkpoint.pending_feedback = None
+
+    if workflow.checkpoint.pending_closeout_due:
+        approved_resumed, resumed_feedback = await workflow.await_coordinator_closeout_verdict(
+            candidate_id=workflow.checkpoint.pending_closeout_candidate_id,
+            stop_condition=workflow.checkpoint.pending_closeout_stop_condition,
+            evidence=workflow.checkpoint.pending_closeout_evidence or "Resumed RSI closeout audit.",
+            summary=workflow.describe_pending_closeout_request(),
+        )
+        if approved_resumed:
+            return True
+        feedback = resumed_feedback
+        workflow.checkpoint.pending_feedback = None
+        state = RsiStep.DIAGNOSE_INNER
 
     while (
         not workflow.shutting_down
@@ -440,8 +452,6 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
                     )
                     state = RsiStep.SLEEP_MONITOR_INNER
                     workflow.save_checkpoint()
-                    if workflow.watchdog_sidecar_running:
-                        workflow.request_watchdog_review("outer_supervisor_turn_settled")
                     await workflow.rotate_lead_if_needed(
                         supervisor,
                         allow_active_worktree_relay=True,
@@ -565,8 +575,6 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
             RSI_STATE_GRAPH.validate_transition(state, RsiStep.SLEEP_MONITOR_INNER)
             state = RsiStep.SLEEP_MONITOR_INNER
             workflow.save_checkpoint()
-            if workflow.watchdog_sidecar_running:
-                workflow.request_watchdog_review("outer_supervisor_turn_settled")
             await workflow.rotate_lead_if_needed(
                 supervisor,
                 allow_active_worktree_relay=True,
@@ -594,8 +602,6 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
             RSI_STATE_GRAPH.validate_transition(state, next_s)
             state = next_s
             workflow.save_checkpoint()
-            if workflow.watchdog_sidecar_running:
-                workflow.request_watchdog_review("outer_supervisor_turn_settled")
             await workflow.rotate_lead_if_needed(supervisor)
             continue
 
@@ -603,8 +609,6 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
         RSI_STATE_GRAPH.validate_transition(state, RsiStep.BLIND_CHECK)
         state = RsiStep.BLIND_CHECK
         checker, verdict = await run_blind_rsi_checker(workflow, workspace_id, decision)
-        if workflow.watchdog_sidecar_running:
-            workflow.request_watchdog_review("outer_checker_turn_settled")
         cid = decision.candidate_id
 
         if verdict.approved:
@@ -628,20 +632,45 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
                 )
             supervisor.active_candidate_id = None
             workflow.write_upstream_graduation_handoff()
-            if verdict.confirmed_stop_condition:
-                workflow.task.record_stop(
-                    TaskStop(
-                        cause="condition",
-                        reason=verdict.confirmed_stop_condition,
-                        revision_number=rev.revision_number,
-                        evidence=verdict.reason,
-                    )
+            is_rsi_closeout = bool(
+                verdict.confirmed_stop_condition
+                or decision.finalize_session
+                or decision.action == "finish"
+            )
+            if is_rsi_closeout:
+                stop_cond_txt = (
+                    verdict.confirmed_stop_condition or decision.confirmed_stop_condition
                 )
+                (
+                    approved_closeout,
+                    closeout_feedback,
+                ) = await workflow.await_coordinator_closeout_verdict(
+                    candidate_id=cid,
+                    stop_condition=stop_cond_txt,
+                    evidence=verdict.reason,
+                    summary=(
+                        f"Blind RSI Checker approved closeout on candidate `#{cid or '0'}`"
+                        + (f" (`{stop_cond_txt}`)" if stop_cond_txt else "")
+                        + f": {verdict.reason}"
+                    ),
+                )
+                if approved_closeout:
+                    workflow.save_checkpoint()
+                    return True
+                feedback = closeout_feedback
+                workflow.checkpoint.pending_feedback = None
+                RSI_STATE_GRAPH.validate_transition(RsiStep.BLIND_CHECK, RsiStep.DIAGNOSE_INNER)
+                state = RsiStep.DIAGNOSE_INNER
                 workflow.save_checkpoint()
-                return True
-            if decision.finalize_session or decision.action == "finish":
-                workflow.save_checkpoint()
-                return True
+                continue
+            if workflow.is_resident_coordinator_enabled():
+                workflow.emit_coordinator_event(
+                    kind="checkpoint_review",
+                    source="rsi-blind-checker",
+                    candidate_id=cid,
+                    coalesce_key="stage_checkpoint",
+                    summary=f"Promoted workflow candidate `#{cid or '0'}` to `mature`: {verdict.reason}",
+                )
             feedback = None
             RSI_STATE_GRAPH.validate_transition(RsiStep.BLIND_CHECK, RsiStep.SLEEP_MONITOR_INNER)
             state = RsiStep.SLEEP_MONITOR_INNER
@@ -1168,16 +1197,19 @@ def compute_first_lap_slot_summary(
 
 
 def resolve_active_inner_dir(workflow: RsiDefaultWorkflow) -> Path | None:
-    """Resolve the monitored inner session directory on disk when configured or referenced."""
+    """Resolve the explicitly bound managed inner session directory on disk (never read-only `--reference`)."""
     if workflow.checkpoint.active_inner_session:
         _, _, target = resolve_monitored_session_target(
             workflow.session_directory.parent.resolve(),
             workflow.checkpoint.active_inner_session,
         )
-        if target.is_dir():
-            return target
-    if workflow.reference_sessions:
-        return workflow.reference_sessions[0].directory.resolve()
+        resolved_target = target.resolve()
+        if (
+            resolved_target.is_dir()
+            and resolved_target != workflow.session_directory.resolve()
+            and resolved_target not in workflow.reference_session_directories()
+        ):
+            return resolved_target
     return None
 
 

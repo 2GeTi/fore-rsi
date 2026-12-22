@@ -153,8 +153,10 @@ class StateGraph[StateT: StrEnum]:
 def discover_workflow_state_graphs(
     workflow_cls: type[object],
     package_dir: Path | None,
+    *,
+    workflow_obj: object | None = None,
 ) -> tuple[StateGraph[Any], ...]:
-    """Discover all `StateGraph` instances declared across `workflow_cls` and base packages."""
+    """Discover all `StateGraph` instances declared across `workflow_cls` and opt-in resident `Coordinator`."""
     modules = []
     for base_cls in inspect.getmro(workflow_cls):
         if base_cls is object:
@@ -163,16 +165,17 @@ def discover_workflow_state_graphs(
         if module is not None:
             modules.append(module)
 
-    packages = [
+    raw_packages = [
         pkg
         for mod in modules
         if (pkg := getattr(mod, "__package__", None) or getattr(mod, "__name__", None))
     ]
-    if package_dir is not None and packages and "." in packages[0]:
+    packages = [pkg for pkg in raw_packages if pkg != "forersi.workflow_runtimes"]
+    if package_dir is not None and raw_packages and "." in raw_packages[0]:
         for py_file in sorted(package_dir.glob("*.py")):
             if py_file.stem != "__init__":
                 with suppress(Exception):
-                    importlib.import_module(f"{packages[0]}.{py_file.stem}")
+                    importlib.import_module(f"{raw_packages[0]}.{py_file.stem}")
 
     found_by_id: dict[int, StateGraph[Any]] = {}
     prefixes = tuple(f"{pkg}." for pkg in packages)
@@ -189,4 +192,19 @@ def discover_workflow_state_graphs(
         for _, member_val in inspect.getmembers(module):
             if isinstance(member_val, StateGraph):
                 found_by_id[id(member_val)] = member_val
+
+    uses_resident = bool(
+        getattr(workflow_obj, "uses_resident_coordinator", None)
+        if workflow_obj is not None
+        else getattr(workflow_cls, "uses_resident_coordinator", False)
+    )
+    attached_parent = (
+        getattr(workflow_obj, "attached_parent", None) if workflow_obj is not None else None
+    )
+    if uses_resident and attached_parent is None:
+        from forersi.workflow_runtimes.coordinator_loop import build_coordinator_state_graph
+
+        wf_name = str(getattr(workflow_cls, "workflow_name", "workflow") or "workflow")
+        coord_graph = build_coordinator_state_graph(wf_name)
+        found_by_id[id(coord_graph)] = coord_graph
     return tuple(found_by_id.values())

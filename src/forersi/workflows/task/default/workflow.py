@@ -44,6 +44,7 @@ from forersi.utils.research_fetch import NETWORK_REACHABILITY_ENV_VAR
 from forersi.workflow_runtimes import HandoffSection
 from forersi.workflow_runtimes.agent_scheduler import AgentAllocation
 from forersi.workflow_runtimes.base_agent import AgentState, BaseAgent
+from forersi.workflow_runtimes.coordinator_loop import run_resident_coordinator_loop
 from forersi.workflow_runtimes.experiment_report import ExperimentReport
 from forersi.workflow_runtimes.exploration_pool import (
     ACTIVE_EXPLORATION_STATUSES,
@@ -57,6 +58,7 @@ from forersi.workflow_runtimes.loader import (
     evict_dynamic_workflow_package,
 )
 from forersi.workflow_runtimes.metric_comparisons import evaluate_landmark_gaps
+from forersi.workflow_runtimes.oversight_spend import resolve_effective_session_budget_and_usage
 from forersi.workflow_runtimes.run_state import WorkflowState
 from forersi.workflow_runtimes.session_location import (
     PORTABLE_ACTIVE_WORKFLOW_DIR_NAME,
@@ -65,16 +67,16 @@ from forersi.workflow_runtimes.session_location import (
     resolve_archived_workflow_source,
     resolve_local_workflow_spec_dir,
 )
-from forersi.workflow_runtimes.task import Task, TaskRevision
+from forersi.workflow_runtimes.task import Task, TaskRevision, TaskStop
 from forersi.workflow_runtimes.task_pool_workflow import (
     SESSION_RECOVERY_PREFIX,
     TaskPoolWorkflow,
+    append_decision_ledger_entry,
     decision_ledger_file_path,
     operator_intent_file_path,
 )
 from forersi.workflow_runtimes.task_state import (
     read_reference_landmarks,
-    read_task_budgets,
 )
 from forersi.workflow_runtimes.turn1_briefing import (
     KickDirective,
@@ -170,6 +172,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
     )
     prompts_dirs: ClassVar[tuple[Path, ...]] = (PROMPTS_DIR,)
     knowledge_base_dirs: ClassVar[tuple[Path, ...]] = (KNOWLEDGE_BASE_DIR,)
+    uses_resident_coordinator: ClassVar[bool] = True
     explorer_quota_cap: int | None = None
     companion_role_names: ClassVar[frozenset[str]] = frozenset({"Checker", "Watchdog"})
     required_team_role_names: ClassVar[tuple[str, ...]] = ("Explorer", "Checker")
@@ -315,8 +318,8 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         """
         if self.resume or self.standby:
             self.restore_saved_state()
-            if self.task.current_task is not None and not self.subworkflow_reparse_task:
-                await self.apply_saved_task_quotas(self.task.current_task)
+        if self.task.current_task is not None and not self.subworkflow_reparse_task:
+            await self.apply_saved_task_quotas(self.task.current_task)
 
         needs_operator_update = (
             bool(workspace_id)
@@ -344,7 +347,16 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         self.subflow_tasks.create_task(self.watch_resume_requests())
         self.subflow_tasks.create_task(self.watch_workflow_switches())
         self.subflow_tasks.create_task(self.publish_task_reports())
-        receive_task_worker = self.subflow_tasks.create_task(coordinator.receive_task())
+        if self.is_resident_coordinator_enabled():
+            receive_task_worker = (
+                self.subflow_tasks.create_task(coordinator.receive_task())
+                if self.subworkflow_reparse_task
+                else None
+            )
+            if not self.subworkflow_reparse_task:
+                self.subflow_tasks.create_task(run_resident_coordinator_loop(self, coordinator))
+        else:
+            receive_task_worker = self.subflow_tasks.create_task(coordinator.receive_task())
         if not self.standby and needs_operator_update:
             self.subflow_tasks.create_task(self.prompt_coordinator_for_resume_decision())
 
@@ -364,7 +376,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                 return cast("Literal[WorkflowState.STOPPED] | None", self.prior_state)
             return WorkflowState.STOPPED
 
-        if self.subworkflow_reparse_task:
+        if self.subworkflow_reparse_task and receive_task_worker is not None:
             stop_task = asyncio.create_task(self.stop_requested.wait())
             try:
                 await asyncio.wait(
@@ -378,6 +390,8 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                 if (err := receive_task_worker.exception()) is not None:
                     raise err
                 self.subworkflow_reparse_task = False
+                if self.is_resident_coordinator_enabled():
+                    self.subflow_tasks.create_task(run_resident_coordinator_loop(self, coordinator))
 
         revision = self.task.current_task or await self.task.wait_for_revision()
         if revision is None or self.shutting_down or self.stop_requested.is_set():
@@ -601,14 +615,22 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
 
     def remaining_budget_ratio(self) -> float | None:
         """Return the tightest remaining `(time, token, cost)` ratio in `[0.0, 1.0]`, or `None` if unbounded."""
-        budgets = read_task_budgets(self.session_directory)
+        eff = resolve_effective_session_budget_and_usage(
+            self.session_directory,
+            own_usage=self.cached_usage_summary,
+            active_seconds=self.task.elapsed_seconds,
+        )
+        budgets = eff.budgets
+        combined = eff.combined_usage.total
         ratios: list[float] = []
         if budgets.time_budget and budgets.time_budget > 0:
-            ratios.append(max(0.0, 1.0 - (self.task.elapsed_seconds / float(budgets.time_budget))))
+            ratios.append(
+                max(0.0, 1.0 - (eff.effective_elapsed_seconds / float(budgets.time_budget)))
+            )
         if budgets.token_budget and budgets.token_budget > 0:
-            ratios.append(max(0.0, 1.0 - (self.task.used_tokens / float(budgets.token_budget))))
+            ratios.append(max(0.0, 1.0 - (combined.total_tokens / float(budgets.token_budget))))
         if budgets.cost_budget and budgets.cost_budget > 0:
-            ratios.append(max(0.0, 1.0 - (self.task.used_cost_usd / float(budgets.cost_budget))))
+            ratios.append(max(0.0, 1.0 - (combined.cost_usd / float(budgets.cost_budget))))
         return min(ratios) if ratios else None
 
     def live_selecting_focuses(self) -> tuple[str, ...]:
@@ -690,15 +712,24 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         rev = self.task.current_task
         if rev is None:
             return None
-        constraints = rev.task_submission.constraints
+        eff = resolve_effective_session_budget_and_usage(
+            self.session_directory,
+            own_usage=self.cached_usage_summary,
+            active_seconds=self.task.elapsed_seconds,
+        )
+        budgets = eff.budgets
+        combined = eff.combined_usage.total
         leased_count = sum(len(lease.units) for lease in self.experiments.active_leases.values())
         return {
-            "elapsed_seconds": round(self.task.elapsed_seconds, 1),
-            "time_budget_seconds": constraints.time_budget,
-            "used_tokens": self.task.used_tokens,
-            "token_budget": constraints.token_budget,
-            "used_cost_usd": round(self.task.used_cost_usd, 4),
-            "cost_budget_usd": constraints.cost_budget,
+            "elapsed_seconds": round(eff.effective_elapsed_seconds, 1),
+            "time_budget_seconds": budgets.time_budget,
+            "used_tokens": combined.total_tokens if eff.is_coupled else self.task.used_tokens,
+            "token_budget": budgets.token_budget,
+            "used_cost_usd": round(
+                combined.cost_usd if eff.is_coupled else self.task.used_cost_usd,
+                4,
+            ),
+            "cost_budget_usd": budgets.cost_budget,
             "experiment_units_total": len(self.experiments.resource_units),
             "experiment_units_leased": leased_count,
             "experiment_queue_depth": len(self.experiments.fifo_queue),
@@ -849,13 +880,129 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                 "interrupted_runs": self.experiments.snapshot_interrupted_runs(),
                 "pending_agent_inboxes": self.workgroups.snapshot_pending_inboxes(),
                 "retired_records": retired_records,
+                "coordinator_decision_log": list(self.coordinator_decision_log),
+                "coordinator_open_watchpoints": list(self.coordinator_open_watchpoints),
             }
         )
         save_checkpoint(self.session_directory, self.checkpoint)
 
+    def has_pending_closeout_request(self) -> bool:
+        """Return `True` when a promoted candidate is awaiting `VERIFY_CLOSEOUT` sign-off."""
+        return bool(
+            self.checkpoint.pending_closeout_candidate_id and self.task.recorded_stop is None
+        )
+
+    def pending_closeout_candidate_id(self) -> str | None:
+        """Return the exploration item ID currently awaiting `VERIFY_CLOSEOUT`, if any."""
+        return self.checkpoint.pending_closeout_candidate_id
+
+    def describe_pending_closeout_request(self) -> str:
+        """Describe a persisted closeout audit request after `forersi resume`."""
+        cid = self.checkpoint.pending_closeout_candidate_id
+        cond = (self.checkpoint.pending_stop_condition or "").strip()
+        ev = (self.checkpoint.pending_stop_evidence or "").strip()
+        prefix = (
+            f"Candidate `#{cid}` stop condition `{cond}`: "
+            if cond
+            else f"Candidate `#{cid}` open-ended `finish` closeout: "
+        )
+        return prefix + (ev or "Verify deliverables on disk against `shared/operator_intent.md`.")
+
+    def enqueue_coordinator_followup_directions(
+        self,
+        directions: Sequence[str],
+        *,
+        source_summary: str = "",
+    ) -> None:
+        """Push resident `Coordinator` follow-up directions into `checkpoint.requested_directions` and wake slots."""
+        cleaned = [d.strip() for d in directions if d and d.strip()]
+        if not cleaned:
+            return
+        for direction in cleaned:
+            if direction not in self.checkpoint.requested_directions:
+                self.checkpoint.requested_directions.append(direction)
+        for slot in self.explorers.slots:
+            slot.no_viable_direction_parked = False
+        _ = source_summary
+        self.explorers.wake_all()
+
+    async def apply_coordinator_closeout_verdict(
+        self,
+        *,
+        approved: bool,
+        summary: str,
+        followup_directions: Sequence[str] = (),
+    ) -> dict[str, object]:
+        """Execute deferred `on_mature_promoted` + `TaskStop` on `approved=True`, or resume slots on `False`."""
+        cid = self.checkpoint.pending_closeout_candidate_id
+        hook_due = bool(self.checkpoint.pending_closeout_hook_due)
+        stop_cond = self.checkpoint.pending_stop_condition
+        prior_evidence = (self.checkpoint.pending_stop_evidence or "").strip()
+
+        if approved:
+            if hook_due and cid:
+                with suppress(FileNotFoundError):
+                    closeout_item = self.exploration_pool.get(cid)
+                    await self.promotion_hooks.execute_confirmed_closeout_hook(closeout_item)
+            self.checkpoint.pending_closeout_hook_due = False
+            self.checkpoint.pending_closeout_candidate_id = None
+            self.checkpoint.pending_stop_condition = None
+            self.checkpoint.pending_stop_evidence = None
+            self.checkpoint.pending_closeout_is_finish = False
+            append_decision_ledger_entry(
+                self.session_directory,
+                candidate_id=cid or "closeout",
+                title="Coordinator closeout verification",
+                outcome="approved_closeout",
+                rationale=summary,
+            )
+            if self.task.recorded_stop is None:
+                rev = self.task.current_task
+                merged_evidence = (
+                    f"{prior_evidence}\nCoordinator closeout verification: {summary}".strip()
+                    if prior_evidence
+                    else summary
+                )
+                self.task.record_stop(
+                    TaskStop(
+                        cause="condition",
+                        reason=stop_cond if stop_cond else "Coordinator verified final closeout",
+                        revision_number=rev.revision_number if rev is not None else 1,
+                        evidence=merged_evidence,
+                    )
+                )
+            self.save_checkpoint()
+            return {"approved": True, "candidate_id": cid, "summary": summary}
+
+        self.checkpoint.pending_closeout_hook_due = False
+        self.checkpoint.pending_closeout_candidate_id = None
+        self.checkpoint.pending_stop_condition = None
+        self.checkpoint.pending_stop_evidence = None
+        self.checkpoint.pending_closeout_is_finish = False
+        cleaned_dirs = [d.strip() for d in followup_directions if d and d.strip()] or [summary]
+        self.enqueue_coordinator_followup_directions(cleaned_dirs, source_summary=summary)
+        append_decision_ledger_entry(
+            self.session_directory,
+            candidate_id=cid or "closeout",
+            title="Coordinator closeout verification",
+            outcome="rejected_closeout",
+            rationale=summary,
+            invariant_note="; ".join(cleaned_dirs),
+        )
+        await self.relay_operator_intent_update(
+            f"Coordinator rejected premature closeout on `#{cid or '?'}`:\n{summary}\n"
+            + "\n".join(f"- {d}" for d in cleaned_dirs),
+            sender="coordinator",
+        )
+        self.explorers.wake_all()
+        self.save_checkpoint()
+        return {"approved": False, "candidate_id": cid, "followup_directions": cleaned_dirs}
+
     def restore_saved_state(self) -> None:
         """Restore `checkpoint.json`, member counters, retired transcripts, and subflow drivers."""
         self.checkpoint = load_checkpoint(self.session_directory)
+        self.coordinator_decision_log = list(self.checkpoint.coordinator_decision_log)
+        self.coordinator_open_watchpoints = list(self.checkpoint.coordinator_open_watchpoints)
         self.agent_scheduler.agent_name_counters.update(self.checkpoint.agent_name_counters)
         if self.checkpoint.coordinator_name:
             self.workgroups.global_workgroup.saved_agent_names[CoordinatorAgent.role_name] = (

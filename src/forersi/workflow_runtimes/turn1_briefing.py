@@ -44,7 +44,6 @@ if TYPE_CHECKING:
 
 MAX_TURN1_BRIEFING_BYTES = 32_768
 BRIEFINGS_DIR_NAME = "briefings"
-ROTATION_CALL_COUNT_LIMIT = 250
 ROTATION_PROMPT_BUDGET_RATIO = 0.85
 UNCOMPACTED_ROTATION_RATIO = 1.15
 SAFE_BRIEFING_TOKEN_RE = re.compile(r"[^A-Za-z0-9._-]+")
@@ -100,7 +99,6 @@ type AttributionCategory = Literal[
 __all__ = [
     "CORE_HANDOFF_PRINCIPLES",
     "MAX_TURN1_BRIEFING_BYTES",
-    "ROTATION_CALL_COUNT_LIMIT",
     "TURN1_DISK_VERIFICATION_CONTRACT",
     "AttributionCategory",
     "BriefingKind",
@@ -260,24 +258,22 @@ def should_rotate_conversation(
     auto_compact_tokens: int,
     call_count: int = 0,
 ) -> str | None:
-    """Return a concise trigger label when physical context degradation or long-horizon step rot warrants rotation."""
-    if compaction_events >= 3:
-        return f"compactions={compaction_events}"
-    if call_count >= ROTATION_CALL_COUNT_LIMIT:
-        return f"calls={call_count}"
-    if auto_compact_tokens > 0:
-        ceiling = max(1, int(auto_compact_tokens * ROTATION_PROMPT_BUDGET_RATIO))
-        if compaction_events >= 2 and latest_prompt_tokens >= ceiling:
-            return (
-                f"compactions={compaction_events},"
-                f"prompt_tokens={latest_prompt_tokens}/{auto_compact_tokens}"
-            )
-        uncompacted_ceiling = max(
-            auto_compact_tokens + 1,
-            int(auto_compact_tokens * UNCOMPACTED_ROTATION_RATIO),
+    """Return a concise trigger label when post-compaction high-water refill or uncompacted overflow warrants rotation."""
+    _ = call_count
+    if auto_compact_tokens <= 0:
+        return None
+    ceiling = max(1, int(auto_compact_tokens * ROTATION_PROMPT_BUDGET_RATIO))
+    if compaction_events >= 3 and latest_prompt_tokens >= ceiling:
+        return (
+            f"compactions={compaction_events},"
+            f"prompt_tokens={latest_prompt_tokens}/{auto_compact_tokens}"
         )
-        if compaction_events == 0 and latest_prompt_tokens >= uncompacted_ceiling:
-            return f"prompt_tokens={latest_prompt_tokens}/{auto_compact_tokens}"
+    uncompacted_ceiling = max(
+        auto_compact_tokens + 1,
+        int(auto_compact_tokens * UNCOMPACTED_ROTATION_RATIO),
+    )
+    if compaction_events == 0 and latest_prompt_tokens >= uncompacted_ceiling:
+        return f"prompt_tokens={latest_prompt_tokens}/{auto_compact_tokens}"
     return None
 
 
@@ -885,9 +881,7 @@ def build_default_boundary_briefing(
     if bound_nodes:
         goal_parts.append("on active candidate(s) " + ", ".join(f"`#{nid}`" for nid in bound_nodes))
     shared_dir = getattr(base, "shared_directory", None)
-    intent_exists = (
-        isinstance(shared_dir, Path) and (shared_dir / "operator_intent.md").is_file()
-    )
+    intent_exists = isinstance(shared_dir, Path) and (shared_dir / "operator_intent.md").is_file()
     if current_rev is not None:
         if intent_exists:
             goal_parts.append(

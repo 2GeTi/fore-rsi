@@ -208,6 +208,7 @@ class BaseWorkflow(ABC):
     # team idle until `self.standby` clears; other workflows open the read-only viewer instead.
     supports_standby: ClassVar[bool] = False
     supports_progress_charts: ClassVar[bool] = False
+    uses_resident_coordinator: ClassVar[bool] = False
     PORTABLE_SNAPSHOT_MIN_INTERVAL_SECONDS: ClassVar[float] = 180.0
     COORDINATOR_ROTATE_REQUEST_NAME: ClassVar[str] = "coordinator_rotate.request"
 

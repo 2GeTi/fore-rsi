@@ -341,6 +341,7 @@ def rebase_relocated_session_directory(
     rebased_references = (
         record.get("references") if isinstance(record.get("references"), list) else None
     )
+    _rebase_parent_outer_session_pointer(session_root, output_root=output_root)
     rebase_workflow_checkpoint_file(
         session_root,
         output_root=output_root,
@@ -381,6 +382,23 @@ def rebase_relocated_session_directory(
             json.dumps({"host_location": host_identifier}, ensure_ascii=False) + "\n",
         )
     return True
+
+
+def _rebase_parent_outer_session_pointer(session_root: Path, *, output_root: Path) -> None:
+    """Rebase `<session>/runtime/parent_outer_session.json` alongside sibling sessions in `output_root`."""
+    from forersi.workflow_runtimes.oversight_spend import (
+        parent_outer_session_path,
+        read_parent_outer_session_dir,
+        write_parent_outer_session_pointer,
+    )
+
+    pointer_file = parent_outer_session_path(session_root)
+    if not pointer_file.is_file():
+        return
+    resolved_outer = read_parent_outer_session_dir(session_root, output_dir=output_root)
+    if resolved_outer is not None:
+        with suppress(OSError, ValueError):
+            write_parent_outer_session_pointer(session_root, resolved_outer)
 
 
 def inspect_explicit_session_directory(

@@ -112,6 +112,17 @@ async def run_maintenance_subflow(
     """
     wake_reasons: tuple[str, ...] = ("session_resumed",) if workflow.resume else ("initial_intake",)
     transient_failures = 0
+    if workflow.checkpoint.pending_closeout_due:
+        approved_resumed, _ = await workflow.await_coordinator_closeout_verdict(
+            candidate_id=workflow.checkpoint.pending_closeout_candidate_id,
+            stop_condition=workflow.checkpoint.pending_closeout_stop_condition,
+            evidence=workflow.checkpoint.pending_closeout_evidence
+            or "Resumed maintenance closeout audit.",
+            summary=workflow.describe_pending_closeout_request(),
+        )
+        if approved_resumed:
+            return
+        wake_reasons = ("coordinator_closeout_rejected",)
     while not workflow.shutting_down and not workflow.task.should_stop:
         revision = workflow.task.current_task
         if revision is None:
@@ -774,11 +785,31 @@ async def execute_maintenance_decision(
         if maintainer is not None and maintainer.active_candidate_id == decision.candidate_id:
             maintainer.active_candidate_id = None
         stop_cond = verdict.confirmed_stop_condition or decision.confirmed_stop_condition
-        if stop_cond:
-            workflow.task.confirm_stop_condition(revision, stop_cond, verdict.reason)
-            return True, ()
-        if decision.finalize_session:
-            return True, ()
+        if stop_cond or decision.finalize_session:
+            approved_closeout, _ = await workflow.await_coordinator_closeout_verdict(
+                candidate_id=decision.candidate_id,
+                stop_condition=stop_cond,
+                evidence=verdict.reason,
+                summary=(
+                    f"Blind maintenance Checker approved closeout on candidate `#{decision.candidate_id}`"
+                    + (f" (`{stop_cond}`)" if stop_cond else "")
+                    + f": {verdict.reason}"
+                ),
+            )
+            if approved_closeout:
+                return True, ()
+            return False, ("coordinator_closeout_rejected",)
+        if workflow.is_resident_coordinator_enabled():
+            workflow.emit_coordinator_event(
+                kind="checkpoint_review",
+                source="maintain-blind-checker",
+                candidate_id=decision.candidate_id,
+                coalesce_key="stage_checkpoint",
+                summary=(
+                    f"Promoted maintenance candidate `#{decision.candidate_id}` to `mature`: "
+                    f"{verdict.reason}"
+                ),
+            )
         return False, ("candidate_promoted_continue",)
 
     target_candidate = resolve_finish_target_candidate(workflow, decision.candidate_id)
@@ -802,9 +833,23 @@ async def execute_maintenance_decision(
         )
         return False, ("checker_finish_rejected",)
     stop_cond = verdict.confirmed_stop_condition or decision.confirmed_stop_condition
-    if stop_cond:
-        workflow.task.confirm_stop_condition(revision, stop_cond, verdict.reason)
-    return True, ()
+    finish_cid = (
+        target_candidate.exploration_id if target_candidate is not None else decision.candidate_id
+    )
+    approved_closeout, _ = await workflow.await_coordinator_closeout_verdict(
+        candidate_id=finish_cid,
+        stop_condition=stop_cond,
+        evidence=verdict.reason,
+        summary=(
+            "Blind maintenance Checker approved final session closeout"
+            + (f" on `#{finish_cid}`" if finish_cid else "")
+            + (f" (`{stop_cond}`)" if stop_cond else "")
+            + f": {verdict.reason}"
+        ),
+    )
+    if approved_closeout:
+        return True, ()
+    return False, ("coordinator_closeout_rejected",)
 
 
 async def run_blind_check_passes(

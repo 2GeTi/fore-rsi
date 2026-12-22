@@ -136,6 +136,42 @@ class MaturePromotionHookRunner:
             return await hook_task
         return None
 
+    async def execute_confirmed_closeout_hook(
+        self,
+        item: ExplorationItem,
+    ) -> Path | None:
+        """Execute `on_mature_promoted` synchronously after `VERIFY_CLOSEOUT` approval (safe across `forersi resume`)."""
+        from .workflow import TaskDefaultWorkflow
+
+        eid = (item.exploration_id or "").strip()
+        if not eid or item.status != "mature" or item.reused_from is not None:
+            await self.drain()
+            return None
+
+        if existing := self.in_flight_tasks.get(eid):
+            return await existing
+
+        script_path = self.script_path()
+        overlay = self.workflow.dispatch_overlay(self.workflow.overlay_for_node(eid))
+        has_custom_override = type(
+            self.workflow
+        ).on_mature_promoted is not TaskDefaultWorkflow.on_mature_promoted or (
+            overlay is not None
+            and getattr(overlay.workflow_cls, "on_mature_promoted", None)
+            not in (
+                None,
+                TaskDefaultWorkflow.on_mature_promoted,
+                type(self.workflow).on_mature_promoted,
+            )
+        )
+        if not has_custom_override and not script_path.is_file():
+            await self.drain()
+            return None
+
+        await self.drain()
+        async with self.execution_lock:
+            return await self.invoke_overlay_or_workflow_hook(item)
+
     async def drain(self, *, force_cancel: bool = False) -> None:
         """Wait for background `on_mature_promoted` hooks on session exit, or reap subprocess trees on abort."""
         pending = [task for task in self.in_flight_tasks.values() if not task.done()]

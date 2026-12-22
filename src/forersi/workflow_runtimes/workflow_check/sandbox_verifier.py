@@ -275,7 +275,11 @@ def verify_loaded_workflow(
     )
     prompts_dirs = tuple(Path(p).resolve() for p in raw_prompt_dirs)
 
-    state_graphs = discover_workflow_state_graphs(workflow_cls, package_dir)
+    state_graphs = discover_workflow_state_graphs(
+        workflow_cls,
+        package_dir,
+        workflow_obj=workflow_obj,
+    )
     graph_summaries: list[StateGraphSummary] = []
     for graph in state_graphs:
         matched_role, matched_tools = match_role_for_graph(graph, role_schemas)

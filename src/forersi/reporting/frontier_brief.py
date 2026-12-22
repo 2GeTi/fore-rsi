@@ -38,8 +38,8 @@ from forersi.workflow_runtimes.metric_comparisons import (
     FRONTIER_BRIEF_FILENAME,
     MATURE_ARCHIVE_FILENAME,
 )
+from forersi.workflow_runtimes.oversight_spend import resolve_effective_session_budget_and_usage
 from forersi.workflow_runtimes.shared_docs import PER_ITEM_WRAPPER_RE, SharedDocs
-from forersi.workflow_runtimes.task import read_task_budgets
 from forersi.workflow_runtimes.task_state import (
     CostBudgetRemaining,
     compute_cost_budget_remaining,
@@ -890,18 +890,21 @@ def format_budget_brief_line(
     is_zh: bool,
 ) -> str | None:
     """Format remaining time, token, USD, and per-harness budgets concisely when configured."""
-    budgets = read_task_budgets(session_directory)
+    eff_budget = resolve_effective_session_budget_and_usage(
+        session_directory,
+        own_usage=usage,
+    )
+    budgets = eff_budget.budgets
     if budgets is None or not budgets.has_any:
         return None
+    effective_usage = eff_budget.combined_usage
     elapsed_seconds = (
-        usage.active_seconds
-        if usage is not None and usage.active_seconds is not None
+        eff_budget.effective_elapsed_seconds
+        if eff_budget.effective_elapsed_seconds > 0.0
         else (pool.sample_elapsed_seconds() or 0.0)
     )
-    total_usage = usage.total if usage is not None else None
-    partial_cost = bool(usage and usage.unpriced_models) or (
-        total_usage is not None and total_usage.unpriced_tokens > 0
-    )
+    total_usage = effective_usage.total
+    partial_cost = bool(effective_usage.unpriced_models) or total_usage.unpriced_tokens > 0
     clauses: list[str] = []
     if budgets.time_budget is not None:
         remaining_seconds = max(0, round(budgets.time_budget - elapsed_seconds))
@@ -921,7 +924,7 @@ def format_budget_brief_line(
             is_zh=is_zh,
         )
     )
-    by_harness = normalize_harness_usage_map(usage.by_harness) if usage is not None else {}
+    by_harness = normalize_harness_usage_map(effective_usage.by_harness)
     for harness_key, spec in budgets.harness_budgets.items():
         harness_usage = by_harness.get(harness_key)
         harness_parts = format_token_and_cost_budget_clauses(

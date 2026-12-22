@@ -60,6 +60,14 @@ from forersi.utils.terminal import call_terminal_rpc, run_terminal, terminal_ses
 from forersi.workflow_runtimes.agent_scheduler import AgentAllocation
 from forersi.workflow_runtimes.base_agent import AgentState, BaseAgent
 from forersi.workflow_runtimes.base_workflow import BaseWorkflow, monotonic_max_token_usage
+from forersi.workflow_runtimes.coordinator_loop import (
+    CoordinatorEventKind,
+    CoordinatorStep,
+    coordinator_events_path,
+    enqueue_coordinator_event,
+    pop_coordinator_events,
+    write_coordinator_register,
+)
 from forersi.workflow_runtimes.exploration_pool import (
     EXPLORATION_DB_FILENAME,
     EXPLORATIONS_DIR_NAME,
@@ -67,18 +75,19 @@ from forersi.workflow_runtimes.exploration_pool import (
 )
 from forersi.workflow_runtimes.knowledge_base import KnowledgeBase
 from forersi.workflow_runtimes.metric_comparisons import FRONTIER_BRIEF_FILENAME
+from forersi.workflow_runtimes.oversight_spend import resolve_effective_session_budget_and_usage
 from forersi.workflow_runtimes.pool_handoff import build_task_pool_handoff_sections
 from forersi.workflow_runtimes.run_state import WorkflowState
 from forersi.workflow_runtimes.session_snapshots import (
     snapshot_external_baseline_workspace,
     snapshot_portable_harness_storage,
 )
-from forersi.workflow_runtimes.shared_docs import SharedDocs
 from forersi.workflow_runtimes.step_tools import ExpectedToolCalls
 from forersi.workflow_runtimes.task import (
     Task,
     TaskConstraints,
     TaskRevision,
+    TaskStop,
     TaskSubmission,
     check_team_backends_ready,
     find_unpriced_budget_models,
@@ -120,7 +129,6 @@ SCHEDULING_TASK_FIELDS: dict[str, Any] = {
 }
 DECISION_LEDGER_FILENAME = "decision_ledger.md"
 OPERATOR_INTENT_STATE_FILENAME = ".operator-intent-revision.json"
-COORDINATOR_INBOX_QUEUE_FILENAME = "coordinator_inbox.jsonl"
 LEAD_STANDBY_ROLE_NAMES: frozenset[str] = frozenset(
     {"Supervisor", "Maintainer", "Checker", "Watchdog", "Auditor", "Curator"}
 )
@@ -133,10 +141,10 @@ __all__ = [
     "append_decision_ledger_entry",
     "bump_operator_intent_revision",
     "commit_coordinator_task_submission",
-    "coordinator_inbox_queue_path",
+    "coordinator_events_path",
     "coordinator_transcript_paths",
     "decision_ledger_file_path",
-    "enqueue_coordinator_inbox_notice",
+    "enqueue_coordinator_event",
     "operator_intent_digest",
     "operator_intent_file_path",
     "record_operator_intent",
@@ -214,6 +222,9 @@ class TaskPoolWorkflow(BaseWorkflow):
             builtin_roots=self.knowledge_base_dirs,
         )
         self.coordinator: Any = None
+        self.coordinator_wake_event = asyncio.Event()
+        self.coordinator_decision_log: list[str] = []
+        self.coordinator_open_watchpoints: list[str] = []
         self.active_event = asyncio.Event()
         self.was_activated = False
         self.stop_requested = asyncio.Event()
@@ -551,15 +562,118 @@ class TaskPoolWorkflow(BaseWorkflow):
 
         return build_global_situation_snapshot(self)
 
-    def notify_intent_ambiguity(self, note: str, *, source: str = "sidecar-watchdog") -> None:
-        """Deliver a non-blocking upstream charter ambiguity notice to `Coordinator` without pausing workers."""
-        cleaned = note.strip()
-        if not cleaned or self.coordinator is None or self.shutting_down:
-            return
-        self.coordinator.deliver_inbox_message(
-            f"Heads-up from `{source}` about a possible ambiguity in the task charter:\n{cleaned}",
-            sender=source,
+    def is_resident_coordinator_enabled(self) -> bool:
+        """Return `True` when this top-level workflow runs the 5-state resident `Coordinator` loop."""
+        return bool(
+            self.uses_resident_coordinator and getattr(self, "attached_parent", None) is None
         )
+
+    def emit_coordinator_event(
+        self,
+        *,
+        kind: CoordinatorEventKind,
+        summary: str,
+        source: str = "workflow",
+        candidate_id: str | None = None,
+        coalesce_key: str = "",
+        relay_to_team: bool = True,
+        metadata: Mapping[str, Any] | None = None,
+    ) -> Path | None:
+        """Persist a cross-process `CoordinatorEvent` on disk and wake any in-process resident Coordinator."""
+        path = enqueue_coordinator_event(
+            self.session_directory,
+            kind=kind,
+            summary=summary,
+            source=source,
+            candidate_id=candidate_id,
+            coalesce_key=coalesce_key,
+            relay_to_team=relay_to_team,
+            metadata=metadata,
+        )
+        self.coordinator_wake_event.set()
+        return path
+
+    def has_pending_closeout_request(self) -> bool:
+        """Return `True` when a candidate closeout audit is persisted and awaiting Coordinator sign-off."""
+        return False
+
+    def pending_closeout_candidate_id(self) -> str | None:
+        """Return the exploration item ID currently awaiting `VERIFY_CLOSEOUT`, if any."""
+        return None
+
+    def describe_pending_closeout_request(self) -> str:
+        """Describe a persisted closeout audit request after `forersi resume`."""
+        cid = self.pending_closeout_candidate_id()
+        return (
+            f"Resumed closeout audit for candidate `#{cid}`; verify deliverables against `shared/operator_intent.md`."
+            if cid
+            else "Resumed session closeout audit; verify deliverables against `shared/operator_intent.md`."
+        )
+
+    def build_coordinator_candidate_context(self, candidate_id: str | None) -> str:
+        """Format concise primary path pointers for `candidate_id` on `Coordinator` turns."""
+        if not candidate_id:
+            return ""
+        with suppress(Exception):
+            item = self.exploration_pool.get(candidate_id)
+            item_dir = self.exploration_pool.item_directory(candidate_id, item.name)
+            ws_clause = (
+                f", workspace=`{item.code_workspace_path}`" if item.code_workspace_path else ""
+            )
+            return (
+                f"Candidate `#{candidate_id}` (`{item.name}`, status=`{item.status}`): "
+                f"item_dir=`{item_dir}`{ws_clause}"
+            )
+        return f"Candidate `#{candidate_id}`"
+
+    def enqueue_coordinator_followup_directions(
+        self,
+        directions: Sequence[str],
+        *,
+        source_summary: str = "",
+    ) -> None:
+        """Record follow-up exploration or deliverable directions emitted by resident `Coordinator`."""
+        _ = directions, source_summary
+
+    async def apply_coordinator_closeout_verdict(
+        self,
+        *,
+        approved: bool,
+        summary: str,
+        followup_directions: Sequence[str] = (),
+    ) -> dict[str, object]:
+        """Settle `VERIFY_CLOSEOUT` by executing deferred closeout hooks + `TaskStop` or resuming work."""
+        _ = followup_directions
+        if approved and self.task.recorded_stop is None:
+            rev = self.task.current_task
+            self.task.record_stop(
+                TaskStop(
+                    cause="condition",
+                    reason="Coordinator verified final closeout",
+                    revision_number=rev.revision_number if rev is not None else 1,
+                    evidence=summary,
+                )
+            )
+        return {"approved": approved, "summary": summary}
+
+    def notify_intent_ambiguity(self, note: str, *, source: str = "sidecar-watchdog") -> None:
+        """Deliver a non-blocking upstream charter ambiguity escalation to `Coordinator`."""
+        cleaned = note.strip()
+        if not cleaned or self.shutting_down:
+            return
+        if self.is_resident_coordinator_enabled():
+            self.emit_coordinator_event(
+                kind="escalation_request",
+                source=source,
+                summary=f"Task charter ambiguity flagged by `{source}`:\n{cleaned}",
+                coalesce_key=f"ambiguity:{source}",
+            )
+            return
+        if self.coordinator is not None:
+            self.coordinator.deliver_inbox_message(
+                f"Heads-up from `{source}` about a possible ambiguity in the task charter:\n{cleaned}",
+                sender=source,
+            )
 
     async def relay_operator_intent_update(
         self,
@@ -571,64 +685,26 @@ class TaskPoolWorkflow(BaseWorkflow):
         _ = notice, sender
         return []
 
-    async def drain_coordinator_inbox_notices(self) -> int:
-        """Drain external notices queued for `Coordinator` and relay team charter updates when active."""
-        if self.coordinator is None or self.shutting_down:
+    async def drain_coordinator_events_if_non_resident(self) -> int:
+        """Drain `intent_notice` rows from `coordinator_events.jsonl` on workflows without resident loop."""
+        if self.is_resident_coordinator_enabled() or self.coordinator is None or self.shutting_down:
             return 0
-        queue_path = coordinator_inbox_queue_path(self.session_directory)
-        if not queue_path.is_file():
+        if not self.active_event.is_set():
             return 0
-        try:
-            raw_lines = [
-                line.strip()
-                for line in queue_path.read_text(encoding="utf-8", errors="replace").splitlines()
-                if line.strip()
-            ]
-        except OSError:
-            return 0
-        if not raw_lines:
-            with suppress(OSError):
-                queue_path.unlink(missing_ok=True)
-            return 0
-
-        entries: list[dict[str, object]] = []
-        for raw_line in raw_lines:
-            with suppress(json.JSONDecodeError, TypeError):
-                parsed = json.loads(raw_line)
-                if isinstance(parsed, dict) and str(parsed.get("message") or "").strip():
-                    entries.append(parsed)
-        if (
-            any(bool(entry.get("relay_to_team")) for entry in entries)
-            and not self.active_event.is_set()
-        ):
-            return 0
-
-        with suppress(OSError):
-            queue_path.unlink(missing_ok=True)
-
-        delivered = 0
-        for entry in entries:
-            msg = str(entry.get("message") or "").strip()
-            if not msg:
-                continue
-            sender = str(entry.get("sender") or "workflow").strip() or "workflow"
-            raw_key = entry.get("coalesce_key")
-            coalesce_key = (
-                str(raw_key).strip() if isinstance(raw_key, str) and raw_key.strip() else None
-            )
-            relay = bool(entry.get("relay_to_team"))
+        events = pop_coordinator_events(
+            self.session_directory,
+            kind="intent_notice",
+            coalesce_all_of_kind=True,
+        )
+        for ev in events:
             self.coordinator.deliver_inbox_message(
-                msg,
-                sender=sender,
-                coalesce_key=coalesce_key,
+                ev.summary,
+                sender=ev.source,
+                coalesce_key=ev.coalesce_key or None,
             )
-            if relay:
-                await self.relay_operator_intent_update(
-                    msg,
-                    sender=self.coordinator.get_full_name(),
-                )
-            delivered += 1
-        return delivered
+            if ev.relay_to_team:
+                await self.relay_operator_intent_update(ev.summary, sender=ev.source)
+        return len(events)
 
     def render_role_prompt(
         self,
@@ -733,20 +809,27 @@ class TaskPoolWorkflow(BaseWorkflow):
         self.shutting_down = True
         self.task.close_submissions()
         self.stop_requested.set()
+        self.coordinator_wake_event.set()
         self.active_event.set()
         self.report_requested.set()
         self.after_operator_stop(finish_task=finish_task)
         return mode
 
     async def watch_stop_requests(self) -> None:
-        """Watch `<session>/runtime/.stop-request`, external task revisions, and Coordinator inbox notices."""
+        """Watch `<session>/runtime/.stop-request`, external task revisions, coupled budgets, and events."""
         request_file = WorkflowRunner.stop_request_path(self.session_directory)
         while not self.shutting_down:
             ext_rev = self.task.reload_external_revisions()
             if ext_rev is not None and self.active_event.is_set() and not self.shutting_down:
                 await self.on_external_task_revision(ext_rev)
+            if self.active_event.is_set() and not self.shutting_down:
+                self._check_coupled_session_budget_limit()
             if not self.shutting_down:
-                await self.drain_coordinator_inbox_notices()
+                if self.is_resident_coordinator_enabled():
+                    if coordinator_events_path(self.session_directory).is_file():
+                        self.coordinator_wake_event.set()
+                else:
+                    await self.drain_coordinator_events_if_non_resident()
             if request_file.is_file():
                 try:
                     raw = request_file.read_text(encoding="utf-8", errors="replace").strip().lower()
@@ -916,8 +999,68 @@ class TaskPoolWorkflow(BaseWorkflow):
                 logger.warning("Coordinator resume greeting skipped after turn error: {}", error)
                 break
 
+    def _check_coupled_session_budget_limit(
+        self,
+        own_usage: SessionUsageSummary | None = None,
+    ) -> None:
+        """Enforce the authoritative outer `TaskRevision` budget across coupled outer+inner RSI processes."""
+        if (
+            self.shutting_down
+            or self.subworkflow_reparse_task
+            or self.task.recorded_stop is not None
+        ):
+            return
+        eff = resolve_effective_session_budget_and_usage(
+            self.session_directory,
+            own_usage=own_usage if own_usage is not None else self.cached_usage_summary,
+            active_seconds=self.task.elapsed_seconds,
+        )
+        if not eff.is_coupled:
+            return
+        budgets = eff.budgets
+        combined = eff.combined_usage
+        rev = self.task.current_task
+        rev_num = rev.revision_number if rev is not None else 1
+        if budgets.cost_budget is not None and combined.total.cost_usd >= budgets.cost_budget:
+            self.task.record_stop(
+                TaskStop(
+                    cause="budget",
+                    reason=(
+                        f"Combined outer+inner cost budget reached "
+                        f"({format_usd(combined.total.cost_usd)} / {format_usd(budgets.cost_budget)})."
+                    ),
+                    revision_number=rev_num,
+                )
+            )
+        elif (
+            budgets.token_budget is not None and combined.total.total_tokens >= budgets.token_budget
+        ):
+            self.task.record_stop(
+                TaskStop(
+                    cause="budget",
+                    reason=(
+                        f"Combined outer+inner token budget reached "
+                        f"({format_token_count(combined.total.total_tokens)} / {format_token_count(budgets.token_budget)})."
+                    ),
+                    revision_number=rev_num,
+                )
+            )
+        elif (
+            budgets.time_budget is not None and eff.effective_elapsed_seconds >= budgets.time_budget
+        ):
+            self.task.record_stop(
+                TaskStop(
+                    cause="deadline",
+                    reason=(
+                        f"Combined outer+inner time budget reached "
+                        f"({eff.effective_elapsed_seconds:.0f}s / {budgets.time_budget:.0f}s)."
+                    ),
+                    revision_number=rev_num,
+                )
+            )
+
     def on_usage_updated(self, summary: SessionUsageSummary) -> None:
-        """Enforce cumulative whole-task and per-harness `token_budget` / `cost_budget` caps."""
+        """Enforce cumulative whole-task, coupled outer+inner, and per-harness budget caps."""
         if self.shutting_down:
             return
         if self.subworkflow_reparse_task:
@@ -936,6 +1079,7 @@ class TaskPoolWorkflow(BaseWorkflow):
             priced_tokens=summary.total.priced_tokens,
             unpriced_tokens=summary.total.unpriced_tokens,
         )
+        self._check_coupled_session_budget_limit(own_usage=summary)
         for hk, reason in self.task.exhausted_harness_budgets().items():
             if hk not in self.agent_scheduler.exhausted_harnesses:
                 self.subflow_tasks.create_task(self.handle_harness_budget_exhausted(hk, reason))
@@ -1211,7 +1355,7 @@ class TaskPoolWorkflow(BaseWorkflow):
                 record["stop_reason"] = stop_reason
                 write_private_text(record_path, json.dumps(record, indent=2) + "\n")
         with suppress(OSError):
-            coordinator_inbox_queue_path(session_directory).unlink(missing_ok=True)
+            coordinator_events_path(session_directory).unlink(missing_ok=True)
         reclaim_retired_workspaces(
             pool,
             (session_directory / cls.WORKSPACES_DIR_NAME).resolve(),
@@ -1289,6 +1433,14 @@ class BaseCoordinatorAgent(BaseAgent):
         tools = [register_agent_tool(tool, workflow=workflow) for tool in coordinator_tools]
         if not any(tool.__name__ == rotate_coordinator_session.__name__ for tool in tools):
             tools.append(register_agent_tool(rotate_coordinator_session, coordinator=self))
+        if workflow.is_resident_coordinator_enabled():
+            tools.extend(
+                [
+                    register_agent_tool(self.complete_escalation_arbitration),
+                    register_agent_tool(self.complete_checkpoint_review),
+                    register_agent_tool(self.complete_closeout_verification),
+                ]
+            )
         super().__init__(agent_name, workgroup, agent_config, workflow=workflow, tools=tools)
         self.system_prompt = merge_prompts(
             [
@@ -1312,6 +1464,156 @@ class BaseCoordinatorAgent(BaseAgent):
         if not cleaned:
             return
         self.add_to_inbox(cleaned, sender=sender, coalesce_key=coalesce_key)
+
+    async def complete_escalation_arbitration(
+        self,
+        summary: str,
+        *,
+        clarified_intent_update: str | None = None,
+        followup_directions: list[str] | None = None,
+    ) -> dict[str, object]:
+        """Settle `ARBITRATE_ESCALATION` with a primary-evidence decision and optional team follow-up."""
+        self.require_tool_submission("complete_escalation_arbitration")
+        cleaned_summary = summary.strip()
+        if not cleaned_summary:
+            raise ToolError("`summary` must be non-empty.")
+        cleaned_directions = [
+            item.strip() for item in (followup_directions or []) if item and item.strip()
+        ]
+        stamp = datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%SZ")
+        self.workflow.coordinator_decision_log.append(
+            f"[{stamp}] ARBITRATE_ESCALATION: {cleaned_summary}"
+        )
+        if clarified_intent_update and clarified_intent_update.strip():
+            clarified = clarified_intent_update.strip()
+            append_decision_ledger_entry(
+                self.workflow.session_directory,
+                candidate_id="coord",
+                title="Coordinator escalation arbitration",
+                outcome="arbitrated",
+                rationale=cleaned_summary,
+                invariant_note=clarified,
+            )
+            await self.workflow.relay_operator_intent_update(
+                f"Coordinator escalation clarification:\n{clarified}",
+                sender=self.get_full_name(),
+            )
+        if cleaned_directions:
+            self.workflow.enqueue_coordinator_followup_directions(
+                cleaned_directions,
+                source_summary=cleaned_summary,
+            )
+        write_coordinator_register(
+            self.workflow,
+            active_state=CoordinatorStep.ARBITRATE_ESCALATION,
+            recent_decisions=tuple(self.workflow.coordinator_decision_log),
+            open_watchpoints=tuple(self.workflow.coordinator_open_watchpoints),
+        )
+        self.workflow.save_checkpoint()
+        return {"arbitrated": True, "summary": cleaned_summary}
+
+    async def complete_checkpoint_review(
+        self,
+        summary: str,
+        *,
+        aligned_with_user_intent: bool = True,
+        followup_directions: list[str] | None = None,
+        open_watchpoints: list[str] | None = None,
+    ) -> dict[str, object]:
+        """Settle `REVIEW_CHECKPOINT` after auditing stage alignment against original user intent and budget."""
+        self.require_tool_submission("complete_checkpoint_review")
+        cleaned_summary = summary.strip()
+        if not cleaned_summary:
+            raise ToolError("`summary` must be non-empty.")
+        cleaned_directions = [
+            item.strip() for item in (followup_directions or []) if item and item.strip()
+        ]
+        if open_watchpoints is not None:
+            self.workflow.coordinator_open_watchpoints = [
+                wp.strip() for wp in open_watchpoints if wp and wp.strip()
+            ]
+        stamp = datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%SZ")
+        status_tag = "aligned" if aligned_with_user_intent else "course-corrected"
+        self.workflow.coordinator_decision_log.append(
+            f"[{stamp}] REVIEW_CHECKPOINT ({status_tag}): {cleaned_summary}"
+        )
+        if not aligned_with_user_intent or cleaned_directions:
+            append_decision_ledger_entry(
+                self.workflow.session_directory,
+                candidate_id="coord",
+                title="Coordinator stage checkpoint review",
+                outcome=status_tag,
+                rationale=cleaned_summary,
+                invariant_note="; ".join(cleaned_directions) if cleaned_directions else None,
+            )
+            if cleaned_directions:
+                self.workflow.enqueue_coordinator_followup_directions(
+                    cleaned_directions,
+                    source_summary=cleaned_summary,
+                )
+            await self.workflow.relay_operator_intent_update(
+                f"Coordinator checkpoint guidance:\n{cleaned_summary}",
+                sender=self.get_full_name(),
+            )
+        write_coordinator_register(
+            self.workflow,
+            active_state=CoordinatorStep.REVIEW_CHECKPOINT,
+            recent_decisions=tuple(self.workflow.coordinator_decision_log),
+            open_watchpoints=tuple(self.workflow.coordinator_open_watchpoints),
+        )
+        self.workflow.save_checkpoint()
+        return {
+            "reviewed": True,
+            "aligned_with_user_intent": bool(aligned_with_user_intent),
+        }
+
+    async def complete_closeout_verification(
+        self,
+        approved: bool,
+        summary: str,
+        *,
+        inspected_primary_paths: list[str] | None = None,
+        followup_directions: list[str] | None = None,
+    ) -> dict[str, object]:
+        """Settle `VERIFY_CLOSEOUT` by approving final closeout hooks + `TaskStop` or returning gaps to workers."""
+        self.require_tool_submission("complete_closeout_verification")
+        cleaned_summary = summary.strip()
+        if not cleaned_summary:
+            raise ToolError("`summary` must be non-empty.")
+        cleaned_paths = [
+            raw.strip() for raw in (inspected_primary_paths or []) if raw and raw.strip()
+        ]
+        for raw_path in cleaned_paths:
+            resolved = Path(raw_path).expanduser()
+            if not resolved.is_absolute():
+                resolved = (self.workflow.session_directory / resolved).resolve()
+            if not resolved.exists():
+                raise ToolError(
+                    f"`inspected_primary_paths` entry `{raw_path}` does not exist on disk."
+                )
+        cleaned_directions = [
+            item.strip() for item in (followup_directions or []) if item and item.strip()
+        ]
+        if not approved and not cleaned_directions:
+            cleaned_directions = [cleaned_summary]
+        stamp = datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%SZ")
+        verdict_tag = "approved" if approved else "rejected_for_followup"
+        self.workflow.coordinator_decision_log.append(
+            f"[{stamp}] VERIFY_CLOSEOUT ({verdict_tag}): {cleaned_summary}"
+        )
+        result = await self.workflow.apply_coordinator_closeout_verdict(
+            approved=bool(approved),
+            summary=cleaned_summary,
+            followup_directions=cleaned_directions,
+        )
+        write_coordinator_register(
+            self.workflow,
+            active_state=CoordinatorStep.VERIFY_CLOSEOUT,
+            recent_decisions=tuple(self.workflow.coordinator_decision_log),
+            open_watchpoints=tuple(self.workflow.coordinator_open_watchpoints),
+        )
+        self.workflow.save_checkpoint()
+        return result
 
     def request_operator_confirmed_rotation(self, *, from_ui: bool = False) -> dict[str, object]:
         """Arm an operator-confirmed lossless Coordinator refresh for execution on turn settle."""
@@ -1802,68 +2104,6 @@ def coordinator_transcript_paths(session_directory: Path) -> list[str]:
                     )
                 )
     return paths
-
-
-def coordinator_inbox_queue_path(session_directory: Path) -> Path:
-    """Return `<session>/runtime/workflow/coordinator_inbox.jsonl` for cross-process Coordinator notices."""
-    return (
-        WorkflowRunner.runtime_directory(session_directory)
-        / WorkflowConfig.WORKFLOW_RUNTIME_DIR_NAME
-        / COORDINATOR_INBOX_QUEUE_FILENAME
-    ).resolve()
-
-
-def enqueue_coordinator_inbox_notice(
-    session_directory: Path,
-    *,
-    sender: str,
-    message: str,
-    coalesce_key: str | None = None,
-    relay_to_team: bool = False,
-) -> Path | None:
-    """Persist an external notice into `<session>`'s Coordinator direct channel and runtime inbox queue."""
-    cleaned = message.strip()
-    if not cleaned:
-        return None
-    resolved_session = session_directory.expanduser().resolve()
-    clean_sender = sender.strip() or "workflow"
-    clean_key = (
-        coalesce_key.strip() if isinstance(coalesce_key, str) and coalesce_key.strip() else None
-    )
-    with suppress(OSError):
-        SharedDocs(resolved_session).append_message(
-            sender=clean_sender,
-            scope="member",
-            audience=f"{WorkflowConfig.GLOBAL_WORKGROUP_NAME}/coordinator",
-            message=cleaned,
-        )
-    queue_path = coordinator_inbox_queue_path(resolved_session)
-    existing_entries: list[dict[str, object]] = []
-    if queue_path.is_file():
-        with suppress(OSError):
-            for raw_line in queue_path.read_text(encoding="utf-8", errors="replace").splitlines():
-                if not raw_line.strip():
-                    continue
-                with suppress(json.JSONDecodeError, TypeError):
-                    parsed = json.loads(raw_line)
-                    if isinstance(parsed, dict):
-                        if clean_key is not None and parsed.get("coalesce_key") == clean_key:
-                            continue
-                        existing_entries.append(parsed)
-    entry: dict[str, object] = {
-        "sender": clean_sender,
-        "message": cleaned,
-        "relay_to_team": relay_to_team,
-    }
-    if clean_key is not None:
-        entry["coalesce_key"] = clean_key
-    existing_entries.append(entry)
-    payload = "\n".join(json.dumps(row, ensure_ascii=False) for row in existing_entries) + "\n"
-    with suppress(OSError):
-        queue_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        write_private_text(queue_path, payload)
-        return queue_path
-    return None
 
 
 def bump_operator_intent_revision(session_directory: Path) -> int:

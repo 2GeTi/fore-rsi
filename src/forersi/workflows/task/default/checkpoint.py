@@ -110,6 +110,13 @@ class TaskDefaultWorkflowCheckpoint(BaseModel):
     interrupted_runs: dict[str, InterruptedRunCheckpoint] = Field(default_factory=dict)
     pending_agent_inboxes: dict[str, list[InboxNoticeCheckpoint]] = Field(default_factory=dict)
     retired_records: dict[str, list[str]] = Field(default_factory=dict)
+    pending_closeout_candidate_id: str | None = None
+    pending_closeout_hook_due: bool = False
+    pending_stop_condition: str | None = None
+    pending_stop_evidence: str | None = None
+    pending_closeout_is_finish: bool = False
+    coordinator_decision_log: list[str] = Field(default_factory=list)
+    coordinator_open_watchpoints: list[str] = Field(default_factory=list)
 
 
 def checkpoint_file_path(session_directory: Path) -> Path:

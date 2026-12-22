@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Literal
 from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
+from forersi.agent_runtimes import canonical_harness_name
 from forersi.agent_runtimes.tool_mcp import register_agent_tool
 from forersi.config import AgentConfig, WorkflowConfig
 from forersi.reporting import BASELINE_ID
@@ -43,15 +44,23 @@ from forersi.workflow_runtimes.loader import (
     load_workflow_class,
     load_workflow_class_from_directory,
 )
+from forersi.workflow_runtimes.oversight_spend import write_parent_outer_session_pointer
 from forersi.workflow_runtimes.session_monitor import (
     derive_session_checkin_horizon_seconds,
     filter_non_report_primary_paths,
     resolve_monitored_session_target,
 )
+from forersi.workflow_runtimes.task import (
+    AgentAllocation,
+    AgentTeam,
+    Task,
+    write_discovered_landmarks,
+)
 from forersi.workflow_runtimes.task_pool_workflow import (
     BaseCoordinatorAgent,
     SubmissionFileInput,
     TaskSubmissionInput,
+    resolve_coordinator_task_submission,
     resume_pool_workflow,
     stop_pool_workflow,
 )
@@ -331,6 +340,7 @@ class SupervisorAgent(BaseAgent):
         self.active_candidate_id: str | None = None
 
         tools = [
+            register_agent_tool(self.prepare_managed_inner_session),
             register_agent_tool(self.attach_inner_session),
             register_agent_tool(self.submit_evidence_and_dynamics_review),
             register_agent_tool(self.create_workflow_candidate),
@@ -355,6 +365,136 @@ class SupervisorAgent(BaseAgent):
     def active_usage_node_ids(self) -> tuple[str, ...]:
         """Expose the active candidate workflow ID for `agent_states.json` and per-node usage."""
         return (self.active_candidate_id,) if self.active_candidate_id else ()
+
+    async def prepare_managed_inner_session(
+        self,
+        target_inner_session: str,
+        *,
+        candidate_id: str | None = None,
+        inner_task_submission: TaskSubmissionInput = None,
+        submission_file: SubmissionFileInput = None,
+    ) -> dict[str, object]:
+        """Pre-stage a managed inner Task-layer session (`parent_outer_session.json`, `revision_1.json`, `operator_intent.md`).
+
+        Writes only a relocatable `parent_outer_session` pointer without duplicating static budget
+        constants into the inner `TaskConstraints`, so the outer `TaskRevision` remains the single
+        budget source of truth and the inner `Coordinator` skips `PARSE_TASK` straight into
+        `RESIDENT_WATCH` at zero LLM tokens when launched via `forersi run --detach`.
+        """
+        outer_rev = self.workflow.task.current_task
+        if outer_rev is None:
+            raise ToolError("No active outer `TaskRevision` exists yet.")
+        inner_dir, _ = await validate_non_recursive_inner_session(
+            self.workflow,
+            target_inner_session,
+            require_existing_record=False,
+        )
+        if inner_dir.resolve() in self.workflow.reference_session_directories():
+            raise ToolError(
+                f"`{target_inner_session}` is a read-only `--reference` session; choose a fresh managed inner session name."
+            )
+        record_file = (
+            WorkflowRunner.runtime_directory(inner_dir) / WorkflowConfig.SESSION_RECORD_NAME
+        )
+        if record_file.is_file():
+            raise ToolError(
+                f"Inner session `{inner_dir.name}` already has `runtime/workflow.json`; use `attach_inner_session` for an already-launched session or choose a new session name."
+            )
+
+        if inner_task_submission is not None or (submission_file and submission_file.strip()):
+            base_sub = resolve_coordinator_task_submission(
+                inner_task_submission,
+                submission_file,
+                session_directory=self.workflow.session_directory,
+            )
+        else:
+            outer_sub = outer_rev.task_submission
+            outer_roles = outer_sub.agent_team.roles
+            fallback_alloc = next(
+                (list(allocs) for allocs in outer_roles.values() if allocs),
+                [
+                    AgentAllocation(
+                        harness=canonical_harness_name(self.agent_runtime.agent_config.harness),
+                        model=self.agent_runtime.agent_config.model or "gpt-5.4",
+                        effort=self.agent_runtime.agent_config.effort or "high",
+                        quota=1,
+                    )
+                ],
+            )
+            inner_roles: dict[str, list[AgentAllocation]] = {
+                role_name: list(outer_roles[role_name])
+                for role_name in ("Explorer", "Experimenter", "Checker", "Watchdog")
+                if outer_roles.get(role_name)
+            }
+            if "Explorer" not in inner_roles:
+                inner_roles["Explorer"] = [alloc.model_copy() for alloc in fallback_alloc]
+            if "Checker" not in inner_roles:
+                inner_roles["Checker"] = [
+                    alloc.model_copy(update={"quota": 1}) for alloc in fallback_alloc[:1]
+                ]
+            if (
+                "Experimenter" not in inner_roles
+                and outer_sub.constraints.resources.experiment_resources.units
+            ):
+                unit_n = max(1, len(outer_sub.constraints.resources.experiment_resources.units))
+                inner_roles["Experimenter"] = [
+                    alloc.model_copy(update={"quota": unit_n}) for alloc in fallback_alloc[:1]
+                ]
+            if "Watchdog" not in inner_roles:
+                inner_roles["Watchdog"] = [
+                    alloc.model_copy(update={"quota": 1}) for alloc in fallback_alloc[:1]
+                ]
+            base_sub = outer_sub.model_copy(
+                update={
+                    "agent_team": AgentTeam(
+                        roles=inner_roles,
+                        team_comments=list(outer_sub.agent_team.team_comments),
+                        auto_compact_tokens=outer_sub.agent_team.auto_compact_tokens,
+                        elastic_slots=outer_sub.agent_team.elastic_slots,
+                    ),
+                }
+            )
+
+        delegated_constraints = base_sub.constraints.model_copy(
+            update={
+                "cost_budget": None,
+                "token_budget": None,
+                "time_budget": None,
+                "harness_budgets": {},
+            }
+        )
+        prepared_sub = base_sub.model_copy(update={"constraints": delegated_constraints})
+
+        inner_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        pointer_path = write_parent_outer_session_pointer(
+            inner_dir,
+            self.workflow.session_directory,
+        )
+        inner_task = Task(inner_dir, auto_start_clock=False)
+        inner_rev = inner_task.publish_task(prepared_sub)
+        if prepared_sub.reference_benchmarks:
+            with suppress(OSError):
+                write_discovered_landmarks(inner_dir, prepared_sub.reference_benchmarks)
+
+        cleaned_ref = target_inner_session.strip()
+        self.workflow.register_managed_inner_session(cleaned_ref, make_active=True)
+        effective_cid = (candidate_id or self.active_candidate_id or "").strip().lstrip("#")
+        if effective_cid:
+            self.workflow.record_candidate_inner_session(
+                effective_cid,
+                cleaned_ref,
+                register_managed=True,
+            )
+        self.workflow.sync_outer_operator_intent_to_inner(inner_dir)
+        self.workflow.save_checkpoint()
+        return {
+            "prepared_inner_session": inner_dir.name,
+            "session_directory": str(inner_dir),
+            "parent_outer_session_file": str(pointer_path),
+            "revision_file": str(inner_rev.revision_file_path),
+            "operator_intent_file": str(inner_dir / "shared" / "operator_intent.md"),
+            "budget_owner": str(self.workflow.session_directory),
+        }
 
     async def attach_inner_session(
         self,

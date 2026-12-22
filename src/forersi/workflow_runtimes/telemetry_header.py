@@ -81,6 +81,7 @@ from forersi.workflow_runtimes.oversight_spend import (
     compute_oversight_spend_breakdown,
     format_oversight_split_clause,
     read_checkpoint_json,
+    resolve_effective_session_budget_and_usage,
 )
 from forersi.workflow_runtimes.shared_docs import SHARED_DIR_NAME
 from forersi.workflow_runtimes.task_state import (
@@ -88,13 +89,13 @@ from forersi.workflow_runtimes.task_state import (
     ReferenceLandmark,
     read_latest_task_revision,
     read_reference_landmarks,
-    read_task_budgets,
     read_task_stop,
 )
 from forersi.workflow_runtimes.watchdog_reports import WatchdogReports
 from forersi.workflow_runtimes.workspace_change_ledger import (
     WORKSPACE_PATCH_FILENAME,
     collect_session_shared_diff_lines,
+    collect_subsystem_caller_graph,
     collect_workspace_file_deltas,
     collect_workspace_numstat_lines,
 )
@@ -126,6 +127,7 @@ def build_zero_prose_telemetry_header(
     network_reachability: str | None = None,
     principle_reanchor_paths: Sequence[str] = (),
     companion_session_directory: Path | None = None,
+    review_tree_delta: Mapping[str, object] | None = None,
 ) -> str:
     """Render an objective, conversational on-disk situational briefing free of author self-praise."""
     resolved = session_directory.expanduser().resolve()
@@ -137,6 +139,7 @@ def build_zero_prose_telemetry_header(
             pool = ExplorationPool(resolved, read_only=True)
             items = pool.list()
     usage = collect_richer_session_usage(resolved, items=items)
+    eff_budget = resolve_effective_session_budget_and_usage(resolved, own_usage=usage)
     spend_split = compute_oversight_spend_breakdown(
         resolved,
         usage,
@@ -166,18 +169,7 @@ def build_zero_prose_telemetry_header(
     promo_rate = (
         f"{len(mature_candidates)}/{len(settled_candidates)}" if settled_candidates else "0/0"
     )
-
-    companion_note = ""
-    if spend_split.companion_session_name is not None and spend_split.companion_layer_label:
-        combined_usd = usage.total.cost_usd + spend_split.companion_total_usage.cost_usd
-        combined_tok = usage.total.total_tokens + spend_split.companion_total_usage.total_tokens
-        companion_note = (
-            f", plus {spend_split.companion_layer_label} session "
-            f"`{spend_split.companion_session_name}` at "
-            f"{format_usd(spend_split.companion_total_usage.cost_usd)} for "
-            f"{format_token_count(combined_tok)} tokens / {format_usd(combined_usd)} combined"
-        )
-    split_clause = format_oversight_split_clause(spend_split)
+    items_by_id = {it.exploration_id: it for it in items if it.exploration_id is not None}
 
     wake_clause = (
         f" Why I am checking in with you now: {format_human_wake_reasons(wake_reasons)}."
@@ -187,11 +179,246 @@ def build_zero_prose_telemetry_header(
     lines = [
         f"Here is the live on-disk picture for session `{resolved.name}` (please open the raw "
         f"code and `artifacts/` directly before reading any author narrative).{wake_clause}",
+    ]
+
+    # Block 1 (Screen-1 Top): Subsystem structural footprint, touched-directory sibling density,
+    # parent baseline line delta, upstream/downstream symbol callers, and tree-digest delta.
+    baseline_item = next((it for it in items if it.exploration_id == BASELINE_ID), None)
+    base_ws_lines: int | None = None
+    if baseline_item and baseline_item.code_workspace_path:
+        base_fp = collect_workspace_code_footprint(Path(baseline_item.code_workspace_path))
+        if coerce_int(base_fp["source_files"]) > 0:
+            base_ws_lines = coerce_int(base_fp["total_lines"])
+    lead_item = next(
+        (
+            it
+            for it in reversed(items)
+            if it.exploration_id != BASELINE_ID
+            and it.status in ("mature", "exploring", "queued_for_experiment", "experimenting")
+            and it.code_workspace_path
+            and Path(it.code_workspace_path).is_dir()
+        ),
+        baseline_item,
+    )
+    shared_dir = resolved / SHARED_DIR_NAME
+    recent_shared = list_recent_shared_files(shared_dir)
+    recent_shared_txt = (
+        f"; recently touched in `shared/`: {', '.join(f'`{name}`' for name in recent_shared)}"
+        if recent_shared
+        else ""
+    )
+    if lead_item is not None and lead_item.code_workspace_path:
+        lead_ws = Path(lead_item.code_workspace_path)
+        lead_parent_id = lead_item.provisioned_from_parent_id or (
+            lead_item.parent_exploration_ids[0] if lead_item.parent_exploration_ids else None
+        )
+        lead_parent = (
+            items_by_id.get(lead_parent_id)
+            if lead_parent_id
+            else (baseline_item if lead_item.exploration_id != BASELINE_ID else None)
+        )
+        parent_ws = (
+            Path(lead_parent.code_workspace_path)
+            if lead_parent is not None and lead_parent.code_workspace_path
+            else None
+        )
+        parent_ws_lines: int | None = None
+        if parent_ws is not None and parent_ws.is_dir():
+            parent_fp = collect_workspace_code_footprint(parent_ws)
+            if coerce_int(parent_fp["source_files"]) > 0:
+                parent_ws_lines = coerce_int(parent_fp["total_lines"])
+        lead_deltas = (
+            collect_workspace_file_deltas(
+                lead_ws,
+                baseline_workspace_path=parent_ws,
+                baseline_fingerprint=(
+                    lead_parent.verified_workspace_fingerprint if lead_parent is not None else None
+                ),
+            )
+            if lead_item.exploration_id != BASELINE_ID
+            else ()
+        )
+        touched_rels = tuple(rel for rel, _, _ in lead_deltas)
+        fp = collect_workspace_code_footprint(
+            lead_ws,
+            shared_directory=shared_dir,
+            baseline_total_lines=base_ws_lines,
+            parent_total_lines=parent_ws_lines,
+            touched_relative_paths=touched_rels,
+        )
+        raw_top = fp["top_largest_files"]
+        top_txt = (
+            ", ".join(f"`{name}` ({cnt}L)" for name, cnt in raw_top)
+            if isinstance(raw_top, list) and raw_top
+            else "none"
+        )
+        delta_clauses: list[str] = []
+        parent_delta_val = fp.get("delta_vs_parent_lines")
+        if (
+            isinstance(parent_delta_val, int)
+            and lead_parent is not None
+            and lead_parent.exploration_id != BASELINE_ID
+        ):
+            delta_clauses.append(
+                f"{'+' if parent_delta_val >= 0 else ''}{parent_delta_val} lines vs parent `#{lead_parent.exploration_id}`"
+            )
+        delta_val = fp["delta_vs_baseline_lines"]
+        if isinstance(delta_val, int):
+            delta_clauses.append(f"{'+' if delta_val >= 0 else ''}{delta_val} lines vs `#0`")
+        delta_txt = f" ({', '.join(delta_clauses)})" if delta_clauses else ""
+        lines.append(
+            f"- Codebase footprint on lead checkout `#{lead_item.exploration_id}`: "
+            f"{fp['source_files']} source file(s) totaling {fp['total_lines']} lines{delta_txt}, "
+            f"largest files: {top_txt}; `shared/` holds {fp['shared_files']} file(s) "
+            f"({fp['shared_total_lines']} lines){recent_shared_txt}."
+        )
+        touched_dirs = fp.get("touched_directories")
+        if isinstance(touched_dirs, list) and touched_dirs:
+            dir_clauses: list[str] = []
+            for entry in touched_dirs:
+                if not isinstance(entry, Mapping):
+                    continue
+                d_name = str(entry.get("directory") or ".")
+                d_files = coerce_int(entry.get("sibling_files"))
+                d_lines = coerce_int(entry.get("total_lines"))
+                d_top_raw = entry.get("largest_files")
+                d_top = (
+                    ", ".join(f"`{fn}` {lc}L" for fn, lc in d_top_raw)
+                    if isinstance(d_top_raw, list) and d_top_raw
+                    else "none"
+                )
+                dir_clauses.append(
+                    f"`{d_name}` ({d_files} sibling file(s), {d_lines}L; top: {d_top})"
+                )
+            if dir_clauses:
+                lines.append(
+                    "- Touched subsystem directory structure: " + "; ".join(dir_clauses) + "."
+                )
+        if touched_rels:
+            caller_graph = collect_subsystem_caller_graph(lead_ws, touched_rels)
+            up_deps = caller_graph.get("upstream_dependencies") or ()
+            down_callers = caller_graph.get("downstream_callers") or ()
+            graph_parts: list[str] = []
+            if isinstance(up_deps, Sequence) and up_deps:
+                graph_parts.append(
+                    "upstream local dependencies: " + ", ".join(f"`{dep}`" for dep in up_deps)
+                )
+            if isinstance(down_callers, Sequence) and down_callers:
+                caller_items = [
+                    f"`{sym}` (`{origin}`) -> {', '.join(f'`{c}`' for c in callers)}"
+                    for sym, origin, callers in down_callers
+                ]
+                graph_parts.append("downstream callers/consumers: " + "; ".join(caller_items))
+            if graph_parts:
+                lines.append(
+                    "- Modified symbol call-chain map on lead checkout: "
+                    + " | ".join(graph_parts)
+                    + "."
+                )
+    elif shared_dir.is_dir():
+        fp = collect_workspace_code_footprint(None, shared_directory=shared_dir)
+        lines.append(
+            f"- Shared directory footprint: {fp['shared_files']} file(s) "
+            f"({fp['shared_total_lines']} lines){recent_shared_txt}."
+        )
+
+    if review_tree_delta:
+        cur_digest = str(review_tree_delta.get("tree_digest") or "")
+        prev_digest = str(review_tree_delta.get("prior_tree_digest") or "")
+        changed_since = review_tree_delta.get("changed_files")
+        unchanged_count = coerce_int(review_tree_delta.get("unchanged_count"))
+        if prev_digest:
+            if cur_digest == prev_digest:
+                lines.append(
+                    f"- Tree digest since your last review (`{cur_digest}`): 0 files changed "
+                    f"({unchanged_count} tracked workspace/`shared/` file(s) unchanged; skip re-reading untouched files)."
+                )
+            elif isinstance(changed_since, Sequence):
+                shown_changed = ", ".join(f"`{p}`" for p in list(changed_since)[:10]) or "none"
+                more_txt = f" (+{len(changed_since) - 10} more)" if len(changed_since) > 10 else ""
+                lines.append(
+                    f"- Tree digest delta since your last review (`{prev_digest}` -> `{cur_digest}`): "
+                    f"{len(changed_since)} file(s) modified or added ({shown_changed}{more_txt}); "
+                    f"{unchanged_count} file(s) unchanged."
+                )
+
+    # Block 2: Cumulative unmasked runtime, merged $80 budget ledger, and cumulative eval totals.
+    companion_note = ""
+    if eff_budget.is_coupled:
+        budget_cap_note = (
+            f" / {format_usd(eff_budget.budgets.cost_budget)} shared outer budget"
+            if eff_budget.budgets.cost_budget is not None
+            else ""
+        )
+        companion_note = (
+            f", merged outer+inner ledger: "
+            f"{format_token_count(eff_budget.combined_usage.total.total_tokens)} tokens / "
+            f"{format_usd(eff_budget.combined_usage.total.cost_usd)}{budget_cap_note}"
+        )
+    elif eff_budget.budgets.cost_budget is not None:
+        companion_note = f" / {format_usd(eff_budget.budgets.cost_budget)} budget"
+    elif spend_split.companion_session_name is not None and spend_split.companion_layer_label:
+        combined_usd = usage.total.cost_usd + spend_split.companion_total_usage.cost_usd
+        combined_tok = usage.total.total_tokens + spend_split.companion_total_usage.total_tokens
+        companion_note = (
+            f", plus {spend_split.companion_layer_label} session "
+            f"`{spend_split.companion_session_name}` at "
+            f"{format_usd(spend_split.companion_total_usage.cost_usd)} for "
+            f"{format_token_count(combined_tok)} tokens / {format_usd(combined_usd)} combined"
+        )
+    split_clause = format_oversight_split_clause(spend_split)
+    lines.append(
         f"- Runtime and spend so far: {int(usage.active_seconds or 0)}s active elapsed, "
         f"{format_token_count(usage.total.total_tokens)} tokens "
         f"({format_usd(usage.total.cost_usd)}{companion_note}). {split_clause}. "
-        f"Settled candidate promotions: {promo_rate}.",
+        f"Settled candidate promotions: {promo_rate}."
+    )
+
+    formal_eval_nodes = [
+        it
+        for it in items
+        if any(m.value is not None for m in it.measurements) or bool(it.prior_stage_evaluations)
     ]
+    non_base_eval_nodes = [it for it in formal_eval_nodes if it.exploration_id != BASELINE_ID]
+    last_eval_at = max(
+        (
+            float(it.measured_at_seconds)
+            for it in formal_eval_nodes
+            if it.measured_at_seconds is not None
+        ),
+        default=None,
+    )
+    last_mature_at = max(
+        (
+            float(it.completed_at_seconds or it.measured_at_seconds or 0.0)
+            for it in mature_candidates
+            if (it.completed_at_seconds is not None or it.measured_at_seconds is not None)
+        ),
+        default=None,
+    )
+    cur_elapsed = float(eff_budget.effective_elapsed_seconds or usage.active_seconds or 0.0)
+    if not formal_eval_nodes:
+        lines.append(
+            f"- Cumulative evaluation ledger (unmasked since session start): 0 formal `Experimenter` "
+            f"evaluations recorded across the entire session ({int(cur_elapsed)}s elapsed, "
+            f"{format_usd(eff_budget.combined_usage.total.cost_usd)} combined spent with zero scored nodes)."
+        )
+    else:
+        since_eval_s = (
+            max(0, int(cur_elapsed - last_eval_at))
+            if last_eval_at is not None
+            else int(cur_elapsed)
+        )
+        since_mature_txt = (
+            f"{max(0, int(cur_elapsed - last_mature_at))}s since last promoted `mature` candidate"
+            if last_mature_at is not None
+            else f"0 non-baseline `mature` promotions across {int(cur_elapsed)}s total runtime"
+        )
+        lines.append(
+            f"- Cumulative evaluation ledger (unmasked since session start): {len(formal_eval_nodes)} "
+            f"scored node(s) total ({len(non_base_eval_nodes)} non-baseline), {since_eval_s}s elapsed "
+            f"since last formal evaluation, {since_mature_txt}."
+        )
 
     if prior_expectation:
         lines.extend(format_checkin_reconciliation_lines(metrics, prior_expectation))
@@ -206,7 +433,6 @@ def build_zero_prose_telemetry_header(
         items,
         active_seconds=usage.active_seconds,
     )
-    items_by_id = {it.exploration_id: it for it in items if it.exploration_id is not None}
     distinct_touched_files, recent_file_touches_txt = summarize_settled_file_touches(
         pool,
         settled_candidates,
@@ -290,61 +516,6 @@ def build_zero_prose_telemetry_header(
             f"recent settled file touches: {recent_file_touches_txt}.",
         ]
     )
-
-    baseline_item = next((it for it in items if it.exploration_id == BASELINE_ID), None)
-    base_ws_lines: int | None = None
-    if baseline_item and baseline_item.code_workspace_path:
-        base_fp = collect_workspace_code_footprint(Path(baseline_item.code_workspace_path))
-        if coerce_int(base_fp["source_files"]) > 0:
-            base_ws_lines = coerce_int(base_fp["total_lines"])
-    lead_item = next(
-        (
-            it
-            for it in reversed(items)
-            if it.exploration_id != BASELINE_ID
-            and it.status in ("mature", "exploring", "queued_for_experiment")
-            and it.code_workspace_path
-            and Path(it.code_workspace_path).is_dir()
-        ),
-        baseline_item,
-    )
-    shared_dir = resolved / SHARED_DIR_NAME
-    recent_shared = list_recent_shared_files(shared_dir)
-    recent_shared_txt = (
-        f"; recently touched in `shared/`: {', '.join(f'`{name}`' for name in recent_shared)}"
-        if recent_shared
-        else ""
-    )
-    if lead_item is not None and lead_item.code_workspace_path:
-        fp = collect_workspace_code_footprint(
-            Path(lead_item.code_workspace_path),
-            shared_directory=shared_dir,
-            baseline_total_lines=base_ws_lines,
-        )
-        raw_top = fp["top_largest_files"]
-        top_txt = (
-            ", ".join(f"`{name}` ({cnt}L)" for name, cnt in raw_top)
-            if isinstance(raw_top, list) and raw_top
-            else "none"
-        )
-        delta_val = fp["delta_vs_baseline_lines"]
-        delta_txt = (
-            f" ({'+' if int(delta_val) >= 0 else ''}{delta_val} lines vs `#0`)"
-            if isinstance(delta_val, int)
-            else ""
-        )
-        lines.append(
-            f"- Codebase footprint on lead checkout `#{lead_item.exploration_id}`: "
-            f"{fp['source_files']} source file(s) totaling {fp['total_lines']} lines{delta_txt}, "
-            f"largest files: {top_txt}; `shared/` holds {fp['shared_files']} file(s) "
-            f"({fp['shared_total_lines']} lines){recent_shared_txt}."
-        )
-    elif shared_dir.is_dir():
-        fp = collect_workspace_code_footprint(None, shared_directory=shared_dir)
-        lines.append(
-            f"- Shared directory footprint: {fp['shared_files']} file(s) "
-            f"({fp['shared_total_lines']} lines){recent_shared_txt}."
-        )
 
     reanchor_members = [p.member for p in pulses if p.compactions_since_principle_read >= 1]
     if reanchor_members:
@@ -502,14 +673,22 @@ def build_zero_prose_telemetry_header(
             active_items = (
                 ", ".join(f"`#{iid}`" for iid in pulse.item_ids) if pulse.item_ids else "none"
             )
+            tx_clause = (
+                f"; live transcript (`session.jsonl`) on disk: `{pulse.transcript_path}`"
+                if pulse.transcript_path
+                else ""
+            )
             lines.append(
                 f"- `{pulse.member}` is `{pulse.state}` on step `{pulse.step}` (items: {active_items})"
-                f"{degraded_tag}: {format_token_count(pulse.active_tokens)} active tokens across "
-                f"{pulse.call_count} calls, {pulse.compaction_events} compaction(s), "
+                f"{degraded_tag}: {format_token_count(pulse.active_tokens)} active tokens "
+                f"({format_usd(pulse.active_cost_usd)}) across {pulse.call_count} calls "
+                f"(reads={pulse.read_calls}, writes={pulse.write_calls}, execs={pulse.exec_calls}), "
+                f"{pulse.compaction_events} compaction(s), "
                 f"{pulse.writes_since_last_exec} file write(s) since last shell execution, "
                 f"tool error streak {pulse.consecutive_tool_error_streak}, workspace diff "
                 f"+{pulse.workspace_added_lines}/-{pulse.workspace_deleted_lines} across "
-                f"{pulse.workspace_files_changed} file(s) (+{pulse.workspace_untracked_files} untracked)."
+                f"{pulse.workspace_files_changed} file(s) (+{pulse.workspace_untracked_files} untracked)"
+                f"{tx_clause}."
             )
     return "\n".join(lines)
 
@@ -524,8 +703,14 @@ def build_global_situation_snapshot(workflow: TaskPoolWorkflow) -> str:
         else []
     )
     usage = workflow.cached_usage_summary or collect_richer_session_usage(session_dir, items=items)
+    eff_budget = resolve_effective_session_budget_and_usage(
+        session_dir,
+        own_usage=usage,
+        active_seconds=workflow.task.elapsed_seconds,
+    )
     spend_split = compute_oversight_spend_breakdown(session_dir, usage)
-    budgets = read_task_budgets(session_dir)
+    budgets = eff_budget.budgets
+    effective_usage = eff_budget.combined_usage
     stop = read_task_stop(session_dir)
     landmarks = read_reference_landmarks(session_dir)
     frontier_rows, _, _ = summarize_frontier_ledger(
@@ -542,13 +727,14 @@ def build_global_situation_snapshot(workflow: TaskPoolWorkflow) -> str:
             reason = " ".join((item.branch_stop_reason or "falsified or retired").split())[:140]
             recent_retired.append(f"- `#{item.exploration_id}` ({item.name}): {reason}")
 
-    time_part = f"{workflow.task.elapsed_seconds:.0f}s elapsed" + (
+    time_part = f"{eff_budget.effective_elapsed_seconds:.0f}s elapsed" + (
         f" / {budgets.time_budget:.0f}s budget" if budgets.time_budget else ""
     )
-    tok_part = f"{format_token_count(usage.total.total_tokens)} tokens" + (
+    tok_part = f"{format_token_count(effective_usage.total.total_tokens)} tokens" + (
         f" / {format_token_count(budgets.token_budget)}" if budgets.token_budget else ""
     )
-    cost_part = f"{format_usd(usage.total.cost_usd)} spent" + (
+    cost_label = "combined spent" if eff_budget.is_coupled else "spent"
+    cost_part = f"{format_usd(effective_usage.total.cost_usd)} {cost_label}" + (
         f" / {format_usd(budgets.cost_budget)}" if budgets.cost_budget else ""
     )
 
@@ -633,10 +819,14 @@ def collect_session_telemetry_metrics(
         if spend_split is not None
         else compute_oversight_spend_breakdown(resolved, resolved_usage)
     )
-    budgets = read_task_budgets(resolved)
+    eff_budget = resolve_effective_session_budget_and_usage(
+        resolved,
+        own_usage=resolved_usage,
+    )
+    budgets = eff_budget.budgets
     checkpoint_data = read_checkpoint_json(resolved)
 
-    elapsed = int(resolved_usage.active_seconds or 0)
+    elapsed = int(eff_budget.effective_elapsed_seconds or resolved_usage.active_seconds or 0)
     settled = [
         it
         for it in resolved_items
@@ -956,10 +1146,27 @@ def format_candidate_evaluation_lines(
                 cmds = payload.get("experiment_commands")
                 if isinstance(cmds, list):
                     cmd_count = len(cmds)
-    if not item.measurements:
+    if not item.measurements and not item.prior_stage_evaluations:
         return [f"  - evaluation log: no measurements recorded yet ({cmd_count} command(s) logged)"]
 
     out = [f"  - evaluation log ({cmd_count} command(s) logged):"]
+    for stage_eval in item.prior_stage_evaluations:
+        stage_parts = [
+            f"`{sm.condition} / {sm.metric}`={format_landmark_number(sm.value)}"
+            f"{f' {sm.unit}' if sm.unit else ''} ({sm.status})"
+            for sm in stage_eval.measurements[:4]
+            if sm.value is not None
+        ]
+        if stage_parts:
+            at_txt = (
+                f", measured_at={stage_eval.measured_at_seconds:.0f}s"
+                if stage_eval.measured_at_seconds is not None
+                else ""
+            )
+            out.append(
+                f"    * prior stage {stage_eval.stage} ({stage_eval.duration_seconds}s{at_txt}): "
+                + ", ".join(stage_parts)
+            )
     for m in item.measurements[:6]:
         m_key = comparison_key(m)
         unit_suffix = f" {m.unit}" if m.unit else ""

@@ -173,7 +173,8 @@ class MemberInFlightPulse:
 class InFlightWakeCriteria:
     """Configurable progression watermarks emitting event-driven supervisor wakeups (never hard kills)."""
 
-    min_error_streak: int = 3
+    min_error_streak: int = 8
+    min_repeated_error_signature_streak: int = 6
     min_unprobed_writes: int = 6
     min_unprobed_added_lines: int = 240
 
@@ -432,28 +433,17 @@ class InFlightPulseMonitor:
                 compaction_advanced = pulse.compaction_events > watermark.compaction_events
                 if compaction_advanced:
                     watermark.compaction_events = pulse.compaction_events
-                    signals.append(
-                        f"inflight_compaction_detected({pulse.member},compactions={pulse.compaction_events})"
-                    )
 
                 streak = max(
                     pulse.consecutive_tool_error_streak,
                     pulse.repeated_error_signature_streak,
                 )
                 if pulse.compaction_events > watermark.alerted_compaction_count:
-                    window_degraded = (
-                        pulse.latest_prompt_tokens >= 136_000
-                        if pulse.latest_prompt_tokens > 0
-                        else compaction_advanced
-                    )
-                    if pulse.compaction_events >= 3 or (
-                        pulse.compaction_events >= 2
-                        and (
-                            window_degraded
-                            or pulse.call_count >= 200
-                            or pulse.writes_since_last_exec >= 3
-                            or streak >= 2
-                        )
+                    high_water_refilled = pulse.latest_prompt_tokens >= 435_000
+                    if pulse.compaction_events >= 3 and (
+                        high_water_refilled
+                        or pulse.compaction_events >= 4
+                        or pulse.writes_since_last_exec >= criteria.min_unprobed_writes
                     ):
                         watermark.alerted_compaction_count = pulse.compaction_events
                         signals.append(
@@ -465,8 +455,14 @@ class InFlightPulseMonitor:
                 if streak == 0:
                     watermark.error_streak_watermark = 0
                 else:
+                    effective_error_floor = (
+                        criteria.min_repeated_error_signature_streak
+                        if pulse.repeated_error_signature_streak
+                        >= criteria.min_repeated_error_signature_streak
+                        else criteria.min_error_streak
+                    )
                     next_error_target = max(
-                        criteria.min_error_streak,
+                        effective_error_floor,
                         watermark.error_streak_watermark * 2,
                     )
                     if streak >= next_error_target:

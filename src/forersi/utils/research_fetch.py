@@ -19,7 +19,10 @@ from __future__ import annotations
 
 import asyncio
 import gzip
+import hashlib
+import html.parser
 import io
+import ipaddress
 import json
 import os
 import re
@@ -57,6 +60,7 @@ __all__ = [
     "extract_session_untested_leads",
     "extract_untested_corpus_leads",
     "fetch_arxiv_fulltext",
+    "fetch_direct_urls",
     "http_get_bytes",
     "probe_network_reachability",
     "search_github",
@@ -73,7 +77,7 @@ type ResearchSearchSource = Literal[
     "github_repos",
     "github_issues",
 ]
-type ResearchFetchKind = Literal["arxiv_fulltext", "github_clone"]
+type ResearchFetchKind = Literal["arxiv_fulltext", "github_clone", "direct_url"]
 
 NETWORK_REACHABILITY_ENV_VAR = "FORERSI_NETWORK_REACHABILITY"
 USER_AGENT = "ForeRSI-ResearchFetch/1.0 (mailto:research@forersi.org)"
@@ -162,10 +166,12 @@ def build_research_mcp_tools(
         kind: ResearchFetchKind,
         identifiers: list[str],
     ) -> dict[str, object]:
-        """Unpack full arXiv LaTeX/HTML/PDF papers into `cache/literature/` or shallow-clone GitHub repos into `cache/repos/`."""
+        """Unpack arXiv full-text papers or direct tutorial/source URLs into `cache/literature/`, or shallow-clone GitHub repos into `cache/repos/`."""
         clean_ids = [item.strip() for item in identifiers if item and item.strip()]
         if not clean_ids:
-            raise ToolError("`identifiers` must contain at least one arXiv ID or GitHub repo.")
+            raise ToolError(
+                "`identifiers` must contain at least one arXiv ID, GitHub repo, or direct HTTP(S) URL."
+            )
         reachability = await asyncio.to_thread(probe_network_reachability)
         if reachability == "offline":
             papers_n, repos_n = count_cached_corpus_entries(
@@ -188,6 +194,8 @@ def build_research_mcp_tools(
                 return fetch_arxiv_fulltext(clean_ids[:12], literature_dir=literature_dir)
             if kind == "github_clone":
                 return clone_github_repositories(clean_ids[:8], repos_dir=repos_dir)
+            if kind == "direct_url":
+                return fetch_direct_urls(clean_ids[:12], literature_dir=literature_dir)
             raise ValueError(f"Unsupported fetch kind: {kind!r}")
 
         try:
@@ -676,6 +684,310 @@ def clone_github_repositories(
             items.append({"repo": str(raw_spec).strip(), "status": "error", "error": str(error)})
 
     return {"kind": "github_clone", "repos_dir": str(out_root), "items": items}
+
+
+_SKIPPED_HTML_TAGS: frozenset[str] = frozenset(
+    {"script", "style", "noscript", "svg", "nav", "footer", "iframe"}
+)
+_BLOCK_HTML_TAGS: frozenset[str] = frozenset(
+    {
+        "article",
+        "blockquote",
+        "br",
+        "div",
+        "h1",
+        "h2",
+        "h3",
+        "h4",
+        "h5",
+        "h6",
+        "header",
+        "hr",
+        "li",
+        "main",
+        "p",
+        "pre",
+        "section",
+        "tr",
+    }
+)
+_DIRECT_URL_SUFFIXES: frozenset[str] = frozenset(
+    {
+        ".c",
+        ".cc",
+        ".cpp",
+        ".cu",
+        ".diff",
+        ".go",
+        ".h",
+        ".hpp",
+        ".html",
+        ".j2",
+        ".json",
+        ".md",
+        ".patch",
+        ".pdf",
+        ".py",
+        ".rs",
+        ".rst",
+        ".sh",
+        ".sql",
+        ".tex",
+        ".toml",
+        ".ts",
+        ".tsx",
+        ".txt",
+        ".xml",
+        ".yaml",
+        ".yml",
+    }
+)
+
+
+class _ReadableHtmlExtractor(html.parser.HTMLParser):
+    """Extract readable headings, paragraphs, list items, and `<pre>` code blocks from HTML docs."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self._skip_depth = 0
+        self._pre_depth = 0
+        self._chunks: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        _ = attrs
+        lower = tag.lower()
+        if lower in _SKIPPED_HTML_TAGS:
+            self._skip_depth += 1
+            return
+        if self._skip_depth:
+            return
+        if lower == "pre":
+            self._pre_depth += 1
+            self._chunks.append("\n```\n")
+        elif lower in {"h1", "h2", "h3", "h4", "h5", "h6"}:
+            level = int(lower[1])
+            self._chunks.append(f"\n\n{'#' * level} ")
+        elif lower == "li":
+            self._chunks.append("\n- ")
+        elif lower in _BLOCK_HTML_TAGS:
+            self._chunks.append("\n")
+
+    def handle_endtag(self, tag: str) -> None:
+        lower = tag.lower()
+        if lower in _SKIPPED_HTML_TAGS:
+            self._skip_depth = max(0, self._skip_depth - 1)
+            return
+        if self._skip_depth:
+            return
+        if lower == "pre" and self._pre_depth > 0:
+            self._pre_depth -= 1
+            self._chunks.append("\n```\n")
+        elif lower in _BLOCK_HTML_TAGS:
+            self._chunks.append("\n")
+
+    def handle_data(self, data: str) -> None:
+        if self._skip_depth or not data:
+            return
+        if self._pre_depth > 0:
+            self._chunks.append(data)
+        else:
+            collapsed = re.sub(r"[ \t\r\f\v]+", " ", data)
+            if collapsed.strip():
+                self._chunks.append(collapsed)
+
+    def get_text(self) -> str:
+        raw = "".join(self._chunks)
+        cleaned = re.sub(r"\n{3,}", "\n\n", raw)
+        return cleaned.strip() + "\n"
+
+
+def _normalize_and_validate_direct_url(raw_url: str) -> tuple[str, str, str]:
+    """Validate an external HTTP(S) URL, normalize GitHub blob links to raw source, and build a cache slug."""
+    cleaned = raw_url.strip()
+    if not cleaned:
+        raise ValueError("Direct URL must be non-empty.")
+    parsed = urllib.parse.urlsplit(cleaned)
+    if parsed.scheme not in ("https", "http") or not parsed.hostname:
+        raise ValueError(f"Direct URL must use http:// or https:// with a valid host: {raw_url!r}")
+    host = parsed.hostname.strip().lower()
+    if host in {"localhost", "0.0.0.0"} or host.endswith((".localhost", ".local")):
+        raise ValueError(f"Refusing loopback or local host in direct_url: {host!r}")
+    try:
+        ip_obj = ipaddress.ip_address(host)
+    except ValueError:
+        ip_obj = None
+    if ip_obj is not None and (
+        ip_obj.is_loopback
+        or ip_obj.is_private
+        or ip_obj.is_link_local
+        or ip_obj.is_reserved
+        or ip_obj.is_multicast
+    ):
+        raise ValueError(f"Refusing non-public IP address in direct_url: {host!r}")
+    try:
+        addr_infos = socket.getaddrinfo(host, None)
+    except OSError:
+        addr_infos = []
+    for family, _, _, _, sockaddr in addr_infos:
+        if family in (socket.AF_INET, socket.AF_INET6) and sockaddr:
+            addr_str = str(sockaddr[0]).split("%", 1)[0]
+            try:
+                resolved_ip = ipaddress.ip_address(addr_str)
+            except ValueError:
+                resolved_ip = None
+            if resolved_ip is not None and (
+                resolved_ip.is_loopback
+                or resolved_ip.is_private
+                or resolved_ip.is_link_local
+                or resolved_ip.is_reserved
+            ):
+                raise ValueError(
+                    f"Refusing direct_url resolving to non-public address {addr_str!r}."
+                )
+
+    fetch_url = cleaned
+    if host == "github.com":
+        parts = [part for part in parsed.path.strip("/").split("/") if part]
+        if len(parts) >= 5 and parts[2] == "blob":
+            owner, repo = parts[0], parts[1]
+            ref_and_path = "/".join(parts[3:])
+            fetch_url = f"https://raw.githubusercontent.com/{owner}/{repo}/{ref_and_path}"
+
+    effective_parsed = urllib.parse.urlsplit(fetch_url)
+    raw_tail = Path(urllib.parse.unquote(effective_parsed.path)).name or "index"
+    raw_suffix = Path(raw_tail).suffix.lower()
+    ext = raw_suffix if raw_suffix in _DIRECT_URL_SUFFIXES else ""
+    safe_host = SAFE_SLUG_RE.sub("_", host).strip("._-")[:36] or "site"
+    stem_source = Path(raw_tail).stem if ext else raw_tail
+    safe_stem = SAFE_SLUG_RE.sub("_", stem_source).strip("._-")[:44] or "doc"
+    digest = hashlib.sha256(fetch_url.encode("utf-8")).hexdigest()[:10]
+    slug = f"url__{safe_host}__{safe_stem}__{digest}"
+    return fetch_url, slug, ext
+
+
+def fetch_direct_urls(
+    urls: Sequence[str],
+    *,
+    literature_dir: Path,
+    max_total_seconds: float = 180.0,
+) -> dict[str, object]:
+    """Fetch official framework tutorials, architecture guides, and reference source files into `cache/literature/`."""
+    out_root = literature_dir.expanduser().resolve()
+    out_root.mkdir(mode=0o755, parents=True, exist_ok=True)
+    deadline = time.monotonic() + max(15.0, float(max_total_seconds))
+    items: list[dict[str, object]] = []
+
+    for raw_url in urls:
+        if time.monotonic() >= deadline:
+            items.append(
+                {
+                    "url": str(raw_url).strip(),
+                    "status": "skipped_timeout",
+                    "error": "Batch fetch time budget reached.",
+                }
+            )
+            continue
+        try:
+            fetch_url, slug, ext = _normalize_and_validate_direct_url(raw_url)
+            final_dir = (out_root / slug).resolve()
+            if not final_dir.is_relative_to(out_root):
+                raise ValueError(f"Refusing path outside literature cache: {final_dir}")
+            if final_dir.is_dir():
+                existing = sorted(p.name for p in final_dir.iterdir() if p.is_file())
+                if existing:
+                    primary = "content.md" if "content.md" in existing else existing[0]
+                    items.append(
+                        {
+                            "url": str(raw_url).strip(),
+                            "resolved_url": fetch_url,
+                            "status": "cached",
+                            "directory": str(final_dir),
+                            "primary_file": str(final_dir / primary),
+                            "files": existing,
+                        }
+                    )
+                    continue
+
+            remaining_timeout = max(8, min(45, int(deadline - time.monotonic())))
+            blob = http_get_bytes(fetch_url, timeout=remaining_timeout)
+            if not blob:
+                raise ValueError(f"Empty response payload from {fetch_url!r}.")
+            if len(blob) > MAX_ARCHIVE_MEMBER_BYTES:
+                blob = blob[:MAX_ARCHIVE_MEMBER_BYTES]
+
+            head_lower = blob[:512].lstrip().lower()
+            is_pdf = blob.startswith(b"%PDF")
+            is_html = not is_pdf and (
+                ext == ".html"
+                or head_lower.startswith((b"<!doctype html", b"<html", b"<!--"))
+                or b"<body" in blob[:4096].lower()
+                or b"<article" in blob[:4096].lower()
+            )
+            chosen_ext = ".pdf" if is_pdf else (".html" if is_html else (ext or ".txt"))
+            raw_filename = f"source{chosen_ext}"
+
+            tmp_dir = out_root / f".{slug}.tmp-{os.getpid()}-{time.time_ns()}"
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+            tmp_dir.mkdir(mode=0o755, parents=True, exist_ok=True)
+            written_files: list[str] = []
+            try:
+                (tmp_dir / raw_filename).write_bytes(blob)
+                written_files.append(raw_filename)
+                if is_html:
+                    parser = _ReadableHtmlExtractor()
+                    parser.feed(blob.decode("utf-8", errors="replace"))
+                    extracted_text = parser.get_text()
+                    if extracted_text.strip():
+                        header = (
+                            f"# Cached Official Reference\n"
+                            f"- Source URL: {fetch_url}\n"
+                            f"- Fetched At (UTC): {datetime.now(UTC).isoformat()}\n\n"
+                        )
+                        (tmp_dir / "content.md").write_text(
+                            header + extracted_text,
+                            encoding="utf-8",
+                        )
+                        written_files.append("content.md")
+                metadata = {
+                    "requested_url": str(raw_url).strip(),
+                    "resolved_url": fetch_url,
+                    "bytes": len(blob),
+                    "fetched_at_utc": datetime.now(UTC).isoformat(),
+                    "files": sorted(written_files),
+                }
+                (tmp_dir / "meta.json").write_text(
+                    json.dumps(metadata, indent=2, ensure_ascii=False) + "\n",
+                    encoding="utf-8",
+                )
+                written_files.append("meta.json")
+                replace_path(tmp_dir, final_dir)
+            except BaseException:
+                shutil.rmtree(tmp_dir, ignore_errors=True)
+                raise
+
+            sorted_files = sorted(written_files)
+            primary = "content.md" if "content.md" in sorted_files else raw_filename
+            items.append(
+                {
+                    "url": str(raw_url).strip(),
+                    "resolved_url": fetch_url,
+                    "status": "fetched",
+                    "directory": str(final_dir),
+                    "primary_file": str(final_dir / primary),
+                    "files": sorted_files,
+                    "bytes": len(blob),
+                }
+            )
+        except (*FETCH_EXCEPTIONS, subprocess.SubprocessError) as error:
+            items.append(
+                {
+                    "url": str(raw_url).strip(),
+                    "status": "error",
+                    "error": str(error),
+                }
+            )
+
+    return {"kind": "direct_url", "literature_dir": str(out_root), "items": items}
 
 
 def http_get_bytes(

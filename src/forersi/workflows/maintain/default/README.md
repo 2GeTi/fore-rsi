@@ -25,7 +25,7 @@ Depending on the task goal, `forersi-maintain` supports isolated worktree evolut
 
 - Inputs: Maintenance or review goal (`--task` or Coordinator chat), target repository root, optional `--reference` sessions (`shared/upstream_graduation.md`, decision ledgers, raw transcripts), and an explicit `allow_remote_pr_actions` flag (defaults to `false`).
 - Candidate worktrees and slice plans: Isolated Git worktrees under `workspaces/<id>-<slug>/` tracked in `explorations/lineage.sqlite3`, paired with cycle design plans and slice checklists under `runtime/workflow/`.
-- Blind review and verification outputs: Two-pass `Checker` audit reports saved under `watchdog/`, clean-boundary relay briefings across slices when context usage grows, and `report.md`.
+- Blind review and verification outputs: Two-pass `Checker` audit reports saved under `watchdog/`, pre-closeout deliverable verification by the resident Coordinator before `TaskStop`, clean-boundary relay briefings across slices when context usage grows, and `report.md`.
 
 ## Operating boundaries
 

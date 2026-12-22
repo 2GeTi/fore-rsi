@@ -36,4 +36,4 @@ Run `forersi check` before a multi-hour run to verify both `rsi-default` and its
 ## Operating boundaries
 
 - Live hot-switch scope: Writing a candidate directory to `<inner>/runtime/.workflow-switch` swaps delegated `TaskDefaultWorkflow` policy hooks, `prompts/`, `knowledge_base/`, and team quotas while keeping active experiments and SQLite stores intact. Changing `agent_roles`, `run_workflow`, or custom subflow loops requires `forersi stop` followed by `forersi resume --workflow <dir>` or a fresh inner session.
-- Isolation guarantees: Outer supervision treats `--reference` sessions as read-only and never edits active inner candidate checkouts or `shared/` scripts directly, keeping every promoted workflow reproducible via standalone `forersi --workflow <dir>`.
+- Isolation and single-source budget guarantees: Outer supervision treats `--reference` sessions as strictly read-only, pre-stages managed inner runs with a relocatable `runtime/parent_outer_session.json` pointer so outer and inner spend share one real-time budget ledger owned by the outer task revision, and audits final deliverables through the resident Coordinator before closing out the session.

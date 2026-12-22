@@ -147,6 +147,7 @@ class ExplorerPoolDriver:
 
             should_sleep = (
                 not can_proceed
+                or (self.workflow.has_pending_closeout_request() and slot.active_item_id is None)
                 or (
                     slot.active_item_id is None
                     and slot.slot_index >= desired
@@ -1017,22 +1018,86 @@ class ExplorerPoolDriver:
                 self.workflow.checkpoint.baseline_settled = True
 
             promoted_item = self.workflow.exploration_pool.get(eid)
-            await self.workflow.promotion_hooks.schedule_or_await(
-                promoted_item,
-                prior_status=prior_status,
-                wait=(check.stop_confirmation is not None or is_finish),
+            is_closeout_candidate = bool(
+                check.stop_confirmation is not None or (is_finish and not is_base)
+            )
+            use_resident_closeout = bool(
+                is_closeout_candidate
+                and self.workflow.is_resident_coordinator_enabled()
+                and self.workflow.coordinator is not None
             )
 
-            if check.stop_confirmation is not None:
-                rev = self.workflow.task.current_task
-                self.workflow.task.record_stop(
-                    TaskStop(
-                        cause="condition",
-                        reason=check.stop_confirmation.stop_condition,
-                        revision_number=rev.revision_number if rev is not None else 1,
-                        evidence=check.stop_confirmation.reason,
-                    )
+            if use_resident_closeout:
+                stop_cond_txt = (
+                    check.stop_confirmation.stop_condition
+                    if check.stop_confirmation is not None
+                    else None
                 )
+                stop_ev_txt = (
+                    check.stop_confirmation.reason
+                    if check.stop_confirmation is not None
+                    else verdict.reason
+                )
+                self.workflow.checkpoint.pending_closeout_candidate_id = eid
+                self.workflow.checkpoint.pending_closeout_hook_due = True
+                self.workflow.checkpoint.pending_stop_condition = stop_cond_txt
+                self.workflow.checkpoint.pending_stop_evidence = stop_ev_txt
+                self.workflow.checkpoint.pending_closeout_is_finish = bool(is_finish)
+                self.workflow.save_checkpoint()
+                cond_clause = (
+                    f"confirmed stop_condition `{stop_cond_txt}`"
+                    if stop_cond_txt
+                    else "proposed `action='finish'` open-ended closeout"
+                )
+                self.workflow.emit_coordinator_event(
+                    kind="closeout_request",
+                    source="blind-checker",
+                    candidate_id=eid,
+                    coalesce_key="active_closeout",
+                    summary=(
+                        f"Blind Checker approved candidate `#{eid}` (`{item.name}`) and {cond_clause}: "
+                        f"{stop_ev_txt}"
+                    ),
+                )
+            else:
+                await self.workflow.promotion_hooks.schedule_or_await(
+                    promoted_item,
+                    prior_status=prior_status,
+                    wait=is_closeout_candidate,
+                )
+                if is_closeout_candidate:
+                    rev = self.workflow.task.current_task
+                    if check.stop_confirmation is not None:
+                        self.workflow.task.record_stop(
+                            TaskStop(
+                                cause="condition",
+                                reason=check.stop_confirmation.stop_condition,
+                                revision_number=rev.revision_number if rev is not None else 1,
+                                evidence=check.stop_confirmation.reason,
+                            )
+                        )
+                    else:
+                        self.workflow.task.record_stop(
+                            TaskStop(
+                                cause="condition",
+                                reason="Verified final candidate deliverable",
+                                revision_number=rev.revision_number if rev is not None else 1,
+                                evidence=verdict.reason,
+                            )
+                        )
+                elif self.workflow.is_resident_coordinator_enabled():
+                    milestone_kind = (
+                        f"Baseline `#0` (`{item.name}`) settled as `mature`"
+                        if is_base
+                        else f"Candidate `#{eid}` (`{item.name}`) promoted to `mature` (adopted: {list(verdict.adopted_conditions)})"
+                    )
+                    self.workflow.emit_coordinator_event(
+                        kind="checkpoint_review",
+                        source="blind-checker",
+                        candidate_id=eid,
+                        coalesce_key="stage_checkpoint",
+                        summary=f"{milestone_kind}: {verdict.reason}",
+                    )
 
             slot.active_item_id = None
             slot.pending_conclusion = None

@@ -79,6 +79,7 @@ from forersi.workflow_runtimes.watchdog_reports import WatchdogReports
 from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 from forersi.workflow_runtimes.workgroup import Workgroup
 from forersi.workflow_runtimes.working_register import should_replenish_full_principles
+from forersi.workflow_runtimes.workspace_change_ledger import compute_session_tree_review_digest
 from forersi.workflows.principles import resolve_principle_paths
 
 if TYPE_CHECKING:
@@ -518,12 +519,53 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
             ),
             *(str(p) for p in resolve_principle_paths(("oversight", "eval", "code_style"))),
         ]
+        header_lead_ws: Path | None = None
+        db_file = target_dir / EXPLORATIONS_DIR_NAME / EXPLORATION_DB_FILENAME
+        if db_file.is_file():
+            with suppress(OSError, sqlite3.Error, ValueError):
+                target_items = ExplorationPool(target_dir, read_only=True).list()
+                lead_candidate = next(
+                    (
+                        it
+                        for it in reversed(target_items)
+                        if it.exploration_id != BASELINE_ID
+                        and it.status
+                        in ("mature", "exploring", "queued_for_experiment", "experimenting")
+                        and it.code_workspace_path
+                        and Path(it.code_workspace_path).is_dir()
+                    ),
+                    next((it for it in target_items if it.exploration_id == BASELINE_ID), None),
+                )
+                if lead_candidate is not None and lead_candidate.code_workspace_path:
+                    header_lead_ws = Path(lead_candidate.code_workspace_path)
+        current_tree_digest, current_file_digests = await asyncio.to_thread(
+            compute_session_tree_review_digest,
+            target_dir,
+            workspace_path=header_lead_ws,
+        )
+        prior_file_digests = workflow.checkpoint.last_reviewed_file_digests
+        changed_since_last_review = sorted(
+            key
+            for key, digest in current_file_digests.items()
+            if prior_file_digests.get(key) != digest
+        )
+        deleted_since_last_review = sorted(
+            f"{key} (removed)" for key in prior_file_digests if key not in current_file_digests
+        )
+        all_changed_since = [*changed_since_last_review, *deleted_since_last_review]
+        review_tree_delta = {
+            "tree_digest": current_tree_digest,
+            "prior_tree_digest": workflow.checkpoint.last_reviewed_tree_digest,
+            "changed_files": all_changed_since,
+            "unchanged_count": max(0, len(current_file_digests) - len(changed_since_last_review)),
+        }
         header = build_zero_prose_telemetry_header(
             target_dir,
             pulses=pulses,
             wake_reasons=wake_reasons,
             prior_expectation=prior_expectation,
             principle_reanchor_paths=reanchor_paths,
+            review_tree_delta=review_tree_delta,
         )
         inner_telemetry_header = ""
         if inner_target_dir is not None:
@@ -636,6 +678,8 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
             workflow.checkpoint.last_checkin_metrics = metrics_now
             workflow.checkpoint.initial_checkin_done = True
             workflow.checkpoint.prior_due_reason = ", ".join(wake_reasons)
+            workflow.checkpoint.last_reviewed_tree_digest = current_tree_digest
+            workflow.checkpoint.last_reviewed_file_digests = current_file_digests
 
         workflow.save_checkpoint()
 
