@@ -160,7 +160,7 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
         if self.lead_subflow_concluded or self.task.should_stop or self.stop_requested.is_set():
             await self.stop_managed_inner_sessions()
         if not self.storage_abandoned and not self.exploration_pool.is_empty():
-            self.write_upstream_graduation_handoff()
+            await asyncio.to_thread(self.write_upstream_graduation_handoff)
 
     @classmethod
     def finalize_paused_session_stop(cls, session_directory: Path, reason: str) -> None:
@@ -759,7 +759,12 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
         if canonical not in existing:
             existing.append(canonical)
 
-    def record_upstream_host_gaps(self, gaps: Sequence[Mapping[str, str]]) -> None:
+    def record_upstream_host_gaps(
+        self,
+        gaps: Sequence[Mapping[str, str]],
+        *,
+        flush_handoff: bool = True,
+    ) -> None:
         """Persist verified host read-only layer `file:line` gaps and update `upstream_graduation.md`."""
         existing = {
             str(e.get("host_file_line") or "").strip() for e in self.checkpoint.upstream_host_gaps
@@ -777,7 +782,8 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
                 )
                 existing.add(loc)
         self.save_checkpoint()
-        self.write_upstream_graduation_handoff()
+        if flush_handoff:
+            self.write_upstream_graduation_handoff()
 
     def write_upstream_graduation_handoff(self) -> Path:
         """Publish `<session>/shared/upstream_graduation.md` for Infrastructure-layer graduation."""

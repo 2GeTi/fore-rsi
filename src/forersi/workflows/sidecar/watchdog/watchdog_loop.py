@@ -745,7 +745,9 @@ async def wait_for_watchdog_anomaly(
         pulse_monitor.seed_baseline(inner_key, initial_inner_pulses)
         seeded_inner_keys.add(inner_key)
     target_reset_origins = (
-        resolve_target_reset_origin_steps(workflow, target_dir) if parent is None else frozenset()
+        await asyncio.to_thread(resolve_target_reset_origin_steps, workflow, target_dir)
+        if parent is None
+        else frozenset()
     )
 
     while (
@@ -998,9 +1000,7 @@ async def wait_for_watchdog_anomaly(
                         )
                     inner_zero_hw = count_trailing_zero_hardware_retirements(inner_items)
                     inner_zero_hw_threshold = (
-                        max(2, inner_slots) * 2
-                        if inner_has_own_watchdog
-                        else max(2, inner_slots)
+                        max(2, inner_slots) * 2 if inner_has_own_watchdog else max(2, inner_slots)
                     )
                     if inner_zero_hw < inner_zero_hw_threshold:
                         workflow.checkpoint.seen_inner_zero_hardware_retire_watermark = 0
@@ -1403,7 +1403,9 @@ def resolve_steerable_target_members(
                 if getattr(slot, "active_item_id", None) is None:
                     continue
                 slot_idx = int(getattr(slot, "slot_index", 0))
-                short_name = str(getattr(slot, "saved_agent_name", None) or f"explorer-{slot_idx + 1}")
+                short_name = str(
+                    getattr(slot, "saved_agent_name", None) or f"explorer-{slot_idx + 1}"
+                )
                 full_name = f"explorers/{short_name}"
                 if full_name not in canonical_names:
                     canonical_names.append(full_name)

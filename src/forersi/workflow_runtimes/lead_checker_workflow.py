@@ -14,6 +14,7 @@ class so concrete workflows only implement their domain tools, prompts, and subf
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 from abc import abstractmethod
 from collections.abc import Awaitable, Callable, Mapping, Sequence
@@ -44,6 +45,7 @@ from forersi.workflow_runtimes.exploration_pool import (
 )
 from forersi.workflow_runtimes.run_state import WorkflowState
 from forersi.workflow_runtimes.session_location import rebase_session_internal_path
+from forersi.workflow_runtimes.step_tools import StepModelValidator
 from forersi.workflow_runtimes.task import Task, TaskRevision, TaskStop, TaskSubmission
 from forersi.workflow_runtimes.task_pool_workflow import (
     BaseCoordinatorAgent,
@@ -1392,9 +1394,9 @@ class ResumableCycleSession:
         context: Mapping[str, object],
         step: str,
         retry_prompt: str,
-        validate: Callable[[ModelT], ModelT] | None = None,
+        validate: StepModelValidator[ModelT] | None = None,
         on_restored: Callable[[ModelT], ModelT | None] | None = None,
-        prompt_tail_builder: Callable[[str], str] | None = None,
+        prompt_tail_builder: Callable[[str], str | Awaitable[str]] | None = None,
     ) -> ModelT:
         """Restore `cache_key` from `saved_cycle` if valid, or execute `agent.ask` and checkpoint it."""
         if cache_key is not None:
@@ -1422,7 +1424,8 @@ class ResumableCycleSession:
         rendered_step = self.workflow.render_role_prompt(template, dict(context))
         prompt = self.prefix_user_header_once(rendered_step)
         if prompt_tail_builder is not None:
-            prompt = prompt_tail_builder(prompt)
+            tail_result = prompt_tail_builder(prompt)
+            prompt = await tail_result if inspect.isawaitable(tail_result) else tail_result
         result = await self.agent.ask(
             prompt,
             model_cls,

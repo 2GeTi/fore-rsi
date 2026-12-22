@@ -227,6 +227,7 @@ def write_active_workflow_state(
     previous_dir: Path | None = None,
     error: str | None = None,
     switched_at_elapsed_seconds: float = 0.0,
+    snapshot_portable: bool = True,
 ) -> None:
     """Atomically write `<session>/runtime/active_workflow.json` and snapshot active overlay files."""
     state_path = WorkflowRunner.runtime_directory(session_directory) / ACTIVE_WORKFLOW_STATE_NAME
@@ -242,7 +243,8 @@ def write_active_workflow_state(
     }
     with suppress(OSError):
         write_private_text(state_path, json.dumps(payload, indent=2) + "\n")
-        snapshot_active_workflow_overlay(session_directory)
+        if snapshot_portable:
+            snapshot_active_workflow_overlay(session_directory)
 
 
 def find_hot_switch_incompatible_overrides(workflow_class: type[BaseWorkflow]) -> list[str]:

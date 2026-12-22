@@ -259,6 +259,7 @@ class PendingConclusionSubmission:
     publish: bool
     knowledge_note: Any = None
     working_mode_reflection: str = ""
+    reusable_contributions: tuple[str, ...] | None = None
 
 
 @dataclass(slots=True)
@@ -347,7 +348,11 @@ def compute_desired_active_explorers(
         return min(cap, max(1, in_flight_bound_slots + study_extra))
 
     default_parallel = min(cap, max(2, unit_cap))
-    ai_tracks = suggested_orthogonal_tracks if suggested_orthogonal_tracks > 0 else default_parallel
+    ai_tracks = (
+        max(default_parallel, suggested_orthogonal_tracks)
+        if suggested_orthogonal_tracks > 0
+        else default_parallel
+    )
     demand = max(
         1,
         ai_tracks + study_extra,

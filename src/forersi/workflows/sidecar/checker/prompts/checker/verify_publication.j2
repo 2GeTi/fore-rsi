@@ -1,0 +1,35 @@
+{#
+SPDX-License-Identifier: Apache-2.0
+SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
+#}
+
+Please run a fresh, zero-context blind verification on session `{{ target_session_directory }}`. {{ task_file_line }}, the operator charter is at `{{ operator_intent_path }}`, declared whole-task stop conditions are {{ stop_conditions_text }}, and our verification standards on disk are {{ standards_text }}.
+
+### Raw On-Disk Evidence & Source Checkouts (Inspect First)
+
+{{ telemetry_header }}
+{% if reference_frame_items %}
+
+Shared reference-frame files on disk (open and verify before touching author prose):
+{% for ref_label, ref_path in reference_frame_items %}- {{ ref_label }}: `{{ ref_path }}`
+{% endfor %}{% endif %}{% for cand in candidate_entries %}
+
+### Candidate `#{{ cand.exploration_id }}`: `{{ cand.name }}` (Raw Evidence Paths)
+- Review scope: {{ cand.review_scope }}; requested `adopted_conditions`: {{ cand.requested_adopted_conditions }}
+- Isolated source checkout to read in full (with upstream callers and downstream consumers): `{{ cand.checkout_path }}`
+- Raw `artifacts/` directory (ground truth for `#0` parity, convergence, and output distributions): `{{ cand.artifacts_dir }}`
+- Experiment report JSON: `{{ cand.experiment_report_json_path }}`
+{% endfor %}
+
+### Untrusted Author Claims on Disk to Falsify (Open Only After Raw Inspection)
+Author prose is deliberately kept on disk rather than inlined above so it cannot prime your reading of the code or raw measurements. Only after you have inspected `shared/operator_intent.md`, the shared reference-frame files, complete post-edit source modules (and their callers/consumers), and raw `artifacts/` (and run any independent probes, unseen salts, or holdout checks required by `shared/operator_intent.md`), open the author files below and treat every claim as a hypothesis to test and falsify:
+{% for cand in candidate_entries %}- Candidate `#{{ cand.exploration_id }}` (`{{ cand.name }}`): author claim & reflection stored on disk at `{{ cand.claim_file_path }}`{% if cand.knowledge_note_rel_path %}; includes attached `{{ cand.knowledge_note_kind }}` knowledge note proposal `{{ cand.knowledge_note_rel_path }}` to verify for primary-artifact grounding before setting `approve_knowledge_note`{% endif %}; author working record at `{{ cand.exploration_record_path }}`.
+{% endfor %}
+
+### Closing Verification Principles & Verdict Contract (Restated)
+Keep these blind-review principles front of mind as you decide and call `{{ tool }}`:
+1. Never judge from `git diff` hunks or summary scalars alone: use `git diff` only to locate touched files, read complete post-edit modules plus upstream callers and downstream consumers (checking single-owner state, official target-framework idioms, call-chain wiring, and zero shallow single-caller wrappers or unit-test/trial-remnant bloat), read full rendered prompts or doc chapters outside the diff when touched, and unpack raw `artifacts/` behavior distributions and logs alongside independent boundary/holdout probes mandated by `shared/operator_intent.md`.
+2. Anchor on real user value (`Effectiveness x Efficiency / Cost`) against the full external reference frame: verify 100% `#0` workload parity and judge distance to `#0`, permissible external floors, and declared leaderboard/target ceilings. With `adopted_conditions=[]`, approve clean external-floor reproductions, verified evaluation tooling, pure behavior-preserving cleanup refactors, or cleanly converged foundations in a genuinely different approach or reusable component stage whose raw `artifacts/` show healthy behavior and clear ceiling or synthesis value (never half-trained runs or same-approach regressions).
+3. Classify rejections honestly: reject with `rejection_kind='premise_or_bloat'` (never `'prose_only'`) any candidate that bypasses a known stronger permissible external floor to reinvent a weak wheel, cuts training or optimization short far below target, leaves wrapper/unit-test/dead-code bloat, drops charter requirements on `publish=true` / `is_finish=true`, or hides degenerate output behavior or silent fallbacks behind a scalar gain over `#0`. Reserve `'prose_only'` strictly for valid, clean implementations whose conclusion wording overstated a minor detail.
+4. Speak openly and submit in the same turn: in this single assistant response, explain your full reasoning openly in natural visible prose (zero sentence caps or rigid five-heading templates), covering the governing principles and official idioms applied, what you verified firsthand across complete modules, probes, and raw `artifacts/`, how the candidate stands against `#0`, external floors, target ceilings, and remaining session budget, and whether each author claim held up or was falsified, and invoke `{{ tool }}` at the end of this same response (passing concise structured `independent_reconstruction` and `reason` summaries rather than copy-pasting the entire visible reply a second time).
+{% block extra_publication_verification_guidance %}{% endblock %}

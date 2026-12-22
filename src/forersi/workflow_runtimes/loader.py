@@ -26,7 +26,7 @@ import shutil
 import sys
 import types
 import weakref
-from collections.abc import Collection, Mapping
+from collections.abc import Collection
 from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -117,25 +117,33 @@ class ParsedWorkflowClassNode:
     has_agent_roles: bool | None
 
 
-@functools.cache
-def discover_builtin_workflows() -> Mapping[str, BuiltinWorkflowDeclaration]:
+def discover_builtin_workflows(
+    root: Path | None = None,
+) -> dict[str, BuiltinWorkflowDeclaration]:
     """Discover all built-in workflows by AST-scanning self-declared `workflow_name` attributes.
 
-    Scans `src/forersi/workflows/**/workflow.py` without importing runtime packages so CLI/TUI
-    startup stays under a millisecond while keeping each workflow class as the single owner of its
-    name, standby capability, and package directory.
+    Caches the AST scan per resolved `root` (defaulting to `BUILTIN_WORKFLOWS_ROOT`) and returns a
+    fresh `dict` copy so callers never re-scan `workflows/**/workflow.py` or mutate cached entries.
     """
-    if not BUILTIN_WORKFLOWS_ROOT.is_dir():
-        return {}
+    resolved_root = root.expanduser().resolve() if root is not None else BUILTIN_WORKFLOWS_ROOT
+    return dict(_scan_builtin_workflows_cached(resolved_root))
+
+
+@functools.cache
+def _scan_builtin_workflows_cached(
+    resolved_root: Path,
+) -> tuple[tuple[str, BuiltinWorkflowDeclaration], ...]:
+    """AST-scan `resolved_root/**/workflow.py` once per process and cache immutable pairs."""
+    if not resolved_root.is_dir():
+        return ()
 
     parsed_by_class: dict[str, ParsedWorkflowClassNode] = {}
     ordered_nodes: list[ParsedWorkflowClassNode] = []
-    src_root = BUILTIN_WORKFLOWS_ROOT.parents[1]
+    src_root = resolved_root.parents[1] if len(resolved_root.parents) >= 2 else resolved_root.parent
 
-    for wf_file in sorted(BUILTIN_WORKFLOWS_ROOT.rglob("workflow.py")):
+    for wf_file in sorted(resolved_root.rglob("workflow.py")):
         if wf_file.is_symlink() or any(
-            part in SKIPPED_WORKFLOW_COPY_NAMES
-            for part in wf_file.relative_to(BUILTIN_WORKFLOWS_ROOT).parts
+            part in SKIPPED_WORKFLOW_COPY_NAMES for part in wf_file.relative_to(resolved_root).parts
         ):
             continue
         rel_parts = wf_file.relative_to(src_root).with_suffix("").parts
@@ -208,7 +216,7 @@ def discover_builtin_workflows() -> Mapping[str, BuiltinWorkflowDeclaration]:
             supports_standby=resolve_standby(cls_node),
             requires_agent_runtime=resolve_requires_runtime(cls_node),
         )
-    return discovered
+    return tuple(discovered.items())
 
 
 def scan_workflow_file_name(workflow_file: Path) -> str | None:

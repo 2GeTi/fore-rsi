@@ -165,6 +165,16 @@ class ExplorationSubmission(BaseModel):
             "this node's mechanism."
         ),
     )
+    reusable_contributions: list[SingleLineText] = Field(
+        default_factory=list,
+        description=(
+            "Optional concise list of reusable assets left behind by this node (for any node, "
+            "whether dedicated infrastructure or not, and whether promoted or retired), such as "
+            "C/C++/CUDA/Rust rewrites, alternative algorithmic or mathematical formulations, "
+            "decoupled modules, data/feature/placement pipelines, shared/ probes or evaluation "
+            "scripts, or verified sub-stage findings with their paths."
+        ),
+    )
 
     @field_validator("mechanism_family")
     @classmethod
@@ -475,6 +485,11 @@ def progress_markdown(item: ExplorationItem) -> str:
         timing_details.append(f"actual: {format_seconds(exp_secs)}")
     timing_line = f"- Experiment duration: {', '.join(timing_details)}\n" if timing_details else ""
     summary = f"- Experiment: {item.experiment_summary}\n" if item.experiment_summary else ""
+    reusable_line = (
+        f"- Reusable contributions: {'; '.join(item.reusable_contributions)}\n"
+        if item.reusable_contributions
+        else ""
+    )
     reused = f"- Reused from: `{item.reused_from}`\n" if item.reused_from else ""
     wf_line = f"- Workflow: `{item.workflow_source}`\n" if item.workflow_source else ""
     role_bits: list[str] = []
@@ -495,7 +510,7 @@ def progress_markdown(item: ExplorationItem) -> str:
         f"# Exploration {item.exploration_id}: {item.name}\n\n{item.description}\n\n"
         f"- Status: `{status}`\n{reused}{wf_line}{owners_line}"
         f"- Parents: {parents}{provisioned_note}\n- Recorded checkout: {checkout}\n"
-        f"{fp_line}{node_duration_line}{timing_line}{summary}\n"
+        f"{fp_line}{node_duration_line}{timing_line}{summary}{reusable_line}\n"
         f"[Detailed exploration record]({EXPLORATION_RECORD_FILENAME})\n"
     )
     sections = [header]
@@ -514,7 +529,7 @@ def progress_markdown(item: ExplorationItem) -> str:
         sections.append("\n## Target metrics\n\n")
         for target in item.target_metrics:
             sections.append(
-                f"- **{target.condition} / {target.metric}:** "
+                f"- `{target.condition} / {target.metric}`: "
                 f"({target.unit}; {target.direction} is better)\n"
             )
     if item.measurements:
@@ -522,7 +537,7 @@ def progress_markdown(item: ExplorationItem) -> str:
         for measurement in item.measurements:
             value = "No value" if measurement.value is None else str(measurement.value)
             sections.append(
-                f"- **{measurement.condition} / {measurement.metric}:** {value} "
+                f"- `{measurement.condition} / {measurement.metric}`: {value} "
                 f"({measurement.unit}; {measurement.direction} is better; {measurement.status})\n"
                 f"{indent(f'- Evidence: {measurement.evidence}', '  ')}\n"
             )

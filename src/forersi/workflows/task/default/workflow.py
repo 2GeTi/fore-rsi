@@ -513,7 +513,8 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                     branch_stop_reason=reason,
                 )
         self.workgroups.clear_pending_inboxes()
-        reclaim_retired_workspaces(
+        await asyncio.to_thread(
+            reclaim_retired_workspaces,
             self.exploration_pool,
             self.workspaces_directory,
             shared_cache=self.shared_cache,
@@ -1402,9 +1403,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                     ws_lines = collect_workspace_numstat_lines(Path(item.code_workspace_path))
                     if ws_lines:
                         ws_block = "\n" + "\n".join(ws_lines)
-                patch_note = (
-                    f" | safety_patch=`{archive_patch}`" if archive_patch else ""
-                )
+                patch_note = f" | safety_patch=`{archive_patch}`" if archive_patch else ""
                 facts.append(
                     VerifiedFact(
                         source=str((item_dir / item.exploration_record_path).resolve()),
@@ -1476,7 +1475,10 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                 active_eid = slot.active_item_id
                 with suppress(FileNotFoundError):
                     item = self.exploration_pool.get(active_eid)
-                    base_ws, base_commit = self._resolve_item_patch_base(item)
+                    base_ws, base_commit = await asyncio.to_thread(
+                        self._resolve_item_patch_base,
+                        item,
+                    )
                     if item.code_workspace_path and Path(item.code_workspace_path).is_dir():
                         attempts_dir = (
                             self.exploration_pool.item_directory(active_eid, item.name) / "attempts"
@@ -1504,7 +1506,8 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                         else ExplorerStep.IMPLEMENT_AND_PROBE
                     )
                 )
-                briefing = self._enrich_preserved_node_briefing(
+                briefing = await asyncio.to_thread(
+                    self._enrich_preserved_node_briefing,
                     slot,
                     briefing,
                     archive_patch=archive_patch,
@@ -1551,8 +1554,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                     base_git_commit=base_commit,
                 )
                 was_mid_turn = (
-                    slot.agent.foreground_turn_lock.locked()
-                    or slot.agent.agent_runtime.turn_active
+                    slot.agent.foreground_turn_lock.locked() or slot.agent.agent_runtime.turn_active
                 )
                 kicked = await slot.agent.kick_and_respawn(directive)
                 if kicked and not was_mid_turn and slot.state != ExplorerStep.AWAIT_EXPERIMENT:
@@ -1592,7 +1594,11 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                     base_git_commit=base_commit,
                 )
 
-            if not effective_preserve and slot.active_item_id and slot.active_item_id != BASELINE_ID:
+            if (
+                not effective_preserve
+                and slot.active_item_id
+                and slot.active_item_id != BASELINE_ID
+            ):
                 eid = slot.active_item_id
                 with suppress(FileNotFoundError):
                     item = self.exploration_pool.get(eid)
@@ -1942,10 +1948,11 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                 --> apply_active_overlay_assets() + write active_workflow.json + sync_live_overlay_team()
                 --> [on subsequent hook/template fault]: rollback_overlay() in <1ms to fallback stack
         """
-        overlay = compile_workflow_overlay(self, candidate_dir)
+        overlay = await asyncio.to_thread(compile_workflow_overlay, self, candidate_dir)
         switched_at = round(self.task.elapsed_seconds, 3)
         with suppress(OSError):
-            archive_prior_session_workflow(
+            await asyncio.to_thread(
+                archive_prior_session_workflow,
                 self.session_directory,
                 overlay.package_dir,
                 action="hot_switch",
@@ -1972,7 +1979,8 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         self.active_overlay = overlay
         self.apply_active_overlay_assets()
         if not self.storage_abandoned:
-            write_active_workflow_state(
+            await asyncio.to_thread(
+                write_active_workflow_state,
                 self.session_directory,
                 host_workflow_spec=str(self.config.workflow_name),
                 status="active",
@@ -2002,7 +2010,9 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                     except OVERLAY_COMPILE_ERRORS as error:
                         logger.warning("Rejected live workflow switch to {}: {}", raw_target, error)
                         if not self.storage_abandoned:
-                            write_active_workflow_state(
+                            err_tb = traceback.format_exc()
+                            await asyncio.to_thread(
+                                write_active_workflow_state,
                                 self.session_directory,
                                 host_workflow_spec=str(self.config.workflow_name),
                                 status="rejected",
@@ -2010,7 +2020,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                                 fallback_dir=(
                                     self.active_overlay.package_dir if self.active_overlay else None
                                 ),
-                                error=traceback.format_exc(),
+                                error=err_tb,
                                 switched_at_elapsed_seconds=self.task.elapsed_seconds,
                             )
             await asyncio.sleep(WorkflowConfig.STOP_POLL_INTERVAL_SECONDS)
@@ -2125,8 +2135,9 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                     fallback_dir=fallback_target,
                     error=tb,
                     switched_at_elapsed_seconds=switched_at,
+                    snapshot_portable=False,
                 )
-        self.evict_overlay_if_unused(failed_overlay)
+        evict_dynamic_workflow_package(failed_overlay.workflow_cls, force=True)
 
     def invoke_overlay_hook(
         self,

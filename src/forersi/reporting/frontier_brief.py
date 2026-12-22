@@ -647,15 +647,15 @@ def render_brief_settled_lines(
             leader_badge = f" [{unverified_tag} | record: `{rel_rec}`{code_hint}]"
         else:
             leader_badge = f" [record: `{rel_rec}`{code_hint}]"
-        note = (
-            item.experiment_summary
-            or item.analysis_summary
-            or item.branch_stop_reason
-            or item.description
+        note = _format_settled_node_summary(item)
+        reusable_clause = _format_reusable_clause(
+            item.reusable_contributions,
+            max_chars=profile.settled_note_chars,
+            is_zh=is_zh,
         )
         lines.append(
             f"- `#{eid}` {item.name} (`{item.status}`, {parent_lbl}){leader_badge}: "
-            f"{compact_report_cell(note, max_chars=profile.settled_note_chars)}"
+            f"{compact_report_cell(note, max_chars=profile.settled_note_chars)}{reusable_clause}"
         )
     lines.append("")
     return lines
@@ -672,7 +672,7 @@ def format_mature_node_bullet(
     max_desc_chars: int,
     is_zh: bool,
 ) -> str:
-    """Format one ranked `mature` bullet with badges, metrics, record path, and LOC footprint."""
+    """Format one ranked `mature` bullet with badges, metrics, reusable assets, record path, and LOC footprint."""
     eid = item.exploration_id or ""
     parent_lbl = format_parent_clause(item.parent_exploration_ids, is_zh=is_zh)
     badges: list[str] = []
@@ -692,6 +692,11 @@ def format_mature_node_bullet(
         item.analysis_summary or item.description,
         max_chars=max_desc_chars,
     )
+    reusable_clause = _format_reusable_clause(
+        item.reusable_contributions,
+        max_chars=max_desc_chars,
+        is_zh=is_zh,
+    )
     rel_record = format_relative_record_path(pool, directory, eid, item.name)
     ws_label = format_workspace_or_patch_hint(
         pool,
@@ -701,9 +706,35 @@ def format_mature_node_bullet(
     )
     return (
         f"- `#{eid}` {item.name} ({parent_lbl}){badge_str}: "
-        f"{compact_report_cell(metrics_text, max_chars=max_metrics_chars)}; {brief_desc} "
+        f"{compact_report_cell(metrics_text, max_chars=max_metrics_chars)}; {brief_desc}{reusable_clause} "
         f"[record: `{rel_record}`{ws_label}]"
     )
+
+
+def _format_settled_node_summary(item: ExplorationItem) -> str:
+    """Prioritize causal `analysis_summary` / `branch_stop_reason` while retaining concise experiment context."""
+    causal_note = (item.analysis_summary or item.branch_stop_reason or "").strip()
+    exp_note = (item.experiment_summary or "").strip()
+    if causal_note:
+        if exp_note and exp_note not in causal_note and len(exp_note) <= 96:
+            return f"{causal_note} ({exp_note})"
+        return causal_note
+    return exp_note or item.description
+
+
+def _format_reusable_clause(
+    reusable_contributions: Sequence[str],
+    *,
+    max_chars: int,
+    is_zh: bool,
+) -> str:
+    """Format ` | reusable: ...` / ` | 可复用: ...` when a node recorded reusable assets."""
+    cleaned = [entry.strip() for entry in reusable_contributions if entry and entry.strip()]
+    if not cleaned:
+        return ""
+    prefix = "可复用: " if is_zh else "reusable: "
+    joined = "; ".join(cleaned)
+    return f" | {compact_report_cell(f'{prefix}{joined}', max_chars=max(48, max_chars))}"
 
 
 def format_parent_clause(parent_ids: Sequence[str], *, is_zh: bool) -> str:
@@ -993,12 +1024,7 @@ def render_synthesis_reference_lines(
                     if is_zh
                     else f", actual base #{item.provisioned_from_parent_id}"
                 )
-            note = (
-                item.experiment_summary
-                or item.analysis_summary
-                or item.branch_stop_reason
-                or item.description
-            )
+            note = _format_settled_node_summary(item)
             out.append(
                 f"  - `#{eid}` ({parents}, `{item.status}`{fallback_tag}): {compact_report_cell(note, max_chars=140)}"
             )

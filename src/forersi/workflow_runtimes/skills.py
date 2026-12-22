@@ -139,16 +139,22 @@ def candidate_skill_roots(
 
     raw_candidates.append(("user", user_config_dir() / "skills"))
 
+    builtin_candidates: list[Path] = []
     if (_SOURCE_REPO_ROOT / "pyproject.toml").is_file():
-        raw_candidates.append(("builtin", _SOURCE_REPO_ROOT / "skills"))
+        builtin_candidates.append(_SOURCE_REPO_ROOT / "skills")
     if packaged_dir := _packaged_skills_directory():
-        raw_candidates.append(("builtin", packaged_dir))
+        builtin_candidates.append(packaged_dir)
     data_roots: list[Path] = [Path(sys.prefix), Path(sys.base_prefix)]
     if data_path := sysconfig.get_path("data"):
         data_roots.append(Path(data_path))
     for prefix in data_roots:
-        raw_candidates.append(("builtin", prefix / "share" / "forersi" / "skills"))
-    raw_candidates.append(("builtin", _SOURCE_REPO_ROOT / "skills"))
+        builtin_candidates.append(prefix / "share" / "forersi" / "skills")
+    builtin_candidates.append(_SOURCE_REPO_ROOT / "skills")
+    for builtin_root in builtin_candidates:
+        with suppress(OSError):
+            if builtin_root.is_dir():
+                raw_candidates.append(("builtin", builtin_root))
+                break
 
     resolved: list[tuple[str, Path]] = []
     seen: set[Path] = set()
@@ -651,13 +657,18 @@ def _resolve_single_skill_spec(
 
         leaf_candidates: list[tuple[Path, Path]] = []
         seen_leaf_dirs: set[Path] = set()
+        seen_leaf_rels: set[str] = set()
         for root_dir in tier_roots:
             for leaf_dir in _collect_leaf_skill_dirs(root_dir):
                 if leaf_dir in seen_leaf_dirs:
                     continue
                 fm_name, _ = parse_skill_frontmatter(leaf_dir / SKILL_FILENAME)
                 if leaf_dir.name == normalized_rel or fm_name == normalized_rel:
+                    rel_label = leaf_dir.relative_to(root_dir).as_posix()
                     seen_leaf_dirs.add(leaf_dir)
+                    if rel_label in seen_leaf_rels:
+                        continue
+                    seen_leaf_rels.add(rel_label)
                     leaf_candidates.append((root_dir, leaf_dir))
 
         if len(leaf_candidates) == 1:
@@ -673,13 +684,18 @@ def _resolve_single_skill_spec(
 
         category_candidates: list[tuple[Path, Path, list[Path]]] = []
         seen_cat_dirs: set[Path] = set()
+        seen_cat_rels: set[str] = set()
         for root_dir in tier_roots:
             for cat_dir in _collect_category_dirs_by_name(root_dir, normalized_rel):
                 if cat_dir in seen_cat_dirs:
                     continue
                 leaves = _collect_leaf_skill_dirs(cat_dir)
                 if leaves:
+                    rel_label = cat_dir.relative_to(root_dir).as_posix()
                     seen_cat_dirs.add(cat_dir)
+                    if rel_label in seen_cat_rels:
+                        continue
+                    seen_cat_rels.add(rel_label)
                     category_candidates.append((root_dir, cat_dir, leaves))
 
         if len(category_candidates) == 1:

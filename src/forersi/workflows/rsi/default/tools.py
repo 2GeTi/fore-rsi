@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import sqlite3
 import subprocess
@@ -602,10 +603,12 @@ class SupervisorAgent(BaseAgent):
             )
         if review.upstream_host_gaps:
             self.workflow.record_upstream_host_gaps(
-                [g.model_dump(mode="json") for g in review.upstream_host_gaps]
+                [g.model_dump(mode="json") for g in review.upstream_host_gaps],
+                flush_handoff=False,
             )
+            await asyncio.to_thread(self.workflow.write_upstream_graduation_handoff)
         self.current_review = review.model_copy(update={"inspected_files": verified})
-        write_latest_rsi_review_ledger(self.workflow, self.current_review)
+        await asyncio.to_thread(write_latest_rsi_review_ledger, self.workflow, self.current_review)
         return {
             "recorded": True,
             "requires_workflow_change": review.requires_workflow_change,
@@ -632,7 +635,7 @@ class SupervisorAgent(BaseAgent):
             source_workflow.strip() if source_workflow and source_workflow.strip() else None
         )
         is_empty = self.workflow.exploration_pool.is_empty()
-        builtins = discover_builtin_workflows()
+        builtins = await asyncio.to_thread(discover_builtin_workflows)
         chosen_parent: str | None = None
 
         try:
@@ -704,7 +707,8 @@ class SupervisorAgent(BaseAgent):
         if is_empty and clean_source is not None:
             if clean_source in builtins:
                 decl = builtins[clean_source]
-                scaffold_overlay_workflow_directory(
+                await asyncio.to_thread(
+                    scaffold_overlay_workflow_directory,
                     ws_dir,
                     builtin_name=clean_source,
                     builtin_target=decl.target,
@@ -713,11 +717,15 @@ class SupervisorAgent(BaseAgent):
                 src_path = Path(clean_source).expanduser().resolve()
                 if not src_path.is_dir():
                     raise ToolError(f"`source_workflow` directory not found: {src_path}")
-                copy_workflow_tree(src_path, ws_dir)
+                await asyncio.to_thread(copy_workflow_tree, src_path, ws_dir)
         elif chosen_parent is not None:
             parent_item = self.workflow.exploration_pool.get(chosen_parent)
             if parent_item.code_workspace_path and Path(parent_item.code_workspace_path).is_dir():
-                copy_workflow_tree(Path(parent_item.code_workspace_path).resolve(), ws_dir)
+                await asyncio.to_thread(
+                    copy_workflow_tree,
+                    Path(parent_item.code_workspace_path).resolve(),
+                    ws_dir,
+                )
             else:
                 ws_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         else:
@@ -765,7 +773,8 @@ class SupervisorAgent(BaseAgent):
         if not item.code_workspace_path or not Path(item.code_workspace_path).is_dir():
             raise ToolError(f"Candidate `#{cid}` has no workflow directory on disk.")
         cand_dir = Path(item.code_workspace_path).resolve()
-        validate_candidate_workflow_directory(
+        await asyncio.to_thread(
+            validate_candidate_workflow_directory,
             cand_dir,
             label=f"Candidate `#{cid}`",
             require_hot_switch_compatible=True,
@@ -788,7 +797,8 @@ class SupervisorAgent(BaseAgent):
         self.workflow.record_candidate_inner_session(cid, inner_ref, register_managed=True)
         self.workflow.checkpoint.observing_candidate_id = cid
 
-        raw_elapsed = collect_session_telemetry_metrics(inner_dir).get("elapsed_seconds")
+        telemetry = await asyncio.to_thread(collect_session_telemetry_metrics, inner_dir)
+        raw_elapsed = telemetry.get("elapsed_seconds")
         elapsed_at_switch = float(raw_elapsed) if isinstance(raw_elapsed, (int, float)) else 0.0
         resolved_horizon = (
             max(1, int(verification_horizon_sec))
@@ -907,7 +917,8 @@ class SupervisorAgent(BaseAgent):
             cand_item = self.workflow.exploration_pool.get(cid)
             if cand_item.code_workspace_path and Path(cand_item.code_workspace_path).is_dir():
                 cand_dir = Path(cand_item.code_workspace_path).resolve()
-                validate_candidate_workflow_directory(
+                await asyncio.to_thread(
+                    validate_candidate_workflow_directory,
                     cand_dir,
                     label=f"Candidate `#{cid}`",
                     require_hot_switch_compatible=(decision.deployment_mode == "hot_switch"),
@@ -1035,7 +1046,8 @@ class CheckerAgent(BaseAgent):
             and self.audit_candidate_dir.is_dir()
             and not audit.code_and_prompt_defects
         ):
-            validate_candidate_workflow_directory(
+            await asyncio.to_thread(
+                validate_candidate_workflow_directory,
                 self.audit_candidate_dir,
                 label="Audited workflow candidate",
             )
@@ -1256,7 +1268,7 @@ async def validate_non_recursive_inner_session(
     is_recursive_rsi = inferred_name == workflow.workflow_name or raw_spec == workflow.workflow_name
     if not is_recursive_rsi and raw_spec:
         with suppress(Exception):
-            loaded_cls = load_workflow_class(raw_spec)
+            loaded_cls = await asyncio.to_thread(load_workflow_class, raw_spec)
             is_recursive_rsi = loaded_cls.workflow_name == workflow.workflow_name
 
     if is_recursive_rsi:

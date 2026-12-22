@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import subprocess
+from collections.abc import Sequence
 from contextlib import suppress
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -201,7 +202,10 @@ class ExplorerPoolDriver:
                     )
                     next_step = slot.kick_reset_target or default_origin
                     slot.kick_reset_target = None
-                    if next_step == ExplorerStep.SELECT_DIRECTION and not self.workflow.has_baseline_item():
+                    if (
+                        next_step == ExplorerStep.SELECT_DIRECTION
+                        and not self.workflow.has_baseline_item()
+                    ):
                         next_step = default_origin
                     if next_step == ExplorerStep.STUDY_PRIMARY:
                         if self.primary_study_owner_slot in (None, slot.slot_index):
@@ -221,7 +225,9 @@ class ExplorerPoolDriver:
                 EXPLORER_STATE_GRAPH.validate_transition(
                     slot.state,
                     next_step,
-                    is_kick_reset=(next_step in EXPLORER_STATE_GRAPH.reset_origins and item.status == "retired"),
+                    is_kick_reset=(
+                        next_step in EXPLORER_STATE_GRAPH.reset_origins and item.status == "retired"
+                    ),
                 )
                 slot.state = next_step
                 self.workflow.save_checkpoint()
@@ -575,6 +581,14 @@ class ExplorerPoolDriver:
                 self.workflow.checkpoint.network_reachability or probe_network_reachability()
             )
             self.workflow.checkpoint.network_reachability = reachability
+            primary_parent_id = (
+                item.parent_exploration_ids[0] if item.parent_exploration_ids else None
+            )
+            primary_parent_fallback = bool(
+                primary_parent_id
+                and item.provisioned_from_parent_id
+                and item.provisioned_from_parent_id != primary_parent_id
+            )
             ctx.update(
                 {
                     "exploration_item": item,
@@ -586,6 +600,8 @@ class ExplorerPoolDriver:
                     "network_reachability": reachability,
                     "parent_workspaces": parent_ws,
                     "parent_workspace_path": parent_ws[0][1] if parent_ws else None,
+                    "primary_parent_id": primary_parent_id,
+                    "primary_parent_fallback": primary_parent_fallback,
                     "provisioned_from_parent_id": item.provisioned_from_parent_id,
                     "calibrate_target_profile": (
                         slot.active_item_id == BASELINE_ID
@@ -1123,8 +1139,7 @@ class ExplorerPoolDriver:
 
         self.workflow.refresh_baseline_profile_calibration()
         allow_parallel_cold_start_baseline = (
-            not self.workflow.reference_sessions
-            and self.workflow.authorized_explorer_slots() >= 2
+            not self.workflow.reference_sessions and self.workflow.authorized_explorer_slots() >= 2
         )
 
         # Stage 1: Cold-start `target_profile.md` overlapped with `#0` bring-up when `slots >= 2`.
@@ -1172,7 +1187,10 @@ class ExplorerPoolDriver:
             slot.state = ExplorerStep.SELECT_DIRECTION
         if self.primary_study_owner_slot == slot.slot_index:
             return True
-        if not self.workflow.checkpoint.baseline_settled or not self.workflow.target_profile_path.is_file():
+        if (
+            not self.workflow.checkpoint.baseline_settled
+            or not self.workflow.target_profile_path.is_file()
+        ):
             return False
 
         # Stage 3: Single-slot `--reference` ceiling refresh or fallback `#0` baseline calibration.
@@ -1254,14 +1272,16 @@ class ExplorerPoolDriver:
 
         if verdict.approved:
             prior_status = item.status
-            self.workflow.exploration_pool.update(
-                eid,
-                status="mature",
-                adopted_conditions=[] if is_base else list(verdict.adopted_conditions),
-                analysis_summary=pending.analysis_summary,
-                checker_name=checker_name,
-                checker_model=checker_model,
-            )
+            mature_updates: dict[str, Any] = {
+                "status": "mature",
+                "adopted_conditions": [] if is_base else list(verdict.adopted_conditions),
+                "analysis_summary": pending.analysis_summary,
+                "checker_name": checker_name,
+                "checker_model": checker_model,
+            }
+            if pending.reusable_contributions is not None:
+                mature_updates["reusable_contributions"] = list(pending.reusable_contributions)
+            self.workflow.exploration_pool.update(eid, mature_updates)
             append_decision_ledger_entry(
                 self.workflow.session_directory,
                 candidate_id=eid,
@@ -1275,7 +1295,11 @@ class ExplorerPoolDriver:
                 and isinstance(pending.knowledge_note, KnowledgeNoteProposal)
             ):
                 try:
-                    commit_approved_knowledge_note(self.workflow, pending.knowledge_note)
+                    await asyncio.to_thread(
+                        commit_approved_knowledge_note,
+                        self.workflow,
+                        pending.knowledge_note,
+                    )
                 except (OSError, ValueError) as error:
                     logger.warning(
                         "Skipping approved knowledge note on #{}: {}",
@@ -1429,6 +1453,8 @@ class ExplorerPoolDriver:
             "checker_name": checker_name,
             "checker_model": checker_model,
         }
+        if pending.reusable_contributions is not None:
+            pool_updates["reusable_contributions"] = list(pending.reusable_contributions)
         if verdict.invalidate_measurements:
             pool_updates["measurements"] = []
         self.workflow.exploration_pool.update(eid, pool_updates)
@@ -1472,13 +1498,14 @@ class ExplorerPoolDriver:
         slot.state = next_step
         self.wake_all()
 
-    def settle_retired_candidate(
+    async def settle_retired_candidate(
         self,
         slot: ExplorerSlot,
         item: ExplorationItem,
         *,
         reason: str,
         continue_as_parent: bool = False,
+        reusable_contributions: Sequence[str] | None = None,
     ) -> None:
         """Settle `item` as `retired`, archive its diff, and wake peer Explorer slots."""
         eid = item.exploration_id
@@ -1488,13 +1515,19 @@ class ExplorerPoolDriver:
         )
         if item.code_workspace_path and Path(item.code_workspace_path).is_dir():
             with suppress(OSError, subprocess.SubprocessError, ValueError):
-                archive_retired_workspace(Path(item.code_workspace_path), patch_path)
-        self.workflow.exploration_pool.update(
-            eid,
-            status="retired",
-            branch_stop_reason=reason,
-            analysis_summary=reason,
-        )
+                await asyncio.to_thread(
+                    archive_retired_workspace,
+                    Path(item.code_workspace_path),
+                    patch_path,
+                )
+        retired_updates: dict[str, Any] = {
+            "status": "retired",
+            "branch_stop_reason": reason,
+            "analysis_summary": reason,
+        }
+        if reusable_contributions is not None:
+            retired_updates["reusable_contributions"] = list(reusable_contributions)
+        self.workflow.exploration_pool.update(eid, retired_updates)
         append_decision_ledger_entry(
             self.workflow.session_directory,
             candidate_id=eid,
@@ -1684,7 +1717,8 @@ class ExplorerPoolDriver:
                 elif not self.workflow.has_baseline_item():
                     target = (
                         requested
-                        if requested in (ExplorerStep.ADOPT_REFERENCE, ExplorerStep.PREPARE_BASELINE)
+                        if requested
+                        in (ExplorerStep.ADOPT_REFERENCE, ExplorerStep.PREPARE_BASELINE)
                         else self.default_reset_origin()
                     )
                 else:
@@ -1772,7 +1806,8 @@ class ExplorerPoolDriver:
         await self.workflow.agent_scheduler.report_quota_exhausted(agent, reason=str(error))
         if slot.active_item_id is not None:
             slot.preserve_existing_drafts_once = True
-            failover_briefing = self.build_quota_failover_briefing(
+            failover_briefing = await asyncio.to_thread(
+                self.build_quota_failover_briefing,
                 slot,
                 prior_member=prior_full_name,
                 reason=str(error),
@@ -1871,9 +1906,7 @@ def _select_starting_anchor_entries(
     if non_base_ranked:
         top = non_base_ranked[0]
         top_role = (
-            "current score leader"
-            if top.adopted_conditions
-            else "verified mature stepping stone"
+            "current score leader" if top.adopted_conditions else "verified mature stepping stone"
         )
         add_anchor(top, top_role)
 
@@ -1914,6 +1947,7 @@ def _select_starting_anchor_entries(
                 "name": item.name,
                 "role": role,
                 "mechanism_family": item.mechanism_family,
+                "reusable_contributions": "; ".join(item.reusable_contributions),
                 "code_workspace_path": checkout_display,
                 "record_path": str(pdir / item.exploration_record_path),
             }
@@ -1943,9 +1977,7 @@ def _collect_peer_slot_activities(
             fam_txt = (
                 f", family `{active_it.mechanism_family}`" if active_it.mechanism_family else ""
             )
-            parents_txt = (
-                ", ".join(f"#{pid}" for pid in active_it.parent_exploration_ids) or "root"
-            )
+            parents_txt = ", ".join(f"#{pid}" for pid in active_it.parent_exploration_ids) or "root"
             activities.append(
                 f"`{label}` on `#{peer.active_item_id}` ({active_it.name}{fam_txt}, "
                 f"parents: {parents_txt}, step `{peer.state}`)"

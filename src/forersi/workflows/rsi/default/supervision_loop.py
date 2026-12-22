@@ -636,7 +636,7 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
                     rationale=verdict.reason,
                 )
             supervisor.active_candidate_id = None
-            workflow.write_upstream_graduation_handoff()
+            await asyncio.to_thread(workflow.write_upstream_graduation_handoff)
             is_rsi_closeout = bool(
                 verdict.confirmed_stop_condition
                 or decision.finalize_session

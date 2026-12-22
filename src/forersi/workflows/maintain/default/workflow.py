@@ -425,7 +425,7 @@ class ForersiMaintainWorkflow(
             )
         )
         if kicked and not preserve_node:
-            self._retire_kicked_candidate(member, reason=reason, sender=sender)
+            await self._retire_kicked_candidate(member, reason=reason, sender=sender)
         return kicked
 
     async def _select_auto_watchdog_allocation(
@@ -474,7 +474,7 @@ class ForersiMaintainWorkflow(
                     return alloc.model_copy(update={"quota": 1, "specialty": "", "skills": ()})
         return None
 
-    def _retire_kicked_candidate(
+    async def _retire_kicked_candidate(
         self,
         member: MaintainerAgent,
         *,
@@ -502,19 +502,26 @@ class ForersiMaintainWorkflow(
                     retired_fp: str | None = None
                     if cand.code_workspace_path and Path(cand.code_workspace_path).is_dir():
                         wt_path = Path(cand.code_workspace_path)
-                        retired_fp = compute_workspace_fingerprint(wt_path)
+                        retired_fp = await asyncio.to_thread(compute_workspace_fingerprint, wt_path)
                         patch_target = (
                             self.exploration_pool.item_directory(cid, cand.name) / "workspace.patch"
                         )
                         parent_checkout = (
-                            resolve_parent_worktree_path(self, wt_path, cand) or base_repo
+                            await asyncio.to_thread(
+                                resolve_parent_worktree_path,
+                                self,
+                                wt_path,
+                                cand,
+                            )
+                            or base_repo
                         )
-                        archive_retired_workspace(
+                        await asyncio.to_thread(
+                            archive_retired_workspace,
                             wt_path,
                             patch_target,
                             base_checkout=parent_checkout,
                         )
-                        remove_provisioned_workspace(wt_path, base_repo)
+                        await asyncio.to_thread(remove_provisioned_workspace, wt_path, base_repo)
                     self.exploration_pool.update(
                         cid,
                         status="retired",

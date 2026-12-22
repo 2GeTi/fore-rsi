@@ -240,6 +240,9 @@ class TaskPoolWorkflow(BaseWorkflow):
         self.last_published_kb_sig: tuple[tuple[str, int, int], ...] = ()
         self.report_outcome: str | None = None
         self.cached_standby_targets: tuple[tuple[CanonicalHarness, str, str], ...] | None = None
+        self._event_loop: asyncio.AbstractEventLoop | None = None
+        with suppress(RuntimeError):
+            self._event_loop = asyncio.get_running_loop()
         self.exploration_pool.on_update = self.request_report_refresh
         self.knowledge_base.on_update = self.request_report_refresh
 
@@ -1105,8 +1108,21 @@ class TaskPoolWorkflow(BaseWorkflow):
             self.after_operator_stop(finish_task=False)
 
     def request_report_refresh(self) -> None:
-        """Mark `<session>/report.md` dirty and wake the background report publisher."""
+        """Mark `<session>/report.md` dirty and wake the background report publisher (thread-safe)."""
         self.report_dirty_seq = max(self.report_dirty_seq, self.report_flushed_seq) + 1
+        try:
+            running_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            running_loop = None
+        if running_loop is not None:
+            self._event_loop = running_loop
+            self.report_requested.set()
+            return
+        loop = self._event_loop
+        if loop is not None and not loop.is_closed():
+            with suppress(RuntimeError):
+                loop.call_soon_threadsafe(self.report_requested.set)
+                return
         self.report_requested.set()
 
     async def ensure_fresh_report(self, *, wait_for_full_report: bool | None = None) -> Path:

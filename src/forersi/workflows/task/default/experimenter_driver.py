@@ -334,9 +334,8 @@ class ExperimentLeaseTable:
                             "experimenter/run_experiment.j2",
                             {
                                 **common_ctx,
-                                **self.build_item_prompt_entry(direct_id),
                                 "menu_mode": False,
-                                "batch_assignments": None,
+                                "assigned_entries": [self.build_item_prompt_entry(direct_id)],
                                 "node_spend": None,
                             },
                             exploration_id=direct_id,
@@ -351,7 +350,7 @@ class ExperimentLeaseTable:
                                 "menu_entries": [
                                     self.build_item_prompt_entry(eid) for eid in menu_ids
                                 ],
-                                "batch_assignments": None,
+                                "assigned_entries": [],
                             },
                         )
 

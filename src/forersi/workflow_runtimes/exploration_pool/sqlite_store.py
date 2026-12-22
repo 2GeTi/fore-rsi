@@ -98,6 +98,7 @@ EXPLORATION_TABLE_COLUMNS: tuple[tuple[str, str], ...] = (
     ("workflow_source", "TEXT"),
     ("mechanism_family", "TEXT NOT NULL DEFAULT ''"),
     ("external_refs", "TEXT NOT NULL DEFAULT '[]'"),
+    ("reusable_contributions", "TEXT NOT NULL DEFAULT '[]'"),
 )
 
 ADDITIVE_EXPLORATION_COLUMNS: dict[str, str] = {
@@ -114,6 +115,7 @@ ADDITIVE_EXPLORATION_COLUMNS: dict[str, str] = {
     "active_work_started_at_seconds": "REAL",
     "mechanism_family": "TEXT NOT NULL DEFAULT ''",
     "external_refs": "TEXT NOT NULL DEFAULT '[]'",
+    "reusable_contributions": "TEXT NOT NULL DEFAULT '[]'",
 }
 
 RETIRED_EXPLORATION_COLUMNS: frozenset[str] = frozenset(
@@ -154,6 +156,7 @@ JSON_SERIALIZED_COLUMNS: tuple[str, ...] = (
     "measurements",
     "adopted_conditions",
     "external_refs",
+    "reusable_contributions",
 )
 
 
@@ -316,6 +319,7 @@ def row_values(item: ExplorationItem) -> dict[str, object]:
         "workflow_source": item.workflow_source,
         "mechanism_family": item.mechanism_family,
         "external_refs": json.dumps(item.external_refs, ensure_ascii=False),
+        "reusable_contributions": json.dumps(item.reusable_contributions, ensure_ascii=False),
     }
 
 
@@ -335,6 +339,8 @@ def item_from_row(
         fields["mechanism_family"] = ""
     if fields.get("external_refs") is None:
         fields["external_refs"] = []
+    if fields.get("reusable_contributions") is None:
+        fields["reusable_contributions"] = []
     if "cleanup_pending" in fields:
         fields["cleanup_pending"] = bool(fields["cleanup_pending"])
     if fields.get("required_units") is None:

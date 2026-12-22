@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import difflib
 import re
 from contextlib import suppress
@@ -332,7 +333,8 @@ class CuratorAgent(BaseAgent):
         continue_count = (
             self.workflow.checkpoint.active_candidate_continue_turns if active_cid else 0
         )
-        kb_footprint = resolve_curator_kb_footprint(
+        kb_footprint = await asyncio.to_thread(
+            resolve_curator_kb_footprint,
             self.workflow,
             active_candidate_id=active_cid,
             latest_mature=latest_mature,
@@ -367,19 +369,21 @@ class CuratorAgent(BaseAgent):
             "create_tool": create_knowledge_batch.__name__,
             "tool": CurationTurnDecision.tool_name,
         }
-        prompt = append_working_register_reminder(
-            merge_prompts(
-                [
-                    self.workflow.render_role_prompt(
-                        "common/user.j2",
-                        {
-                            "viewer_workgroup": self.workgroup.workgroup_name,
-                            "viewer_member": self.get_full_name(),
-                        },
-                    ),
-                    self.workflow.render_role_prompt("curator/curate.j2", context),
-                ]
-            ),
+        rendered_prompt = merge_prompts(
+            [
+                self.workflow.render_role_prompt(
+                    "common/user.j2",
+                    {
+                        "viewer_workgroup": self.workgroup.workgroup_name,
+                        "viewer_member": self.get_full_name(),
+                    },
+                ),
+                self.workflow.render_role_prompt("curator/curate.j2", context),
+            ]
+        )
+        prompt = await asyncio.to_thread(
+            append_working_register_reminder,
+            rendered_prompt,
             self.workflow.session_directory,
             active_step="curate_knowledge",
             active_member=self.get_full_name(),
@@ -413,7 +417,7 @@ class CuratorAgent(BaseAgent):
             prompt,
             CurationTurnDecision,
             step="curate_knowledge",
-            validate=lambda item: commit_curation_turn(self, item),
+            validate=lambda item: asyncio.to_thread(commit_curation_turn, self, item),
             retry_prompt=(
                 "Your visible curation analysis is already in context: address any validation "
                 f"error above and call `{CurationTurnDecision.tool_name}` directly now without "
@@ -497,7 +501,8 @@ class CheckerAgent(BaseAgent):
             sync_target = effective_sync_target_dir(self.workflow, decision)
             stop_conditions = tuple(revision.task_submission.constraints.stop_conditions)
             is_finish = decision.action == "finish"
-            neutral_pool_batches = _build_neutral_pool_batches(
+            neutral_pool_batches = await asyncio.to_thread(
+                _build_neutral_pool_batches,
                 self.workflow,
                 self.workflow.exploration_pool.list(),
             )
@@ -536,7 +541,8 @@ class CheckerAgent(BaseAgent):
                 prompt,
                 KnowledgeCheckDecision,
                 step="check_knowledge_batch",
-                validate=lambda item: validate_knowledge_check(
+                validate=lambda item: asyncio.to_thread(
+                    validate_knowledge_check,
                     candidate_kb_dir=candidate_kb_dir,
                     allowed_stop_conditions=stop_conditions,
                     is_finish=is_finish,
@@ -579,7 +585,8 @@ async def create_knowledge_batch(
         raise ToolError(str(error)) from error
 
     if workflow.exploration_pool.is_empty():
-        return initialize_baseline_knowledge_batch(
+        return await asyncio.to_thread(
+            initialize_baseline_knowledge_batch,
             curator,
             revision=revision,
             submission=validated_sub,
@@ -587,7 +594,8 @@ async def create_knowledge_batch(
             parent_ids=parent_ids,
             source_knowledge=source_knowledge,
         )
-    return branch_derived_knowledge_batch(
+    return await asyncio.to_thread(
+        branch_derived_knowledge_batch,
         curator,
         revision=revision,
         submission=validated_sub,

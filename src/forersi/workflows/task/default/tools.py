@@ -677,7 +677,11 @@ class ExplorerAgent(BaseAgent):
                 knowledge_sessions=knowledge_sessions or [],
                 rationale=rationale,
             )
-            plan = plan_reference_adoption(submission, workflow=self.workflow)
+            plan = await asyncio.to_thread(
+                plan_reference_adoption,
+                submission,
+                workflow=self.workflow,
+            )
         except DOMAIN_TOOL_ERRORS as error:
             raise ToolError(str(error)) from error
 
@@ -691,7 +695,8 @@ class ExplorerAgent(BaseAgent):
         if not approved:
             raise ToolError(f"Blind Checker rejected `--reference` adoption: {checker_reason}")
 
-        committed_ids = commit_reference_adoption(
+        committed_ids = await asyncio.to_thread(
+            commit_reference_adoption,
             plan,
             workflow=self.workflow,
             workgroup_name=self.workgroup.workgroup_name,
@@ -890,7 +895,10 @@ class ExplorerAgent(BaseAgent):
         )
         self.workflow.pin_node_workflow(eid)
         if orthogonal_parallel_tracks is not None and orthogonal_parallel_tracks >= 1:
-            self.workflow.checkpoint.suggested_orthogonal_tracks = int(orthogonal_parallel_tracks)
+            self.workflow.checkpoint.suggested_orthogonal_tracks = max(
+                self.workflow.checkpoint.suggested_orthogonal_tracks,
+                int(orthogonal_parallel_tracks),
+            )
         slot.active_item_id = eid
         slot.continuation_parent_id = None
         slot.suggested_direction = None
@@ -958,6 +966,7 @@ class ExplorerAgent(BaseAgent):
         disproof_summary: str | None = None,
         mechanism_family: str | None = None,
         external_refs: list[str] | None = None,
+        reusable_contributions: list[str] | None = None,
         working_mode_reflection: WorkingModeReflectionInput = "",
     ) -> dict[str, object]:
         """Complete `IMPLEMENT_AND_PROBE` by queueing for measurement, retiring on local probe disproof, or concluding."""
@@ -994,6 +1003,10 @@ class ExplorerAgent(BaseAgent):
             updates["external_refs"] = [
                 " ".join(r.split()) for r in external_refs if str(r).strip()
             ]
+        if reusable_contributions is not None:
+            updates["reusable_contributions"] = [
+                " ".join(entry.split()) for entry in reusable_contributions if str(entry).strip()
+            ]
         if parent_exploration_ids is not None and eid != BASELINE_ID:
             try:
                 updated_parents, _ = validate_and_select_parent_anchors(
@@ -1020,7 +1033,7 @@ class ExplorerAgent(BaseAgent):
             )
             updated_item = self.workflow.exploration_pool.get(eid)
             if self.bound_slot is not None:
-                self.workflow.explorers.settle_retired_candidate(
+                await self.workflow.explorers.settle_retired_candidate(
                     self.bound_slot,
                     updated_item,
                     reason=reason_text,
@@ -1089,6 +1102,7 @@ class ExplorerAgent(BaseAgent):
         adopted_conditions: list[str] | None = None,
         publish: bool = False,
         knowledge_note: KnowledgeNoteProposal | None = None,
+        reusable_contributions: list[str] | None = None,
         orthogonal_parallel_tracks: int | None = None,
         working_mode_reflection: WorkingModeReflectionInput = "",
     ) -> dict[str, object]:
@@ -1099,6 +1113,11 @@ class ExplorerAgent(BaseAgent):
         eid = exploration_id.strip()
         item = self.workflow.exploration_pool.get(eid)
         clean_adopted = [c.strip() for c in (adopted_conditions or []) if c.strip()]
+        clean_reusable = (
+            tuple(" ".join(entry.split()) for entry in reusable_contributions if str(entry).strip())
+            if reusable_contributions is not None
+            else None
+        )
         cleaned_reflection = " ".join(working_mode_reflection.split())
         if cleaned_reflection:
             slot.latest_working_mode_reflection = cleaned_reflection
@@ -1126,13 +1145,26 @@ class ExplorerAgent(BaseAgent):
             raise ToolError(str(error)) from error
 
         if orthogonal_parallel_tracks is not None and orthogonal_parallel_tracks >= 1:
-            self.workflow.checkpoint.suggested_orthogonal_tracks = int(orthogonal_parallel_tracks)
+            self.workflow.checkpoint.suggested_orthogonal_tracks = max(
+                self.workflow.checkpoint.suggested_orthogonal_tracks,
+                int(orthogonal_parallel_tracks),
+            )
 
-        if record_md:
-            self.workflow.exploration_pool.update(eid, record_entry=record_md)
+        pre_updates: dict[str, Any] = {}
+        if clean_reusable is not None:
+            pre_updates["reusable_contributions"] = list(clean_reusable)
+        if pre_updates or record_md:
+            self.workflow.exploration_pool.update(
+                eid,
+                pre_updates or None,
+                record_entry=record_md or None,
+            )
 
         if action in ("retry_experiment", "advance_experiment") and not publish:
-            if eid == BASELINE_ID and not self.workflow.checkpoint.target_profile_baseline_calibrated:
+            if (
+                eid == BASELINE_ID
+                and not self.workflow.checkpoint.target_profile_baseline_calibrated
+            ):
                 self.workflow.checkpoint.baseline_measured_profile_sha256 = None
             self.workflow.exploration_pool.update(
                 eid,
@@ -1155,15 +1187,17 @@ class ExplorerAgent(BaseAgent):
                 publish=True,
                 knowledge_note=knowledge_note,
                 working_mode_reflection=cleaned_reflection or slot.latest_working_mode_reflection,
+                reusable_contributions=clean_reusable,
             )
             self.step_next_state = ExplorerStep.BLIND_CHECK
             return {"exploration_id": eid, "next_step": "blind_check"}
 
-        self.workflow.explorers.settle_retired_candidate(
+        await self.workflow.explorers.settle_retired_candidate(
             slot,
             item,
             reason=analysis_summary.strip(),
             continue_as_parent=(action == "continue_exploration"),
+            reusable_contributions=clean_reusable,
         )
         self.step_next_state = (
             ExplorerStep.STUDY_PRIMARY

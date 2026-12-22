@@ -333,7 +333,8 @@ async def run_maintainer_graph_cycle(
                 step=MaintainStep.SCOPE_AND_DESIGN.value,
                 validate=lambda item: validate_scope_and_design_plan(maintainer, item),
                 on_restored=lambda item: validate_scope_and_design_plan(maintainer, item),
-                prompt_tail_builder=lambda raw_prompt: attach_maintain_register_tail(
+                prompt_tail_builder=lambda raw_prompt: asyncio.to_thread(
+                    attach_maintain_register_tail,
                     maintainer,
                     raw_prompt,
                     repo_root=repo_root,
@@ -430,10 +431,15 @@ async def run_maintainer_graph_cycle(
                             "create_tool": create_maintenance_candidate.__name__,
                             "step_tool": SliceExecutionReport.tool_name,
                         },
-                        validate=lambda item: validate_slice_execution(maintainer, item),
+                        validate=lambda item: asyncio.to_thread(
+                            validate_slice_execution,
+                            maintainer,
+                            item,
+                        ),
                         on_restored=sync_restored_execution,
                         prompt_tail_builder=lambda raw_prompt, ps=planned_slices, ci=completed_ids, pd=prior_defects, pt=prior_touched: (
-                            attach_maintain_register_tail(
+                            asyncio.to_thread(
+                                attach_maintain_register_tail,
                                 maintainer,
                                 raw_prompt,
                                 repo_root=repo_root,
@@ -486,7 +492,8 @@ async def run_maintainer_graph_cycle(
                             and still_remaining
                             and not execution.unresolved_defects
                         ):
-                            attach_maintain_register_tail(
+                            await asyncio.to_thread(
+                                attach_maintain_register_tail,
                                 maintainer,
                                 "",
                                 repo_root=repo_root,
@@ -564,8 +571,13 @@ async def run_maintainer_graph_cycle(
                     ),
                     "tool": MaintenanceTurnDecision.tool_name,
                 },
-                validate=lambda item: commit_maintenance_turn(maintainer, item),
-                prompt_tail_builder=lambda raw_prompt: attach_maintain_register_tail(
+                validate=lambda item: asyncio.to_thread(
+                    commit_maintenance_turn,
+                    maintainer,
+                    item,
+                ),
+                prompt_tail_builder=lambda raw_prompt: asyncio.to_thread(
+                    attach_maintain_register_tail,
                     maintainer,
                     raw_prompt,
                     repo_root=repo_root,
@@ -626,7 +638,8 @@ async def execute_maintenance_decision(
                 / "workspace.patch"
             )
             parent_checkout = (
-                resolve_parent_worktree_path(workflow, worktree_path, cand) or base_repo
+                await asyncio.to_thread(resolve_parent_worktree_path, workflow, worktree_path, cand)
+                or base_repo
             )
             await asyncio.to_thread(
                 archive_retired_workspace,
@@ -668,14 +681,20 @@ async def execute_maintenance_decision(
             if cand.code_workspace_path
             else (base_repo or workflow.session_directory)
         )
-        parent_wt = resolve_parent_worktree_path(workflow, worktree_path, cand)
+        parent_wt = await asyncio.to_thread(
+            resolve_parent_worktree_path,
+            workflow,
+            worktree_path,
+            cand,
+        )
         patch_path: Path | None = None
         if cand.code_workspace_path and worktree_path.is_dir():
             patch_path = (
                 workflow.exploration_pool.item_directory(decision.candidate_id, cand.name)
                 / "workspace.patch"
             )
-            archive_retired_workspace(
+            await asyncio.to_thread(
+                archive_retired_workspace,
                 worktree_path,
                 patch_path,
                 base_checkout=parent_wt or base_repo,
@@ -712,7 +731,12 @@ async def execute_maintenance_decision(
                 )
                 if cand.code_workspace_path and worktree_path.is_dir():
                     resolved_wt = worktree_path.resolve()
-                    base_rev = resolve_worktree_base_revision(workflow, resolved_wt, cand)
+                    base_rev = await asyncio.to_thread(
+                        resolve_worktree_base_revision,
+                        workflow,
+                        resolved_wt,
+                        cand,
+                    )
                     await asyncio.to_thread(
                         reset_maintenance_worktree_to_base,
                         resolved_wt,
@@ -899,9 +923,16 @@ async def run_blind_check_passes(
             workflow,
             audit_base,
         )
-        base_rev, _, ledger = compute_candidate_change_ledger(workflow, audit_base, candidate)
+        base_rev, _, ledger = await asyncio.to_thread(
+            compute_candidate_change_ledger,
+            workflow,
+            audit_base,
+            candidate,
+        )
         orphans = (
-            scan_orphan_new_files(audit_base, git_base=base_rev) if active_mode == "evolve" else []
+            await asyncio.to_thread(scan_orphan_new_files, audit_base, git_base=base_rev)
+            if active_mode == "evolve"
+            else []
         )
         zero_code = bool(active_mode == "evolve" and not ledger.has_code_or_doc_changes)
         disproof = (
@@ -909,7 +940,8 @@ async def run_blind_check_passes(
             if candidate is not None and candidate.exploration_id
             else None
         )
-        blind_header = build_maintain_blind_check_header(
+        blind_header = await asyncio.to_thread(
+            build_maintain_blind_check_header,
             workflow,
             change_ledger_headline=ledger.format_headline(),
             candidate=candidate,
@@ -966,7 +998,8 @@ async def run_blind_check_passes(
             pass1_prompt,
             BlindTechnicalReview,
             step="pass1_blind_technical_review",
-            validate=lambda item: validate_blind_technical_review(
+            validate=lambda item: asyncio.to_thread(
+                validate_blind_technical_review,
                 workflow,
                 item,
                 base_directory=audit_base,
@@ -987,7 +1020,8 @@ async def run_blind_check_passes(
             workflow.render_role_prompt("checker/pass2_verdict.j2", pass2_ctx),
             MaintenanceCheckDecision,
             step="pass2_craft_and_verdict",
-            validate=lambda item: validate_maintenance_check(
+            validate=lambda item: asyncio.to_thread(
+                validate_maintenance_check,
                 workflow,
                 item,
                 pass1=pass1,

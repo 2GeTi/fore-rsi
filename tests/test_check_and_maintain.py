@@ -208,6 +208,7 @@ def test_all_builtin_workflows_and_broken_overlay_static_contract_check(
     assert set(bundles) == expected_names
     for wf_name, bundle in bundles.items():
         assert not bundle.violations, f"{wf_name} violations: {bundle.violations}"
+        assert not bundle.advisories, f"{wf_name} advisories: {bundle.advisories}"
         assert bundle.templates_checked > 0
         assert bundle.mcp_tools_checked > 0
         assert bundle.cross_sections

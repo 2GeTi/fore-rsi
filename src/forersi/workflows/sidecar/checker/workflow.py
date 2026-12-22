@@ -122,7 +122,8 @@ class SidecarCheckerWorkflow(
             assert item.exploration_id is not None
             self.checkpoint.verification_number += 1
             verify_ws = (
-                provision_verification_workspace(
+                await asyncio.to_thread(
+                    provision_verification_workspace,
                     self.workspaces_directory,
                     Path(item.code_workspace_path),
                     sequence_number=self.checkpoint.verification_number,

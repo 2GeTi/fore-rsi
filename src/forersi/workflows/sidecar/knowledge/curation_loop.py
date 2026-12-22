@@ -158,7 +158,7 @@ async def execute_curation_decision(
         return False, ("continue_curation",)
     workflow.checkpoint.active_candidate_continue_turns = 0
     if decision.action == "retire_batch":
-        return retire_curation_batch(workflow, decision, curator=curator)
+        return await asyncio.to_thread(retire_curation_batch, workflow, decision, curator=curator)
     if decision.action == "promote_batch":
         return await promote_curation_batch(
             workflow,
@@ -186,8 +186,10 @@ async def promote_curation_batch(
     cand = pool.get(decision.candidate_id)
     kb_dir = workflow.item_knowledge_dir(cand)
     assert kb_dir is not None
-    resolved_diff = tree_diff or diff_knowledge_trees(
-        resolve_parent_knowledge_dir(workflow, cand), kb_dir
+    resolved_diff = tree_diff or await asyncio.to_thread(
+        diff_knowledge_trees,
+        resolve_parent_knowledge_dir(workflow, cand),
+        kb_dir,
     )
     badge = resolved_diff.compact_badge()
     pool.update(
@@ -233,7 +235,11 @@ async def promote_curation_batch(
         )
         return False, (f"checker_rework_batch_{decision.candidate_id}",)
 
-    mirror_knowledge_tree(kb_dir, workflow.session_directory / KNOWLEDGE_BASE_DIR_NAME)
+    await asyncio.to_thread(
+        mirror_knowledge_tree,
+        kb_dir,
+        workflow.session_directory / KNOWLEDGE_BASE_DIR_NAME,
+    )
     workflow.request_report_refresh()
 
     sync_note = ""
@@ -241,7 +247,7 @@ async def promote_curation_batch(
         workflow.checkpoint.sync_target_dir = decision.sync_target_dir or None
     if decision.sync_target_dir:
         target_path = Path(decision.sync_target_dir).resolve()
-        mirror_knowledge_tree(kb_dir, target_path)
+        await asyncio.to_thread(mirror_knowledge_tree, kb_dir, target_path)
         sync_note = f"\n\nSynced verified knowledge tree to `{target_path}`."
 
     verified_fp = (
@@ -283,7 +289,7 @@ async def finish_curation_session(
     baseline = workflow.baseline_item()
     base_kb = workflow.item_knowledge_dir(baseline) if baseline is not None else None
     overall_diff = (
-        diff_knowledge_trees(base_kb, latest_kb)
+        await asyncio.to_thread(diff_knowledge_trees, base_kb, latest_kb)
         if latest_kb is not None and latest_kb.is_dir()
         else None
     )
@@ -313,14 +319,15 @@ async def finish_curation_session(
     if decision.sync_target_dir is not None:
         workflow.checkpoint.sync_target_dir = sync_target
     if latest_kb is not None and latest_kb.is_dir():
-        mirror_knowledge_tree(
+        await asyncio.to_thread(
+            mirror_knowledge_tree,
             latest_kb,
             workflow.session_directory / KNOWLEDGE_BASE_DIR_NAME,
         )
         workflow.request_report_refresh()
         if sync_target:
             target_path = Path(sync_target).resolve()
-            mirror_knowledge_tree(latest_kb, target_path)
+            await asyncio.to_thread(mirror_knowledge_tree, latest_kb, target_path)
             if latest_mature is not None and latest_mature.exploration_id is not None:
                 pool.append_record(
                     latest_mature.exploration_id,
