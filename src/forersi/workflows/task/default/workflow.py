@@ -1221,8 +1221,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                 )
                 async with self.agent_scheduler.role_quota_update(
                     effective,
-                    context_window_tokens=team.effective_context_window_tokens,
-                    auto_compact_percent=team.effective_auto_compact_percent,
+                    auto_compact_tokens=team.effective_auto_compact_tokens,
                     elastic_slots=team.elastic_slots,
                 ):
                     pass
@@ -1531,8 +1530,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             )
             async with self.agent_scheduler.role_quota_update(
                 effective_roles,
-                context_window_tokens=team.effective_context_window_tokens,
-                auto_compact_percent=team.effective_auto_compact_percent,
+                auto_compact_tokens=team.effective_auto_compact_tokens,
                 elastic_slots=team.elastic_slots,
             ):
                 pass

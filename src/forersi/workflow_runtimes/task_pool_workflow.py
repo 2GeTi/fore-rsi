@@ -107,8 +107,7 @@ SCHEDULING_TASK_FIELDS: dict[str, Any] = {
     "agent_team": {
         "roles",
         "watchdog_interval_seconds",
-        "context_window_tokens",
-        "auto_compact_percent",
+        "auto_compact_tokens",
     },
     "constraints": {
         "resources": {"experiment_resources"},
@@ -522,8 +521,7 @@ class TaskPoolWorkflow(BaseWorkflow):
         )
         async with self.agent_scheduler.role_quota_update(
             effective,
-            context_window_tokens=team.effective_context_window_tokens,
-            auto_compact_percent=team.effective_auto_compact_percent,
+            auto_compact_tokens=team.effective_auto_compact_tokens,
             elastic_slots=team.elastic_slots,
         ):
             pass
@@ -1665,8 +1663,7 @@ async def commit_coordinator_task_submission(
         )
         async with workflow.agent_scheduler.role_quota_update(
             scheduler_roles,
-            context_window_tokens=team.effective_context_window_tokens,
-            auto_compact_percent=team.effective_auto_compact_percent,
+            auto_compact_tokens=team.effective_auto_compact_tokens,
             elastic_slots=team.elastic_slots,
         ):
             previous = workflow.task.current_task

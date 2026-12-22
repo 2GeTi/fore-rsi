@@ -274,8 +274,7 @@ class AttachedCheckerSidecar:
                     )
                     async with sub_wf.agent_scheduler.role_quota_update(
                         effective,
-                        context_window_tokens=new_sub.agent_team.effective_context_window_tokens,
-                        auto_compact_percent=new_sub.agent_team.effective_auto_compact_percent,
+                        auto_compact_tokens=new_sub.agent_team.effective_auto_compact_tokens,
                         elastic_slots=new_sub.agent_team.elastic_slots,
                     ):
                         sub_wf.task.publish_task(new_sub)

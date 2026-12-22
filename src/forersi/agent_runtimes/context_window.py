@@ -1,14 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Known-model physical context-window capacities and workflow target clamping."""
+"""Known-model physical context-window capacities and auto-compaction trigger resolution."""
 
 import re
 
 from forersi.config import AgentConfig
 
-BEDROCK_REGION_PREFIX_RE = re.compile(r"^(?:global|us|eu|ap|au|ca|in|jp|sa)\.")
-CLAUDE_DOT_VERSION_RE = re.compile(r"^(claude-(?:opus|sonnet|haiku|fable)-\d+)\.(\d+)")
+DEFAULT_NEAR_LIMIT_RESERVE_TOKENS = 16_384
+
+BEDROCK_REGION_PREFIX_RE = re.compile(r"^(?:global|us-gov|us|eu|apac|ap|au|ca|in|jp|sa)\.")
+CLAUDE_DOT_VERSION_RE = re.compile(r"^(claude-(?:opus|sonnet|haiku|fable|mythos)-\d+)\.(\d+)")
 DATE_OR_BEDROCK_SUFFIX_RE = re.compile(r"(?:@|-)\d{8}(?:-v\d+)?$")
 CLAUDE_BEDROCK_REV_RE = re.compile(r"^(claude-.+)-v\d+$")
 
@@ -41,6 +43,7 @@ MODEL_CONTEXT_CAPACITIES: tuple[tuple[str, int], ...] = (
     # Anthropic Claude
     ("claude-fable", 1_000_000),
     ("fable", 1_000_000),
+    ("claude-mythos", 1_000_000),
     ("claude-opus-5", 1_000_000),
     ("claude-opus-4-8", 1_000_000),
     ("claude-opus-4-7", 1_000_000),
@@ -60,6 +63,7 @@ MODEL_CONTEXT_CAPACITIES: tuple[tuple[str, int], ...] = (
     ("gemini-2.5", 1_048_576),
     ("gemini-3", 1_048_576),
     ("gemini-4", 1_048_576),
+    ("gemini-helium", 1_048_576),
     ("gemini-pro", 1_048_576),
     ("gemini-flash", 1_048_576),
     ("gemma-4", 262_144),
@@ -86,6 +90,7 @@ MODEL_CONTEXT_CAPACITIES: tuple[tuple[str, int], ...] = (
     ("deepseek-chat", 128_000),
     ("deepseek-reasoner", 128_000),
     # Alibaba Qwen
+    ("qwen4", 1_000_000),
     ("qwen3.6", 1_000_000),
     ("qwen3.7", 1_000_000),
     ("qwen3.8", 1_000_000),
@@ -117,41 +122,57 @@ MODEL_CONTEXT_CAPACITIES: tuple[tuple[str, int], ...] = (
     # Z.ai GLM
     ("glm-5.2", 1_000_000),
     ("glm-5.3", 1_000_000),
+    ("glm-5.4", 1_000_000),
     ("glm-5", 200_000),
     ("glm-4.7", 204_800),
     ("glm-4.6", 200_000),
     ("glm-4.5", 131_072),
     # MiniMax
+    ("minimax-m4", 1_000_000),
     ("minimax-m3", 1_000_000),
     ("minimax-m1", 1_000_000),
     ("minimax-m2.5", 196_608),
     ("minimax-m2", 204_800),
-    # Meta Llama
+    # Meta Llama & Muse
+    ("muse-ember", 1_048_576),
+    ("muse-spark", 1_048_576),
+    ("muse-wonder", 1_048_576),
+    ("llama-4-maverick", 1_000_000),
     ("llama-4-scout", 1_048_576),
     ("llama-4", 131_072),
     ("llama-3.3", 131_072),
     ("llama-3.1", 131_072),
+    # Mistral, Xiaomi MiMo, and StepFun
+    ("mistral-large-4", 1_048_576),
+    ("mimo-v2.6", 1_048_576),
+    ("step-5", 1_000_000),
 )
 
 __all__ = [
+    "DEFAULT_NEAR_LIMIT_RESERVE_TOKENS",
     "infer_model_context_capacity",
     "normalize_model_slug",
-    "resolve_model_context_window",
+    "resolve_auto_compact_tokens",
 ]
 
 
-def resolve_model_context_window(
+def resolve_auto_compact_tokens(
     model: str | None,
     *,
-    target: int = AgentConfig.CONTEXT_WINDOW_TOKENS,
-) -> int | None:
-    """Return `min(target, physical_capacity)` for a recognized model ID, or `None` if unknown.
+    target: int = AgentConfig.AUTO_COMPACT_TOKENS,
+    reserve_tokens: int = DEFAULT_NEAR_LIMIT_RESERVE_TOKENS,
+) -> int:
+    """Return the token count at which `model` begins auto-compaction.
 
-    Called by `CodexAppServer` and `ClaudeCodeAgentRuntime` when the native CLI catalog does not
-    declare an explicit maximum context window for `model`.
+    Models whose physical window accommodates `target + reserve_tokens` compact at `target`
+    (`512,000` by default); smaller-context models compact near their physical ceiling
+    (`capacity - min(reserve_tokens, capacity // 5)`).
     """
     capacity = infer_model_context_capacity(model)
-    return min(target, capacity) if capacity is not None else None
+    if capacity is None or capacity >= target + reserve_tokens:
+        return max(1, target)
+    headroom = min(max(0, reserve_tokens), capacity // 5)
+    return max(1, min(target, capacity - headroom))
 
 
 def infer_model_context_capacity(model: str | None) -> int | None:
@@ -188,6 +209,13 @@ def normalize_model_slug(model: str | None) -> str:
         "deepseek.",
         "qwen.",
         "moonshotai.",
+        "moonshot.",
+        "amazon.",
+        "minimax.",
+        "mistral.",
+        "nvidia.",
+        "xai.",
+        "zai.",
     ):
         if slug.startswith(vendor):
             slug = slug[len(vendor) :]

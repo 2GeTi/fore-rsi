@@ -125,7 +125,8 @@ class PiAgentRuntime(AgentRuntime):
         self.ipc_endpoint: IpcEndpoint | None = None
         self.pending_settled_seq: int | None = None
         self.session_id: str | None = None
-        self.live_context_window_tokens: int | None = None
+        self.live_auto_compact_tokens: int | None = None
+        self.launched_auto_compact_tokens: int = agent_config.auto_compact_tokens
         self.headless_process: asyncio.subprocess.Process | None = None
         self.headless_job = None
         self.preempt_restart_event: asyncio.Event | None = None
@@ -299,6 +300,7 @@ class PiAgentRuntime(AgentRuntime):
         integrations = Path(__file__).resolve().parent
         stage_runtime_asset(integrations / "context_window.ts", "pi")
         ipc_extension = stage_runtime_asset(integrations / "ipc.ts", "pi")
+        self.launched_auto_compact_tokens = self.agent_config.auto_compact_tokens
         launch_arguments = [
             "--name",
             self.session_display_name,
@@ -306,10 +308,8 @@ class PiAgentRuntime(AgentRuntime):
             "ask_question,ask_user,ask_user_question,question,questionnaire,request_user_input,enter_plan_mode,exit_plan_mode",
             "--extension",
             str(ipc_extension),
-            "--forersi-context-window",
-            str(self.agent_config.context_window_tokens),
-            "--forersi-auto-compact-percent",
-            str(self.agent_config.auto_compact_percent),
+            "--forersi-auto-compact-tokens",
+            str(self.agent_config.auto_compact_tokens),
         ]
         if "socket_path" in endpoint:
             launch_arguments.extend(["--forersi-ipc-socket", endpoint["socket_path"]])
@@ -423,7 +423,7 @@ class PiAgentRuntime(AgentRuntime):
     async def archive_active_conversation(self) -> bool:
         """Move `session.jsonl` to `archive-<hex>.jsonl` and clear cached session watermarks."""
         self.session_id = None
-        self.live_context_window_tokens = None
+        self.live_auto_compact_tokens = None
         record = self.session_directory / "session.jsonl"
         if not record.is_file():
             return False
@@ -497,11 +497,15 @@ class PiAgentRuntime(AgentRuntime):
                 await self.finalize_kicked_pane_and_permits()
 
     def refresh_agent_config(self) -> None:
-        """Rewrite `.instructions.md` and schedule reconnect when `max_subagents` or active profile changes."""
-        self.sync_profile_reload_if_needed()
+        """Rewrite `.instructions.md` and schedule reconnect when compaction or profile changes."""
+        if self.sync_profile_reload_if_needed():
+            self.live_auto_compact_tokens = None
         instructions = self.get_agent_file_path(".instructions.md")
         if instructions.is_file() and (prompt := self.effective_system_prompt()) is not None:
             write_private_text(instructions, prompt)
+        if self.launched_auto_compact_tokens != self.agent_config.auto_compact_tokens:
+            self.live_auto_compact_tokens = None
+            self.config_restart_pending = True
 
     def launch_environment(self) -> dict[str, str | None]:
         """Expose `PI_CODING_AGENT_DIR`, unset ambient keys on isolated profiles, and set entry flag."""
@@ -684,28 +688,38 @@ class PiAgentRuntime(AgentRuntime):
         """Return whether this Pi member currently has an active `session.jsonl` to resume in place."""
         return self.record_file.is_file()
 
-    def record_model_selection(self, model: object, effort: object = None) -> None:
-        """Clear cached Pi `contextWindow` whenever the active model slug changes."""
-        prior_model = self.live_model_selection[0] if self.live_model_selection else None
+    def record_model_selection(
+        self,
+        model: object,
+        effort: object = None,
+        *,
+        auto_compact_tokens: int | None = None,
+    ) -> None:
+        """Update cached Pi compaction threshold alongside the active model selection."""
+        prior_selection = self.live_model_selection
+        prior_model = prior_selection[0] if prior_selection else None
+        prior_compact = self.live_auto_compact_tokens
+        cleaned = model.strip() if isinstance(model, str) else ""
+        if auto_compact_tokens is not None:
+            self.live_auto_compact_tokens = auto_compact_tokens
+        elif (
+            cleaned
+            and not (cleaned.startswith("<") and cleaned.endswith(">"))
+            and cleaned != prior_model
+        ):
+            self.live_auto_compact_tokens = None
         super().record_model_selection(model, effort)
-        current_model = self.live_model_selection[0] if self.live_model_selection else None
-        if current_model != prior_model:
-            self.live_context_window_tokens = None
+        if (
+            self.live_auto_compact_tokens != prior_compact
+            and self.live_model_selection == prior_selection
+            and self.on_model_selection_changed is not None
+        ):
+            self.on_model_selection_changed()
 
     def effective_auto_compact_tokens(self) -> int:
-        """Return Pi's effective auto-compaction budget from live `contextWindow` or catalog limits."""
-        target = self.agent_config.context_window_tokens
-        pct = self.agent_config.auto_compact_percent
-        if self.live_context_window_tokens is not None:
-            return max(1, self.live_context_window_tokens * pct // 100)
-        selected = (self.model_selection()[0] or "").strip().lower()
-        if selected.startswith("openai-codex/") and (
-            "gpt-5.4" in selected or "gpt-5.5" in selected
-        ):
-            return max(1, min(target, 272_000) * pct // 100)
-        slug = selected.rsplit("/", 1)[-1]
-        if slug.startswith("claude-") and "[1m]" not in slug:
-            return max(1, min(target, 200_000) * pct // 100)
+        """Return the live Pi extension's reported compaction threshold, or the configured target."""
+        if self.live_auto_compact_tokens is not None:
+            return self.live_auto_compact_tokens
         return super().effective_auto_compact_tokens()
 
     async def on_model_event(self, request: Request) -> Response:
@@ -716,10 +730,19 @@ class PiAgentRuntime(AgentRuntime):
             return Response(status_code=400)
         if not isinstance(selection, dict):
             return Response(status_code=400)
-        self.record_model_selection(selection.get("model"), selection.get("effort"))
-        raw_window = selection.get("contextWindow")
-        if isinstance(raw_window, int) and not isinstance(raw_window, bool) and raw_window > 0:
-            self.live_context_window_tokens = raw_window
+        raw_compact = selection.get("autoCompactTokens")
+        compact = (
+            raw_compact
+            if isinstance(raw_compact, int)
+            and not isinstance(raw_compact, bool)
+            and raw_compact > 0
+            else None
+        )
+        self.record_model_selection(
+            selection.get("model"),
+            selection.get("effort"),
+            auto_compact_tokens=compact,
+        )
         return Response(status_code=204)
 
     async def is_healthy(self) -> bool:
@@ -805,6 +828,9 @@ class PiAgentRuntime(AgentRuntime):
             raise RuntimeError(f"Pi is using another member's transcript: {record}")
         if isinstance(live_id := state.get("session_id"), str) and live_id.strip():
             self.session_id = live_id.strip()
+        raw_compact = state.get("auto_compact_tokens")
+        if isinstance(raw_compact, int) and not isinstance(raw_compact, bool) and raw_compact > 0:
+            self.live_auto_compact_tokens = raw_compact
 
     def create_ipc_endpoint(self) -> "IpcEndpoint":
         """Allocate a `0600` bearer-token file plus a short `0700` Unix socket or loopback port.
@@ -865,7 +891,9 @@ class PiAgentRuntime(AgentRuntime):
 
     def tool_mcp_args(self) -> list[str]:
         """Return CLI arguments loading `tool_mcp.ts` pointed at the member's `.mcp-url` file."""
-        extension = stage_runtime_asset(Path(__file__).resolve().with_name("tool_mcp.ts"), "pi")
+        integrations = Path(__file__).resolve().parent
+        stage_runtime_asset(integrations / "context_window.ts", "pi")
+        extension = stage_runtime_asset(integrations / "tool_mcp.ts", "pi")
         return [
             "--extension",
             str(extension),
@@ -1078,6 +1106,7 @@ class PiAgentRuntime(AgentRuntime):
         extra_directories: Sequence[Path] = (),
         read_only: bool = False,
         max_cost_usd: float | None = None,
+        auto_compact_tokens: int = AgentConfig.AUTO_COMPACT_TOKENS,
     ) -> EphemeralSubagentResult:
         """Execute `pi -p --mode json --no-session --no-approve --no-mcp`."""
         excluded = [
@@ -1094,14 +1123,13 @@ class PiAgentRuntime(AgentRuntime):
         has_extra_dirs = any(Path(item).exists() for item in extra_directories)
         isolation_flags: list[str] = []
         if read_only:
-            isolation_flags.extend(
-                ["--no-skills", "--no-prompt-templates", "--no-context-files"]
-            )
-            tool_flags = (
-                ["--tools", "read,grep,find,ls"] if has_extra_dirs else ["--no-tools"]
-            )
+            isolation_flags.extend(["--no-skills", "--no-prompt-templates", "--no-context-files"])
+            tool_flags = ["--tools", "read,grep,find,ls"] if has_extra_dirs else ["--no-tools"]
         else:
             tool_flags = ["--exclude-tools", ",".join(excluded)]
+        context_extension = stage_runtime_asset(
+            Path(__file__).resolve().with_name("context_window.ts"), "pi"
+        )
         cmd = [
             str(executable),
             "-p",
@@ -1111,6 +1139,10 @@ class PiAgentRuntime(AgentRuntime):
             "--no-approve",
             "--no-mcp",
             "--no-extensions",
+            "--extension",
+            str(context_extension),
+            "--forersi-auto-compact-tokens",
+            str(auto_compact_tokens),
             *isolation_flags,
             *tool_flags,
         ]

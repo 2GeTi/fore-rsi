@@ -122,9 +122,9 @@ export FORERSI_CLAUDE_EXECUTABLE="$HOME/.local/bin/claude-work"
 forersi --session work --harness claude
 ```
 
-### 上下文窗口与自定义计费单价
+### 上下文自动压缩与自定义计费单价
 
-团队成员默认上下文窗口上限为 500,000 Token，使用率达到 80% 时自动压缩早期对话。你可以在任务文件中说明，或在运行中向 Coordinator 发送消息修改窗口大小与压缩比例。
+团队成员默认在上下文达到 512,000 Token 时开始自动压缩早期对话（物理窗口不足 512K 的模型则在接近自身物理上限处触发压缩）。你可以在任务文件中说明，或在运行中向 Coordinator 发送消息调整自动压缩的 Token 阈值。
 
 如果会话使用了自建网关模型或内置价目表未收录的模型，并启用了美元费用预算，可在 `~/.config/forersi/pricing.toml` 补充每百万 Token 的美元单价：
 
@@ -140,10 +140,10 @@ output = 2.19
 
 | 后端 | 默认窗口与压缩行为 | 常用覆盖项与联网说明 |
 | --- | --- | --- |
-| `codex` | 未在 `config.toml` 指定窗口时按模型目录容量封顶，并按任务压缩比例触发回合后自动压缩 | 未显式关闭搜索且策略允许时默认开启 `web_search = "live"`；沙箱内执行联网命令可设 `sandbox_workspace_write.network_access = true` |
-| `claude` | 凭据支持 1M 上下文时自动为 Opus 4.6 与 Sonnet 4.6 / 4.5 开启 `[1m]` 窗口 | 设 `CLAUDE_CODE_DISABLE_1M_CONTEXT=1` 关闭 1M；用 `CLAUDE_CODE_MAX_CONTEXT_TOKENS` 或 `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE` 覆盖上限与压缩比例；默认允许只读网页检索并遵循本机权限规则 |
-| `pi` | 内置供应商跟随模型目录上限，按任务压缩比例自动压缩 | 在 `$PI_CODING_AGENT_DIR/models.json` 中配置 `modelOverrides.<id>.contextWindow` 可保留自定义窗口 |
-| `agy` | 成员运行时配置写入会话 `runtime/harnesses/agy/`，按任务窗口与比例计算压缩阈值 | 导出 `AGY_CLI_AUTO_COMPACT_OVERRIDE` 可显式覆盖自动压缩 Token 阈值 |
+| `codex` | 未在 `config.toml` 指定窗口时启用模型目录完整容量，并将 `model_auto_compact_token_limit` 设为任务压缩阈值（不超过模型有效窗口上限） | 可在 `config.toml` 中设置 `model_context_window` 或 `model_auto_compact_token_limit`；未显式关闭搜索且策略允许时默认开启 `web_search = "live"`，沙箱内执行联网命令可设 `sandbox_workspace_write.network_access = true` |
+| `claude` | 凭据支持 1M 上下文时自动为 Opus 4.6 与 Sonnet 4.6 / 4.5 开启 `[1m]` 窗口，并按任务压缩阈值换算 `--autocompact`（200K 模型在接近自身容量上限处压缩） | 设 `CLAUDE_CODE_DISABLE_1M_CONTEXT=1` 关闭 1M；用 `CLAUDE_CODE_AUTO_COMPACT_WINDOW`、`CLAUDE_CODE_MAX_CONTEXT_TOKENS` 或 `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE` 覆盖上限与压缩比例；默认允许只读网页检索并遵循本机权限规则 |
+| `pi` | 将会话模型窗口设为 `min(物理容量, 目标阈值 + reserveTokens)`，使 Pi 原生 `contextWindow - reserveTokens` 在任务目标 Token 数处触发压缩（小窗口模型在接近自身物理上限处压缩） | 在 `$PI_CODING_AGENT_DIR/models.json` 中配置 `modelOverrides.<id>.contextWindow` 或在 `settings.json` 中调整 `compaction.reserveTokens` 可自定义阈值 |
+| `agy` | 成员运行时配置写入会话 `runtime/harnesses/agy/`，将自动压缩阈值设为任务目标 Token 数（小窗口模型按物理容量封顶） | 导出 `AGY_CLI_AUTO_COMPACT_OVERRIDE` 可显式覆盖自动压缩 Token 阈值 |
 
 </details>
 

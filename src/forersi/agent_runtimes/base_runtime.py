@@ -33,7 +33,7 @@ from forersi.agent_runtimes.account_profiles import (
     record_profile_quota_exhausted,
     select_healthy_backup_profile,
 )
-from forersi.agent_runtimes.context_window import resolve_model_context_window
+from forersi.agent_runtimes.context_window import resolve_auto_compact_tokens
 from forersi.agent_runtimes.ephemeral import (
     DEFAULT_EPHEMERAL_TIMEOUT_SECONDS,
     EphemeralSubagentError,
@@ -109,6 +109,7 @@ class BudgetCapableEphemeralRuntime(Protocol):
         extra_directories: Sequence[Path] = (),
         read_only: bool = False,
         max_cost_usd: float | None = None,
+        auto_compact_tokens: int = AgentConfig.AUTO_COMPACT_TOKENS,
     ) -> EphemeralSubagentResult:
         """Execute a headless ephemeral subagent enforcing `max_cost_usd` mid-run."""
         ...
@@ -1129,20 +1130,16 @@ class AgentRuntime(ABC):
         return self.live_model_selection or (self.agent_config.model, self.agent_config.effort)
 
     def effective_auto_compact_tokens(self) -> int:
-        """Return the active conversation's effective auto-compaction token budget."""
+        """Return the active conversation's effective auto-compaction trigger threshold."""
         selected_model = (
             self.live_model_selection[0]
             if self.live_model_selection and self.live_model_selection[0]
             else None
         ) or self.agent_config.model
-        window = (
-            resolve_model_context_window(
-                selected_model,
-                target=self.agent_config.context_window_tokens,
-            )
-            or self.agent_config.context_window_tokens
+        return resolve_auto_compact_tokens(
+            selected_model,
+            target=self.agent_config.auto_compact_tokens,
         )
-        return max(1, window * self.agent_config.auto_compact_percent // 100)
 
     def record_model_selection(self, model: object, effort: object = None) -> None:
         """Publish a changed native selection without modifying the scheduler's allocation."""
@@ -1723,6 +1720,7 @@ class AgentRuntime(ABC):
         timeout_seconds: float | None = DEFAULT_EPHEMERAL_TIMEOUT_SECONDS,
         extra_directories: Sequence[Path] = (),
         read_only: bool = False,
+        auto_compact_tokens: int = AgentConfig.AUTO_COMPACT_TOKENS,
     ) -> EphemeralSubagentResult:
         """Execute a one-shot headless non-interactive subagent turn without persisting sessions."""
         _ = (
@@ -1734,6 +1732,7 @@ class AgentRuntime(ABC):
             timeout_seconds,
             extra_directories,
             read_only,
+            auto_compact_tokens,
         )
         raise NotImplementedError(
             f"{cls.harness_name!r} does not expose a headless ephemeral subagent mode."
@@ -1752,6 +1751,7 @@ class AgentRuntime(ABC):
         extra_directories: Sequence[Path] = (),
         read_only: bool = False,
         max_cost_usd: float | None = None,
+        auto_compact_tokens: int = AgentConfig.AUTO_COMPACT_TOKENS,
     ) -> EphemeralSubagentResult:
         """Execute `run_ephemeral_subagent`, preserving remaining time and USD budget across profile failover."""
         if max_cost_usd is not None and not cls.supports_ephemeral_budget:
@@ -1860,6 +1860,7 @@ class AgentRuntime(ABC):
                         extra_directories=extra_directories,
                         read_only=read_only,
                         max_cost_usd=remaining_budget,
+                        auto_compact_tokens=auto_compact_tokens,
                     )
                 else:
                     attempt_result = await cls.run_ephemeral_subagent(
@@ -1871,6 +1872,7 @@ class AgentRuntime(ABC):
                         timeout_seconds=remaining_timeout,
                         extra_directories=extra_directories,
                         read_only=read_only,
+                        auto_compact_tokens=auto_compact_tokens,
                     )
                 return merge_ephemeral_results(prior_usage, attempt_result)
             except ToolError as error:

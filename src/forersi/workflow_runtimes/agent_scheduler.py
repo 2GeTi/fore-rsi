@@ -140,8 +140,7 @@ class AgentScheduler:
         self.default_elastic_slots: bool = default_elastic_slots
         self.team_elastic_slots: bool | None = None
         self.role_elastic_slots: dict[type[BaseAgent], bool] = {}
-        self.context_window_tokens: int = AgentConfig.CONTEXT_WINDOW_TOKENS
-        self.auto_compact_percent: int = AgentConfig.AUTO_COMPACT_PERCENT
+        self.auto_compact_tokens: int = AgentConfig.AUTO_COMPACT_TOKENS
         self.exhausted_models: set[tuple[CanonicalHarness, str | None]] = set()
         self.quota_tracked_pairs: set[tuple[CanonicalHarness, str | None]] = set()
         self.exhausted_reasons: dict[tuple[CanonicalHarness, str | None], str] = {}
@@ -277,8 +276,7 @@ class AgentScheduler:
                     model=model,
                     effort=effort,
                     max_subagents=slot_max_subagents,
-                    context_window_tokens=self.context_window_tokens,
-                    auto_compact_percent=self.auto_compact_percent,
+                    auto_compact_tokens=self.auto_compact_tokens,
                 )
                 role_prefix = agent_class.role_name.lower()
                 role_saved = workgroup.saved_agent_names.get(agent_class.role_name)
@@ -416,8 +414,7 @@ class AgentScheduler:
         self,
         role_allocations: Mapping[str, Sequence[AgentAllocation]],
         *,
-        context_window_tokens: int | None = None,
-        auto_compact_percent: int | None = None,
+        auto_compact_tokens: int | None = None,
         elastic_slots: bool | None = None,
     ) -> AsyncGenerator[None]:
         """Validate `role_allocations` before the caller commits, then publish new quotas.
@@ -510,35 +507,22 @@ class AgentScheduler:
                     self.exhausted_harnesses.pop(rh, None)
             subagents_changed = self.subagent_limits != updated_subagents
             self.subagent_limits = updated_subagents
-            next_window = (
-                context_window_tokens
-                if context_window_tokens is not None
-                else self.context_window_tokens
+            next_compact_tokens = (
+                auto_compact_tokens
+                if auto_compact_tokens is not None
+                else self.auto_compact_tokens
             )
-            next_compact = (
-                auto_compact_percent
-                if auto_compact_percent is not None
-                else self.auto_compact_percent
-            )
-            context_changed = (
-                next_window != self.context_window_tokens
-                or next_compact != self.auto_compact_percent
-            )
-            self.context_window_tokens = next_window
-            self.auto_compact_percent = next_compact
+            context_changed = next_compact_tokens != self.auto_compact_tokens
+            self.auto_compact_tokens = next_compact_tokens
             for member, slot in (*self.active_agents.items(), *self.dormant_agents.items()):
                 if slot[0] not in self.entry_roles or slot[0].role_name in role_allocations:
                     cfg = member.agent_runtime.agent_config
                     new_cap = updated_subagents.get(slot, AgentConfig.DEFAULT_MAX_SUBAGENTS)
                     cap_changed = cfg.max_subagents != new_cap
-                    member_ctx_changed = (
-                        cfg.context_window_tokens != next_window
-                        or cfg.auto_compact_percent != next_compact
-                    )
+                    member_ctx_changed = cfg.auto_compact_tokens != next_compact_tokens
                     if cap_changed or member_ctx_changed:
                         cfg.max_subagents = new_cap
-                        cfg.context_window_tokens = next_window
-                        cfg.auto_compact_percent = next_compact
+                        cfg.auto_compact_tokens = next_compact_tokens
                         member.agent_runtime.refresh_agent_config()
                         if cap_changed:
                             async with member.subagent_condition:

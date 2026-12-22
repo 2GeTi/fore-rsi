@@ -518,8 +518,7 @@ class BaseWorkflow(ABC):
                 model=chosen.model,
                 effort=chosen.effort,
                 max_subagents=chosen.max_subagents,
-                context_window_tokens=saved_team.effective_context_window_tokens,
-                auto_compact_percent=saved_team.effective_auto_compact_percent,
+                auto_compact_tokens=saved_team.effective_auto_compact_tokens,
             )
         return configs
 

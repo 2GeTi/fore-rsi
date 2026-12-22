@@ -3,6 +3,7 @@
 
 import { readFileSync } from "node:fs";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { resolveEffectiveAutoCompactTokens } from "./context_window.ts";
 
 /** Register the workflow's member endpoint before Pi discovers direct tools for its first prompt. */
 export default function registerToolMcp(pi: ExtensionAPI): void {
@@ -19,7 +20,7 @@ export default function registerToolMcp(pi: ExtensionAPI): void {
     const selection = JSON.stringify({
       model: qualifiedModel,
       effort: pi.getThinkingLevel(),
-      contextWindow: context.model.contextWindow,
+      autoCompactTokens: resolveEffectiveAutoCompactTokens(pi, context.model),
     });
     // Model and thinking-level events can overlap when the native picker applies both.
     pendingReport = pendingReport.then(async () => {

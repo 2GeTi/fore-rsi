@@ -33,7 +33,7 @@ from forersi.agent_runtimes.base_runtime import (
     AgentRuntime,
     MessageDeliveryMode,
 )
-from forersi.agent_runtimes.context_window import resolve_model_context_window
+from forersi.agent_runtimes.context_window import resolve_auto_compact_tokens
 from forersi.agent_runtimes.ephemeral import (
     DEFAULT_EPHEMERAL_TIMEOUT_SECONDS,
     EphemeralSubagentResult,
@@ -332,18 +332,13 @@ class AntigravityAgentRuntime(AgentRuntime):
     def agy_environment(
         *,
         model: str | None = None,
-        context_window_tokens: int = AgentConfig.CONTEXT_WINDOW_TOKENS,
-        auto_compact_percent: int = AgentConfig.AUTO_COMPACT_PERCENT,
+        auto_compact_tokens: int = AgentConfig.AUTO_COMPACT_TOKENS,
     ) -> dict[str, str]:
-        """Return clean `os.environ` with ForeRSI's model-clamped token-budget auto-compaction default."""
+        """Return clean `os.environ` with ForeRSI's model-clamped auto-compaction trigger default."""
         environment = {
             key: value for key, value in os.environ.items() if not key.startswith("ANTIGRAVITY_")
         }
-        effective_window = (
-            resolve_model_context_window(model, target=context_window_tokens)
-            or context_window_tokens
-        )
-        compact_tokens = effective_window * auto_compact_percent // 100
+        compact_tokens = resolve_auto_compact_tokens(model, target=auto_compact_tokens)
         environment.setdefault("AGY_CLI_AUTO_COMPACT_OVERRIDE", str(compact_tokens))
         return environment
 
@@ -424,14 +419,10 @@ class AntigravityAgentRuntime(AgentRuntime):
 
     def launch_environment(self) -> dict[str, str]:
         """Return pane environment variables configuring compaction, status reporting, and hooks."""
-        effective_window = (
-            resolve_model_context_window(
-                self.agent_config.model,
-                target=self.agent_config.context_window_tokens,
-            )
-            or self.agent_config.context_window_tokens
+        compact_tokens = resolve_auto_compact_tokens(
+            self.agent_config.model,
+            target=self.agent_config.auto_compact_tokens,
         )
-        compact_tokens = effective_window * self.agent_config.auto_compact_percent // 100
         environment = {
             "HERDR_AGENT": self.harness_name,
             "AGY_CLI_AUTO_COMPACT_OVERRIDE": os.environ.get(
@@ -1917,6 +1908,7 @@ class AntigravityAgentRuntime(AgentRuntime):
         timeout_seconds: float | None = DEFAULT_EPHEMERAL_TIMEOUT_SECONDS,
         extra_directories: Sequence[Path] = (),
         read_only: bool = False,
+        auto_compact_tokens: int = AgentConfig.AUTO_COMPACT_TOKENS,
     ) -> EphemeralSubagentResult:
         """Execute `agy --print --output-format json` and clean up transient host conversations."""
         model_args = resolve_agy_model_args(model, effort)
@@ -1929,7 +1921,10 @@ class AntigravityAgentRuntime(AgentRuntime):
             cwd=cwd,
             model=resolved_model,
             model_args=model_args,
-            environment=cls.agy_environment(),
+            environment=cls.agy_environment(
+                model=resolved_model,
+                auto_compact_tokens=auto_compact_tokens,
+            ),
             timeout_seconds=timeout_seconds,
             extra_directories=extra_directories,
             read_only=read_only,

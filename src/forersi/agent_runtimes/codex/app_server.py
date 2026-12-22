@@ -6,7 +6,7 @@
 import asyncio
 import json
 import os
-from collections.abc import AsyncGenerator, Callable, Sequence
+from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager, suppress
 from hashlib import sha256
 from importlib.metadata import PackageNotFoundError, version
@@ -24,7 +24,7 @@ from forersi.agent_runtimes.account_profiles import (
     resolve_profile_config_dir,
 )
 from forersi.agent_runtimes.codex.threads import CodexThread
-from forersi.agent_runtimes.context_window import resolve_model_context_window
+from forersi.agent_runtimes.context_window import infer_model_context_capacity
 from forersi.config import AgentConfig
 from forersi.utils.process import (
     BACKGROUND_PROCESS_FLAGS,
@@ -35,6 +35,9 @@ from forersi.utils.process import (
 __all__ = [
     "CodexAppServer",
     "CodexAppServerError",
+    "codex_context_config_overrides",
+    "configured_codex_model",
+    "read_codex_effective_config",
     "resolve_codex_auto_compact_tokens",
 ]
 
@@ -113,6 +116,7 @@ class CodexAppServer:
         self.in_flight_items: dict[str, str] = {}
         self.reconciled_turns: set[str] = set()
         self.active_subagent_turns: set[tuple[str, str]] = set()
+        self.native_config: dict[str, Any] | None = None
         self.last_auto_compact_tokens: int | None = None
         self.collab_running_threads: set[str] = set()
         self.known_subagent_threads: set[str] = set()
@@ -224,8 +228,7 @@ class CodexAppServer:
         thread_id: str | None,
         model: str | None,
         effort: str | None,
-        context_window_tokens: int = AgentConfig.CONTEXT_WINDOW_TOKENS,
-        auto_compact_percent: int = AgentConfig.AUTO_COMPACT_PERCENT,
+        auto_compact_tokens: int = AgentConfig.AUTO_COMPACT_TOKENS,
     ) -> CodexThread:
         """Resume `thread_id` or start a new paginated thread and return `CodexThread`.
 
@@ -238,29 +241,23 @@ class CodexAppServer:
         """
         cwd = str(Path.cwd())
         native = (await self.request("config/read", {"cwd": cwd}))["config"]
+        self.native_config = dict(native) if isinstance(native, dict) else None
         active_model = await self.resolve_active_model(
             native, thread_id=thread_id, requested_model=model
         )
-        overrides: dict[str, Any] = {}
-        resolved_window = resolve_codex_context_window(
-            native,
-            self.codex_home,
-            active_model,
-            target=context_window_tokens,
+        overrides: dict[str, Any] = dict(
+            codex_context_config_overrides(
+                native,
+                self.codex_home,
+                active_model,
+                auto_compact_tokens=auto_compact_tokens,
+            )
         )
-        if native["model_context_window"] is None and resolved_window is not None:
-            overrides["model_context_window"] = resolved_window
-        if (
-            native["model_auto_compact_token_limit"] is None
-            and native.get("model_post_turn_compact_threshold_percent") is None
-        ):
-            overrides["model_post_turn_compact_threshold_percent"] = auto_compact_percent
         self.last_auto_compact_tokens = resolve_codex_auto_compact_tokens(
             native,
             self.codex_home,
             active_model,
-            context_window_tokens=context_window_tokens,
-            auto_compact_percent=auto_compact_percent,
+            auto_compact_tokens=auto_compact_tokens,
         )
         features = native.get("features")
         if native.get("web_search") is None and (
@@ -844,13 +841,13 @@ class CodexAppServer:
         requested_model: str | None,
     ) -> str | None:
         """Return the model slug that will execute turns on this member's Codex thread."""
-        if requested_model:
-            return requested_model
+        if requested_model and requested_model.strip():
+            return requested_model.strip()
         if thread_id is not None:
             existing = (await self.request("thread/read", {"threadId": thread_id}))["thread"]
             if isinstance(existing_model := existing.get("model"), str) and existing_model:
                 return existing_model
-        if isinstance(configured := native.get("model"), str) and configured:
+        if configured := configured_codex_model(native):
             return configured
         models = (await self.request("model/list", {"limit": 50})).get("data") or []
         for entry in models:
@@ -870,87 +867,166 @@ class CodexAppServer:
             logger.debug("Codex app-server: {}", line.decode(errors="replace").rstrip())
 
 
+DEFAULT_CODEX_EFFECTIVE_WINDOW_PERCENT = 95
+
+
+def configured_codex_model(
+    native: Mapping[str, Any],
+    requested_model: str | None = None,
+) -> str | None:
+    """Return `requested_model` when non-empty, else the non-empty `model` from `native`."""
+    if requested_model and requested_model.strip():
+        return requested_model.strip()
+    raw_default = native.get("model")
+    return raw_default.strip() if isinstance(raw_default, str) and raw_default.strip() else None
+
+
+async def read_codex_effective_config(
+    executable: Path,
+    *,
+    codex_home: Path,
+    cwd: Path,
+) -> dict[str, Any]:
+    """Read Codex's resolved config via `app-server` `config/read` (`{}` if unavailable)."""
+    resolved_home = codex_home.expanduser().resolve()
+    resolved_cwd = cwd.expanduser().resolve()
+    server = CodexAppServer()
+    try:
+        await server.start(executable, [], codex_home=str(resolved_home))
+        native = (await server.request("config/read", {"cwd": str(resolved_cwd)}))["config"]
+        if isinstance(native, dict):
+            return dict(native)
+    except (OSError, ValueError, TimeoutError, WebSocketException, CodexAppServerError):
+        pass
+    finally:
+        await server.close()
+    return {}
+
+
+def codex_context_config_overrides(
+    native: dict[str, Any],
+    codex_home: Path,
+    active_model: str | None,
+    *,
+    auto_compact_tokens: int,
+) -> dict[str, int]:
+    """Return Codex config overrides unlocking catalog capacity and setting the compaction limit."""
+    overrides: dict[str, int] = {}
+    max_capacity, effective_pct, allow_window_unlock = resolve_codex_model_window_spec(
+        native, codex_home, active_model
+    )
+    explicit_window = native.get("model_context_window")
+    has_explicit_window = (
+        isinstance(explicit_window, int)
+        and not isinstance(explicit_window, bool)
+        and explicit_window > 0
+    )
+    if not has_explicit_window and allow_window_unlock and max_capacity is not None:
+        overrides["model_context_window"] = max_capacity
+    if (
+        native.get("model_auto_compact_token_limit") is None
+        and native.get("model_post_turn_compact_threshold_percent") is None
+    ):
+        window = explicit_window if has_explicit_window else max_capacity
+        if isinstance(window, int) and window > 0:
+            effective_window = max(1, window * effective_pct // 100)
+            overrides["model_auto_compact_token_limit"] = max(
+                1, min(auto_compact_tokens, effective_window)
+            )
+        else:
+            overrides["model_auto_compact_token_limit"] = max(1, auto_compact_tokens)
+    return overrides
+
+
 def resolve_codex_auto_compact_tokens(
     native: dict[str, Any],
     codex_home: Path,
     active_model: str | None,
     *,
-    context_window_tokens: int,
-    auto_compact_percent: int,
+    auto_compact_tokens: int,
 ) -> int:
-    """Compute Codex's effective auto-compaction token budget from `native` config and catalogs."""
+    """Compute Codex's effective auto-compaction trigger threshold from `native` config and catalogs."""
+    max_capacity, effective_pct, _ = resolve_codex_model_window_spec(
+        native, codex_home, active_model
+    )
+    explicit_window = native.get("model_context_window")
+    window = (
+        explicit_window
+        if isinstance(explicit_window, int)
+        and not isinstance(explicit_window, bool)
+        and explicit_window > 0
+        else max_capacity
+    )
+    effective_window = (
+        max(1, window * effective_pct // 100) if isinstance(window, int) and window > 0 else None
+    )
     explicit_limit = native.get("model_auto_compact_token_limit")
     if (
         isinstance(explicit_limit, int)
         and not isinstance(explicit_limit, bool)
         and explicit_limit > 0
     ):
-        return explicit_limit
-    explicit_window = native.get("model_context_window")
-    if (
-        isinstance(explicit_window, int)
-        and not isinstance(explicit_window, bool)
-        and explicit_window > 0
-    ):
-        window = explicit_window
-    else:
-        window = (
-            resolve_codex_context_window(
-                native, codex_home, active_model, target=context_window_tokens
-            )
-            or context_window_tokens
+        return (
+            min(explicit_limit, effective_window)
+            if effective_window is not None
+            else explicit_limit
         )
     raw_pct = native.get("model_post_turn_compact_threshold_percent")
-    pct = (
-        raw_pct
-        if isinstance(raw_pct, int) and not isinstance(raw_pct, bool) and 1 <= raw_pct <= 100
-        else auto_compact_percent
-    )
-    return max(1, window * pct // 100)
+    if (
+        isinstance(raw_pct, int)
+        and not isinstance(raw_pct, bool)
+        and 1 <= raw_pct <= 100
+        and effective_window is not None
+    ):
+        return max(1, effective_window * raw_pct // 100)
+    if effective_window is not None:
+        return max(1, min(auto_compact_tokens, effective_window))
+    return max(1, auto_compact_tokens)
 
 
-def resolve_codex_context_window(
+def resolve_codex_model_window_spec(
     native: dict[str, Any],
     codex_home: Path,
     active_model: str | None,
-    *,
-    target: int,
-) -> int | None:
-    """Resolve `min(target, max_capacity)` for `active_model` across Codex catalogs and defaults."""
+) -> tuple[int | None, int, bool]:
+    """Return `(max_context_window, effective_context_window_percent, allow_window_unlock)`."""
     if catalog_setting := native.get("model_catalog_json"):
         catalog_path = Path(str(catalog_setting)).expanduser()
         if not catalog_path.is_absolute():
             catalog_path = codex_home / catalog_path
-        return catalog_context_window(catalog_path, active_model, target=target)
+        effective_slug = active_model or default_catalog_model_slug(catalog_path)
+        capacity, pct = catalog_window_spec(catalog_path, effective_slug)
+        return capacity, pct, True
 
     providers = native.get("model_providers")
     provider_name = native.get("model_provider")
     provider_config = (
         providers.get(provider_name) if isinstance(providers, dict) and provider_name else None
     ) or {}
+    has_custom_endpoint = isinstance(provider_config, dict) and bool(
+        provider_config.get("base_url") or provider_config.get("model_catalog_url")
+    )
     uses_openai_catalog = (
-        provider_name in (None, "openai", "openai-http")
-        and isinstance(provider_config, dict)
-        and not provider_config.get("base_url")
-        and not provider_config.get("model_catalog_url")
+        provider_name in (None, "openai", "openai-http") and not has_custom_endpoint
     )
     if uses_openai_catalog:
-        cached = catalog_context_window(
-            codex_home / "models_cache.json", active_model, target=target
-        )
-        if cached is not None:
-            return cached
-    return resolve_model_context_window(active_model, target=target)
+        cache_path = codex_home / "models_cache.json"
+        effective_slug = active_model or default_catalog_model_slug(cache_path)
+        capacity, pct = catalog_window_spec(cache_path, effective_slug)
+        if capacity is not None:
+            return capacity, pct, True
+    if isinstance(provider_config, dict) and provider_config.get("model_catalog_url"):
+        return None, DEFAULT_CODEX_EFFECTIVE_WINDOW_PERCENT, False
+    return (
+        infer_model_context_capacity(active_model),
+        DEFAULT_CODEX_EFFECTIVE_WINDOW_PERCENT,
+        not has_custom_endpoint,
+    )
 
 
-def catalog_context_window(
-    catalog_path: Path,
-    model_slug: str | None,
-    *,
-    target: int,
-) -> int | None:
-    """Read `max_context_window` (or `context_window`) for `model_slug` from a Codex catalog JSON."""
-    if not model_slug or not catalog_path.is_file():
+def default_catalog_model_slug(catalog_path: Path) -> str | None:
+    """Return the first model slug listed in a Codex `models_cache.json` / catalog file."""
+    if not catalog_path.is_file():
         return None
     try:
         models = json.loads(catalog_path.read_bytes()).get("models")
@@ -958,6 +1034,25 @@ def catalog_context_window(
         return None
     if not isinstance(models, list):
         return None
+    for entry in models:
+        if isinstance(entry, dict) and isinstance(slug := entry.get("slug"), str) and slug.strip():
+            return slug.strip()
+    return None
+
+
+def catalog_window_spec(
+    catalog_path: Path,
+    model_slug: str | None,
+) -> tuple[int | None, int]:
+    """Read `(max_context_window, effective_context_window_percent)` from a Codex catalog JSON."""
+    if not model_slug or not catalog_path.is_file():
+        return None, DEFAULT_CODEX_EFFECTIVE_WINDOW_PERCENT
+    try:
+        models = json.loads(catalog_path.read_bytes()).get("models")
+    except (OSError, json.JSONDecodeError, AttributeError):
+        return None, DEFAULT_CODEX_EFFECTIVE_WINDOW_PERCENT
+    if not isinstance(models, list):
+        return None, DEFAULT_CODEX_EFFECTIVE_WINDOW_PERCENT
     normalized = model_slug.strip().lower()
     for entry in models:
         if not isinstance(entry, dict):
@@ -965,7 +1060,15 @@ def catalog_context_window(
         slug = entry.get("slug")
         if isinstance(slug, str) and slug.strip().lower() == normalized:
             capacity = entry.get("max_context_window") or entry.get("context_window")
+            raw_pct = entry.get("effective_context_window_percent")
+            pct = (
+                raw_pct
+                if isinstance(raw_pct, int)
+                and not isinstance(raw_pct, bool)
+                and 1 <= raw_pct <= 100
+                else DEFAULT_CODEX_EFFECTIVE_WINDOW_PERCENT
+            )
             if isinstance(capacity, int) and capacity > 0:
-                return min(target, capacity)
-            return None
-    return None
+                return capacity, pct
+            return None, pct
+    return None, DEFAULT_CODEX_EFFECTIVE_WINDOW_PERCENT

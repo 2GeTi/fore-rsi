@@ -25,7 +25,7 @@ from pathlib import Path
 from forersi.agent_runtimes.antigravity.usage import apply_agy_record, find_agy_transcript
 from forersi.agent_runtimes.claude_code.usage import apply_claude_record
 from forersi.agent_runtimes.codex.usage import apply_codex_record
-from forersi.agent_runtimes.context_window import resolve_model_context_window
+from forersi.agent_runtimes.context_window import resolve_auto_compact_tokens
 from forersi.agent_runtimes.pi.usage import apply_pi_record
 from forersi.agent_runtimes.saved_transcript import list_saved_member_transcript_files
 from forersi.agent_runtimes.transcript_heritage import (
@@ -39,6 +39,7 @@ from forersi.agent_runtimes.usage_store import (
     stat_sig,
     update_incremental_jsonl_ledger,
 )
+from forersi.config import AgentConfig
 from forersi.utils.paths import replace_path, write_private_text
 from forersi.utils.process import BACKGROUND_PROCESS_FLAGS
 from forersi.workflow_runtimes.exploration_pool import collect_workspace_code_footprint
@@ -556,7 +557,7 @@ def evaluate_host_transcript_watermark(
     call_count = 0
     latest_prompt_tokens = 0
     compaction_events = 0
-    auto_compact_tokens = 160_000
+    auto_compact_tokens = AgentConfig.AUTO_COMPACT_TOKENS
     root_model = ""
     read_keys: frozenset[str] = frozenset()
 
@@ -572,7 +573,11 @@ def evaluate_host_transcript_watermark(
         call_count = raw_calls if isinstance(raw_calls, int) else 0
         latest_prompt_tokens = raw_latest if isinstance(raw_latest, int) else 0
         compaction_events = raw_comp if isinstance(raw_comp, int) else 0
-        auto_compact_tokens = raw_auto if isinstance(raw_auto, int) and raw_auto > 0 else 160_000
+        auto_compact_tokens = (
+            raw_auto
+            if isinstance(raw_auto, int) and raw_auto > 0
+            else AgentConfig.AUTO_COMPACT_TOKENS
+        )
         root_model = str(cached_payload.get("root_model") or "")
         raw_reads = cached_payload.get("reads_since_compaction")
         if isinstance(raw_reads, list):
@@ -591,8 +596,7 @@ def evaluate_host_transcript_watermark(
         call_count = trace.call_count
         latest_prompt_tokens = trace.latest_prompt_tokens
         root_model = trace.root_model or snap.current_model or ""
-        window = resolve_model_context_window(root_model or None, target=200_000) or 200_000
-        auto_compact_tokens = max(1, window * 80 // 100)
+        auto_compact_tokens = resolve_auto_compact_tokens(root_model or None)
         if git_meta_dir.is_dir():
             with suppress(OSError):
                 tmp_cache = cache_file.with_suffix(".json.tmp")

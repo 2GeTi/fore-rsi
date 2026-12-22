@@ -357,8 +357,7 @@ class SidecarWatchdogWorkflow(
             )
             async with self.agent_scheduler.role_quota_update(
                 effective_roles,
-                context_window_tokens=new_submission.agent_team.effective_context_window_tokens,
-                auto_compact_percent=new_submission.agent_team.effective_auto_compact_percent,
+                auto_compact_tokens=new_submission.agent_team.effective_auto_compact_tokens,
                 elastic_slots=new_submission.agent_team.elastic_slots,
             ):
                 self.task.publish_task(new_submission)
