@@ -3,26 +3,21 @@ SPDX-License-Identifier: Apache-2.0
 SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 #}
 
-Stage 2 (`IMPLEMENT_SLICE_AND_VERIFY`): Isolated worktree slice execution, subtraction, and real-data capability probes (`mode={{ mode | default("evolve") }}`, `scope={{ scope | default("major_structural") }}`).
-- Repository root: `{{ repository_root }}` | `allow_remote_pr_actions`: `{{ allow_remote_pr_actions | default(false) }}`
-{% if active_candidate_id is defined and active_candidate_id %}- Active candidate: `#{{ active_candidate_id }}` | worktree: `{{ active_worktree_path }}`
-{% endif %}{% if operator_intent_path is defined and operator_intent_path %}- Operator intent ledger: `{{ operator_intent_path }}`
-{% endif %}{% if plan_artifact_path is defined and plan_artifact_path %}- Frozen Stage-1 plan: `{{ plan_artifact_path }}`
-{% endif %}{% if planned_slices is defined and planned_slices %}- Frozen slice checklist ({{ (completed_slice_ids | default([])) | length }}/{{ planned_slices | length }} completed):
-{% for s in planned_slices %}  - `{{ s.slice_id }}` ({% if s.slice_id in (completed_slice_ids | default([])) %}DONE{% else %}PENDING{% endif %}, `{{ s.expected_net_direction }}`): modules=`{{ s.target_modules | join(", ") }}` | probe=`{{ s.fast_probe_command }}`
-{% endfor %}{% endif %}{% if superseded_paths_to_delete is defined and superseded_paths_to_delete %}- Planned deletions: `{{ superseded_paths_to_delete | join("`, `") }}`
-{% endif %}{% if verification_plan is defined and verification_plan %}- Final verification commands: `{{ verification_plan | join("`; `") }}`
-{% endif %}{% if principle_paths is defined and principle_paths %}- Topic standards: {% for p in principle_paths %}`{{ p }}`{% if not loop.last %}, {% endif %}{% endfor %}
-{% endif %}{% if feedback is defined and feedback %}- Prior feedback:
+Let's execute Stage 2 (`IMPLEMENT_SLICE_AND_VERIFY`, mode `{{ mode | default("evolve") }}`, scope `{{ scope | default("major_structural") }}`) inside our isolated Git worktree.
+- Repository root: `{{ repository_root }}` (remote GitHub PR actions {{ "allowed" if (allow_remote_pr_actions | default(false)) else "disabled" }}){% if active_candidate_id is defined and active_candidate_id %}; active candidate `#{{ active_candidate_id }}` at `{{ active_worktree_path }}`{% endif %}
+{% if operator_intent_path is defined and operator_intent_path %}- Operator task charter: `{{ operator_intent_path }}`{% if plan_artifact_path is defined and plan_artifact_path %}; frozen Stage-1 plan: `{{ plan_artifact_path }}`{% endif %}
+{% endif %}{% if planned_slices is defined and planned_slices %}- Frozen slice progress ({{ (completed_slice_ids | default([])) | length }}/{{ planned_slices | length }} completed):
+{% for s in planned_slices %}  - `{{ s.slice_id }}` [{% if s.slice_id in (completed_slice_ids | default([])) %}done{% else %}pending{% endif %}, `{{ s.expected_net_direction }}`]: modules {{ s.target_modules | human_list(code=true) }} | `<3s` probe: `{{ s.fast_probe_command }}`
+{% endfor %}{% endif %}{% if superseded_paths_to_delete is defined and superseded_paths_to_delete %}- Superseded paths scheduled for deletion: {{ superseded_paths_to_delete | human_list(code=true) }}
+{% endif %}{% if verification_plan is defined and verification_plan %}- Final verification commands once slices finish: {{ verification_plan | human_list(code=true) }}
+{% endif %}{% if principle_paths is defined and principle_paths %}- Topic standards on disk: {{ principle_paths | human_list(code=true) }}
+{% endif %}{% if feedback is defined and feedback %}
+Feedback to resolve cleanly:
 {{ feedback }}
 {% endif %}
-
-Actions:
-- Allocate or reuse the candidate worktree via `{{ create_tool }}` and work slice by slice in `<=800`-line parallel full-module reads, untangling oversized multi-responsibility modules and deleting inherited dead branches or superseded paths in one cut instead of appending patches to crowded files.
-- During iteration, run `<3s` real-data capability probes (`fast_probe_command`) per slice (feeding real on-disk session directories, SQLite/JSON stores, or live subprocesses and dissecting actual output payloads, state transitions, or rendered frames rather than treating empty `import` or exit-code-0 smoke checks as proof), then submit `action="next_slice"` as each clean slice settles (the host relays automatically onto a fresh zero-compaction session at context watermarks). Delete ephemeral probes before commit and never add isolated unit tests, fake fixtures, `read_text()` source-regex assertions, or stream mocks to `tests/` (relying on full-module causal logic verification plus `scripts/verify_local.py`'s wheel E2E suite, pruning obsolete assertions alongside deleted code without weakening active baseline checks).
-- Before advancing slices or settling, use `git diff` only to locate touched files (never inspect `git diff` hunks alone): proactively re-read `shared/operator_intent.md` and matched topic standards (`[SELF-READ & EXPLICIT PRINCIPLE/INTENT ARTICULATION REQUIRED BEFORE SETTLING]`) in full alongside complete post-edit target modules, upstream callers and downstream consumers (checking full-chain ordering, single-owner state, and leftover dead code), complete rendered prompts and full document chapters outside the diff, and `Base -> Current` module line-count footprints (never a silent `read_file` box-tick), and explicitly state in `summary_of_evidence`: (1) complete original user intent and unmet acceptance targets, (2) verified slice outcomes alongside still-unresolved defects or remaining slices, and (3) the governing principles applied plus firsthand full-module files and `<3s` real-data probe outputs inspected directly.
-- Once all pending slices are done, run `uv run --no-sync python scripts/verify_local.py` once (or attach `zero_code_repro_command` / `zero_code_disproof_log_evidence` for a zero-code closure) and submit `action="ready_to_settle"`. Never run `git push` or `gh pr` when `allow_remote_pr_actions` is `false`.
-
-{% include "principles/core_principles.j2" %}
-
-Submit via `{{ step_tool }}`.
+{% include "principles/periodic_principles_refresh.j2" %}
+How to execute and verify this slice:
+- Allocate or reuse your candidate worktree via `{{ create_tool }}` and work slice by slice using `<= 800`-line parallel full-module reads, untangling crowded modules and deleting superseded paths or dead branches in one cut rather than appending patches.
+- Run each slice's `<3s` real-data capability probe (`fast_probe_command`) against real on-disk session stores, transcripts, or subprocesses and inspect the actual output payloads, rendered prompts, or state transitions directly (never treating an empty `import` or exit code `0` as proof). Submit `action="next_slice"` as each clean slice settles so the host can relay onto a fresh zero-compaction window whenever context grows. Delete ephemeral probe scripts before commit, and never add isolated unit tests, fake fixtures, `read_text()` source-regex tests, or stream mocks to `tests/` (prune obsolete assertions alongside deleted code while keeping active E2E lifecycle assertions intact).
+- Before advancing slices or marking ready to settle, use `git diff` strictly to locate which files changed, and never review from diff hunks alone. Read `shared/operator_intent.md` and matched topic standards in full alongside the complete post-edit target modules, their upstream callers and downstream consumers (checking single-owner state, ordering, and dead code), complete rendered prompts and full doc chapters outside the diff, and `Base -> Current` line-count footprints.
+- Once all pending slices are done, run `uv run --no-sync python scripts/verify_local.py` once (or attach `zero_code_repro_command` and `zero_code_disproof_log_evidence` on a zero-code closure), write out a clear conversational reply (and matching `summary_of_evidence`) stating the user's complete original intent and unmet targets, verified slice outcomes plus any remaining work, and the governing principles and full files/probe outputs verified beyond `git diff`, and submit `action="ready_to_settle"` via `{{ step_tool }}`. Never run `git push` or `gh pr` when `allow_remote_pr_actions` is `false`.

@@ -15,7 +15,7 @@ window.FORERSI_SITE_COPY = {
     heroEyebrow: "The best user of AI is AI itself",
     heroTitleHtml: 'Recursive self-improvement<br class="desk-br" /> for agent teams',
     heroDesc:
-      "A CLI and terminal workspace coordinating Claude Code, Codex, Antigravity, and Pi in isolated Git worktrees to run real benchmarks, pass blind review, and evolve workflows.",
+      "You get a good night's sleep while the agent team does the research. ForeRSI directs them through the night to come up with ideas, write code, run experiments, and even improve themselves, pushing hard problems to their limit.",
     copy: "Copy",
     copied: "Copied",
     btnStart: "Get started",
@@ -185,7 +185,7 @@ forersi stop --session sglang-throughput`,
     heroEyebrow: "最好的 AI 使用者，是 AI 自己",
     heroTitleHtml: '面向 Agent 团队的<br class="desk-br" />递归自我改进框架',
     heroDesc:
-      "调度 Claude Code、Codex、Antigravity 与 Pi 在隔离 Git 工作树中并行改码、运行实验并经独立盲审推进的命令行与终端工作区。",
+      "你负责养好身体睡大觉，Agent 团队负责做研究。ForeRSI 指挥它们连夜提想法、写代码、跑实验，甚至提升自己，一路把难题推到极限。",
     copy: "复制",
     copied: "已复制",
     btnStart: "快速开始",

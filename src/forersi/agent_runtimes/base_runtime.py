@@ -12,19 +12,37 @@ from abc import ABC, abstractmethod
 from collections import deque
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import AsyncExitStack, suppress
+from dataclasses import replace
 from pathlib import Path
-from typing import ClassVar, Literal, TypedDict
+from typing import ClassVar, Literal, Protocol, TypedDict, cast
 from urllib.parse import quote
 
 from loguru import logger
+from mcp.server.mcpserver.exceptions import ToolError
 
-from forersi.agent_runtimes.account_profiles import active_account_profile_stamp
-from forersi.agent_runtimes.context_window import resolve_model_context_window
+from forersi.agent_runtimes.account_profiles import (
+    ISOLATED_PROFILE_HARNESSES,
+    SIGNED_OUT_PROFILE_ID,
+    activate_account_profile,
+    active_account_profile_id,
+    active_account_profile_stamp,
+    classify_profile_quota_or_auth_fault,
+    extract_quota_reset_timestamp,
+    list_account_profiles,
+    models_match_quota_key,
+    record_profile_quota_exhausted,
+    select_healthy_backup_profile,
+)
+from forersi.agent_runtimes.context_window import resolve_auto_compact_tokens
 from forersi.agent_runtimes.ephemeral import (
     DEFAULT_EPHEMERAL_TIMEOUT_SECONDS,
+    EphemeralSubagentError,
     EphemeralSubagentResult,
+    merge_ephemeral_results,
+    unpriced_budget_model_error,
 )
 from forersi.agent_runtimes.pane_activation import get_pane_activation_manager
+from forersi.agent_runtimes.pricing import resolve_model_pricing
 from forersi.agent_runtimes.tool_mcp import (
     AgentTool,
     ToolMcpHost,
@@ -66,6 +84,37 @@ class PromptStartTimeout(RuntimeError):
     """The caller stopped waiting for a start that the runtime can still acknowledge."""
 
 
+class BudgetCapableEphemeralRuntime(Protocol):
+    """Structural contract for runtimes (`supports_ephemeral_budget = True`) enforcing mid-run USD caps."""
+
+    async def resolve_ephemeral_model(
+        self,
+        executable: Path,
+        *,
+        model: str | None = None,
+        timeout_seconds: float | None = None,
+    ) -> str | None:
+        """Resolve the effective model identifier used by `run_ephemeral_subagent`."""
+        ...
+
+    async def run_ephemeral_subagent(
+        self,
+        executable: Path,
+        *,
+        prompt: str,
+        cwd: Path,
+        model: str | None = None,
+        effort: ReasoningEffort | None = None,
+        timeout_seconds: float | None = DEFAULT_EPHEMERAL_TIMEOUT_SECONDS,
+        extra_directories: Sequence[Path] = (),
+        read_only: bool = False,
+        max_cost_usd: float | None = None,
+        auto_compact_tokens: int = AgentConfig.AUTO_COMPACT_TOKENS,
+    ) -> EphemeralSubagentResult:
+        """Execute a headless ephemeral subagent enforcing `max_cost_usd` mid-run."""
+        ...
+
+
 class AgentRuntime(ABC):
     """Manage one workflow member's native CLI conversation, MCP endpoint, and terminal pane.
 
@@ -78,6 +127,7 @@ class AgentRuntime(ABC):
 
     harness_name: ClassVar[str]
     supports_ephemeral_subagent: ClassVar[bool] = False
+    supports_ephemeral_budget: ClassVar[bool] = False
     TERMINAL_READY_TIMEOUT_MS: ClassVar[int] = 90_000
     launched_profile_stamp: tuple[str, int, int] | None = None
     profile_reload_pending: bool = False
@@ -1080,20 +1130,16 @@ class AgentRuntime(ABC):
         return self.live_model_selection or (self.agent_config.model, self.agent_config.effort)
 
     def effective_auto_compact_tokens(self) -> int:
-        """Return the active conversation's effective auto-compaction token budget."""
+        """Return the active conversation's effective auto-compaction trigger threshold."""
         selected_model = (
             self.live_model_selection[0]
             if self.live_model_selection and self.live_model_selection[0]
             else None
         ) or self.agent_config.model
-        window = (
-            resolve_model_context_window(
-                selected_model,
-                target=self.agent_config.context_window_tokens,
-            )
-            or self.agent_config.context_window_tokens
+        return resolve_auto_compact_tokens(
+            selected_model,
+            target=self.agent_config.auto_compact_tokens,
         )
-        return max(1, window * self.agent_config.auto_compact_percent // 100)
 
     def record_model_selection(self, model: object, effort: object = None) -> None:
         """Publish a changed native selection without modifying the scheduler's allocation."""
@@ -1640,6 +1686,29 @@ class AgentRuntime(ABC):
             self.pane_id = self.terminal_id = None
 
     @classmethod
+    async def ensure_ephemeral_standby(cls, *, model: str | None = None) -> bool:
+        """Verify `can_open_standby`, rotating to an authenticated backup profile when eligible."""
+        if await cls.can_open_standby(model=model):
+            return True
+        harness_key = cls.harness_name
+        if harness_key not in ISOLATED_PROFILE_HARNESSES:
+            return False
+        current_id = active_account_profile_id(harness_key)
+        if current_id == SIGNED_OUT_PROFILE_ID:
+            return False
+        for candidate in list_account_profiles(harness_key):
+            if candidate.profile_id == current_id or any(
+                models_match_quota_key(model, key) for key, _ in candidate.exhausted_models
+            ):
+                continue
+            if activate_account_profile(
+                harness_key, candidate.profile_id
+            ) and await cls.can_open_standby(model=model):
+                return True
+        activate_account_profile(harness_key, current_id)
+        return False
+
+    @classmethod
     async def run_ephemeral_subagent(
         cls,
         executable: Path,
@@ -1651,6 +1720,7 @@ class AgentRuntime(ABC):
         timeout_seconds: float | None = DEFAULT_EPHEMERAL_TIMEOUT_SECONDS,
         extra_directories: Sequence[Path] = (),
         read_only: bool = False,
+        auto_compact_tokens: int = AgentConfig.AUTO_COMPACT_TOKENS,
     ) -> EphemeralSubagentResult:
         """Execute a one-shot headless non-interactive subagent turn without persisting sessions."""
         _ = (
@@ -1662,10 +1732,203 @@ class AgentRuntime(ABC):
             timeout_seconds,
             extra_directories,
             read_only,
+            auto_compact_tokens,
         )
         raise NotImplementedError(
             f"{cls.harness_name!r} does not expose a headless ephemeral subagent mode."
         )
+
+    @classmethod
+    async def run_ephemeral_subagent_with_failover(
+        cls,
+        executable: Path,
+        *,
+        prompt: str,
+        cwd: Path,
+        model: str | None = None,
+        effort: ReasoningEffort | None = None,
+        timeout_seconds: float | None = DEFAULT_EPHEMERAL_TIMEOUT_SECONDS,
+        extra_directories: Sequence[Path] = (),
+        read_only: bool = False,
+        max_cost_usd: float | None = None,
+        auto_compact_tokens: int = AgentConfig.AUTO_COMPACT_TOKENS,
+    ) -> EphemeralSubagentResult:
+        """Execute `run_ephemeral_subagent`, preserving remaining time and USD budget across profile failover."""
+        if max_cost_usd is not None and not cls.supports_ephemeral_budget:
+            raise RuntimeError(
+                f"Harness {cls.harness_name!r} does not report token usage mid-run and cannot "
+                "enforce a USD budget cap."
+            )
+        started_at = time.monotonic()
+        tried_profiles: set[str] = set()
+        harness_key = cls.harness_name
+        supports_profiles = harness_key in ISOLATED_PROFILE_HARNESSES
+        prior_usage: EphemeralSubagentResult | None = None
+
+        while True:
+            current_profile = (
+                active_account_profile_id(harness_key) if supports_profiles else "default"
+            )
+            tried_profiles.add(current_profile)
+            if timeout_seconds is not None:
+                remaining_timeout = timeout_seconds - (time.monotonic() - started_at)
+                if remaining_timeout <= 0.0:
+                    return merge_ephemeral_results(
+                        prior_usage,
+                        EphemeralSubagentResult(
+                            harness=harness_key,
+                            model=model,
+                            output="",
+                            timed_out=True,
+                        ),
+                    )
+            else:
+                remaining_timeout = None
+
+            resolved_model: str | None = None
+            if max_cost_usd is not None:
+                budget_runtime = cast(BudgetCapableEphemeralRuntime, cls)
+                try:
+                    resolved_model = await budget_runtime.resolve_ephemeral_model(
+                        executable,
+                        model=model,
+                        timeout_seconds=remaining_timeout,
+                    )
+                except TimeoutError as exc:
+                    if timeout_seconds is not None and (
+                        time.monotonic() - started_at
+                    ) >= timeout_seconds:
+                        return merge_ephemeral_results(
+                            prior_usage,
+                            EphemeralSubagentResult(
+                                harness=harness_key,
+                                model=model,
+                                output="",
+                                timed_out=True,
+                            ),
+                        )
+                    raise RuntimeError(
+                        f"Timed out resolving effective {harness_key} model before USD budget check."
+                    ) from exc
+                if resolved_model is None or resolve_model_pricing(resolved_model) is None:
+                    clean_requested = model.strip() if model and model.strip() else None
+                    model_label = (
+                        repr(resolved_model)
+                        if resolved_model
+                        else (
+                            repr(clean_requested)
+                            if clean_requested
+                            else f"default {harness_key} model"
+                        )
+                    )
+                    raise unpriced_budget_model_error(model_label)
+                spent_so_far = (
+                    prior_usage.accumulated_cost_usd
+                    if prior_usage is not None and prior_usage.accumulated_cost_usd is not None
+                    else 0.0
+                )
+                remaining_budget = max_cost_usd - spent_so_far
+                if remaining_budget <= 0.0:
+                    assert prior_usage is not None
+                    return replace(prior_usage, output="", budget_exceeded=True)
+                if timeout_seconds is not None:
+                    remaining_timeout = timeout_seconds - (time.monotonic() - started_at)
+                    if remaining_timeout <= 0.0:
+                        return merge_ephemeral_results(
+                            prior_usage,
+                            EphemeralSubagentResult(
+                                harness=harness_key,
+                                model=resolved_model or model,
+                                output="",
+                                timed_out=True,
+                            ),
+                        )
+            else:
+                remaining_budget = None
+
+            try:
+                if remaining_budget is not None:
+                    attempt_result = await cast(
+                        BudgetCapableEphemeralRuntime, cls
+                    ).run_ephemeral_subagent(
+                        executable,
+                        prompt=prompt,
+                        cwd=cwd,
+                        model=model,
+                        effort=effort,
+                        timeout_seconds=remaining_timeout,
+                        extra_directories=extra_directories,
+                        read_only=read_only,
+                        max_cost_usd=remaining_budget,
+                        auto_compact_tokens=auto_compact_tokens,
+                    )
+                else:
+                    attempt_result = await cls.run_ephemeral_subagent(
+                        executable,
+                        prompt=prompt,
+                        cwd=cwd,
+                        model=model,
+                        effort=effort,
+                        timeout_seconds=remaining_timeout,
+                        extra_directories=extra_directories,
+                        read_only=read_only,
+                        auto_compact_tokens=auto_compact_tokens,
+                    )
+                return merge_ephemeral_results(prior_usage, attempt_result)
+            except ToolError as error:
+                if isinstance(error, EphemeralSubagentError) and error.partial_result is not None:
+                    prior_usage = merge_ephemeral_results(prior_usage, error.partial_result)
+                if (
+                    max_cost_usd is not None
+                    and prior_usage is not None
+                    and (prior_usage.accumulated_cost_usd or 0.0) > max_cost_usd
+                ):
+                    return replace(prior_usage, output="", budget_exceeded=True)
+                if timeout_seconds is not None and (time.monotonic() - started_at) >= timeout_seconds:
+                    return merge_ephemeral_results(
+                        prior_usage,
+                        EphemeralSubagentResult(
+                            harness=harness_key,
+                            model=model,
+                            output="",
+                            timed_out=True,
+                        ),
+                    )
+                detail = str(error)
+                is_quota_fault, is_auth_fault = classify_profile_quota_or_auth_fault(detail)
+                if supports_profiles and (is_quota_fault or is_auth_fault):
+                    now = time.time()
+                    live_model = (
+                        prior_usage.model
+                        if prior_usage is not None and prior_usage.model
+                        else (resolved_model or model)
+                    )
+                    record_profile_quota_exhausted(
+                        harness_key,
+                        current_profile,
+                        model=None if is_auth_fault else model,
+                        runtime_model=live_model,
+                        reason=detail,
+                        resets_at=(
+                            None
+                            if is_auth_fault
+                            else extract_quota_reset_timestamp(detail, now=now)
+                        ),
+                        now=now,
+                    )
+                    backup = select_healthy_backup_profile(
+                        harness_key,
+                        current_profile_id=current_profile,
+                        model=model,
+                        now=now,
+                    )
+                    if (
+                        backup is not None
+                        and backup.profile_id not in tried_profiles
+                        and activate_account_profile(harness_key, backup.profile_id)
+                    ):
+                        continue
+                raise
 
 
 def member_pane_key(workgroup_name: str, agent_name: str) -> str:

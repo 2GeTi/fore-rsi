@@ -238,6 +238,7 @@ def render_neutral_cross_sections(
             advisories.extend(drift_a)
 
     env = get_cached_prompt_environment(prompts_dirs) if prompts_dirs else None
+    core_principles_text = render_core_principles_text(prompts_dirs)
     render_role_fn = getattr(workflow_obj, "render_role_prompt", None)
     common_system_text = ""
 
@@ -256,6 +257,12 @@ def render_neutral_cross_sections(
         raw_system = (agent.system_prompt or "").strip()
         if not raw_system:
             continue
+        if core_principles_text and raw_system.count(core_principles_text) > 1:
+            violations.append(
+                f"[{workflow_name}::{role_name} :: SYSTEM (M0)] Duplicate "
+                f"`principles/core_principles.j2` inclusion ({raw_system.count(core_principles_text)}x) "
+                "in merged role system prompt; include it once in `common/system.j2`."
+            )
         if common_system_text and common_system_text in raw_system:
             role_only_prompt = raw_system.replace(common_system_text, "").strip()
             display_prompt = f"[Inherits Team :: COMMON_SYSTEM (M0)]\n\n{role_only_prompt}"
@@ -277,6 +284,7 @@ def render_neutral_cross_sections(
             task_path=task_path,
             prompts_dirs=prompts_dirs,
             state_graphs=state_graphs,
+            role_instances=role_instances,
             role_schemas=role_schemas,
             has_explicit_references=has_explicit_references,
             record_section=record_section,
@@ -285,6 +293,13 @@ def render_neutral_cross_sections(
         )
 
     for spec in companion_specs:
+        raw_comp_sys = (spec.agent_instance.system_prompt or "").strip()
+        if core_principles_text and raw_comp_sys.count(core_principles_text) > 1:
+            violations.append(
+                f"[{workflow_name}::{spec.role_name} :: SYSTEM] Duplicate "
+                f"`principles/core_principles.j2` inclusion ({raw_comp_sys.count(core_principles_text)}x) "
+                "in merged companion sidecar system prompt."
+            )
         render_companion_sidecar_sections(
             spec=spec,
             parent_workflow_obj=workflow_obj,
@@ -306,7 +321,6 @@ def render_neutral_cross_sections(
         telemetry_probe_root=telemetry_probe_root,
     )
 
-    core_principles_text = render_core_principles_text(prompts_dirs)
     deduped_sections, _ = deduplicate_shared_principle_blocks(raw_sections, core_principles_text)
     return deduped_sections, violations, advisories
 
@@ -319,6 +333,7 @@ def render_graph_and_extra_templates(
     task_path: Path,
     prompts_dirs: Sequence[Path],
     state_graphs: Sequence[StateGraph[Any]],
+    role_instances: Mapping[str, BaseAgent],
     role_schemas: Mapping[str, Mapping[str, Mapping[str, Any]]],
     has_explicit_references: bool,
     record_section: Callable[..., None],
@@ -330,6 +345,10 @@ def render_graph_and_extra_templates(
     rendered_bodies_by_template: dict[str, list[str]] = defaultdict(list)
     extended_parents: set[str] = set()
     role_by_prefix = {role.lower(): role for role in role_schemas}
+    for role_name, instance in role_instances.items():
+        cls_prefix = type(instance).__name__.removesuffix("Agent").lower()
+        if cls_prefix:
+            role_by_prefix.setdefault(cls_prefix, role_name)
 
     for root in prompts_dirs:
         for j2_path in root.rglob("*.j2"):
@@ -346,7 +365,7 @@ def render_graph_and_extra_templates(
     for graph in state_graphs:
         owning_role, _ = match_role_for_graph(graph, role_schemas)
         total_specs = len(graph.specs)
-        pending_branch_probes: list[tuple[str, str, str, tuple[str, ...]]] = []
+        pending_branch_probes: list[tuple[str, str, str, tuple[str, ...], Mapping[str, Any]]] = []
 
         for idx, step_spec in enumerate(graph.specs.values()):
             if not step_spec.template:
@@ -374,36 +393,39 @@ def render_graph_and_extra_templates(
                 rendered_templates.add(step_spec.template)
                 rendered_bodies_by_template[step_spec.template].append(rendered_step)
                 pending_branch_probes.append(
-                    (str(step_spec.state), milestone, step_spec.template, exit_tools)
+                    (
+                        str(step_spec.state),
+                        milestone,
+                        step_spec.template,
+                        exit_tools,
+                        step_overrides,
+                    )
                 )
             except (TemplateError, TypeError, AttributeError, ValueError) as err:
                 violations.append(f"[{workflow_name}::{title}] {err}")
 
-        # Stage: probe uncovered boolean mode flags (such as `menu_mode=true`) on graph templates.
-        for state_label, milestone, template_rel, exit_tools in pending_branch_probes:
-            for flag_name, default_bool in discover_boolean_mode_flags(env, template_rel):
-                flipped_val = not default_bool
-                with suppress(TemplateError, TypeError, AttributeError, ValueError):
-                    variant_body = render_ast_probed(
-                        env,
-                        template_rel,
-                        workflow_obj,
-                        task_path,
-                        role_schemas.get(owning_role, {}),
-                        exit_tools,
-                        context_overrides={flag_name: flipped_val},
-                    )
-                    if is_distinct_branch_variant(
-                        variant_body,
-                        rendered_bodies_by_template[template_rel],
-                    ):
-                        flag_literal = "true" if flipped_val else "false"
-                        variant_title = (
-                            f"{owning_role} :: {state_label} "
-                            f"[{flag_name}={flag_literal}] ({milestone})"
-                        )
-                        record_section(owning_role, variant_title, variant_body)
-                        rendered_bodies_by_template[template_rel].append(variant_body)
+        # Stage: probe uncovered boolean mode flags (such as `menu_mode=true` or `compaction_reanchor_due=true`).
+        for (
+            state_label,
+            milestone,
+            template_rel,
+            exit_tools,
+            base_overrides,
+        ) in pending_branch_probes:
+            probe_template_boolean_variants(
+                env=env,
+                template_rel=template_rel,
+                owning_role=owning_role,
+                state_label=state_label,
+                milestone=milestone,
+                workflow_obj=workflow_obj,
+                task_path=task_path,
+                tool_schemas=role_schemas.get(owning_role, {}),
+                exit_tools=exit_tools,
+                base_overrides=base_overrides,
+                existing_bodies=rendered_bodies_by_template[template_rel],
+                record_section=record_section,
+            )
 
     for root in prompts_dirs:
         for j2_path in sorted(root.rglob("*.j2")):
@@ -416,7 +438,8 @@ def render_graph_and_extra_templates(
             if owning_role is None:
                 continue
             milestone = "M0" if "parse_task" in rel_name else "M1"
-            title = f"{owning_role} :: {Path(rel_name).stem.upper()} ({milestone})"
+            state_label = Path(rel_name).stem.upper()
+            title = f"{owning_role} :: {state_label} ({milestone})"
             try:
                 rendered_extra = render_ast_probed(
                     env,
@@ -427,6 +450,21 @@ def render_graph_and_extra_templates(
                 )
                 record_section(owning_role, title, rendered_extra)
                 rendered_templates.add(rel_name)
+                rendered_bodies_by_template[rel_name].append(rendered_extra)
+                probe_template_boolean_variants(
+                    env=env,
+                    template_rel=rel_name,
+                    owning_role=owning_role,
+                    state_label=state_label,
+                    milestone=milestone,
+                    workflow_obj=workflow_obj,
+                    task_path=task_path,
+                    tool_schemas=role_schemas.get(owning_role, {}),
+                    exit_tools=(),
+                    base_overrides={},
+                    existing_bodies=rendered_bodies_by_template[rel_name],
+                    record_section=record_section,
+                )
             except (TemplateError, TypeError, AttributeError, ValueError) as err:
                 advisories.append(f"[{workflow_name}::{rel_name}] AST-probed render skipped: {err}")
 
@@ -485,6 +523,7 @@ def render_companion_sidecar_sections(
 
     sidecar_env = get_cached_prompt_environment(spec.prompts_dirs)
     seen_companion_tpls: set[str] = set()
+    companion_bodies_by_tpl: dict[str, list[str]] = defaultdict(list)
     for root in spec.sidecar_obj.prompts_dirs:
         resolved_root = Path(root).resolve()
         for prefix in spec.prompt_prefixes:
@@ -496,7 +535,8 @@ def render_companion_sidecar_sections(
                 if rel_name in seen_companion_tpls or rel_name.endswith("/system.j2"):
                     continue
                 seen_companion_tpls.add(rel_name)
-                step_title = f"{spec.role_name} :: {j2_path.stem.upper()} ({milestone})"
+                state_label = j2_path.stem.upper()
+                step_title = f"{spec.role_name} :: {state_label} ({milestone})"
                 try:
                     rendered_companion_step = render_ast_probed(
                         sidecar_env,
@@ -507,10 +547,67 @@ def render_companion_sidecar_sections(
                         context_overrides=sidecar_overrides,
                     )
                     record_section(spec.role_name, step_title, rendered_companion_step)
+                    companion_bodies_by_tpl[rel_name].append(rendered_companion_step)
+                    probe_template_boolean_variants(
+                        env=sidecar_env,
+                        template_rel=rel_name,
+                        owning_role=spec.role_name,
+                        state_label=state_label,
+                        milestone=milestone,
+                        workflow_obj=spec.sidecar_obj,
+                        task_path=task_path,
+                        tool_schemas=role_schemas.get(spec.role_name, {}),
+                        exit_tools=(),
+                        base_overrides=sidecar_overrides,
+                        existing_bodies=companion_bodies_by_tpl[rel_name],
+                        record_section=record_section,
+                    )
                 except (TemplateError, TypeError, AttributeError, ValueError) as err:
                     advisories.append(
                         f"[{spec.sidecar_name}::{rel_name}] AST-probed render skipped: {err}"
                     )
+
+
+def probe_template_boolean_variants(
+    *,
+    env: Any,
+    template_rel: str,
+    owning_role: str,
+    state_label: str,
+    milestone: str,
+    workflow_obj: BaseWorkflow,
+    task_path: Path,
+    tool_schemas: Mapping[str, Any],
+    exit_tools: tuple[str, ...],
+    base_overrides: Mapping[str, Any],
+    existing_bodies: list[str],
+    record_section: Callable[..., None],
+) -> None:
+    """Flip discovered boolean mode flags on `template_rel` and record distinct non-empty variants.
+
+    Called by `render_graph_and_extra_templates` and `render_companion_sidecar_sections` so graph
+    steps, standalone non-graph templates, and companion sidecar review templates all exercise
+    conditional branches such as `menu_mode=true` and `compaction_reanchor_due=true`.
+    """
+    for flag_name, default_bool in discover_boolean_mode_flags(env, template_rel):
+        flipped_val = not default_bool
+        with suppress(TemplateError, TypeError, AttributeError, ValueError):
+            variant_body = render_ast_probed(
+                env,
+                template_rel,
+                workflow_obj,
+                task_path,
+                tool_schemas,
+                exit_tools,
+                context_overrides={**base_overrides, flag_name: flipped_val},
+            )
+            if is_distinct_branch_variant(variant_body, existing_bodies):
+                flag_literal = "true" if flipped_val else "false"
+                variant_title = (
+                    f"{owning_role} :: {state_label} [{flag_name}={flag_literal}] ({milestone})"
+                )
+                record_section(owning_role, variant_title, variant_body)
+                existing_bodies.append(variant_body)
 
 
 def render_oversight_sections(
@@ -562,7 +659,7 @@ def render_oversight_sections(
         role_tag,
         "Oversight :: Turn1Briefing (M3)",
         turn1_briefing.render_turn1_briefing_markdown(
-            "[De-poisoned Turn-1 respawn]",
+            "Fresh restart after a mid-turn reset:",
             handoff_sections,
             reanchor_paths,
             briefing=sample_briefing,
@@ -873,8 +970,7 @@ def add_synthetic_pool_node(
     ws_dir.mkdir(parents=True, exist_ok=True)
     write_private_text(
         ws_dir / "solver.py",
-        f'"""Candidate #{eid} ({name}) workspace implementation."""\n\n'
-        f"SCORE = {score:g}\n",
+        f'"""Candidate #{eid} ({name}) workspace implementation."""\n\nSCORE = {score:g}\n',
     )
     pool.update(eid, code_workspace_path=str(ws_dir))
     artifacts_dir = item_dir / "artifacts"

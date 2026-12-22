@@ -24,6 +24,7 @@ from forersi.workflow_runtimes.metric_comparisons import (
     format_landmark_number,
     group_measurements,
     improvement_percent,
+    match_active_landmarks_for_key,
     relative_improvement_percent,
 )
 
@@ -47,6 +48,7 @@ __all__ = [
     "format_landmark_number",
     "group_measurements",
     "improvement_percent",
+    "match_active_landmarks_for_key",
     "parse_catalog_entries",
     "relative_improvement_percent",
     "resolve_catalog_leader_ids",

@@ -116,7 +116,6 @@ if TYPE_CHECKING:
     from forersi.workflow_runtimes.telemetry_header import (
         build_global_situation_snapshot,
         build_zero_prose_telemetry_header,
-        collect_workspace_numstat_lines,
     )
     from forersi.workflow_runtimes.turn1_briefing import (
         MAX_TURN1_BRIEFING_BYTES,
@@ -142,6 +141,7 @@ if TYPE_CHECKING:
         read_working_register_text,
         working_register_path,
     )
+    from forersi.workflow_runtimes.workspace_change_ledger import collect_workspace_numstat_lines
     from forersi.workflow_runtimes.workspace_provisioning import (
         provision_workspace_checkout,
         prune_git_worktrees,
@@ -227,7 +227,7 @@ LAZY_EXPORTS = {
     "capture_session_snapshot": "forersi.workflow_runtimes.session_monitor:capture_session_snapshot",
     "check_workflow_hygiene": "forersi.workflow_runtimes.hygiene:check_workflow_hygiene",
     "collect_session_usage": "forersi.agent_runtimes.usage:collect_session_usage",
-    "collect_workspace_numstat_lines": "forersi.workflow_runtimes.telemetry_header:collect_workspace_numstat_lines",
+    "collect_workspace_numstat_lines": "forersi.workflow_runtimes.workspace_change_ledger:collect_workspace_numstat_lines",
     "copy_knowledge_tree": "forersi.workflow_runtimes.knowledge_trees:copy_knowledge_tree",
     "delegate_subagent": "forersi.workflow_runtimes.ephemeral_subagent:delegate_subagent",
     "diff_knowledge_trees": "forersi.workflow_runtimes.knowledge_trees:diff_knowledge_trees",

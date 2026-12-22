@@ -1,14 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Jinja2 template rendering and section-joining helpers for agent prompts and reports."""
+"""Jinja2 template rendering, natural-language formatting filters, and section-joining helpers."""
 
 from __future__ import annotations
 
 import dataclasses
+import re
 from collections.abc import Iterable, Mapping, Sequence
 from enum import Enum
 from pathlib import Path
+from typing import Any
 
 from pydantic import BaseModel
 
@@ -19,11 +21,34 @@ from forersi.workflow_runtimes.loader import (
 
 __all__ = [
     "build_prompt_environment",
+    "format_human_budget_summary",
+    "format_human_catalog_summary",
+    "format_human_inner_context",
+    "format_human_inner_snapshot",
+    "format_human_kv",
+    "format_human_list",
+    "format_human_metrics_summary",
+    "format_human_pace_summary",
+    "format_human_runs_summary",
+    "format_human_wake_reasons",
     "merge_prompts",
     "prompt_json_default",
+    "register_human_prompt_filters",
     "render_prompt",
     "render_prompt_from_dirs",
 ]
+
+WAKE_REASON_LABELS: Mapping[str, str] = {
+    "cold_start_bootstrap": "initial session startup",
+    "scheduled_adaptive_checkin": "scheduled adaptive check-in",
+    "baseline_settled": "baseline #0 just settled",
+    "operator_task_update": "operator updated the task charter",
+    "frontier_stagnation": "frontier progress has stalled across recent settled nodes",
+    "inner_session_stopped": "the managed inner session stopped",
+    "periodic_supervision": "periodic supervision check-in",
+    "initial_curation": "initial knowledge curation pass",
+}
+PARENTHETICAL_WAKE_RE = re.compile(r"^([a-z0-9_]+)\((.*)\)$", re.IGNORECASE)
 
 
 def render_prompt(
@@ -95,12 +120,584 @@ def build_prompt_environment(search_dirs: Sequence[str | Path]):
         "default": prompt_json_default,
         "ensure_ascii": False,
     }
+    register_human_prompt_filters(environment)
     return environment
+
+
+def register_human_prompt_filters(environment: Any) -> None:
+    """Register natural-language Jinja2 formatting filters so prompts stay free of raw JSON dumps."""
+    environment.filters["human_list"] = format_human_list
+    environment.filters["human_wake_reasons"] = format_human_wake_reasons
+    environment.filters["human_pace"] = format_human_pace_summary
+    environment.filters["human_budget"] = format_human_budget_summary
+    environment.filters["human_catalog"] = format_human_catalog_summary
+    environment.filters["human_metrics"] = format_human_metrics_summary
+    environment.filters["human_runs"] = format_human_runs_summary
+    environment.filters["human_inner_snapshot"] = format_human_inner_snapshot
+    environment.filters["human_inner_context"] = format_human_inner_context
+    environment.filters["human_kv"] = format_human_kv
 
 
 def merge_prompts(prompts: Iterable[str]) -> str:
     """Join non-empty rendered prompt blocks with `\\n\\n`, trimming surrounding whitespace."""
     return "\n\n".join(prompt.strip() for prompt in prompts if prompt.strip())
+
+
+def normalize_prompt_value(value: object) -> Any:
+    """Unwrap Pydantic models, dataclasses, `Path`s, `Enum`s, and sets into plain Python containers."""
+    from jinja2 import Undefined
+
+    if isinstance(value, Undefined):
+        value._fail_with_undefined_error()
+    if isinstance(value, BaseModel):
+        return value.model_dump(mode="json")
+    if dataclasses.is_dataclass(value) and not isinstance(value, type):
+        return dataclasses.asdict(value)
+    if isinstance(value, Path):
+        return str(value)
+    if isinstance(value, Enum):
+        return value.value
+    if isinstance(value, (set, frozenset)):
+        return sorted((normalize_prompt_value(item) for item in value), key=str)
+    if isinstance(value, Mapping):
+        return {
+            str(key): normalize_prompt_value(val) for key, val in value.items() if not callable(val)
+        }
+    if isinstance(value, Sequence) and not isinstance(value, (str, bytes, bytearray)):
+        return [normalize_prompt_value(item) for item in value]
+    return value
+
+
+def format_human_scalar(value: object, *, code: bool = False) -> str:
+    """Format one scalar value cleanly in everyday English without JSON `true`/`false`/`null` noise."""
+    val = normalize_prompt_value(value)
+    if val is None:
+        return "none"
+    if isinstance(val, bool):
+        return "yes" if val else "no"
+    if isinstance(val, float):
+        text = f"{val:,.4f}".rstrip("0").rstrip(".") if abs(val) < 1000 else f"{val:,.2f}"
+        return f"`{text}`" if code else text
+    if isinstance(val, int):
+        text = f"{val:,}"
+        return f"`{text}`" if code else text
+    text = str(val).strip()
+    if not text:
+        return "none"
+    return f"`{text}`" if code and not (text.startswith("`") and text.endswith("`")) else text
+
+
+def format_human_list(
+    value: object,
+    empty: str = "none",
+    *,
+    code: bool = False,
+    conjunction: str = "and",
+    prefix: str = "",
+) -> str:
+    """Render a sequence of items as natural prose (`a, b, and c`) rather than `["a", "b", "c"]`."""
+    val = normalize_prompt_value(value)
+    if val is None:
+        return empty
+    if isinstance(val, str):
+        cleaned = val.strip()
+        if not cleaned:
+            return empty
+        rendered = f"{prefix}{cleaned}"
+        return f"`{rendered}`" if code and not rendered.startswith("`") else rendered
+    if isinstance(val, Mapping):
+        return format_human_kv(val, empty=empty)
+    if not isinstance(val, Sequence):
+        return format_human_scalar(val, code=code)
+
+    parts: list[str] = []
+    for item in val:
+        if isinstance(item, Mapping):
+            item_txt = format_human_kv(item, empty="")
+        elif isinstance(item, Sequence) and not isinstance(item, (str, bytes)):
+            item_txt = format_human_list(item, empty="", code=code, conjunction=conjunction)
+        else:
+            raw_txt = str(item).strip() if item is not None else ""
+            if not raw_txt:
+                continue
+            prefixed = (
+                f"{prefix}{raw_txt}" if prefix and not raw_txt.startswith(prefix) else raw_txt
+            )
+            item_txt = (
+                f"`{prefixed}`"
+                if code and not (prefixed.startswith("`") and prefixed.endswith("`"))
+                else prefixed
+            )
+        if item_txt:
+            parts.append(item_txt)
+
+    if not parts:
+        return empty
+    if len(parts) == 1:
+        return parts[0]
+    if not conjunction:
+        return ", ".join(parts)
+    if len(parts) == 2:
+        return f"{parts[0]} {conjunction} {parts[1]}"
+    return f"{', '.join(parts[:-1])}, {conjunction} {parts[-1]}"
+
+
+def format_single_wake_reason(raw_reason: str) -> str:
+    """Translate one internal trigger token into natural conversational English keeping exact IDs."""
+    cleaned = raw_reason.strip()
+    if not cleaned:
+        return ""
+    if cleaned.startswith("inner_session(") and "): " in cleaned:
+        prefix, rest = cleaned.split("): ", 1)
+        inner_name = prefix[len("inner_session(") :].strip()
+        return f"from managed inner session `{inner_name}`, {format_single_wake_reason(rest)}"
+    if cleaned in WAKE_REASON_LABELS:
+        return WAKE_REASON_LABELS[cleaned]
+    match = PARENTHETICAL_WAKE_RE.match(cleaned)
+    if match:
+        head = match.group(1).lower()
+        detail = match.group(2).strip()
+        if head == "candidate_nodes_settled":
+            items_txt = [
+                f"{part.split(':', 1)[0].strip()} ({part.split(':', 1)[1].strip()})"
+                if ":" in part
+                else part.strip()
+                for part in detail.split(",")
+                if part.strip()
+            ]
+            return f"candidate node(s) {format_human_list(items_txt)} just settled"
+        if head == "inflight_zero_probe_high_spend":
+            return f"an in-flight worker piled up edits/tokens without running a probe ({detail})"
+        if head == "inflight_tool_error_loop":
+            return f"an in-flight worker hit repeated tool errors ({detail})"
+        if head == "inflight_multi_compaction_drift":
+            return f"an in-flight worker went through multiple context compactions ({detail})"
+        if head == "stagnant_frontier":
+            return f"the primary metric has not advanced ({detail})"
+        if head == "local_self_retire_without_promotion_streak":
+            return (
+                "Explorers keep retiring their own candidates without ever asking the blind "
+                f"Checker ({detail})"
+            )
+        readable_head = head.replace("_", " ")
+        return f"{readable_head} ({detail})" if detail else readable_head
+    if cleaned.startswith("<") and cleaned.endswith(">"):
+        return cleaned
+    return cleaned.replace("_", " ")
+
+
+def format_human_wake_reasons(value: object, empty: str = "routine check-in") -> str:
+    """Format a list of wake trigger strings into natural conversational English."""
+    val = normalize_prompt_value(value)
+    if isinstance(val, str):
+        translated = format_single_wake_reason(val)
+        return translated or empty
+    if isinstance(val, Sequence):
+        items = [format_single_wake_reason(str(item)) for item in val if str(item).strip()]
+        items = [it for it in items if it]
+        return format_human_list(items, empty=empty)
+    return empty
+
+
+def format_human_pace_summary(value: object) -> str:
+    """Format `pace_telemetry` or `node_spend` mappings as natural conversational English."""
+    val = normalize_prompt_value(value)
+    if not isinstance(val, Mapping) or not val:
+        return format_human_scalar(val) if val else "no resource usage recorded yet"
+
+    clauses: list[str] = []
+    if "elapsed_seconds" in val:
+        elapsed = val.get("elapsed_seconds")
+        t_budget = val.get("time_budget_seconds")
+        if t_budget is not None:
+            clauses.append(f"{elapsed}s elapsed out of {t_budget}s time budget")
+        else:
+            clauses.append(f"{elapsed}s elapsed (unbounded time)")
+    if "used_tokens" in val or "tokens" in val:
+        toks = val.get("used_tokens", val.get("tokens"))
+        tok_budget = val.get("token_budget")
+        tok_txt = f"{toks:,}" if isinstance(toks, int) else str(toks)
+        if tok_budget is not None:
+            b_txt = f"{tok_budget:,}" if isinstance(tok_budget, int) else str(tok_budget)
+            clauses.append(f"{tok_txt} / {b_txt} tokens used")
+        else:
+            clauses.append(f"{tok_txt} tokens used")
+    if "used_cost_usd" in val or "cost_usd" in val:
+        cost = val.get("used_cost_usd", val.get("cost_usd"))
+        c_budget = val.get("cost_budget_usd")
+        cost_txt = f"${cost:.4f}" if isinstance(cost, (int, float)) else str(cost)
+        if c_budget is not None:
+            cb_txt = f"${c_budget:.2f}" if isinstance(c_budget, (int, float)) else str(c_budget)
+            clauses.append(f"{cost_txt} spent out of {cb_txt} budget")
+        else:
+            clauses.append(f"{cost_txt} spent")
+    if "active_duration_seconds" in val:
+        clauses.append(f"{val['active_duration_seconds']}s active work on this node")
+    if "turns" in val:
+        clauses.append(f"{val['turns']} turn(s)")
+    if "experiment_units_total" in val:
+        leased = val.get("experiment_units_leased", 0)
+        total = val.get("experiment_units_total", 0)
+        q_depth = val.get("experiment_queue_depth", 0)
+        clauses.append(
+            f"{leased}/{total} experiment unit(s) currently leased with {q_depth} item(s) queued"
+        )
+    if "desired_active_explorers" in val:
+        clauses.append(f"{val['desired_active_explorers']} active explorer slot(s)")
+    if clauses:
+        return "; ".join(clauses)
+    return format_human_kv(val)
+
+
+def format_human_budget_summary(value: object) -> str:
+    """Format `budget_status` or `spend_telemetry` mappings into readable human prose."""
+    val = normalize_prompt_value(value)
+    if not isinstance(val, Mapping) or not val:
+        return "unbounded (no hard budget caps active)"
+
+    clauses: list[str] = []
+    if "combined_cost_usd" in val or "combined_tokens" in val:
+        c_usd = val.get("combined_cost_usd", 0.0)
+        c_tok = val.get("combined_tokens", 0)
+        usd_s = f"${c_usd:.4f}" if isinstance(c_usd, (int, float)) else str(c_usd)
+        tok_s = f"{c_tok:,}" if isinstance(c_tok, int) else str(c_tok)
+        clauses.append(f"combined spend {usd_s} ({tok_s} tokens)")
+    if "outer_cost_usd" in val or "managed_inner_cost_usd" in val:
+        o_usd = val.get("outer_cost_usd", 0.0)
+        i_usd = val.get("managed_inner_cost_usd", 0.0)
+        o_s = f"${o_usd:.4f}" if isinstance(o_usd, (int, float)) else str(o_usd)
+        i_s = f"${i_usd:.4f}" if isinstance(i_usd, (int, float)) else str(i_usd)
+        clauses.append(f"outer supervision {o_s} vs managed inner runs {i_s}")
+    if "workers_share_pct" in val and "oversight_share_pct" in val:
+        clauses.append(
+            f"work-vs-oversight split {val['workers_share_pct']}% workers / "
+            f"{val['oversight_share_pct']}% oversight"
+        )
+    if "elapsed_seconds" in val and "time_budget_seconds" in val:
+        rem_s = val.get("remaining_seconds")
+        rem_clause = f" ({rem_s}s left)" if rem_s is not None else ""
+        clauses.append(
+            f"time {val['elapsed_seconds']}s / {val['time_budget_seconds']}s{rem_clause}"
+        )
+    if "used_tokens" in val and "token_budget" in val:
+        u_t = val["used_tokens"]
+        b_t = val["token_budget"]
+        r_t = val.get("remaining_tokens")
+        u_s = f"{u_t:,}" if isinstance(u_t, int) else str(u_t)
+        b_s = f"{b_t:,}" if isinstance(b_t, int) else str(b_t)
+        r_s = (
+            f" ({r_t:,} left)"
+            if isinstance(r_t, int)
+            else (f" ({r_t} left)" if r_t is not None else "")
+        )
+        clauses.append(f"tokens {u_s} / {b_s}{r_s}")
+    if "cost_budget_usd" in val:
+        b_c = val["cost_budget_usd"]
+        u_c = val.get("used_cost_usd")
+        r_c = val.get("remaining_cost_usd")
+        b_s = f"${b_c:.2f}" if isinstance(b_c, (int, float)) else str(b_c)
+        if u_c is not None and r_c is not None:
+            u_s = f"${u_c:.2f}" if isinstance(u_c, (int, float)) else str(u_c)
+            r_s = f"${r_c:.2f}" if isinstance(r_c, (int, float)) else str(r_c)
+            clauses.append(f"cost {u_s} / {b_s} ({r_s} left)")
+        else:
+            clauses.append(f"cost cap {b_s}")
+    if clauses:
+        return "; ".join(clauses)
+    return format_human_kv(val)
+
+
+def format_human_catalog_summary(value: object) -> str:
+    """Render `comparison_catalog` rows into clear natural-language metric comparisons."""
+    val = normalize_prompt_value(value)
+    if not val:
+        return "no comparable measurements recorded yet"
+    if isinstance(val, str):
+        return val
+    if not isinstance(val, Sequence):
+        return format_human_kv(val)
+
+    summaries: list[str] = []
+    for entry in val:
+        if not isinstance(entry, Mapping):
+            summaries.append(format_human_scalar(entry))
+            continue
+        cond = entry.get("condition", "default")
+        metric = entry.get("metric", "metric")
+        unit = str(entry.get("unit") or "").strip()
+        unit_s = f" {unit}" if unit else ""
+        direction = entry.get("direction", "higher")
+        base_v = entry.get("baseline_value")
+        best_v = entry.get("best_value")
+        best_id = entry.get("best_item_id", "?")
+        base_clause = (
+            f"#0 baseline {base_v}{unit_s}" if base_v is not None else "no #0 baseline yet"
+        )
+        best_clause = f"current best {best_v}{unit_s} on #{best_id}"
+        extras: list[str] = []
+        floor = entry.get("strongest_floor")
+        if isinstance(floor, Mapping):
+            fl_label = floor.get("label", "external floor")
+            fl_val = floor.get("value")
+            fl_gap = entry.get("best_vs_floor_pct")
+            gap_s = f" ({fl_gap:+.1f}% vs floor)" if isinstance(fl_gap, (int, float)) else ""
+            extras.append(f"external floor {fl_label}={fl_val}{unit_s}{gap_s}")
+        target = entry.get("strongest_target")
+        if isinstance(target, Mapping):
+            tg_label = target.get("label", "target")
+            tg_val = target.get("value")
+            tg_gap = entry.get("best_vs_target_pct")
+            gap_s = f" ({tg_gap:+.1f}% vs target)" if isinstance(tg_gap, (int, float)) else ""
+            extras.append(f"target {tg_label}={tg_val}{unit_s}{gap_s}")
+        tail = f"; {', '.join(extras)}" if extras else ""
+        summaries.append(
+            f"`{cond} / {metric}` ({direction} is better): {base_clause}, {best_clause}{tail}"
+        )
+    return " | ".join(summaries)
+
+
+def format_human_metrics_summary(value: object) -> str:
+    """Format `target_metrics` or `measurements` lists in natural human language."""
+    val = normalize_prompt_value(value)
+    if not val:
+        return "none recorded"
+    if isinstance(val, str):
+        return val
+    if not isinstance(val, Sequence):
+        return format_human_kv(val)
+
+    items: list[str] = []
+    for row in val:
+        if not isinstance(row, Mapping):
+            items.append(format_human_scalar(row))
+            continue
+        cond = row.get("condition", "default")
+        metric = row.get("metric", "metric")
+        unit = str(row.get("unit") or "").strip()
+        unit_s = f" {unit}" if unit else ""
+        if "expected_value" in row and row.get("expected_value") is not None:
+            exp_v = row.get("expected_value")
+            direction = row.get("direction", "")
+            dir_s = f", {direction} better" if direction else ""
+            rat = str(row.get("rationale") or "").strip()
+            rat_s = f" ({rat})" if rat else ""
+            items.append(f"`{cond} / {metric}` target {exp_v}{unit_s}{dir_s}{rat_s}")
+        else:
+            m_val = row.get("value")
+            status = row.get("status", "valid")
+            ev = str(row.get("evidence") or "").strip()
+            ev_s = f" [from {ev}]" if ev else ""
+            val_s = f"{m_val}{unit_s}" if m_val is not None else "null"
+            items.append(f"`{cond} / {metric}` = {val_s} ({status}){ev_s}")
+    return "; ".join(items)
+
+
+def format_human_runs_summary(value: object) -> str:
+    """Format active/queued experiment summaries or lease allocations without raw JSON."""
+    val = normalize_prompt_value(value)
+    if not val:
+        return "none"
+    if isinstance(val, str):
+        return val
+    if isinstance(val, Mapping):
+        parts = [
+            f"`{k}` -> {format_human_list(v, empty='none', code=True)}" for k, v in val.items()
+        ]
+        return "; ".join(parts) if parts else "none"
+    if isinstance(val, Sequence):
+        rows: list[str] = []
+        for entry in val:
+            if not isinstance(entry, Mapping):
+                rows.append(format_human_scalar(entry))
+                continue
+            eid = entry.get("exploration_id", entry.get("id", "?"))
+            name = entry.get("name", "")
+            owner = entry.get("experimenter", entry.get("owner", ""))
+            units = entry.get("units", entry.get("required_units"))
+            elapsed = entry.get("elapsed_seconds")
+            bits: list[str] = [f"#{eid}"]
+            if name:
+                bits.append(f"({name})")
+            if owner:
+                bits.append(f"on {owner}")
+            if units is not None:
+                u_txt = (
+                    format_human_list(units, code=True)
+                    if isinstance(units, Sequence) and not isinstance(units, str)
+                    else f"{units} unit(s)"
+                )
+                bits.append(f"using {u_txt}")
+            if elapsed is not None:
+                bits.append(f"running {elapsed}s")
+            rows.append(" ".join(bits))
+        return "; ".join(rows) if rows else "none"
+    return format_human_scalar(val)
+
+
+def format_human_inner_snapshot(value: object) -> str:
+    """Format an inner session runtime snapshot mapping into clear human prose."""
+    val = normalize_prompt_value(value)
+    if not val:
+        return "no inner session snapshot available"
+    if isinstance(val, str):
+        return val
+    if not isinstance(val, Mapping):
+        return format_human_scalar(val)
+
+    bits: list[str] = []
+    name = val.get("session_name") or val.get("name") or val.get("session_directory")
+    if name:
+        bits.append(f"session `{name}`")
+    state = val.get("status") or val.get("state") or val.get("host_state")
+    if state:
+        bits.append(f"status `{state}`")
+    wf = val.get("workflow_name") or val.get("active_workflow")
+    if wf:
+        bits.append(f"running workflow `{wf}`")
+    pid = val.get("host_pid") or val.get("pid")
+    if pid is not None:
+        bits.append(f"host PID {pid}")
+    stop = val.get("stop_reason") or val.get("stop")
+    if stop:
+        bits.append(f"stop={format_human_kv(stop) if isinstance(stop, Mapping) else stop}")
+    covered = {
+        "session_name",
+        "name",
+        "session_directory",
+        "status",
+        "state",
+        "host_state",
+        "workflow_name",
+        "active_workflow",
+        "host_pid",
+        "pid",
+        "stop_reason",
+        "stop",
+    }
+    extra = {k: v for k, v in val.items() if k not in covered and v not in (None, "", [], {})}
+    if extra:
+        bits.append(format_human_kv(extra))
+    return ", ".join(bits) if bits else format_human_kv(val)
+
+
+def format_human_inner_context(value: object) -> str:
+    """Format `inner_context` (`O(1)` inner session summary) as natural prose + clean node bullets."""
+    val = normalize_prompt_value(value)
+    if not val:
+        return "no inner session context collected yet"
+    if isinstance(val, str):
+        return val
+    if not isinstance(val, Mapping):
+        return format_human_scalar(val)
+
+    lines: list[str] = []
+    s_dir = val.get("session_directory")
+    db_path = val.get("database_path")
+    sh_dir = val.get("shared_directory")
+    disk_gib = val.get("disk_free_gib")
+    loc_bits: list[str] = []
+    if s_dir:
+        loc_bits.append(f"session root `{s_dir}`")
+    if db_path:
+        loc_bits.append(f"lineage DB `{db_path}`")
+    if sh_dir:
+        loc_bits.append(f"shared docs `{sh_dir}`")
+    if disk_gib is not None:
+        loc_bits.append(f"{disk_gib} GiB free disk")
+    if loc_bits:
+        lines.append("Locations: " + ", ".join(loc_bits) + ".")
+
+    counts = val.get("counts")
+    usage = val.get("usage")
+    rotations = val.get("planned_context_rotations")
+    resets = val.get("stateful_role_resets")
+    stat_bits: list[str] = []
+    if isinstance(counts, Mapping) and counts:
+        stat_bits.append("node counts: " + format_human_kv(counts))
+    if isinstance(usage, Mapping) and usage:
+        stat_bits.append("usage: " + format_human_kv(usage))
+    if isinstance(rotations, Mapping) and rotations:
+        stat_bits.append("context rotations: " + format_human_kv(rotations))
+    if isinstance(resets, Mapping) and resets:
+        stat_bits.append("role resets: " + format_human_kv(resets))
+    if stat_bits:
+        lines.append("Activity: " + "; ".join(stat_bits) + ".")
+
+    nodes = val.get("active_or_recent_nodes") or val.get("nodes_summary")
+    if isinstance(nodes, Sequence) and not isinstance(nodes, str) and nodes:
+        recent = list(nodes)[-10:]
+        node_bits: list[str] = []
+        for n in recent:
+            if isinstance(n, Mapping):
+                nid = n.get("exploration_id", n.get("id", "?"))
+                st = n.get("status", "?")
+                nm = n.get("name", "")
+                ws = n.get("code_workspace_path") or n.get("workspace_or_patch_path", "")
+                node_dur = n.get("node_duration_seconds")
+                exp_dur = n.get("experiment_seconds")
+                dur_parts: list[str] = []
+                if (
+                    isinstance(node_dur, int | float)
+                    and not isinstance(node_dur, bool)
+                    and node_dur > 0
+                ):
+                    dur_parts.append(f"{round(node_dur)}s total")
+                if (
+                    isinstance(exp_dur, int | float)
+                    and not isinstance(exp_dur, bool)
+                    and exp_dur > 0
+                ):
+                    dur_parts.append(f"{round(exp_dur)}s eval")
+                dur_s = f", {' / '.join(dur_parts)}" if dur_parts else ""
+                ws_s = f", workspace=`{ws}`" if ws else ""
+                node_bits.append(f"`#{nid}` ({nm or 'unnamed'}, {st}{dur_s}{ws_s})")
+            else:
+                node_bits.append(format_human_scalar(n))
+        lines.append(
+            f"Recent nodes (showing {len(recent)} of {len(nodes)}): " + "; ".join(node_bits) + "."
+        )
+
+    wd = val.get("recent_watchdog_reports") or val.get("watchdog_report_paths")
+    if isinstance(wd, Sequence) and not isinstance(wd, str) and wd:
+        wd_tail = list(wd)[-5:]
+        lines.append(
+            "Recent inner Watchdog reports: " + format_human_list(wd_tail, code=True) + "."
+        )
+
+    tr = val.get("all_transcript_paths")
+    if isinstance(tr, Sequence) and not isinstance(tr, str) and tr:
+        tr_tail = list(tr)[-6:]
+        lines.append("Recent inner transcripts: " + format_human_list(tr_tail, code=True) + ".")
+
+    return "\n  ".join(lines) if lines else format_human_kv(val)
+
+
+def format_human_kv(value: object, empty: str = "none") -> str:
+    """Format an arbitrary mapping into natural readable `key=value` prose without JSON braces."""
+    val = normalize_prompt_value(value)
+    if val is None or val == {} or val == []:
+        return empty
+    if isinstance(val, str):
+        return val.strip() or empty
+    if isinstance(val, Sequence):
+        return format_human_list(val, empty=empty)
+    if not isinstance(val, Mapping):
+        return format_human_scalar(val)
+
+    parts: list[str] = []
+    for raw_k, raw_v in val.items():
+        if raw_v in (None, "", [], {}):
+            continue
+        label = str(raw_k).replace("_", " ")
+        if isinstance(raw_v, Mapping):
+            v_txt = "(" + format_human_kv(raw_v, empty="") + ")"
+        elif isinstance(raw_v, Sequence) and not isinstance(raw_v, (str, bytes)):
+            v_txt = format_human_list(raw_v, empty="none", conjunction="")
+        else:
+            v_txt = format_human_scalar(raw_v)
+        if v_txt and v_txt != "()":
+            parts.append(f"{label}: {v_txt}")
+    return ", ".join(parts) if parts else empty
 
 
 def prompt_json_default(value: object) -> object:

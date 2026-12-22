@@ -89,10 +89,15 @@ def inspect_local_harness_account(
         normalized, config_dir, is_default=(effective_id == "default"), home=home
     )
     signed_in = (cli_installed and info.signed_in) if normalized == "pi" else info.signed_in
-    metadata_label = str(
-        read_json_dict(config_dir / PROFILE_METADATA_FILENAME).get("label") or effective_id
+    explicit_label = str(
+        read_json_dict(config_dir / PROFILE_METADATA_FILENAME).get("label") or ""
     ).strip()
-    label = info.identity or (metadata_label if effective_id != "default" and signed_in else "")
+    if "@" in info.identity:
+        label = info.identity
+    elif effective_id != "default" and signed_in:
+        label = explicit_label or info.identity or effective_id
+    else:
+        label = info.identity
     return LocalHarnessAccountSnapshot(
         normalized,
         cli_installed,
@@ -297,6 +302,7 @@ def finalize_staged_account_profile(
 
     profiles_dir = isolated_profiles_directory(normalized)
     profiles_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    explicit_custom = (custom_label or "").strip()
     matched_dir = (
         next(
             (
@@ -315,6 +321,22 @@ def finalize_staged_account_profile(
         if staged_info.fingerprint
         else None
     )
+    if matched_dir is None and explicit_custom:
+        target_label_key = explicit_custom.lower()
+        matched_dir = next(
+            (
+                entry_dir.resolve()
+                for entry_dir in sorted(profiles_dir.iterdir())
+                if entry_dir.is_dir()
+                and entry_dir.resolve() != final_dir
+                and is_promoted_profile_dir(entry_dir)
+                and str(read_json_dict(entry_dir / PROFILE_METADATA_FILENAME).get("label") or "")
+                .strip()
+                .lower()
+                == target_label_key
+            ),
+            None,
+        )
 
     prior_label = (
         str(read_json_dict(matched_dir / PROFILE_METADATA_FILENAME).get("label") or "").strip()
@@ -328,13 +350,26 @@ def finalize_staged_account_profile(
         remove_directory_tree(matched_dir, ignore_errors=True)
 
     now = time.time()
-    count = sum(
-        1 for entry in profiles_dir.iterdir() if entry.is_dir() and is_promoted_profile_dir(entry)
-    )
-    label = (
-        (custom_label or "").strip() or staged_info.identity or prior_label or f"acct-{count + 1}"
-    )
+    promoted_dirs = [
+        entry
+        for entry in sorted(profiles_dir.iterdir())
+        if entry.is_dir() and entry.resolve() != final_dir and is_promoted_profile_dir(entry)
+    ]
+    count = len(promoted_dirs)
+    label = explicit_custom or prior_label or staged_info.identity or f"acct-{count + 1}"
     label = f"acct-{count + 1}" if label in ("account", "chatgpt") else label
+    if not explicit_custom and not prior_label and "@" not in label:
+        existing_labels = {
+            str(read_json_dict(entry / PROFILE_METADATA_FILENAME).get("label") or "").strip()
+            for entry in promoted_dirs
+        }
+        if default_info.signed_in and not same_as_default and default_info.identity:
+            existing_labels.add(default_info.identity)
+        if label in existing_labels:
+            suffix = 2
+            while f"{label}-{suffix}" in existing_labels:
+                suffix += 1
+            label = f"{label}-{suffix}"
     profile_id = final_dir.name
 
     metadata = {"profile_id": profile_id, "label": label, "saved_at": now}

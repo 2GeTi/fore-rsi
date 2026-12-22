@@ -20,6 +20,7 @@ from forersi.config import AgentConfig
 
 __all__ = [
     "CLAUDE_ALIASES",
+    "CLAUDE_AUTOCOMPACT_RESERVE_TOKENS",
     "SUBSCRIPTION_OPUS_1M_ORGS",
     "TRUTHY_VALUES",
     "has_configured_autocompact_window",
@@ -32,8 +33,25 @@ __all__ = [
     "upgrade_claude_1m_variant",
 ]
 
-CLAUDE_ALIASES = frozenset({"default", "best", "fable", "sonnet", "opus", "haiku", "opusplan"})
+# Claude Code subtracts `min(maxOutputTokens, 20_000)` plus a `13_000`-token summary buffer from
+# `--autocompact` (`autoCompactWindow`) to obtain the native auto-compaction trigger threshold.
+CLAUDE_OUTPUT_RESERVE_TOKENS = 20_000
+CLAUDE_COMPACT_BUFFER_TOKENS = 13_000
+CLAUDE_AUTOCOMPACT_RESERVE_TOKENS = CLAUDE_OUTPUT_RESERVE_TOKENS + CLAUDE_COMPACT_BUFFER_TOKENS
+
 CLAUDE_META_ALIASES = frozenset({"default", "best", "opusplan"})
+CLAUDE_SUBSCRIPTION_1M_OPT_IN_ALIASES = frozenset({"opus"})
+CLAUDE_EXTRA_USAGE_1M_OPT_IN_ALIASES = frozenset({"sonnet"})
+CLAUDE_SUBSCRIPTION_1M_OPT_IN_SLUGS = frozenset({"claude-opus-4-6"})
+CLAUDE_EXTRA_USAGE_1M_OPT_IN_SLUGS = frozenset({"claude-sonnet-4-6", "claude-sonnet-4-5"})
+CLAUDE_1M_OPT_IN_SLUGS = CLAUDE_SUBSCRIPTION_1M_OPT_IN_SLUGS | CLAUDE_EXTRA_USAGE_1M_OPT_IN_SLUGS
+CLAUDE_1M_CAPABLE_ALIASES = (
+    CLAUDE_META_ALIASES
+    | frozenset({"fable"})
+    | CLAUDE_SUBSCRIPTION_1M_OPT_IN_ALIASES
+    | CLAUDE_EXTRA_USAGE_1M_OPT_IN_ALIASES
+)
+CLAUDE_ALIASES = CLAUDE_1M_CAPABLE_ALIASES | frozenset({"haiku"})
 TRUTHY_VALUES = frozenset({"1", "true", "yes", "on"})
 SUBSCRIPTION_OPUS_1M_ORGS = frozenset(
     {"claude_max", "claude_ultra", "claude_team", "claude_enterprise"}
@@ -46,23 +64,24 @@ def resolve_claude_launch_context(
     *,
     requested_model: str | None,
     resuming_in_place: bool,
-    context_window_tokens: int = AgentConfig.CONTEXT_WINDOW_TOKENS,
-    auto_compact_percent: int = AgentConfig.AUTO_COMPACT_PERCENT,
+    auto_compact_tokens: int = AgentConfig.AUTO_COMPACT_TOKENS,
 ) -> tuple[str | None, int | None, dict[str, str]]:
-    """Resolve `(--model, --autocompact, env_overrides)` for one Claude Code member launch.
+    """Resolve `(--model, --autocompact, env_overrides)` for one Claude Code launch.
 
-    Called by `ClaudeCodeAgentRuntime.build_launch_command()` without mutating user settings files.
+    Called by `ClaudeCodeAgentRuntime.prepare_claude_command_options()` and
+    `run_ephemeral_subagent()` without mutating user settings files.
 
     Resolution flow:
         load settings.json (user -> project -> local) + os.environ + .claude.json oauthAccount
-            --> determine configured model (CLI/role `requested_model`, or env/settings on fresh/fork)
+            --> compute desired `--autocompact` window `auto_compact_tokens + 33_000` (clamped to
+                `200_000` when `CLAUDE_CODE_DISABLE_1M_CONTEXT` is truthy)
             --> upgrade eligible 200K-default models (`opus-4-6`, `sonnet-4-6`/`4-5`, `opus`, `sonnet`)
-                to `[1m]` when `target > 200K` and active credentials allow 1M without billing errors
+                to `[1m]` when `desired_window > 200K` and active credentials allow 1M
             --> recognized non-Claude gateway model?
-                +-- Yes --> set `CLAUDE_CODE_MAX_CONTEXT_TOKENS` = `min(target, model_capacity)`
+                +-- Yes --> set `CLAUDE_CODE_MAX_CONTEXT_TOKENS` = `min(desired_window, capacity)`
                 +-- No  --> rely on Claude Code's native model window
-            --> set `--autocompact` = `min(target, capacity)` when `capacity` is known (`>= 100K`)
-                and `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE=80` unless already configured by the operator
+            --> set `--autocompact` = `min(desired_window, autocompact_ceiling)` (`>= 100K`, clamped
+                further by Claude Code to `cT(model)`) unless already configured by the operator
     """
     settings, effective_env, oauth_account = load_claude_context_settings(
         profile, working_directory
@@ -70,7 +89,9 @@ def resolve_claude_launch_context(
     disable_1m = (
         effective_env.get("CLAUDE_CODE_DISABLE_1M_CONTEXT", "").strip().lower() in TRUTHY_VALUES
     )
-    target = min(context_window_tokens, 200_000) if disable_1m else context_window_tokens
+    desired_window = max(1, auto_compact_tokens) + CLAUDE_AUTOCOMPACT_RESERVE_TOKENS
+    if disable_1m:
+        desired_window = min(desired_window, 200_000)
 
     configured_model = requested_model
     if configured_model is None and not resuming_in_place:
@@ -84,7 +105,7 @@ def resolve_claude_launch_context(
 
     upgraded_model = upgrade_claude_1m_variant(
         configured_model,
-        target=target,
+        target_window=desired_window,
         effective_env=effective_env,
         oauth_account=oauth_account,
     )
@@ -96,7 +117,7 @@ def resolve_claude_launch_context(
 
     active_model = upgraded_model or configured_model
     capacity = resolve_claude_context_capacity(active_model)
-    clamped_window = min(target, capacity) if capacity is not None else None
+    clamped_window = min(desired_window, capacity) if capacity is not None else None
     env_overrides: dict[str, str] = {}
     if (
         active_model is not None
@@ -107,16 +128,17 @@ def resolve_claude_launch_context(
     ):
         env_overrides["CLAUDE_CODE_MAX_CONTEXT_TOKENS"] = str(clamped_window)
 
-    if "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE" not in effective_env:
-        env_overrides["CLAUDE_AUTOCOMPACT_PCT_OVERRIDE"] = str(auto_compact_percent)
-
+    autocompact_ceiling = resolve_claude_autocompact_ceiling(active_model, capacity)
+    clamped_autocompact = (
+        min(desired_window, autocompact_ceiling) if autocompact_ceiling is not None else None
+    )
     auto_compact_window: int | None = None
     if (
-        clamped_window is not None
-        and clamped_window >= 100_000
+        clamped_autocompact is not None
+        and clamped_autocompact >= 100_000
         and not has_configured_autocompact_window(active_model, settings, effective_env)
     ):
-        auto_compact_window = clamped_window
+        auto_compact_window = clamped_autocompact
 
     return selected_model, auto_compact_window, env_overrides
 
@@ -172,12 +194,12 @@ def load_claude_context_settings(
 def upgrade_claude_1m_variant(
     model: str | None,
     *,
-    target: int,
+    target_window: int,
     effective_env: dict[str, str],
     oauth_account: dict[str, Any],
 ) -> str | None:
-    """Append `[1m]` when `target > 200K` requires extended context and active credentials allow it."""
-    if model is None or target <= 200_000:
+    """Append `[1m]` when `target_window > 200K` requires extended context and credentials allow it."""
+    if model is None or target_window <= 200_000:
         return model
     stripped = model.strip()
     lowered = stripped.lower()
@@ -187,16 +209,29 @@ def upgrade_claude_1m_variant(
         return stripped
 
     full_1m_access, opus_4_6_included = claude_1m_entitlements(effective_env, oauth_account)
-    if lowered == "opus":
+    if lowered in CLAUDE_SUBSCRIPTION_1M_OPT_IN_ALIASES:
         return f"{stripped}[1m]" if opus_4_6_included else stripped
-    if lowered == "sonnet":
+    if lowered in CLAUDE_EXTRA_USAGE_1M_OPT_IN_ALIASES:
         return f"{stripped}[1m]" if full_1m_access else stripped
     slug = normalize_model_slug(stripped)
-    if slug == "claude-opus-4-6" and opus_4_6_included:
+    if slug in CLAUDE_SUBSCRIPTION_1M_OPT_IN_SLUGS and opus_4_6_included:
         return f"{stripped}[1m]"
-    if slug in {"claude-sonnet-4-6", "claude-sonnet-4-5"} and full_1m_access:
+    if slug in CLAUDE_EXTRA_USAGE_1M_OPT_IN_SLUGS and full_1m_access:
         return f"{stripped}[1m]"
     return stripped
+
+
+def resolve_claude_autocompact_ceiling(
+    model: str | None,
+    capacity: int | None,
+) -> int | None:
+    """Return the ceiling used to compute `--autocompact` (which Claude Code clamps to `cT(model)`)."""
+    if model is None:
+        return 1_000_000
+    base = model.strip().lower().removesuffix("[1m]").strip()
+    if base in CLAUDE_1M_CAPABLE_ALIASES or normalize_model_slug(base) in CLAUDE_1M_OPT_IN_SLUGS:
+        return 1_000_000
+    return capacity
 
 
 def resolve_claude_context_capacity(model: str | None) -> int | None:
@@ -206,13 +241,13 @@ def resolve_claude_context_capacity(model: str | None) -> int | None:
     lowered = model.strip().lower()
     if "[1m]" in lowered:
         return 1_000_000
-    if lowered in {"opus", "sonnet", "haiku"}:
-        return 200_000
-    if normalize_model_slug(lowered) in {
-        "claude-opus-4-6",
-        "claude-sonnet-4-6",
-        "claude-sonnet-4-5",
-    }:
+    if (
+        lowered
+        in (
+            CLAUDE_SUBSCRIPTION_1M_OPT_IN_ALIASES | CLAUDE_EXTRA_USAGE_1M_OPT_IN_ALIASES | {"haiku"}
+        )
+        or normalize_model_slug(lowered) in CLAUDE_1M_OPT_IN_SLUGS
+    ):
         return 200_000
     return infer_model_context_capacity(model)
 
@@ -247,10 +282,9 @@ def resolve_claude_effective_compact_tokens(
     *,
     requested_model: str | None,
     live_model: str | None = None,
-    context_window_tokens: int = AgentConfig.CONTEXT_WINDOW_TOKENS,
-    auto_compact_percent: int = AgentConfig.AUTO_COMPACT_PERCENT,
+    auto_compact_tokens: int = AgentConfig.AUTO_COMPACT_TOKENS,
 ) -> int:
-    """Resolve Claude Code's effective auto-compaction token budget matching `resolve_claude_launch_context`."""
+    """Resolve Claude Code's effective auto-compaction trigger threshold matching `resolve_claude_launch_context`."""
     settings, effective_env, oauth_account = load_claude_context_settings(
         profile, working_directory
     )
@@ -261,8 +295,7 @@ def resolve_claude_effective_compact_tokens(
         working_directory,
         requested_model=clean_req,
         resuming_in_place=False,
-        context_window_tokens=context_window_tokens,
-        auto_compact_percent=auto_compact_percent,
+        auto_compact_tokens=auto_compact_tokens,
     )
     raw_default = (
         effective_env.get("ANTHROPIC_MODEL")
@@ -289,7 +322,7 @@ def resolve_claude_effective_compact_tokens(
             "[1m]" not in clean_live.lower()
             and is_sub_1m_default
             and (launch_model is None or launch_model.lower() in CLAUDE_META_ALIASES)
-            and normalize_model_slug(clean_live) == "claude-opus-4-6"
+            and normalize_model_slug(clean_live) in CLAUDE_SUBSCRIPTION_1M_OPT_IN_SLUGS
         )
         active_model: str | None = (
             f"{clean_live}[1m]" if inherits_launch_1m or inherits_sub_default_1m else clean_live
@@ -297,27 +330,29 @@ def resolve_claude_effective_compact_tokens(
     else:
         active_model = launch_model
 
+    capacity = resolve_claude_context_capacity(active_model)
+    if capacity is None:
+        capacity = 1_000_000 if is_sub_1m_default else 200_000
     explicit_window = configured_autocompact_window(active_model, settings, effective_env)
     if explicit_window is not None:
-        window = explicit_window
+        window = min(explicit_window, capacity)
+    elif launch_autocompact_window is not None:
+        window = min(launch_autocompact_window, capacity)
+    elif (
+        max_ctx := parse_positive_int(
+            effective_env.get("CLAUDE_CODE_MAX_CONTEXT_TOKENS")
+            or context_env.get("CLAUDE_CODE_MAX_CONTEXT_TOKENS")
+        )
+    ) is not None:
+        window = min(max_ctx, capacity)
     else:
-        capacity = resolve_claude_context_capacity(active_model)
-        if capacity is None:
-            capacity = 1_000_000 if is_sub_1m_default else 200_000
-        if launch_autocompact_window is not None:
-            window = min(launch_autocompact_window, capacity)
-        elif (
-            max_ctx := parse_positive_int(
-                effective_env.get("CLAUDE_CODE_MAX_CONTEXT_TOKENS")
-                or context_env.get("CLAUDE_CODE_MAX_CONTEXT_TOKENS")
-            )
-        ) is not None:
-            window = min(max_ctx, capacity)
-        else:
-            window = capacity
+        window = capacity
+    effective_window = max(1, window - CLAUDE_OUTPUT_RESERVE_TOKENS)
+    default_threshold = max(1, effective_window - CLAUDE_COMPACT_BUFFER_TOKENS)
     pct = parse_positive_int(effective_env.get("CLAUDE_AUTOCOMPACT_PCT_OVERRIDE"))
-    effective_pct = pct if pct is not None and 1 <= pct <= 100 else auto_compact_percent
-    return max(1, window * effective_pct // 100)
+    if pct is not None and 1 <= pct <= 100:
+        return max(1, min(effective_window * pct // 100, default_threshold))
+    return default_threshold
 
 
 def has_configured_autocompact_window(

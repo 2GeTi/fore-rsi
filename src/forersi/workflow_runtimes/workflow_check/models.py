@@ -5,12 +5,17 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping
+from contextlib import suppress
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
 
 from forersi.agent_runtimes.usage import format_token_count, format_usd
+from forersi.config import user_state_dir
+from forersi.utils.paths import write_private_text
 
 __all__ = [
     "ArtifactDataflowEdge",
@@ -22,13 +27,26 @@ __all__ = [
     "RoleLifecycleSummary",
     "StateGraphSummary",
     "StateStepSummary",
+    "TrajectoryVerdict",
+    "TrajectoryVerdictStatus",
     "WakeupSignalFamily",
     "WakeupSubscriptionFact",
     "WorkflowCheckBundle",
     "WorkflowCognitiveCheckResult",
+    "format_check_seconds",
+    "format_check_usd_cap",
+    "format_role_controller_id",
     "format_static_check_report",
     "format_walkthrough_terminal_report",
+    "parse_trajectory_verdicts",
+    "persist_workflow_check_report",
 ]
+
+type TrajectoryVerdictStatus = Literal["PASS", "AT-RISK", "BROKEN"]
+TRAJECTORY_VERDICT_CELL_RE = re.compile(r"(PASS|AT-RISK|BROKEN)")
+TRAJECTORY_ROW_LABEL_RE = re.compile(r"trajectory\s*\d|轨迹\s*\d", re.IGNORECASE)
+REPORT_SLUG_SANITIZE_RE = re.compile(r"[^A-Za-z0-9._-]+")
+
 
 type ConversationContinuityKind = Literal[
     "continuous_watermark_rotated",
@@ -110,6 +128,14 @@ class CadenceParameterFact:
     source_location: str
 
 
+def format_role_controller_id(layer_label: str, workflow_name: str, role_name: str) -> str:
+    """Build the canonical layer-qualified controller identifier shared by IR, prompts, and TUI."""
+    clean_layer = layer_label.strip()
+    if clean_layer:
+        return f"[{clean_layer}] {workflow_name}::{role_name}"
+    return f"{workflow_name}::{role_name}"
+
+
 @dataclass(frozen=True, slots=True)
 class RoleLifecycleSummary:
     """Python-level conversation continuity, preemption primitives, and slot scaling for one role."""
@@ -123,6 +149,11 @@ class RoleLifecycleSummary:
     preemption_primitives: tuple[str, ...]
     concurrency_driver: str
     cadence_parameters: tuple[CadenceParameterFact, ...]
+
+    @property
+    def controller_id(self) -> str:
+        """Return the canonical controller identifier matching `WakeupSubscriptionFact.controller_id`."""
+        return format_role_controller_id(self.layer_label, self.workflow_name, self.role_name)
 
 
 @dataclass(frozen=True, slots=True)
@@ -178,6 +209,58 @@ class WorkflowCheckBundle:
 
 
 @dataclass(frozen=True, slots=True)
+class TrajectoryVerdict:
+    """Parsed verdict row from Layer-2's four-trajectory pre-mortem matrix."""
+
+    trajectory: str
+    verdict: TrajectoryVerdictStatus
+    failure_mode: str = ""
+
+
+def clean_markdown_cell(raw_cell: str) -> str:
+    """Strip Markdown bold, inline code ticks, and extra spacing from a table cell."""
+    return raw_cell.strip().strip("*`_").strip()
+
+
+def parse_trajectory_verdicts(output: str) -> tuple[TrajectoryVerdict, ...]:
+    """Read the `| Trajectory | Verdict | Failure Mode |` matrix rows from the Layer-2 report.
+
+    The check prompt asks for this exact Markdown table, so parsing stays a plain syntax contract:
+    a row counts when its first cell names a trajectory (`Trajectory 3`, `轨迹 3`) and one later cell
+    is exactly `PASS`, `AT-RISK`, or `BROKEN` once Markdown emphasis and code ticks are stripped.
+    Prose that merely mentions `BROKEN` elsewhere never counts.
+    """
+    verdicts: list[TrajectoryVerdict] = []
+    for raw_line in output.splitlines():
+        line = raw_line.strip()
+        if not line.startswith("|"):
+            continue
+        cells = [clean_markdown_cell(cell) for cell in line.strip("|").split("|")]
+        label_match = TRAJECTORY_ROW_LABEL_RE.search(cells[0]) if len(cells) >= 2 else None
+        if label_match is None:
+            continue
+        for index, cell in enumerate(cells[1:], start=1):
+            status_match = TRAJECTORY_VERDICT_CELL_RE.fullmatch(cell.upper())
+            if status_match is None:
+                continue
+            status: TrajectoryVerdictStatus = "PASS"
+            if status_match.group(1) == "BROKEN":
+                status = "BROKEN"
+            elif status_match.group(1) == "AT-RISK":
+                status = "AT-RISK"
+            failure_mode = cells[index + 1] if index + 1 < len(cells) else ""
+            verdicts.append(
+                TrajectoryVerdict(
+                    trajectory=label_match.group(0),
+                    verdict=status,
+                    failure_mode=failure_mode,
+                )
+            )
+            break
+    return tuple(verdicts)
+
+
+@dataclass(frozen=True, slots=True)
 class WorkflowCognitiveCheckResult:
     """Single-turn read-only cognitive walkthrough, STPA, and pre-mortem output with cost metrics."""
 
@@ -192,11 +275,83 @@ class WorkflowCognitiveCheckResult:
     cost_usd: float = 0.0
     is_priced: bool = True
     elapsed_seconds: float = 0.0
+    completed_rounds: int = 0
+    budget_stopped: bool = False
+    budget_usd: float | None = None
+    report_path: Path | None = None
+
+    @property
+    def trajectory_verdicts(self) -> tuple[TrajectoryVerdict, ...]:
+        """Return the parsed four-trajectory verdict rows from `self.output`."""
+        if self.budget_stopped:
+            return ()
+        return parse_trajectory_verdicts(self.output)
+
+    @property
+    def broken_trajectories(self) -> tuple[TrajectoryVerdict, ...]:
+        """Return every trajectory marked `BROKEN`."""
+        return tuple(item for item in self.trajectory_verdicts if item.verdict == "BROKEN")
+
+    @property
+    def at_risk_trajectories(self) -> tuple[TrajectoryVerdict, ...]:
+        """Return every trajectory marked `AT-RISK`."""
+        return tuple(item for item in self.trajectory_verdicts if item.verdict == "AT-RISK")
+
+    @property
+    def fails_gate(self) -> bool:
+        """Return `True` when the pre-mortem blocks the workflow from running unattended.
+
+        Any `BROKEN` row, a reached `--budget` stop, or a report without a readable verdict
+        matrix blocks, because exit code `0` must never stand for a verdict nobody could read.
+        """
+        if self.budget_stopped:
+            return True
+        verdicts = self.trajectory_verdicts
+        return not verdicts or any(item.verdict == "BROKEN" for item in verdicts)
+
+    def format_budget_pair(self) -> tuple[str, str]:
+        """Return `(spent_label, cap_label)` without rounding `spent_label` down onto `cap_label`."""
+        budget_val = self.budget_usd or 0.0
+        cap_label = format_check_usd_cap(budget_val)
+        spent_label = format_usd(self.cost_usd, partial=not self.is_priced)
+        if self.cost_usd > budget_val and spent_label == cap_label:
+            spent_label = f"${self.cost_usd:,.4f}"
+        return spent_label, cap_label
+
+    def format_verdict_line(self) -> str:
+        """Format the one-line Layer-2 gate verdict shown above and below the report body."""
+        if self.budget_stopped:
+            spent_label, cap_label = self.format_budget_pair()
+            round_word = "round" if self.completed_rounds == 1 else "rounds"
+            return (
+                f"Workflow cognitive pre-mortem STOPPED by budget after {self.completed_rounds} "
+                f"completed {round_word} (estimated spend {spent_label} exceeded {cap_label} budget; "
+                "no verdict produced)"
+            )
+        verdicts = self.trajectory_verdicts
+        if not verdicts:
+            return (
+                "Workflow cognitive pre-mortem FAILED (no readable trajectory verdict matrix; "
+                "open the full report)"
+            )
+        broken = self.broken_trajectories
+        if broken:
+            labels = ", ".join(item.trajectory for item in broken)
+            return f"Workflow cognitive pre-mortem FAILED (BROKEN trajectories detected: {labels})"
+        at_risk = self.at_risk_trajectories
+        if at_risk:
+            labels = ", ".join(item.trajectory for item in at_risk)
+            return f"Workflow cognitive pre-mortem PASSED with AT-RISK trajectories: {labels}"
+        return "Workflow cognitive pre-mortem PASSED (every trajectory PASS)"
 
     def format_usage_summary(self) -> str:
-        """Format model, harness, input/output tokens, elapsed wall time, and estimated USD cost."""
+        """Format model, harness, completed rounds, input/output tokens, elapsed wall time, and estimated USD cost."""
         model_label = self.model if self.model else "default"
         cost_label = format_usd(self.cost_usd, partial=not self.is_priced)
+        rounds_prefix = ""
+        if self.completed_rounds > 0:
+            round_word = "round" if self.completed_rounds == 1 else "rounds"
+            rounds_prefix = f"{self.completed_rounds} {round_word} | "
         cache_suffix = ""
         if self.cache_read_tokens > 0:
             cache_suffix = f" ({format_token_count(self.cache_read_tokens)} cached)"
@@ -205,10 +360,51 @@ class WorkflowCognitiveCheckResult:
             time_suffix = f" | {self.elapsed_seconds:.1f}s"
         return (
             f"{self.harness} ({model_label}) | "
+            f"{rounds_prefix}"
             f"{format_token_count(self.input_tokens)} in{cache_suffix}, "
             f"{format_token_count(self.output_tokens)} out | "
             f"est. {cost_label}{time_suffix}"
         )
+
+
+def format_check_seconds(seconds: float) -> str:
+    """Format a positive check timeout in seconds without trailing zeros or scientific notation."""
+    if float(seconds).is_integer():
+        return str(int(seconds))
+    return f"{seconds:.3f}".rstrip("0").rstrip(".") or f"{seconds:g}"
+
+
+def format_check_usd_cap(amount: float) -> str:
+    """Format a positive USD budget cap preserving sub-cent precision when specified."""
+    if round(amount, 2) == amount:
+        return f"${amount:,.2f}"
+    return f"${amount:,.6f}".rstrip("0").rstrip(".")
+
+
+def persist_workflow_check_report(
+    bundle: WorkflowCheckBundle,
+    cognitive: WorkflowCognitiveCheckResult,
+    *,
+    report_dir: Path | None = None,
+) -> Path | None:
+    """Persist the complete Layer-1 + Layer-2 `forersi check` report outside `--output-dir` and `--reference`.
+
+    Stores reports under `user_state_dir() / "check-reports"` by default so read-only checks
+    never mutate user session directories or reference trees.
+    """
+    target_dir = report_dir or (user_state_dir() / "check-reports")
+    slug = REPORT_SLUG_SANITIZE_RE.sub("-", bundle.workflow_name).strip("-") or "workflow"
+    stamp = datetime.now(UTC).strftime("%Y%m%d-%H%M%S")
+    report_file = target_dir / f"{stamp}-{slug}.md"
+    if report_file.exists():
+        report_file = target_dir / f"{stamp}-{slug}-{datetime.now(UTC).microsecond:06d}.md"
+    static_text = format_static_check_report(bundle)
+    walkthrough_text = format_walkthrough_terminal_report(cognitive)
+    full_body = f"# ForeRSI Check Report: {bundle.workflow_name}\n\n```text\n{static_text}\n```\n{walkthrough_text}\n"
+    with suppress(OSError):
+        write_private_text(report_file, full_body)
+        return report_file
+    return None
 
 
 def format_static_check_report(bundle: WorkflowCheckBundle) -> str:
@@ -264,9 +460,23 @@ def format_static_check_report(bundle: WorkflowCheckBundle) -> str:
 
 
 def format_walkthrough_terminal_report(result: WorkflowCognitiveCheckResult) -> str:
-    """Format the Layer-2 cognitive walkthrough heading, usage summary, and Markdown body."""
-    return (
-        f"\nCognitive walkthrough, STPA & four-trajectory pre-mortem "
-        f"({result.format_usage_summary()}):\n"
-        f"{result.output}"
-    )
+    """Format the Layer-2 verdict line, usage, saved report path, Markdown body, and closing verdict.
+
+    The verdict line is printed both before and after the long body so whoever reads only the
+    top or only the tail of the terminal output still sees whether the gate failed.
+    """
+    verdict_line = result.format_verdict_line()
+    lines = [
+        "",
+        verdict_line,
+        f"Cognitive walkthrough, STPA & four-trajectory pre-mortem ({result.format_usage_summary()}):",
+    ]
+    if result.report_path is not None:
+        lines.append(f"Full check report saved: {result.report_path}")
+    lines.append(result.output)
+    lines.append("")
+    closing = f"forersi check result: {verdict_line}"
+    if result.report_path is not None:
+        closing += f" | Full report: {result.report_path}"
+    lines.append(closing)
+    return "\n".join(lines)

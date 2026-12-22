@@ -39,7 +39,10 @@ from forersi.workflow_runtimes.exploration_pool import (
     ExplorationItem,
     ExplorationPool,
     compute_settled_since_primary_advance,
+    count_trailing_zero_hardware_retirements,
     database_commit_token,
+    is_zero_hardware_local_retirement,
+    measure_self_retire_escalation,
 )
 from forersi.workflow_runtimes.inflight_pulse import (
     InFlightPulseMonitor,
@@ -50,12 +53,16 @@ from forersi.workflow_runtimes.metric_comparisons import (
     FRONTIER_BRIEF_FILENAME,
     MATURE_ARCHIVE_FILENAME,
     comparable_groups,
+    evaluate_landmark_gaps,
     group_measurements,
 )
 from forersi.workflow_runtimes.session_location import is_foreign_os_path
 from forersi.workflow_runtimes.shared_docs import SHARED_DIR_NAME
 from forersi.workflow_runtimes.task import TASK_DIR_NAME, Task
-from forersi.workflow_runtimes.task_state import read_reference_landmarks
+from forersi.workflow_runtimes.task_state import (
+    read_latest_task_revision,
+    read_reference_landmarks,
+)
 from forersi.workflow_runtimes.turn1_briefing import (
     read_kick_respawn_counts,
     read_planned_rotation_counts,
@@ -78,6 +85,7 @@ __all__ = [
     "derive_session_checkin_horizon_seconds",
     "evaluate_wakeup_reasons",
     "filter_non_report_primary_paths",
+    "read_active_explorer_slot_count",
     "resolve_monitored_session_target",
     "summarize_session_agent_conversations",
 ]
@@ -86,6 +94,8 @@ MONITOR_POLL_SECONDS = 0.5
 MAX_CACHED_POOL_SNAPSHOTS = 128
 POOL_SNAPSHOT_CACHE_LOCK = threading.Lock()
 POOL_SNAPSHOT_CACHE: OrderedDict[Path, tuple[tuple[object, ...], PoolCounters]] = OrderedDict()
+USAGE_TURNS_CACHE_LOCK = threading.Lock()
+USAGE_TURNS_CACHE: OrderedDict[Path, tuple[tuple[int, int, int], int]] = OrderedDict()
 SHARED_INFLIGHT_PULSE_MONITOR = InFlightPulseMonitor()
 DERIVED_SUMMARY_REPORT_FILENAMES: frozenset[str] = frozenset(
     {
@@ -108,10 +118,13 @@ class PoolCounters:
     queued_items: int = 0
     experimenting_items: int = 0
     settled_items: int = 0
+    hardware_settled_items: int = 0
+    self_retire_escalation_streak: int = 0
+    zero_hardware_retire_streak: int = 0
+    active_explorer_slots: int = 1
     reused_settled_items: int = 0
     mature_items: int = 0
     stage_evaluations_count: int = 0
-    completed_stages_count: int = 0
     failed_attempts: int = 0
     non_advancing_streak: int = 0
     external_reference_lag_count: int = 0
@@ -137,6 +150,9 @@ class SessionSnapshot:
     active_workflow_error: str | None = None
     experiment_blocker: str | None = None
     live_running_agents: int = 0
+    live_running_worker_agents: int = 0
+    active_worker_steps: tuple[str, ...] = ()
+    settled_worker_turns: int = 0
     target_profile_ready: bool = False
     experiment_runbook_ready: bool = False
     baseline_settled: bool = False
@@ -144,10 +160,13 @@ class SessionSnapshot:
     queued_items: int = 0
     experimenting_items: int = 0
     settled_items: int = 0
+    hardware_settled_items: int = 0
+    self_retire_escalation_streak: int = 0
+    zero_hardware_retire_streak: int = 0
+    active_explorer_slots: int = 1
     reused_settled_items: int = 0
     mature_items: int = 0
     stage_evaluations_count: int = 0
-    completed_stages_count: int = 0
     failed_attempts: int = 0
     non_advancing_streak: int = 0
     external_reference_lag_count: int = 0
@@ -442,7 +461,7 @@ def evaluate_wakeup_reasons(
         kick_delta = current.kick_respawns_count - baseline.kick_respawns_count
         reasons.append(f"inner_kick_respawn_published(kicks=+{kick_delta})")
 
-    settled_delta = max(0, current.settled_items - baseline.settled_items)
+    settled_delta = max(0, current.hardware_settled_items - baseline.hardware_settled_items)
     failed_delta = max(0, current.failed_attempts - baseline.failed_attempts)
     stage_delta = (
         max(0, current.stage_evaluations_count - baseline.stage_evaluations_count)
@@ -470,6 +489,21 @@ def evaluate_wakeup_reasons(
             reasons.append(
                 "external_reference_lag_streak("
                 f"settled_behind_reference={current.external_reference_lag_count})"
+            )
+        if current.self_retire_escalation_streak > baseline.self_retire_escalation_streak:
+            reasons.append(
+                f"local_self_retire_without_promotion_streak("
+                f"streak={current.self_retire_escalation_streak},"
+                f"slots={current.active_explorer_slots})"
+            )
+        if (
+            current.zero_hardware_retire_streak > 2 * current.active_explorer_slots + 1
+            and current.zero_hardware_retire_streak > baseline.zero_hardware_retire_streak
+        ):
+            reasons.append(
+                f"zero_hardware_local_self_retire_streak("
+                f"streak={current.zero_hardware_retire_streak},"
+                f"slots={current.active_explorer_slots})"
             )
     return reasons
 
@@ -594,6 +628,25 @@ def capture_session_snapshot(output_dir: Path, session_ref: str) -> SessionSnaps
                         ):
                             active_workflow_switched_at_seconds = float(hist_switched)
     running_agents = sum(1 for row in live_agents if row.get("state") in ("running", "queued"))
+    global_prefix = f"{WorkflowConfig.GLOBAL_WORKGROUP_NAME}/"
+    running_worker_agents = sum(
+        1
+        for row in live_agents
+        if row.get("state") in ("running", "queued")
+        and not str(row.get("member") or "").startswith(global_prefix)
+    )
+    active_worker_steps = tuple(
+        sorted(
+            {
+                step
+                for row in live_agents
+                if row.get("state") in ("running", "queued")
+                and not str(row.get("member") or "").startswith(global_prefix)
+                and (step := str(row.get("step") or "").strip())
+            }
+        )
+    )
+    settled_worker_turns = read_cached_settled_worker_turns(session_dir)
 
     counters = read_cached_pool_counters(session_dir)
     shared_dir = session_dir / SHARED_DIR_NAME
@@ -621,6 +674,9 @@ def capture_session_snapshot(output_dir: Path, session_ref: str) -> SessionSnaps
         active_workflow_error=active_workflow_error,
         experiment_blocker=counters.experiment_blocker,
         live_running_agents=running_agents,
+        live_running_worker_agents=running_worker_agents,
+        active_worker_steps=active_worker_steps,
+        settled_worker_turns=settled_worker_turns,
         target_profile_ready=target_profile_ready,
         experiment_runbook_ready=experiment_runbook_ready,
         baseline_settled=counters.baseline_settled,
@@ -628,10 +684,13 @@ def capture_session_snapshot(output_dir: Path, session_ref: str) -> SessionSnaps
         queued_items=counters.queued_items,
         experimenting_items=counters.experimenting_items,
         settled_items=counters.settled_items,
+        hardware_settled_items=counters.hardware_settled_items,
+        self_retire_escalation_streak=counters.self_retire_escalation_streak,
+        zero_hardware_retire_streak=counters.zero_hardware_retire_streak,
+        active_explorer_slots=counters.active_explorer_slots,
         reused_settled_items=counters.reused_settled_items,
         mature_items=counters.mature_items,
         stage_evaluations_count=counters.stage_evaluations_count,
-        completed_stages_count=counters.completed_stages_count,
         failed_attempts=counters.failed_attempts,
         non_advancing_streak=counters.non_advancing_streak,
         external_reference_lag_count=counters.external_reference_lag_count,
@@ -641,6 +700,51 @@ def capture_session_snapshot(output_dir: Path, session_ref: str) -> SessionSnaps
         watchdog_interventions_count=watchdog_interventions_count,
         kick_respawns_count=kick_respawns_count,
     )
+
+
+def read_cached_settled_worker_turns(session_dir: Path) -> int:
+    """Read direct non-Coordinator settled turn count from `<session>/runtime/usage.json` gated on `stat`."""
+    usage_path = session_dir / WorkflowConfig.RUNTIME_DIR_NAME / WorkflowConfig.USAGE_RECORD_NAME
+    try:
+        st = usage_path.stat()
+    except OSError:
+        with USAGE_TURNS_CACHE_LOCK:
+            USAGE_TURNS_CACHE.pop(usage_path, None)
+        return 0
+    token = (st.st_ino, st.st_mtime_ns, st.st_size)
+    with USAGE_TURNS_CACHE_LOCK:
+        cached = USAGE_TURNS_CACHE.get(usage_path)
+        if cached is not None and cached[0] == token:
+            USAGE_TURNS_CACHE.move_to_end(usage_path)
+            return cached[1]
+
+    settled_turns = 0
+    with suppress(OSError, UnicodeError, json.JSONDecodeError):
+        raw = json.loads(usage_path.read_text(encoding="utf-8"))
+        members = raw.get("members") if isinstance(raw, Mapping) else None
+        if isinstance(members, list):
+            for entry in members:
+                if not isinstance(entry, Mapping):
+                    continue
+                workgroup = str(entry.get("workgroup") or "").strip()
+                harness = str(entry.get("harness") or "").strip()
+                if (
+                    not workgroup
+                    or "/" in workgroup
+                    or workgroup == WorkflowConfig.GLOBAL_WORKGROUP_NAME
+                    or harness.startswith("ephemeral:")
+                ):
+                    continue
+                usage = entry.get("usage")
+                turns = usage.get("turns") if isinstance(usage, Mapping) else None
+                if isinstance(turns, int) and not isinstance(turns, bool) and turns > 0:
+                    settled_turns += turns
+    with USAGE_TURNS_CACHE_LOCK:
+        USAGE_TURNS_CACHE[usage_path] = (token, settled_turns)
+        USAGE_TURNS_CACHE.move_to_end(usage_path)
+        while len(USAGE_TURNS_CACHE) > MAX_CACHED_POOL_SNAPSHOTS:
+            USAGE_TURNS_CACHE.popitem(last=False)
+    return settled_turns
 
 
 def read_cached_pool_counters(session_dir: Path) -> PoolCounters:
@@ -662,15 +766,18 @@ def read_cached_pool_counters(session_dir: Path) -> PoolCounters:
     queued_items = 0
     experimenting_items = 0
     settled_items = 0
+    hardware_settled_items = 0
     reused_settled_items = 0
     mature_items = 0
     stage_evaluations_count = 0
-    completed_stages_count = 0
     failed_attempts = 0
     baseline_settled = False
     experiment_blocker: str | None = None
     non_advancing_streak = 0
+    self_retire_escalation_streak = 0
+    zero_hardware_retire_streak = 0
     external_reference_lag_count = 0
+    active_explorer_slots = read_active_explorer_slot_count(session_dir)
     settled_durations: list[float] = []
     active_estimates: list[int] = []
     try:
@@ -708,6 +815,7 @@ def read_cached_pool_counters(session_dir: Path) -> PoolCounters:
                 mature_items += 1
                 if exploration_id != BASELINE_ID:
                     settled_items += 1
+                    hardware_settled_items += 1
                     if item.reused_from is not None:
                         reused_settled_items += 1
                 dur = item.node_duration_seconds(None) or item.total_experiment_seconds()
@@ -715,19 +823,25 @@ def read_cached_pool_counters(session_dir: Path) -> PoolCounters:
                     settled_durations.append(float(dur))
             elif item.status in ("retired", "rejected"):
                 settled_items += 1
+                if not is_zero_hardware_local_retirement(item):
+                    hardware_settled_items += 1
                 if item.reused_from is not None:
                     reused_settled_items += 1
                 dur = item.node_duration_seconds(None) or item.total_experiment_seconds()
                 if dur is not None and dur > 0:
                     settled_durations.append(float(dur))
             stage_evaluations_count += len(item.prior_stage_evaluations)
-            completed_stages_count += len(item.prior_stage_durations)
             if exploration_id:
                 failed_attempts += pool.archived_attempt_count(exploration_id, name=item.name)
+        session_landmarks = read_reference_landmarks(session_dir)
         non_advancing_streak = max(
             count_trailing_non_mature_candidates(items),
-            compute_settled_since_primary_advance(items),
+            compute_settled_since_primary_advance(items, landmarks=session_landmarks),
         )
+        self_retire_escalation_streak = measure_self_retire_escalation(
+            items, active_explorer_slots=active_explorer_slots
+        )
+        zero_hardware_retire_streak = count_trailing_zero_hardware_retirements(items)
         external_reference_lag_count = count_settled_candidates_behind_external_reference(
             session_dir, items
         )
@@ -741,10 +855,13 @@ def read_cached_pool_counters(session_dir: Path) -> PoolCounters:
         queued_items=queued_items,
         experimenting_items=experimenting_items,
         settled_items=settled_items,
+        hardware_settled_items=hardware_settled_items,
+        self_retire_escalation_streak=self_retire_escalation_streak,
+        zero_hardware_retire_streak=zero_hardware_retire_streak,
+        active_explorer_slots=active_explorer_slots,
         reused_settled_items=reused_settled_items,
         mature_items=mature_items,
         stage_evaluations_count=stage_evaluations_count,
-        completed_stages_count=completed_stages_count,
         failed_attempts=failed_attempts,
         non_advancing_streak=non_advancing_streak,
         external_reference_lag_count=external_reference_lag_count,
@@ -762,12 +879,52 @@ def read_cached_pool_counters(session_dir: Path) -> PoolCounters:
     return counters
 
 
+def read_active_explorer_slot_count(session_dir: Path) -> int:
+    """Return active `Explorer` slot concurrency from `agent_states.json` or latest task revision."""
+    states_file = WorkflowRunner.runtime_directory(session_dir) / "agent_states.json"
+    if states_file.is_file():
+        with suppress(OSError, UnicodeError, json.JSONDecodeError):
+            payload = json.loads(states_file.read_text(encoding="utf-8"))
+            members = payload.get("members") if isinstance(payload, dict) else None
+            if isinstance(members, list):
+                count = sum(
+                    1
+                    for entry in members
+                    if isinstance(entry, dict)
+                    and entry.get("role") == "Explorer"
+                    and entry.get("state") not in ("retired", "failed")
+                )
+                if count > 0:
+                    return count
+    revision = read_latest_task_revision(session_dir)
+    if isinstance(revision, Mapping):
+        submission = revision.get("task_submission", revision)
+        roles = (
+            submission.get("agent_team", {}).get("roles", {})
+            if isinstance(submission, Mapping) and isinstance(submission.get("agent_team"), Mapping)
+            else {}
+        )
+        if isinstance(roles, Mapping) and isinstance(roles.get("Explorer"), list):
+            total = sum(
+                max(0, int(allocation["quota"]))
+                for allocation in roles["Explorer"]
+                if isinstance(allocation, Mapping)
+                and isinstance(allocation.get("quota"), int)
+                and not isinstance(allocation.get("quota"), bool)
+            )
+            if total > 0:
+                return total
+    return 1
+
+
 def count_trailing_non_mature_candidates(items: Sequence[ExplorationItem]) -> int:
-    """Count consecutive settled non-baseline candidate nodes at the tail that failed to reach `mature`."""
+    """Count trailing hardware-settled candidate nodes that failed to reach `mature`."""
     settled = [
         item
         for item in items
-        if item.exploration_id != BASELINE_ID and item.status in ("mature", "retired")
+        if item.exploration_id != BASELINE_ID
+        and item.status in ("mature", "retired")
+        and not is_zero_hardware_local_retirement(item)
     ]
     streak = 0
     for item in reversed(settled):
@@ -778,95 +935,45 @@ def count_trailing_non_mature_candidates(items: Sequence[ExplorationItem]) -> in
     return streak
 
 
-def collect_comparable_external_landmarks(session_dir: Path) -> list[tuple[str, str, float]]:
-    """Collect `(condition, metric, value)` external reference anchors from task revisions and `shared/`."""
-    anchors: list[tuple[str, str, float]] = []
-    for entry in read_reference_landmarks(session_dir):
-        if isinstance(entry, tuple) and len(entry) >= 4:
-            cond, metric, _, val = entry[0], entry[1], entry[2], entry[3]
-            if (
-                isinstance(cond, str)
-                and isinstance(metric, str)
-                and isinstance(val, int | float)
-                and not isinstance(val, bool)
-            ):
-                anchors.append((cond.strip(), metric.strip(), float(val)))
-        else:
-            cond = getattr(entry, "condition", None)
-            metric = getattr(entry, "metric", None)
-            val = getattr(entry, "value", None)
-            reproducible = getattr(entry, "reproducible_in_env", None)
-            if (
-                reproducible is not False
-                and isinstance(cond, str)
-                and isinstance(metric, str)
-                and isinstance(val, int | float)
-                and not isinstance(val, bool)
-            ):
-                anchors.append((cond.strip(), metric.strip(), float(val)))
-
-    calibrated_file = session_dir / SHARED_DIR_NAME / "reference_landmarks.json"
-    if calibrated_file.is_file():
-        with suppress(OSError, UnicodeError, json.JSONDecodeError):
-            raw = json.loads(calibrated_file.read_text(encoding="utf-8"))
-            entries = (
-                raw.get("landmarks")
-                if isinstance(raw, Mapping)
-                else (raw if isinstance(raw, list) else None)
-            )
-            if isinstance(entries, list):
-                for entry in entries:
-                    if not isinstance(entry, Mapping) or entry.get("reproducible_in_env") is False:
-                        continue
-                    cond = entry.get("condition")
-                    metric = entry.get("metric")
-                    val = entry.get("value")
-                    if (
-                        isinstance(cond, str)
-                        and cond.strip()
-                        and isinstance(metric, str)
-                        and metric.strip()
-                        and isinstance(val, int | float)
-                        and not isinstance(val, bool)
-                    ):
-                        anchors.append((cond.strip(), metric.strip(), float(val)))
-    return anchors
-
-
 def count_settled_candidates_behind_external_reference(
     session_dir: Path,
     items: Sequence[ExplorationItem],
 ) -> int:
-    """Return settled candidate count while any comparable axis still trails a known external floor/target."""
+    """Return hardware-settled candidate count while any comparable axis trails an external floor/target."""
     item_list = list(items)
     settled_candidates = [
         item
         for item in item_list
-        if item.exploration_id != BASELINE_ID and item.status in ("mature", "retired", "rejected")
+        if item.exploration_id != BASELINE_ID
+        and item.status in ("mature", "retired", "rejected")
+        and not is_zero_hardware_local_retirement(item)
     ]
     if not settled_candidates:
         return 0
-    anchors = collect_comparable_external_landmarks(session_dir)
-    if not anchors:
+    landmarks = read_reference_landmarks(session_dir)
+    if not landmarks:
         return 0
     _, groups = group_measurements(item_list, include_stage_history=False)
-    groups = comparable_groups(item_list, groups)
-    for key, observations in groups.items():
-        valid_vals = [
-            float(obs.measurement.value)
-            for obs in observations
-            if obs.measurement.value is not None
+    comparable = comparable_groups(item_list, groups)
+    for key, observations in comparable.items():
+        valid_values = [
+            float(observation.measurement.value)
+            for observation in observations
+            if observation.measurement.status == "valid"
+            and observation.measurement.value is not None
         ]
-        if not valid_vals:
+        candidate_values = valid_values or [
+            float(observation.measurement.value)
+            for observation in observations
+            if observation.measurement.value is not None
+        ]
+        if not candidate_values:
             continue
-        condition, metric, _, direction = key
-        matched_vals = [val for c, m, val in anchors if c == condition and m == metric]
-        if not matched_vals:
-            continue
-        if direction == "higher":
-            if max(valid_vals) < max(matched_vals):
-                return len(settled_candidates)
-        elif min(valid_vals) > min(matched_vals):
+        best_value = max(candidate_values) if key[3] == "higher" else min(candidate_values)
+        gap_summary = evaluate_landmark_gaps(key, best_value, landmarks)
+        if (gap_summary.vs_floor is not None and gap_summary.vs_floor.is_behind) or (
+            gap_summary.vs_target is not None and gap_summary.vs_target.is_behind
+        ):
             return len(settled_candidates)
     return 0
 

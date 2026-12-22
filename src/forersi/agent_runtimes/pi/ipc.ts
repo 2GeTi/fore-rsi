@@ -6,14 +6,12 @@ import { chmodSync, existsSync, readFileSync, rmSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { dirname } from "node:path";
 import {
-  DEFAULT_COMPACTION_SETTINGS,
   getAgentDir,
   ProjectTrustStore,
   SettingsManager,
   type ExtensionAPI,
-  type ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
-import { applyContextWindow } from "./context_window.ts";
+import configureContextWindow, { resolveEffectiveAutoCompactTokens } from "./context_window.ts";
 
 type MessageDeliveryMode = "queue" | "steer";
 
@@ -31,25 +29,14 @@ export default function serveIpc(pi: ExtensionAPI): void {
   const socketFlag = "forersi-ipc-socket";
   const portFlag = "forersi-ipc-port";
   const tokenFileFlag = "forersi-ipc-token-file";
-  const windowFlag = "forersi-context-window";
-  const compactPercentFlag = "forersi-auto-compact-percent";
   pi.registerFlag(socketFlag, { type: "string", description: "Private IPC socket for this workflow member" });
   pi.registerFlag(portFlag, { type: "string", description: "Private IPC port for this workflow member" });
   pi.registerFlag(tokenFileFlag, { type: "string", description: "File containing this member's private IPC token" });
-  pi.registerFlag(windowFlag, { type: "string", description: "Workflow context window target in tokens" });
-  pi.registerFlag(compactPercentFlag, { type: "string", description: "Workflow compaction threshold as a percentage" });
+  configureContextWindow(pi);
 
-  const selectWindow = (_event: unknown, context: ExtensionContext) => applyContextWindow(pi, context, pi.getFlag(windowFlag));
-  pi.on("session_start", selectWindow);
-  pi.on("model_select", selectWindow);
-  // A session opened before login can acquire its model only when its first turn starts.
-  pi.on("before_agent_start", selectWindow);
-
-  let lastCompactionAttempt: string | null | undefined;
   let server: Server | undefined;
   let socketPath: string | undefined;
   let settledSequence = 0;
-  let settling = false;
   let aborted = false;
   let completedStepAbort = false;
   let preemptSteerAbort = false;
@@ -115,11 +102,7 @@ export default function serveIpc(pi: ExtensionAPI): void {
         : undefined;
     }
   });
-  pi.on("session_before_compact", (_event, context) => {
-    // Do not retry a native attempt against the same context, even if it failed or was cancelled.
-    lastCompactionAttempt = context.sessionManager.getLeafId();
-  });
-  pi.on("agent_settled", async (event, context) => {
+  pi.on("agent_settled", (event) => {
     const wasCompletedStep = completedStepAbort;
     const wasPreemptSteer = preemptSteerAbort;
     completedStepAbort = false;
@@ -132,20 +115,10 @@ export default function serveIpc(pi: ExtensionAPI): void {
       pi.sendUserMessage(nextPrompt, { deliverAs: "followUp" });
       return;
     }
-    settling = true;
-    try {
-      const percent = pi.getFlag(compactPercentFlag);
-      // Wait before publishing settlement so workflow prompts do not race Pi's compaction.
-      if ((!event.aborted || wasCompletedStep || wasPreemptSteer) && !lastRunError && typeof percent === "string" && lastCompactionAttempt !== context.sessionManager.getLeafId()) {
-        await compactAtTarget(pi, context, Number(percent));
-      }
-    } finally {
-      settledSequence++;
-      settling = false;
-      aborted = event.aborted && !wasCompletedStep && !wasPreemptSteer;
-      settledError = lastRunError;
-      notifyWaiters();
-    }
+    settledSequence++;
+    aborted = event.aborted && !wasCompletedStep && !wasPreemptSteer;
+    settledError = lastRunError;
+    notifyWaiters();
   });
   pi.on("ui_prompt_start", ({ kind, title }) => {
     inputRequired = `Pi requires terminal input (${kind}${title ? `: ${title}` : ""}).`;
@@ -183,7 +156,11 @@ export default function serveIpc(pi: ExtensionAPI): void {
       }
       if (request.method === "GET" && request.url === "/state") {
         sendJson(response, 200, {
-          record_file: context.sessionManager.getSessionFile(), session_id: context.sessionManager.getSessionId(),
+          record_file: context.sessionManager.getSessionFile(),
+          session_id: context.sessionManager.getSessionId(),
+          auto_compact_tokens: context.model
+            ? resolveEffectiveAutoCompactTokens(pi, context.model)
+            : null,
         });
         return;
       }
@@ -193,7 +170,7 @@ export default function serveIpc(pi: ExtensionAPI): void {
       ) {
         try {
           const after = Number(new URL(request.url, "http://pi").searchParams.get("after") ?? NaN);
-          if (!Number.isSafeInteger(after) || after < 0 || after > settledSequence + Number(settling)) {
+          if (!Number.isSafeInteger(after) || after < 0 || after > settledSequence) {
             throw new Error("Invalid settle sequence for this session.");
           }
           if (settledSequence > after) {
@@ -211,7 +188,7 @@ export default function serveIpc(pi: ExtensionAPI): void {
         return;
       }
       if (request.method === "POST" && request.url === "/complete-step") {
-        if (!context.isIdle() && !settling && inFlightTools.size === 0) {
+        if (!context.isIdle() && inFlightTools.size === 0) {
           completedStepAbort = true;
           context.abort();
           sendJson(response, 200, { aborted_in_place: true });
@@ -227,12 +204,10 @@ export default function serveIpc(pi: ExtensionAPI): void {
             sendJson(response, 409, { error: inputRequired });
             return;
           }
-          if (!context.isIdle() || settling) {
+          if (!context.isIdle()) {
             pendingPreemptMessages.push(message);
             preemptSteerAbort = true;
-            if (!context.isIdle() && !settling) {
-              context.abort();
-            }
+            context.abort();
             sendJson(response, 202, { after: settledSequence, preempted: true });
           } else {
             const after = settledSequence;
@@ -251,8 +226,7 @@ export default function serveIpc(pi: ExtensionAPI): void {
             sendJson(response, 409, { error: inputRequired });
             return;
           }
-          // Pi defers messages sent from the settled boundary to a new run.
-          const after = settledSequence + Number(settling);
+          const after = settledSequence;
           pi.sendUserMessage(message, { deliverAs: mode === "queue" ? "followUp" : "steer" });
           sendJson(response, 202, { after });
         } catch (error) {
@@ -335,25 +309,4 @@ function readIpcToken(tokenFile: string): string | undefined {
 function sendJson(response: ServerResponse, status: number, value: object): void {
   response.writeHead(status, { "Content-Type": "application/json; charset=utf-8" });
   response.end(JSON.stringify(value));
-}
-
-/** Ask Pi to summarize at the workflow budget while the session is idle. */
-async function compactAtTarget(
-  pi: ExtensionAPI, context: ExtensionContext, percent: number,
-): Promise<void> {
-  if (!context.isIdle()) return;
-  const settings = pi.getSettings().compaction;
-  const model = context.model;
-  if (!(settings?.enabled ?? DEFAULT_COMPACTION_SETTINGS.enabled) ||
-      settings?.reserveTokens !== undefined ||
-      (model && settings?.modelOverrides?.[`${model.provider}/${model.id}`]?.reserveTokens !== undefined)) return;
-
-  const usage = context.getContextUsage();
-  if (usage?.tokens == null) return;
-  const target = usage.contextWindow * percent / 100;
-  // Above Pi's own threshold, let its native path own compaction, including failed attempts.
-  if (!(usage.tokens >= target) || usage.tokens > usage.contextWindow - DEFAULT_COMPACTION_SETTINGS.reserveTokens) return;
-
-  // Pi presents the outcome itself. A failed or cancelled summary does not fail the completed turn.
-  await new Promise<void>(resolve => context.compact({ onComplete: () => resolve(), onError: () => resolve() }));
 }

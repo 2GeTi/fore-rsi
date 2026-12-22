@@ -51,6 +51,7 @@ __all__ = [
     "OVERLAY_HOOK_RUNTIME_ERRORS",
     "WORKFLOW_SWITCH_REQUEST_NAME",
     "WorkflowOverlay",
+    "WorkflowValidationError",
     "collect_optional_include_templates",
     "compile_workflow_overlay",
     "find_hot_switch_incompatible_overrides",
@@ -73,7 +74,12 @@ OVERLAY_HOOK_RUNTIME_ERRORS = (
     OSError,
     RuntimeError,
     TypeError,
+    ValueError,
 )
+
+
+class WorkflowValidationError(ValueError):
+    """Intentional workflow submission rejection raised by `validate_*` hooks without rolling back overlays."""
 
 
 @dataclass(frozen=True, slots=True)

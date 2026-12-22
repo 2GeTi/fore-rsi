@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-import json
 import subprocess
 from contextlib import suppress
 from pathlib import Path
@@ -19,7 +18,7 @@ from forersi.config import WorkflowConfig
 from forersi.reporting import BASELINE_ID
 from forersi.reporting.frontier_lineage import rank_mature_frontier_nodes
 from forersi.utils.paths import write_private_text
-from forersi.utils.prompt_renderer import merge_prompts
+from forersi.utils.prompt_renderer import format_human_catalog_summary, merge_prompts
 from forersi.utils.research_fetch import (
     extract_session_untested_leads,
     probe_network_reachability,
@@ -29,19 +28,28 @@ from forersi.workflow_runtimes.experiment_report import (
     EXPERIMENT_REPORT_MARKDOWN_FILENAME,
 )
 from forersi.workflow_runtimes.exploration_pool import (
+    ACTIVE_EXPLORATION_STATUSES,
     ExplorationItem,
     compute_settled_since_primary_advance,
+    is_zero_hardware_local_retirement,
+    measure_self_retire_escalation,
 )
 from forersi.workflow_runtimes.knowledge_base import validate_knowledge_tree
 from forersi.workflow_runtimes.session_monitor import (
     count_settled_candidates_behind_external_reference,
+    read_active_explorer_slot_count,
 )
 from forersi.workflow_runtimes.task_pool_workflow import (
     append_decision_ledger_entry,
     decision_ledger_file_path,
+    operator_intent_digest,
     operator_intent_file_path,
 )
-from forersi.workflow_runtimes.task_state import TaskStop
+from forersi.workflow_runtimes.task_state import (
+    TaskStop,
+    read_reference_landmarks,
+    record_checker_falsified_landmarks,
+)
 from forersi.workflow_runtimes.turn1_briefing import (
     DeadEndAutopsy,
     KickDirective,
@@ -53,7 +61,10 @@ from forersi.workflow_runtimes.turn_errors import (
     AgentQuotaExhaustedError,
     AgentTransientTurnError,
 )
-from forersi.workflow_runtimes.working_register import append_working_register_reminder
+from forersi.workflow_runtimes.working_register import (
+    append_working_register_reminder,
+    should_replenish_full_principles,
+)
 from forersi.workflow_runtimes.workspace_patches import archive_retired_workspace
 from forersi.workflows.principles import resolve_principle_paths
 from forersi.workflows.sidecar.checker.checker import (
@@ -92,6 +103,8 @@ class ExplorerPoolDriver:
         self.primary_study_lock = asyncio.Lock()
         self.primary_study_owner_slot: int | None = None
         self.baseline_claim_owner_slot: int | None = None
+        self.last_all_parked_restudy_pool_count: int = -1
+        self.has_published_blocker: bool = False
 
     async def run_slot_loop(self, slot: ExplorerSlot, workspace_id: str) -> None:
         """Drive `slot` across `EXPLORER_STATE_GRAPH` with elastic zero-token sleep and clean kick resets.
@@ -116,6 +129,22 @@ class ExplorerPoolDriver:
         while not self.workflow.should_stop_execution():
             can_proceed = self.claim_foundation_state_if_needed(slot)
             desired = self.desired_active_slots()
+            if (
+                can_proceed
+                and slot.slot_index < desired
+                and slot.no_viable_direction_parked
+                and slot.active_item_id is None
+                and not self.workflow.checkpoint.requested_directions
+                and self.is_all_parked_deadlock()
+            ):
+                resolved_step = self.resolve_all_parked_impasse(
+                    slot,
+                    reason="all active Explorer slots parked with empty experiment queue",
+                )
+                if resolved_step == ExplorerStep.STUDY_PRIMARY:
+                    slot.state = ExplorerStep.STUDY_PRIMARY
+                    self.workflow.save_checkpoint()
+
             should_sleep = (
                 not can_proceed
                 or (
@@ -147,13 +176,24 @@ class ExplorerPoolDriver:
                 item = self.workflow.exploration_pool.get(slot.active_item_id)
                 if item.status == "retired":
                     slot.active_item_id = None
-                    next_step = ExplorerStep.SELECT_DIRECTION
+                    next_step = slot.kick_reset_target or ExplorerStep.SELECT_DIRECTION
+                    slot.kick_reset_target = None
+                    if next_step == ExplorerStep.STUDY_PRIMARY:
+                        if self.primary_study_owner_slot in (None, slot.slot_index):
+                            self.primary_study_owner_slot = slot.slot_index
+                            slot.study_mode = "self_requested"
+                        else:
+                            next_step = ExplorerStep.SELECT_DIRECTION
                 elif item.status == "exploring" and not item.experiment_result:
                     slot.feedback = item.experiment_summary
                     next_step = ExplorerStep.IMPLEMENT_AND_PROBE
                 else:
                     next_step = ExplorerStep.CONCLUDE_EXPLORATION
-                EXPLORER_STATE_GRAPH.validate_transition(slot.state, next_step)
+                EXPLORER_STATE_GRAPH.validate_transition(
+                    slot.state,
+                    next_step,
+                    is_kick_reset=(next_step == ExplorerStep.STUDY_PRIMARY),
+                )
                 slot.state = next_step
                 self.workflow.save_checkpoint()
                 if slot.agent is not None:
@@ -198,8 +238,9 @@ class ExplorerPoolDriver:
                         prompt,
                         spec.expected_tool_calls(),
                         retry_prompt=(
-                            f"Complete the `{slot.state}` step now by calling one of "
-                            f"{sorted(spec.exit_tools)}."
+                            f"Please give a brief clear summary reply if you have not already, "
+                            f"then complete the `{slot.state}` step by calling one of "
+                            f"{', '.join(f'`{t}`' for t in sorted(spec.exit_tools))}."
                         ),
                     )
                 finally:
@@ -314,13 +355,7 @@ class ExplorerPoolDriver:
             },
             exploration_id=slot.active_item_id,
         )
-        compaction_reanchor_due = bool(
-            slot.agent is not None
-            and (
-                slot.agent.observed_compaction_events > 0
-                or slot.agent.compaction_detected_since_last_step
-            )
-        )
+        compaction_reanchor_due = agent.reanchor_due
         reanchor_paths = [
             operator_intent_file_path(self.workflow.session_directory),
             *(
@@ -330,6 +365,11 @@ class ExplorerPoolDriver:
             ),
             *resolve_principle_paths(("eval", "oversight", "code_style")),
         ]
+        pool_items_all = self.workflow.exploration_pool.list()
+        stagnant_now = compute_settled_since_primary_advance(
+            pool_items_all,
+            landmarks=read_reference_landmarks(self.workflow.session_directory),
+        )
         ctx: dict[str, Any] = {
             "task_file": rev.revision_file_path.resolve(),
             "record_draft_path": record_draft,
@@ -337,6 +377,13 @@ class ExplorerPoolDriver:
             "feedback": slot.feedback,
             "comparison_catalog": self.workflow.comparison_catalog_summary(),
             "compaction_reanchor_due": compaction_reanchor_due,
+            "replenish_full_principles": should_replenish_full_principles(
+                turn_index=len(pool_items_all) + 1,
+                stride=2,
+                compacted=compaction_reanchor_due,
+                stage_inflection=bool(slot.feedback),
+                stagnant_streak=stagnant_now,
+            ),
             "principle_reanchor_due": (
                 compaction_reanchor_due
                 or slot.state in (ExplorerStep.SELECT_DIRECTION, ExplorerStep.CONCLUDE_EXPLORATION)
@@ -408,7 +455,8 @@ class ExplorerPoolDriver:
                         pool_items,
                     )[:8],
                     "settled_since_primary_advance": compute_settled_since_primary_advance(
-                        pool_items
+                        pool_items,
+                        landmarks=read_reference_landmarks(self.workflow.session_directory),
                     ),
                     "tool": "submit_exploration_item",
                     "study_tool": "request_primary_study",
@@ -506,13 +554,21 @@ class ExplorerPoolDriver:
         wf = self.workflow
         facts: list[VerifiedFact] = []
         rev = wf.task.current_task
+        intent_path = operator_intent_file_path(wf.session_directory)
+        intent_exists = intent_path.is_file()
         if rev is not None:
             sub = rev.task_submission
+            goal_line = (
+                f"Active task revision r{rev.revision_number} (`{rev.revision_file_path.resolve()}`; "
+                f"full goal and constraints in `{intent_path.resolve()}`)"
+                if intent_exists
+                else f"Task goal: {sub.goal.strip()}"
+            )
             facts.append(
                 VerifiedFact(
                     source=str(rev.revision_file_path.resolve()),
                     fact=(
-                        f"Task goal: {sub.goal.strip()}\n"
+                        f"{goal_line}\n"
                         f"Workspaces root: `{wf.workspaces_directory.resolve()}` | "
                         f"Shared directory: `{wf.shared_directory.resolve()}` | "
                         f"Shared cache: `{wf.shared_cache.root.resolve()}`"
@@ -543,17 +599,23 @@ class ExplorerPoolDriver:
                         ),
                     )
                 )
-        intent_path = operator_intent_file_path(wf.session_directory)
-        if intent_path.is_file():
-            with suppress(OSError, UnicodeError):
-                full_intent = intent_path.read_text(encoding="utf-8", errors="replace").strip()
-                if full_intent:
-                    facts.append(
-                        VerifiedFact(
-                            source=str(intent_path.resolve()),
-                            fact=f"Complete original operator charter & constraints (`operator_intent.md`):\n{full_intent}",
-                        )
-                    )
+        if intent_exists:
+            digest = operator_intent_digest(intent_path)
+            size_bytes = 0
+            with suppress(OSError):
+                size_bytes = intent_path.stat().st_size
+            facts.append(
+                VerifiedFact(
+                    source=str(intent_path.resolve()),
+                    fact=(
+                        f"Authoritative single-owner operator charter & active steering updates "
+                        f"(`shared/operator_intent.md`, sha256=`{digest}`, {size_bytes:,} bytes). "
+                        f"Open and read `{intent_path.resolve()}` in full on Turn 1 before selecting "
+                        "or implementing a direction, and state the user's complete original "
+                        "requirements, underlying motivation, and unmet acceptance targets aloud."
+                    ),
+                )
+            )
         for doc_path, label, limit in (
             (
                 wf.target_profile_path,
@@ -599,7 +661,7 @@ class ExplorerPoolDriver:
                     source=str(wf.exploration_pool.database_path.resolve()),
                     fact=(
                         "Verified `#0` vs strongest frontier measurements: "
-                        f"{json.dumps(catalog, ensure_ascii=False)[:1800]}"
+                        f"{format_human_catalog_summary(catalog)[:1800]}"
                     ),
                 )
             )
@@ -739,9 +801,13 @@ class ExplorerPoolDriver:
             self.slots.append(ExplorerSlot(slot_index=len(self.slots)))
 
     def wake_all(self) -> None:
-        """Wake parked or scaled-down `ExplorerSlot` coroutines."""
+        """Wake parked or scaled-down `ExplorerSlot` coroutines and clear any all-parked blocker."""
         for slot in self.slots:
             slot.no_viable_direction_parked = False
+        if self.has_published_blocker and not self.workflow.storage_abandoned:
+            self.has_published_blocker = False
+            with suppress(OSError, PermissionError):
+                self.workflow.exploration_pool.set_experiment_blocker(None)
         with suppress(RuntimeError):
             asyncio.get_running_loop()
             self.workflow.subflow_tasks.create_task(self.broadcast_wake())
@@ -750,6 +816,67 @@ class ExplorerPoolDriver:
         """Notify all waiters on `self.wake_condition`."""
         async with self.wake_condition:
             self.wake_condition.notify_all()
+
+    def is_all_parked_deadlock(self) -> bool:
+        """Return True when every active Explorer slot is parked and zero candidates or leases remain."""
+        if (
+            self.primary_study_owner_slot is not None
+            or self.baseline_claim_owner_slot is not None
+            or self.workflow.checkpoint.requested_directions
+            or self.workflow.experiments.fifo_queue
+            or self.workflow.experiments.active_leases
+        ):
+            return False
+        desired = max(1, min(self.desired_active_slots(), len(self.slots)))
+        eligible_slots = self.slots[:desired]
+        if not eligible_slots:
+            return False
+        if any(s.active_item_id is not None for s in self.slots):
+            return False
+        if not all(s.no_viable_direction_parked for s in eligible_slots):
+            return False
+        items = self.workflow.exploration_pool.list()
+        return bool(items) and not any(it.status in ACTIVE_EXPLORATION_STATUSES for it in items)
+
+    def resolve_all_parked_impasse(
+        self,
+        trigger_slot: ExplorerSlot,
+        *,
+        reason: str,
+    ) -> ExplorerStep:
+        """Route one slot to `STUDY_PRIMARY` (`restudy_impasse`) or wake Watchdog & outer Supervisor."""
+        trigger_slot.no_viable_direction_parked = True
+        trigger_slot.live_focus = None
+        if not self.is_all_parked_deadlock():
+            return ExplorerStep.SELECT_DIRECTION
+
+        items = self.workflow.exploration_pool.list()
+        pool_count = len(items)
+        if self.last_all_parked_restudy_pool_count != pool_count:
+            self.last_all_parked_restudy_pool_count = pool_count
+            trigger_slot.no_viable_direction_parked = False
+            trigger_slot.study_mode = "restudy_impasse"
+            self.primary_study_owner_slot = trigger_slot.slot_index
+            self.workflow.checkpoint.impasse_restudy_pending = True
+            self.workflow.request_watchdog_review(
+                f"all_explorer_slots_parked_restudy(pool_nodes={pool_count})"
+            )
+            return ExplorerStep.STUDY_PRIMARY
+
+        desired = max(1, min(self.desired_active_slots(), len(self.slots)))
+        summary_reason = " ".join(reason.split())[:180]
+        blocker = (
+            f"All {desired} active Explorer slot(s) parked via report_no_viable_direction "
+            f"after restudy_impasse ({summary_reason})"
+        )
+        with suppress(OSError, PermissionError):
+            self.workflow.exploration_pool.set_experiment_blocker(blocker)
+            self.has_published_blocker = True
+        self.workflow.request_watchdog_review(
+            f"all_explorer_slots_parked_impasse(pool_nodes={pool_count})",
+            urgent=True,
+        )
+        return ExplorerStep.SELECT_DIRECTION
 
     def claim_foundation_state_if_needed(self, slot: ExplorerSlot) -> bool:
         """Assign cold-start `STUDY_PRIMARY`, `#0` setup, or baseline calibration to one elite slot."""
@@ -847,8 +974,16 @@ class ExplorerPoolDriver:
             author=agent,
         )
         verdict = check.verdicts[0]
+        if verdict.falsified_landmark_labels:
+            record_checker_falsified_landmarks(
+                self.workflow.session_directory,
+                verdict.falsified_landmark_labels,
+                falsified_by_node_id=eid,
+            )
+            self.workflow.request_report_refresh()
 
         if verdict.approved:
+            prior_status = item.status
             self.workflow.exploration_pool.update(
                 eid,
                 status="mature",
@@ -880,6 +1015,13 @@ class ExplorerPoolDriver:
 
             if is_base:
                 self.workflow.checkpoint.baseline_settled = True
+
+            promoted_item = self.workflow.exploration_pool.get(eid)
+            await self.workflow.promotion_hooks.schedule_or_await(
+                promoted_item,
+                prior_status=prior_status,
+                wait=(check.stop_confirmation is not None or is_finish),
+            )
 
             if check.stop_confirmation is not None:
                 rev = self.workflow.task.current_task
@@ -1029,21 +1171,30 @@ class ExplorerPoolDriver:
         settled = [
             it
             for it in items
-            if it.exploration_id != BASELINE_ID and it.status in ("mature", "retired")
+            if it.exploration_id != BASELINE_ID
+            and it.status in ("mature", "retired")
+            and not is_zero_hardware_local_retirement(it)
         ]
+        self_retire_escalation = measure_self_retire_escalation(
+            items,
+            active_explorer_slots=read_active_explorer_slot_count(self.workflow.session_directory),
+        )
         if (
             len(settled) - self.workflow.checkpoint.last_impasse_restudy_settled_count
             < IMPASSE_RESTUDY_STREAK
+            and not self_retire_escalation
         ):
             return False
-        stagnant_streak = compute_settled_since_primary_advance(items)
+        landmarks = read_reference_landmarks(self.workflow.session_directory)
+        stagnant_streak = compute_settled_since_primary_advance(items, landmarks=landmarks)
         ref_lag = count_settled_candidates_behind_external_reference(
             self.workflow.session_directory,
             items,
         )
         tail = settled[-IMPASSE_RESTUDY_STREAK:]
         if (
-            stagnant_streak >= IMPASSE_RESTUDY_STREAK
+            self_retire_escalation
+            or stagnant_streak >= IMPASSE_RESTUDY_STREAK
             or ref_lag >= IMPASSE_RESTUDY_STREAK
             or (len(tail) == IMPASSE_RESTUDY_STREAK and all(it.status == "retired" for it in tail))
         ):

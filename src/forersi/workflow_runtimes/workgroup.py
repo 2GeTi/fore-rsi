@@ -81,6 +81,7 @@ class Workgroup:
         agent_name: str,
         *,
         role_prefix: str | None = None,
+        extra_reserved_names: Sequence[str] = (),
     ) -> list[InboxMessage]:
         """Pop unread inbox notices for `agent_name`, falling back to retired same-role failover buffers."""
         if saved := self.saved_inboxes.pop(agent_name, None):
@@ -93,6 +94,7 @@ class Workgroup:
             *self.agents.keys(),
             *self.saved_member_names,
             *self.saved_agent_names.values(),
+            *extra_reserved_names,
         }
         for candidate_name in tuple(self.saved_inboxes):
             if candidate_name in reserved_names:

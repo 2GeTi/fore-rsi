@@ -34,6 +34,7 @@ from forersi.agent_runtimes.saved_transcript import format_dormant_member_transc
 from forersi.agent_runtimes.tool_mcp import ToolMcpHost, create_tool_mcp, register_agent_tool
 from forersi.agent_runtimes.usage import collect_session_usage
 from forersi.config import AgentConfig, WorkflowConfig
+from forersi.utils.paths import write_private_text
 from forersi.utils.process import BACKGROUND_PROCESS_FLAGS, terminate_process_tree
 from forersi.workflow_runtimes.base_agent import BaseAgent
 from forersi.workflow_runtimes.base_workflow import BaseWorkflow
@@ -156,8 +157,9 @@ async def test_terminate_process_tree_reaps_grandchild_subprocesses(
     grandchild_pid_file = isolated_forersi_sandbox.root / "grandchild.pid"
     parent_script = (
         "import pathlib, subprocess, sys, time\n"
+        "from forersi.utils.paths import write_private_text\n"
         "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)'])\n"
-        f"pathlib.Path({json.dumps(str(grandchild_pid_file))}).write_text(str(child.pid))\n"
+        f"write_private_text(pathlib.Path({json.dumps(str(grandchild_pid_file))}), str(child.pid))\n"
         "time.sleep(120)\n"
     )
     proc = await asyncio.create_subprocess_exec(
@@ -338,9 +340,10 @@ async def test_base_agent_out_of_band_preempt_and_kick_across_live_clis(
                 assert respawn_call["cid"] != first_cid
                 assert respawn_call["is_resume"] is False
                 assert (
-                    "[De-poisoned Turn-1 respawn (unprobed_wrapper_bloat)]"
+                    "Fresh restart after a mid-turn reset (unprobed_wrapper_bloat):"
                     in respawn_call["prompt"]
                 )
+                assert "[De-poisoned Turn-1 respawn" not in respawn_call["prompt"]
                 assert "### Falsified Predecessor Dead-End Autopsy" in respawn_call["prompt"]
                 assert respawn_call["cid"] in respawn_res.answer
 
@@ -383,10 +386,12 @@ async def test_base_agent_out_of_band_preempt_and_kick_across_live_clis(
 def stage_controllable_claude_cli(bin_dir: Path, log_file: Path) -> Path:
     """Create a local `claude` CLI script supporting slow turns, MCP submission, and `--resume`."""
     script = bin_dir / "claude_driver.py"
-    script.write_text(
+    write_private_text(
+        script,
         "import asyncio, json, os, pathlib, sys, time\n"
         "from mcp.client.session import ClientSession\n"
         "from mcp.client.streamable_http import streamable_http_client\n"
+        "from forersi.utils.paths import write_private_text\n"
         "args = sys.argv[1:]\n"
         "if '--version' in args:\n"
         "    print('claude 1.0.0-test'); raise SystemExit(0)\n"
@@ -406,28 +411,28 @@ def stage_controllable_claude_cli(bin_dir: Path, log_file: Path) -> Path:
         "tx = cfg_dir / 'projects' / 'test' / f'{cid}.jsonl'\n"
         "tx.parent.mkdir(parents=True, exist_ok=True)\n"
         f"log_p = pathlib.Path({json.dumps(str(log_file))})\n"
-        "prev = json.loads(log_p.read_text()) if log_p.is_file() else []\n"
+        "prev = json.loads(log_p.read_text(encoding='utf-8')) if log_p.is_file() else []\n"
         "prev.append({'cid': cid, 'is_resume': is_resume, 'prompt': prompt})\n"
-        "log_p.write_text(json.dumps(prev))\n"
-        "if 'PRE_INIT_WAIT' in prompt and 'Urgent factual update' not in prompt:\n"
+        "if 'PRE_INIT_WAIT' in prompt and 'Urgent update from' not in prompt:\n"
+        "    write_private_text(log_p, json.dumps(prev))\n"
         "    time.sleep(30)\n"
         "print(json.dumps({'type': 'system', 'subtype': 'init', 'model': 'claude-sonnet-4-6'}), flush=True)\n"
         "with tx.open('a', encoding='utf-8') as f:\n"
         "    f.write(json.dumps({'type':'assistant','uuid':f'u-{len(prev)}','sessionId':cid,'message':{'id':f'm-{len(prev)}','role':'assistant','model':'claude-sonnet-4-6','content':[{'type':'tool_use','id':f'toolu-{len(prev)}','name':'Bash','input':{}}],'usage':{'input_tokens':500,'output_tokens':100}}}) + '\\n')\n"
         "    f.flush()\n"
-        "if 'SLOW_WAIT' in prompt and 'Urgent factual update' not in prompt and '[De-poisoned Turn-1 respawn' not in prompt:\n"
+        "write_private_text(log_p, json.dumps(prev))\n"
+        "if 'SLOW_WAIT' in prompt and 'Urgent update from' not in prompt and 'Fresh restart after a mid-turn reset' not in prompt:\n"
         "    time.sleep(30)\n"
         "addr_raw = os.environ.get('FORERSI_MCP_ADDRESS_FILE', '').strip()\n"
         "if not addr_raw and (mcp_raw := flag('--mcp-config')):\n"
-        "    mcp_obj = json.loads(pathlib.Path(mcp_raw).read_text() if pathlib.Path(mcp_raw).is_file() else mcp_raw)\n"
+        "    mcp_obj = json.loads(pathlib.Path(mcp_raw).read_text(encoding='utf-8') if pathlib.Path(mcp_raw).is_file() else mcp_raw)\n"
         "    addr_raw = mcp_obj['mcpServers']['forersi']['env']['FORERSI_MCP_ADDRESS_FILE']\n"
-        "addr = pathlib.Path(addr_raw).read_text().strip()\n"
+        "addr = pathlib.Path(addr_raw).read_text(encoding='utf-8').strip()\n"
         "async def submit():\n"
         "    async with streamable_http_client(addr) as (r, w, *_), ClientSession(r, w) as s:\n"
         "        await s.initialize()\n"
         "        await s.call_tool('sample_step_submission', {'answer': f'done:{cid}:{len(prev)}'})\n"
         "asyncio.run(submit())\n"
         "print(json.dumps({'type': 'result', 'result': 'ok', 'is_error': False}), flush=True)\n",
-        encoding="utf-8",
     )
     return write_cli_launcher(bin_dir / "claude", script)

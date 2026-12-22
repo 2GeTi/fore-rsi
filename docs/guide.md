@@ -101,10 +101,12 @@ Launch `forersi` interactively once to follow guided terminal sign-in for any un
 
 | `--harness` | Interactive sign-in | Headless API or token variables | Profile directory override |
 | --- | --- | --- | --- |
-| `pi` | Built-in provider selector | `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `DEEPSEEK_API_KEY`, `OPENROUTER_API_KEY`, `MOONSHOT_API_KEY`, `GEMINI_API_KEY`, `GOOGLE_API_KEY`, `XAI_API_KEY`, `MISTRAL_API_KEY`, `GROQ_API_KEY` | `PI_CODING_AGENT_DIR` |
+| `pi` | Built-in provider selector (subscription OAuth such as Google AI Ultra or ChatGPT Codex, plus API keys) | `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `DEEPSEEK_API_KEY`, `OPENROUTER_API_KEY`, `MOONSHOT_API_KEY`, `GEMINI_API_KEY`, `GOOGLE_API_KEY`, `XAI_API_KEY`, `MISTRAL_API_KEY`, `GROQ_API_KEY` | `PI_CODING_AGENT_DIR` |
 | `codex` | Browser login, device code, or API key | `OPENAI_API_KEY`, or run `codex login --with-api-key` | `CODEX_HOME` |
 | `claude` | Claude subscription or Console OAuth | `ANTHROPIC_API_KEY` or `CLAUDE_CODE_OAUTH_TOKEN` | `CLAUDE_CONFIG_DIR` |
 | `agy` | Antigravity sign-in or Gemini API key | `GEMINI_API_KEY`, or set `AGY_ADC_AUTH=true` with `gcloud` ADC | Default user config |
+
+When a model name exists on both a Pi subscription plan and an API-key catalog, prefix it with the provider ID, such as `google-ai-ultra/gemini-4-carbon` or `openai-codex/gpt-5.4`. Passing `provider/model` on `pi` routes pre-launch authentication directly to that subscription provider without ambiguity.
 
 Launch a mixed-backend session with Codex as the entry default and per-role Claude or Pi assignments inside the task file:
 
@@ -121,9 +123,9 @@ export FORERSI_CLAUDE_EXECUTABLE="$HOME/.local/bin/claude-work"
 forersi --session work --harness claude
 ```
 
-### Context window and custom pricing
+### Context compaction and custom pricing
 
-Team members default to a 500,000-token context window and compact earlier conversation history at 80% usage. You can adjust the target window size or compaction percentage in your task description or by messaging the Coordinator.
+Team members begin auto-compacting earlier conversation history at 512,000 tokens by default (or near the model's physical ceiling on smaller-context models). You can adjust the compaction token threshold in your task description or by messaging the Coordinator.
 
 If your session uses self-hosted or unlisted models alongside a USD cost budget, add per-1M-token USD rates in `~/.config/forersi/pricing.toml`:
 
@@ -139,10 +141,10 @@ output = 2.19
 
 | Backend | Default window and compaction | Overrides and web access |
 | --- | --- | --- |
-| `codex` | Caps to the model catalog window when `config.toml` leaves it unset, and sets post-turn compaction to the task threshold | Enables `web_search = "live"` when search settings are unset and permitted; set `sandbox_workspace_write.network_access = true` for direct sandbox networking |
-| `claude` | Enables `[1m]` automatically on Opus 4.6 and Sonnet 4.6 / 4.5 when credentials support 1M context | Set `CLAUDE_CODE_DISABLE_1M_CONTEXT=1` to opt out; override limits via `CLAUDE_CODE_MAX_CONTEXT_TOKENS` or `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE`; allows read-only web search subject to local permission rules |
-| `pi` | Built-in providers follow model catalog limits and compact at the task percentage | Set custom windows in `$PI_CODING_AGENT_DIR/models.json` under `modelOverrides.<id>.contextWindow` |
-| `agy` | Writes per-member runtime settings under `<session>/runtime/harnesses/agy/` and computes the compaction token threshold | Export `AGY_CLI_AUTO_COMPACT_OVERRIDE` to override the compaction token limit explicitly |
+| `codex` | Unlocks the model catalog ceiling when `config.toml` leaves `model_context_window` unset, and sets `model_auto_compact_token_limit` to the task threshold (bounded by the model's effective window) | Override via `model_context_window` or `model_auto_compact_token_limit` in `config.toml`; enables `web_search = "live"` when search settings are unset and permitted, and `sandbox_workspace_write.network_access = true` enables direct sandbox networking |
+| `claude` | Enables `[1m]` automatically on Opus 4.6 and Sonnet 4.6 / 4.5 when credentials support 1M context, and sets `--autocompact` so Claude Code's native threshold fires at the task token target (or near capacity on 200K models) | Set `CLAUDE_CODE_DISABLE_1M_CONTEXT=1` to opt out; override limits via `CLAUDE_CODE_AUTO_COMPACT_WINDOW`, `CLAUDE_CODE_MAX_CONTEXT_TOKENS`, or `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE`; allows read-only web search subject to local permission rules |
+| `pi` | Sets the session model window to `min(capacity, target + reserveTokens)` so Pi's native `contextWindow - reserveTokens` compaction fires at the task token target (or near physical capacity on smaller models) | Set custom windows in `$PI_CODING_AGENT_DIR/models.json` under `modelOverrides.<id>.contextWindow`, or customize `compaction.reserveTokens` in `settings.json` |
+| `agy` | Writes per-member runtime settings under `<session>/runtime/harnesses/agy/` and sets the auto-compaction trigger to the task token target (clamped near capacity on smaller models) | Export `AGY_CLI_AUTO_COMPACT_OVERRIDE` to override the compaction token limit explicitly |
 
 </details>
 
@@ -172,7 +174,7 @@ While attached to a workspace, the left sidebar footer provides session lifecycl
 | `[Sign in / Switch]` | Re-authenticate or switch to another saved account when sign-in expires or hits a cap |
 | `[○ Auto-resume]` | Wait for a provider-reported quota reset timestamp and resume automatically (matches `--auto-resume-on-quota-reset`) |
 
-When Codex, Claude Code, or Pi hits a quota limit, ForeRSI rotates to the next available saved account on that backend before shifting slots to fallback models. Auto-resume defaults to off; when enabled via `--auto-resume-on-quota-reset` or the panel toggle, ForeRSI also recovers active members automatically after unexpected host process kills, while respecting manual pauses and `forersi stop`.
+When Codex, Claude Code, or Pi hits a quota allowance or an expired OAuth grant on an isolated profile, ForeRSI rotates to the next healthy saved account on that backend before shifting slots to fallback models. Auto-resume defaults to off; when enabled via `--auto-resume-on-quota-reset` or the panel toggle, ForeRSI also recovers active members automatically after unexpected host process kills, while respecting manual pauses and `forersi stop`.
 
 When launched interactively on a desktop terminal without inline Kitty PNG support, ForeRSI hands off automatically to Ghostty, Kitty, or WezTerm if installed (WezTerm on Windows) for smooth mouse support and inline charts. Export `FORERSI_HOST_TERMINAL=current` to stay in your current terminal.
 
@@ -289,7 +291,7 @@ Keyboard shortcuts when `Work progress` is focused:
 | `Esc` or `Backspace` | Return from an inner session view to its parent session |
 | `Ctrl+B` then `q` | Detach back to your shell while keeping active agents running |
 
-Inside Progress charts, switch the X-axis across active runtime, evaluation step, USD cost, LLM calls, total tokens, or experiment compute time, and click the PNG button to open a high-resolution static or animated chart in your OS viewer. On terminals without Kitty graphics (such as macOS Terminal.app or iTerm2), click any metric column header in the Overview benchmark table to open its PNG chart directly.
+Inside Progress charts, switch the X-axis across active runtime, evaluation step, USD cost, LLM calls, total tokens, or experiment compute time, and click the PNG button to open a high-resolution chart in your OS viewer. On terminals without Kitty graphics (such as macOS Terminal.app or iTerm2), click any metric column header in the Overview benchmark table to open its PNG chart directly.
 
 ### Live report.md and charts
 
@@ -298,4 +300,4 @@ ForeRSI refreshes `<output-dir>/<session>/report.md` and `report_assets/` automa
 - Overview and metric progress: Summarizes the task goal, latest Watchdog report link, and baseline versus strongest verified score per condition.
 - Efficiency and cost: Breaks down active runtime, experiment compute time, deduplicated token usage across branch forks, call counts, and estimated USD spend by role, model, and node.
 - Explorations, knowledge, and measurements: Lists baseline, active, leading, mature, and recent nodes (full unpruned history lives in `explorations/lineage.sqlite3`), promoted knowledge articles, condition-grouped benchmark tables, and any pending resource cleanup notices.
-- Milestone and trajectory charts: Renders adopted milestone progression alongside the full search trajectory in SVG and animated PNG formats, with collapsible alternate views plotted against active runtime and evaluation steps.
+- Milestone and trajectory charts: Renders adopted milestone progression alongside the full search trajectory in animated SVG and high-DPI PNG formats, with collapsible alternate views plotted against active runtime and evaluation steps.

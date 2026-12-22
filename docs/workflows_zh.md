@@ -217,7 +217,9 @@ class KernelTaskWorkflow(TaskDefaultWorkflow):
         }
 ```
 
-放在 `PACKAGE_DIR / "prompts"` 下的模板可以通过 `{% extends "task-default/explorer/exploration.j2" %}` 按需覆盖指定模板块。内置遥测还会汇总主干与 `shared/` 的累积代码体量（`[WORKSPACE CODE FOOTPRINT]`），支持等价减法梳理分支（`adopted_conditions=[]`）抑制多代膨胀。更多可覆盖方法可直接查看 `src/forersi/workflows/task/default/workflow.py` 中的 `TaskDefaultWorkflow` 类定义。
+放在 `PACKAGE_DIR / "prompts"` 下的模板可以通过 `{% extends "task-default/explorer/exploration.j2" %}` 按需覆盖指定模板块。内置现场简报还会汇总主干与 `shared/` 的累积代码体量，支持等价减法梳理分支（`adopted_conditions=[]`）抑制多代膨胀。覆盖 `validate_direction_submission` 或 `validate_experiment_report` 等提交校验钩子时，主动退回不合规提交可抛出 `WorkflowValidationError`（`from forersi import WorkflowValidationError`），让智能体在同一轮内修正重试；未捕获的运行期异常（包括 `json.JSONDecodeError` 等意外 `ValueError` 解析报错）则会在 1 ms 内把在线热切换的工作流回滚到上一版已验证快照。
+
+如果任务需要在盲审通过之后再更新全局最佳产物，可以在 `<session>/shared/on_mature_promoted.py` 放置发布脚本，或在 `TaskDefaultWorkflow` 子类中覆盖 `async def on_mature_promoted(self, item: ExplorationItem) -> Path | None`。节点通过 `Checker` 盲审并在 `lineage.sqlite3` 中提交为 `mature` 后，默认实现会以会话目录为工作目录执行 `python <session>/shared/on_mature_promoted.py --session-dir <session_dir> --exploration-id <id> --workspace <workspace>`（同时传入环境变量 `FRSI_SESSION_DIR`、`FRSI_EXPLORATION_ID` 与 `FRSI_WORKSPACE`），并将标准输出与错误写入 `<session>/runtime/hooks/on_mature_promoted-<id>.log`。常规中途晋级会在后台串行执行该脚本，不阻塞 `Explorer` 槽位继续探索；带 `finish` 结项的最终晋级则会在会话写入结束状态前同步等待脚本跑完。脚本返回非零退出码时不会回滚 `mature` 状态，而是记录日志并通知 `Watchdog` 与 `Experimenter`。更多可覆盖方法可直接查看 `src/forersi/workflows/task/default/workflow.py` 中的 `TaskDefaultWorkflow` 类定义。
 
 ## 调用子工作流
 
@@ -243,12 +245,14 @@ result = await self.run_subworkflow(
 forersi check --workflow ./my_workflow --task task.md
 ```
 
-在 CI 脚本中加上 `--static-only` 执行零开销静态校验，或在自动化流水线中加上 `--detach` 输出带 Token 与美元估算的无头纯文本报告：
+在 CI 脚本中加上 `--static-only` 可执行零开销静态校验，在自动化流水线中加上 `--detach` 则直接输出带 Token 与美元估算的纯文本报告。需要限制第 2 层走查开销时，可用 `--timeout` 按秒设置超时上限，或在 `pi` 后端下用 `--budget` 设定按消息累计的美元花费上限：
 
 ```bash
 forersi check --workflow ./my_workflow --static-only
-forersi check --workflow ./my_workflow --task task.md --detach
+forersi check --workflow ./my_workflow --task task.md --detach --timeout 600 --budget 0.50
 ```
+
+第 2 层报告开头是一张裁决表，给四条轨迹各自标上 `PASS`、`AT-RISK` 或 `BROKEN`。只要有一行是 `BROKEN`，就说明走查发现了真实的闭环故障，比如死锁、盲审被绕过，或者全局产物在盲审前就被覆写。这时即使第 1 层已经通过，命令也会在报告上方和末尾各打印一次 `Workflow cognitive pre-mortem FAILED`，并以退出码 `1` 结束。报告里找不到可读的裁决表时同样按未通过处理，因为没人读得懂的通过不算通过。`AT-RISK` 的轨迹会被点名列出，但退出码仍是 `0`。每份完整报告还会保存到 ForeRSI 状态目录（`$XDG_STATE_HOME/forersi`、`~/.local/state/forersi` 或 `%LOCALAPPDATA%\forersi`）下的 `check-reports/`，终端会打印保存路径，方便人或智能体事后回看。
 
 ## 打包成插件复用
 

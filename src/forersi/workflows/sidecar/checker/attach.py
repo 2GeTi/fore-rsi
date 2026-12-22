@@ -10,6 +10,7 @@ import json
 import subprocess
 from collections.abc import Callable, Sequence
 from contextlib import suppress
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from time import monotonic
@@ -124,18 +125,7 @@ class AttachedCheckerSidecar:
                         )
                         if verify_ws is not None:
                             provisioned_dirs.append(verify_ws)
-                enriched_specs.append(
-                    PublicationCandidateSpec(
-                        exploration_id=spec.exploration_id,
-                        is_baseline=spec.is_baseline,
-                        publish=spec.publish,
-                        is_finish=spec.is_finish,
-                        requested_adopted_conditions=spec.requested_adopted_conditions,
-                        author_claim_headline=spec.author_claim_headline,
-                        verification_workspace=verify_ws,
-                        knowledge_note=spec.knowledge_note,
-                    )
-                )
+                enriched_specs.append(replace(spec, verification_workspace=verify_ws))
 
             t0 = monotonic()
             checker, check = await self.execute_with_failover(
@@ -284,37 +274,12 @@ class AttachedCheckerSidecar:
                     )
                     async with sub_wf.agent_scheduler.role_quota_update(
                         effective,
-                        context_window_tokens=new_sub.agent_team.effective_context_window_tokens,
-                        auto_compact_percent=new_sub.agent_team.effective_auto_compact_percent,
+                        auto_compact_tokens=new_sub.agent_team.effective_auto_compact_tokens,
                         elastic_slots=new_sub.agent_team.elastic_slots,
                     ):
                         sub_wf.task.publish_task(new_sub)
                     self.synced_revision_number = active_rev.revision_number
             await sub_wf.agent_scheduler.sync_exhaustion_from(self.parent.agent_scheduler)
-
-    async def reconcile_idle_members(self) -> None:
-        """Synchronize quotas and close unleased idle `Checker` members exceeding active quota."""
-        sub_wf = self.subworkflow
-        if sub_wf is None or sub_wf.shutting_down:
-            return
-        await self.sync_with_parent(self.parent.task.current_task)
-        group = sub_wf.workgroups.workgroups_by_name.get(sub_wf.checker_workgroup_name)
-        if group is None:
-            return
-        async with self.pool_condition:
-            max_cap = sub_wf.agent_scheduler.max_concurrent_role(CheckerAgent)
-            idle = [
-                m
-                for m in group.members_of_role(CheckerAgent)
-                if m not in self.busy_checkers and m.state != AgentState.RUNNING
-            ]
-            while (
-                max_cap != "unlimited"
-                and len(group.members_of_role(CheckerAgent)) > int(max_cap)
-                and idle
-            ):
-                victim = idle.pop()
-                await group.discard_member(victim)
 
     async def acquire_checker(self, *, author: BaseAgent | None = None) -> CheckerAgent:
         """Lease a cross-family `CheckerAgent` up to active `Checker` quota."""

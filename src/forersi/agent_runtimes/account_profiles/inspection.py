@@ -67,6 +67,15 @@ PI_PROVIDER_PREFIXES = (
     "MOONSHOT",
 )
 PI_AMBIENT_KEY_ENV_VARS: tuple[str, ...] = tuple(f"{name}_API_KEY" for name in PI_PROVIDER_PREFIXES)
+VOLATILE_PI_OAUTH_KEYS: frozenset[str] = frozenset(
+    {
+        "access",
+        "expires",
+        "dpopNonce",
+        "availableModelIds",
+        "availableClassifierModelIds",
+    }
+)
 CLAUDE_SECRET_ENV_KEYS: frozenset[str] = frozenset(
     {
         "ANTHROPIC_API_KEY",
@@ -199,7 +208,7 @@ def inspect_profile_directory(
         )
         file_key = str(auth_data.get("OPENAI_API_KEY") or "").strip()
         has_api_key = bool(file_key or (is_default and ambient.get("OPENAI_API_KEY", "").strip()))
-        email = read_codex_account_email(token_map) if has_oauth else ""
+        email = read_jwt_email_claim(token_map.get("id_token")) if has_oauth else ""
         account_id = str(token_map.get("account_id") or "").strip()
         access_token = str(token_map.get("access_token") or "").strip()
         oauth_seed = (
@@ -243,22 +252,10 @@ def inspect_profile_directory(
         )
 
     parsed = read_json_dict(config_dir / "auth.json")
-    has_file = any(
-        (isinstance(val, str) and bool(val.strip()))
-        or (isinstance(val, Mapping) and any(val.values()))
-        for val in parsed.values()
-    )
-    has_api_key = bool(
+    has_ambient_key = bool(
         is_default and any(ambient.get(key, "").strip() for key in PI_AMBIENT_KEY_ENV_VARS)
     )
-    summary = ", ".join(
-        [str(key).strip() for key, val in parsed.items() if str(key).strip() and bool(val)][:3]
-    )
-    signed_in = has_file or has_api_key
-    digest = sha256(json.dumps(parsed, sort_keys=True).encode()).hexdigest() if has_file else ""
-    return ProfileDirectoryInspection(
-        signed_in, bool(summary), has_api_key, summary if signed_in else "", digest, ""
-    )
+    return inspect_pi_auth_credentials(parsed, has_ambient_api_key=has_ambient_key)
 
 
 def inspect_antigravity_account(
@@ -373,10 +370,16 @@ def infer_harnesses_from_quota_text(
     """Resolve canonical backend harness keys from provider CLI tokens and model-family prefixes."""
     ordered: list[str] = list(matched_harnesses)
     lowered = text.lower()
+    lowered_without_pi_codex = lowered.replace("openai-codex", "")
     for token, canonical in (
         ("antigravity", "antigravity"),
         ("agy/", "antigravity"),
         (" agy ", "antigravity"),
+        ("google-ai-ultra", "pi"),
+        ("google ai ultra", "pi"),
+        ("openai-codex", "pi"),
+        ("openrouter/", "pi"),
+        ("kimi-coding/", "pi"),
         ("codex", "codex"),
         ("chatgpt", "codex"),
         ("claude code", "claude"),
@@ -385,15 +388,21 @@ def infer_harnesses_from_quota_text(
         ("claude/", "claude"),
         ("pi/", "pi"),
         ("pi agent", "pi"),
+        (" in pi.", "pi"),
     ):
-        if token in lowered and canonical not in ordered:
+        haystack = lowered_without_pi_codex if token == "codex" else lowered
+        if token in haystack and canonical not in ordered:
             ordered.append(canonical)
     for harness_name in unhinted_active_harnesses:
         if harness_name not in ordered:
             ordered.append(harness_name)
     if not ordered:
-        if any(prefix in lowered for prefix in ("gemini", "claude-sonnet-5", "claude-opus-5")):
+        if any(prefix in lowered for prefix in ("claude-sonnet-5", "claude-opus-5")):
             ordered.append("antigravity")
+        elif any(prefix in lowered for prefix in ("gemini", "gemma")):
+            ordered.append(
+                fallback_harness if fallback_harness in ("antigravity", "pi") else "antigravity"
+            )
         elif any(prefix in lowered for prefix in ("gpt-", "o3", "o4")):
             ordered.append(fallback_harness if fallback_harness in ("codex", "pi") else "codex")
         elif "claude-" in lowered:
@@ -484,14 +493,106 @@ def claude_dir_uses_gateway(profile_dir: Path, *, include_ambient: bool = True) 
     )
 
 
-def read_codex_account_email(token_map: Mapping[str, object]) -> str:
-    """Decode optional `email` claim from Codex `auth.json` OAuth `id_token` JWT payload."""
-    parts = str(token_map.get("id_token") or "").strip().split(".")
+def inspect_pi_auth_credentials(
+    parsed: Mapping[str, object],
+    *,
+    has_ambient_api_key: bool,
+) -> ProfileDirectoryInspection:
+    """Summarize Pi `auth.json` providers and compute an OAuth-refresh-invariant account digest.
+
+    Pi OAuth providers (such as `google-ai-ultra`, `openai-codex`, and `github-copilot`) rewrite
+    short-lived `access`, `expires`, and `dpopNonce` fields inside `auth.json` on routine token
+    refreshes. Projecting each provider entry onto its durable account identifiers (`accountId`,
+    decoded JWT email, or stable `refresh`/`dpopKey`/`clientId` fields) keeps `fingerprint` stable
+    across hourly refreshes so `default` versus isolated `profiles/` deduplication never drifts.
+    """
+    has_oauth = False
+    has_file_api_key = False
+    providers: list[str] = []
+    emails: list[str] = []
+    canonical_entries: dict[str, object] = {}
+    for raw_provider, raw_cred in sorted(parsed.items(), key=lambda item: str(item[0])):
+        provider = str(raw_provider).strip()
+        if not provider or not raw_cred:
+            continue
+        if isinstance(raw_cred, str):
+            if clean_key := raw_cred.strip():
+                has_file_api_key = True
+                providers.append(provider)
+                canonical_entries[provider] = {"type": "api_key", "key": clean_key}
+            continue
+        if not isinstance(raw_cred, Mapping):
+            continue
+        cred_type = str(raw_cred.get("type") or "").strip().lower()
+        if cred_type == "oauth":
+            access = str(raw_cred.get("access") or "").strip()
+            refresh = str(raw_cred.get("refresh") or "").strip()
+            if not access and not refresh:
+                continue
+            has_oauth = True
+            providers.append(provider)
+            email = str(raw_cred.get("email") or "").strip()
+            if "@" not in email:
+                email = read_jwt_email_claim(raw_cred.get("id_token")) or read_jwt_email_claim(
+                    access
+                )
+            if "@" in email and email not in emails:
+                emails.append(email)
+            account_id = str(raw_cred.get("accountId") or "").strip()
+            if account_id:
+                canonical_entries[provider] = {"type": "oauth", "accountId": account_id}
+            elif "@" in email:
+                canonical_entries[provider] = {"type": "oauth", "email": email.lower()}
+            else:
+                durable = {
+                    str(key): value
+                    for key, value in raw_cred.items()
+                    if str(key) not in VOLATILE_PI_OAUTH_KEYS and value not in ("", None)
+                }
+                if any(key != "type" for key in durable):
+                    canonical_entries[provider] = durable
+                else:
+                    canonical_entries[provider] = {"type": "oauth", "access": access}
+        elif cred_type == "api_key":
+            if clean_key := str(raw_cred.get("key") or "").strip():
+                has_file_api_key = True
+                providers.append(provider)
+                canonical_entries[provider] = {"type": "api_key", "key": clean_key}
+        elif any(bool(value) for key, value in raw_cred.items() if str(key) != "type"):
+            has_file_api_key = True
+            providers.append(provider)
+            canonical_entries[provider] = {str(key): value for key, value in raw_cred.items()}
+
+    has_api_key = has_file_api_key or has_ambient_api_key
+    signed_in = has_oauth or has_api_key
+    summary = emails[0] if len(emails) == 1 and len(providers) == 1 else ", ".join(providers[:3])
+    digest = (
+        sha256(json.dumps(canonical_entries, sort_keys=True).encode()).hexdigest()
+        if canonical_entries
+        else ""
+    )
+    return ProfileDirectoryInspection(
+        signed_in,
+        has_oauth,
+        has_api_key,
+        summary if signed_in else "",
+        digest,
+        "",
+    )
+
+
+def read_jwt_email_claim(raw_token: object) -> str:
+    """Decode an `email` claim from an unencrypted JWT payload (`id_token` or `access`), if present."""
+    parts = str(raw_token or "").strip().split(".")
     if len(parts) >= 2:
         with suppress(ValueError, UnicodeError):
             raw = base64.urlsafe_b64decode(parts[1] + ("=" * (-len(parts[1]) % 4))).decode()
-            if isinstance(claims := json.loads(raw), Mapping) and "@" in (
-                email := str(claims.get("email") or "").strip()
-            ):
-                return email
+            if isinstance(claims := json.loads(raw), Mapping):
+                if "@" in (email := str(claims.get("email") or "").strip()):
+                    return email
+                profile_claim = claims.get("https://api.openai.com/profile")
+                if isinstance(profile_claim, Mapping) and "@" in (
+                    nested_email := str(profile_claim.get("email") or "").strip()
+                ):
+                    return nested_email
     return ""

@@ -17,6 +17,7 @@ import asyncio
 import hashlib
 import json
 import os
+import re
 import sqlite3
 import time
 from collections.abc import Awaitable, Callable, Coroutine, Mapping, Sequence
@@ -72,6 +73,7 @@ from forersi.workflow_runtimes.session_snapshots import (
     snapshot_external_baseline_workspace,
     snapshot_portable_harness_storage,
 )
+from forersi.workflow_runtimes.shared_docs import SharedDocs
 from forersi.workflow_runtimes.step_tools import ExpectedToolCalls
 from forersi.workflow_runtimes.task import (
     Task,
@@ -80,6 +82,7 @@ from forersi.workflow_runtimes.task import (
     TaskSubmission,
     check_team_backends_ready,
     find_unpriced_budget_models,
+    write_discovered_landmarks,
 )
 from forersi.workflow_runtimes.turn1_briefing import (
     TURN1_DISK_VERIFICATION_CONTRACT,
@@ -100,12 +103,12 @@ from forersi.workflow_runtimes.workspace_reclamation import reclaim_retired_work
 CoordinatorT = TypeVar("CoordinatorT", bound="BaseAgent")
 
 OPERATOR_INTENT_FILENAME = "operator_intent.md"
+SESSION_RECOVERY_PREFIX = "Picking back up from an earlier session"
 SCHEDULING_TASK_FIELDS: dict[str, Any] = {
     "agent_team": {
         "roles",
         "watchdog_interval_seconds",
-        "context_window_tokens",
-        "auto_compact_percent",
+        "auto_compact_tokens",
     },
     "constraints": {
         "resources": {"experiment_resources"},
@@ -117,6 +120,7 @@ SCHEDULING_TASK_FIELDS: dict[str, Any] = {
 }
 DECISION_LEDGER_FILENAME = "decision_ledger.md"
 OPERATOR_INTENT_STATE_FILENAME = ".operator-intent-revision.json"
+COORDINATOR_INBOX_QUEUE_FILENAME = "coordinator_inbox.jsonl"
 LEAD_STANDBY_ROLE_NAMES: frozenset[str] = frozenset(
     {"Supervisor", "Maintainer", "Checker", "Watchdog", "Auditor", "Curator"}
 )
@@ -127,14 +131,18 @@ __all__ = [
     "TaskPoolWorkflow",
     "TaskSubmissionInput",
     "append_decision_ledger_entry",
+    "bump_operator_intent_revision",
     "commit_coordinator_task_submission",
+    "coordinator_inbox_queue_path",
     "coordinator_transcript_paths",
     "decision_ledger_file_path",
+    "enqueue_coordinator_inbox_notice",
     "operator_intent_digest",
     "operator_intent_file_path",
     "record_operator_intent",
     "resolve_coordinator_task_submission",
     "resume_pool_workflow",
+    "split_operator_intent_document",
     "stop_pool_workflow",
 ]
 
@@ -515,8 +523,7 @@ class TaskPoolWorkflow(BaseWorkflow):
         )
         async with self.agent_scheduler.role_quota_update(
             effective,
-            context_window_tokens=team.effective_context_window_tokens,
-            auto_compact_percent=team.effective_auto_compact_percent,
+            auto_compact_tokens=team.effective_auto_compact_tokens,
             elastic_slots=team.elastic_slots,
         ):
             pass
@@ -549,10 +556,79 @@ class TaskPoolWorkflow(BaseWorkflow):
         cleaned = note.strip()
         if not cleaned or self.coordinator is None or self.shutting_down:
             return
-        self.coordinator.add_to_inbox(
-            f"[Upstream task charter ambiguity reported by {source}]\n{cleaned}",
+        self.coordinator.deliver_inbox_message(
+            f"Heads-up from `{source}` about a possible ambiguity in the task charter:\n{cleaned}",
             sender=source,
         )
+
+    async def relay_operator_intent_update(
+        self,
+        notice: str,
+        *,
+        sender: str = "coordinator",
+    ) -> list[str]:
+        """Relay an `operator_intent.md` update from `Coordinator` to running team members and `Checker`."""
+        _ = notice, sender
+        return []
+
+    async def drain_coordinator_inbox_notices(self) -> int:
+        """Drain external notices queued for `Coordinator` and relay team charter updates when active."""
+        if self.coordinator is None or self.shutting_down:
+            return 0
+        queue_path = coordinator_inbox_queue_path(self.session_directory)
+        if not queue_path.is_file():
+            return 0
+        try:
+            raw_lines = [
+                line.strip()
+                for line in queue_path.read_text(encoding="utf-8", errors="replace").splitlines()
+                if line.strip()
+            ]
+        except OSError:
+            return 0
+        if not raw_lines:
+            with suppress(OSError):
+                queue_path.unlink(missing_ok=True)
+            return 0
+
+        entries: list[dict[str, object]] = []
+        for raw_line in raw_lines:
+            with suppress(json.JSONDecodeError, TypeError):
+                parsed = json.loads(raw_line)
+                if isinstance(parsed, dict) and str(parsed.get("message") or "").strip():
+                    entries.append(parsed)
+        if (
+            any(bool(entry.get("relay_to_team")) for entry in entries)
+            and not self.active_event.is_set()
+        ):
+            return 0
+
+        with suppress(OSError):
+            queue_path.unlink(missing_ok=True)
+
+        delivered = 0
+        for entry in entries:
+            msg = str(entry.get("message") or "").strip()
+            if not msg:
+                continue
+            sender = str(entry.get("sender") or "workflow").strip() or "workflow"
+            raw_key = entry.get("coalesce_key")
+            coalesce_key = (
+                str(raw_key).strip() if isinstance(raw_key, str) and raw_key.strip() else None
+            )
+            relay = bool(entry.get("relay_to_team"))
+            self.coordinator.deliver_inbox_message(
+                msg,
+                sender=sender,
+                coalesce_key=coalesce_key,
+            )
+            if relay:
+                await self.relay_operator_intent_update(
+                    msg,
+                    sender=self.coordinator.get_full_name(),
+                )
+            delivered += 1
+        return delivered
 
     def render_role_prompt(
         self,
@@ -563,6 +639,7 @@ class TaskPoolWorkflow(BaseWorkflow):
     ) -> str:
         """Render `template` from `prompts_dirs` with shared session paths and stores."""
         _ = exploration_id
+        intent_file = operator_intent_file_path(self.session_directory)
         merged: dict[str, Any] = {
             "session_directory": self.session_directory,
             "workspaces_directory": self.workspaces_directory,
@@ -570,6 +647,9 @@ class TaskPoolWorkflow(BaseWorkflow):
             "shared_docs": self.shared_docs,
             "shared_cache": self.shared_cache,
             "knowledge_base": self.knowledge_base,
+            "operator_intent_path": intent_file,
+            "operator_intent_exists": intent_file.is_file(),
+            "decision_ledger_path": decision_ledger_file_path(self.session_directory),
             "overview_report_path": self.overview_report_path,
             "frontier_brief_path": self.frontier_brief_path,
             "reference_sessions": self.reference_sessions,
@@ -659,12 +739,14 @@ class TaskPoolWorkflow(BaseWorkflow):
         return mode
 
     async def watch_stop_requests(self) -> None:
-        """Watch `<session>/runtime/.stop-request` and external task revisions."""
+        """Watch `<session>/runtime/.stop-request`, external task revisions, and Coordinator inbox notices."""
         request_file = WorkflowRunner.stop_request_path(self.session_directory)
         while not self.shutting_down:
             ext_rev = self.task.reload_external_revisions()
             if ext_rev is not None and self.active_event.is_set() and not self.shutting_down:
                 await self.on_external_task_revision(ext_rev)
+            if not self.shutting_down:
+                await self.drain_coordinator_inbox_notices()
             if request_file.is_file():
                 try:
                     raw = request_file.read_text(encoding="utf-8", errors="replace").strip().lower()
@@ -797,7 +879,7 @@ class TaskPoolWorkflow(BaseWorkflow):
         else:
             mode = "Session resumed; in-flight workgroups and tasks are continuing."
         return (
-            f"[Session recovery] Prior state: {self.prior_state or 'unknown'}; {rev_text}; "
+            f"{SESSION_RECOVERY_PREFIX}. Prior state: {self.prior_state or 'unknown'}; {rev_text}; "
             f"accumulated active runtime: {elapsed}{usage_note}; pool items: {summary}. {mode}"
         )
 
@@ -815,7 +897,7 @@ class TaskPoolWorkflow(BaseWorkflow):
         coordinator.inbox = [
             entry
             for entry in coordinator.inbox
-            if not str(entry.get("message", "")).startswith("[Session recovery]")
+            if not str(entry.get("message", "")).startswith(SESSION_RECOVERY_PREFIX)
         ]
         notice = self.build_resume_notice(needs_operator_update=True)
         prompt = (
@@ -885,7 +967,7 @@ class TaskPoolWorkflow(BaseWorkflow):
         When the background `publish_task_reports` loop is active (and `wait_for_full_report` is
         not `True`), updates `explorations/frontier_brief.md` under its lightweight
         `frontier_brief_lock` (`<20ms`) and wakes `publish_task_reports` asynchronously so
-        agent turns and MCP tools never block behind Matplotlib/APNG chart rendering. When no
+        agent turns and MCP tools never block behind Matplotlib chart rendering. When no
         background publisher is active or during shutdown/finalization, flushes `publish_task_report`
         synchronously.
         """
@@ -1128,6 +1210,8 @@ class TaskPoolWorkflow(BaseWorkflow):
                 record["state"] = WorkflowState.STOPPED.value
                 record["stop_reason"] = stop_reason
                 write_private_text(record_path, json.dumps(record, indent=2) + "\n")
+        with suppress(OSError):
+            coordinator_inbox_queue_path(session_directory).unlink(missing_ok=True)
         reclaim_retired_workspaces(
             pool,
             (session_directory / cls.WORKSPACES_DIR_NAME).resolve(),
@@ -1215,6 +1299,19 @@ class BaseCoordinatorAgent(BaseAgent):
                 ),
             ]
         )
+
+    def deliver_inbox_message(
+        self,
+        message: str,
+        *,
+        sender: BaseAgent | str | None = "workflow",
+        coalesce_key: str | None = None,
+    ) -> None:
+        """Record a non-blocking workflow or outer-layer notice in `Coordinator`'s inbox."""
+        cleaned = message.strip()
+        if not cleaned:
+            return
+        self.add_to_inbox(cleaned, sender=sender, coalesce_key=coalesce_key)
 
     def request_operator_confirmed_rotation(self, *, from_ui: bool = False) -> dict[str, object]:
         """Arm an operator-confirmed lossless Coordinator refresh for execution on turn settle."""
@@ -1568,8 +1665,7 @@ async def commit_coordinator_task_submission(
         )
         async with workflow.agent_scheduler.role_quota_update(
             scheduler_roles,
-            context_window_tokens=team.effective_context_window_tokens,
-            auto_compact_percent=team.effective_auto_compact_percent,
+            auto_compact_tokens=team.effective_auto_compact_tokens,
             elastic_slots=team.elastic_slots,
         ):
             previous = workflow.task.current_task
@@ -1602,6 +1698,12 @@ async def commit_coordinator_task_submission(
         revision,
         task_file=workflow.config.task,
     )
+    if task_submission.reference_benchmarks:
+        with suppress(OSError):
+            write_discovered_landmarks(
+                workflow.session_directory,
+                task_submission.reference_benchmarks,
+            )
     return previous, revision
 
 
@@ -1702,6 +1804,97 @@ def coordinator_transcript_paths(session_directory: Path) -> list[str]:
     return paths
 
 
+def coordinator_inbox_queue_path(session_directory: Path) -> Path:
+    """Return `<session>/runtime/workflow/coordinator_inbox.jsonl` for cross-process Coordinator notices."""
+    return (
+        WorkflowRunner.runtime_directory(session_directory)
+        / WorkflowConfig.WORKFLOW_RUNTIME_DIR_NAME
+        / COORDINATOR_INBOX_QUEUE_FILENAME
+    ).resolve()
+
+
+def enqueue_coordinator_inbox_notice(
+    session_directory: Path,
+    *,
+    sender: str,
+    message: str,
+    coalesce_key: str | None = None,
+    relay_to_team: bool = False,
+) -> Path | None:
+    """Persist an external notice into `<session>`'s Coordinator direct channel and runtime inbox queue."""
+    cleaned = message.strip()
+    if not cleaned:
+        return None
+    resolved_session = session_directory.expanduser().resolve()
+    clean_sender = sender.strip() or "workflow"
+    clean_key = (
+        coalesce_key.strip() if isinstance(coalesce_key, str) and coalesce_key.strip() else None
+    )
+    with suppress(OSError):
+        SharedDocs(resolved_session).append_message(
+            sender=clean_sender,
+            scope="member",
+            audience=f"{WorkflowConfig.GLOBAL_WORKGROUP_NAME}/coordinator",
+            message=cleaned,
+        )
+    queue_path = coordinator_inbox_queue_path(resolved_session)
+    existing_entries: list[dict[str, object]] = []
+    if queue_path.is_file():
+        with suppress(OSError):
+            for raw_line in queue_path.read_text(encoding="utf-8", errors="replace").splitlines():
+                if not raw_line.strip():
+                    continue
+                with suppress(json.JSONDecodeError, TypeError):
+                    parsed = json.loads(raw_line)
+                    if isinstance(parsed, dict):
+                        if clean_key is not None and parsed.get("coalesce_key") == clean_key:
+                            continue
+                        existing_entries.append(parsed)
+    entry: dict[str, object] = {
+        "sender": clean_sender,
+        "message": cleaned,
+        "relay_to_team": relay_to_team,
+    }
+    if clean_key is not None:
+        entry["coalesce_key"] = clean_key
+    existing_entries.append(entry)
+    payload = "\n".join(json.dumps(row, ensure_ascii=False) for row in existing_entries) + "\n"
+    with suppress(OSError):
+        queue_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        write_private_text(queue_path, payload)
+        return queue_path
+    return None
+
+
+def bump_operator_intent_revision(session_directory: Path) -> int:
+    """Increment and persist `<session>/runtime/.operator-intent-revision.json`."""
+    next_revision = read_operator_intent_revision(session_directory) + 1
+    state_path = (
+        WorkflowRunner.runtime_directory(session_directory) / OPERATOR_INTENT_STATE_FILENAME
+    )
+    state_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    write_private_text(state_path, json.dumps({"revision": next_revision}) + "\n")
+    return next_revision
+
+
+def split_operator_intent_document(raw_text: str) -> tuple[str, list[tuple[str, str, str]]]:
+    """Split `operator_intent.md` into `(preamble, [(full_block, source_title, body_text), ...])`."""
+    parts = re.split(r"(?m)(?=^## \[)", raw_text)
+    preamble = ""
+    blocks: list[tuple[str, str, str]] = []
+    for part in parts:
+        cleaned = part.strip()
+        if not cleaned:
+            continue
+        if cleaned.startswith("## ["):
+            heading, _, body = cleaned.partition("\n")
+            _, _, raw_source = heading.partition("] ")
+            blocks.append((cleaned, raw_source.strip(), body.strip()))
+        elif not preamble:
+            preamble = cleaned
+    return preamble, blocks
+
+
 def record_operator_intent(
     session_directory: Path,
     *,
@@ -1710,7 +1903,7 @@ def record_operator_intent(
     interpreted_intent: str | None = None,
     expanded_checks: Sequence[str] | None = None,
 ) -> Path | None:
-    """Append verbatim user words, interpreted motivation, and expanded checks to `shared/operator_intent.md`."""
+    """Write or update one clean entry per real revision in `shared/operator_intent.md`."""
     cleaned = note.strip()
     if not cleaned:
         return None
@@ -1722,14 +1915,17 @@ def record_operator_intent(
         "Durable log of operator-to-Coordinator remarks, interpreted underlying motivations, and "
         "expanded symmetric/sibling acceptance checks. Users often speak concisely by pointing at "
         "one visible symptom; `Coordinator`, `Supervisor`, `Watchdog`, and blind `Checker` expand "
-        "and re-verify every entry across all subsequent turns and milestone promotions.\n"
+        "and re-verify every entry across all subsequent turns and milestone promotions."
     )
     existing = ""
     if target.is_file():
         with suppress(OSError):
             existing = target.read_text(encoding="utf-8")
-    body = existing.rstrip() if existing.strip() else header.rstrip()
+    preamble, existing_blocks = split_operator_intent_document(existing)
+    if not preamble:
+        preamble = header
 
+    clean_source = source.strip()
     clean_intent = (interpreted_intent or "").strip()
     clean_checks = [
         item.strip() for item in (expanded_checks or ()) if isinstance(item, str) and item.strip()
@@ -1747,15 +1943,31 @@ def record_operator_intent(
             "expand it in place across all sibling surfaces and symmetric lifecycle states, and "
             "re-verify every item against primary evidence on subsequent turns."
         )
-    joined_sections = "\n\n".join(sections)
-    entry = f"\n\n## [{stamp}] {source}\n\n{joined_sections}\n"
+    joined_sections = "\n\n".join(sections).strip()
+    normalized_body = " ".join(joined_sections.split())
+    new_block = f"## [{stamp}] {clean_source}\n\n{joined_sections}"
+
+    # Skip pure duplicate appends whose body already exists verbatim (ignoring timestamp).
+    if any(" ".join(prev_body.split()) == normalized_body for _, _, prev_body in existing_blocks):
+        return target
+
+    is_charter_revision = clean_source.startswith("Coordinator expanded task charter (revision #")
+    kept_blocks: list[str] = []
+    replaced = False
+    for full_block, prev_source, _ in existing_blocks:
+        if is_charter_revision and prev_source == clean_source:
+            if not replaced:
+                kept_blocks.append(new_block)
+                replaced = True
+            continue
+        kept_blocks.append(full_block)
+    if not replaced:
+        kept_blocks.append(new_block)
+
+    rendered = "\n\n".join([preamble, *kept_blocks]).rstrip() + "\n"
     with suppress(OSError):
-        write_private_text(target, body + entry)
-        next_revision = read_operator_intent_revision(session_directory) + 1
-        state_path = (
-            WorkflowRunner.runtime_directory(session_directory) / OPERATOR_INTENT_STATE_FILENAME
-        )
-        write_private_text(state_path, json.dumps({"revision": next_revision}) + "\n")
+        write_private_text(target, rendered)
+        bump_operator_intent_revision(session_directory)
         return target
     return None
 

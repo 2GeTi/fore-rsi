@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 from .cognitive_runner import (
-    build_cognitive_check_prompt,
+    DEFAULT_COGNITIVE_CHECK_TIMEOUT_SECONDS,
     resolve_check_harness,
     run_workflow_cognitive_check,
 )
@@ -22,12 +22,19 @@ from .models import (
     RoleLifecycleSummary,
     StateGraphSummary,
     StateStepSummary,
+    TrajectoryVerdict,
+    TrajectoryVerdictStatus,
     WakeupSignalFamily,
     WakeupSubscriptionFact,
     WorkflowCheckBundle,
     WorkflowCognitiveCheckResult,
+    format_check_seconds,
+    format_check_usd_cap,
+    format_role_controller_id,
     format_static_check_report,
     format_walkthrough_terminal_report,
+    parse_trajectory_verdicts,
+    persist_workflow_check_report,
 )
 from .orchestration_ir import (
     OrchestrationIrReport,
@@ -47,6 +54,7 @@ from .schema_and_ast import (
 )
 
 __all__ = [
+    "DEFAULT_COGNITIVE_CHECK_TIMEOUT_SECONDS",
     "ArtifactDataflowEdge",
     "ArtifactValidationStrength",
     "CadenceParameterFact",
@@ -57,20 +65,26 @@ __all__ = [
     "RoleLifecycleSummary",
     "StateGraphSummary",
     "StateStepSummary",
+    "TrajectoryVerdict",
+    "TrajectoryVerdictStatus",
     "WakeupSignalFamily",
     "WakeupSubscriptionFact",
     "WorkflowCheckBundle",
     "WorkflowCognitiveCheckResult",
     "WorkflowIntrospectionUnit",
     "audit_rendered_prompt_tool_drift",
-    "build_cognitive_check_prompt",
     "collect_check_context_documents",
     "collect_schema_vocabulary",
     "extract_and_lint_mcp_schemas",
     "extract_orchestration_ir",
+    "format_check_seconds",
+    "format_check_usd_cap",
+    "format_role_controller_id",
     "format_static_check_report",
     "format_walkthrough_terminal_report",
     "infer_role_continuity_policy",
+    "parse_trajectory_verdicts",
+    "persist_workflow_check_report",
     "resolve_check_harness",
     "run_workflow_cognitive_check",
     "verify_all_builtin_workflows",

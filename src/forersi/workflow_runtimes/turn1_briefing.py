@@ -37,6 +37,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 from forersi.agent_runtimes.usage_store import COMPACTION_DROP_RATIO, COMPACTION_PEAK_FLOOR_TOKENS
 from forersi.utils.paths import replace_path, write_private_text
+from forersi.workflows.principles import read_core_principles_text
 
 if TYPE_CHECKING:
     from forersi.workflow_runtimes.base_agent import BaseAgent
@@ -110,6 +111,7 @@ __all__ = [
     "build_agent_compaction_note",
     "clear_pending_turn1_briefing",
     "consume_pending_turn1_briefing",
+    "has_pending_turn1_briefing",
     "observe_agent_prompt_tokens",
     "read_kick_respawn_counts",
     "read_planned_rotation_counts",
@@ -284,6 +286,7 @@ def render_turn1_briefing_markdown(
     refs: Sequence[Path],
     *,
     briefing: Turn1Briefing | None = None,
+    include_core_principles: bool = True,
     max_bytes: int = MAX_TURN1_BRIEFING_BYTES,
 ) -> str:
     """Render a unified four-section Turn-1 briefing or clean-boundary rotation card (`<= max_bytes`)."""
@@ -327,9 +330,16 @@ def render_turn1_briefing_markdown(
             )
         merged_sections.append(("Falsified Predecessor Dead-End Autopsy", sec_c))
 
-    if briefing is not None and briefing.invariants_and_acceptance:
+    if briefing is not None:
         sec_d = [f"- {entry}" for entry in briefing.invariants_and_acceptance]
-        merged_sections.append(("Historical Invariants & Acceptance Contract", sec_d))
+        if not any("operator_intent.md" in entry for entry in sec_d):
+            sec_d.append(
+                "- Turn-1 charter re-anchor: open and re-read `shared/operator_intent.md` in full "
+                "on disk before deciding or editing so domain constraints and latest steering updates "
+                "never erode into short labels."
+            )
+        if sec_d:
+            merged_sections.append(("Historical Invariants & Acceptance Contract", sec_d))
 
     for title, lines in sections:
         clean_title = title.strip()
@@ -337,9 +347,21 @@ def render_turn1_briefing_markdown(
         if clean_title and rows:
             merged_sections.append((clean_title, rows))
 
+    if include_core_principles:
+        core_rows = [
+            line.rstrip() for line in read_core_principles_text().splitlines() if line.strip()
+        ]
+        if core_rows:
+            merged_sections.append(("Core Working Principles (Re-Injected on Turn 1)", core_rows))
+
     clean_head = utf8_clip(headline.strip(), max(32, max_bytes // 3))
-    prefix = "Session reference files on disk: "
-    default_footer = "Re-read raw files directly from the paths given in your step prompt."
+    prefix = (
+        "Turn-1 mandatory reread (`shared/operator_intent.md` + session reference files on disk): "
+    )
+    default_footer = (
+        "Re-read `shared/operator_intent.md` and raw primary files directly in full from the paths "
+        "given in your step prompt before acting."
+    )
     kept_refs = list(refs)
     footer_cap = max(32, min(max_bytes // 4, max_bytes - len(clean_head.encode("utf-8")) - 2))
     footer = prefix + ", ".join(f"`{p}`" for p in kept_refs) if kept_refs else default_footer
@@ -400,18 +422,19 @@ def render_turn1_briefing_markdown(
 
 
 def build_agent_compaction_note(agent: BaseAgent, *, max_bytes: int = 1024) -> str:
-    """Build a compact (`<= 1 KB`) on-disk re-anchor reminder after compaction or reconnect."""
+    """Build a compact (`<= 1 KB`) natural on-disk re-anchor reminder after compaction or reconnect."""
     msg = (
-        "[Context compacted] Earlier conversation history was compacted or reconnected; "
-        "proactively re-read `shared/operator_intent.md`, firsthand raw source/artifact/log files, "
-        "and full principle docs on disk before acting, and explicitly state aloud: (1) complete "
-        "original user intent, (2) verified findings plus remaining unresolved gaps, and (3) applied principles."
+        "Quick heads-up: your earlier conversation history was just compacted or reconnected. "
+        "Before acting, re-open `shared/operator_intent.md`, full primary source/artifact/log "
+        "files, and the principle guides on disk, then state aloud in a normal reply: (1) the "
+        "user's complete original intent, (2) verified findings plus open gaps, and (3) applied principles."
     )
     head = format_agent_focus_headline(agent, msg)
     return render_turn1_briefing_markdown(
         head,
         (),
         agent.compaction_reanchor_paths(),
+        include_core_principles=False,
         max_bytes=max_bytes,
     )
 
@@ -437,6 +460,7 @@ def observe_agent_prompt_tokens(
         agent.observed_conversation_key = conversation_key
         agent.last_observed_prompt_tokens = agent.peak_prompt_tokens = clamped_tokens
         agent.observed_compaction_events = new_events = max(0, compaction_events or 0)
+        agent.last_reanchored_compaction_events = 0
         agent.observed_call_count = max(0, call_count or 0)
         if new_events > 0:
             agent.compaction_detected_since_last_step = True
@@ -543,7 +567,61 @@ def write_pending_turn1_briefing(
     return marker
 
 
-def consume_pending_turn1_briefing(agent: BaseAgent) -> str | None:
+def has_pending_turn1_briefing(agent: BaseAgent) -> bool:
+    """Return `True` when a `.pending.json` Turn-1 respawn or boundary briefing is armed for `agent`."""
+    if agent.role_name == "Checker" or agent.agent_runtime.operator_chat_owned:
+        return False
+    briefings_dir = agent.base_workflow.workflow_runtime_directory / BRIEFINGS_DIR_NAME
+    if not briefings_dir.is_dir():
+        return False
+    stem = SAFE_BRIEFING_TOKEN_RE.sub("--", agent.get_full_name().strip().strip("/")) or "member"
+    if (briefings_dir / f"{stem}.pending.json").is_file():
+        return True
+    if (
+        agent.model_verified
+        or agent.last_observed_prompt_tokens > 0
+        or agent.observed_compaction_events > 0
+    ):
+        return False
+    wg = agent.workgroup
+    wg_prefix = SAFE_BRIEFING_TOKEN_RE.sub("--", wg.workgroup_name.strip("/")) + "--"
+    retained = {
+        *wg.agents,
+        *wg.saved_member_names,
+        *wg.saved_agent_names.values(),
+        *(
+            name
+            for grp, name in agent.base_workflow.paused_checkpoint_members()
+            if grp == wg.workgroup_name
+        ),
+    }
+    for cand in sorted(briefings_dir.glob("*.pending.json")):
+        with suppress(OSError, json.JSONDecodeError, TypeError):
+            raw = json.loads(cand.read_text(encoding="utf-8"))
+            if not isinstance(raw, dict):
+                continue
+            old_member = str(raw.get("member") or "").strip("/")
+            if "/" in old_member:
+                old_wg, _, old_agent = old_member.partition("/")
+            elif cand.name.startswith(wg_prefix):
+                old_wg, old_agent = wg.workgroup_name, cand.name[len(wg_prefix) : -13]
+            else:
+                continue
+            old_role = str(raw.get("role") or old_agent.split("-", 1)[0]).lower()
+            if (
+                old_wg == wg.workgroup_name
+                and old_role == agent.role_name.lower()
+                and old_agent not in retained
+            ):
+                return True
+    return False
+
+
+def consume_pending_turn1_briefing(
+    agent: BaseAgent,
+    *,
+    include_core_principles: bool = False,
+) -> str | None:
     """Render a fresh Turn-1 briefing from `.pending.json` + live stores when armed for `agent`."""
     runtime_dir = agent.base_workflow.workflow_runtime_directory
     briefings_dir = runtime_dir / BRIEFINGS_DIR_NAME
@@ -620,19 +698,20 @@ def consume_pending_turn1_briefing(agent: BaseAgent) -> str | None:
 
     if kind == "overflow":
         headline = (
-            "[Context rotated after overflow] Previous conversation hit the context limit and was "
-            "reset cleanly; do not guess prior details from memory."
+            "Context overflow reset: the previous conversation hit the context limit and was "
+            "reset cleanly, so do not guess prior details from memory."
         )
     elif kind == "kick":
         headline = (
-            f"[De-poisoned Turn-1 respawn ({reason or 'directional_reset'})] Previous conversation "
-            "was terminated mid-flight to discard poisoned reasoning. Follow the clarified stage "
-            "principles, verified code map, and falsified dead-end boundaries below."
+            f"Fresh restart after a mid-turn reset ({reason or 'directional_reset'}): the previous "
+            "conversation was stopped mid-flight to discard poisoned reasoning. Follow the clarified "
+            "stage principles, verified code map, and falsified dead-end boundaries below."
         )
     else:
         headline = (
-            f"[Context rotated at clean boundary ({reason or 'degraded'})] Fresh conversation "
-            "started to prevent context degradation; treat the on-disk state below as authoritative."
+            f"Clean-boundary conversation rotation ({reason or 'degraded'}): I started this fresh "
+            "conversation to prevent context degradation, so treat the on-disk state below as "
+            "authoritative."
         )
 
     rendered = build_agent_turn1_briefing(
@@ -640,6 +719,7 @@ def consume_pending_turn1_briefing(agent: BaseAgent) -> str | None:
         headline=headline,
         briefing=parsed_briefing,
         kind=kind,
+        include_core_principles=include_core_principles,
     )
     with suppress(OSError):
         write_private_text(briefings_dir / f"{stem}.md", rendered.rstrip() + "\n")
@@ -803,13 +883,22 @@ def build_default_boundary_briefing(
     bound_nodes = tuple(nid for nid in agent.active_usage_node_ids() if nid)
     if bound_nodes:
         goal_parts.append("on active candidate(s) " + ", ".join(f"`#{nid}`" for nid in bound_nodes))
+    shared_dir = getattr(base, "shared_directory", None)
+    intent_exists = (
+        isinstance(shared_dir, Path) and (shared_dir / "operator_intent.md").is_file()
+    )
     if current_rev is not None:
-        clean_goal = " ".join(current_rev.task_submission.goal.split())
-        goal_parts.append(f"for task revision r{current_rev.revision_number}: {clean_goal}")
+        if intent_exists:
+            goal_parts.append(
+                f"for task revision r{current_rev.revision_number} "
+                f"(full charter in `{(shared_dir / 'operator_intent.md').resolve()}`)"
+            )
+        else:
+            clean_goal = " ".join(current_rev.task_submission.goal.split())
+            goal_parts.append(f"for task revision r{current_rev.revision_number}: {clean_goal}")
     clarified_goal = " ".join(goal_parts).strip()
 
     facts: list[VerifiedFact] = []
-    shared_dir = getattr(base, "shared_directory", None)
     if isinstance(shared_dir, Path) and shared_dir.is_dir():
         for doc_name, desc in (
             (
@@ -902,11 +991,18 @@ def build_agent_turn1_briefing(
     headline: str,
     briefing: Turn1Briefing | None = None,
     kind: BriefingKind = "boundary",
+    include_core_principles: bool = True,
 ) -> str:
     """Assemble a full Turn-1 briefing combining structured `briefing`, live stores, and noise-stripped heritage."""
     full_headline = format_agent_focus_headline(agent, headline)
     if agent.role_name == "Checker":
-        return render_turn1_briefing_markdown(full_headline, (), (), briefing=briefing)
+        return render_turn1_briefing_markdown(
+            full_headline,
+            (),
+            (),
+            briefing=briefing,
+            include_core_principles=include_core_principles,
+        )
 
     # Break import cycles with agent_runtimes.saved_transcript and workflow_runtimes.working_register.
     from forersi.agent_runtimes.saved_transcript import (
@@ -915,10 +1011,7 @@ def build_agent_turn1_briefing(
         list_saved_member_transcript_files,
     )
     from forersi.workflow_runtimes.working_register import (
-        format_working_register_reminder,
-        read_active_operator_intent_lines,
         read_task_goal_and_constraints,
-        read_working_register_text,
     )
 
     session_dir = agent.base_workflow.session_directory.expanduser().resolve()
@@ -989,31 +1082,27 @@ def build_agent_turn1_briefing(
         sections,
         tuple(ref_paths),
         briefing=effective_briefing,
+        include_core_principles=include_core_principles,
     )
-    if kind in ("boundary", "overflow") and agent.role_name not in ("Checker", "Watchdog"):
-        register_md = read_working_register_text(session_dir)
-        if register_md:
-            reminder = format_working_register_reminder(register_md)
-            if reminder:
-                rendered = f"{rendered.rstrip()}\n\n{reminder}"
-    elif kind == "kick" and agent.role_name not in ("Checker", "Watchdog"):
-        goal, constraint_lines = read_task_goal_and_constraints(session_dir)
-        intent_lines = read_active_operator_intent_lines(session_dir / "shared")
+    if kind == "kick" and agent.role_name != "Checker":
+        target_session_fn = getattr(agent.base_workflow, "resolve_target_session_dir", None)
+        intent_session_dir = session_dir
+        if callable(target_session_fn):
+            with suppress(OSError, ValueError, RuntimeError):
+                candidate_target = target_session_fn()
+                if isinstance(candidate_target, Path) and candidate_target.is_dir():
+                    intent_session_dir = candidate_target.resolve()
+        goal, constraint_lines = read_task_goal_and_constraints(intent_session_dir)
         intent_blocks: list[str] = []
         if goal:
             intent_blocks.append(f"- North-star goal: {goal}")
         intent_blocks.extend(constraint_lines)
-        if intent_lines:
-            intent_blocks.append("- Full operator intent (`shared/operator_intent.md`):")
-            intent_blocks.extend(f"  {ln}" for ln in intent_lines)
         if intent_blocks:
             objective_intent = (
-                "## Verbatim Operator Intent & Hard Constraints (Zero Predecessor Reasoning)\n"
+                "## Authoritative Hard Constraints (Zero Predecessor Reasoning)\n"
                 + "\n".join(intent_blocks)
             )
-            reminder = format_working_register_reminder(objective_intent)
-            if reminder:
-                rendered = f"{rendered.rstrip()}\n\n{reminder}"
+            rendered = f"{rendered.rstrip()}\n\n{objective_intent}"
     return rendered
 
 

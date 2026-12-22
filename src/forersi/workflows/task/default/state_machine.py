@@ -132,7 +132,6 @@ EXPLORER_STATE_GRAPH: StateGraph[ExplorerStep] = StateGraph(
             allowed_next=frozenset(
                 {
                     ExplorerStep.STUDY_PRIMARY,
-                    ExplorerStep.IMPLEMENT_AND_PROBE,
                     ExplorerStep.AWAIT_EXPERIMENT,
                     ExplorerStep.CONCLUDE_EXPLORATION,
                     ExplorerStep.SELECT_DIRECTION,
@@ -216,6 +215,7 @@ EXPERIMENTER_STATE_GRAPH: StateGraph[ExperimenterStep] = StateGraph(
                     "submit_experiment_report",
                     "track_experiment",
                     "return_queued_experiment",
+                    "release_interrupted_lease",
                 }
             ),
             allowed_next=frozenset(
@@ -227,13 +227,14 @@ EXPERIMENTER_STATE_GRAPH: StateGraph[ExperimenterStep] = StateGraph(
         ),
         StepSpec(
             state=ExperimenterStep.CHECK_EXPERIMENTS,
-            purpose="Monitor detached background experiment PIDs and publish settled ExperimentReport.",
+            purpose="Monitor detached background experiment PIDs, recover interrupted leases, and publish settled ExperimentReport.",
             template="experimenter/check_experiments.j2",
             exit_tools=frozenset(
                 {
                     "submit_experiment_report",
                     "track_experiment",
                     "return_queued_experiment",
+                    "release_interrupted_lease",
                 }
             ),
             allowed_next=frozenset(
@@ -286,7 +287,7 @@ class ExplorerSlot:
 
 @dataclass(slots=True)
 class ActiveExperimentLease:
-    """Single active or detached hardware-unit lease owned by one `Experimenter`."""
+    """Single active, detached, or interrupted hardware-unit lease owned by one `Experimenter`."""
 
     item_id: str
     owner: str
@@ -294,6 +295,9 @@ class ActiveExperimentLease:
     evaluation_mode: EvaluationMode = "full"
     pid: int | None = None
     note: str = ""
+    cleanup_command: str = ""
+    interrupted: bool = False
+    last_cleanup_status: str = ""
     check_after_seconds: float = 15.0
     due_at_monotonic: float = 0.0
     experiment_commands: tuple[str, ...] = ()

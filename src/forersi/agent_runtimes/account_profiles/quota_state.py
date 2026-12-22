@@ -23,7 +23,15 @@ from forersi.utils.paths import write_private_text
 from forersi.workflow_runtimes.task_state import normalize_budget_harness_key
 
 __all__ = [
+    "BURST_RATE_LIMIT_RE",
+    "GENERIC_QUOTA_EXCEEDED_RE",
+    "GOOGLE_AI_ULTRA_MODELS",
+    "GOOGLE_AI_ULTRA_POOL_KEY",
+    "INVALID_API_KEY_RE",
+    "QUOTA_EXHAUSTED_RE",
     "QUOTA_RESET_ETA_RE",
+    "SESSION_AUTH_EXPIRED_RE",
+    "classify_profile_quota_or_auth_fault",
     "clear_profile_quota_exhaustion",
     "compact_reset_eta",
     "extract_quota_reset_hint",
@@ -35,10 +43,24 @@ __all__ = [
     "parse_reset_eta_seconds",
     "profile_exhausted_models",
     "record_profile_quota_exhausted",
+    "resolve_quota_exhaustion_key",
 ]
 
 PROFILE_QUOTA_STATE_FILENAME = "quota_state.json"
 WILD_MODEL_KEY = "*"
+GOOGLE_AI_ULTRA_POOL_KEY = "google-ai-ultra/*"
+GOOGLE_AI_ULTRA_MODELS: frozenset[str] = frozenset(
+    {
+        "gemini-4-hydrogen",
+        "gemini-4-neon",
+        "gemini-4-carbon",
+        "gemini-3.5-flash-lite",
+    }
+)
+PROVIDER_SHARED_POOL_MODELS: dict[str, frozenset[str]] = {
+    GOOGLE_AI_ULTRA_POOL_KEY: GOOGLE_AI_ULTRA_MODELS,
+}
+THINKING_LEVEL_SUFFIX_RE = re.compile(r":(?:minimal|low|medium|high|xhigh|max|off)$")
 ETA_UNIT = r"(?:days?|hrs?|hours?|mins?|minutes?|secs?|seconds?|[dhms])"
 QUOTA_RESET_ETA_RE = re.compile(
     rf"(?:resets?\s+in|try\s+again\s+in|retry\s+(?:after|in))\s+(\d+\s*{ETA_UNIT}(?:[\s,]*\d+\s*{ETA_UNIT})*)",
@@ -55,6 +77,68 @@ QUOTA_RESET_CLOCK_RE = re.compile(
 )
 UNIT_SECONDS: dict[str, float] = {"d": 86400.0, "h": 3600.0, "m": 60.0, "s": 1.0}
 QUOTA_STATE_CACHE: dict[Path, tuple[int, int, dict[str, object]]] = {}
+QUOTA_EXHAUSTED_RE = re.compile(
+    r"insufficient_quota"
+    r"|exceeded your current quota"
+    r"|billing_hard_limit"
+    r"|credit balance is too low"
+    r"|insufficient credits"
+    r"|out of credits"
+    r"|out of extra usage"
+    r"|usage[_ ]limit[_ ]reached"
+    r"|(?:individual|team|account|plan|subscription|billing) quota(?:[_ ]limit)?[_ ](?:reached|exhausted|exceeded)"
+    r"|upgrade your (?:subscription|plan)"
+    r"|does not have an eligible [^\n]{1,60} plan\b"
+    r"|(?:you(?:'ve|\u2019ve| have) )?hit your (?:usage )?limit"
+    r"|(?:you(?:'ve|\u2019ve| have) )?reached (?:your |today(?:'s|\u2019s) )?(?:daily |weekly |monthly )?[^\n]{0,60}\b(?:allowance|limit)\b"
+    r"|\ballowance[_ ](?:reached|exhausted|exceeded)\b"
+    r"|\b(?:tokens|requests|usage|allowance) per (?:month|week|day)\b"
+    r"|exhausted your capacity"
+    r"|(?:daily|weekly|monthly) (?:spend |usage )?limit"
+    r"|payment required"
+    r"|\b(?:http|status)[_ =:]*402\b",
+    re.IGNORECASE,
+)
+GENERIC_QUOTA_EXCEEDED_RE = re.compile(
+    r"\bquota(?:[_ ]limit)?[_ ](?:exceeded|reached|exhausted)\b"
+    r"|resource[_ ]exhausted[^\n]{0,120}\bquota\b",
+    re.IGNORECASE,
+)
+BURST_RATE_LIMIT_RE = re.compile(
+    r"per[_ ](?:min(?:ute)?|sec(?:ond)?)\b"
+    r"|(?:requests?|reqs?|tokens?)\s*(?:per|/)\s*(?:min(?:ute)?|sec(?:ond)?|m|s)\b"
+    r"|(?<![.\w/-])(?:rpm|tpm|rps|tps)\b",
+    re.IGNORECASE,
+)
+INVALID_API_KEY_RE = re.compile(
+    r"invalid[_ ]api[_ ]key"
+    r"|api[_ ]key[_ ](?:not[_ ]valid|invalid)",
+    re.IGNORECASE,
+)
+SESSION_AUTH_EXPIRED_RE = re.compile(
+    r"authentication[_ ](?:error|failed(?:\s+or\s+timed\s+out)?|required|unavailable)"
+    r"|\bauth\s+timed\s+out\b"
+    r"|token[_ ]expired"
+    r"|not logged in(?:to)?"
+    r"|\b(?:unauthorized|unauthenticated)\b"
+    r"|\b(?:http|status)[_ =:]*401\b"
+    r"|re-authenticate"
+    r"|please sign in"
+    r"|sign in again",
+    re.IGNORECASE,
+)
+
+
+def classify_profile_quota_or_auth_fault(detail: str) -> tuple[bool, bool]:
+    """Return `(is_quota_fault, is_auth_fault)` for a raw CLI/provider failure string."""
+    is_auth_fault = bool(
+        SESSION_AUTH_EXPIRED_RE.search(detail) or INVALID_API_KEY_RE.search(detail)
+    )
+    is_quota_fault = bool(
+        QUOTA_EXHAUSTED_RE.search(detail)
+        or (GENERIC_QUOTA_EXCEEDED_RE.search(detail) and not BURST_RATE_LIMIT_RE.search(detail))
+    )
+    return is_quota_fault, is_auth_fault
 
 
 def parse_reset_eta_seconds(raw_eta: str) -> float | None:
@@ -130,21 +214,53 @@ def extract_quota_reset_hint(reason: str, *, now: float | None = None) -> str | 
     return format_compact_eta_seconds(epoch - base_now) if epoch and epoch > base_now else None
 
 
+def resolve_quota_exhaustion_key(
+    harness_key: str,
+    model: str | None,
+    *,
+    runtime_model: str | None = None,
+    reason: str = "",
+) -> str:
+    """Resolve the persisted per-profile exhaustion key from configured/live model and error text.
+
+    On Pi, all models served by `google-ai-ultra` share one per-account monthly allowance pool,
+    whether configured as `google-ai-ultra/<model>`, a bare slug (`gemini-4-carbon`), or omitted
+    (`model=None`) using the profile's default model.
+    """
+    normalized = normalize_budget_harness_key(harness_key)
+    configured_key = normalize_quota_model_key(model)
+    live_key = normalize_quota_model_key(runtime_model) if runtime_model else ""
+    if normalized == "pi":
+        lowered_reason = reason.lower()
+        if (
+            configured_key == GOOGLE_AI_ULTRA_POOL_KEY
+            or configured_key.startswith("google-ai-ultra/")
+            or live_key.startswith("google-ai-ultra/")
+            or "google ai ultra" in lowered_reason
+            or "google-ai-ultra" in lowered_reason
+        ):
+            return GOOGLE_AI_ULTRA_POOL_KEY
+        if configured_key == WILD_MODEL_KEY and live_key and live_key != WILD_MODEL_KEY:
+            return live_key
+    return configured_key
+
+
 def models_match_quota_key(configured_model: str | None, recorded_key: str) -> bool:
-    """Return whether `recorded_key` blocks `configured_model` (`*` blocks all; `None` matches only `*`)."""
+    """Return whether `recorded_key` blocks `configured_model` across wildcard, provider, and bare slugs."""
     recorded_normalized = normalize_quota_model_key(recorded_key)
     configured_normalized = normalize_quota_model_key(configured_model)
-    return (
-        recorded_normalized == WILD_MODEL_KEY
-        or configured_normalized == recorded_normalized
-        or (
-            configured_normalized != WILD_MODEL_KEY
-            and (
-                configured_normalized.endswith(f"/{recorded_normalized}")
-                or recorded_normalized.endswith(f"/{configured_normalized}")
-            )
-        )
-    )
+    if recorded_normalized == WILD_MODEL_KEY or configured_normalized in (
+        WILD_MODEL_KEY,
+        recorded_normalized,
+    ):
+        return True
+    if provider_pool_matches_model(recorded_normalized, configured_normalized) or (
+        provider_pool_matches_model(configured_normalized, recorded_normalized)
+    ):
+        return True
+    return configured_normalized.endswith(
+        f"/{recorded_normalized}"
+    ) or recorded_normalized.endswith(f"/{configured_normalized}")
 
 
 def record_profile_quota_exhausted(
@@ -154,6 +270,7 @@ def record_profile_quota_exhausted(
     model: str | None,
     reason: str,
     resets_at: float | None,
+    runtime_model: str | None = None,
     now: float | None = None,
 ) -> float | None:
     """Record exhaustion for `(harness_key, profile_id, model)` with deterministic `resets_at` or `None`."""
@@ -161,14 +278,22 @@ def record_profile_quota_exhausted(
     base_now = time.time() if now is None else now
     state, _ = load_pruned_quota_state(normalized, now=base_now)
     bucket = state.setdefault(profile_id.strip() or "default", {})
-    model_key = normalize_quota_model_key(model)
+    model_key = resolve_quota_exhaustion_key(
+        normalized,
+        model,
+        runtime_model=runtime_model,
+        reason=reason,
+    )
     prior_reset = (bucket.get(model_key) or {}).get("resets_at")
     valid_reset = valid_epoch(resets_at, after=base_now) or valid_epoch(prior_reset, after=base_now)
-    bucket[model_key] = {
+    entry: dict[str, object] = {
         "exhausted_at": base_now,
         "resets_at": valid_reset,
         "reason": reason.strip()[:500],
     }
+    bucket[model_key] = entry
+    if model is not None and not models_match_quota_key(model, model_key):
+        bucket[normalize_quota_model_key(model)] = dict(entry)
     persist_quota_state(normalized, state)
     return valid_reset
 
@@ -338,9 +463,22 @@ def valid_epoch(value: object, *, after: float = 0.0) -> float | None:
     return None
 
 
+def provider_pool_matches_model(pool_key: str, model_key: str) -> bool:
+    """Return whether a `<provider>/*` pool key matches `model_key` (qualified or bare plan slug)."""
+    if not pool_key.endswith("/*"):
+        return False
+    if model_key.startswith(pool_key[:-1]):
+        return True
+    if "/" not in model_key and (shared_models := PROVIDER_SHARED_POOL_MODELS.get(pool_key)):
+        return model_key in shared_models
+    return False
+
+
 def normalize_quota_model_key(model: str | None) -> str:
-    """Normalize a model name into a comparable key, stripping `[1m]` suffixes."""
-    return (model or "").strip().lower().removesuffix("[1m]").strip() or WILD_MODEL_KEY
+    """Normalize a model name into a comparable key, stripping `[1m]` and `:thinking` suffixes."""
+    cleaned = (model or "").strip().lower().removesuffix("[1m]").strip()
+    cleaned = THINKING_LEVEL_SUFFIX_RE.sub("", cleaned).strip()
+    return cleaned or WILD_MODEL_KEY
 
 
 def quota_state_path(harness_key: str) -> Path:

@@ -60,9 +60,23 @@ FAST_SKIP_LINE_MARKERS = (
 AUTOMATED_COORDINATOR_STARTUP_PREFIXES = (
     "Read only the task declaration",
     "Using the task declaration you already read",
+    "Please read the task file at ",
+    "Please read the task declaration at ",
+)
+AUTOMATED_COORDINATOR_STARTUP_MARKERS = (
+    "Please read the task declaration at ",
+    "Please read the task file at ",
 )
 WORKFLOW_NOTICE_HEADER_RE = re.compile(
-    r"(?:Workflow notices:\s*\[.*?\]|\[Message from [^\]]+\][^\n]*|\[Operator steering[^\]]*\][^\n]*)",
+    r"(?:Workflow notices:\s*\[.*?\]"
+    r"|New notes from your teammates and workflow \(as of [^)]+\):"
+    r"|Urgent update from `[^`]+` while you are working:[^\n]*"
+    r"|The user sent a new steering note:[^\n]*"
+    r"|Team message for [^\n]*"
+    r"|Direct note from teammate [^\n]*"
+    r"|Heads-up from `[^`]+` about a possible ambiguity in the task charter:[^\n]*"
+    r"|\[Message from [^\]]+\][^\n]*"
+    r"|\[Operator steering[^\]]*\][^\n]*)",
     flags=re.DOTALL,
 )
 STRUCTURED_SUBMISSION_TOOLS = frozenset(
@@ -162,7 +176,7 @@ def extract_human_dialogue_heritage(
         return (), ()
 
     spine_entries = [
-        f"[User turn {idx}] {turn.user_text}" for idx, turn in enumerate(human_turns, start=1)
+        f"User turn {idx}: {turn.user_text}" for idx, turn in enumerate(human_turns, start=1)
     ]
     spine_lines = fit_complete_entries_with_root_anchor(spine_entries, max_bytes=max_spine_bytes)
 
@@ -177,14 +191,16 @@ def extract_human_dialogue_heritage(
 
     selected_answered = answered_pairs[-max(1, recent_qa_turns) :]
     qa_entries = [
-        f"[Turn {turn_no} User]\n{turn.user_text}\n[Turn {turn_no} Assistant]\n{turn.assistant_visible_text.strip()}"
+        f"Turn {turn_no} (User):\n{turn.user_text}\nTurn {turn_no} (Assistant):\n{turn.assistant_visible_text.strip()}"
         for turn_no, turn in selected_answered
     ]
     if trailing_unanswered:
         pending_text = "\n\n".join(
-            f"[Turn {turn_no} User]\n{turn.user_text}" for turn_no, turn in trailing_unanswered
+            f"Turn {turn_no} (User):\n{turn.user_text}" for turn_no, turn in trailing_unanswered
         )
-        qa_entries.append(f"[Latest User Input Pending Prose Reply Before Handoff]\n{pending_text}")
+        qa_entries.append(
+            f"Latest user message still awaiting a prose reply before handoff:\n{pending_text}"
+        )
     return spine_lines, fit_tail_entries(qa_entries, max_bytes=max_recent_qa_bytes)
 
 
@@ -203,7 +219,7 @@ def extract_settled_step_heritage(
     for idx, turn in enumerate(turns, start=1):
         if not (turn.assistant_visible_text or turn.structured_submissions or turn.peer_notices):
             continue
-        lines = [f"[Settled step {idx}]"]
+        lines = [f"Settled step {idx}:"]
         lines.extend(f"- Incoming notice: {notice}" for notice in turn.peer_notices)
         lines.extend(f"- Submitted: {sub}" for sub in turn.structured_submissions)
         if turn.assistant_visible_text:
@@ -292,9 +308,15 @@ def parse_transcript_turn_records(path: Path) -> list[TranscriptTurnRecord]:
                 assistant_visible_text=joined_assistant,
                 structured_submissions=tuple(dict.fromkeys(submissions)),
                 peer_notices=tuple(dict.fromkeys(notices)),
-                is_automated_bootstrap=any(
-                    joined_user.lstrip().startswith(p)
-                    for p in AUTOMATED_COORDINATOR_STARTUP_PREFIXES
+                is_automated_bootstrap=(
+                    any(
+                        joined_user.lstrip().startswith(p)
+                        for p in AUTOMATED_COORDINATOR_STARTUP_PREFIXES
+                    )
+                    or (
+                        "submit_task(submission_file=" in joined_user
+                        and any(m in joined_user for m in AUTOMATED_COORDINATOR_STARTUP_MARKERS)
+                    )
                 ),
             )
         )
@@ -614,7 +636,7 @@ def fit_complete_entries_with_root_anchor(
     first_bytes = len(first.encode("utf-8"))
     if len(entries) == 1 or first_bytes >= max_bytes - 128:
         return fit_tail_entries(entries, max_bytes=max_bytes)
-    marker = "[... earlier settled user turns preserved in archived transcript on disk ...]"
+    marker = "... earlier settled user turns preserved in archived transcript on disk ..."
     tail_budget = max(256, max_bytes - first_bytes - len(marker.encode("utf-8")) - 8)
     tail = fit_tail_entries(entries[1:], max_bytes=tail_budget)
     if len(tail) == len(entries) - 1:

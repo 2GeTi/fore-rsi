@@ -10,11 +10,14 @@ without arbitrary mid-sentence character chopping.
 
 from __future__ import annotations
 
+import hashlib
+import json
 import sqlite3
 from contextlib import suppress
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from forersi.config import WorkflowConfig
 from forersi.workflow_runtimes.turn1_briefing import HandoffSection
 
 if TYPE_CHECKING:
@@ -41,11 +44,18 @@ def build_task_pool_handoff_sections(
     sections: list[HandoffSection] = []
     directive_lines: list[str] = []
     if (current_rev := workflow.task.current_task) is not None:
-        full_goal = " ".join(current_rev.task_submission.goal.split())
-        directive_lines.append(
-            f"- Task r{current_rev.revision_number} "
-            f"(`{current_rev.revision_file_path.resolve()}`): {full_goal}"
-        )
+        intent_exists = intent_path.is_file()
+        if intent_exists:
+            directive_lines.append(
+                f"- Active task revision: r{current_rev.revision_number} "
+                f"(`{current_rev.revision_file_path.resolve()}`)"
+            )
+        else:
+            full_goal = " ".join(current_rev.task_submission.goal.split())
+            directive_lines.append(
+                f"- Task r{current_rev.revision_number} "
+                f"(`{current_rev.revision_file_path.resolve()}`): {full_goal}"
+            )
         stops = current_rev.task_submission.constraints.stop_conditions
         if stops:
             joined_stops = "; ".join(
@@ -54,7 +64,7 @@ def build_task_pool_handoff_sections(
             if joined_stops:
                 directive_lines.append(f"- Stop conditions: {joined_stops}")
         comments = current_rev.task_submission.task_comments
-        if comments:
+        if comments and not intent_exists:
             for comment in comments:
                 cleaned_comment = " ".join(str(comment).split())
                 if cleaned_comment:
@@ -107,55 +117,48 @@ def build_task_pool_handoff_sections(
 
 
 def extract_recent_operator_intent_lines(intent_path: Path) -> list[str]:
-    """Return all distinct active directive bullets across every revision in `operator_intent.md`."""
+    """Return a single-owner pointer and revision index for `operator_intent.md` without inline duplication."""
     if not intent_path.is_file():
         return []
     with suppress(OSError):
-        raw = intent_path.read_text(encoding="utf-8", errors="replace").strip()
+        resolved = intent_path.resolve()
+        raw_bytes = resolved.read_bytes()
+        if not raw_bytes:
+            return []
+        raw = raw_bytes.decode("utf-8", errors="replace").strip()
         if not raw:
             return []
-        if "\n## [" not in f"\n{raw}":
-            plain = [
-                " ".join(line.lstrip("-* ").split())
-                for line in raw.splitlines()
-                if line.strip() and not line.lstrip().startswith("#")
-            ]
-            deduped_plain = list(dict.fromkeys(entry for entry in plain if entry))
-            return [f"- Operator intent: {entry}" for entry in deduped_plain]
-
-        chunks = [part.strip() for part in f"\n{raw}".split("\n## [")[1:] if part.strip()]
-        bullets: list[str] = []
-        seen_norms: set[str] = set()
-        for chunk in chunks:
-            header_line = chunk.splitlines()[0].strip()
-            rev_tag = f"[{header_line}" if not header_line.startswith("[") else header_line
-            subsections = [sub.strip() for sub in f"\n{chunk}".split("\n### ")[1:] if sub.strip()]
-            chosen_lines: list[str] = []
-            for sub in subsections:
-                _, _, sub_rest = sub.partition("\n")
-                for line in sub_rest.splitlines():
-                    cleaned = " ".join(line.lstrip("-* ").split())
-                    if (
-                        not cleaned
-                        or cleaned.startswith("#")
-                        or cleaned.endswith("`task_comments`:")
-                    ):
-                        continue
-                    norm = cleaned.lower()
-                    if norm not in seen_norms:
-                        seen_norms.add(norm)
-                        chosen_lines.append(cleaned)
-            if not chosen_lines:
-                for line in chunk.splitlines()[1:]:
-                    cleaned = " ".join(line.lstrip("-* ").split())
-                    if cleaned and not cleaned.startswith("#"):
-                        norm = cleaned.lower()
-                        if norm not in seen_norms:
-                            seen_norms.add(norm)
-                            chosen_lines.append(cleaned)
-            if chosen_lines:
-                bullets.append(f"- Operator directive {rev_tag}: {' | '.join(chosen_lines)}")
-        return bullets
+        digest = hashlib.sha256(raw_bytes).hexdigest()[:16]
+        session_dir = resolved.parents[1] if len(resolved.parents) >= 2 else resolved.parent
+        state_path = (
+            session_dir
+            / WorkflowConfig.RUNTIME_DIR_NAME
+            / ".operator-intent-revision.json"
+        )
+        revision = 0
+        if state_path.is_file():
+            with suppress(OSError, UnicodeError, json.JSONDecodeError, ValueError, TypeError):
+                payload = json.loads(state_path.read_text(encoding="utf-8"))
+                if isinstance(payload, dict) and isinstance(payload.get("revision"), int):
+                    revision = max(0, int(payload["revision"]))
+        rev_clause = f"revision={revision}, " if revision > 0 else ""
+        headings = [
+            " ".join(line.strip()[3:].split())
+            for line in raw.splitlines()
+            if line.strip().startswith("## [")
+        ]
+        entries_clause = (
+            f"; entries: {', '.join(f'`{h}`' for h in headings[-4:])}" if headings else ""
+        )
+        return [
+            (
+                f"- Authoritative operator charter (`{resolved}`, {rev_clause}"
+                f"sha256=`{digest}`, {len(raw_bytes):,} bytes{entries_clause}): "
+                f"open and read `{resolved}` in full on Turn 1 and after any compaction or "
+                "charter revision so the user's complete verbatim task, motivation, and "
+                "expanded acceptance checks guide your judgment, and state them aloud in full."
+            )
+        ]
     return []
 
 

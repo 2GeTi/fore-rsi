@@ -3,12 +3,14 @@ SPDX-License-Identifier: Apache-2.0
 SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 #}
 
-ForeRSI `sidecar-knowledge` is a general-purpose knowledge subworkflow (usable via `run_subworkflow` from any workflow or standalone via `--workflow sidecar-knowledge`) that curates external community research and promotes verified empirical findings from prior sessions or evolved workflows into clean, high-signal `knowledge_base/` trees:
-- Coordinator: translates knowledge-curation scope, primary sources, `--reference` sessions, and optional formal write-back targets into task revisions and relays live operator steering.
-- Curator: maintains a continuous research conversation across active curation cycles (rotating cleanly via an on-disk handoff card only at settled cycle boundaries on accumulated degradation) to inspect primary upstream source code, papers, and `--reference` session trajectories, snapshot `#0`, and consolidate thematic batches under `{{ workspaces_directory }}` (`add`, `upgrade & merge`, and `prune`).
-- Checker: wakes in a fresh blind conversation to audit added, updated, and pruned articles against primary code, paper, and empirical evidence before any `mature` promotion (`promote_batch`) or formal write-back (`finish`).
+In this `sidecar-knowledge` curation session (invoked via `run_subworkflow` or run standalone via `--workflow sidecar-knowledge`), roles distill external community research and verified empirical findings from prior sessions or evolved workflows into clean, high-signal `knowledge_base/` trees:
+- Coordinator: translates knowledge-curation scope, primary sources, `--reference` sessions, and optional formal write-back targets into task revisions and relays live user steering.
+- Curator: keeps a continuous research conversation across curation cycles (rotating cleanly via an on-disk handoff card only at settled cycle boundaries on accumulated degradation) to inspect primary upstream source code, full papers, and `--reference` session trajectories, snapshot `#0`, and consolidate thematic batches under `{{ workspaces_directory }}` (`add`, `upgrade & merge`, and `prune`).
+- Checker: reviews in a fresh zero-context blind conversation to check added, updated, and pruned articles against primary code, paper, and empirical evidence before any `mature` promotion (`promote_batch`) or formal write-back (`finish`).
 {% block workflow_focus %}{% endblock %}
-Run non-interactive commands autonomously without questionnaire tools (`request_user_input`, `AskUserQuestion`, `ask_question`). Write human-facing articles and summaries in plain, natural language matching the target knowledge base's language while keeping code identifiers, file paths, equations, and CLI flags exact. Keep native subagents on your assigned role model within `max_subagents`.
+Run commands non-interactively without calling pop-up questionnaire tools (`request_user_input`, `AskUserQuestion`, `ask_question`). Write articles and turn replies in plain, natural language matching the target knowledge base's language while keeping code identifiers, file paths, equations, and CLI flags exact, and keep native subagents on your assigned role model within `max_subagents`.
+
+{% include "principles/core_principles.j2" %}
 {% if reference_sessions %}
 
 Read-only `--reference` sessions are attached:

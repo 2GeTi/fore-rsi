@@ -18,8 +18,6 @@ from os import SEEK_END
 from pathlib import Path
 from stat import S_ISREG
 
-from pydantic import BaseModel, ValidationError
-
 from forersi.utils.paths import write_private_text
 from forersi.workflow_runtimes.experiment_report import (
     EXPERIMENT_REPORT_FILENAME,
@@ -47,7 +45,6 @@ __all__ = [
     "item_from_row",
     "next_evaluation_step",
     "read_items",
-    "read_submission",
     "row_values",
     "sync_progress_file",
     "sync_report_json_measurements",
@@ -83,8 +80,6 @@ EXPLORATION_TABLE_COLUMNS: tuple[tuple[str, str], ...] = (
     ("prior_stage_evaluations", "TEXT NOT NULL DEFAULT '[]'"),
     ("experiment_commands", "TEXT NOT NULL DEFAULT '[]'"),
     ("estimated_seconds", "INTEGER"),
-    ("prior_stage_durations", "TEXT NOT NULL DEFAULT '[]'"),
-    ("prior_stage_unit_durations", "TEXT NOT NULL DEFAULT '[]'"),
     ("experiment_duration_seconds", "INTEGER"),
     ("experiment_unit_seconds", "INTEGER"),
     ("required_units", "INTEGER NOT NULL DEFAULT 1"),
@@ -112,7 +107,6 @@ ADDITIVE_EXPLORATION_COLUMNS: dict[str, str] = {
     "checker_model": "TEXT",
     "experimenter_model": "TEXT",
     "workflow_source": "TEXT",
-    "prior_stage_unit_durations": "TEXT NOT NULL DEFAULT '[]'",
     "experiment_unit_seconds": "INTEGER",
     "submitted_workspace_fingerprint": "TEXT",
     "verified_workspace_fingerprint": "TEXT",
@@ -121,6 +115,13 @@ ADDITIVE_EXPLORATION_COLUMNS: dict[str, str] = {
     "mechanism_family": "TEXT NOT NULL DEFAULT ''",
     "external_refs": "TEXT NOT NULL DEFAULT '[]'",
 }
+
+RETIRED_EXPLORATION_COLUMNS: frozenset[str] = frozenset(
+    {
+        "prior_stage_durations",
+        "prior_stage_unit_durations",
+    }
+)
 
 EXPLORATION_COLUMN_NAMES: tuple[str, ...] = tuple(name for name, _ in EXPLORATION_TABLE_COLUMNS)
 EXPECTED_EXPLORATION_COLUMNS: frozenset[str] = frozenset(EXPLORATION_COLUMN_NAMES)
@@ -148,8 +149,6 @@ UPDATE_EXPLORATION_SQL = (
 JSON_SERIALIZED_COLUMNS: tuple[str, ...] = (
     "parent_exploration_ids",
     "experiment_commands",
-    "prior_stage_durations",
-    "prior_stage_unit_durations",
     "prior_stage_evaluations",
     "target_metrics",
     "measurements",
@@ -205,7 +204,8 @@ def validate_exploration_schema(database: sqlite3.Connection) -> None:
         row["name"] for row in database.execute("PRAGMA table_info(explorations)").fetchall()
     }
     required_columns = EXPECTED_EXPLORATION_COLUMNS - frozenset(ADDITIVE_EXPLORATION_COLUMNS)
-    if not required_columns.issubset(columns) or not columns.issubset(EXPECTED_EXPLORATION_COLUMNS):
+    allowed_columns = EXPECTED_EXPLORATION_COLUMNS | RETIRED_EXPLORATION_COLUMNS
+    if not required_columns.issubset(columns) or not columns.issubset(allowed_columns):
         raise ValueError("ExplorationPool 'explorations' table uses an incompatible schema.")
 
 
@@ -291,10 +291,6 @@ def row_values(item: ExplorationItem) -> dict[str, object]:
         "experiment_spec": item.experiment_spec,
         "experiment_commands": json.dumps(item.experiment_commands, ensure_ascii=False),
         "estimated_seconds": item.estimated_seconds,
-        "prior_stage_durations": json.dumps(item.prior_stage_durations, ensure_ascii=False),
-        "prior_stage_unit_durations": json.dumps(
-            item.prior_stage_unit_durations, ensure_ascii=False
-        ),
         "experiment_duration_seconds": item.experiment_duration_seconds,
         "experiment_unit_seconds": item.experiment_unit_seconds,
         "required_units": item.required_units,
@@ -330,6 +326,8 @@ def item_from_row(
 ) -> ExplorationItem:
     """Deserialize a SQLite `explorations` row into an `ExplorationItem`."""
     fields = dict(row)
+    for retired_column in RETIRED_EXPLORATION_COLUMNS:
+        fields.pop(retired_column, None)
     for key in JSON_SERIALIZED_COLUMNS:
         if fields.get(key) is not None:
             fields[key] = json.loads(fields[key])
@@ -378,21 +376,6 @@ def require_record_file(path: Path) -> None:
         raise OSError(
             f"Expected a regular file at the assigned path, not a link or directory: {path}"
         )
-
-
-def read_submission[Submission: BaseModel](path: Path, model: type[Submission]) -> Submission:
-    """Validate a JSON deliverable file at `path` against `model`, rejecting symlinks and formatting errors."""
-    try:
-        require_record_file(path)
-        return model.model_validate_json(path.read_bytes())
-    except OSError as error:
-        raise ValueError(f"Cannot read submission at {path}: {error.strerror or error}.") from error
-    except ValidationError as error:
-        problems = "; ".join(
-            f"{'.'.join(map(str, entry['loc'])) or 'file'}: {entry['msg']}"
-            for entry in error.errors(include_input=False, include_url=False)
-        )
-        raise ValueError(f"Invalid submission at {path}: {problems}") from error
 
 
 def allocate_item_workspace(workspace_root: Path, directory_name: str, undo: ExitStack) -> Path:

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Declarative `RSI_STATE_GRAPH` evolution loop with `Zero-Prose Telemetry Header` and zero `settled==0` lock."""
+"""Declarative `RSI_STATE_GRAPH` evolution loop with natural situational briefings and zero `settled==0` lock."""
 
 from __future__ import annotations
 
@@ -23,12 +23,17 @@ from forersi.workflow_runtimes.exploration_pool import (
     EXPLORATION_DB_FILENAME,
     EXPLORATIONS_DIR_NAME,
     ExplorationPool,
+    compute_settled_since_primary_advance,
+    is_zero_hardware_local_retirement,
+    measure_self_retire_escalation,
 )
 from forersi.workflow_runtimes.quota_recovery import effective_quota_auto_resume_enabled
 from forersi.workflow_runtimes.run_state import WorkflowState
 from forersi.workflow_runtimes.session_monitor import (
     SessionSnapshot,
     build_monitored_session_context,
+    count_settled_candidates_behind_external_reference,
+    read_active_explorer_slot_count,
     resolve_monitored_session_target,
 )
 from forersi.workflow_runtimes.state_graph import StateGraph, StepSpec
@@ -56,17 +61,22 @@ from forersi.workflow_runtimes.turn_errors import (
     AgentKickedTurnError,
     AgentQuotaExhaustedError,
 )
-from forersi.workflow_runtimes.working_register import append_working_register_reminder
+from forersi.workflow_runtimes.working_register import (
+    append_working_register_reminder,
+    should_replenish_full_principles,
+)
 from forersi.workflows.principles import resolve_principle_paths
 from forersi.workflows.rsi.change_ledger import compute_directory_overlay_ledger
 
-from .checkpoint import FirstLapHypothesis
+from .checkpoint import MIN_OUTER_WAKE_EVENTS, FirstLapHypothesis
 from .tools import (
     CheckerAgent,
     EvidenceAndDynamicsReview,
     SupervisionTurnDecision,
     SupervisorAgent,
     WorkflowCheckDecision,
+    derive_inner_verification_horizon_seconds,
+    read_inner_full_evaluation_summary,
     supervisor_principle_file_paths,
 )
 
@@ -114,7 +124,7 @@ RSI_STATE_GRAPH: StateGraph[RsiStep] = StateGraph(
         ),
         StepSpec(
             state=RsiStep.DIAGNOSE_INNER,
-            purpose="Inspect Zero-Prose Telemetry Header and primary inner corpus, candidate source, and raw artifacts to observe in 1 step or scope workflow evolution.",
+            purpose="Inspect the natural situational briefing and primary inner corpus, candidate source, and raw artifacts to observe in 1 step or scope workflow evolution.",
             template="supervisor/inspect_and_diagnose.j2",
             exit_tools=frozenset({"submit_evidence_and_dynamics_review"}),
             allowed_next=frozenset({RsiStep.SLEEP_MONITOR_INNER, RsiStep.EVOLVE_OR_OBSERVE}),
@@ -169,6 +179,7 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
     initial_inner_dir = resolve_active_inner_dir(workflow)
     last_reviewed_kicks = read_inner_kick_counts(initial_inner_dir)
     last_stagnation_settled_count = 0
+    last_self_retire_escalation_watermark = 0
     state = (
         RsiStep.BOOTSTRAP_BASELINE
         if workflow.exploration_pool.is_empty()
@@ -225,13 +236,18 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
                 ):
                     return False
                 sleep_inner_dir = resolve_active_inner_dir(workflow)
-                macro_reasons, last_stagnation_settled_count = filter_macro_outer_wake_reasons(
+                (
+                    macro_reasons,
+                    last_stagnation_settled_count,
+                    last_self_retire_escalation_watermark,
+                ) = filter_macro_outer_wake_reasons(
                     raw_reasons,
                     workflow=workflow,
                     inner_dir=sleep_inner_dir,
                     pre_sleep_settled=pre_sleep_settled,
                     last_reviewed_kicks=last_reviewed_kicks,
                     last_stagnation_settled_count=last_stagnation_settled_count,
+                    last_self_retire_escalation_watermark=last_self_retire_escalation_watermark,
                 )
             last_reviewed_kicks = read_inner_kick_counts(resolve_active_inner_dir(workflow))
             wake_reasons = macro_reasons
@@ -266,7 +282,11 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
                 principle_reanchor_paths=[str(p) for p in rsi_principle_paths],
             )
             if inner_dir is not None
-            else "## Zero-Prose Physical Telemetry Header\n- No active inner session bound yet."
+            else (
+                "No active inner task session is bound on disk yet. Once you launch and attach "
+                "one via `attach_inner_session`, its live on-disk metrics, code footprint, and "
+                "node artifacts will appear right here."
+            )
         )
         user_hdr = workflow.render_role_prompt(
             "common/user.j2",
@@ -288,6 +308,13 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
             else {}
         )
         intent_path = operator_intent_file_path(workflow.session_directory)
+        _, inner_full_eval_durations = read_inner_full_evaluation_summary(inner_dir)
+        compacted_now = supervisor.reanchor_due
+        replenish_principles = should_replenish_full_principles(
+            turn_index=workflow.checkpoint.supervisor_review_number + 1,
+            compacted=compacted_now,
+            stage_inflection=bool(first_lap_summary or feedback),
+        )
         common_ctx: dict[str, Any] = {
             "revision": rev.revision_number,
             "task_file": rev.revision_file_path.resolve(),
@@ -300,10 +327,13 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
             ),
             "inner_launch_defaults": build_inner_launch_defaults(workflow),
             "inner_primary_paths": build_inner_primary_paths(inner_dir),
+            "inner_full_eval_durations": inner_full_eval_durations,
             "observing_candidate_id": workflow.checkpoint.observing_candidate_id,
             "first_lap_hypothesis": first_lap_summary,
+            "compaction_reanchor_due": compacted_now,
+            "replenish_full_principles": replenish_principles,
             "principle_reanchor_due": (
-                supervisor.observed_compaction_events > 0
+                compacted_now
                 or workflow.checkpoint.supervisor_review_number >= 1
                 or bool(wake_reasons)
             ),
@@ -356,7 +386,10 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
                         feedback=feedback,
                     ),
                     RSI_STATE_GRAPH.get(RsiStep.BOOTSTRAP_BASELINE).expected_tool_calls(),
-                    retry_prompt="Register `#0` via `create_workflow_candidate` and call `submit_supervision_turn`.",
+                    retry_prompt=(
+                        "Please register `#0` via `create_workflow_candidate` if not yet created, "
+                        "give a brief clear reply, and complete this step via `submit_supervision_turn`."
+                    ),
                 )
                 decision = supervisor.pending_turn_decision
                 assert decision is not None
@@ -383,7 +416,10 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
                         feedback=feedback,
                     ),
                     RSI_STATE_GRAPH.get(RsiStep.DIAGNOSE_INNER).expected_tool_calls(),
-                    retry_prompt="Call `submit_evidence_and_dynamics_review` now.",
+                    retry_prompt=(
+                        "Please write a brief clear reply with your diagnosis if you have not "
+                        "already, then call `submit_evidence_and_dynamics_review`."
+                    ),
                 )
                 review = supervisor.current_review
                 assert review is not None
@@ -404,6 +440,8 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
                     )
                     state = RsiStep.SLEEP_MONITOR_INNER
                     workflow.save_checkpoint()
+                    if workflow.watchdog_sidecar_running:
+                        workflow.request_watchdog_review("outer_supervisor_turn_settled")
                     await workflow.rotate_lead_if_needed(
                         supervisor,
                         allow_active_worktree_relay=True,
@@ -420,10 +458,25 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
 
                 # Stage 2: EVOLVE_OR_OBSERVE
                 supervisor.pending_turn_decision = None
+                compacted_stage2 = supervisor.reanchor_due
+                s2_ctx = {
+                    **common_ctx,
+                    "compaction_reanchor_due": compacted_stage2,
+                    "replenish_full_principles": should_replenish_full_principles(
+                        turn_index=workflow.checkpoint.supervisor_review_number + 1,
+                        compacted=compacted_stage2,
+                        stage_inflection=bool(first_lap_summary or feedback),
+                    ),
+                    "principle_reanchor_due": (
+                        compacted_stage2
+                        or workflow.checkpoint.supervisor_review_number >= 1
+                        or bool(wake_reasons)
+                    ),
+                }
                 s2_body = workflow.render_role_prompt(
                     "supervisor/decide_turn.j2",
                     {
-                        **common_ctx,
+                        **s2_ctx,
                         "review": supervisor.current_review,
                         "step1_review": supervisor.current_review,
                         "review_path": workflow.shared_directory / "latest_rsi_review.md",
@@ -444,14 +497,17 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
                         inner_dir=inner_dir,
                         wake_reasons=wake_reasons,
                         first_lap_summary=first_lap_summary,
-                        principle_reanchor_due=reanchor_due,
+                        principle_reanchor_due=bool(s2_ctx["principle_reanchor_due"]),
                         feedback=feedback,
                     ),
                     ExpectedToolCalls(
                         step="evolve_or_observe",
                         tools=frozenset({"submit_supervision_turn"}),
                     ),
-                    retry_prompt="Call `submit_supervision_turn` now.",
+                    retry_prompt=(
+                        "Please give a brief clear summary reply if needed and complete this step "
+                        "via `submit_supervision_turn`."
+                    ),
                 )
                 decision = supervisor.pending_turn_decision
                 assert decision is not None
@@ -487,10 +543,16 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
             workflow.checkpoint.first_lap_hypothesis = decision.first_lap_hypothesis
         active_hyp = workflow.checkpoint.first_lap_hypothesis
         if active_hyp is not None and decision.action == "observe":
-            workflow.checkpoint.next_check_after_seconds = min(
-                workflow.checkpoint.next_check_after_seconds,
-                active_hyp.verification_horizon_sec,
+            effective_horizon = (
+                active_hyp.verification_horizon_sec
+                if active_hyp.verification_horizon_sec is not None
+                else derive_inner_verification_horizon_seconds(workflow, inner_dir)
             )
+            if effective_horizon is not None:
+                workflow.checkpoint.next_check_after_seconds = min(
+                    workflow.checkpoint.next_check_after_seconds,
+                    effective_horizon,
+                )
         elif decision.action in ("retire_candidate", "promote_candidate", "finish"):
             workflow.checkpoint.first_lap_hypothesis = None
             if decision.observing_candidate_id is None:
@@ -503,6 +565,8 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
             RSI_STATE_GRAPH.validate_transition(state, RsiStep.SLEEP_MONITOR_INNER)
             state = RsiStep.SLEEP_MONITOR_INNER
             workflow.save_checkpoint()
+            if workflow.watchdog_sidecar_running:
+                workflow.request_watchdog_review("outer_supervisor_turn_settled")
             await workflow.rotate_lead_if_needed(
                 supervisor,
                 allow_active_worktree_relay=True,
@@ -530,6 +594,8 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
             RSI_STATE_GRAPH.validate_transition(state, next_s)
             state = next_s
             workflow.save_checkpoint()
+            if workflow.watchdog_sidecar_running:
+                workflow.request_watchdog_review("outer_supervisor_turn_settled")
             await workflow.rotate_lead_if_needed(supervisor)
             continue
 
@@ -537,6 +603,8 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
         RSI_STATE_GRAPH.validate_transition(state, RsiStep.BLIND_CHECK)
         state = RsiStep.BLIND_CHECK
         checker, verdict = await run_blind_rsi_checker(workflow, workspace_id, decision)
+        if workflow.watchdog_sidecar_running:
+            workflow.request_watchdog_review("outer_checker_turn_settled")
         cid = decision.candidate_id
 
         if verdict.approved:
@@ -670,7 +738,7 @@ async def run_blind_rsi_checker(
     inner_header = (
         build_zero_prose_telemetry_header(inner_dir)
         if inner_dir is not None
-        else "## Zero-Prose Physical Telemetry Header\n- No active inner session on disk."
+        else "No active inner task session is present on disk yet."
     )
     output_root = workflow.session_directory.parent.resolve()
     inner_ctx = (
@@ -707,7 +775,11 @@ async def run_blind_rsi_checker(
         await checker.request_submission(
             p1_body,
             checker.pass1_tools,
-            retry_prompt="Call `submit_workflow_code_and_craft_audit` now.",
+            retry_prompt=(
+                "Without repeating file reads or checks you already ran, please summarize your "
+                "Pass-1 findings briefly if you have not already and submit them via "
+                "`submit_workflow_code_and_craft_audit`."
+            ),
         )
 
         p2_body = workflow.render_role_prompt(
@@ -734,7 +806,11 @@ async def run_blind_rsi_checker(
         await checker.request_submission(
             p2_body,
             checker.pass2_tools,
-            retry_prompt="Call `submit_workflow_check` now.",
+            retry_prompt=(
+                "Without repeating file reads or checks you already ran, please summarize your "
+                "Pass-2 findings briefly if you have not already and submit your verdict via "
+                "`submit_workflow_check`."
+            ),
         )
         if checker.pending_pass2 is None:
             raise RuntimeError("RSI Checker did not call `submit_workflow_check`.")
@@ -794,21 +870,27 @@ def build_inner_launch_defaults(workflow: RsiDefaultWorkflow) -> dict[str, objec
 
 
 def build_inner_primary_paths(inner_dir: Path | None) -> dict[str, object] | None:
-    """Resolve primary inner `shared/{target_profile,research_corpus,reference_landmarks}` and source directories."""
+    """Resolve primary inner `shared/{operator_intent,target_profile,research_corpus,reference_landmarks,experiment_runbook}` and source directories."""
     if inner_dir is None:
         return None
     shared_dir = (inner_dir / "shared").resolve()
+    operator_intent = shared_dir / "operator_intent.md"
     target_profile = shared_dir / "target_profile.md"
     research_corpus = shared_dir / "research_corpus.md"
     reference_landmarks = shared_dir / "reference_landmarks.json"
+    experiment_runbook = shared_dir / "experiment_runbook.md"
     return {
         "session_directory": str(inner_dir.resolve()),
+        "operator_intent_path": str(operator_intent),
+        "operator_intent_exists": operator_intent.is_file(),
         "target_profile_path": str(target_profile),
         "target_profile_exists": target_profile.is_file(),
         "research_corpus_path": str(research_corpus),
         "research_corpus_exists": research_corpus.is_file(),
         "reference_landmarks_path": str(reference_landmarks),
         "reference_landmarks_exists": reference_landmarks.is_file(),
+        "experiment_runbook_path": str(experiment_runbook),
+        "experiment_runbook_exists": experiment_runbook.is_file(),
         "workspaces_directory": str((inner_dir / "workspaces").resolve()),
         "explorations_directory": str((inner_dir / EXPLORATIONS_DIR_NAME).resolve()),
     }
@@ -850,7 +932,7 @@ def read_inner_kick_counts(inner_dir: Path | None) -> dict[str, int]:
 
 
 def read_settled_non_baseline_count(inner_dir: Path | None) -> int:
-    """Return the count of settled (`mature`, `retired`, `rejected`) non-`#0` nodes in `inner_dir`."""
+    """Return the count of hardware-settled (`mature`, `retired`, `rejected`) non-`#0` nodes in `inner_dir`."""
     if (
         inner_dir is None
         or not (inner_dir / EXPLORATIONS_DIR_NAME / EXPLORATION_DB_FILENAME).is_file()
@@ -861,7 +943,9 @@ def read_settled_non_baseline_count(inner_dir: Path | None) -> int:
             1
             for item in ExplorationPool(inner_dir, read_only=True).list()
             if item.exploration_id != BASELINE_ID
+            and item.reused_from is None
             and item.status in ("mature", "retired", "rejected")
+            and not is_zero_hardware_local_retirement(item)
         )
     return 0
 
@@ -902,71 +986,8 @@ def has_settled_node_on_active_overlay(
     return False
 
 
-def read_normalized_inner_landmarks(inner_dir: Path) -> list[tuple[str, str, str, float]]:
-    """Return `(condition, metric, label, value)` external landmarks from task state or `shared/reference_landmarks.json`."""
-    normalized: list[tuple[str, str, str, float]] = []
-    raw_landmarks: Sequence[object] = read_reference_landmarks(inner_dir)
-    for raw_lm in raw_landmarks:
-        if isinstance(raw_lm, tuple) and len(raw_lm) == 4:
-            raw_cond, raw_metric, raw_label, raw_val = raw_lm
-        else:
-            raw_cond = getattr(raw_lm, "condition", None)
-            raw_metric = getattr(raw_lm, "metric", None)
-            raw_label = getattr(raw_lm, "label", None)
-            raw_val = getattr(raw_lm, "value", None)
-        if (
-            isinstance(raw_cond, str)
-            and raw_cond.strip()
-            and isinstance(raw_metric, str)
-            and raw_metric.strip()
-            and isinstance(raw_label, str)
-            and raw_label.strip()
-            and isinstance(raw_val, int | float)
-            and not isinstance(raw_val, bool)
-        ):
-            normalized.append(
-                (raw_cond.strip(), raw_metric.strip(), raw_label.strip(), float(raw_val))
-            )
-    if normalized:
-        return normalized
-
-    landmarks_file = inner_dir / "shared" / "reference_landmarks.json"
-    if not landmarks_file.is_file():
-        return normalized
-    with suppress(OSError, UnicodeError, json.JSONDecodeError):
-        payload = json.loads(landmarks_file.read_text(encoding="utf-8"))
-        entries: object = payload.get("landmarks") if isinstance(payload, Mapping) else payload
-        if isinstance(entries, list):
-            for item in entries:
-                if not isinstance(item, Mapping):
-                    continue
-                raw_cond = item.get("condition") or "default"
-                raw_metric = item.get("metric")
-                raw_label = item.get("label") or item.get("name")
-                raw_val = item.get("value")
-                if (
-                    isinstance(raw_cond, str)
-                    and raw_cond.strip()
-                    and isinstance(raw_metric, str)
-                    and raw_metric.strip()
-                    and isinstance(raw_label, str)
-                    and raw_label.strip()
-                    and isinstance(raw_val, int | float)
-                    and not isinstance(raw_val, bool)
-                ):
-                    normalized.append(
-                        (
-                            raw_cond.strip(),
-                            raw_metric.strip(),
-                            raw_label.strip(),
-                            float(raw_val),
-                        )
-                    )
-    return normalized
-
-
 def detect_inner_frontier_or_gap_stagnation(inner_dir: Path | None) -> str | None:
-    """Detect `>= 3` consecutive settled inner nodes failing to advance frontier or narrow external floor/target gap."""
+    """Detect inner hardware-evaluated frontier stagnation, sub-floor micro-tweak plateaus, or local self-retire streaks."""
     if (
         inner_dir is None
         or not (inner_dir / EXPLORATIONS_DIR_NAME / EXPLORATION_DB_FILENAME).is_file()
@@ -975,53 +996,44 @@ def detect_inner_frontier_or_gap_stagnation(inner_dir: Path | None) -> str | Non
     with suppress(OSError, sqlite3.Error, ValueError):
         pool = ExplorationPool(inner_dir, read_only=True)
         items = pool.list()
-        settled = [
+        hardware_settled = [
             item
             for item in items
             if item.exploration_id != BASELINE_ID
+            and item.reused_from is None
             and item.status in ("mature", "retired", "rejected")
+            and not is_zero_hardware_local_retirement(item)
         ]
-        if len(settled) < 3:
-            return None
-        trailing = settled[-3:]
-        if all(item.status != "mature" or not item.adopted_conditions for item in trailing):
-            return f"inner_frontier_stagnation(last_3_settled_unadopted={[it.exploration_id for it in trailing]})"
-
-        landmarks = read_normalized_inner_landmarks(inner_dir)
-        if not landmarks:
-            return None
-        catalog = pool.comparison_catalog()
-        for entry in catalog:
-            if not isinstance(entry, Mapping):
-                continue
-            cond = str(entry.get("condition") or "default")
-            metric = str(entry.get("metric") or "")
-            direction = str(entry.get("direction") or "higher")
-            best_val = entry.get("best_value")
-            best_id = str(entry.get("best_exploration_id") or "")
-            if not isinstance(best_val, int | float) or isinstance(best_val, bool):
-                continue
-            higher_better = direction != "lower"
-            matching = [
-                (lm_label, lm_val)
-                for lm_cond, lm_metric, lm_label, lm_val in landmarks
-                if lm_cond == cond and lm_metric == metric
-            ]
-            if not matching:
-                continue
-            anchor_label, anchor_val = (
-                max(matching, key=lambda pair: pair[1])
-                if higher_better
-                else min(matching, key=lambda pair: pair[1])
-            )
-            still_behind = (
-                float(best_val) < anchor_val if higher_better else float(best_val) > anchor_val
-            )
-            if still_behind and best_id not in {str(it.exploration_id) for it in trailing}:
+        landmarks = read_reference_landmarks(inner_dir)
+        if len(hardware_settled) >= MIN_OUTER_WAKE_EVENTS:
+            trailing = hardware_settled[-MIN_OUTER_WAKE_EVENTS:]
+            if all(item.status != "mature" or not item.adopted_conditions for item in trailing):
                 return (
-                    f"inner_landmark_gap_stagnation({cond}/{metric}:best=#{best_id}="
-                    f"{best_val}_trails_{anchor_label}={anchor_val})"
+                    f"inner_frontier_stagnation(trailing_hardware_settled_unadopted="
+                    f"{[it.exploration_id for it in trailing]})"
                 )
+            stagnant_since_advance = compute_settled_since_primary_advance(
+                items,
+                landmarks=landmarks,
+            )
+            if stagnant_since_advance >= MIN_OUTER_WAKE_EVENTS:
+                return (
+                    f"inner_landmark_gap_stagnation(settled_since_primary_advance="
+                    f"{stagnant_since_advance},recent={[it.exploration_id for it in trailing]})"
+                )
+            ref_lag = count_settled_candidates_behind_external_reference(inner_dir, items)
+            if ref_lag >= MIN_OUTER_WAKE_EVENTS:
+                return f"inner_landmark_gap_stagnation(settled_behind_reference={ref_lag})"
+
+        active_slots = read_active_explorer_slot_count(inner_dir)
+        self_retire_streak = measure_self_retire_escalation(
+            items, active_explorer_slots=active_slots
+        )
+        if self_retire_streak:
+            return (
+                f"inner_local_self_retire_stagnation(streak={self_retire_streak},"
+                f"slots={active_slots})"
+            )
     return None
 
 
@@ -1033,7 +1045,8 @@ def filter_macro_outer_wake_reasons(
     pre_sleep_settled: int,
     last_reviewed_kicks: Mapping[str, int],
     last_stagnation_settled_count: int,
-) -> tuple[list[str], int]:
+    last_self_retire_escalation_watermark: int = 0,
+) -> tuple[list[str], int, int]:
     """Filter raw `SessionMonitor` signals down to macro Workflow-layer wave or structural inflections."""
     macro: list[str] = []
     current_kicks = read_inner_kick_counts(inner_dir)
@@ -1069,15 +1082,33 @@ def filter_macro_outer_wake_reasons(
             continue
         macro.append(reason)
 
-    stagnation_wave_step = max(3, wave_target)
+    stagnation_wave_step = max(MIN_OUTER_WAKE_EVENTS, wave_target)
     next_stagnation_count = last_stagnation_settled_count
-    if current_settled >= last_stagnation_settled_count + stagnation_wave_step and (
-        stagnation := detect_inner_frontier_or_gap_stagnation(inner_dir)
-    ):
+    next_self_retire_watermark = last_self_retire_escalation_watermark
+    stagnation_due = current_settled >= last_stagnation_settled_count + stagnation_wave_step
+    if inner_dir is not None:
+        db_file = inner_dir / EXPLORATIONS_DIR_NAME / EXPLORATION_DB_FILENAME
+        if db_file.is_file():
+            with suppress(OSError, sqlite3.Error, ValueError):
+                inner_items = ExplorationPool(inner_dir, read_only=True).list()
+                inner_slots = max(1, read_active_explorer_slot_count(inner_dir))
+                self_retire_streak = measure_self_retire_escalation(
+                    inner_items,
+                    active_explorer_slots=inner_slots,
+                )
+                if self_retire_streak == 0:
+                    next_self_retire_watermark = 0
+                elif (
+                    next_self_retire_watermark == 0
+                    or self_retire_streak >= next_self_retire_watermark + max(2, inner_slots)
+                ):
+                    next_self_retire_watermark = self_retire_streak
+                    stagnation_due = True
+    if stagnation_due and (stagnation := detect_inner_frontier_or_gap_stagnation(inner_dir)):
         next_stagnation_count = current_settled
         if stagnation not in macro:
             macro.append(stagnation)
-    return macro, next_stagnation_count
+    return macro, next_stagnation_count, next_self_retire_watermark
 
 
 def compute_first_lap_slot_summary(
@@ -1146,9 +1177,7 @@ def resolve_active_inner_dir(workflow: RsiDefaultWorkflow) -> Path | None:
         if target.is_dir():
             return target
     if workflow.reference_sessions:
-        ref_dir = workflow.reference_sessions[0].directory.resolve()
-        workflow.bind_active_inner_session(ref_dir.name)
-        return ref_dir
+        return workflow.reference_sessions[0].directory.resolve()
     return None
 
 
@@ -1256,7 +1285,7 @@ def append_rsi_working_register(
     principle_reanchor_due: bool,
     feedback: str | None,
 ) -> str:
-    """Attach the Workflow-layer Live Working Register `<system-reminder>` to `Supervisor` step prompts."""
+    """Append the Workflow-layer live working register as a plain closing note to `Supervisor` step prompts."""
     active_cand_ws: Path | None = None
     active_cand_touched: list[Path] = []
     cand_id = supervisor.active_candidate_id or workflow.checkpoint.observing_candidate_id

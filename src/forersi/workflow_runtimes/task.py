@@ -199,21 +199,15 @@ class TaskConstraints(BaseModel):
 
 
 class AgentTeam(BaseModel):
-    """Role model/quota allocations, context/compaction policy, Watchdog cadence, and team guidance."""
+    """Role model/quota allocations, auto-compaction trigger policy, Watchdog cadence, and team guidance."""
 
     roles: dict[RequiredText, list[AgentAllocation]]
-    context_window_tokens: Annotated[int, Field(strict=True, ge=100_000)] | None = Field(
+    auto_compact_tokens: Annotated[int, Field(strict=True, ge=100_000)] | None = Field(
         default=None,
         description=(
-            "Target maximum context window in tokens per team member (defaults to 500000 when "
-            "omitted or null, clamped to each model's physical capacity)."
-        ),
-    )
-    auto_compact_percent: Annotated[int, Field(strict=True, ge=10, le=100)] | None = Field(
-        default=None,
-        description=(
-            "Context-usage percentage at which earlier conversation history auto-compacts "
-            "(defaults to 80 when omitted or null)."
+            "Context-usage token threshold at which earlier conversation history begins "
+            "auto-compacting per team member (defaults to 512000 when omitted or null; models "
+            "with smaller physical windows compact near their own physical limit)."
         ),
     )
     watchdog_interval_seconds: PositiveInt | None = Field(
@@ -234,21 +228,12 @@ class AgentTeam(BaseModel):
     team_comments: list[str]
 
     @property
-    def effective_context_window_tokens(self) -> int:
-        """Return `context_window_tokens` or `AgentConfig.CONTEXT_WINDOW_TOKENS` (`500_000`)."""
+    def effective_auto_compact_tokens(self) -> int:
+        """Return `auto_compact_tokens` or `AgentConfig.AUTO_COMPACT_TOKENS` (`512_000`)."""
         return (
-            self.context_window_tokens
-            if self.context_window_tokens is not None
-            else AgentConfig.CONTEXT_WINDOW_TOKENS
-        )
-
-    @property
-    def effective_auto_compact_percent(self) -> int:
-        """Return `auto_compact_percent` or `AgentConfig.AUTO_COMPACT_PERCENT` (`80`)."""
-        return (
-            self.auto_compact_percent
-            if self.auto_compact_percent is not None
-            else AgentConfig.AUTO_COMPACT_PERCENT
+            self.auto_compact_tokens
+            if self.auto_compact_tokens is not None
+            else AgentConfig.AUTO_COMPACT_TOKENS
         )
 
 
@@ -616,7 +601,7 @@ class Task:
         loaded: TaskRevision | None = None
         while (path := self.directory / f"revision_{next_num}.json").is_file():
             try:
-                submission = TaskSubmission.model_validate_json(path.read_text(encoding="utf-8"))
+                submission = load_persisted_task_submission(path)
             except (OSError, ValueError):
                 break
             loaded = TaskRevision(next_num, path, submission)
@@ -909,7 +894,7 @@ class Task:
         """Populate revisions, `recorded_stop`, cumulative usage, and `base_elapsed_seconds` from disk."""
         revision_number = 1
         while (path := self.directory / f"revision_{revision_number}.json").is_file():
-            submission = TaskSubmission.model_validate_json(path.read_text(encoding="utf-8"))
+            submission = load_persisted_task_submission(path)
             self.task_revisions.append(TaskRevision(revision_number, path, submission))
             revision_number += 1
         self.recorded_stop = read_task_stop(self.session_directory)
@@ -1037,6 +1022,33 @@ def find_unpriced_budget_models(
             unpriced.append(model_name)
             seen_slugs.update(slugs)
     return tuple(unpriced)
+
+
+def load_persisted_task_submission(path: Path) -> TaskSubmission:
+    """Load `revision_<N>.json` from disk, migrating pre-`auto_compact_tokens` saved revisions."""
+    raw_text = path.read_text(encoding="utf-8")
+    raw = json.loads(raw_text)
+    if (
+        isinstance(raw, dict)
+        and isinstance(team := raw.get("agent_team"), dict)
+        and ("context_window_tokens" in team or "auto_compact_percent" in team)
+    ):
+        updated_team = dict(team)
+        legacy_window = updated_team.pop("context_window_tokens", None)
+        legacy_pct = updated_team.pop("auto_compact_percent", None)
+        if "auto_compact_tokens" not in updated_team and (
+            isinstance(legacy_window, int) and not isinstance(legacy_window, bool)
+        ):
+            pct = (
+                legacy_pct
+                if isinstance(legacy_pct, int)
+                and not isinstance(legacy_pct, bool)
+                and 10 <= legacy_pct <= 100
+                else 100
+            )
+            updated_team["auto_compact_tokens"] = max(100_000, legacy_window * pct // 100)
+        raw_text = json.dumps({**raw, "agent_team": updated_team})
+    return TaskSubmission.model_validate_json(raw_text)
 
 
 def format_usd_bound(amount: float) -> str:

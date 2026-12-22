@@ -328,6 +328,10 @@ def parse_pricing_entry(entry: Mapping[str, object]) -> ModelPricing | None:
 MODEL_PRICING: tuple[tuple[str, ModelPricing], ...] = (
     # OpenAI
     (
+        "gpt-6.3-astra",
+        ModelPricing(8.0, 40.0, 0.4, 10.0, (PricingTier(272_000, 16.0, 60.0, 0.8, 20.0),)),
+    ),
+    (
         "gpt-6.2-astra",
         ModelPricing(8.0, 40.0, 0.4, 10.0, (PricingTier(272_000, 16.0, 60.0, 0.8, 20.0),)),
     ),

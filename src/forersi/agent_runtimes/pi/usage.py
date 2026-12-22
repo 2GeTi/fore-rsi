@@ -143,18 +143,76 @@ def resolve_pi_transcripts(member_dir: Path) -> tuple[Path, ...]:
     return tuple(p for p in sorted(member_dir.glob("*.jsonl")) if p.is_file())
 
 
+def resolve_pi_model_label(provider: object, model_id: object) -> str | None:
+    """Format `(provider, model_id)` as `<provider>/<model_id>` when present, else `None`."""
+    if not isinstance(model_id, str) or not (clean_model := model_id.strip()):
+        return None
+    if (
+        isinstance(provider, str)
+        and (clean_provider := provider.strip())
+        and "/" not in clean_model
+    ):
+        return f"{clean_provider}/{clean_model}"
+    return clean_model
+
+
+def extract_pi_provider_cost(usage: Mapping[str, object]) -> float | None:
+    """Extract positive provider-reported USD cost from a Pi `usage` object when present."""
+    cost_obj = usage.get("cost")
+    if isinstance(cost_obj, dict) and isinstance(cost_obj.get("total"), int | float):
+        raw_total = float(cost_obj["total"])
+        if raw_total > 0.0 or bool(cost_obj.get("totalFromProvider")):
+            return raw_total
+    return None
+
+
 def apply_pi_record(ledger: IncrementalFileLedger, parsed: dict[str, object]) -> None:
-    """Fold one Pi JSONL entry into `ledger` in O(1)."""
-    if parsed.get("type") == "session" and isinstance(session_id := parsed.get("id"), str):
+    """Fold one Pi JSONL entry into `ledger` in O(1), including `compaction` summarizer calls."""
+    entry_type = parsed.get("type")
+    if entry_type == "session" and isinstance(session_id := parsed.get("id"), str):
         clean_session_id = session_id.strip()
         if clean_session_id:
             ledger.conversation_key = f"pi:{clean_session_id}"
         return
-    if parsed.get("type") == "compaction":
+    if entry_type == "model_change":
+        if model_label := resolve_pi_model_label(parsed.get("provider"), parsed.get("modelId")):
+            ledger.current_model = model_label
+        return
+    if entry_type == "compaction":
         raw_id = parsed.get("id")
-        ledger.prompt_tracker.record_compaction(
-            f"compact:{raw_id}" if isinstance(raw_id, str) and raw_id else None
+        compact_key = (
+            f"compact:{raw_id}"
+            if isinstance(raw_id, str) and raw_id
+            else f"compact-line-{ledger.line_index}"
         )
+        if isinstance(usage := parsed.get("usage"), dict):
+            compact_model = (
+                resolve_pi_model_label(
+                    parsed.get("provider"),
+                    parsed.get("model") or parsed.get("modelId"),
+                )
+                or ledger.current_model
+            )
+            input_tokens = int_field(usage, "input")
+            cache_read = int_field(usage, "cacheRead")
+            cache_write = int_field(usage, "cacheWrite")
+            output_tokens = int_field(usage, "output")
+            raw_cost = extract_pi_provider_cost(usage)
+            if input_tokens + cache_read + cache_write + output_tokens > 0 or (
+                raw_cost is not None and raw_cost > 0.0
+            ):
+                ledger.upsert_call(
+                    compact_key,
+                    compact_model,
+                    input_tokens=input_tokens,
+                    cache_read_tokens=cache_read,
+                    cache_write_tokens=cache_write,
+                    output_tokens=output_tokens,
+                    provider_cost_usd=raw_cost,
+                    prompt_tokens=0,
+                    track_root_model=False,
+                )
+        ledger.prompt_tracker.record_compaction(compact_key)
         return
     msg = parsed.get("message")
     if (
@@ -164,22 +222,8 @@ def apply_pi_record(ledger: IncrementalFileLedger, parsed: dict[str, object]) ->
     ):
         return
     entry_id = str(parsed.get("id") or f"line-{ledger.line_index}")
-    cost_obj = usage.get("cost")
-    raw_cost = (
-        float(cost_obj["total"])
-        if isinstance(cost_obj, dict) and isinstance(cost_obj.get("total"), (int, float))
-        else None
-    )
-    model_id, provider = msg.get("model"), msg.get("provider")
-    model_str = (
-        f"{provider}/{model_id}"
-        if isinstance(provider, str)
-        and provider
-        and isinstance(model_id, str)
-        and model_id
-        and "/" not in model_id
-        else (str(model_id) if isinstance(model_id, str) else None)
-    )
+    raw_cost = extract_pi_provider_cost(usage)
+    model_str = resolve_pi_model_label(msg.get("provider"), msg.get("model")) or ledger.current_model
     input_tokens = int_field(usage, "input")
     cache_read = int_field(usage, "cacheRead")
     cache_write = int_field(usage, "cacheWrite")

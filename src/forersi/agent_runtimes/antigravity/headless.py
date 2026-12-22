@@ -243,8 +243,7 @@ def build_agy_headless_command(
     env = {
         **runtime.agy_environment(
             model=runtime.agent_config.model,
-            context_window_tokens=runtime.agent_config.context_window_tokens,
-            auto_compact_percent=runtime.agent_config.auto_compact_percent,
+            auto_compact_tokens=runtime.agent_config.auto_compact_tokens,
         ),
         **runtime.launch_environment(),
     }

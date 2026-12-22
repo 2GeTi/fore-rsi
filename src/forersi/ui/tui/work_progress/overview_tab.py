@@ -1060,7 +1060,7 @@ def append_overview_branch_rows(
         node_secs = item.node_duration_seconds(effective_elapsed)
         # Single-channel status rule: leading glyph (`✓` mature, `●` active, `○` retired) and
         # session-wide `#pause-bar` already encode primary status & pause state; append text only
-        # when a specific sub-phase (`queued`, `running`, `awaiting review`, `blocked`, or stage N)
+        # when a specific sub-phase (`queued`, `running`, `awaiting review`, or `blocked`)
         # adds genuinely new information.
         phase_qualifier = ""
         if status == "experimenting":
@@ -1072,10 +1072,6 @@ def append_overview_branch_rows(
                 phase_qualifier = app.status_phase_label(status)
         elif status in ("queued_for_experiment", "pending_confirmation", "blocked"):
             phase_qualifier = app.status_phase_label(status)
-        elif status in ("approved", "exploring") and item.prior_stage_durations and not has_body:
-            phase_qualifier = app.tr("Stage {stage} · implementing").format(
-                stage=len(item.prior_stage_durations) + 1
-            )
         if phase_qualifier:
             meta_parts.append(phase_qualifier)
         if node_secs is not None and node_secs > 0:

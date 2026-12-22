@@ -19,6 +19,16 @@ from loguru import logger
 from pydantic import BaseModel
 
 from forersi.agent_runtimes import AgentTool, create_agent_runtime
+from forersi.agent_runtimes.account_profiles import (
+    ISOLATED_PROFILE_HARNESSES,
+    SIGNED_OUT_PROFILE_ID,
+    activate_account_profile,
+    active_account_profile_id,
+    list_account_profiles,
+    models_match_quota_key,
+    record_profile_quota_exhausted,
+    select_healthy_backup_profile,
+)
 from forersi.agent_runtimes.base_runtime import MessageDeliveryMode, PromptStartTimeout
 from forersi.agent_runtimes.tool_mcp import register_agent_tool
 from forersi.config import AgentConfig
@@ -33,16 +43,18 @@ from forersi.workflow_runtimes.step_tools import (
     build_step_retry_prompt,
     build_step_submission_tool,
     coalesce_inbox_messages,
-    format_bounded_inbox_json,
+    format_bounded_inbox_notes,
     list_team_members,
     send_team_message,
     step_model_tool_name,
 )
+from forersi.workflow_runtimes.task_state import normalize_budget_harness_key
 from forersi.workflow_runtimes.turn1_briefing import (
     KickDirective,
     build_agent_compaction_note,
     clear_pending_turn1_briefing,
     consume_pending_turn1_briefing,
+    has_pending_turn1_briefing,
     observe_agent_prompt_tokens,
     rotate_agent_conversation,
     should_rotate_conversation,
@@ -61,7 +73,12 @@ from forersi.workflow_runtimes.turn_errors import (
     archive_and_reset_git_workspace,
     classify_turn_error,
 )
-from forersi.workflow_runtimes.working_register import append_working_register_reminder
+from forersi.workflow_runtimes.working_register import (
+    OPERATOR_INTENT_CONTEXT_HEADING,
+    append_working_register_reminder,
+    format_operator_intent_context_block,
+    read_operator_intent_snapshot,
+)
 
 if TYPE_CHECKING:
     from forersi.workflow_runtimes.base_workflow import BaseWorkflow
@@ -133,15 +150,19 @@ class BaseAgent:
         self.last_observed_prompt_tokens: int = 0
         self.peak_prompt_tokens: int = 0
         self.observed_compaction_events: int = 0
+        self.last_reanchored_compaction_events: int = 0
         self.observed_call_count: int = 0
         self.observed_conversation_key: str = ""
         self.compaction_detected_since_last_step: bool = False
         self.last_dispatched_compaction_reanchor: bool = False
         self.last_dispatched_handoff: bool = False
+        self.delivered_operator_intent_digest: str = ""
+        self.last_dispatched_operator_intent_digest: str = ""
         self.last_unexpected_tool_error: str | None = None
         self.inbox: list[InboxMessage] = workgroup.pop_saved_inbox(
             agent_name,
             role_prefix=self.role_name.lower(),
+            extra_reserved_names=workflow.saved_workgroup_member_names(workgroup.workgroup_name),
         )
         self.last_dispatched_inbox: list[InboxMessage] = []
         self.step_tool_calls: StepToolCalls | None = None
@@ -256,6 +277,15 @@ class BaseAgent:
         """Return active work node IDs including any temporary companion-challenge binding."""
         return self.active_work_node_ids() or self.temporary_bound_node_ids
 
+    @property
+    def reanchor_due(self) -> bool:
+        """Return `True` when a new compaction, reconnect, or pending `Turn1Briefing` requires full principle & `operator_intent.md` re-anchoring."""
+        return (
+            self.observed_compaction_events > self.last_reanchored_compaction_events
+            or self.compaction_detected_since_last_step
+            or has_pending_turn1_briefing(self)
+        )
+
     def compaction_reanchor_paths(self) -> tuple[Path, ...]:
         """Return workflow reference files this role may re-read after compaction or rotation.
 
@@ -271,6 +301,51 @@ class BaseAgent:
     def handoff_state_lines(self) -> tuple[str, ...]:
         """Return optional live role state bullets included in this agent's rotation handoff card."""
         return ()
+
+    def resolve_operator_intent_session_dir(self) -> Path:
+        """Resolve the authoritative session directory owning `shared/operator_intent.md` for this role."""
+        target_fn = getattr(self.base_workflow, "resolve_target_session_dir", None)
+        if callable(target_fn):
+            with suppress(OSError, ValueError, RuntimeError):
+                candidate = target_fn()
+                if isinstance(candidate, Path) and candidate.is_dir():
+                    return candidate.resolve()
+        return self.base_workflow.session_directory.expanduser().resolve()
+
+    def compose_operator_intent_and_reanchor(
+        self,
+        message: str,
+        *,
+        pending_handoff: str | None,
+        reanchor_triggered: bool,
+        intent_context_block: str,
+    ) -> str:
+        """Assemble `message` with key-moment `operator_intent.md` and Turn-1/compaction framing."""
+        composed = message
+        if intent_context_block and OPERATOR_INTENT_CONTEXT_HEADING not in composed:
+            composed = f"{intent_context_block}\n\n{composed}"
+        if pending_handoff:
+            composed = f"{pending_handoff}\n\n{composed}"
+        elif reanchor_triggered:
+            reanchor_note = build_agent_compaction_note(
+                self, max_bytes=self.MAX_REANCHOR_NOTE_BYTES
+            ).strip()
+            if reanchor_note:
+                composed = f"{reanchor_note}\n\n{composed}"
+            if not self.agent_runtime.operator_chat_owned and self.role_name not in (
+                "Coordinator",
+                "Checker",
+                "Watchdog",
+            ):
+                composed = append_working_register_reminder(
+                    composed,
+                    self.base_workflow.session_directory,
+                    active_step=self.active_step_name,
+                    active_member=self.get_full_name(),
+                    compaction_events=self.observed_compaction_events,
+                    compaction_reanchor_due=True,
+                )
+        return composed
 
     def pending_inbox(self) -> list[InboxMessage]:
         """Snapshot unread messages without taking ownership from an active dispatch."""
@@ -537,6 +612,11 @@ class BaseAgent:
         ):
             calls.outcome = "submitted"
             self.model_verified = True
+            if self.last_dispatched_operator_intent_digest:
+                self.delivered_operator_intent_digest = (
+                    self.last_dispatched_operator_intent_digest
+                )
+                self.last_dispatched_operator_intent_digest = ""
             if self.last_dispatched_handoff:
                 clear_pending_turn1_briefing(
                     self.base_workflow.workflow_runtime_directory,
@@ -815,48 +895,86 @@ class BaseAgent:
 
         pending = self.take_inbox() if mode == "queue" else []
         previous_prompt_accepted = self.agent_runtime.last_prompt_accepted
+        previous_reanchored_events = self.last_reanchored_compaction_events
         reanchor_triggered = False
         pending_handoff: str | None = None
+        intent_context_block = ""
         if mode == "queue":
             self.last_dispatched_inbox = pending
             self.agent_runtime.last_prompt_accepted = False
-            pending_handoff = consume_pending_turn1_briefing(self)
+            if (
+                not self.agent_runtime.operator_chat_owned
+                and not self.delivered_operator_intent_digest
+                and not self.model_verified
+                and self.last_observed_prompt_tokens == 0
+                and self.observed_compaction_events == 0
+                and self.observed_call_count == 0
+                and self.agent_runtime.has_saved_conversation()
+            ):
+                self.base_workflow.hydrate_member_prompt_trace(self)
+                if (
+                    self.last_observed_prompt_tokens > 0
+                    or self.observed_compaction_events > 0
+                    or self.observed_call_count > 0
+                ):
+                    _, seeded_digest, _, _ = read_operator_intent_snapshot(
+                        self.resolve_operator_intent_session_dir()
+                    )
+                    if seeded_digest:
+                        self.delivered_operator_intent_digest = seeded_digest
+            pending_handoff = consume_pending_turn1_briefing(
+                self,
+                include_core_principles=False,
+            )
             if not self.agent_runtime.operator_chat_owned:
                 reanchor_triggered = self.consume_compaction_notice()
+                self.last_reanchored_compaction_events = self.observed_compaction_events
+                intent_session_dir = self.resolve_operator_intent_session_dir()
+                _, current_digest, _, _ = read_operator_intent_snapshot(intent_session_dir)
+                is_fresh_turn1 = (
+                    not self.delivered_operator_intent_digest
+                    and not self.model_verified
+                    and self.observed_call_count == 0
+                    and not self.agent_runtime.has_saved_conversation()
+                )
+                revision_changed = bool(
+                    current_digest and current_digest != self.delivered_operator_intent_digest
+                )
+                if current_digest and (
+                    is_fresh_turn1
+                    or pending_handoff is not None
+                    or reanchor_triggered
+                    or revision_changed
+                ):
+                    intent_context_block, _ = format_operator_intent_context_block(
+                        intent_session_dir
+                    )
+                    self.last_dispatched_operator_intent_digest = current_digest
+                else:
+                    self.last_dispatched_operator_intent_digest = ""
+            else:
+                self.last_dispatched_operator_intent_digest = ""
             self.last_dispatched_compaction_reanchor = (
                 reanchor_triggered and pending_handoff is None
             )
             self.last_dispatched_handoff = pending_handoff is not None
         try:
-            composed = message
-            if pending_handoff:
-                composed = f"{pending_handoff}\n\n{composed}"
-            elif reanchor_triggered:
-                reanchor_note = build_agent_compaction_note(
-                    self, max_bytes=self.MAX_REANCHOR_NOTE_BYTES
-                ).strip()
-                if reanchor_note:
-                    composed = f"{reanchor_note}\n\n{composed}"
-                if not self.agent_runtime.operator_chat_owned and self.role_name not in (
-                    "Coordinator",
-                    "Checker",
-                    "Watchdog",
-                ):
-                    composed = append_working_register_reminder(
-                        composed,
-                        self.base_workflow.session_directory,
-                        active_step=self.active_step_name,
-                        active_member=self.get_full_name(),
-                        compaction_events=self.observed_compaction_events,
-                        compaction_reanchor_due=True,
-                    )
+            composed = self.compose_operator_intent_and_reanchor(
+                message,
+                pending_handoff=pending_handoff,
+                reanchor_triggered=reanchor_triggered,
+                intent_context_block=intent_context_block,
+            )
             if pending:
                 now = datetime.now(UTC).astimezone().isoformat(sep=" ", timespec="seconds")
-                inbox_json = format_bounded_inbox_json(
+                inbox_notes = format_bounded_inbox_notes(
                     pending,
                     max_bytes=self.MAX_DRAINED_INBOX_BYTES,
                 )
-                composed = f"Workflow notices:\n{inbox_json}\n\n[Current time: {now}]\n{composed}"
+                composed = (
+                    f"New notes from your teammates and workflow (as of {now}):\n"
+                    f"{inbox_notes}\n\n{composed}"
+                )
             await self.agent_runtime.send_message(
                 composed, mode=mode, sender=self.sender_label(sender)
             )
@@ -866,8 +984,10 @@ class BaseAgent:
             if mode == "queue":
                 self.last_dispatched_inbox = []
                 self.agent_runtime.last_prompt_accepted = previous_prompt_accepted
+                self.last_reanchored_compaction_events = previous_reanchored_events
                 self.last_dispatched_compaction_reanchor = False
                 self.last_dispatched_handoff = False
+                self.last_dispatched_operator_intent_digest = ""
                 if reanchor_triggered and pending_handoff is None:
                     self.compaction_detected_since_last_step = True
             self.inbox = coalesce_inbox_messages(
@@ -954,9 +1074,10 @@ class BaseAgent:
                 emergency_compaction_steered = True
                 with suppress(*TURN_RUNTIME_EXCEPTIONS):
                     await self.agent_runtime.send_message(
-                        "[Host context watermark notice] This turn has accumulated >= 3 context "
-                        "compactions. Stabilize your current edit, run its fast probe, and submit "
-                        "the active step tool cleanly so the host can rotate onto a fresh window.",
+                        "Quick heads-up on context length: this turn has already gone through 3+ "
+                        "context compactions. Please wrap up your current edit, run its fast "
+                        "probe, give a clear summary reply, and submit the active step tool so we "
+                        "can rotate cleanly onto a fresh conversation window.",
                         mode="steer",
                         sender="workflow",
                     )
@@ -975,16 +1096,21 @@ class BaseAgent:
 
         Never acquires `self.foreground_turn_lock`. Preserves the active session/thread ID so the
         suspended `wait_for_settle()` continues seamlessly until the steered turn completes. If the
-        agent is currently idle or already finished its step, buffers `message` in `self.inbox`.
+        agent is currently idle, already finished its step, or settles its turn in a race with
+        preemption, buffers `message` in `self.inbox` and returns `False`.
         """
         cleaned = message.strip()
         if not cleaned:
             raise ValueError("preempt_and_steer requires a non-empty factual message.")
         async with self.preempt_lock:
+            is_retired = (
+                self.state == AgentState.RETIRED and self not in self.agent_scheduler.dormant_agents
+            )
             if (
                 self.base_workflow.shutting_down
                 or self.agent_runtime.closed
-                or self.state in (AgentState.RETIRED, AgentState.FAILED)
+                or self.state == AgentState.FAILED
+                or is_retired
             ):
                 return False
             sender_label = self.sender_label(sender)
@@ -995,7 +1121,7 @@ class BaseAgent:
             ):
                 self.add_to_inbox(cleaned, sender=sender_label)
                 return False
-            notice = f"[Urgent factual update from {sender_label}]\n{cleaned}"
+            notice = f"Urgent update from `{sender_label}` while you are working:\n{cleaned}"
             if not self.agent_runtime.operator_chat_owned and self.role_name not in (
                 "Coordinator",
                 "Checker",
@@ -1009,12 +1135,41 @@ class BaseAgent:
                     compaction_events=self.observed_compaction_events,
                     latest_steers=(cleaned,),
                 )
-            steered = await self.agent_runtime.preempt_and_steer(notice, sender=sender_label)
-            self.base_workflow.record_member_turn_usage(
-                self,
-                node_ids=self.active_usage_node_ids() or self.temporary_bound_node_ids,
+            steered = False
+            steer_error: BaseException | None = None
+            try:
+                steered = await self.agent_runtime.preempt_and_steer(notice, sender=sender_label)
+            except (TimeoutError, *TURN_RUNTIME_EXCEPTIONS) as error:
+                steer_error = error
+            with suppress(OSError, ValueError, sqlite3.Error):
+                self.base_workflow.record_member_turn_usage(
+                    self,
+                    node_ids=self.active_usage_node_ids() or self.temporary_bound_node_ids,
+                )
+            if steered:
+                return True
+            if steer_error is not None:
+                logger.warning(
+                    "Could not preempt and steer {} immediately; queued notice for next turn: {}",
+                    self.get_full_name(),
+                    steer_error,
+                )
+            else:
+                logger.warning(
+                    "Could not preempt and steer {} immediately; queued notice for next turn.",
+                    self.get_full_name(),
+                )
+            can_queue = (
+                not self.base_workflow.shutting_down
+                and self.state != AgentState.FAILED
+                and not self.agent_runtime.closed
+                and (
+                    self.state != AgentState.RETIRED or self in self.agent_scheduler.dormant_agents
+                )
             )
-            return steered
+            if can_queue:
+                self.add_to_inbox(cleaned, sender=sender_label)
+            return False
 
     async def kick_and_respawn(self, directive: KickDirective) -> bool:
         """Kill a poisoned turn out-of-band, archive its transcript, reset dirty files, and arm Turn 1.
@@ -1118,7 +1273,11 @@ class BaseAgent:
             ):
                 raise error
             detail = str(error).strip() or type(error).__name__
-            if SESSION_AUTH_EXPIRED_RE.search(detail) or INVALID_API_KEY_RE.search(detail):
+            if SESSION_AUTH_EXPIRED_RE.search(detail):
+                if await self.try_rotate_expired_auth_profile(detail):
+                    return max(0, attempt - 1), False
+                self.base_workflow.set_harness_auth_required(self.agent_runtime.harness_name, True)
+            elif INVALID_API_KEY_RE.search(detail):
                 self.base_workflow.set_harness_auth_required(self.agent_runtime.harness_name, True)
             typed_error, base_delay = classify_turn_error(
                 label, error, model_verified=self.model_verified
@@ -1181,6 +1340,80 @@ class BaseAgent:
             self.compaction_detected_since_last_step = True
             self.state = AgentState.READY
             return attempt, False
+
+    async def try_rotate_expired_auth_profile(self, detail: str) -> bool:
+        """Fail over onto a healthy saved account profile when an isolated profile's login expires.
+
+        Handles 7-day OAuth grant expirations (such as Pi `google-ai-ultra` reporting
+        `Your Google AI Ultra plan sign-in is no longer valid. Run /login to sign in again.`)
+        without wasting 75 seconds retrying the expired directory when healthy backup profiles
+        exist in the pool. Only records the expired profile in `quota_state.json` when a backup
+        profile takes over; re-authenticating the expired profile clears that marker automatically.
+        """
+        normalized = normalize_budget_harness_key(self.agent_runtime.harness_name)
+        if normalized not in ISOLATED_PROFILE_HARNESSES:
+            return False
+        launched = self.agent_runtime.launched_profile_stamp
+        current_id = (
+            launched[0]
+            if launched is not None and launched[0] and launched[0] != SIGNED_OUT_PROFILE_ID
+            else active_account_profile_id(normalized)
+        )
+        if current_id == SIGNED_OUT_PROFILE_ID:
+            return False
+        runtime_model = self.agent_runtime.model_selection()[0]
+        target_model = runtime_model or self.agent_runtime.agent_config.model
+        now = time.time()
+        live_active = active_account_profile_id(normalized)
+        already_switched = (
+            live_active != current_id
+            and live_active != SIGNED_OUT_PROFILE_ID
+            and any(
+                profile.profile_id == live_active
+                and not any(
+                    models_match_quota_key(target_model, key) for key, _ in profile.exhausted_models
+                )
+                for profile in list_account_profiles(normalized, now=now)
+            )
+        )
+        target_profile_id: str | None = live_active if already_switched else None
+        if target_profile_id is None:
+            backup = select_healthy_backup_profile(
+                normalized,
+                current_profile_id=current_id,
+                model=target_model,
+                now=now,
+            )
+            if backup is None or not activate_account_profile(normalized, backup.profile_id):
+                return False
+            target_profile_id = backup.profile_id
+        record_profile_quota_exhausted(
+            normalized,
+            current_id,
+            model=None,
+            runtime_model=runtime_model,
+            reason=detail,
+            resets_at=None,
+            now=now,
+        )
+        self.agent_runtime.sync_profile_reload_if_needed()
+        try:
+            reconnected = await self.agent_runtime.reconnect(initial_state=AgentState.READY.value)
+        except TURN_RUNTIME_EXCEPTIONS:
+            return False
+        if not reconnected:
+            return False
+        self.base_workflow.set_harness_auth_required(self.agent_runtime.harness_name, False)
+        self.compaction_detected_since_last_step = True
+        self.state = AgentState.READY
+        logger.info(
+            "Rotated {} account from {} to {} after session sign-in expired on {}",
+            normalized,
+            current_id,
+            target_profile_id,
+            self.get_full_name(),
+        )
+        return True
 
     async def try_recover_context_overflow(
         self,
@@ -1489,6 +1722,7 @@ class BaseAgent:
         self.last_observed_prompt_tokens = max(0, latest_prompt_tokens)
         self.peak_prompt_tokens = max(self.last_observed_prompt_tokens, peak_prompt_tokens)
         self.observed_compaction_events = max(0, compaction_events)
+        self.last_reanchored_compaction_events = self.observed_compaction_events
         self.observed_call_count = max(0, call_count)
 
     def consume_compaction_notice(self) -> bool:
@@ -1544,11 +1778,14 @@ class BaseAgent:
         self.last_observed_prompt_tokens = 0
         self.peak_prompt_tokens = 0
         self.observed_compaction_events = 0
+        self.last_reanchored_compaction_events = 0
         self.observed_call_count = 0
         self.observed_conversation_key = ""
         self.compaction_detected_since_last_step = False
         self.last_dispatched_compaction_reanchor = False
         self.last_dispatched_handoff = False
+        self.delivered_operator_intent_digest = ""
+        self.last_dispatched_operator_intent_digest = ""
 
     async def refresh_tools_if_needed(self) -> bool:
         """Reconnect the live CLI in place when MCP tools, runtime config, or account profile changed."""
@@ -1682,12 +1919,19 @@ class BaseAgent:
         if not accepted and self.last_dispatched_compaction_reanchor:
             self.compaction_detected_since_last_step = True
         if turn_settled:
+            if accepted and self.last_dispatched_operator_intent_digest:
+                self.delivered_operator_intent_digest = (
+                    self.last_dispatched_operator_intent_digest
+                )
+            self.last_dispatched_operator_intent_digest = ""
             if accepted and self.last_dispatched_handoff:
                 clear_pending_turn1_briefing(
                     self.base_workflow.workflow_runtime_directory,
                     self.get_full_name(),
                 )
             self.last_dispatched_handoff = False
+        elif not accepted:
+            self.last_dispatched_operator_intent_digest = ""
         self.last_dispatched_compaction_reanchor = False
         pending = self.pending_inbox()
         self.clear_pending_inbox()
@@ -1779,21 +2023,21 @@ class BaseAgent:
                     result = {
                         **result,
                         "context_rotation_notice": (
-                            f"[CONTEXT ROTATION DUE ({rotation_reason})] Your Coordinator "
-                            "conversation has accumulated multiple context compactions. After "
-                            "answering the user's current request, ask in one plain sentence "
-                            "whether to refresh the Coordinator conversation now (preserving all "
-                            "verbatim user prompts, recent visible dialogue, and live ledgers), "
-                            "and call `rotate_coordinator_session` once the user agrees."
+                            f"Heads-up ({rotation_reason}): your Coordinator conversation has "
+                            "gone through multiple context compactions. After answering the "
+                            "user's current request, ask naturally in one plain sentence whether "
+                            "they would like to refresh the Coordinator conversation now "
+                            "(preserving all verbatim user prompts, recent visible dialogue, and "
+                            "live ledgers), and call `rotate_coordinator_session` once they agree."
                         ),
                     }
                 elif self.consume_compaction_notice():
                     result = {
                         **result,
                         "context_reanchor_notice": (
-                            "[CONTEXT RE-ANCHOR DUE] Context compaction occurred. Re-read "
+                            "Your earlier context just compacted, so please re-read "
                             "`shared/operator_intent.md` and `shared/decision_ledger.md` before "
-                            "modifying task charters or steering workers."
+                            "modifying task charters or steering teammates."
                         ),
                     }
             return result

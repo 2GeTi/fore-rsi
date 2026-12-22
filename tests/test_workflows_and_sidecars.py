@@ -155,7 +155,9 @@ def stage_zero_api_claude_workflow_driver(bin_dir: Path, sess_dir: Path) -> Path
         "            assert not tool_err(res), res\n"
         "            return\n\n"
         "        if 'submit_watchdog_audit' in tools:\n"
-        "            assert 'Zero-Prose Physical Telemetry Header' in prompt\n"
+        "            assert 'Here is the live on-disk picture for session' in prompt\n"
+        "            assert 'Authoritative Operator Intent (`shared/operator_intent.md`)' in prompt\n"
+        "            assert 'Preserve fp16 numerical parity across all batch sizes.' in prompt\n"
         "            intent_file = SESS_DIR / 'shared' / 'operator_intent.md'\n"
         "            res = await client.call_tool('submit_watchdog_audit', {\n"
         "                'action': 'observe',\n"
@@ -214,7 +216,9 @@ def stage_zero_api_claude_workflow_driver(bin_dir: Path, sess_dir: Path) -> Path
         "            assert not tool_err(res), res\n"
         "            return\n\n"
         "        if 'submit_publication_check' in tools:\n"
-        "            assert 'Zero-Prose Physical Telemetry Header' in prompt\n"
+        "            assert 'Here is the live on-disk picture for session' in prompt\n"
+        "            assert 'Authoritative Operator Intent (`shared/operator_intent.md`)' in prompt\n"
+        "            assert 'Preserve fp16 numerical parity across all batch sizes.' in prompt\n"
         "            is_cand1 = '### Candidate `#1`:' in prompt\n"
         "            eid = '1' if is_cand1 else '0'\n"
         "            pool = ExplorationPool(SESS_DIR, read_only=True)\n"
@@ -249,6 +253,8 @@ def stage_zero_api_claude_workflow_driver(bin_dir: Path, sess_dir: Path) -> Path
         "            if step == 'study_primary':\n"
         "                rounds = int(ckpt.get('study_rounds', 0))\n"
         "                if rounds == 0:\n"
+        "                    assert 'Authoritative Operator Intent (`shared/operator_intent.md`)' in prompt\n"
+        "                    assert 'Preserve fp16 numerical parity across all batch sizes.' in prompt\n"
         "                    res = await client.call_tool('complete_primary_study', {\n"
         "                        'study_mode': 'cold_start',\n"
         "                        'summary': 'Round 1 findings https://arxiv.org/abs/2502.00001',\n"
@@ -256,6 +262,8 @@ def stage_zero_api_claude_workflow_driver(bin_dir: Path, sess_dir: Path) -> Path
         "                    })\n"
         "                    assert not tool_err(res), res\n"
         "                elif rounds == 1:\n"
+        "                    assert 'Authoritative Operator Intent (`shared/operator_intent.md`)' not in prompt\n"
+        "                    assert 'Preserve fp16 numerical parity across all batch sizes.' not in prompt\n"
         "                    tp = SESS_DIR / 'shared' / 'target_profile.md'\n"
         "                    tp.parent.mkdir(parents=True, exist_ok=True)\n"
         "                    tp.write_text('# Target Profile\\n- HBM roof calibrated.\\n', encoding='utf-8')\n"
@@ -263,6 +271,7 @@ def stage_zero_api_claude_workflow_driver(bin_dir: Path, sess_dir: Path) -> Path
         "                        'study_mode': 'cold_start',\n"
         "                        'orthogonal_parallel_tracks': 1,\n"
         "                        'summary': 'Cold-start ceiling synthesized.',\n"
+        "                        'no_external_benchmarks': True,\n"
         "                        'continue_study': False,\n"
         "                    })\n"
         "                    assert not tool_err(res), res\n"
@@ -295,7 +304,10 @@ def stage_zero_api_claude_workflow_driver(bin_dir: Path, sess_dir: Path) -> Path
         "                return\n"
         "            if step == 'select_direction':\n"
         "                assert 'Live Working Register' in prompt\n"
-        "                assert 'Preserve fp16 numerical parity across all batch sizes.' in prompt\n"
+        "                intent_doc = (SESS_DIR / 'shared' / 'operator_intent.md').resolve()\n"
+        "                assert str(intent_doc) in prompt\n"
+        "                assert 'Preserve fp16 numerical parity across all batch sizes.' not in prompt\n"
+        "                assert 'Preserve fp16 numerical parity across all batch sizes.' in intent_doc.read_text(encoding='utf-8')\n"
         "                bad_res = await client.call_tool('submit_exploration_item', {\n"
         "                    'name': 'InvalidParent',\n"
         "                    'description': 'Must reject unknown parent anchor.',\n"
@@ -494,9 +506,12 @@ async def test_task_default_full_lifecycle_with_attached_checker_and_watchdog(
                 "last_checkin_metrics": {"elapsed_seconds": 1, "nodes_total": 0},
             },
         )
-        assert "[CHECK-IN RECONCILIATION]" in telemetry_hdr
-        assert "[WORKSPACE CODE FOOTPRINT]" in telemetry_hdr
-        assert "study_rounds=3 | cached_fulltext_papers=2 | cached_repos=1" in telemetry_hdr
+        assert "What changed since our last check-in" in telemetry_hdr
+        assert "Codebase footprint on lead checkout" in telemetry_hdr
+        assert (
+            "3 study round(s) completed, 2 unpacked full-text paper(s) in `cache/literature/`, "
+            "1 cloned external repo(s)"
+        ) in telemetry_hdr
 
         # 4. Verify parsimonious frontier ranking (`45L` outranks `420L` within `<= 1e-4` equivalence).
         ws_bloated = sess_dir / "workspaces" / "2-bloated-tie"
@@ -886,27 +901,28 @@ async def test_custom_workflow_overlay_hot_switch_rollback_and_rsi_first_lap(
         write_private_text(good_overlay / "README.md", "# Evolved Overlay\n")
         write_private_text(
             good_overlay / "workflow.py",
+            "from forersi import TaskDefaultWorkflow, WorkflowValidationError\n"
             "from forersi.workflow_runtimes.exploration_pool import ExplorationSubmission\n"
-            "from forersi.workflows.task.default.workflow import TaskDefaultWorkflow\n"
             "__all__ = ['EvolvedTaskDefaultWorkflow']\n"
             "class EvolvedTaskDefaultWorkflow(TaskDefaultWorkflow):\n"
             "    workflow_name = 'task-default'\n"
             "    def validate_direction_submission(self, submission: ExplorationSubmission, record_markdown: str) -> None:\n"
             "        super().validate_direction_submission(submission, record_markdown)\n"
             "        if len(record_markdown.strip()) < 16:\n"
-            "            raise ValueError('Provide a concise causal hypothesis in record.md.')\n",
+            "            raise WorkflowValidationError('Provide a concise causal hypothesis in record.md.')\n",
         )
         broken_overlay = isolated_forersi_sandbox.root / "broken_overlay"
         broken_overlay.mkdir(mode=0o700, parents=True, exist_ok=True)
         write_private_text(broken_overlay / "README.md", "# Broken Overlay\n")
         write_private_text(
             broken_overlay / "workflow.py",
-            "from forersi.workflows.task.default.workflow import TaskDefaultWorkflow\n"
+            "import json\n"
+            "from forersi import TaskDefaultWorkflow\n"
             "__all__ = ['BrokenOverlayWorkflow']\n"
             "class BrokenOverlayWorkflow(TaskDefaultWorkflow):\n"
             "    workflow_name = 'task-default'\n"
             "    def validate_direction_submission(self, submission, record_markdown):\n"
-            "        raise RuntimeError('simulated overlay hook crash')\n",
+            "        json.loads('{accidental_json_decode_error')\n",
         )
 
         rsi_dir = isolated_forersi_sandbox.output_dir / "rsi-evolve"
@@ -1077,8 +1093,8 @@ async def test_custom_workflow_overlay_hot_switch_rollback_and_rsi_first_lap(
             first_lap_hdr = build_zero_prose_telemetry_header(
                 sess_dir, first_lap_summary=lap_summary
             )
-            assert "[FIRST-LAP HYPOTHESIS]" in first_lap_hdr
-            assert "slots_on_active_workflow=1" in first_lap_hdr
+            assert "Active workflow-switch first-lap hypothesis" in first_lap_hdr
+            assert "1 slot(s) currently run the new workflow" in first_lap_hdr
         finally:
             await wf.close_workflow()
             await rsi_wf.close_workflow()

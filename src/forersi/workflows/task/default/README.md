@@ -31,11 +31,11 @@ To adapt the exploration loop for a specific domain without rebuilding worker po
 
 - Inputs: A `--task` file or Coordinator chat goal defining evaluation commands, fixed constraints, stop conditions, budgets, and team role counts, plus optional read-only `--reference` sessions for adopting a verified frontier node as `#0`, branching child explorations from prior snapshots, or importing `shared/` and `knowledge_base/` files.
 - Workspaces and exploration store: Isolated candidate Git checkouts under `workspaces/<id>-<slug>/`, per-node records and `artifacts/` under `explorations/<id>-<slug>/`, `explorations/lineage.sqlite3`, and `explorations/frontier_brief.md`.
-- Shared team artifacts: `shared/operator_intent.md`, `shared/target_profile.md`, `shared/research_corpus.md`, `shared/reference_landmarks.json`, and `shared/experiment_runbook.md`, plus reusable `shared/` capability probes parameterized by workspace.
-- Deliverables and reports: Promoted `knowledge_base/` articles co-verified with `mature` breakthroughs, `report.md`, and SVG/PNG progress charts in `report_assets/`.
+- Shared team artifacts: `shared/operator_intent.md`, `shared/target_profile.md`, `shared/research_corpus.md`, `shared/reference_landmarks.json`, `shared/experiment_runbook.md`, optional `shared/on_mature_promoted.py` post-promotion deliverable hook, and reusable `shared/` capability probes parameterized by workspace.
+- Deliverables and reports: Promoted `knowledge_base/` articles co-verified with `mature` breakthroughs, post-check global deliverables published by `on_mature_promoted`, `report.md`, and SVG/PNG progress charts in `report_assets/`.
 
 ## Operating boundaries
 
 - Read-only immutability: Baseline `#0`, published `mature` checkouts, imported `--reference` sessions, and `shared_cache` assets stay unmodified in place; follow-up edits branch a new child node via `parent_exploration_ids`.
-- Evaluation parity and cleanup: Candidate outputs write to `$ARTIFACTS_DIR` instead of Git checkouts, and `status="valid"` measurements require full workload parity against `#0` with verified process and device cleanup (`resources_released: true`).
+- Evaluation parity and cleanup: Candidate outputs write to `$ARTIFACTS_DIR` instead of Git checkouts or global deliverables before blind review (`shared/on_mature_promoted.py` runs only after `Checker` commits `status="mature"`), and `status="valid"` measurements require full workload parity against `#0` with verified local and remote process cleanup (`track_experiment(..., cleanup_command=...)` and `release_interrupted_lease`).
 - Live hot-switch support: When managed by `rsi-default` or updated via `<session>/runtime/.workflow-switch`, `TaskDefaultWorkflow` swaps delegated hooks, `prompts/`, `knowledge_base/`, and quotas live with under-1 ms fault rollback while pinning in-flight nodes to their starting workflow.

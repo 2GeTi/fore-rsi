@@ -928,6 +928,39 @@ class ExplorationPool:
             return claimed
         return 0.0
 
+    def set_experiment_blocker(
+        self,
+        reason: str | None,
+        blocked_items: Collection[str] = (),
+    ) -> None:
+        """Publish or clear a team-wide exploration/experiment blocker in `session_progress`."""
+        if self.read_only:
+            return
+        normalized_reason = reason.strip() if reason and reason.strip() else None
+        if normalized_reason is None and not self.database_path.is_file():
+            return
+        if not self.database_path.exists():
+            self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+            self.initialize_schema()
+        normalized_blocked = (
+            tuple(sorted({eid.strip() for eid in blocked_items if eid and eid.strip()}))
+            if normalized_reason is not None
+            else ()
+        )
+        expected = (normalized_reason, normalized_blocked)
+        if self.progress_field_unchanged("experiment_blocker", expected):
+            return
+        with self.write_transaction(
+            notify=False,
+            invalidate_items=False,
+            progress_field="experiment_blocker",
+            progress_value=expected,
+        ) as (database, _undo):
+            database.execute(
+                "UPDATE session_progress SET experiment_blocker = ?, blocked_experiments = ? WHERE id = 1",
+                (normalized_reason, json.dumps(list(normalized_blocked))),
+            )
+
     @staticmethod
     def backdated_started_at(
         item: ExplorationItem,

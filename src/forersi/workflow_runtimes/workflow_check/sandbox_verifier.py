@@ -22,6 +22,7 @@ from forersi.workflow_runtimes.agent_scheduler import infer_model_family
 from forersi.workflow_runtimes.base_agent import BaseAgent
 from forersi.workflow_runtimes.base_workflow import BaseWorkflow, ReferenceSession
 from forersi.workflow_runtimes.hygiene import check_workflow_hygiene
+from forersi.workflow_runtimes.state_graph import discover_workflow_state_graphs
 from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 
 from .cross_sections import (
@@ -30,7 +31,6 @@ from .cross_sections import (
     render_neutral_cross_sections,
 )
 from .graph_contracts import (
-    discover_workflow_state_graphs,
     match_role_for_graph,
     summarize_companion_turn_gates,
     summarize_state_graph,

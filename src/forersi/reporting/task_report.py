@@ -64,6 +64,7 @@ from . import (
     format_improvement_percent,
     group_measurements,
     improvement_percent,
+    match_active_landmarks_for_key,
     parse_catalog_entries,
     resolve_catalog_leader_ids,
 )
@@ -404,12 +405,12 @@ def render_comparisons(
     total_explorations: int = 0,
     usage: SessionUsageSummary | None = None,
     baseline_name: str = "",
-    reference_landmarks: Sequence[ReferenceLandmark | tuple[str, str, str, float]] = (),
+    reference_landmarks: Sequence[ReferenceLandmark] = (),
     cache_directory: Path | None = None,
 ) -> list[dict[str, object]]:
     """Generate milestone and search PNG/SVG charts and template context dicts into `staging`.
 
-    Called by `write_task_report` for sorted `ComparisonKey` groups, fanning out APNG/SVG
+    Called by `write_task_report` for sorted `ComparisonKey` groups, fanning out PNG/SVG
     encoding across a bounded worker pool when multiple metric series exist.
     """
     stems_by_key = comparison_asset_stems(list(groups))
@@ -443,13 +444,8 @@ def render_comparisons(
         baseline_source = baseline.source.exploration_id if baseline is not None else None
         baseline_value = baseline.value if baseline is not None else None
         matched_refs = tuple(
-            (lm.label, lm.value) if isinstance(lm, ReferenceLandmark) else (lm[2], lm[3])
-            for lm in reference_landmarks
-            if (
-                (lm.condition == condition and lm.metric == metric)
-                if isinstance(lm, ReferenceLandmark)
-                else (lm[0] == condition and lm[1] == metric)
-            )
+            (lm.label, lm.value)
+            for lm in match_active_landmarks_for_key(key, reference_landmarks)
         )
         chart_meta = replace(
             base_meta,
@@ -957,15 +953,10 @@ def experiment_outcome(item: ExplorationItem, *, is_zh: bool = False, paused: bo
         if paused:
             return "排队待测（已暂停）" if is_zh else "Queued (paused)"
         return "排队待测" if is_zh else "Queued"
-    if item.prior_stage_durations:
-        count = len(item.prior_stage_durations)
-        durations = [format_seconds(s) for s in item.prior_stage_durations if s > 0]
-        if is_zh:
-            if durations:
-                return f"已完成 {count} 轮阶段实验（{' → '.join(durations)}）"
-            return f"已完成 {count} 个阶段"
-        suffix = f" ({' -> '.join(durations)})" if durations else ""
-        return f"Completed {count} stage(s){suffix}"
+    if any(stage.measurements for stage in item.prior_stage_evaluations):
+        return "见下方测量表" if is_zh else "See measurements"
+    if item.prior_stage_evaluations:
+        return "见探索记录" if is_zh else "See exploration record"
     if item.status in {"rejected", "retired", "mature"}:
         return "未测量" if is_zh else "Not measured"
     return "待测量" if is_zh else "Not measured"

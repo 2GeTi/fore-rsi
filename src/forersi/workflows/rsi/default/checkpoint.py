@@ -10,7 +10,7 @@ and `resource_status.py`).
 
 from __future__ import annotations
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from forersi.workflow_runtimes.lead_checker_workflow import (
     CHECKERS_WORKGROUP_NAME,
@@ -21,12 +21,16 @@ from forersi.workflow_runtimes.lead_checker_workflow import (
 __all__ = [
     "CHECKERS_WORKGROUP_NAME",
     "CHECKPOINT_FILENAME",
+    "DEFAULT_OUTER_WAKE_EVENTS",
+    "MIN_OUTER_WAKE_EVENTS",
     "SUPERVISORS_WORKGROUP_NAME",
     "FirstLapHypothesis",
     "RsiCheckpoint",
 ]
 
 SUPERVISORS_WORKGROUP_NAME = "supervisors"
+MIN_OUTER_WAKE_EVENTS = 3
+DEFAULT_OUTER_WAKE_EVENTS = 4
 
 
 class FirstLapHypothesis(BaseModel):
@@ -38,7 +42,14 @@ class FirstLapHypothesis(BaseModel):
     target_mechanism: str = ""
     expected_observable_delta: str = ""
     falsification_signal: str = ""
-    verification_horizon_sec: int = Field(default=480, ge=30)
+    verification_horizon_sec: int | None = Field(
+        default=None,
+        ge=1,
+        description=(
+            "Re-check horizon in seconds chosen from measured inner full-evaluation durations "
+            "(when omitted, derived from observed inner full-evaluation or active-lease durations)."
+        ),
+    )
     switched_at_elapsed: float | None = None
 
 
@@ -57,6 +68,12 @@ class RsiCheckpoint(LeadCheckerCheckpoint):
     observing_candidate_id: str | None = None
     current_stage: str = "diagnose_inner"
     next_check_after_seconds: int = 1800
-    wake_after_inner_events: int = 4
+    wake_after_inner_events: int = DEFAULT_OUTER_WAKE_EVENTS
     first_lap_hypothesis: FirstLapHypothesis | None = None
     upstream_host_gaps: list[dict[str, str]] = Field(default_factory=list)
+
+    @field_validator("wake_after_inner_events", mode="after")
+    @classmethod
+    def enforce_outer_wake_events_floor(cls, value: int) -> int:
+        """Upgrade legacy saved `wake_after_inner_events < 3` values cleanly on resume."""
+        return max(MIN_OUTER_WAKE_EVENTS, int(value))

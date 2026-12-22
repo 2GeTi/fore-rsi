@@ -921,6 +921,27 @@ class LeadCheckerPoolWorkflow[
             review_path=review_path,
         )
 
+    async def relay_operator_intent_update(
+        self,
+        notice: str,
+        *,
+        sender: str = "coordinator",
+    ) -> list[str]:
+        """Relay an `operator_intent.md` update to the lead role and any running `Checker`."""
+        relayed: list[str] = []
+        await self.wake_lead_member("operator_steering", notice, steer=True)
+        lead_group = self.workgroups.workgroups_by_name.get(self.lead_workgroup_name)
+        if lead_group is not None:
+            for lead in lead_group.members_of_role(self.lead_role_cls):
+                relayed.append(lead.get_full_name())
+        checker_group = self.workgroups.workgroups_by_name.get(self.checker_workgroup_name)
+        if checker_group is not None:
+            for checker in checker_group.members_of_role(self.checker_role_cls):
+                if checker.state == AgentState.RUNNING:
+                    await checker.preempt_and_steer(notice, sender=sender)
+                    relayed.append(checker.get_full_name())
+        return relayed
+
     async def deliver_lead_steering(
         self,
         note: str,
@@ -940,7 +961,7 @@ class LeadCheckerPoolWorkflow[
             expanded_checks=expanded_checks,
         )
         self.save_checkpoint()
-        message_parts = [f"[Operator steering] {cleaned}"]
+        message_parts = [f"The user sent a new steering note: {cleaned}"]
         if interpreted_intent and interpreted_intent.strip():
             message_parts.append(f"Interpreted intent: {interpreted_intent.strip()}")
         if expanded_checks:
@@ -957,8 +978,8 @@ class LeadCheckerPoolWorkflow[
         """Apply updated role quotas and queue a `task_revision_updated` wakeup for `lead_role_cls`."""
         await self.apply_saved_task_quotas(revision)
         message = (
-            f"[Task revision {revision.revision_number} updated] "
-            f"Read `{revision.revision_file_path.resolve()}` for the updated requirements and budgets."
+            f"Task revision {revision.revision_number} was just updated. "
+            f"Please read `{revision.revision_file_path.resolve()}` for the updated requirements and budgets."
         )
         await self.wake_lead_member("task_revision_updated", message, steer=False)
 

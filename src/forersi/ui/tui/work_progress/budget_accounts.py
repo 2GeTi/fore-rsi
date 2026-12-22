@@ -398,14 +398,19 @@ async def run_login_flow(
     is_zh: bool,
     term_session: str | None,
     pane_key: str | None,
+    provider: str | None = None,
+    label: str | None = None,
 ) -> int:
     """Execute staged or single-instance interactive sign-in and return focus to `Work progress`."""
     harness_name = normalize_budget_harness_key(harness_key)
     badge = display_harness_badge(harness_name)
+    clean_provider = (provider or "").strip() or None
+    clean_label = (label or "").strip() or None
+    target_suffix = f" · {clean_label}" if clean_label else ""
     banner = (
-        f"── 账号登录 / 添加 ({badge}) ──\n按 Ctrl+C 可随时取消并自动返回工作进展。\n"
+        f"── 账号登录 / 添加 ({badge}{target_suffix}) ──\n按 Ctrl+C 可随时取消。\n"
         if is_zh
-        else f"── Account Sign-In ({badge}) ──\nPress Ctrl+C anytime to cancel and return automatically to Work progress.\n"
+        else f"── Account Sign-In ({badge}{target_suffix}) ──\nPress Ctrl+C anytime to cancel.\n"
     )
     print(banner, flush=True)
     cancelled = False
@@ -413,29 +418,48 @@ async def run_login_flow(
     try:
         runtime_class = get_agent_runtime_class(harness_name)
         executable = await runtime_class.ensure_installed()
+
+        async def sign_in_with_env(env: dict[str, str]) -> bool:
+            if harness_name == "pi" and clean_provider is not None:
+                from forersi.agent_runtimes.pi.runtime import PiAgentRuntime
+
+                return await PiAgentRuntime.interactive_sign_in(
+                    executable,
+                    environment=env,
+                    provider=clean_provider,
+                    direct_provider_login=True,
+                )
+            return await runtime_class.interactive_sign_in(executable, environment=env)
+
         succeeded = await run_isolated_or_default_sign_in(
             harness_name,
-            lambda env: runtime_class.interactive_sign_in(executable, environment=env),
+            sign_in_with_env,
             force_staged=(mode == "add"),
+            custom_label=clean_label,
         )
         return_code = 0 if succeeded else 1
     except (KeyboardInterrupt, SystemExit):
         cancelled = True
         return_code = 130
     finally:
-        if not cancelled and (not term_session or return_code != 0):
-            prompt_en = (
-                f"\n! Sign-in exited ({return_code}). Press Enter…"
-                if return_code
-                else "\n✓ Sign-in finished. Press Enter…"
-            )
-            prompt_zh = (
-                f"\n! 登录未完成 (退出码 {return_code})，按回车返回…"
-                if return_code
-                else "\n✓ 已完成登录，按回车返回…"
-            )
-            with suppress(EOFError, KeyboardInterrupt):
-                input(prompt_zh if is_zh else prompt_en)
+        if not cancelled:
+            if term_session and return_code != 0:
+                prompt_en = f"\n! Sign-in exited ({return_code}). Press Enter…"
+                prompt_zh = f"\n! 登录未完成 (退出码 {return_code})，按回车返回…"
+                with suppress(EOFError, KeyboardInterrupt):
+                    input(prompt_zh if is_zh else prompt_en)
+            elif not term_session:
+                status_en = (
+                    f"\n! Sign-in exited ({return_code})."
+                    if return_code
+                    else "\n✓ Sign-in finished."
+                )
+                status_zh = (
+                    f"\n! 登录未完成 (退出码 {return_code})。"
+                    if return_code
+                    else "\n✓ 已完成登录。"
+                )
+                print(status_zh if is_zh else status_en, flush=True)
         if term_session:
             with suppress(OSError, subprocess.SubprocessError, ValueError, KeyError):
                 panes = await list_terminal_panes(term_session) or ()
@@ -492,6 +516,8 @@ def main() -> int:
     parser.add_argument("--zh", action="store_true")
     parser.add_argument("--term-session", default=None)
     parser.add_argument("--pane-key", default=None)
+    parser.add_argument("--provider", default=None)
+    parser.add_argument("--label", default=None)
     args = parser.parse_args()
     try:
         return asyncio.run(
@@ -501,6 +527,8 @@ def main() -> int:
                 is_zh=bool(args.zh),
                 term_session=args.term_session,
                 pane_key=args.pane_key,
+                provider=args.provider,
+                label=args.label,
             )
         )
     except KeyboardInterrupt:

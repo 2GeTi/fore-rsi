@@ -19,7 +19,7 @@ Prompt rendering uses Jinja2 `StrictUndefined` with a `PrefixLoader` exposing se
 
 For zero-downtime live hot-switching (`runtime/.workflow-switch` -> `TaskDefaultWorkflow.activate_workflow_directory`), `compile_workflow_overlay` validates the candidate package and the host `TaskDefaultWorkflow` delegates a defined set of policy and validation hooks to the mounted `WorkflowOverlay` delegate while keeping active `Workgroups`, SQLite stores, and in-flight node snapshots intact:
 - Configuration, team sizing, and handoffs: `workflow_name`, `prompts_dirs`, `knowledge_base_dirs`, `explorer_quota_cap`, `extra_prompt_context`, `effective_team_roles`, `effective_watchdog_interval_seconds`, `extra_role_tools`, `compaction_reanchor_paths`, and `handoff_sections`.
-- Boundary validators: `validate_direction_submission`, `validate_exploration_submission`, `validate_experiment_report`, and `validate_conclusion_submission`.
+- Boundary validators: `validate_direction_submission`, `validate_exploration_submission`, `validate_experiment_report`, and `validate_conclusion_submission` (raise `WorkflowValidationError` from `forersi` for intentional submission rejections so accidental `ValueError` or `json.JSONDecodeError` crashes still trigger automatic rollback).
 
 If any delegated hook or template raises an unhandled exception during live execution, `TaskDefaultWorkflow` rolls back to the previous healthy workflow snapshot in under `1ms` and records the fault in `runtime/active_workflow.json`. Changes outside those delegated hooks (such as adding new `agent_roles` or overriding `run_workflow`) require a structural reload (`forersi stop` + `forersi resume --detach --workflow <dir>`) or a fresh session.
 

@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 import subprocess
 from contextlib import suppress
 from pathlib import Path
@@ -24,7 +25,10 @@ from forersi.utils.text import contains_cjk
 from forersi.workflow_runtimes.base_agent import BaseAgent, ExpectedToolCalls
 from forersi.workflow_runtimes.experiment_report import ExperimentMetricResult, MetricTarget
 from forersi.workflow_runtimes.exploration_pool import (
+    EXPLORATION_DB_FILENAME,
+    EXPLORATIONS_DIR_NAME,
     ExplorationItem,
+    ExplorationPool,
     ExplorationSubmission,
     validate_and_select_parent_anchors,
 )
@@ -40,6 +44,7 @@ from forersi.workflow_runtimes.loader import (
     load_workflow_class_from_directory,
 )
 from forersi.workflow_runtimes.session_monitor import (
+    derive_session_checkin_horizon_seconds,
     filter_non_report_primary_paths,
     resolve_monitored_session_target,
 )
@@ -50,7 +55,10 @@ from forersi.workflow_runtimes.task_pool_workflow import (
     resume_pool_workflow,
     stop_pool_workflow,
 )
-from forersi.workflow_runtimes.telemetry_header import collect_session_telemetry_metrics
+from forersi.workflow_runtimes.telemetry_header import (
+    collect_session_telemetry_metrics,
+    summarize_full_evaluation_durations,
+)
 from forersi.workflow_runtimes.types import RequiredText
 from forersi.workflow_runtimes.workflow_check import verify_workflow_contracts
 from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
@@ -59,7 +67,7 @@ from forersi.workflows.principles import PRINCIPLES_DIR, resolve_principle_paths
 from forersi.workflows.sidecar.watchdog.watchdog_loop import WATCHDOG_CAUSAL_RESET_FILENAME
 from forersi.workflows.task.default.workflow import find_hot_switch_incompatible_overrides
 
-from .checkpoint import FirstLapHypothesis
+from .checkpoint import DEFAULT_OUTER_WAKE_EVENTS, MIN_OUTER_WAKE_EVENTS, FirstLapHypothesis
 
 if TYPE_CHECKING:
     from .workflow import RsiDefaultWorkflow
@@ -86,6 +94,8 @@ __all__ = [
     "WorkflowCheckDecision",
     "WorkflowCodeAndCraftAudit",
     "WorkflowDeploymentMode",
+    "derive_inner_verification_horizon_seconds",
+    "read_inner_full_evaluation_summary",
     "scaffold_overlay_workflow_directory",
     "stop_accidental_recursive_session",
     "supervisor_principle_file_paths",
@@ -151,7 +161,10 @@ class EvidenceAndDynamicsReview(BaseModel):
     target_bottleneck_summary: str | None = None
     superseded_rules_or_shims_to_delete: list[str] = Field(default_factory=list)
     next_check_after_seconds: int = Field(default=1800, ge=10)
-    wake_after_inner_events: int = Field(default=3, ge=1)
+    wake_after_inner_events: int = Field(
+        default=DEFAULT_OUTER_WAKE_EVENTS,
+        ge=MIN_OUTER_WAKE_EVENTS,
+    )
 
 
 class SupervisionTurnDecision(BaseModel):
@@ -167,7 +180,10 @@ class SupervisionTurnDecision(BaseModel):
     verification_commands: list[str] = Field(default_factory=list)
     inspected_candidate_modules: list[str] = Field(default_factory=list)
     next_check_after_seconds: int = Field(default=1800, ge=10)
-    wake_after_inner_events: int = Field(default=3, ge=1)
+    wake_after_inner_events: int = Field(
+        default=DEFAULT_OUTER_WAKE_EVENTS,
+        ge=MIN_OUTER_WAKE_EVENTS,
+    )
     first_lap_hypothesis: FirstLapHypothesis | None = None
     active_inner_session: str | None = None
     observing_candidate_id: str | None = None
@@ -254,12 +270,14 @@ class CoordinatorAgent(BaseCoordinatorAgent):
         workflow: RsiDefaultWorkflow,
     ) -> dict[str, int]:
         """Submit or revise the outer Workflow-layer evolution task (`constraints.cost_budget`/`token_budget`/`time_budget` govern the combined outer + managed inner total)."""
-        return await submit_lead_checker_task(
+        result = await submit_lead_checker_task(
             task_submission,
             submission_file,
             workflow=workflow,
             role_guidance="Allocate `Supervisor` and cross-family `Checker` quotas >= 1.",
         )
+        workflow.sync_outer_operator_intent_to_inner()
+        return result
 
     async def steer_supervisor(
         self,
@@ -604,7 +622,7 @@ class SupervisorAgent(BaseAgent):
         target_mechanism: str = "",
         expected_observable_delta: str = "",
         falsification_signal: str = "",
-        verification_horizon_sec: int = 480,
+        verification_horizon_sec: int | None = None,
     ) -> dict[str, object]:
         """Verify candidate workflow hygiene/loadability, write `.workflow-switch`, and record a `FirstLapHypothesis`."""
         cid = candidate_id.strip().lstrip("#")
@@ -635,9 +653,17 @@ class SupervisorAgent(BaseAgent):
         self.workflow.record_candidate_inner_session(cid, inner_ref, register_managed=True)
         self.workflow.checkpoint.observing_candidate_id = cid
 
-        bounded_horizon = max(30, int(verification_horizon_sec))
         raw_elapsed = collect_session_telemetry_metrics(inner_dir).get("elapsed_seconds")
         elapsed_at_switch = float(raw_elapsed) if isinstance(raw_elapsed, (int, float)) else 0.0
+        resolved_horizon = (
+            max(1, int(verification_horizon_sec))
+            if verification_horizon_sec is not None
+            else derive_inner_verification_horizon_seconds(
+                self.workflow,
+                inner_dir,
+                fallback_elapsed_seconds=elapsed_at_switch,
+            )
+        )
         hyp = FirstLapHypothesis(
             switched_workflow_dir=str(cand_dir),
             target_mechanism=target_mechanism.strip() or item.name,
@@ -645,14 +671,15 @@ class SupervisorAgent(BaseAgent):
             or (item.description or "")[:240],
             falsification_signal=falsification_signal.strip()
             or "No new slot adopts the deployed workflow or expected mechanism stalls past horizon.",
-            verification_horizon_sec=bounded_horizon,
+            verification_horizon_sec=resolved_horizon,
             switched_at_elapsed=elapsed_at_switch,
         )
         self.workflow.checkpoint.first_lap_hypothesis = hyp
-        self.workflow.checkpoint.next_check_after_seconds = min(
-            self.workflow.checkpoint.next_check_after_seconds,
-            bounded_horizon,
-        )
+        if resolved_horizon is not None:
+            self.workflow.checkpoint.next_check_after_seconds = min(
+                self.workflow.checkpoint.next_check_after_seconds,
+                resolved_horizon,
+            )
         self.workflow.save_checkpoint()
         return {
             "switched_inner_session": inner_dir.name,
@@ -699,7 +726,7 @@ class SupervisorAgent(BaseAgent):
         finalize_session: bool = False,
         continue_immediately: bool = False,
         next_check_after_seconds: int = 1800,
-        wake_after_inner_events: int = 3,
+        wake_after_inner_events: int = DEFAULT_OUTER_WAKE_EVENTS,
         first_lap_hypothesis: FirstLapHypothesis | None = None,
     ) -> dict[str, object]:
         """Submit Step-2 workflow supervision decision."""
@@ -933,6 +960,38 @@ class CheckerAgent(BaseAgent):
 # ------------------------------------------------------------------
 # Principle resolution, review ledger, anti-recursion guard, and overlay skeleton
 # ------------------------------------------------------------------
+
+
+def read_inner_full_evaluation_summary(inner_dir: Path | None) -> tuple[float | None, str]:
+    """Read `(median_full_node_seconds, prose_summary)` for settled valid full evaluations in `inner_dir`."""
+    if (
+        inner_dir is None
+        or not (inner_dir / EXPLORATIONS_DIR_NAME / EXPLORATION_DB_FILENAME).is_file()
+    ):
+        return None, "no settled full evaluations yet"
+    with suppress(OSError, sqlite3.Error, ValueError):
+        inner_items = ExplorationPool(inner_dir, read_only=True).list()
+        return summarize_full_evaluation_durations(inner_items)
+    return None, "no settled full evaluations yet"
+
+
+def derive_inner_verification_horizon_seconds(
+    workflow: RsiDefaultWorkflow,
+    inner_dir: Path | None,
+    *,
+    fallback_elapsed_seconds: float = 0.0,
+) -> int | None:
+    """Derive a zero-magic re-check horizon from measured inner full evaluations or active leases."""
+    if inner_dir is None or not inner_dir.is_dir():
+        return None
+    full_eval_p50, _ = read_inner_full_evaluation_summary(inner_dir)
+    if full_eval_p50 is not None and full_eval_p50 > 0:
+        return max(1, round(full_eval_p50))
+    snap = workflow.inner_monitor.snapshot(str(inner_dir))
+    return derive_session_checkin_horizon_seconds(
+        snap,
+        fallback_elapsed_seconds=fallback_elapsed_seconds,
+    )
 
 
 def supervisor_principle_file_paths() -> tuple[Path, ...]:

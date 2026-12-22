@@ -100,10 +100,12 @@ ForeRSI 原生调度 Pi、OpenAI Codex、Claude Code 与 Google Antigravity 四�
 
 | 后端参数 | 前景交互登录方式 | 无头环境常用凭据变量 | 配置目录覆盖变量 |
 | --- | --- | --- | --- |
-| `pi` | 内置供应商选择界面 | `OPENAI_API_KEY`、`ANTHROPIC_API_KEY`、`DEEPSEEK_API_KEY`、`OPENROUTER_API_KEY`、`MOONSHOT_API_KEY`、`GEMINI_API_KEY`、`GOOGLE_API_KEY`、`XAI_API_KEY`、`MISTRAL_API_KEY`、`GROQ_API_KEY` | `PI_CODING_AGENT_DIR` |
+| `pi` | 内置供应商选择界面（支持 Google AI Ultra、ChatGPT Codex 等订阅 OAuth 与各家 API Key） | `OPENAI_API_KEY`、`ANTHROPIC_API_KEY`、`DEEPSEEK_API_KEY`、`OPENROUTER_API_KEY`、`MOONSHOT_API_KEY`、`GEMINI_API_KEY`、`GOOGLE_API_KEY`、`XAI_API_KEY`、`MISTRAL_API_KEY`、`GROQ_API_KEY` | `PI_CODING_AGENT_DIR` |
 | `codex` | 浏览器登录、设备码或 API Key | `OPENAI_API_KEY` 或先执行 `codex login --with-api-key` | `CODEX_HOME` |
 | `claude` | Claude 订阅账号或 Console OAuth | `ANTHROPIC_API_KEY` 或 `CLAUDE_CODE_OAUTH_TOKEN` | `CLAUDE_CONFIG_DIR` |
 | `agy` | Antigravity 登录或 Gemini Key | `GEMINI_API_KEY`，或设 `AGY_ADC_AUTH=true` 使用 `gcloud` ADC | 默认用户配置目录 |
+
+在 `pi` 后端下，若订阅计划与按量 API 同时提供同名模型，建议写成 `google-ai-ultra/gemini-4-carbon` 或 `openai-codex/gpt-5.4` 这类带供应商前缀的标识。启动前核验凭据时会直接定位到对应订阅通道，避免多供应商同名模型产生歧义。
 
 以 Codex 作为入口默认后端启动混合团队任务，各角色混用 Claude 或 Pi 的明细写在任务文件或首条消息里：
 
@@ -120,9 +122,9 @@ export FORERSI_CLAUDE_EXECUTABLE="$HOME/.local/bin/claude-work"
 forersi --session work --harness claude
 ```
 
-### 上下文窗口与自定义计费单价
+### 上下文自动压缩与自定义计费单价
 
-团队成员默认上下文窗口上限为 500,000 Token，使用率达到 80% 时自动压缩早期对话。你可以在任务文件中说明，或在运行中向 Coordinator 发送消息修改窗口大小与压缩比例。
+团队成员默认在上下文达到 512,000 Token 时开始自动压缩早期对话（物理窗口不足 512K 的模型则在接近自身物理上限处触发压缩）。你可以在任务文件中说明，或在运行中向 Coordinator 发送消息调整自动压缩的 Token 阈值。
 
 如果会话使用了自建网关模型或内置价目表未收录的模型，并启用了美元费用预算，可在 `~/.config/forersi/pricing.toml` 补充每百万 Token 的美元单价：
 
@@ -138,10 +140,10 @@ output = 2.19
 
 | 后端 | 默认窗口与压缩行为 | 常用覆盖项与联网说明 |
 | --- | --- | --- |
-| `codex` | 未在 `config.toml` 指定窗口时按模型目录容量封顶，并按任务压缩比例触发回合后自动压缩 | 未显式关闭搜索且策略允许时默认开启 `web_search = "live"`；沙箱内执行联网命令可设 `sandbox_workspace_write.network_access = true` |
-| `claude` | 凭据支持 1M 上下文时自动为 Opus 4.6 与 Sonnet 4.6 / 4.5 开启 `[1m]` 窗口 | 设 `CLAUDE_CODE_DISABLE_1M_CONTEXT=1` 关闭 1M；用 `CLAUDE_CODE_MAX_CONTEXT_TOKENS` 或 `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE` 覆盖上限与压缩比例；默认允许只读网页检索并遵循本机权限规则 |
-| `pi` | 内置供应商跟随模型目录上限，按任务压缩比例自动压缩 | 在 `$PI_CODING_AGENT_DIR/models.json` 中配置 `modelOverrides.<id>.contextWindow` 可保留自定义窗口 |
-| `agy` | 成员运行时配置写入会话 `runtime/harnesses/agy/`，按任务窗口与比例计算压缩阈值 | 导出 `AGY_CLI_AUTO_COMPACT_OVERRIDE` 可显式覆盖自动压缩 Token 阈值 |
+| `codex` | 未在 `config.toml` 指定窗口时启用模型目录完整容量，并将 `model_auto_compact_token_limit` 设为任务压缩阈值（不超过模型有效窗口上限） | 可在 `config.toml` 中设置 `model_context_window` 或 `model_auto_compact_token_limit`；未显式关闭搜索且策略允许时默认开启 `web_search = "live"`，沙箱内执行联网命令可设 `sandbox_workspace_write.network_access = true` |
+| `claude` | 凭据支持 1M 上下文时自动为 Opus 4.6 与 Sonnet 4.6 / 4.5 开启 `[1m]` 窗口，并按任务压缩阈值换算 `--autocompact`（200K 模型在接近自身容量上限处压缩） | 设 `CLAUDE_CODE_DISABLE_1M_CONTEXT=1` 关闭 1M；用 `CLAUDE_CODE_AUTO_COMPACT_WINDOW`、`CLAUDE_CODE_MAX_CONTEXT_TOKENS` 或 `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE` 覆盖上限与压缩比例；默认允许只读网页检索并遵循本机权限规则 |
+| `pi` | 将会话模型窗口设为 `min(物理容量, 目标阈值 + reserveTokens)`，使 Pi 原生 `contextWindow - reserveTokens` 在任务目标 Token 数处触发压缩（小窗口模型在接近自身物理上限处压缩） | 在 `$PI_CODING_AGENT_DIR/models.json` 中配置 `modelOverrides.<id>.contextWindow` 或在 `settings.json` 中调整 `compaction.reserveTokens` 可自定义阈值 |
+| `agy` | 成员运行时配置写入会话 `runtime/harnesses/agy/`，将自动压缩阈值设为任务目标 Token 数（小窗口模型按物理容量封顶） | 导出 `AGY_CLI_AUTO_COMPACT_OVERRIDE` 可显式覆盖自动压缩 Token 阈值 |
 
 </details>
 
@@ -171,7 +173,7 @@ ForeRSI 将单场会话的账单消耗与账号剩余额度分开记录，支持
 | `[去登录 / 换号]` | 登录态失效或单账号限流时，直接打开账号面板完成登录或切换备选账号 |
 | `[○ 自动续跑]` | 开启后在服务商返回的确定性额度重置时刻到期后自动恢复，与命令行 `--auto-resume-on-quota-reset` 对应 |
 
-当 Codex、Claude Code 或 Pi 触发额度上限时，ForeRSI 会优先切换到同一后端仍有余量的备选账号，全部备选账号耗尽后再递补同角色的后备模型。自动续跑默认关闭；开启 `--auto-resume-on-quota-reset` 或面板开关后，若宿主进程遭遇意外强杀也会从最新断点自动拉起，但不会误重启你手动暂停或用 `forersi stop` 停下的会话。
+当 Codex、Claude Code 或 Pi 的隔离账号触发额度上限或短期 OAuth 授权到期时，ForeRSI 会优先切换到同一后端仍有余量的备选账号，全部备选账号不可用后再递补同角色的后备模型。自动续跑默认关闭；开启 `--auto-resume-on-quota-reset` 或面板开关后，若宿主进程遭遇意外强杀也会从最新断点自动拉起，但不会误重启你手动暂停或用 `forersi stop` 停下的会话。
 
 在本机桌面从不支持 Kitty 内联 PNG 图表的终端启动交互会话时，若系统装有 Ghostty、Kitty 或 WezTerm（Windows 下为 WezTerm），ForeRSI 会自动切到该图形终端以支持顺滑鼠标操作与内联图表；希望留在当前终端时，启动前设置 `FORERSI_HOST_TERMINAL=current`。
 
@@ -288,7 +290,7 @@ forersi resume --session /data/runs/sglang-round1
 | `Esc` 或 `Backspace` | 从子会话视图返回上一级父会话 |
 | `Ctrl+B` 松开再按 `q` | 退回当前 Shell 并保持运行中的团队继续在后台工作 |
 
-在进展曲线页中，可将横轴切换为活跃时间、评测步数、美元花费、模型调用次数、Token 总量或实验算力耗时，点击右上角高清图按钮即可用系统看图工具打开静态或动画 PNG。若当前终端不支持内联图形（如 macOS 自带 Terminal.app 或 iTerm2），点击概览页实验对比表的任意指标列标题即可直接打开对应 PNG 图表。
+在进展曲线页中，可将横轴切换为活跃时间、评测步数、美元花费、模型调用次数、Token 总量或实验算力耗时，点击右上角高清图按钮即可用系统看图工具打开高清 PNG 图表。若当前终端不支持内联图形（如 macOS 自带 Terminal.app 或 iTerm2），点击概览页实验对比表的任意指标列标题即可直接打开对应 PNG 图表。
 
 ### 实时 report.md 与进展图表
 
@@ -297,4 +299,4 @@ forersi resume --session /data/runs/sglang-round1
 - 任务概览与核心指标进展：汇总当前优化目标、最新巡查报告链接，以及各评测工况相对基线 `#0` 的最优成绩。
 - 效率与成本明细：按角色、模型与探索节点统计活跃运行时长、实验算力耗时、跨分支去重后的 Token 消耗、调用次数和预估美元花费。
 - 探索节点、知识库与实验对比：列出基线、活跃、领先、已晋升及近期尝试的关键节点（完整未裁剪历史保存在 `explorations/lineage.sqlite3`），连同已入库的知识条目、按工况分组的测量对比表，以及待确认资源清理提示。
-- 里程碑与搜索轨迹图：同时生成 SVG 与动画 PNG 图表，对比采纳主干里程碑与全量搜索轨迹，并在折叠块内附带按活跃时间和按评测步数排列的双横轴视图。
+- 里程碑与搜索轨迹图：同时生成动态 SVG 与高清 PNG 图表，对比采纳主干里程碑与全量搜索轨迹，并在折叠块内附带按活跃时间和按评测步数排列的双横轴视图。

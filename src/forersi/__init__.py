@@ -82,6 +82,7 @@ if TYPE_CHECKING:
     from forersi.workflows.sidecar.checker.workflow import SidecarCheckerWorkflow
     from forersi.workflows.sidecar.knowledge.workflow import SidecarKnowledgeWorkflow
     from forersi.workflows.sidecar.watchdog.workflow import SidecarWatchdogWorkflow
+    from forersi.workflows.task.default.overlay import WorkflowValidationError
     from forersi.workflows.task.default.workflow import TaskDefaultWorkflow
     from forersi.workflows.task.inference.workflow import TaskInferenceWorkflow
 
@@ -134,6 +135,7 @@ LAZY_EXPORTS = {
     "Workgroups": "forersi.workflow_runtimes.workgroup:Workgroups",
     "WorkflowConfig": "forersi.config:WorkflowConfig",
     "WorkflowState": "forersi.workflow_runtimes.run_state:WorkflowState",
+    "WorkflowValidationError": "forersi.workflows.task.default.overlay:WorkflowValidationError",
     "collect_session_usage": "forersi.agent_runtimes.usage:collect_session_usage",
     "knowledge_template_path": "forersi.workflow_runtimes.knowledge_base:knowledge_template_path",
     "load_workflow_class_from_directory": "forersi.workflow_runtimes.loader:load_workflow_class_from_directory",
@@ -189,6 +191,7 @@ __all__ = [
     "VerifiedFact",
     "WorkflowConfig",
     "WorkflowState",
+    "WorkflowValidationError",
     "Workgroup",
     "Workgroups",
     "collect_session_usage",

@@ -1,0 +1,14 @@
+{#
+SPDX-License-Identifier: Apache-2.0
+SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
+-#}
+{%- if (replenish_full_principles | default(false)) or (compaction_reanchor_due | default(false)) -%}
+{% if (compaction_reanchor_due | default(false)) %}Before we jump into the next action, your conversation window was just compacted or respawned on a fresh Turn 1, so please open and re-read `shared/operator_intent.md` in full on disk and re-ground on all five core working principles in full detail so nothing erodes or gets compressed into surface labels:{% else %}Before we jump into the next action, we have been running across multiple turns, so let's take thirty seconds to re-ground on all five core working principles in full detail so nothing erodes or gets simplified into shortcuts over a long session:{% endif %}
+
+{% include "principles/core_principles.j2" %}
+{%- if principle_reanchor_paths is defined and principle_reanchor_paths %}
+
+If any of the matched on-disk standards ({{ principle_reanchor_paths | human_list(code=true) }}) or `shared/operator_intent.md` are no longer fresh in your uncompacted window, open and re-read them in full before deciding.
+{%- endif %}
+
+{% endif -%}

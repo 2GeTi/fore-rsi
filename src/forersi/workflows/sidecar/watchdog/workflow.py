@@ -97,6 +97,7 @@ class SidecarWatchdogWorkflow(
         self.synced_parent_prompts: tuple[Path, ...] = ()
         self.target_monitor = SessionMonitor(resolve_session_sibling_root(self.session_directory))
         self.alerted_zero_probe_keys: set[tuple[str, str]] = set()
+        self.cached_target_reset_origins: tuple[Path, frozenset[str]] | None = None
 
     def after_checkpoint_restored(self) -> None:
         """Align cold-start and settled-node watermarks when resuming a pre-existing Watchdog checkpoint."""
@@ -356,8 +357,7 @@ class SidecarWatchdogWorkflow(
             )
             async with self.agent_scheduler.role_quota_update(
                 effective_roles,
-                context_window_tokens=new_submission.agent_team.effective_context_window_tokens,
-                auto_compact_percent=new_submission.agent_team.effective_auto_compact_percent,
+                auto_compact_tokens=new_submission.agent_team.effective_auto_compact_tokens,
                 elastic_slots=new_submission.agent_team.elastic_slots,
             ):
                 self.task.publish_task(new_submission)

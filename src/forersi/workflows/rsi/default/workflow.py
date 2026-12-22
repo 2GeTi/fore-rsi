@@ -38,6 +38,7 @@ from forersi.workflow_runtimes.loader import (
     discover_builtin_workflows,
     load_workflow_class,
 )
+from forersi.workflow_runtimes.oversight_spend import OVERSIGHT_ROLE_NAMES
 from forersi.workflow_runtimes.quota_recovery import (
     effective_quota_auto_resume_enabled,
     quota_auto_resume_due_signature,
@@ -51,10 +52,15 @@ from forersi.workflow_runtimes.session_monitor import (
     resolve_monitored_session_target,
 )
 from forersi.workflow_runtimes.subworkflows import discover_session_subworkflows
-from forersi.workflow_runtimes.task import AgentAllocation
-from forersi.workflow_runtimes.task_pool_workflow import decision_ledger_file_path
+from forersi.workflow_runtimes.task import AgentAllocation, TaskRevision
+from forersi.workflow_runtimes.task_pool_workflow import (
+    bump_operator_intent_revision,
+    decision_ledger_file_path,
+    enqueue_coordinator_inbox_notice,
+    operator_intent_file_path,
+    split_operator_intent_document,
+)
 from forersi.workflow_runtimes.task_state import read_latest_task_revision, read_task_stop
-from forersi.workflow_runtimes.telemetry_header import OVERSIGHT_ROLE_NAMES
 from forersi.workflow_runtimes.turn1_briefing import KickDirective, Turn1Briefing
 from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 from forersi.workflows.sidecar.watchdog.attach import run_attached_watchdog_sidecar
@@ -63,6 +69,7 @@ from . import KNOWLEDGE_BASE_DIR, PROMPTS_DIR
 from .checkpoint import (
     CHECKERS_WORKGROUP_NAME,
     CHECKPOINT_FILENAME,
+    MIN_OUTER_WAKE_EVENTS,
     SUPERVISORS_WORKGROUP_NAME,
     RsiCheckpoint,
 )
@@ -90,6 +97,9 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
         CheckerAgent.role_name: CheckerAgent,
     }
     companion_role_names: ClassVar[frozenset[str]] = frozenset({"Watchdog"})
+    watchdog_preemptable_role_names: ClassVar[frozenset[str]] = frozenset(
+        {SupervisorAgent.role_name}
+    )
     checkpoint_cls = RsiCheckpoint
     coordinator_role_cls = CoordinatorAgent
     lead_role_cls = SupervisorAgent
@@ -335,7 +345,7 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
                                     quota = alloc.get("quota")
                                     if isinstance(quota, int) and not isinstance(quota, bool):
                                         explorer_slots += max(0, quota)
-        return max(3, explorer_slots)
+        return max(MIN_OUTER_WAKE_EVENTS, explorer_slots)
 
     @classmethod
     def extra_paused_checkpoint_reset(cls) -> dict[str, object]:
@@ -512,19 +522,193 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
         """Clear `observing_candidate_id` when retiring active candidates."""
         self.checkpoint.observing_candidate_id = None
 
+    def extra_prompt_context(self) -> dict[str, object]:
+        """Expose outer `operator_intent_path` and `decision_ledger_path` across all `rsi-default` prompts."""
+        intent_file = operator_intent_file_path(self.session_directory)
+        return {
+            "operator_intent_path": intent_file,
+            "operator_intent_exists": intent_file.is_file(),
+            "decision_ledger_path": decision_ledger_file_path(self.session_directory),
+        }
+
+    def reference_session_directories(self) -> frozenset[Path]:
+        """Return resolved read-only `--reference` source directories attached to this session."""
+        resolved_refs: set[Path] = {ref.directory.resolve() for ref in self.reference_sessions}
+        session_record = WorkflowRunner.read_workflow_session(self.session_directory)
+        raw_refs = session_record.get("references") if isinstance(session_record, Mapping) else None
+        if isinstance(raw_refs, list):
+            for entry in raw_refs:
+                raw_dir = entry.get("directory") if isinstance(entry, Mapping) else None
+                if isinstance(raw_dir, str) and raw_dir.strip():
+                    with suppress(OSError):
+                        resolved_refs.add(Path(raw_dir).expanduser().resolve())
+        return frozenset(resolved_refs)
+
+    def list_existing_managed_inner_directories(self) -> tuple[Path, ...]:
+        """Return deduplicated on-disk directories for active and managed non-reference inner sessions."""
+        output_root = self.session_directory.parent.resolve()
+        outer_resolved = self.session_directory.resolve()
+        readonly_refs = self.reference_session_directories()
+        found: list[Path] = []
+        for raw_ref in (
+            self.checkpoint.active_inner_session or "",
+            *self.checkpoint.managed_inner_sessions,
+        ):
+            cleaned = raw_ref.strip()
+            if not cleaned:
+                continue
+            with suppress(OSError, ValueError):
+                _, _, inner_dir = resolve_monitored_session_target(output_root, cleaned)
+                resolved_inner = inner_dir.resolve()
+                if (
+                    resolved_inner.is_dir()
+                    and resolved_inner != outer_resolved
+                    and resolved_inner not in readonly_refs
+                    and resolved_inner not in found
+                ):
+                    found.append(resolved_inner)
+        return tuple(found)
+
+    def sync_outer_operator_intent_to_inner(self, inner_dir: Path | None = None) -> None:
+        """Atomically mirror outer `shared/operator_intent.md` entries into managed `<inner>/shared/operator_intent.md` without mutating `--reference` sessions."""
+        outer_intent_path = operator_intent_file_path(self.session_directory)
+        if not outer_intent_path.is_file():
+            return
+        try:
+            outer_text = outer_intent_path.read_text(encoding="utf-8").strip()
+        except OSError:
+            return
+        if not outer_text:
+            return
+
+        readonly_refs = self.reference_session_directories()
+        targets = (
+            (inner_dir.resolve(),)
+            if inner_dir is not None
+            else self.list_existing_managed_inner_directories()
+        )
+        outer_preamble, outer_parsed = split_operator_intent_document(outer_text)
+        for target_inner in targets:
+            if (
+                not target_inner.is_dir()
+                or target_inner == self.session_directory.resolve()
+                or target_inner in readonly_refs
+            ):
+                continue
+            inner_intent_path = operator_intent_file_path(target_inner)
+            inner_record_exists = (
+                WorkflowRunner.runtime_directory(target_inner) / WorkflowConfig.SESSION_RECORD_NAME
+            ).is_file()
+            with suppress(OSError):
+                if not inner_intent_path.is_file():
+                    inner_intent_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                    write_private_text(inner_intent_path, outer_text + "\n")
+                    bump_operator_intent_revision(target_inner)
+                    if inner_record_exists:
+                        latest_preview = (
+                            outer_parsed[-1][0][:600] if outer_parsed else outer_text[:600]
+                        )
+                        enqueue_coordinator_inbox_notice(
+                            target_inner,
+                            sender="outer-rsi/coordinator",
+                            message=(
+                                f"Outer operator charter synced into `{inner_intent_path.resolve()}`. "
+                                f"Re-read `{inner_intent_path.resolve()}` in full and align running work:\n"
+                                f"{latest_preview}"
+                            ),
+                            coalesce_key="outer_operator_intent_sync",
+                            relay_to_team=True,
+                        )
+                    continue
+                existing_inner = inner_intent_path.read_text(encoding="utf-8")
+                inner_preamble, inner_parsed = split_operator_intent_document(existing_inner)
+                existing_bodies = {" ".join(body.split()) for _, _, body in inner_parsed}
+                existing_charter_sources = {
+                    src
+                    for _, src, _ in inner_parsed
+                    if src.startswith("Coordinator expanded task charter (revision #")
+                }
+                missing_blocks: list[str] = []
+                for full_block, outer_source, outer_body in outer_parsed:
+                    norm_body = " ".join(outer_body.split())
+                    if norm_body in existing_bodies:
+                        continue
+                    if (
+                        outer_source.startswith("Coordinator expanded task charter (revision #")
+                        and outer_source in existing_charter_sources
+                    ):
+                        continue
+                    missing_blocks.append(full_block)
+                    existing_bodies.add(norm_body)
+                if missing_blocks:
+                    preamble = inner_preamble or outer_preamble
+                    merged_blocks = [blk for blk, _, _ in inner_parsed] + missing_blocks
+                    merged = (
+                        "\n\n".join([preamble, *merged_blocks] if preamble else merged_blocks).rstrip()
+                        + "\n"
+                    )
+                    write_private_text(inner_intent_path, merged)
+                    bump_operator_intent_revision(target_inner)
+                    latest_preview = "\n\n".join(missing_blocks)[-900:]
+                    enqueue_coordinator_inbox_notice(
+                        target_inner,
+                        sender="outer-rsi/coordinator",
+                        message=(
+                            f"Outer operator intent updated in `{inner_intent_path.resolve()}`. "
+                            f"Re-read `{inner_intent_path.resolve()}` in full and align running work "
+                            f"and active verification checks:\n{latest_preview}"
+                        ),
+                        coalesce_key="outer_operator_intent_sync",
+                        relay_to_team=True,
+                    )
+
+    async def deliver_lead_steering(
+        self,
+        note: str,
+        *,
+        interpreted_intent: str | None = None,
+        expanded_checks: Sequence[str] | None = None,
+    ) -> None:
+        """Persist steering to outer `shared/operator_intent.md`, mirror + notify inner `Coordinator`, and wake `Supervisor`."""
+        await super().deliver_lead_steering(
+            note,
+            interpreted_intent=interpreted_intent,
+            expanded_checks=list(expanded_checks) if expanded_checks is not None else None,
+        )
+        self.sync_outer_operator_intent_to_inner()
+
+    async def notify_task_revision_updated(self, revision: TaskRevision) -> None:
+        """Sync updated outer task charter intent to managed inner sessions and wake `Supervisor`."""
+        self.sync_outer_operator_intent_to_inner()
+        await super().notify_task_revision_updated(revision)
+
     def bind_active_inner_session(self, session_ref: str) -> None:
-        """Set `checkpoint.active_inner_session`."""
+        """Set `checkpoint.active_inner_session` and sync outer `operator_intent.md` if the inner session exists."""
         if (canonical := self.canonical_inner_session_key(session_ref)) is not None:
             self.checkpoint.active_inner_session = canonical
+            with suppress(OSError, ValueError):
+                _, _, inner_dir = resolve_monitored_session_target(
+                    self.session_directory.parent.resolve(),
+                    canonical,
+                )
+                if inner_dir.is_dir():
+                    self.sync_outer_operator_intent_to_inner(inner_dir)
 
     def register_managed_inner_session(self, session_ref: str, *, make_active: bool = True) -> None:
-        """Register `session_ref` in `managed_inner_sessions`."""
+        """Register `session_ref` in `managed_inner_sessions` and sync outer `operator_intent.md`."""
         if (canonical := self.canonical_inner_session_key(session_ref)) is None:
             return
         if canonical not in self.checkpoint.managed_inner_sessions:
             self.checkpoint.managed_inner_sessions.append(canonical)
         if make_active:
             self.checkpoint.active_inner_session = canonical
+        with suppress(OSError, ValueError):
+            _, _, inner_dir = resolve_monitored_session_target(
+                self.session_directory.parent.resolve(),
+                canonical,
+            )
+            if inner_dir.is_dir():
+                self.sync_outer_operator_intent_to_inner(inner_dir)
 
     def record_candidate_inner_session(
         self,
@@ -824,7 +1008,8 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
                 (
                     m
                     for m in group.members_of_role(SupervisorAgent)
-                    if target in (m.get_full_name(), m.agent_name)
+                    if m.role_name in self.watchdog_preemptable_role_names
+                    and target in (m.get_full_name(), m.agent_name)
                 ),
                 None,
             )
@@ -856,7 +1041,8 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
             (
                 m
                 for m in group.members_of_role(SupervisorAgent)
-                if target in (m.get_full_name(), m.agent_name)
+                if m.role_name in self.watchdog_preemptable_role_names
+                and target in (m.get_full_name(), m.agent_name)
             ),
             None,
         )
@@ -872,7 +1058,7 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
         if kicked:
             self.checkpoint.current_stage = "diagnose_inner"
             self.checkpoint.pending_feedback = (
-                f"[Outer Watchdog anti-corruption reset from {sender}] {reason}"
+                f"Outer Watchdog (`{sender}`) triggered an anti-corruption reset: {reason}"
             )
             self.save_checkpoint()
             self.operator_interrupt.set()
@@ -943,8 +1129,7 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
                 )
                 async with self.agent_scheduler.role_quota_update(
                     effective,
-                    context_window_tokens=team.effective_context_window_tokens,
-                    auto_compact_percent=team.effective_auto_compact_percent,
+                    auto_compact_tokens=team.effective_auto_compact_tokens,
                     elastic_slots=team.elastic_slots,
                 ):
                     pass
@@ -956,11 +1141,3 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
             "demoted_mature_node_ids": demoted,
             "updated_role_quotas": updated_quotas,
         }
-
-    def notify_intent_ambiguity(self, note: str, *, source: str = "sidecar-watchdog") -> None:
-        """Forward a non-blocking charter ambiguity note from outer `Watchdog` to `Coordinator`."""
-        if self.coordinator is not None:
-            self.coordinator.deliver_inbox_message(
-                f"[Watchdog intent ambiguity notice from {source}] {note}",
-                sender=source,
-            )

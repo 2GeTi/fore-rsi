@@ -19,7 +19,6 @@ from typing import NotRequired, TypedDict
 from uuid import uuid4
 
 import httpx2
-from mcp.server.mcpserver.exceptions import ToolError
 from starlette.requests import ClientDisconnect, Request
 from starlette.responses import Response
 
@@ -43,14 +42,17 @@ from forersi.agent_runtimes.base_runtime import (
 )
 from forersi.agent_runtimes.ephemeral import (
     DEFAULT_EPHEMERAL_TIMEOUT_SECONDS,
+    EphemeralSubagentError,
     EphemeralSubagentResult,
-    iter_jsonl_dicts,
+    iter_ndjson_objects,
     run_headless_cli,
     spawn_headless_tree,
     terminate_ephemeral_tree,
+    unpriced_budget_model_error,
 )
 from forersi.agent_runtimes.installation import find_installed_cli, get_or_install_cli
-from forersi.agent_runtimes.pricing import int_field
+from forersi.agent_runtimes.pi.ephemeral import PiEphemeralStreamAccumulator
+from forersi.agent_runtimes.pricing import load_pricing_overrides
 from forersi.agent_runtimes.tool_mcp import AgentTool, ToolMcpHost
 from forersi.config import AgentConfig, ReasoningEffort
 from forersi.utils.paths import replace_path, stage_runtime_asset, write_private_text
@@ -95,6 +97,7 @@ class PiAgentRuntime(AgentRuntime):
 
     harness_name = "pi"
     supports_ephemeral_subagent = True
+    supports_ephemeral_budget = True
     # Bounds native startup and HTTP header acknowledgement, never model or benchmark duration.
     readiness_timeout_seconds = 30
 
@@ -122,7 +125,8 @@ class PiAgentRuntime(AgentRuntime):
         self.ipc_endpoint: IpcEndpoint | None = None
         self.pending_settled_seq: int | None = None
         self.session_id: str | None = None
-        self.live_context_window_tokens: int | None = None
+        self.live_auto_compact_tokens: int | None = None
+        self.launched_auto_compact_tokens: int = agent_config.auto_compact_tokens
         self.headless_process: asyncio.subprocess.Process | None = None
         self.headless_job = None
         self.preempt_restart_event: asyncio.Event | None = None
@@ -183,8 +187,40 @@ class PiAgentRuntime(AgentRuntime):
         environment: dict[str, str],
         model: str | None = None,
         provider: str | None = None,
+        direct_provider_login: bool = False,
     ) -> bool:
-        """Open Pi's `login.ts` provider picker and run `pi auth login` inside `environment`."""
+        """Open Pi's `login.ts` provider picker (or direct `pi auth login`) inside `environment`."""
+        if direct_provider_login and provider is not None:
+            if (
+                await run_interactive_login(
+                    [str(executable), "auth", "login", provider],
+                    environment=environment,
+                )
+                != 0
+            ):
+                return False
+            check_target = f"{provider}/{model}" if model and "/" not in model else model
+            if check_target is not None:
+                ready, _ = await cls.check_credentials(
+                    executable, model=check_target, environment=environment
+                )
+                return ready
+            _, stdout, _ = await run_auth_probe(
+                [
+                    str(executable),
+                    "auth",
+                    "check",
+                    "--provider",
+                    provider,
+                    "--no-refresh",
+                    "--json",
+                ],
+                environment={**environment, "PI_OFFLINE": "1"},
+            )
+            with suppress(json.JSONDecodeError):
+                return json.loads(stdout).get("status") == "ready"
+            return False
+
         with TemporaryDirectory(prefix="forersi-pi-login-") as directory:
             choice_file = Path(directory) / "choice.json"
             selector_command = [
@@ -264,6 +300,7 @@ class PiAgentRuntime(AgentRuntime):
         integrations = Path(__file__).resolve().parent
         stage_runtime_asset(integrations / "context_window.ts", "pi")
         ipc_extension = stage_runtime_asset(integrations / "ipc.ts", "pi")
+        self.launched_auto_compact_tokens = self.agent_config.auto_compact_tokens
         launch_arguments = [
             "--name",
             self.session_display_name,
@@ -271,10 +308,8 @@ class PiAgentRuntime(AgentRuntime):
             "ask_question,ask_user,ask_user_question,question,questionnaire,request_user_input,enter_plan_mode,exit_plan_mode",
             "--extension",
             str(ipc_extension),
-            "--forersi-context-window",
-            str(self.agent_config.context_window_tokens),
-            "--forersi-auto-compact-percent",
-            str(self.agent_config.auto_compact_percent),
+            "--forersi-auto-compact-tokens",
+            str(self.agent_config.auto_compact_tokens),
         ]
         if "socket_path" in endpoint:
             launch_arguments.extend(["--forersi-ipc-socket", endpoint["socket_path"]])
@@ -388,7 +423,7 @@ class PiAgentRuntime(AgentRuntime):
     async def archive_active_conversation(self) -> bool:
         """Move `session.jsonl` to `archive-<hex>.jsonl` and clear cached session watermarks."""
         self.session_id = None
-        self.live_context_window_tokens = None
+        self.live_auto_compact_tokens = None
         record = self.session_directory / "session.jsonl"
         if not record.is_file():
             return False
@@ -462,11 +497,15 @@ class PiAgentRuntime(AgentRuntime):
                 await self.finalize_kicked_pane_and_permits()
 
     def refresh_agent_config(self) -> None:
-        """Rewrite `.instructions.md` and schedule reconnect when `max_subagents` or active profile changes."""
-        self.sync_profile_reload_if_needed()
+        """Rewrite `.instructions.md` and schedule reconnect when compaction or profile changes."""
+        if self.sync_profile_reload_if_needed():
+            self.live_auto_compact_tokens = None
         instructions = self.get_agent_file_path(".instructions.md")
         if instructions.is_file() and (prompt := self.effective_system_prompt()) is not None:
             write_private_text(instructions, prompt)
+        if self.launched_auto_compact_tokens != self.agent_config.auto_compact_tokens:
+            self.live_auto_compact_tokens = None
+            self.config_restart_pending = True
 
     def launch_environment(self) -> dict[str, str | None]:
         """Expose `PI_CODING_AGENT_DIR`, unset ambient keys on isolated profiles, and set entry flag."""
@@ -649,28 +688,38 @@ class PiAgentRuntime(AgentRuntime):
         """Return whether this Pi member currently has an active `session.jsonl` to resume in place."""
         return self.record_file.is_file()
 
-    def record_model_selection(self, model: object, effort: object = None) -> None:
-        """Clear cached Pi `contextWindow` whenever the active model slug changes."""
-        prior_model = self.live_model_selection[0] if self.live_model_selection else None
+    def record_model_selection(
+        self,
+        model: object,
+        effort: object = None,
+        *,
+        auto_compact_tokens: int | None = None,
+    ) -> None:
+        """Update cached Pi compaction threshold alongside the active model selection."""
+        prior_selection = self.live_model_selection
+        prior_model = prior_selection[0] if prior_selection else None
+        prior_compact = self.live_auto_compact_tokens
+        cleaned = model.strip() if isinstance(model, str) else ""
+        if auto_compact_tokens is not None:
+            self.live_auto_compact_tokens = auto_compact_tokens
+        elif (
+            cleaned
+            and not (cleaned.startswith("<") and cleaned.endswith(">"))
+            and cleaned != prior_model
+        ):
+            self.live_auto_compact_tokens = None
         super().record_model_selection(model, effort)
-        current_model = self.live_model_selection[0] if self.live_model_selection else None
-        if current_model != prior_model:
-            self.live_context_window_tokens = None
+        if (
+            self.live_auto_compact_tokens != prior_compact
+            and self.live_model_selection == prior_selection
+            and self.on_model_selection_changed is not None
+        ):
+            self.on_model_selection_changed()
 
     def effective_auto_compact_tokens(self) -> int:
-        """Return Pi's effective auto-compaction budget from live `contextWindow` or catalog limits."""
-        target = self.agent_config.context_window_tokens
-        pct = self.agent_config.auto_compact_percent
-        if self.live_context_window_tokens is not None:
-            return max(1, self.live_context_window_tokens * pct // 100)
-        selected = (self.model_selection()[0] or "").strip().lower()
-        if selected.startswith("openai-codex/") and (
-            "gpt-5.4" in selected or "gpt-5.5" in selected
-        ):
-            return max(1, min(target, 272_000) * pct // 100)
-        slug = selected.rsplit("/", 1)[-1]
-        if slug.startswith("claude-") and "[1m]" not in slug:
-            return max(1, min(target, 200_000) * pct // 100)
+        """Return the live Pi extension's reported compaction threshold, or the configured target."""
+        if self.live_auto_compact_tokens is not None:
+            return self.live_auto_compact_tokens
         return super().effective_auto_compact_tokens()
 
     async def on_model_event(self, request: Request) -> Response:
@@ -681,10 +730,19 @@ class PiAgentRuntime(AgentRuntime):
             return Response(status_code=400)
         if not isinstance(selection, dict):
             return Response(status_code=400)
-        self.record_model_selection(selection.get("model"), selection.get("effort"))
-        raw_window = selection.get("contextWindow")
-        if isinstance(raw_window, int) and not isinstance(raw_window, bool) and raw_window > 0:
-            self.live_context_window_tokens = raw_window
+        raw_compact = selection.get("autoCompactTokens")
+        compact = (
+            raw_compact
+            if isinstance(raw_compact, int)
+            and not isinstance(raw_compact, bool)
+            and raw_compact > 0
+            else None
+        )
+        self.record_model_selection(
+            selection.get("model"),
+            selection.get("effort"),
+            auto_compact_tokens=compact,
+        )
         return Response(status_code=204)
 
     async def is_healthy(self) -> bool:
@@ -770,6 +828,9 @@ class PiAgentRuntime(AgentRuntime):
             raise RuntimeError(f"Pi is using another member's transcript: {record}")
         if isinstance(live_id := state.get("session_id"), str) and live_id.strip():
             self.session_id = live_id.strip()
+        raw_compact = state.get("auto_compact_tokens")
+        if isinstance(raw_compact, int) and not isinstance(raw_compact, bool) and raw_compact > 0:
+            self.live_auto_compact_tokens = raw_compact
 
     def create_ipc_endpoint(self) -> "IpcEndpoint":
         """Allocate a `0600` bearer-token file plus a short `0700` Unix socket or loopback port.
@@ -830,7 +891,9 @@ class PiAgentRuntime(AgentRuntime):
 
     def tool_mcp_args(self) -> list[str]:
         """Return CLI arguments loading `tool_mcp.ts` pointed at the member's `.mcp-url` file."""
-        extension = stage_runtime_asset(Path(__file__).resolve().with_name("tool_mcp.ts"), "pi")
+        integrations = Path(__file__).resolve().parent
+        stage_runtime_asset(integrations / "context_window.ts", "pi")
+        extension = stage_runtime_asset(integrations / "tool_mcp.ts", "pi")
         return [
             "--extension",
             str(extension),
@@ -865,6 +928,61 @@ class PiAgentRuntime(AgentRuntime):
             ):
                 provider = status.get("provider")
                 return False, provider if isinstance(provider, str) else None
+            # `pi auth check --no-refresh` uses an empty `InMemoryCodingAgentModelsStore` without
+            # loading `~/.pi/agent/models-store.json` or `models.json`, returning `invalid_state`
+            # for bare multi-provider models and on-disk `provider/model` slugs alike.
+            if status.get("status") == "invalid" and status.get("reason") == "invalid_state":
+                if "/" in model:
+                    provider_prefix, raw_model_id = model.split("/", 1)
+                    provider_clean = provider_prefix.strip()
+                    base_model = (
+                        raw_model_id.rsplit(":", 1)[0] if ":" in raw_model_id else raw_model_id
+                    ).strip()
+                    if base_model:
+                        list_rc, list_out, _ = await run_auth_probe(
+                            [str(executable), "--offline", "--list-models", base_model],
+                            environment=environment,
+                        )
+                        if list_rc == 0 and pi_list_models_matches(
+                            list_out,
+                            base_model=base_model,
+                            provider=provider_clean,
+                        ):
+                            return True, None
+                    if provider_clean:
+                        _, prov_out, _ = await run_auth_probe(
+                            [
+                                str(executable),
+                                "auth",
+                                "check",
+                                "--provider",
+                                provider_clean,
+                                "--no-refresh",
+                                "--json",
+                            ],
+                            environment={**environment, "PI_OFFLINE": "1"},
+                        )
+                        with suppress(json.JSONDecodeError):
+                            prov_status = json.loads(prov_out)
+                            if prov_status.get("status") == "ready":
+                                return True, None
+                            if (
+                                prov_status.get("status") == "not_ready"
+                                and prov_status.get("reason") == "credentials_not_configured"
+                            ):
+                                return False, provider_clean
+                else:
+                    base_model = model.rsplit(":", 1)[0] if ":" in model else model
+                    list_rc, list_out, list_err = await run_auth_probe(
+                        [str(executable), "--offline", "--list-models", base_model],
+                        environment=environment,
+                    )
+                    if list_rc != 0:
+                        detail = (
+                            list_err or list_out
+                        ).strip() or f"Pi could not resolve model {model!r}."
+                        raise SystemExit(f"forersi: {detail}")
+                    return pi_list_models_matches(list_out, base_model=base_model), None
             detail = (
                 stderr or stdout
             ).strip() or f"Pi credentials for model {model!r} are invalid."
@@ -884,6 +1002,98 @@ class PiAgentRuntime(AgentRuntime):
         return has_models, None
 
     @classmethod
+    async def resolve_ephemeral_model(
+        cls,
+        executable: Path,
+        *,
+        model: str | None = None,
+        timeout_seconds: float | None = None,
+    ) -> str | None:
+        """Query offline `pi --mode rpc` `get_state` for the authoritative `provider/id` model.
+
+        Called by `AgentRuntime.run_ephemeral_subagent_with_failover` before launching a
+        `--budget`-capped subagent so Pi itself evaluates `settings.json` (`enabledModels`
+        wildcards and `defaultProvider`/`defaultModel`), custom `models.json` catalogs, and
+        fuzzy `--model` patterns with zero network calls and zero token spend.
+        """
+        clean_model = model.strip() if model and model.strip() else None
+        probe_timeout = (
+            min(15.0, max(0.1, timeout_seconds)) if timeout_seconds is not None else 15.0
+        )
+        command = [
+            str(executable),
+            "--offline",
+            "--mode",
+            "rpc",
+            "--no-session",
+            "--no-tools",
+            "--no-mcp",
+            "--no-skills",
+            "--no-prompt-templates",
+            "--no-context-files",
+            "--no-extensions",
+        ]
+        if clean_model is not None:
+            command.extend(["--model", clean_model])
+
+        process, job = await spawn_headless_tree(
+            command,
+            cwd=Path.cwd(),
+            env=apply_harness_profile_environment("pi"),
+            stdin_mode=asyncio.subprocess.PIPE,
+            stdout_mode=asyncio.subprocess.PIPE,
+            stderr_mode=asyncio.subprocess.DEVNULL,
+        )
+        try:
+            async with asyncio.timeout(probe_timeout):
+                if process.stdin is not None:
+                    with suppress(BrokenPipeError, ConnectionResetError, OSError):
+                        process.stdin.write(b'{"id":"1","type":"get_state"}\n')
+                        await process.stdin.drain()
+                assert process.stdout is not None
+                async for event in iter_ndjson_objects(process.stdout):
+                    if event.get("type") != "response" or event.get("command") != "get_state":
+                        continue
+                    if not event.get("success"):
+                        return None
+                    data = event.get("data")
+                    model_obj = data.get("model") if isinstance(data, dict) else None
+                    if not isinstance(model_obj, dict):
+                        return None
+                    raw_id = model_obj.get("id")
+                    raw_provider = model_obj.get("provider")
+                    model_id = raw_id.strip() if isinstance(raw_id, str) else ""
+                    provider = raw_provider.strip() if isinstance(raw_provider, str) else ""
+                    if not model_id or model_id == "unknown":
+                        return None
+                    if (
+                        provider
+                        and provider != "unknown"
+                        and not model_id.startswith(f"{provider}/")
+                    ):
+                        return f"{provider}/{model_id}"
+                    return model_id
+        finally:
+            if process.stdin is not None:
+                with suppress(OSError):
+                    process.stdin.close()
+            try:
+                await asyncio.shield(terminate_ephemeral_tree(process, job))
+                with suppress(BaseException):
+                    async with asyncio.timeout(1.0):
+                        await process.wait()
+                if process.stdin is not None:
+                    with suppress(BaseException):
+                        async with asyncio.timeout(0.5):
+                            await process.stdin.wait_closed()
+            finally:
+                if job is not None:
+                    job.close()
+        if clean_model is not None and not any(ch in clean_model for ch in ("*", "?", "[")):
+            return clean_model
+        return None
+
+    @classmethod
     async def run_ephemeral_subagent(
         cls,
         executable: Path,
@@ -895,6 +1105,8 @@ class PiAgentRuntime(AgentRuntime):
         timeout_seconds: float | None = DEFAULT_EPHEMERAL_TIMEOUT_SECONDS,
         extra_directories: Sequence[Path] = (),
         read_only: bool = False,
+        max_cost_usd: float | None = None,
+        auto_compact_tokens: int = AgentConfig.AUTO_COMPACT_TOKENS,
     ) -> EphemeralSubagentResult:
         """Execute `pi -p --mode json --no-session --no-approve --no-mcp`."""
         excluded = [
@@ -908,13 +1120,15 @@ class PiAgentRuntime(AgentRuntime):
             "exit_plan_mode",
             "subagent",
         ]
-        if read_only:
-            excluded.extend(["bash", "write", "edit"])
         has_extra_dirs = any(Path(item).exists() for item in extra_directories)
-        tool_flags = (
-            ["--no-tools"]
-            if (read_only and not has_extra_dirs)
-            else ["--exclude-tools", ",".join(excluded)]
+        isolation_flags: list[str] = []
+        if read_only:
+            isolation_flags.extend(["--no-skills", "--no-prompt-templates", "--no-context-files"])
+            tool_flags = ["--tools", "read,grep,find,ls"] if has_extra_dirs else ["--no-tools"]
+        else:
+            tool_flags = ["--exclude-tools", ",".join(excluded)]
+        context_extension = stage_runtime_asset(
+            Path(__file__).resolve().with_name("context_window.ts"), "pi"
         )
         cmd = [
             str(executable),
@@ -925,82 +1139,68 @@ class PiAgentRuntime(AgentRuntime):
             "--no-approve",
             "--no-mcp",
             "--no-extensions",
+            "--extension",
+            str(context_extension),
+            "--forersi-auto-compact-tokens",
+            str(auto_compact_tokens),
+            *isolation_flags,
             *tool_flags,
         ]
         if model is not None:
             cmd.extend(["--model", model])
         if effort is not None:
             cmd.extend(["--thinking", effort])
+        accumulator = PiEphemeralStreamAccumulator(
+            fallback_model=model,
+            max_cost_usd=max_cost_usd,
+            pricing_overrides=load_pricing_overrides(),
+        )
         stdout, stderr, code, timed_out = await run_headless_cli(
             cmd,
             cwd=cwd,
             stdin_text=prompt,
             env=apply_harness_profile_environment("pi"),
             timeout_seconds=timeout_seconds,
+            stop_on_stdout_line=accumulator.observe_line,
         )
-        parsed = parse_pi_ephemeral_jsonl(stdout, fallback_model=model)
+        if accumulator.unpriced_model is not None and max_cost_usd is not None:
+            raise unpriced_budget_model_error(repr(accumulator.unpriced_model))
+        parsed = accumulator.build_result(stdout)
+        if parsed.budget_exceeded:
+            return parsed
         if timed_out:
             return replace(parsed, timed_out=True)
-        if code != 0 and not parsed.output:
-            detail = (stderr or stdout).strip()[-1200:] or f"exit status {code}"
-            raise ToolError(f"Ephemeral `pi -p` failed: {detail}")
+        if accumulator.last_error or (code != 0 and not parsed.output):
+            detail = (
+                accumulator.last_error
+                or (stderr or stdout).strip()[-1200:]
+                or f"exit status {code}"
+            )
+            raise EphemeralSubagentError(
+                f"Ephemeral `pi -p` failed: {detail}",
+                partial_result=parsed,
+            )
         return parsed
 
 
-def parse_pi_ephemeral_jsonl(
+def pi_list_models_matches(
     stdout: str,
     *,
-    fallback_model: str | None = None,
-) -> EphemeralSubagentResult:
-    """Extract assistant output text and usage from `pi -p --mode json` stdout."""
-    detected_model = fallback_model
-    texts: list[str] = []
-    inp = 0
-    cr = 0
-    cw = 0
-    out = 0
-    cost_sum = 0.0
-    saw_json = False
-    for record in iter_jsonl_dicts(stdout):
-        saw_json = True
-        msg = record.get("message")
-        if isinstance(msg, dict) and msg.get("role") == "assistant":
-            if isinstance(msg.get("model"), str) and msg["model"]:
-                prov = msg.get("provider")
-                detected_model = (
-                    f"{prov}/{msg['model']}"
-                    if isinstance(prov, str) and prov and "/" not in msg["model"]
-                    else str(msg["model"])
-                )
-            content = msg.get("content")
-            if isinstance(content, str) and content.strip():
-                texts.append(content.strip())
-            elif isinstance(content, list):
-                chunks = [
-                    str(part.get("text") or "").strip()
-                    for part in content
-                    if isinstance(part, dict) and part.get("type") == "text"
-                ]
-                if any(chunks):
-                    texts.append("\n".join(c for c in chunks if c))
-            if isinstance(usage := msg.get("usage"), dict):
-                inp += max(0, int_field(usage, "input"))
-                cr += max(0, int_field(usage, "cacheRead"))
-                cw += max(0, int_field(usage, "cacheWrite"))
-                out += max(0, int_field(usage, "output"))
-                if isinstance(cost_obj := usage.get("cost"), dict) and isinstance(
-                    cost_obj.get("total"), (int, float)
-                ):
-                    cost_sum += max(0.0, float(cost_obj["total"]))
-
-    final_output = texts[-1] if texts else ("" if saw_json else stdout.strip())
-    return EphemeralSubagentResult(
-        harness="pi",
-        model=detected_model,
-        output=final_output,
-        input_tokens=inp,
-        cache_read_tokens=cr,
-        cache_write_tokens=cw,
-        output_tokens=out,
-        provider_cost_usd=cost_sum if cost_sum > 0.0 else None,
-    )
+    base_model: str,
+    provider: str | None = None,
+) -> bool:
+    """Return whether `pi --offline --list-models` output lists `base_model` (and `provider` when given)."""
+    stripped = stdout.lstrip()
+    if not stripped or stripped.startswith(("No models available.", "No models matching ")):
+        return False
+    if provider is None:
+        return True
+    provider_lower = provider.strip().lower()
+    model_lower = base_model.strip().lower()
+    for line in stripped.splitlines():
+        parts = line.split()
+        if len(parts) < 2 or (parts[0].lower() == "provider" and parts[1].lower() == "model"):
+            continue
+        if parts[0].lower() == provider_lower and parts[1].lower() == model_lower:
+            return True
+    return False

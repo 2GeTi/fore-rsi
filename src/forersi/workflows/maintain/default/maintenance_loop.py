@@ -32,7 +32,10 @@ from forersi.workflow_runtimes.turn_errors import (
     AgentQuotaExhaustedError,
     AgentTransientTurnError,
 )
-from forersi.workflow_runtimes.working_register import append_working_register_reminder
+from forersi.workflow_runtimes.working_register import (
+    append_working_register_reminder,
+    should_replenish_full_principles,
+)
 from forersi.workflow_runtimes.workspace_patches import archive_retired_workspace
 from forersi.workflow_runtimes.workspace_provisioning import remove_provisioned_workspace
 
@@ -274,6 +277,7 @@ async def run_maintainer_graph_cycle(
 
     s1_spec = MAINTAIN_STATE_GRAPH.get(MaintainStep.SCOPE_AND_DESIGN)
     assert s1_spec.template is not None
+    compacted_stage1 = maintainer.reanchor_due
     stage1_ctx: dict[str, object] = {
         "revision": revision.revision_number,
         "task_file": revision.revision_file_path.resolve(),
@@ -290,6 +294,14 @@ async def run_maintainer_graph_cycle(
         "reference_sessions": workflow.reference_sessions,
         "graduation_paths": grad_paths,
         "principle_paths": principle_paths,
+        "principle_reanchor_paths": [str(p) for p in principle_paths],
+        "compaction_reanchor_due": compacted_stage1,
+        "replenish_full_principles": should_replenish_full_principles(
+            turn_index=maintainer.review_number,
+            stride=2,
+            compacted=compacted_stage1,
+            stage_inflection=bool(feedback),
+        ),
         "shared_directory": workflow.shared_directory,
         "step_tool": ScopeAndDesignPlan.tool_name,
     }
@@ -318,8 +330,9 @@ async def run_maintainer_graph_cycle(
                     completed=workflow.checkpoint.completed_slice_ids,
                 ),
                 retry_prompt=(
-                    "Complete causal/liability audit, primary sources, bidirectional tradeoffs, "
-                    f"and frozen slices via `{ScopeAndDesignPlan.tool_name}`."
+                    "Please give a brief clear summary reply if needed, then submit your "
+                    "blank-slate causal audit, primary references, route tradeoffs, and frozen "
+                    f"slices via `{ScopeAndDesignPlan.tool_name}`."
                 ),
             )
             maintainer.current_plan = plan
@@ -371,6 +384,7 @@ async def run_maintainer_graph_cycle(
                         if maintainer.current_execution is not None
                         else ()
                     )
+                    compacted_exec = maintainer.reanchor_due
                     execution = await cycle.run_step(
                         "execution",
                         SliceExecutionReport,
@@ -394,6 +408,12 @@ async def run_maintainer_graph_cycle(
                             "verification_plan": plan.verification_plan,
                             "feedback": feedback,
                             "principle_paths": principle_paths,
+                            "principle_reanchor_paths": [str(p) for p in principle_paths],
+                            "compaction_reanchor_due": compacted_exec,
+                            "replenish_full_principles": should_replenish_full_principles(
+                                turn_index=len(completed_ids) + 1,
+                                compacted=compacted_exec,
+                            ),
                             "create_tool": create_maintenance_candidate.__name__,
                             "step_tool": SliceExecutionReport.tool_name,
                         },
@@ -413,8 +433,9 @@ async def run_maintainer_graph_cycle(
                             )
                         ),
                         retry_prompt=(
-                            "Complete slice edits, subtraction, and probe/local checks, then "
-                            f"submit `{SliceExecutionReport.tool_name}`."
+                            "Please give a brief clear summary reply if needed, finish your slice "
+                            "verification, and submit via "
+                            f"`{SliceExecutionReport.tool_name}`."
                         ),
                     )
                     maintainer.current_execution = execution
@@ -498,6 +519,7 @@ async def run_maintainer_graph_cycle(
             latest_exec = maintainer.current_execution
             final_defects = latest_exec.unresolved_defects if latest_exec is not None else []
             final_touched = latest_exec.touched_or_reviewed_files if latest_exec is not None else []
+            compacted_settle = maintainer.reanchor_due
             decision = await cycle.run_step(
                 None,
                 MaintenanceTurnDecision,
@@ -521,6 +543,12 @@ async def run_maintainer_graph_cycle(
                     "review_path": maintainer.review_path,
                     "pool_items": workflow.exploration_pool.list(),
                     "stop_conditions": tuple(revision.task_submission.constraints.stop_conditions),
+                    "principle_reanchor_paths": [str(p) for p in principle_paths],
+                    "compaction_reanchor_due": compacted_settle,
+                    "replenish_full_principles": should_replenish_full_principles(
+                        turn_index=maintainer.review_number + len(completed_ids),
+                        compacted=compacted_settle,
+                    ),
                     "tool": MaintenanceTurnDecision.tool_name,
                 },
                 validate=lambda item: commit_maintenance_turn(maintainer, item),
@@ -535,7 +563,10 @@ async def run_maintainer_graph_cycle(
                     defects=final_defects,
                     touched=final_touched,
                 ),
-                retry_prompt=f"Finalize this cycle via `{MaintenanceTurnDecision.tool_name}`.",
+                retry_prompt=(
+                    "Please give a brief clear summary reply if needed and finalize this cycle "
+                    f"via `{MaintenanceTurnDecision.tool_name}`."
+                ),
             )
             workflow.checkpoint.pending_cycle_state.clear()
             return decision, None
@@ -684,9 +715,10 @@ async def execute_maintenance_decision(
                 ][:16]
                 patch_hint = f" (`{patch_path}`)" if patch_path and patch_path.is_file() else ""
                 workflow.checkpoint.pending_feedback = (
-                    f"[Checker premise/bloat reset on #{decision.candidate_id}] "
-                    f"Archived rejected diff{patch_hint} and reset worktree. "
-                    "Re-derive from blank-slate primary evidence:\n" + "\n".join(reason_lines)
+                    f"Blind review found a premise or bloat issue on #{decision.candidate_id}, so "
+                    f"I archived the rejected diff{patch_hint}, reset the worktree, and cleared the "
+                    "prior conversation. Please re-derive from blank-slate primary evidence:\n"
+                    + "\n".join(reason_lines)
                 )
                 return False, ("checker_premise_reset_requested",)
 
@@ -697,7 +729,10 @@ async def execute_maintenance_decision(
                 checker_model=checker_model,
                 record_entry=f"\n## Blind Checker Review (REWORK REQUESTED)\n\n{verdict.reason}\n",
             )
-            notice = f"[Checker requested rework on #{decision.candidate_id}] {verdict.reason}"
+            notice = (
+                f"Blind review asked for rework on #{decision.candidate_id} before promotion: "
+                f"{verdict.reason}"
+            )
             workflow.checkpoint.pending_feedback = (
                 f"{workflow.checkpoint.pending_feedback}\n\n{notice}"
                 if workflow.checkpoint.pending_feedback
@@ -759,7 +794,7 @@ async def execute_maintenance_decision(
         retry_delay_seconds=20.0,
     )
     if not verdict.approved:
-        notice = f"[Checker rejected session finish] {verdict.reason}"
+        notice = f"Blind review did not approve finishing the session yet: {verdict.reason}"
         workflow.checkpoint.pending_feedback = (
             f"{workflow.checkpoint.pending_feedback}\n\n{notice}"
             if workflow.checkpoint.pending_feedback
@@ -873,8 +908,9 @@ async def run_blind_check_passes(
                 base_directory=audit_base,
             ),
             retry_prompt=(
-                "Read complete modified/caller modules, reconcile target items and tests "
-                f"cleanly, then submit `{BlindTechnicalReview.tool_name}`."
+                "Without repeating module reads or checks you already finished, please address "
+                "any missing inspection or validation item above, summarize your Pass-1 findings "
+                f"briefly if you have not already, and submit them via `{BlindTechnicalReview.tool_name}`."
             ),
         )
         pass2_ctx: dict[str, object] = {
@@ -896,8 +932,9 @@ async def run_blind_check_passes(
                 is_zero_code_closure=zero_code,
             ),
             retry_prompt=(
-                "Verify code quality, bilingual docs, real checks, and PR authorization via "
-                f"`{MaintenanceCheckDecision.tool_name}`."
+                "Without repeating file reads or local checks you already ran, please address "
+                "any remaining Pass-2 validation item above, summarize your verdict briefly if "
+                f"you have not already, and submit it via `{MaintenanceCheckDecision.tool_name}`."
             ),
         )
     finally:
@@ -978,7 +1015,7 @@ def attach_maintain_register_tail(
         active_member=maintainer.get_full_name(),
         compaction_events=maintainer.observed_compaction_events,
         compaction_reanchor_due=(
-            maintainer.observed_compaction_events > 0 or step_name == MaintainStep.SETTLE_TURN.value
+            maintainer.reanchor_due or step_name == MaintainStep.SETTLE_TURN.value
         ),
         latest_steers=steers,
         dynamic_sections=build_maintain_register_sections(

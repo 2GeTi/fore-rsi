@@ -27,10 +27,12 @@ mutating them in place:
 
 from __future__ import annotations
 
+import ast
 import json
 import re
 import shutil
 import sqlite3
+from collections import deque
 from contextlib import ExitStack, suppress
 from dataclasses import dataclass
 from pathlib import Path
@@ -59,6 +61,7 @@ from forersi.workflow_runtimes.git_lineage import (
 )
 from forersi.workflow_runtimes.knowledge_base import import_reference_knowledge
 from forersi.workflow_runtimes.shared_docs import (
+    CODE_EXTENSIONS,
     EPHEMERAL_SHARED_DIRS,
     MAX_SHARED_PREVIEW_BYTES,
     MESSAGES_DIR_NAME,
@@ -66,6 +69,7 @@ from forersi.workflow_runtimes.shared_docs import (
     TEXT_EXTENSIONS,
     SharedDocs,
 )
+from forersi.workflow_runtimes.task_state import REFERENCE_LANDMARKS_FILENAME
 from forersi.workflow_runtimes.types import RequiredText, SingleLineText
 from forersi.workflow_runtimes.workspace_patches import apply_archived_workspace_patch
 from forersi.workflow_runtimes.workspace_provisioning import (
@@ -78,6 +82,8 @@ from forersi.workflow_runtimes.workspace_reclamation import (
     resolve_live_item_checkout,
     resolve_parent_checkout_source,
 )
+
+from .promotion_hooks import MATURE_PROMOTION_HOOK_FILENAME
 
 if TYPE_CHECKING:
     from forersi.workflow_runtimes.base_workflow import ReferenceSession
@@ -103,12 +109,16 @@ AUTHORITATIVE_SHARED_DOCS: tuple[str, ...] = (
     "operator_intent.md",
     "decision_ledger.md",
     "upstream_graduation.md",
+    REFERENCE_LANDMARKS_FILENAME,
+    MATURE_PROMOTION_HOOK_FILENAME,
 )
 STUDY_ONLY_SHARED_DOCS: frozenset[str] = frozenset(
     {
         "target_profile.md",
         "experiment_runbook.md",
         "operator_intent.md",
+        REFERENCE_LANDMARKS_FILENAME,
+        MATURE_PROMOTION_HOOK_FILENAME,
     }
 )
 WORKGROUP_CHAT_SHARED_FILENAMES: frozenset[str] = frozenset(
@@ -728,7 +738,7 @@ def commit_reference_adoption(
                 reference_dirs={ref.name: ref.directory for ref in workflow.reference_sessions},
             )
 
-            # Reset `estimated_seconds`, `prior_stage_durations`, and `experiment_duration_seconds`
+            # Reset `estimated_seconds` and `experiment_duration_seconds`
             # so `sum_experiment_compute` attributes 0s of prior-session GPU time to this session.
             adopted_targets = (
                 [t.model_copy(update={"expected_value": None}) for t in src_item.target_metrics]
@@ -746,8 +756,6 @@ def commit_reference_adoption(
                 experiment_spec=adopted_exp_spec,
                 experiment_commands=adopted_exp_commands,
                 estimated_seconds=None,
-                prior_stage_durations=[],
-                prior_stage_unit_durations=[],
                 experiment_duration_seconds=None,
                 experiment_unit_seconds=None,
                 active_work_seconds=None,
@@ -1037,19 +1045,6 @@ def archive_reference_shared_tree(src_root: Path, archive_root: Path) -> int:
     return archived_count
 
 
-def is_explicitly_referenced_in_authoritative_docs(
-    rel: Path,
-    authoritative_corpus: str,
-) -> bool:
-    """Return True when `rel` is explicitly cited inside authoritative `shared/` study/runbook docs."""
-    if not authoritative_corpus:
-        return False
-    rel_posix = rel.as_posix()
-    if rel_posix in authoritative_corpus or f"shared/{rel_posix}" in authoritative_corpus:
-        return True
-    return len(rel.parts) == 1 and rel.name in authoritative_corpus
-
-
 def copy_reference_shared_docs(
     reference_dir: Path,
     dest_shared_dir: Path,
@@ -1058,7 +1053,7 @@ def copy_reference_shared_docs(
     reference_name: str | None = None,
     include_study_docs: bool = True,
 ) -> int:
-    """Archive `<reference>/shared/` read-only and import only authoritative docs and referenced harnesses."""
+    """Archive `<reference>/shared/` read-only and import authoritative docs, hooks, and their transitive closure."""
     src_docs = SharedDocs(reference_dir)
     dest_root = dest_shared_dir.resolve()
     ref_session_str = str(reference_dir.resolve())
@@ -1078,16 +1073,15 @@ def copy_reference_shared_docs(
     src_root = src_docs.directory.resolve()
     archived_files = archive_reference_shared_tree(src_root, archive_root)
 
-    authoritative_texts: list[str] = []
+    seed_docs: dict[str, Path] = {}
     for doc_name in AUTHORITATIVE_SHARED_DOCS:
+        if not include_study_docs and doc_name in STUDY_ONLY_SHARED_DOCS:
+            continue
         doc_candidate = src_root / doc_name
         if doc_candidate.is_file() and not doc_candidate.is_symlink():
-            with suppress(OSError, UnicodeDecodeError):
-                authoritative_texts.append(
-                    doc_candidate.read_text(encoding="utf-8", errors="replace")
-                )
-    authoritative_corpus = "\n".join(authoritative_texts)
+            seed_docs[doc_name] = doc_candidate.resolve()
 
+    eligible_by_rel: dict[str, Path] = {}
     for candidate in sorted(src_root.rglob("*")):
         if candidate.is_symlink() or not candidate.is_file():
             continue
@@ -1104,20 +1098,29 @@ def copy_reference_shared_docs(
             continue
         if rel.name.lower() in WORKGROUP_CHAT_SHARED_FILENAMES:
             continue
+        if resolved.suffix.lower() not in TEXT_EXTENSIONS:
+            continue
 
         rel_posix = rel.as_posix()
         is_authoritative_doc = rel_posix in AUTHORITATIVE_SHARED_DOCS
         if is_authoritative_doc and not include_study_docs and rel_posix in STUDY_ONLY_SHARED_DOCS:
             continue
-        if not is_authoritative_doc:
-            if PER_ITEM_WRAPPER_RE.search(resolved.stem):
-                continue
-            if not is_explicitly_referenced_in_authoritative_docs(rel, authoritative_corpus):
-                continue
-
-        if resolved.suffix.lower() not in TEXT_EXTENSIONS:
+        if not is_authoritative_doc and PER_ITEM_WRAPPER_RE.search(resolved.stem):
             continue
-        target = (dest_root / rel).resolve()
+
+        eligible_by_rel[rel_posix] = resolved
+
+    selected_rel_paths = collect_referenced_shared_files(eligible_by_rel, seed_docs)
+    dest_name = dest_session_resolved.name
+    sessions_pattern = (
+        re.compile(rf"/sessions/{re.escape(ref_label)}(?=$|[/\\:;,)'\"\s`])")
+        if ref_label and dest_name and ref_label != dest_name
+        else None
+    )
+
+    for rel_posix in sorted(selected_rel_paths):
+        resolved = eligible_by_rel[rel_posix]
+        target = (dest_root / rel_posix).resolve()
         if not target.is_relative_to(dest_root) or target.exists():
             continue
         with suppress(OSError):
@@ -1126,8 +1129,8 @@ def copy_reference_shared_docs(
                 target.parent.mkdir(parents=True, exist_ok=True)
                 raw_text = resolved.read_text(encoding="utf-8", errors="replace")
                 updated_text = raw_text.replace(ref_session_str, dest_session_str)
-                dest_name = dest_session_resolved.name
-                if ref_label and dest_name and ref_label != dest_name:
+                if sessions_pattern is not None:
+                    updated_text = sessions_pattern.sub(f"/sessions/{dest_name}", updated_text)
                     for mutable_sub in ("candidates/", "runs/", "locks/", "scripts/"):
                         updated_text = updated_text.replace(
                             f"/{ref_label}/{mutable_sub}",
@@ -1154,6 +1157,136 @@ def copy_reference_shared_docs(
             copied,
         )
     return copied
+
+
+def collect_referenced_shared_files(
+    eligible_by_rel: dict[str, Path],
+    seed_docs: dict[str, Path],
+) -> set[str]:
+    """Compute the transitive reference closure of `seed_docs` across `eligible_by_rel` (including subdirectories)."""
+    selected: set[str] = {rel_posix for rel_posix in seed_docs if rel_posix in eligible_by_rel}
+    queue: deque[tuple[str, Path]] = deque(sorted(seed_docs.items()))
+    candidates_by_name: dict[str, list[str]] = {}
+    py_modules_by_stem: dict[str, list[str]] = {}
+    compiled_matchers: list[tuple[str, Path, Path, re.Pattern[str], re.Pattern[str]]] = []
+
+    for rel_posix, path in eligible_by_rel.items():
+        rel_obj = Path(rel_posix)
+        candidates_by_name.setdefault(path.name, []).append(rel_posix)
+        if path.suffix.lower() == ".py":
+            if len(rel_obj.parts) == 1:
+                py_modules_by_stem.setdefault(path.stem, []).append(rel_posix)
+            elif len(rel_obj.parts) == 2 and path.name == "__init__.py":
+                py_modules_by_stem.setdefault(rel_obj.parts[0], []).append(rel_posix)
+        explicit_re = re.compile(
+            rf"(?<![A-Za-z0-9_-])(?:shared/)?{re.escape(rel_posix)}(?![A-Za-z0-9_-]|\.[A-Za-z0-9_])"
+        )
+        bare_re = re.compile(
+            rf"(?<![A-Za-z0-9_-]){re.escape(path.name)}(?![A-Za-z0-9_-]|\.[A-Za-z0-9_])"
+        )
+        compiled_matchers.append((rel_posix, path, rel_obj.parent, explicit_re, bare_re))
+
+    while queue:
+        cur_rel, cur_path = queue.popleft()
+        text = ""
+        with suppress(OSError, UnicodeDecodeError):
+            text = cur_path.read_text(encoding="utf-8", errors="replace")
+        if not text:
+            continue
+
+        cur_suffix = cur_path.suffix.lower()
+        cur_parent = Path(cur_rel).parent
+        can_cite_bare_names = cur_suffix in CODE_EXTENSIONS or cur_suffix in (".md", ".markdown")
+        discovered: set[str] = set()
+
+        for other_rel, other_path, other_parent, explicit_re, bare_re in compiled_matchers:
+            if other_rel in selected:
+                continue
+            if explicit_re.search(text):
+                discovered.add(other_rel)
+                continue
+            if (
+                can_cite_bare_names
+                and (other_parent == cur_parent or len(candidates_by_name[other_path.name]) == 1)
+                and bare_re.search(text)
+            ):
+                discovered.add(other_rel)
+
+        if cur_suffix == ".py":
+            discovered.update(
+                resolve_python_shared_imports(
+                    text,
+                    cur_parent=cur_parent,
+                    eligible_by_rel=eligible_by_rel,
+                    py_modules_by_stem=py_modules_by_stem,
+                )
+            )
+
+        for found in sorted(discovered):
+            if found not in selected and found in eligible_by_rel:
+                selected.add(found)
+                queue.append((found, eligible_by_rel[found]))
+    return selected
+
+
+def resolve_python_shared_imports(
+    source_text: str,
+    *,
+    cur_parent: Path,
+    eligible_by_rel: dict[str, Path],
+    py_modules_by_stem: dict[str, list[str]],
+) -> set[str]:
+    """Resolve intra-`shared/` absolute and relative Python `import` / `from ... import` targets."""
+    matched: set[str] = set()
+    with suppress(SyntaxError, ValueError):
+        tree = ast.parse(source_text)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    top_mod = alias.name.split(".", 1)[0]
+                    matched.update(py_modules_by_stem.get(top_mod, ()))
+                    dotted = alias.name.replace(".", "/")
+                    for cand in (
+                        f"{dotted}.py",
+                        f"{dotted}/__init__.py",
+                        (cur_parent / f"{top_mod}.py").as_posix(),
+                    ):
+                        if cand in eligible_by_rel:
+                            matched.add(cand)
+            elif isinstance(node, ast.ImportFrom):
+                if node.level >= 1:
+                    parent_parts = list(cur_parent.parts)
+                    climb = node.level - 1
+                    if climb <= len(parent_parts):
+                        base_parts = parent_parts[: len(parent_parts) - climb]
+                        mod_parts = node.module.split(".") if node.module else []
+                        prefix = "/".join([*base_parts, *mod_parts])
+                        if prefix:
+                            for cand in (f"{prefix}.py", f"{prefix}/__init__.py"):
+                                if cand in eligible_by_rel:
+                                    matched.add(cand)
+                        for alias in node.names:
+                            if alias.name == "*":
+                                continue
+                            sub = "/".join([*base_parts, *mod_parts, alias.name])
+                            for cand in (f"{sub}.py", f"{sub}/__init__.py"):
+                                if cand in eligible_by_rel:
+                                    matched.add(cand)
+                elif node.module:
+                    top_mod = node.module.split(".", 1)[0]
+                    matched.update(py_modules_by_stem.get(top_mod, ()))
+                    dotted = node.module.replace(".", "/")
+                    for cand in (f"{dotted}.py", f"{dotted}/__init__.py"):
+                        if cand in eligible_by_rel:
+                            matched.add(cand)
+                    for alias in node.names:
+                        if alias.name == "*":
+                            continue
+                        sub = f"{dotted}/{alias.name}"
+                        for cand in (f"{sub}.py", f"{sub}/__init__.py"):
+                            if cand in eligible_by_rel:
+                                matched.add(cand)
+    return matched
 
 
 def strip_adoption_provenance(markdown_text: str) -> str:

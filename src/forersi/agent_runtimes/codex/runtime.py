@@ -16,6 +16,7 @@ from contextlib import suppress
 from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from typing import Any
 
 from mcp.server.mcpserver.exceptions import ToolError
 from websockets.exceptions import WebSocketException
@@ -40,6 +41,9 @@ from forersi.agent_runtimes.base_runtime import (
 from forersi.agent_runtimes.codex.app_server import (
     CodexAppServer,
     CodexAppServerError,
+    codex_context_config_overrides,
+    configured_codex_model,
+    read_codex_effective_config,
     resolve_codex_auto_compact_tokens,
 )
 from forersi.agent_runtimes.codex.threads import (
@@ -138,11 +142,10 @@ class CodexAgentRuntime(AgentRuntime):
         self.saved_thread_id: str | None = None
         self.pending_subagent_thread_ids: set[str] = set()
         self.launched_max_subagents: int | None = agent_config.max_subagents
-        self.launched_context_settings: tuple[int, int] = (
-            agent_config.context_window_tokens,
-            agent_config.auto_compact_percent,
-        )
+        self.launched_context_settings: int = agent_config.auto_compact_tokens
         self.launched_auto_compact_tokens: int | None = None
+        self.last_native_config: dict[str, Any] | None = None
+        self.last_codex_home: Path | None = None
         self.launched_system_prompt: str | None = None
         self.launched_directories: tuple[Path, ...] = self.accessible_directories()
         self.config_restart_pending = False
@@ -331,10 +334,7 @@ class CodexAgentRuntime(AgentRuntime):
         if (effective_prompt := self.effective_system_prompt()) is not None:
             settings.extend(["-c", f"developer_instructions={json.dumps(effective_prompt)}"])
         self.launched_max_subagents = self.agent_config.max_subagents
-        self.launched_context_settings = (
-            self.agent_config.context_window_tokens,
-            self.agent_config.auto_compact_percent,
-        )
+        self.launched_context_settings = self.agent_config.auto_compact_tokens
         self.launched_system_prompt = effective_prompt
         self.launched_directories = self.accessible_directories()
         self.acknowledge_profile_reload()
@@ -390,12 +390,12 @@ class CodexAgentRuntime(AgentRuntime):
         ]
 
     def refresh_agent_config(self) -> None:
-        """Schedule an `app_server` restart on the next idle boundary when subagent, context, directory, prompt, or account profile changes."""
-        self.sync_profile_reload_if_needed()
-        current_context = (
-            self.agent_config.context_window_tokens,
-            self.agent_config.auto_compact_percent,
-        )
+        """Schedule an `app_server` restart on the next idle boundary when subagent, compaction, directory, prompt, or account profile changes."""
+        if self.sync_profile_reload_if_needed():
+            self.launched_auto_compact_tokens = None
+            self.last_native_config = None
+            self.last_codex_home = None
+        current_context = self.agent_config.auto_compact_tokens
         if self.launched_context_settings != current_context:
             self.launched_auto_compact_tokens = None
         if self.app_server is not None and (
@@ -697,35 +697,31 @@ class CodexAgentRuntime(AgentRuntime):
     def record_model_selection(self, model: object, effort: object = None) -> None:
         """Invalidate cached `app-server` compact budget when the active Codex model changes live."""
         prior_model = self.live_model_selection[0] if self.live_model_selection else None
-        super().record_model_selection(model, effort)
-        current_model = self.live_model_selection[0] if self.live_model_selection else None
-        if current_model != prior_model:
+        cleaned = model.strip() if isinstance(model, str) else ""
+        if (
+            cleaned
+            and not (cleaned.startswith("<") and cleaned.endswith(">"))
+            and cleaned != prior_model
+        ):
             self.launched_auto_compact_tokens = None
+        super().record_model_selection(model, effort)
 
     def effective_auto_compact_tokens(self) -> int:
-        """Return Codex's effective auto-compaction token budget from `app-server` or `config.toml`."""
+        """Return Codex's effective auto-compaction threshold from `config/read`, or the target."""
         if self.launched_auto_compact_tokens is not None:
             return self.launched_auto_compact_tokens
-        codex_home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex").expanduser()
-        native: dict[str, object] = {}
-        config_file = codex_home / "config.toml"
-        if config_file.is_file():
-            with suppress(OSError, tomllib.TOMLDecodeError):
-                parsed = tomllib.loads(config_file.read_text(encoding="utf-8"))
-                if isinstance(parsed, dict):
-                    native = parsed
-        raw_default = native.get("model")
-        fallback_model = (
-            raw_default.strip() if isinstance(raw_default, str) and raw_default.strip() else None
-        )
-        active_model = self.model_selection()[0] or fallback_model
-        return resolve_codex_auto_compact_tokens(
-            native,
-            codex_home,
-            active_model,
-            context_window_tokens=self.agent_config.context_window_tokens,
-            auto_compact_percent=self.agent_config.auto_compact_percent,
-        )
+        if self.last_native_config is not None:
+            codex_home = self.last_codex_home or resolve_profile_config_dir("codex")
+            active_model = configured_codex_model(
+                self.last_native_config, self.model_selection()[0]
+            )
+            return resolve_codex_auto_compact_tokens(
+                self.last_native_config,
+                codex_home,
+                active_model,
+                auto_compact_tokens=self.agent_config.auto_compact_tokens,
+            )
+        return super().effective_auto_compact_tokens()
 
     @classmethod
     async def remove_workflow_storage(cls, workflow_directory: Path) -> None:
@@ -783,9 +779,10 @@ class CodexAgentRuntime(AgentRuntime):
             thread_id=existing,
             model=self.agent_config.model,
             effort=self.agent_config.effort,
-            context_window_tokens=self.agent_config.context_window_tokens,
-            auto_compact_percent=self.agent_config.auto_compact_percent,
+            auto_compact_tokens=self.agent_config.auto_compact_tokens,
         )
+        self.last_native_config = server.native_config
+        self.last_codex_home = server.codex_home
         self.launched_auto_compact_tokens = server.last_auto_compact_tokens
         if existing is None:
             try:
@@ -881,6 +878,7 @@ class CodexAgentRuntime(AgentRuntime):
         timeout_seconds: float | None = DEFAULT_EPHEMERAL_TIMEOUT_SECONDS,
         extra_directories: Sequence[Path] = (),
         read_only: bool = False,
+        auto_compact_tokens: int = AgentConfig.AUTO_COMPACT_TOKENS,
     ) -> EphemeralSubagentResult:
         """Execute `codex exec --ephemeral --json` without persisting host threads."""
         resolved_cwd = cwd.resolve()
@@ -891,6 +889,21 @@ class CodexAgentRuntime(AgentRuntime):
             if item != resolved_cwd:
                 add_dir_args.extend(["--add-dir", str(item)])
         sandbox_mode = "read-only" if read_only else "danger-full-access"
+        codex_home = resolve_profile_config_dir("codex")
+        native = await read_codex_effective_config(
+            executable,
+            codex_home=codex_home,
+            cwd=resolved_cwd,
+        )
+        context_overrides = codex_context_config_overrides(
+            native,
+            codex_home,
+            configured_codex_model(native, model),
+            auto_compact_tokens=auto_compact_tokens,
+        )
+        context_args: list[str] = []
+        for key, value in context_overrides.items():
+            context_args.extend(["-c", f"{key}={value}"])
         with TemporaryDirectory(prefix="forersi-codex-sub-") as tmp:
             last_msg_file = Path(tmp) / "last_message.txt"
             cmd = [
@@ -911,6 +924,7 @@ class CodexAgentRuntime(AgentRuntime):
                 "-c",
                 "features.multi_agent_v2=false",
                 *cls.NON_INTERACTIVE_SETTINGS,
+                *context_args,
             ]
             if model is not None:
                 cmd.extend(["-m", model])

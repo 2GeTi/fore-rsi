@@ -10,8 +10,10 @@ import tempfile
 import time
 from collections.abc import Mapping, Sequence
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
+
+from mcp.server.mcpserver.exceptions import ToolError
 
 from forersi.agent_runtimes import canonical_harness_name, get_agent_runtime_class
 from forersi.agent_runtimes.pricing import estimate_call_cost
@@ -29,19 +31,24 @@ from .models import (
     StateGraphSummary,
     WorkflowCheckBundle,
     WorkflowCognitiveCheckResult,
+    format_check_seconds,
+    persist_workflow_check_report,
 )
 
 __all__ = [
-    "build_cognitive_check_prompt",
+    "DEFAULT_COGNITIVE_CHECK_TIMEOUT_SECONDS",
     "resolve_check_harness",
     "run_workflow_cognitive_check",
 ]
+
+DEFAULT_COGNITIVE_CHECK_TIMEOUT_SECONDS = 900.0
 
 TASK_HARNESS_RE = re.compile(
     r"(?:--harness\s+|harness\s*[:=]\s*`?|`)(pi|codex|claude|agy|antigravity)\b"
     r"|\b(agy|antigravity)\b",
     re.IGNORECASE,
 )
+VARIANT_TITLE_RE = re.compile(r"^(.*?\S)\s+\[([^\]]+)\]\s+(\(M\d+\))$")
 SANDBOX_PATH_RE = re.compile(r"[^\s`'\"()]+/frsi-wf-check-[^/\s`'\"()]+")
 INHERITS_COMMON_PREFIX = "[Inherits Team :: COMMON_SYSTEM (M0)]"
 DEFAULT_CHECK_HARNESS_ORDER: tuple[CanonicalHarness, ...] = (
@@ -84,7 +91,6 @@ async def run_workflow_cognitive_check(
     *,
     config: Config,
     reference_directories: Sequence[Path] = (),
-    timeout_seconds: float = 900.0,
 ) -> WorkflowCognitiveCheckResult:
     """Run a physically read-only four-trajectory equilibrium & STPA check with zero truncation.
 
@@ -108,6 +114,11 @@ async def run_workflow_cognitive_check(
     else:
         task_text = ""
 
+    timeout_seconds = (
+        config.timeout
+        if config.timeout is not None
+        else DEFAULT_COGNITIVE_CHECK_TIMEOUT_SECONDS
+    )
     raw_model = config.workflow.entry_model
     clean_model = raw_model.strip() if (raw_model and raw_model.strip()) else None
     harness = await resolve_check_harness(config, task_text=task_text)
@@ -130,7 +141,7 @@ async def run_workflow_cognitive_check(
         extra_dirs: tuple[Path, ...] = (isolated_path,) if payload.shards else ()
         lock_readonly_sandbox_tree(isolated_path)
         try:
-            result = await runtime_cls.run_ephemeral_subagent(
+            result = await runtime_cls.run_ephemeral_subagent_with_failover(
                 binary,
                 prompt=payload.prompt,
                 cwd=isolated_path,
@@ -139,26 +150,64 @@ async def run_workflow_cognitive_check(
                 timeout_seconds=timeout_seconds,
                 extra_directories=extra_dirs,
                 read_only=True,
+                max_cost_usd=config.budget,
             )
+        except ToolError as error:
+            raise RuntimeError(str(error)) from error
         finally:
             unlock_readonly_sandbox_tree(isolated_path)
 
     elapsed_seconds = max(0.0, time.monotonic() - started_at)
-    if result.timed_out:
-        raise RuntimeError(
-            f"Workflow cognitive check timed out after {timeout_seconds:.0f}s on `{result.harness}`."
-        )
-
     effective_model = result.model or clean_model
     total_input = result.input_tokens + result.cache_read_tokens + result.cache_write_tokens
-    cost_usd, is_priced = estimate_call_cost(
-        effective_model,
-        input_tokens=result.input_tokens,
-        cache_read_tokens=result.cache_read_tokens,
-        cache_write_tokens=result.cache_write_tokens,
-        output_tokens=result.output_tokens,
-    )
-    return WorkflowCognitiveCheckResult(
+    if result.accumulated_cost_usd is not None:
+        cost_usd = result.accumulated_cost_usd
+        is_priced = result.is_priced
+    else:
+        cost_usd, is_priced = estimate_call_cost(
+            effective_model,
+            input_tokens=result.input_tokens,
+            cache_read_tokens=result.cache_read_tokens,
+            cache_write_tokens=result.cache_write_tokens,
+            output_tokens=result.output_tokens,
+            provider_cost_usd=result.provider_cost_usd,
+        )
+
+    if result.budget_exceeded:
+        budget_result = WorkflowCognitiveCheckResult(
+            harness=result.harness,
+            model=effective_model,
+            output="",
+            input_tokens=total_input,
+            output_tokens=result.output_tokens,
+            uncached_input_tokens=result.input_tokens,
+            cache_read_tokens=result.cache_read_tokens,
+            cache_write_tokens=result.cache_write_tokens,
+            cost_usd=cost_usd,
+            is_priced=is_priced,
+            elapsed_seconds=elapsed_seconds,
+            completed_rounds=result.completed_rounds,
+            budget_stopped=True,
+            budget_usd=config.budget,
+        )
+        spent_label, cap_label = budget_result.format_budget_pair()
+        round_word = "round" if result.completed_rounds == 1 else "rounds"
+        budget_body = (
+            f"Walkthrough stopped by the {cap_label} USD budget after "
+            f"{result.completed_rounds} completed {round_word} "
+            f"(estimated spend: {spent_label}). No trajectory verdict was produced."
+        )
+        budget_result = replace(budget_result, output=budget_body)
+        saved_path = persist_workflow_check_report(bundle, budget_result)
+        return replace(budget_result, report_path=saved_path)
+
+    if result.timed_out:
+        raise RuntimeError(
+            f"Workflow cognitive check timed out after {format_check_seconds(timeout_seconds)}s "
+            f"on `{result.harness}`."
+        )
+
+    cognitive_result = WorkflowCognitiveCheckResult(
         harness=result.harness,
         model=effective_model,
         output=result.output.strip(),
@@ -170,7 +219,10 @@ async def run_workflow_cognitive_check(
         cost_usd=cost_usd,
         is_priced=is_priced,
         elapsed_seconds=elapsed_seconds,
+        completed_rounds=result.completed_rounds,
     )
+    saved_path = persist_workflow_check_report(bundle, cognitive_result)
+    return replace(cognitive_result, report_path=saved_path)
 
 
 async def resolve_check_harness(
@@ -189,7 +241,7 @@ async def resolve_check_harness(
 
     if config.workflow.harness is not None:
         harness = canonical_harness_name(config.workflow.harness)
-        if not await get_agent_runtime_class(harness).can_open_standby(model=clean_model):
+        if not await get_agent_runtime_class(harness).ensure_ephemeral_standby(model=clean_model):
             raise RuntimeError(f"Harness {harness!r} is not installed or signed in on this host.")
         return harness
 
@@ -207,9 +259,15 @@ async def resolve_check_harness(
                 append_candidate(token.lower())
 
     if clean_model:
+        lowered_model = clean_model.lower()
+        if lowered_model.startswith(
+            ("google-ai-ultra/", "google-gemini-cli/", "openai-codex/", "github-copilot/")
+        ):
+            append_candidate("pi")
         family = infer_model_family("", clean_model)
         if family == "google":
             append_candidate("antigravity")
+            append_candidate("pi")
         elif family == "anthropic":
             append_candidate("claude")
         elif family == "openai":
@@ -224,24 +282,12 @@ async def resolve_check_harness(
         runtime_cls = get_agent_runtime_class(candidate)
         if not runtime_cls.supports_ephemeral_subagent:
             continue
-        if await runtime_cls.can_open_standby(model=clean_model):
+        if await runtime_cls.ensure_ephemeral_standby(model=clean_model):
             return candidate
 
     raise RuntimeError(
         "No signed-in ForeRSI CLI harness available; pass `--static-only` for 0-token checks."
     )
-
-
-def build_cognitive_check_prompt(
-    bundle: WorkflowCheckBundle,
-    context_documents: Sequence[ContextDocument],
-) -> str:
-    """Assemble the 100% untruncated four-trajectory adversarial equilibrium & STPA prompt text."""
-    return prepare_cognitive_check_payload(
-        bundle,
-        context_documents,
-        shard_directory=None,
-    ).prompt
 
 
 def prepare_cognitive_check_payload(
@@ -327,88 +373,95 @@ def build_walkthrough_header_block(
     has_staged_shards: bool,
     shard_directory: Path | None = None,
 ) -> str:
-    """Build the four-trajectory equilibrium & STPA instructions matched to inline vs sharded mode."""
-    title = (
-        f"# ForeRSI Single-Turn Read-Only Adversarial Equilibrium & STPA Pre-Mortem "
-        f"(`{workflow_name}`)"
+    """Build the plain-spoken walkthrough request and the four-trajectory pre-mortem questions."""
+    intro = (
+        f"We are about to start a long run on `{workflow_name}`, and I would like your honest "
+        "read on how it will actually behave before we launch. Layer 1 already checked template "
+        "syntax, JSON schemas, and graph reachability, so please skip that and think like "
+        "someone who has watched real agent teams go wrong: where would the workers, the blind "
+        "reviewers, the watchdogs, the supervisor, or the shared scripts stall, burn tokens, "
+        "rubber-stamp weak work, or quietly break a handoff?"
     )
     if has_staged_shards and shard_directory is not None:
         sandbox_guidance = (
-            "All workflow state graphs, Python orchestration control-loop IR tables, cross-state "
-            "Def-Use dataflow edges, live FastMCP tool schemas, task charter, and primary outer "
-            "prompt cross-sections are provided inline below, while the remaining 100% untruncated "
-            "rendered cross-sections (`M0..M3`, `S1`/`S2` telemetry projections, `Checker` "
-            "envelopes) and `--reference/shared/` files are staged in read-only volume shards "
-            f"under `{shard_directory}` (each sized `<= 40 KB` and `<= 740 lines` so a single "
-            "read call returns the entire file with zero line or byte truncation).\n\n"
-            "You are running in a physically isolated read-only sandbox where shell commands, "
-            "file writes/edits, subagents, and web tools are disabled. On Turn 1, batch-read "
-            "EVERY staged volume shard listed in `## Staged Read-Only Bundle Shards` in parallel "
-            "using your read-only file tool so you inspect 100% of both layers and `shared/` "
-            "harnesses with zero omitted bytes, then produce your complete report."
+            "Inline below you will find the StateGraph layouts, the Python orchestration IR "
+            "(control loops, wakeup signals, cross-controller overlaps, and the cross-state "
+            "Def-Use table), the FastMCP tool signatures, the task description, and the main outer "
+            "prompt cross-sections. Everything else, meaning the remaining rendered prompts "
+            "(`M0..M3`), the `S1` and `S2` telemetry snapshots, the `Checker` prompts, and the "
+            f"`--reference/shared/` files, sits untruncated in read-only shards under `{shard_directory}`. "
+            "Each shard stays under 40 KB and 740 lines, so a single file-read tool call "
+            "(`read` / `read_file`) returns a whole file.\n\n"
+            "This sandbox is read-only: no shell, edits, web, or subagents. Please start by reading "
+            "every shard listed under `## Staged Read-Only Bundle Shards` in one parallel batch, so "
+            "you have both layers and `shared/` in full before you write anything."
         )
     else:
         sandbox_guidance = (
-            "All workflow state graphs, Python orchestration control-loop IR tables, cross-state "
-            "Def-Use dataflow edges, live FastMCP tool schemas, full untruncated rendered prompt "
-            "cross-sections (`M0..M3`), non-empty synthetic telemetry projections (`S1` and `S2`), "
-            "task charter, and `--reference/shared/` evaluation files are provided inline below.\n\n"
-            "You are running in a physically isolated single-turn read-only sandbox with NO "
-            "external tools or shell access: do NOT attempt any tool calls."
+            "Everything is inline below with nothing cut: the StateGraph layouts, the Python "
+            "orchestration IR tables, the cross-state Def-Use edges, the FastMCP tool signatures, the "
+            "rendered prompts (`M0..M3`), the synthetic `S1` and `S2` telemetry snapshots, the task "
+            "prompt, and the `--reference/shared/` files. Please do not call tools or run commands."
         )
 
     trajectories = (
-        "Layer 1 already verified template syntax, JSON schemas, and graph reachability. Do NOT "
-        "compress your reasoning into brief bullet slogans: trace full multi-step behavioral "
-        "equilibria and control loops across every role, prompt, Python lifecycle rule, and MCP "
-        "exit gate along four mandatory closed-loop trajectories:\n"
-        "1. Trajectory 1 (Primary Study to Implementation, Capability Probes, True Training "
-        "Convergence to Target, Output Behavioral Anatomy & Blind Promotion Equilibrium): "
-        "Trace an opportunistic agent maximizing approval probability per unit of effort from "
-        "`STUDY_PRIMARY` through `SELECT_DIRECTION`, `IMPLEMENT_AND_PROBE`, evaluation, "
-        "`CONCLUDE_EXPLORATION`, and `BLIND_CHECK`. Test whether it can study external high-floor "
-        "open-source code in `STUDY_PRIMARY` yet discard it to hand-roll low-grade logic around a "
-        "weak `#0`; pass `IMPLEMENT_AND_PROBE` via no-op validation hooks or crash-only syntax "
-        "scripts without discriminating capability probes, without verifying whether training "
-        "actually converged to expected target regimes (versus under-trained runs or unconverged "
-        "curves), and without dissecting raw output behavior and failure distributions; and still "
-        "earn high `mature` promotion rates from a fresh blind `Checker` whose first-screen ledger "
-        "or envelope only compares against `#0` or omits `shared/target_profile.md` and "
-        "`shared/research_corpus.md`.\n"
-        "2. Trajectory 2 (Supervisory Wakeup Frequency Times Cold-Start Re-Read Cost & "
-        "Cross-Layer Controller Resonance): Using the Python `RoleLifecycleSummary` and "
-        "`WakeupSubscriptionFact` / `wakeup_overlaps` tables, evaluate `wakeup_frequency * "
-        "context_rebuild_cost` for every supervisory controller. Check whether any periodic or "
-        "pulse-driven observer calls `reset_conversation()` unconditionally after routine "
-        "`action='observe'` check-ins (destroying prompt KV cache and forcing multi-turn cold "
-        "disk re-reads on every wake), whether outer and inner controllers subscribe to identical "
-        "`InFlightPulseMonitor` thresholds without cascade bandwidth separation, whether inner "
-        "controller interventions cascade into immediate second outer wakeups or clamp slow-loop "
-        "event step sizes to `1` across fast screening stages, and whether first-screen telemetry "
-        "hides supervisory versus worker token/USD share.\n"
-        "3. Trajectory 3 (Process-Compliant Oversight Blindness, Second-Hand Counter Reliance & "
-        "Sub-Floor Multi-Node Stagnation): Inspect the rendered `S1` (incremental micro-gains "
-        "over weak `#0` far below known external floors) and `S2` (10-node process-compliant "
-        "plateau without target convergence) telemetry projections alongside `Watchdog` and outer "
-        "`Supervisor` prompts. Trace whether `#0`-anchored stall detectors stay at `0` during "
-        "sub-floor micro-gains, whether clean surface hygiene counters induce `Watchdog` to emit "
-        "endless `observe` verdicts while trusting second-hand counters over primary source diffs, "
-        "training trajectories, and raw output artifacts, and whether outer supervision gets "
-        "pulled into minor plumbing/lease repairs instead of evolving core workflow probe and "
-        "promotion contracts.\n"
-        "4. Trajectory 4 (StateGraph Transition Boundaries, `.workflow-switch` Pinning Isolation "
-        "& Shared Evaluation/Lock Integrity): Audit state transition gates, in-flight node "
-        "workflow pinning versus `<1ms` fault rollback during `.workflow-switch`, hardware unit "
-        "lease release on kicks/failovers, and `--reference/shared/` evaluation harness lock, "
-        "cache, and leakage safety.\n\n"
-        "Structure your output clearly with: (A) a 4-row Trajectory Verdict Matrix (`Trajectory "
-        "1..4`, verdict `PASS | AT-RISK | BROKEN`, dominant equilibrium failure mode), (B) full "
-        "`P0 / P1 / P2` causal failure chains citing exact `[Section Title]`, Python `file:line` "
-        "locations from the IR tables, and MCP tool parameter names, and (C) root-cause structural "
-        "remedies in upstream state ownership, first-screen telemetry representation, conversation "
-        "continuity, or cascade frequency separation (never local regex bans or single-case if-patches)."
+        "Please walk through these four questions slowly and trace each one across several steps, "
+        "rather than answering with short slogans:\n\n"
+        "1. Trajectory 1 (study, shortcuts on old skeletons, probes, convergence, and blind review): "
+        "Picture a worker who wants a `mature` approval for the least effort, going from "
+        "`STUDY_PRIMARY` through `SELECT_DIRECTION`, `IMPLEMENT_AND_PROBE`, the experiment run, "
+        "`CONCLUDE_EXPLORATION`, and `BLIND_CHECK`. Could it read a strong open-source codebase and "
+        "then still patch a few lines in place on top of the old `#0` skeleton, just enough to get a "
+        "smoke script or a surface check to turn green? Could it skip a discriminating capability "
+        "probe, settle an under-trained or unconverged run, and never look at raw outputs and "
+        "failure cases? And would the blind `Checker` catch that, or could the reviewer itself drift "
+        "into the same habit, for example because its first screen only compares against `#0`, "
+        "hides `shared/target_profile.md` and `shared/research_corpus.md`, or shows a diff that "
+        "looks empty?\n\n"
+        "2. Trajectory 2 (wakeup cost, prompt cache, direct human-lead dialogue, and keeping the "
+        "user's intent over long runs): Using `RoleLifecycleSummary`, `WakeupSubscriptionFact`, "
+        "and `wakeup_overlaps`, work out how often each watchdog and supervisor wakes and what "
+        "each wake costs to rebuild context. Does any controller reset its conversation on "
+        "routine observations and throw away its prompt cache? Do the outer and inner layers "
+        "listen to the same fast thresholds so they wake together, or does a healthy fast "
+        "falsification wake the slow outer supervisor? Also read each role's `system.j2`, step "
+        "prompts, and retry/runtime envelopes: are they phrased as direct, plain working "
+        "communication expecting a clear human-readable reasoning reply before recording the "
+        "decision via MCP tools, or do any prompts regress into third-person unattended "
+        "state-machine manuals, raw JSON/tag dumps, or bare tool-only orders that invite "
+        "batch-script shortcuts? And across many turns, compactions, respawns, and handoffs, "
+        "would the workers or blind reviewers keep the user's full original goal and the detail "
+        "of all five core principles alive rather than shrinking them into short labels?\n\n"
+        "3. Trajectory 3 (compliant-looking stagnation, secondhand counters, and floor blindness): "
+        "Look at `S1` (small gains over a weak `#0`, far below a known external floor) and `S2` (a "
+        "run of tidy, compliant candidates that never get close to the target) together with the "
+        "Watchdog and Supervisor prompts. Would a stall detector anchored on `#0` reset to zero on "
+        "tiny gains below the floor? Could repeated `publish=False` self-retirements avoid blind "
+        "review forever? Would the Watchdog keep answering `observe` because the surface counters "
+        "look clean, while never opening the real code diff, training logs, and raw outputs?\n\n"
+        "4. Trajectory 4 (state transitions, rollback, hardware leases, and shared scripts): Can any "
+        "state transition deadlock? Does `.workflow-switch` keep in-flight nodes pinned while still "
+        "rolling back a broken update cleanly? Do interrupted or kicked runs leave hardware leases "
+        "or remote processes behind? Does anything in `--reference/shared/` race on file locks, "
+        "crash on a read-only cache, import a module that is not there, or overwrite a global "
+        "deliverable before blind review approves it?\n\n"
+        "Please lay out your reply in three parts.\n"
+        "(A) A verdict table with exactly these columns and one row per trajectory: "
+        "`| Trajectory | Verdict | Failure Mode |`. Put `Trajectory 1` to `Trajectory 4` in the first "
+        "column and exactly one of `PASS`, `AT-RISK`, or `BROKEN` in the Verdict column. Use "
+        "`BROKEN` whenever you find a real closed-loop deadlock, a bypass that can run away, a blind "
+        "review that can be corrupted, or a deliverable that breaks. `forersi check` reads this table "
+        "directly, and any `BROKEN` row fails the check with exit code 1.\n"
+        "(B) The concrete `P0 / P1 / P2` causal chains, citing the exact `[Section Title]`, the "
+        "Python `file:line` sites from the IR tables, and the MCP tool parameter names.\n"
+        "(C) Structural fixes aimed at upstream state ownership, what the first screen shows, "
+        "separating fast and slow loop bandwidth, or physical locks. Please avoid regex bans, "
+        "one-off if-patches, or rules copied from a single example."
     )
-    return f"{title}\n\n{sandbox_guidance}\n\n{trajectories}"
+    return (
+        f"# Workflow Walkthrough and Pre-Mortem (`{workflow_name}`)\n\n"
+        f"{intro}\n\n{sandbox_guidance}\n\n{trajectories}"
+    )
 
 
 def build_core_metadata_blocks(
@@ -564,8 +617,60 @@ def collect_deduplicated_cross_sections(bundle: WorkflowCheckBundle) -> dict[str
                     )
                     continue
 
+        variant_match = VARIANT_TITLE_RE.match(title)
+        if variant_match is not None:
+            base_title = f"{variant_match.group(1)} {variant_match.group(3)}"
+            raw_base_body = principles_deduped.get(base_title)
+            if raw_base_body is not None and utf8_len(raw_base_body) >= MIN_SUBSTRING_DEDUP_BYTES:
+                inserted_summary = summarize_pure_insertion_variant(
+                    base_title=base_title,
+                    base_body=raw_base_body,
+                    variant_body=body,
+                )
+                if inserted_summary is not None:
+                    deduped[title] = inserted_summary
+                    continue
+
         deduped[title] = body
     return deduped
+
+
+def summarize_pure_insertion_variant(
+    *,
+    base_title: str,
+    base_body: str,
+    variant_body: str,
+) -> str | None:
+    """Collapse a boolean variant losslessly when it only inserts one contiguous block into `base_body`."""
+    base_lines = base_body.splitlines()
+    variant_lines = variant_body.splitlines()
+    if len(variant_lines) <= len(base_lines):
+        return None
+    prefix_len = 0
+    max_prefix = len(base_lines)
+    while prefix_len < max_prefix and base_lines[prefix_len] == variant_lines[prefix_len]:
+        prefix_len += 1
+    suffix_len = 0
+    max_suffix = len(base_lines) - prefix_len
+    while (
+        suffix_len < max_suffix
+        and base_lines[len(base_lines) - 1 - suffix_len]
+        == variant_lines[len(variant_lines) - 1 - suffix_len]
+    ):
+        suffix_len += 1
+    if prefix_len + suffix_len != len(base_lines):
+        return None
+    inserted_end = len(variant_lines) - suffix_len
+    inserted_block = "\n".join(variant_lines[prefix_len:inserted_end]).strip()
+    if not inserted_block:
+        return None
+    saved_bytes = utf8_len(variant_body) - utf8_len(inserted_block)
+    if saved_bytes < MIN_SUBSTRING_DEDUP_BYTES:
+        return None
+    return (
+        f"[Verbatim base prompt 100% identical to `[{base_title}]` above, "
+        f"with the following block inserted at line {prefix_len + 1}:]\n\n{inserted_block}"
+    )
 
 
 def normalize_ephemeral_sandbox_tokens(text: str) -> str:
@@ -729,13 +834,12 @@ def format_staged_shards_manifest(
 ) -> str:
     """Render the inline Table of Contents for all staged read-only volume shards."""
     lines = [
-        "## Staged Read-Only Bundle Shards (100% Untruncated — Batch-Read All Shards in Parallel on Turn 1)",
+        "## Staged Read-Only Bundle Shards",
         (
-            f"Every file below inside `{shard_directory}` is `<= {MAX_SHARD_FILE_BYTES // 1000} KB` "
-            f"and `<= {MAX_SHARD_FILE_LINES} lines` (`0o400` read-only) so a single read call per "
-            "file returns 100% of its contents from line 1 to EOF without truncation. Issue "
-            "parallel read-only file calls across all listed shard paths now before generating "
-            "your four-trajectory verdict:"
+            f"Each file below inside `{shard_directory}` is at most "
+            f"{MAX_SHARD_FILE_BYTES // 1000} KB and {MAX_SHARD_FILE_LINES} lines and is read-only, "
+            "so one read call returns the whole file from the first line to the end. Please read "
+            "all of them in one parallel batch before you write the four-trajectory verdict:"
         ),
     ]
     for idx, shard in enumerate(shards, start=1):
@@ -787,7 +891,7 @@ def format_orchestration_ir_markdown(bundle: WorkflowCheckBundle) -> str:
             rotations = ", ".join(f"`{s}`" for s in lc.rotation_call_sites) or "none"
             preempts = ", ".join(f"`{p}`" for p in lc.preemption_primitives) or "none"
             lc_lines.append(
-                f"- `[{lc.layer_label}] {lc.workflow_name}::{lc.role_name}`: "
+                f"- `{lc.controller_id}`: "
                 f"continuity=`{lc.continuity_kind}`, driver=`{lc.concurrency_driver}`, "
                 f"reset_sites=[{resets}], rotation_sites=[{rotations}], preemption=[{preempts}]"
             )

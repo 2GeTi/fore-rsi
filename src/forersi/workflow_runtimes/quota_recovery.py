@@ -104,6 +104,7 @@ MAX_ZERO_PROGRESS_HOST_RECOVERIES = 3
 
 ROLLING_QUOTA_KEYWORDS = (
     "quota",
+    "allowance",
     "billing limit",
     "insufficient_quota",
     "rate limit",

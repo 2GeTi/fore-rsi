@@ -197,6 +197,10 @@ class BaseWorkflow(ABC):
     workflow_name: ClassVar[str]
     agent_roles: ClassVar[Mapping[str, type[BaseAgent]]] = {}
     companion_role_names: ClassVar[frozenset[str]] = frozenset()
+    # Role names eligible for inbound `sidecar-watchdog` `preempt_and_steer` and
+    # `kick_and_respawn` actions. Read by `execute_watchdog_steers`, `execute_watchdog_kick`,
+    # `sidecar-watchdog` target validation, and `forersi check` orchestration IR extraction.
+    watchdog_preemptable_role_names: ClassVar[frozenset[str]] = frozenset()
     workflow_package_dir: ClassVar[Path | None] = None
     prompts_dirs: ClassVar[tuple[Path, ...]] = ()
     knowledge_base_dirs: ClassVar[tuple[Path, ...]] = ()
@@ -418,6 +422,11 @@ class BaseWorkflow(ABC):
         """Return `(workgroup_name, agent_name)` pairs active at pause when not `COMPLETED`."""
         return set()
 
+    def saved_workgroup_member_names(self, workgroup_name: str) -> tuple[str, ...]:
+        """Return saved member names belonging to `workgroup_name` awaiting lazy re-instantiation."""
+        group = self.workgroups.workgroups_by_name.get(workgroup_name)
+        return tuple(group.saved_member_names) if group is not None else ()
+
     def extra_role_tools(self, agent: BaseAgent) -> Sequence[AgentTool]:
         """Return additional workflow-bound MCP tools registered on `agent` alongside its core tools."""
         _ = agent
@@ -509,8 +518,7 @@ class BaseWorkflow(ABC):
                 model=chosen.model,
                 effort=chosen.effort,
                 max_subagents=chosen.max_subagents,
-                context_window_tokens=saved_team.effective_context_window_tokens,
-                auto_compact_percent=saved_team.effective_auto_compact_percent,
+                auto_compact_tokens=saved_team.effective_auto_compact_tokens,
             )
         return configs
 
@@ -1190,7 +1198,7 @@ class BaseWorkflow(ABC):
                 audience="global",
                 message=clean_msg,
             )
-            notice = f"[Team message · global from {sender_id} (`{channel_path}`)]\n{clean_msg}"
+            notice = f"Team message for everyone from {sender_id} (logged at `{channel_path}`):\n{clean_msg}"
             for group in self.workgroups.values():
                 if group.workgroup_name == "checkers":
                     continue
@@ -1200,7 +1208,7 @@ class BaseWorkflow(ABC):
                     ):
                         delivered_to.append(member.get_full_name())
                 if group.workgroup_name != self.config.GLOBAL_WORKGROUP_NAME:
-                    for saved_name in tuple(group.saved_member_names):
+                    for saved_name in self.saved_workgroup_member_names(group.workgroup_name):
                         if saved_name not in group.agents:
                             group.stash_saved_inbox(
                                 saved_name, [{"sender": sender_id, "message": notice}]
@@ -1245,7 +1253,7 @@ class BaseWorkflow(ABC):
             if (
                 matched_group.workgroup_name == self.config.GLOBAL_WORKGROUP_NAME
                 and all(is_entry_or_coordinator(a) for a in matched_group.agents.values())
-                and not matched_group.saved_member_names
+                and not self.saved_workgroup_member_names(matched_group.workgroup_name)
             ):
                 raise ValueError(
                     "Use scope='global' to broadcast across all working roles rather than targeting the Coordinator workgroup."
@@ -1258,15 +1266,15 @@ class BaseWorkflow(ABC):
                 message=clean_msg,
             )
             notice = (
-                f"[Team message · workgroup:{resolved_audience} from {sender_id} (`{channel_path}`)]\n"
-                f"{clean_msg}"
+                f"Team message for workgroup `{resolved_audience}` from {sender_id} "
+                f"(logged at `{channel_path}`):\n{clean_msg}"
             )
             for member in tuple(matched_group.agents.values()):
                 if is_eligible_recipient(member) and await self.deliver_agent_notice(
                     member, notice, sender=sender, steer=urgent
                 ):
                     delivered_to.append(member.get_full_name())
-            for saved_name in tuple(matched_group.saved_member_names):
+            for saved_name in self.saved_workgroup_member_names(matched_group.workgroup_name):
                 if saved_name not in matched_group.agents:
                     matched_group.stash_saved_inbox(
                         saved_name, [{"sender": sender_id, "message": notice}]
@@ -1292,7 +1300,9 @@ class BaseWorkflow(ABC):
             matched_group = self.workgroups.workgroups_by_name.get(workgroup_part.strip())
             if matched_group is not None:
                 target_agent = matched_group.agents.get(agent_part.strip())
-                if target_agent is None and agent_part.strip() in matched_group.saved_member_names:
+                if target_agent is None and agent_part.strip() in self.saved_workgroup_member_names(
+                    matched_group.workgroup_name
+                ):
                     saved_target = (matched_group, agent_part.strip())
         else:
             matches = [
@@ -1312,7 +1322,8 @@ class BaseWorkflow(ABC):
                 saved_matches = [
                     (candidate_group, raw_member)
                     for candidate_group in self.workgroups.values()
-                    if raw_member in candidate_group.saved_member_names
+                    if raw_member
+                    in self.saved_workgroup_member_names(candidate_group.workgroup_name)
                 ]
                 if len(saved_matches) == 1:
                     saved_target = saved_matches[0]
@@ -1333,7 +1344,9 @@ class BaseWorkflow(ABC):
                 audience=resolved_audience,
                 message=clean_msg,
             )
-            notice = f"[Team message · direct from {sender_id} (`{channel_path}`)]\n{clean_msg}"
+            notice = (
+                f"Direct note from teammate {sender_id} (logged at `{channel_path}`):\n{clean_msg}"
+            )
             if await self.deliver_agent_notice(target_agent, notice, sender=sender, steer=urgent):
                 delivered_to.append(resolved_audience)
             return {
@@ -1356,7 +1369,9 @@ class BaseWorkflow(ABC):
                 audience=resolved_audience,
                 message=clean_msg,
             )
-            notice = f"[Team message · direct from {sender_id} (`{channel_path}`)]\n{clean_msg}"
+            notice = (
+                f"Direct note from teammate {sender_id} (logged at `{channel_path}`):\n{clean_msg}"
+            )
             saved_workgroup.stash_saved_inbox(
                 saved_name, [{"sender": sender_id, "message": notice}]
             )

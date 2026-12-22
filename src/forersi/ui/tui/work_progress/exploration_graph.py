@@ -1088,15 +1088,6 @@ class ExplorationGraph(VirtualizedCardCanvas[RenderedCard]):
                     COLOR_SKY,
                 ),
             )
-        if status in ("approved", "exploring") and item.prior_stage_durations:
-            return (
-                (
-                    self.app.tr("Stage {stage} · implementing").format(
-                        stage=len(item.prior_stage_durations) + 1
-                    ),
-                    COLOR_BLUE,
-                ),
-            )
         if has_session_row or status in ("retired", "rejected", "blocked"):
             return ()
         if is_baseline and status == "mature":

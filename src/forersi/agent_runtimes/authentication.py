@@ -248,6 +248,7 @@ async def run_isolated_or_default_sign_in(
     sign_in_fn: Callable[[dict[str, str]], Awaitable[bool]],
     *,
     force_staged: bool = False,
+    custom_label: str | None = None,
 ) -> bool:
     """Run `sign_in_fn(child_env)` inside a staged isolated dir or `default`, promoting on success."""
     harness_name = normalize_budget_harness_key(harness_key)
@@ -273,7 +274,14 @@ async def run_isolated_or_default_sign_in(
         if not await sign_in_fn(child_env):
             return False
         if staging_dir is not None:
-            return finalize_staged_account_profile(harness_name, staging_dir) is not None
+            return (
+                finalize_staged_account_profile(
+                    harness_name,
+                    staging_dir,
+                    custom_label=custom_label,
+                )
+                is not None
+            )
         clear_profile_quota_exhaustion(harness_name, "default")
         write_active_profile_marker(harness_name, "default")
         return True

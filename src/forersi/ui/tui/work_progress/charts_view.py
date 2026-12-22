@@ -39,6 +39,7 @@ from forersi.reporting import (
     MeasuredBaseline,
     Observation,
     format_improvement_percent,
+    match_active_landmarks_for_key,
 )
 from forersi.reporting.chart_layout import (
     ChartSessionMeta,
@@ -277,9 +278,7 @@ class ProgressChartsView(Static):
         base_item = next((item for item in items_list if item.exploration_id == BASELINE_ID), None)
         landmarks = read_reference_landmarks(source_dir)
         matched_refs = tuple(
-            (lm.label, lm.value)
-            for lm in landmarks
-            if lm.condition == condition and lm.metric == metric
+            (lm.label, lm.value) for lm in match_active_landmarks_for_key(key, landmarks)
         )
         return build_chart_session_meta(
             condition=condition,

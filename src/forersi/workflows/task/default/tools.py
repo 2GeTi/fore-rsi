@@ -7,10 +7,9 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-import json
 import shutil
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from contextlib import suppress
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any, Literal
@@ -50,6 +49,12 @@ from forersi.workflow_runtimes.task_pool_workflow import (
     resume_pool_workflow,
     stop_pool_workflow,
 )
+from forersi.workflow_runtimes.task_state import (
+    ReferenceLandmark,
+    read_no_external_benchmarks_confirmed,
+    read_reference_landmarks,
+    write_discovered_landmarks,
+)
 from forersi.workflow_runtimes.types import RequiredText
 from forersi.workflow_runtimes.workgroup import Workgroup
 from forersi.workflow_runtimes.workspace_provisioning import (
@@ -60,6 +65,12 @@ from forersi.workflow_runtimes.workspace_reclamation import resolve_parent_check
 from forersi.workflows.sidecar.checker.checker import KnowledgeNoteProposal
 
 from .checkpoint import EvaluationMode, NextAction, TargetProfileStudyMode
+from .lease_teardown import (
+    InterruptedLeaseDisposition,
+    find_units_requiring_cleanup_command,
+    teardown_experiment_lease,
+    verify_and_release_interrupted_lease,
+)
 from .reference_adoption import (
     ReferenceAdoptionSubmission,
     ReferenceNodeSelection,
@@ -169,7 +180,6 @@ class CoordinatorAgent(BaseCoordinatorAgent):
                 self.submit_task,
                 self.request_exploration_direction,
                 self.relay_experiment_result,
-                self.confirm_experiment_cleanup,
                 self.resume_workflow,
                 self.stop_workflow,
             ),
@@ -239,11 +249,16 @@ class CoordinatorAgent(BaseCoordinatorAgent):
             source="Operator direction request (`Coordinator`)",
             note=cleaned,
         )
-        workflow.save_checkpoint()
-        workflow.explorers.wake_all()
+        intent_path = (workflow.session_directory / "shared" / "operator_intent.md").resolve()
+        relayed = await workflow.relay_operator_intent_update(
+            f"New operator direction recorded in `{intent_path}`: {cleaned}\n"
+            f"Re-read `{intent_path}` in full and align active work with the updated charter.",
+            sender=self.get_full_name(),
+        )
         return {
             "queued_direction": cleaned,
             "pending_count": len(workflow.checkpoint.requested_directions),
+            "relayed_to": relayed,
         }
 
     async def relay_experiment_result(
@@ -275,17 +290,6 @@ class CoordinatorAgent(BaseCoordinatorAgent):
         except DOMAIN_TOOL_ERRORS as error:
             raise ToolError(str(error)) from error
         return {"settled_experiment_id": eid}
-
-    async def confirm_experiment_cleanup(
-        self,
-        exploration_id: str,
-        *,
-        workflow: TaskDefaultWorkflow,
-    ) -> dict[str, object]:
-        """Release any interrupted hardware lease held by `exploration_id`."""
-        workflow.experiments.release_item_lease(exploration_id.strip())
-        workflow.save_checkpoint()
-        return {"released_exploration_id": exploration_id.strip()}
 
     async def resume_workflow(self, *, workflow: TaskDefaultWorkflow) -> dict[str, int]:
         """Resume a paused `TaskDefaultWorkflow` session."""
@@ -438,13 +442,18 @@ class ExplorerAgent(BaseAgent):
         discovered_landmarks: list[DiscoveredReferenceLandmark] | None = None,
         superseded_landmark_labels: list[str] | None = None,
         *,
+        no_external_benchmarks: bool = False,
         continue_study: bool = False,
     ) -> dict[str, object]:
-        """Advance or complete `STUDY_PRIMARY` while persisting `research_corpus.md`, `target_profile.md`, and optional `reference_landmarks.json`."""
+        """Advance or complete `STUDY_PRIMARY` while persisting `research_corpus.md`, `target_profile.md`, and `reference_landmarks.json`."""
         self.require_tool_submission("complete_primary_study")
         if not continue_study and not self.workflow.target_profile_path.is_file():
             raise ToolError(
                 f"Write `{self.workflow.target_profile_path}` on disk before finishing `complete_primary_study(continue_study=False)`."
+            )
+        if discovered_landmarks and no_external_benchmarks:
+            raise ToolError(
+                "Pass either `discovered_landmarks=[...]` or `no_external_benchmarks=True`, not both."
             )
         cleaned_summary = summary.strip()
         if study_mode == "refresh_reference_ceiling":
@@ -473,16 +482,51 @@ class ExplorerAgent(BaseAgent):
                         raise ToolError(
                             f"Update `{self.workflow.target_profile_path}` on disk with fresh ceiling-gap mechanisms and discriminating probes rather than rubber-stamping the inherited `--reference` profile."
                         )
+        if not continue_study:
+            prospective_landmarks = list(read_reference_landmarks(self.workflow.session_directory))
+            if superseded_landmark_labels:
+                superseded_clean = {
+                    lbl.strip() for lbl in superseded_landmark_labels if str(lbl).strip()
+                }
+                prospective_landmarks = [
+                    lm
+                    for lm in prospective_landmarks
+                    if lm.label not in superseded_clean
+                    and f"{lm.condition}/{lm.label}" not in superseded_clean
+                ]
+            has_landmarks_after = bool(discovered_landmarks) or bool(prospective_landmarks)
+            has_open_problem_confirm = no_external_benchmarks or (
+                not discovered_landmarks
+                and read_no_external_benchmarks_confirmed(self.workflow.session_directory)
+            )
+            if not has_landmarks_after and not has_open_problem_confirm:
+                raise ToolError(
+                    "Calibrate structured external floors and targets via `discovered_landmarks=[...]` "
+                    f"before finishing `complete_primary_study(continue_study=False)` so `{self.workflow.reference_landmarks_path}` "
+                    "is persisted on disk (or pass `no_external_benchmarks=True` only on a genuinely open problem "
+                    "with zero external open-source baselines, official references, or leaderboard benchmarks)."
+                )
         if not self.workflow.checkpoint.network_reachability:
             self.workflow.checkpoint.network_reachability = await asyncio.to_thread(
                 probe_network_reachability
             )
         landmarks_count: int | None = None
-        if discovered_landmarks is not None or superseded_landmark_labels:
+        if (
+            discovered_landmarks is not None
+            or superseded_landmark_labels
+            or no_external_benchmarks
+            or (not continue_study and not self.workflow.reference_landmarks_path.is_file())
+        ):
+            seed_landmarks = (
+                discovered_landmarks
+                if discovered_landmarks is not None
+                else list(read_reference_landmarks(self.workflow.session_directory))
+            )
             _, landmarks_count = persist_discovered_reference_landmarks(
                 self.workflow.session_directory,
-                discovered_landmarks,
+                seed_landmarks,
                 superseded_landmark_labels,
+                no_external_benchmarks=no_external_benchmarks,
             )
             self.workflow.request_report_refresh()
         next_round = self.workflow.checkpoint.study_rounds + 1
@@ -582,13 +626,26 @@ class ExplorerAgent(BaseAgent):
         }
 
     async def report_no_viable_direction(self, reason: str) -> dict[str, object]:
-        """Park this Explorer slot at 0 tokens until the frontier or requested directions change."""
+        """Park this Explorer slot at 0 tokens, or route to `STUDY_PRIMARY` / escalate when all slots deadlock."""
         self.require_tool_submission("report_no_viable_direction")
+        cleaned_reason = reason.strip()
         if self.bound_slot is not None:
-            self.bound_slot.no_viable_direction_parked = True
-            self.bound_slot.live_focus = None
+            next_step = self.workflow.explorers.resolve_all_parked_impasse(
+                self.bound_slot,
+                reason=cleaned_reason,
+            )
+            self.step_next_state = next_step
+            return {
+                "parked": self.bound_slot.no_viable_direction_parked,
+                "next_step": str(next_step),
+                "reason": cleaned_reason,
+            }
         self.step_next_state = ExplorerStep.SELECT_DIRECTION
-        return {"parked": True, "reason": reason.strip()}
+        return {
+            "parked": True,
+            "next_step": str(ExplorerStep.SELECT_DIRECTION),
+            "reason": cleaned_reason,
+        }
 
     async def submit_reference_adoption(
         self,
@@ -756,6 +813,7 @@ class ExplorerAgent(BaseAgent):
                 task_revision_number=rev_num,
                 record_entry=record_md,
             )
+            self.workflow.pin_node_workflow(eid)
             slot.active_item_id = eid
             slot.prose_fix_used = False
             slot.live_focus = None
@@ -878,13 +936,12 @@ class ExplorerAgent(BaseAgent):
         parent_notes: dict[str, str] | None = None,
         supersede_queued_ids: list[str] | None = None,
         parent_exploration_ids: list[str] | None = None,
-        continue_exploring: bool = False,
         disproof_summary: str | None = None,
         mechanism_family: str | None = None,
         external_refs: list[str] | None = None,
         working_mode_reflection: WorkingModeReflectionInput = "",
     ) -> dict[str, object]:
-        """Complete `IMPLEMENT_AND_PROBE` by queueing for measurement, checkpointing, or retiring on local probe disproof."""
+        """Complete `IMPLEMENT_AND_PROBE` by queueing for measurement, retiring on local probe disproof, or concluding."""
         self.require_tool_submission("submit_exploration_update")
         eid = exploration_id.strip()
         item = self.workflow.exploration_pool.get(eid)
@@ -934,28 +991,6 @@ class ExplorerAgent(BaseAgent):
         if spec_md:
             updates["experiment_spec"] = spec_md
 
-        def retire_superseded_queued_siblings() -> None:
-            if not supersede_queued_ids:
-                return
-            for raw_sup_id in supersede_queued_ids:
-                clean_sup_id = raw_sup_id.strip()
-                if not clean_sup_id or clean_sup_id == eid:
-                    continue
-                with suppress(FileNotFoundError):
-                    sup_item = self.workflow.exploration_pool.get(clean_sup_id)
-                    if sup_item.status == "queued_for_experiment":
-                        self.workflow.experiments.return_queued_item(
-                            clean_sup_id,
-                            reason=f"Superseded by #{eid}",
-                            retire=True,
-                        )
-
-        if continue_exploring and not has_experiment:
-            retire_superseded_queued_siblings()
-            self.workflow.exploration_pool.update(eid, updates, record_entry=record_md or None)
-            self.step_next_state = ExplorerStep.IMPLEMENT_AND_PROBE
-            return {"exploration_id": eid, "status": "exploring", "checkpointed": True}
-
         if not has_experiment and disproof_summary and eid != BASELINE_ID:
             reason_text = disproof_summary.strip()
             self.workflow.exploration_pool.update(
@@ -1001,7 +1036,19 @@ class ExplorerAgent(BaseAgent):
         except ValueError as error:
             raise ToolError(str(error)) from error
 
-        retire_superseded_queued_siblings()
+        if supersede_queued_ids:
+            for raw_sup_id in supersede_queued_ids:
+                clean_sup_id = raw_sup_id.strip()
+                if not clean_sup_id or clean_sup_id == eid:
+                    continue
+                with suppress(FileNotFoundError):
+                    sup_item = self.workflow.exploration_pool.get(clean_sup_id)
+                    if sup_item.status == "queued_for_experiment":
+                        self.workflow.experiments.return_queued_item(
+                            clean_sup_id,
+                            reason=f"Superseded by #{eid}",
+                            retire=True,
+                        )
         if has_experiment and self.workflow.has_team_experimenter():
             updates["status"] = "queued_for_experiment"
             self.workflow.exploration_pool.update(eid, updates, record_entry=record_md or None)
@@ -1125,6 +1172,7 @@ class ExperimenterAgent(BaseAgent):
             register_agent_tool(self.claim_experiment),
             register_agent_tool(self.set_experiment_capacity),
             register_agent_tool(self.track_experiment),
+            register_agent_tool(self.release_interrupted_lease),
             register_agent_tool(self.return_queued_experiment),
             register_agent_tool(self.submit_experiment_report),
             register_agent_tool(self.send_team_message),
@@ -1161,9 +1209,16 @@ class ExperimenterAgent(BaseAgent):
             with suppress(FileNotFoundError):
                 item = self.workflow.exploration_pool.get(eid)
                 item_dir = self.workflow.exploration_pool.item_directory(eid, item.name)
+                extra_flags = ""
+                if lease.interrupted:
+                    extra_flags += ", interrupted=True"
+                if lease.cleanup_command:
+                    extra_flags += f", cleanup_command={lease.cleanup_command!r}"
+                if lease.last_cleanup_status:
+                    extra_flags += f", last_cleanup_status={lease.last_cleanup_status!r}"
                 lines.append(
                     f"- Active lease `#{eid}` (`{item.name}`): units={list(lease.units)}, "
-                    f"mode=`{lease.evaluation_mode}`, pid={lease.pid}, "
+                    f"mode=`{lease.evaluation_mode}`, pid={lease.pid}{extra_flags}, "
                     f"estimated_seconds={lease.estimated_seconds}, note={lease.note!r}, "
                     f"artifacts=`{item_dir / 'artifacts'}`, report_json=`{item_dir / EXPERIMENT_REPORT_FILENAME}`"
                 )
@@ -1272,21 +1327,69 @@ class ExperimenterAgent(BaseAgent):
         estimated_seconds: int | None = None,
         note: str = "",
         pid: int | None = None,
+        cleanup_command: str = "",
         required_units: int | None = None,
         check_after_seconds: float | None = None,
     ) -> dict[str, object]:
-        """Track a detached background run or defer an item awaiting occupied capacity."""
+        """Track a detached background run (with optional remote/cloud `cleanup_command`) or defer awaiting capacity."""
         self.require_tool_submission("track_experiment", allow_multiple=True)
         eid = exploration_id.strip()
         if state == "waiting_for_capacity":
-            self.workflow.experiments.release_item_lease(eid, requeue=True)
             if required_units is not None and required_units >= 1:
                 self.workflow.exploration_pool.update(eid, required_units=int(required_units))
+            if eid in self.workflow.experiments.active_leases:
+                cleaned_ok, cleanup_detail = await teardown_experiment_lease(
+                    self.workflow.experiments,
+                    eid,
+                    reason=f"Deferred waiting_for_capacity ({self.agent_name})",
+                    requeue=True,
+                    deferred=True,
+                )
+                if not cleaned_ok:
+                    raise ToolError(
+                        f"Could not free active lease on `#{eid}` ({cleanup_detail}); "
+                        "verify process termination and call `release_interrupted_lease`."
+                    )
+            else:
+                self.workflow.experiments.release_item_lease(eid, requeue=True, deferred=True)
             self.tracked_in_turn.add(eid)
             self.workflow.save_checkpoint()
             return {"exploration_id": eid, "state": "waiting_for_capacity"}
 
+        item = self.workflow.exploration_pool.get(eid)
+        if item.status not in ("queued_for_experiment", "experimenting"):
+            raise ToolError(
+                f"Item `#{eid}` is `{item.status}`, not active; verify host cleanup and call "
+                "`release_interrupted_lease` to free its leased units."
+            )
+
         lease = self.workflow.experiments.active_leases.get(eid)
+        prospective_units = (
+            list(lease.units)
+            if lease is not None
+            else self.workflow.experiments.free_units()[: max(1, item.required_units)]
+        )
+        effective_commands = (
+            tuple(experiment_commands)
+            if experiment_commands
+            else (lease.experiment_commands if lease is not None else ())
+        )
+        effective_cleanup = cleanup_command.strip() or (
+            lease.cleanup_command if lease is not None else ""
+        )
+        remote_units = find_units_requiring_cleanup_command(
+            prospective_units,
+            self.workflow.experiments.resource_units,
+            experiment_commands=effective_commands,
+        )
+        if remote_units and not effective_cleanup:
+            raise ToolError(
+                f"Leased cross-host/cloud unit(s) {remote_units} require a non-empty "
+                "`cleanup_command` in `track_experiment` (for example `colab-pool -a <acct> "
+                "stop -s <job>` or `ssh <host> 'kill -TERM -<pgid>'`) so interrupted, "
+                "invalidated, or paused runs tear down remote compute cleanly."
+            )
+
         if lease is None:
             try:
                 lease = self.workflow.experiments.claim_units(
@@ -1298,8 +1401,20 @@ class ExperimenterAgent(BaseAgent):
                 )
             except ValueError as error:
                 raise ToolError(str(error)) from error
+        elif item.status == "queued_for_experiment":
+            self.workflow.exploration_pool.update(
+                eid,
+                status="experimenting",
+                experimenter_name=self.agent_name,
+                experimenter_model=self.agent_runtime.agent_config.model,
+            )
+        lease.owner = self.agent_name
         lease.pid = pid
         lease.note = note.strip()
+        if cleanup_command.strip():
+            lease.cleanup_command = cleanup_command.strip()
+        lease.interrupted = False
+        lease.last_cleanup_status = ""
         if experiment_commands:
             lease.experiment_commands = tuple(experiment_commands)
         if estimated_seconds is not None:
@@ -1308,7 +1423,37 @@ class ExperimenterAgent(BaseAgent):
         lease.due_at_monotonic = time.monotonic() + lease.check_after_seconds
         self.tracked_in_turn.add(eid)
         self.workflow.save_checkpoint()
-        return {"exploration_id": eid, "state": "running", "leased_units": list(lease.units)}
+        return {
+            "exploration_id": eid,
+            "state": "running",
+            "leased_units": list(lease.units),
+            "cleanup_command": lease.cleanup_command,
+        }
+
+    async def release_interrupted_lease(
+        self,
+        exploration_id: str,
+        verification_note: str,
+        *,
+        disposition: InterruptedLeaseDisposition = "requeue",
+        run_cleanup_command: bool = True,
+    ) -> dict[str, object]:
+        """Verify local/remote process termination and release an interrupted hardware lease directly."""
+        self.require_tool_submission("release_interrupted_lease", allow_multiple=True)
+        eid = exploration_id.strip()
+        try:
+            result = await verify_and_release_interrupted_lease(
+                self.workflow.experiments,
+                eid,
+                experimenter_name=self.agent_name,
+                verification_note=verification_note,
+                disposition=disposition,
+                run_cleanup_command=run_cleanup_command,
+            )
+        except ValueError as error:
+            raise ToolError(str(error)) from error
+        self.settled_in_turn.add(eid)
+        return result
 
     async def return_queued_experiment(
         self,
@@ -1329,12 +1474,43 @@ class ExperimenterAgent(BaseAgent):
         if eid == BASELINE_ID and (retire or disposition in ("retire", "supersede")):
             raise ToolError("Baseline `#0` cannot be retired by `return_queued_experiment`.")
         should_retire = retire or disposition in ("retire", "supersede")
+        cleaned_reason = reason.strip()
+        if eid in self.workflow.experiments.active_leases:
+            if disposition == "defer":
+                cleaned_ok, cleanup_detail = await teardown_experiment_lease(
+                    self.workflow.experiments,
+                    eid,
+                    reason=f"Deferred by {self.agent_name}: {cleaned_reason}",
+                    requeue=True,
+                    deferred=True,
+                )
+            else:
+                cleaned_ok, cleanup_detail = await teardown_experiment_lease(
+                    self.workflow.experiments,
+                    eid,
+                    reason=cleaned_reason,
+                    retire_reason=cleaned_reason if should_retire else None,
+                    bounce_reason=(
+                        None if should_retire else f"Bounced before measurement: {cleaned_reason}"
+                    ),
+                )
+            self.settled_in_turn.add(eid)
+            self.workflow.save_checkpoint()
+            self.workflow.explorers.wake_all()
+            if not cleaned_ok:
+                return {
+                    "exploration_id": eid,
+                    "disposition": disposition,
+                    "lease_cleanup_pending": cleanup_detail,
+                }
+            return {"exploration_id": eid, "disposition": disposition}
+
         if disposition == "defer":
             self.workflow.experiments.release_item_lease(eid, requeue=True, deferred=True)
         else:
             self.workflow.experiments.return_queued_item(
                 eid,
-                reason=reason.strip(),
+                reason=cleaned_reason,
                 retire=should_retire,
             )
         self.settled_in_turn.add(eid)
@@ -1382,64 +1558,23 @@ def append_working_mode_reflection_block(record_markdown: str, reflection: str) 
 
 def persist_discovered_reference_landmarks(
     session_directory: Path,
-    landmarks: Sequence[DiscoveredReferenceLandmark] | None,
+    landmarks: Sequence[DiscoveredReferenceLandmark | ReferenceLandmark] | None,
     superseded_labels: Sequence[str] | None = None,
+    *,
+    no_external_benchmarks: bool | None = None,
 ) -> tuple[Path, int]:
-    """Atomically merge and persist `STUDY_PRIMARY` landmarks to `<session>/shared/reference_landmarks.json`."""
-    target_path = (session_directory / "shared" / "reference_landmarks.json").resolve()
-    target_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-
-    existing_rows: list[dict[str, object]] = []
-    existing_superseded: list[str] = []
-    if target_path.is_file():
-        with suppress(OSError, UnicodeError, json.JSONDecodeError):
-            parsed = json.loads(target_path.read_text(encoding="utf-8"))
-            if isinstance(parsed, Mapping):
-                raw_landmarks = parsed.get("landmarks")
-                if isinstance(raw_landmarks, list):
-                    existing_rows = [
-                        dict(entry) for entry in raw_landmarks if isinstance(entry, Mapping)
-                    ]
-                raw_superseded = parsed.get("superseded_labels")
-                if isinstance(raw_superseded, list):
-                    existing_superseded = [
-                        str(lbl).strip() for lbl in raw_superseded if str(lbl).strip()
-                    ]
-
-    new_superseded = [str(lbl).strip() for lbl in (superseded_labels or ()) if str(lbl).strip()]
-    merged_superseded = list(dict.fromkeys((*existing_superseded, *new_superseded)))
-    superseded_set = set(new_superseded)
-
-    by_key: dict[tuple[str, str, str], dict[str, object]] = {}
-    for row in existing_rows:
-        cond = str(row.get("condition") or "default").strip() or "default"
-        metric = str(row.get("metric") or "").strip()
-        label = str(row.get("label") or "").strip()
-        if metric and label and label not in superseded_set:
-            by_key[(cond, metric, label)] = row
-
-    if landmarks is not None:
-        if not landmarks and not existing_rows:
-            by_key.clear()
-        for item in landmarks:
-            dumped = item.model_dump(mode="json")
-            cond = str(dumped.get("condition") or "default").strip() or "default"
-            metric = str(dumped["metric"]).strip()
-            label = str(dumped["label"]).strip()
-            dumped["condition"] = cond
-            dumped["metric"] = metric
-            dumped["label"] = label
-            by_key[(cond, metric, label)] = dumped
-            if label in merged_superseded:
-                merged_superseded.remove(label)
-
-    final_landmarks = list(by_key.values())
-    payload = {
-        "landmarks": final_landmarks,
-        "superseded_labels": merged_superseded,
-    }
-    write_private_text(target_path, json.dumps(payload, indent=2, ensure_ascii=False) + "\n")
-    return target_path, len(final_landmarks)
+    """Atomically merge and persist `STUDY_PRIMARY` landmarks via single-owner `write_discovered_landmarks`."""
+    normalized: list[ReferenceLandmark | dict[str, object]] = [
+        item if isinstance(item, ReferenceLandmark) else item.model_dump(mode="json")
+        for item in (landmarks or ())
+    ]
+    target_path = write_discovered_landmarks(
+        session_directory,
+        normalized,
+        tuple(superseded_labels or ()),
+        no_external_benchmarks=no_external_benchmarks,
+    )
+    return target_path, len(read_reference_landmarks(session_directory))
 
 
 def slugify_workspace_label(name: str) -> str:

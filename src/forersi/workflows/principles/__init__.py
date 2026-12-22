@@ -12,12 +12,14 @@ the standards relevant to their current task without inflating prompts.
 from __future__ import annotations
 
 from collections.abc import Sequence
+from functools import cache
 from pathlib import Path
 from typing import Literal
 
 __all__ = [
     "PRINCIPLES_DIR",
     "PrincipleTopic",
+    "read_core_principles_text",
     "resolve_principle_paths",
 ]
 
@@ -49,6 +51,12 @@ REPO_DOC_OVERRIDES: dict[PrincipleTopic, str] = {
 }
 
 
+@cache
+def read_core_principles_text() -> str:
+    """Return the canonical Tier-1 `core_principles.j2` text from disk."""
+    return (PRINCIPLES_DIR / WHEEL_TOPIC_FILENAMES["core"]).read_text(encoding="utf-8").strip()
+
+
 def resolve_principle_paths(
     topics: Sequence[PrincipleTopic],
     *,
@@ -56,7 +64,7 @@ def resolve_principle_paths(
 ) -> tuple[Path, ...]:
     """Return deduplicated on-disk paths for `topics`, preferring repo `docs/` when available.
 
-    Called by workflow agents and Socratic challenge builders so every layer references the
+    Called by workflow agents and re-anchor builders so every layer references the
     exact same standalone standard files without copying prose into prompts.
     """
     resolved_root = repository_root.expanduser().resolve() if repository_root is not None else None

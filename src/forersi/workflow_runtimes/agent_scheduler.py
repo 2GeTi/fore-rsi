@@ -29,6 +29,7 @@ from forersi.agent_runtimes.account_profiles import (
     models_match_quota_key,
     profile_exhausted_models,
     record_profile_quota_exhausted,
+    resolve_quota_exhaustion_key,
     select_healthy_backup_profile,
 )
 from forersi.agent_runtimes.quota_monitor import query_depleted_profile_reset_at
@@ -139,8 +140,7 @@ class AgentScheduler:
         self.default_elastic_slots: bool = default_elastic_slots
         self.team_elastic_slots: bool | None = None
         self.role_elastic_slots: dict[type[BaseAgent], bool] = {}
-        self.context_window_tokens: int = AgentConfig.CONTEXT_WINDOW_TOKENS
-        self.auto_compact_percent: int = AgentConfig.AUTO_COMPACT_PERCENT
+        self.auto_compact_tokens: int = AgentConfig.AUTO_COMPACT_TOKENS
         self.exhausted_models: set[tuple[CanonicalHarness, str | None]] = set()
         self.quota_tracked_pairs: set[tuple[CanonicalHarness, str | None]] = set()
         self.exhausted_reasons: dict[tuple[CanonicalHarness, str | None], str] = {}
@@ -276,8 +276,7 @@ class AgentScheduler:
                     model=model,
                     effort=effort,
                     max_subagents=slot_max_subagents,
-                    context_window_tokens=self.context_window_tokens,
-                    auto_compact_percent=self.auto_compact_percent,
+                    auto_compact_tokens=self.auto_compact_tokens,
                 )
                 role_prefix = agent_class.role_name.lower()
                 role_saved = workgroup.saved_agent_names.get(agent_class.role_name)
@@ -415,8 +414,7 @@ class AgentScheduler:
         self,
         role_allocations: Mapping[str, Sequence[AgentAllocation]],
         *,
-        context_window_tokens: int | None = None,
-        auto_compact_percent: int | None = None,
+        auto_compact_tokens: int | None = None,
         elastic_slots: bool | None = None,
     ) -> AsyncGenerator[None]:
         """Validate `role_allocations` before the caller commits, then publish new quotas.
@@ -509,35 +507,22 @@ class AgentScheduler:
                     self.exhausted_harnesses.pop(rh, None)
             subagents_changed = self.subagent_limits != updated_subagents
             self.subagent_limits = updated_subagents
-            next_window = (
-                context_window_tokens
-                if context_window_tokens is not None
-                else self.context_window_tokens
+            next_compact_tokens = (
+                auto_compact_tokens
+                if auto_compact_tokens is not None
+                else self.auto_compact_tokens
             )
-            next_compact = (
-                auto_compact_percent
-                if auto_compact_percent is not None
-                else self.auto_compact_percent
-            )
-            context_changed = (
-                next_window != self.context_window_tokens
-                or next_compact != self.auto_compact_percent
-            )
-            self.context_window_tokens = next_window
-            self.auto_compact_percent = next_compact
+            context_changed = next_compact_tokens != self.auto_compact_tokens
+            self.auto_compact_tokens = next_compact_tokens
             for member, slot in (*self.active_agents.items(), *self.dormant_agents.items()):
                 if slot[0] not in self.entry_roles or slot[0].role_name in role_allocations:
                     cfg = member.agent_runtime.agent_config
                     new_cap = updated_subagents.get(slot, AgentConfig.DEFAULT_MAX_SUBAGENTS)
                     cap_changed = cfg.max_subagents != new_cap
-                    member_ctx_changed = (
-                        cfg.context_window_tokens != next_window
-                        or cfg.auto_compact_percent != next_compact
-                    )
+                    member_ctx_changed = cfg.auto_compact_tokens != next_compact_tokens
                     if cap_changed or member_ctx_changed:
                         cfg.max_subagents = new_cap
-                        cfg.context_window_tokens = next_window
-                        cfg.auto_compact_percent = next_compact
+                        cfg.auto_compact_tokens = next_compact_tokens
                         member.agent_runtime.refresh_agent_config()
                         if cap_changed:
                             async with member.subagent_condition:
@@ -595,10 +580,11 @@ class AgentScheduler:
         else:
             resolved_profile = active_account_profile_id(harness)
         if resolved_profile != SIGNED_OUT_PROFILE_ID:
+            healthy_model = runtime.model_selection()[0] or agent_config.model
             clear_profile_quota_exhaustion(
                 harness,
                 resolved_profile,
-                model=agent_config.model,
+                model=healthy_model,
                 max_exhausted_at=turn_started_at,
             )
 
@@ -699,6 +685,13 @@ class AgentScheduler:
             exhausted_harness, exhausted_model = canonical_harness_name(cfg.harness), cfg.model
         exhausted_pair = (exhausted_harness, exhausted_model)
         raw_reason = (reason or "").strip()
+        runtime_model = agent.agent_runtime.model_selection()[0]
+        exhausted_quota_key = resolve_quota_exhaustion_key(
+            exhausted_harness,
+            exhausted_model,
+            runtime_model=runtime_model,
+            reason=raw_reason,
+        )
         now = time.time()
         deterministic_reset = extract_quota_reset_timestamp(raw_reason, now=now)
         launched_stamp = agent.agent_runtime.launched_profile_stamp
@@ -722,7 +715,7 @@ class AgentScheduler:
                         exhausted_harness, current_profile_id, now=now
                     )
                     if recorded_reset is not None
-                    and models_match_quota_key(exhausted_model, recorded_key)
+                    and models_match_quota_key(exhausted_quota_key, recorded_key)
                 ),
                 None,
             )
@@ -731,7 +724,7 @@ class AgentScheduler:
                 agent.agent_runtime.workflow_directory,
                 exhausted_harness,
                 current_profile_id,
-                model=exhausted_model,
+                model=runtime_model or exhausted_model,
             )
 
         async with self.scheduler_condition:
@@ -741,6 +734,7 @@ class AgentScheduler:
                     exhausted_harness,
                     current_profile_id,
                     model=exhausted_model,
+                    runtime_model=runtime_model,
                     reason=raw_reason,
                     resets_at=deterministic_reset,
                     now=now,
@@ -756,7 +750,7 @@ class AgentScheduler:
                     and any(
                         p.profile_id == live_active
                         and not any(
-                            models_match_quota_key(exhausted_model, key)
+                            models_match_quota_key(exhausted_quota_key, key)
                             for key, _ in p.exhausted_models
                         )
                         for p in list_account_profiles(exhausted_harness, now=now)
@@ -770,7 +764,7 @@ class AgentScheduler:
                 backup = select_healthy_backup_profile(
                     exhausted_harness,
                     current_profile_id=current_profile_id,
-                    model=exhausted_model,
+                    model=exhausted_quota_key,
                     now=now,
                 )
                 if backup is not None and activate_account_profile(
@@ -785,7 +779,7 @@ class AgentScheduler:
                         exhausted_harness,
                         current_profile_id,
                         backup.profile_id,
-                        exhausted_model or exhausted_harness,
+                        runtime_model or exhausted_model or exhausted_harness,
                     )
                     self.notify_quota_state_changed()
                     return self.has_healthy_role_quota(type(agent))
@@ -794,6 +788,31 @@ class AgentScheduler:
             self.exhausted_models.add(exhausted_pair)
             if current_profile_id != SIGNED_OUT_PROFILE_ID:
                 self.quota_tracked_pairs.add(exhausted_pair)
+                for role_quotas in self.quotas.values():
+                    for slot_harness, slot_model, _ in role_quotas:
+                        sibling_pair = (slot_harness, slot_model)
+                        if (
+                            slot_harness != exhausted_harness
+                            or slot_model is None
+                            or sibling_pair in self.exhausted_models
+                        ):
+                            continue
+                        if is_profile_model_exhausted(
+                            exhausted_harness, current_profile_id, slot_model, now=now
+                        ) and (
+                            select_healthy_backup_profile(
+                                exhausted_harness,
+                                current_profile_id=current_profile_id,
+                                model=slot_model,
+                                now=now,
+                            )
+                            is None
+                        ):
+                            self.exhausted_models.add(sibling_pair)
+                            self.quota_tracked_pairs.add(sibling_pair)
+                            if raw_reason:
+                                self.exhausted_reasons.setdefault(sibling_pair, raw_reason)
+                            newly_exhausted = True
             if raw_reason:
                 self.exhausted_reasons[exhausted_pair] = raw_reason
             quotas_mutated = self.transfer_depleted_role_quotas()

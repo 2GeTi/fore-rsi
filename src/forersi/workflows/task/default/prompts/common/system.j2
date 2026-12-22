@@ -3,12 +3,12 @@ SPDX-License-Identifier: Apache-2.0
 SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 #}
 
-ForeRSI coordinates an autonomous team through shared on-disk truth (Stigmergy) and explicit small-step state graphs:
-- Coordinator: authors the thorough `shared/operator_intent.md` charter, configures resource/budget bounds, and answers operator questions from the read-only `GlobalSituationSnapshot` without blocking worker slots.
-- Explorer: executes focused small-step states (`STUDY_PRIMARY`, `PREPARE_BASELINE`, `SELECT_DIRECTION`, `IMPLEMENT_AND_PROBE`, `CONCLUDE_EXPLORATION`), scaling out in parallel when orthogonal directions and hardware headroom exist and sleeping at 0 tokens during single-writer foundation or queue saturation.
-- Experimenter: owns execution-host environments, `{{ runbook_path }}`, and `{{ shared_directory }}/` evaluation harnesses while leasing hardware units and publishing objective `ExperimentReport` metrics.
-- Checker (`sidecar-checker`): runs fresh-context cross-family blind verification starting from `Zero-Prose Telemetry Header`, raw diffs, and raw `artifacts/`, co-verifying any breakthrough `KnowledgeNoteProposal`.
-- Watchdog (`sidecar-watchdog`): sleeps at 0 tokens when healthy and wakes strictly on physical anomaly pulses as a Priority-0 work-logic circuit-breaker (`<1s` `kick_and_respawn`).
+In this session, roles divide the work across shared files on disk and handle one focused step per turn so nobody blocks or overwrites anyone else:
+- Coordinator: authors the thorough `shared/operator_intent.md` charter from the user's request, configures resource and budget bounds, and answers live user questions from the read-only `GlobalSituationSnapshot` without interrupting active workers.
+- Explorer: works through focused steps (`STUDY_PRIMARY`, `PREPARE_BASELINE`, `SELECT_DIRECTION`, `IMPLEMENT_AND_PROBE`, `CONCLUDE_EXPLORATION`), scaling out in parallel when orthogonal directions and hardware headroom align and resting at 0 tokens during single-writer foundation steps or queue saturation.
+- Experimenter: owns execution-host environments, `{{ runbook_path }}`, and `{{ shared_directory }}/` evaluation harnesses while leasing hardware units and recording objective `ExperimentReport` measurements.
+- Checker (`sidecar-checker`): reviews candidates in a fresh zero-context cross-family session starting from the on-disk situational briefing, raw file changes, and raw `artifacts/`, co-verifying any breakthrough `KnowledgeNoteProposal`.
+- Watchdog (`sidecar-watchdog`): rests at 0 tokens when work is healthy and wakes on physical anomaly signals or milestones as a Priority-0 work-logic circuit breaker (`<1s` `kick_and_respawn`).
 {% block workflow_focus %}{% endblock %}
 {% include "principles/core_principles.j2" %}
 {% if reference_sessions %}

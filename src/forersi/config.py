@@ -41,16 +41,14 @@ type UiLanguage = Literal["en", "zh"]
 class AgentConfig:
     """Launch settings supplied when constructing a native agent runtime."""
 
-    CONTEXT_WINDOW_TOKENS: ClassVar[int] = 500_000
-    AUTO_COMPACT_PERCENT: ClassVar[int] = 80
+    AUTO_COMPACT_TOKENS: ClassVar[int] = 512_000
     DEFAULT_MAX_SUBAGENTS: ClassVar[int] = 5
 
     harness: str = "pi"
     model: str | None = None
     effort: ReasoningEffort | None = None
     max_subagents: int | None = DEFAULT_MAX_SUBAGENTS
-    context_window_tokens: int = CONTEXT_WINDOW_TOKENS
-    auto_compact_percent: int = AUTO_COMPACT_PERCENT
+    auto_compact_tokens: int = AUTO_COMPACT_TOKENS
 
 
 @dataclass
@@ -175,6 +173,16 @@ class Config:
     detach: Annotated[bool, arg(prefix_name=False)] = False
     # Run 0-token deterministic workflow contract checks and exit without invoking an LLM (`forersi check` only).
     static_only: Annotated[bool, arg(name="static-only", prefix_name=False)] = False
+    # Wall-clock timeout in seconds for the Layer-2 cognitive walkthrough (`forersi check` only).
+    timeout: Annotated[
+        float | None,
+        arg(name="timeout", metavar="SECONDS", prefix_name=False, help_behavior_hint=""),
+    ] = None
+    # Maximum estimated model spend in USD for the Layer-2 cognitive walkthrough (`forersi check` on `pi` only).
+    budget: Annotated[
+        float | None,
+        arg(name="budget", metavar="USD", prefix_name=False, help_behavior_hint=""),
+    ] = None
 
     workflow: WorkflowConfig = field(default_factory=WorkflowConfig)
     logging: LoggingConfig = field(default_factory=LoggingConfig)

@@ -921,7 +921,7 @@ def compact_workspace_path(details: ProgressDetails, raw_path: str) -> str:
 
 
 def format_experiment_timing(details: ProgressDetails, item: ExplorationItem) -> str | None:
-    """Return localized node active duration alongside concrete estimated/actual/prior durations."""
+    """Return localized node active duration alongside concrete estimated/actual durations."""
     app = details.app
     effective_elapsed = (
         app.usage_summary.active_seconds
@@ -952,25 +952,11 @@ def format_experiment_timing(details: ProgressDetails, item: ExplorationItem) ->
         parts.append(
             app.tr("estimated {duration}").format(duration=format_seconds(item.estimated_seconds))
         )
-    if item.experiment_duration_seconds is not None and (
-        node_secs is None
-        or node_secs != item.experiment_duration_seconds
-        or item.estimated_seconds is not None
-        or bool(item.prior_stage_durations)
+    exp_secs = item.total_experiment_seconds()
+    if (item.experiment_duration_seconds is not None or exp_secs > 0) and (
+        node_secs is None or node_secs != exp_secs or item.estimated_seconds is not None
     ):
-        parts.append(
-            app.tr("actual {duration}").format(
-                duration=format_seconds(item.experiment_duration_seconds)
-            )
-        )
-    if item.prior_stage_durations:
-        recorded = [format_seconds(s) for s in item.prior_stage_durations if s > 0]
-        if recorded:
-            parts.append(app.tr("prior stages: {stages}").format(stages=" → ".join(recorded)))
-        else:
-            parts.append(
-                app.tr("prior stages: {count}").format(count=len(item.prior_stage_durations))
-            )
+        parts.append(app.tr("actual {duration}").format(duration=format_seconds(exp_secs)))
     return " · ".join(parts) if parts else None
 
 
