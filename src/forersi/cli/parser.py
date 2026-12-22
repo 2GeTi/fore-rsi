@@ -101,9 +101,14 @@ def try_fast_parse_args(arguments: list[str]) -> Config | None:
             config.static_only = True
             idx += 1
             continue
+        if normalized == "--allow-risk" and not has_eq:
+            config.allow_risk = True
+            idx += 1
+            continue
         if normalized not in (
             "--session",
             "--ssh",
+            "--workflow",
             "--output-dir",
             "--cache-dir",
             "--timeout",
@@ -124,6 +129,8 @@ def try_fast_parse_args(arguments: list[str]) -> Config | None:
             config.session = value
         elif normalized == "--ssh":
             config.ssh = value
+        elif normalized == "--workflow":
+            config.workflow.workflow_name = value
         elif normalized == "--output-dir":
             config.output_dir = Path(value)
         elif normalized == "--cache-dir":

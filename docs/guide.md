@@ -86,7 +86,7 @@ Four habits keep long runs focused and easy to verify:
 - Separate stop conditions from budgets: Put scientific or engineering target scores in stop conditions, and keep time, token, USD (default `$80`), and per-backend caps in budgets so extending a budget later never alters the goal.
 - Isolate evaluation outputs: Write predictions, logs, and temporary build artifacts into `$ARTIFACTS_DIR` so candidate Git checkouts under `workspaces/` stay clean.
 
-Before starting a full run, inspect the rendered prompts, state graphs, and read-only three-pillar `READY`/`BLOCKED` readiness gate for the default `rsi-default` pair with `forersi check` (or add `--static-only` for a sub-second 0-token check, or `--workflow task-default` to check or run a single layer directly):
+Before starting a full run, inspect the unfolded prompts, state graphs, and read-only source-mounted `READY` / `RISK` / `BLOCKED` readiness gate for the default `rsi-default` pair with `forersi check` (or add `--static-only` for a 0-token static check, or `--workflow task-default` to check or run a single layer directly):
 
 ```bash
 forersi check --task house-prices-cpu

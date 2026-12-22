@@ -382,8 +382,12 @@ class WorkflowCheckApp(App[int], inherit_bindings=False):
             self.cognitive_task.cancel()
             with suppress(asyncio.CancelledError):
                 await self.cognitive_task
-        gate_failed = self.cognitive_result is not None and self.cognitive_result.fails_gate
-        exit_code = 1 if (self.bundle.violations or self.cognitive_error or gate_failed) else 0
+        if self.bundle.violations or self.cognitive_error:
+            exit_code = 1
+        elif self.cognitive_result is not None:
+            exit_code = self.cognitive_result.exit_code(allow_risk=self.config.allow_risk)
+        else:
+            exit_code = 0
         self.exit(exit_code)
 
     # ------------------------------------------------------------------

@@ -107,9 +107,39 @@ def compact_section_catalog_label(title: str) -> str:
 
 
 def build_inspector_entries(bundle: WorkflowCheckBundle) -> tuple[CheckInspectorEntry, ...]:
-    """Assemble ordered Tab 3 entries across primary prompts, coupled inner prompts, and files."""
+    """Assemble ordered Tab 3 entries across navigation index, growth profile, prompts, and files."""
     entries: list[CheckInspectorEntry] = []
-    for title, body in bundle.cross_sections.items():
+    if bundle.navigation_index_markdown:
+        nav_md = bundle.navigation_index_markdown
+        entries.append(
+            CheckInspectorEntry(
+                kind="prompt",
+                title="Navigation :: INDEX.md",
+                catalog_label="INDEX.md (Source Map)",
+                subtitle=f"Read-only mount navigation index ({bundle.workflow_name})",
+                content=nav_md,
+                lexer="markdown",
+                line_count=len(nav_md.splitlines()) or 1,
+                byte_size=len(nav_md.encode("utf-8", errors="replace")),
+            )
+        )
+    if bundle.prompt_growth_markdown:
+        growth_md = bundle.prompt_growth_markdown
+        entries.append(
+            CheckInspectorEntry(
+                kind="prompt",
+                title="Prompt Growth :: Turn 1..4 Byte Profile",
+                catalog_label="prompt_growth.md (Turn 1..4)",
+                subtitle=f"Uncompacted 4-turn byte profile ({bundle.workflow_name})",
+                content=growth_md,
+                lexer="markdown",
+                line_count=len(growth_md.splitlines()) or 1,
+                byte_size=len(growth_md.encode("utf-8", errors="replace")),
+            )
+        )
+    for sec in bundle.cross_sections:
+        title = f"{sec.role_name} :: {sec.template_name} [{sec.variant_label}]"
+        body = sec.rendered_text
         byte_size = len(body.encode("utf-8", errors="replace"))
         line_count = len(body.splitlines()) or 1
         entries.append(
@@ -127,7 +157,9 @@ def build_inspector_entries(bundle: WorkflowCheckBundle) -> tuple[CheckInspector
 
     inner = bundle.coupled_inner_bundle
     if inner is not None:
-        for inner_title, inner_body in inner.cross_sections.items():
+        for sec in inner.cross_sections:
+            inner_title = f"{sec.role_name} :: {sec.template_name} [{sec.variant_label}]"
+            inner_body = sec.rendered_text
             byte_size = len(inner_body.encode("utf-8", errors="replace"))
             line_count = len(inner_body.splitlines()) or 1
             entries.append(
@@ -206,13 +238,13 @@ def format_tab_label(
     if compact and zh:
         return {
             "walkthrough": "1 走查",
-            "contracts": f"2 状态与工具 ({tool_count})",
+            "contracts": f"2 契约 ({tool_count})",
             "sections": f"3 截面 ({entry_count})",
         }[tab_key]
     if compact:
         return {
-            "walkthrough": "1 Report",
-            "contracts": f"2 IR & Tools ({tool_count})",
+            "walkthrough": "1 Gate",
+            "contracts": f"2 Graph ({tool_count})",
             "sections": f"3 Prompts ({entry_count})",
         }[tab_key]
     if zh:
@@ -271,7 +303,7 @@ def build_masthead_badges(
             else:
                 label = f"BLOCKED budget ({rounds}r) {secs:.1f}s"
             status_text.append(label, style=f"bold {COLOR_ROSE}")
-        elif cognitive_result.fails_gate:
+        elif cognitive_result.overall_status == "BLOCKED":
             blocked_count = len(cognitive_result.blocked_pillars)
             if compact:
                 label = f"阻断({blocked_count})" if zh else f"BLOCKED({blocked_count})"
@@ -280,6 +312,15 @@ def build_masthead_badges(
             else:
                 label = f"BLOCKED ({blocked_count}) {secs:.1f}s"
             status_text.append(label, style=f"bold {COLOR_ROSE}")
+        elif cognitive_result.overall_status == "RISK":
+            risk_count = len(cognitive_result.risk_pillars)
+            if compact:
+                label = f"风险({risk_count})" if zh else f"RISK({risk_count})"
+            elif zh:
+                label = f"RISK ({risk_count} 项风险) {secs:.1f}s"
+            else:
+                label = f"RISK ({risk_count}) {secs:.1f}s"
+            status_text.append(label, style=f"bold {COLOR_AMBER}")
         else:
             status_text.append(f"READY {secs:.1f}s", style=f"bold {COLOR_GREEN}")
     else:

@@ -85,7 +85,7 @@ python eval.py --output-dir "$ARTIFACTS_DIR"
 - 区分停机条件与资源预算：只有代表最终达标的科学或工程指标才写进停止条件；时间、Token 和费用上限（默认 `$80`）写在预算里，后续追加预算时不会改动任务目标。
 - 隔离评测产物：将预测文件、日志与临时构建目录统一写进 `$ARTIFACTS_DIR`，保持节点代码工作区干净。
 
-正式开跑前，可先运行 `forersi check` 预检默认 `rsi-default` 及其联动的底层任务工作流，在交互式页面里翻看完整渲染提示词、状态图与只读三支柱 `READY`/`BLOCKED` 预检报告；加上 `--static-only` 可跑半秒内的零开销静态检查，加上 `--workflow task-default` 则只校验或单层运行任务本身：
+正式开跑前，可先运行 `forersi check` 预检默认 `rsi-default` 及其联动的底层任务工作流，在交互式页面里翻看未折叠渲染提示词、状态图与只读真源码挂载 `READY` / `RISK` / `BLOCKED` 三支柱预检报告；加上 `--static-only` 可跑零开销静态核验，加上 `--workflow task-default` 则只校验或单层运行任务本身：
 
 ```bash
 forersi check --task house-prices-cpu_zh

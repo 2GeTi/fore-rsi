@@ -70,6 +70,11 @@ def validate_config(config: Config, arguments: Sequence[str]) -> None:
         print("forersi: --static-only is only valid with 'forersi check'.", file=sys.stderr)
         raise SystemExit(2)
     if (
+        "--allow-risk" in supplied_options or config.allow_risk
+    ) and config.session_action != "check":
+        print("forersi: --allow-risk is only valid with 'forersi check'.", file=sys.stderr)
+        raise SystemExit(2)
+    if (
         "--timeout" in supplied_options or config.timeout is not None
     ) and config.session_action != "check":
         print("forersi: --timeout is only valid with 'forersi check'.", file=sys.stderr)

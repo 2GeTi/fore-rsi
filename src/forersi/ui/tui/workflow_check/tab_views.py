@@ -66,7 +66,7 @@ def build_walkthrough_renderable(
     language: UiLanguage,
     light_theme: bool,
 ) -> Group:
-    """Build Tab 1: coupled Layer-1 contract & control-IR verdict + Layer-2 three-pillar READY/BLOCKED report."""
+    """Build Tab 1: Layer-1 compiler contract verdict + Layer-2 `READY / RISK / BLOCKED` report."""
     zh = language == "zh"
     blocks: list[RenderableType] = []
     inner = bundle.coupled_inner_bundle
@@ -76,23 +76,26 @@ def build_walkthrough_renderable(
     total_branches = bundle.branches_checked + (inner.branches_checked if inner is not None else 0)
     total_graphs = len(bundle.state_graphs) + (len(inner.state_graphs) if inner is not None else 0)
     total_tools = combined_tool_count(bundle)
+    total_latches = len(bundle.latch_findings) + (
+        len(inner.latch_findings) if inner is not None else 0
+    )
     total_sections = len(bundle.cross_sections) + (
         len(inner.cross_sections) if inner is not None else 0
     )
 
     if zh:
-        static_title = "第 1 层 零 Token 双层耦合契约与控制回路核验"
+        static_title = "第 1 层 零 Token 跨语言静态分析与契约核验"
         static_sub = (
             f"{total_templates} 模板  {total_branches} 分支  "
             f"{total_graphs} 状态图  {total_tools} MCP 工具  "
-            f"{len(bundle.role_lifecycles)} 角色回路  {total_sections} 完整截面"
+            f"{total_latches} 状态门闩  {total_sections} 未折叠截面"
         )
     else:
-        static_title = "Layer 1  Zero-Token Coupled Contract & Control-Loop IR Check"
+        static_title = "Layer 1  Zero-Token Cross-Language Compiler & Contract Check"
         static_sub = (
             f"{total_templates} templates  {total_branches} branches  "
             f"{total_graphs} state graphs  {total_tools} MCP tools  "
-            f"{len(bundle.role_lifecycles)} role loops  {total_sections} full sections"
+            f"{total_latches} state latches  {total_sections} unfolded sections"
         )
     blocks.append(section_heading(static_title, static_sub))
 
@@ -117,7 +120,8 @@ def build_walkthrough_renderable(
                 else ""
             )
             verdict_prose.append(
-                f"全部 Jinja2 继承链、StateGraph 活性、FastMCP 参数契约及只读引用沙盒快照均已核验{coupled_note}。"
+                "Python 调用点到 Jinja2 契约绑定、双向 MCP 工具对齐、状态门闩闭合、"
+                f"异步事件循环阻塞图与只读引用快照均已核验{coupled_note}。"
             )
         else:
             coupled_note = (
@@ -126,14 +130,14 @@ def build_walkthrough_renderable(
                 else ""
             )
             verdict_prose.append(
-                "All Jinja2 inheritance chains, StateGraph liveness, FastMCP schemas, "
-                f"and zero-touch reference snapshots verified{coupled_note}."
+                "Python->Jinja2 call-site bindings, bidirectional MCP tool parity, state-latch "
+                f"closure, async blocking call-graph, and reference snapshots verified{coupled_note}."
             )
 
     action_row = Text(no_wrap=True)
     action_row.append_text(
         format_action_button(
-            "查看控制回路与工具" if zh else "Open IR & Tools",
+            "查看静态探测与工具" if zh else "Open Probes & Tools",
             action="app.switch_tab('contracts')",
             color=COLOR_BLUE,
         )
@@ -141,7 +145,7 @@ def build_walkthrough_renderable(
     action_row.append("  ")
     action_row.append_text(
         format_action_button(
-            "翻阅提示词与引用文件" if zh else "Browse Prompts & Files",
+            "翻阅 INDEX 与提示词" if zh else "Browse INDEX & Prompts",
             action="app.switch_tab('sections')",
             color=COLOR_SKY,
         )
@@ -175,33 +179,12 @@ def build_walkthrough_renderable(
             else:
                 blocks.append(OverviewNoteBlock(row, rail_text="  │ "))
 
-    merged_advisories = list(
-        dict.fromkeys(
-            (
-                *bundle.advisories,
-                *(inner.advisories if inner is not None else ()),
-            )
-        )
-    )
-    if merged_advisories:
-        blocks.append(Text(""))
-        if zh:
-            adv_title = f"零魔法控制回路与跨状态数据流提醒 ({len(merged_advisories)})"
-        else:
-            adv_title = f"Zero-Magic Control-Loop & Def-Use Advisories ({len(merged_advisories)})"
-        blocks.append(section_heading(adv_title))
-        for index, adv in enumerate(merged_advisories, start=1):
-            row = ProseText()
-            row.append(f"{index}. ", style=f"bold {COLOR_AMBER}")
-            row.append(adv)
-            blocks.append(OverviewNoteBlock(row, rail_text="  │ "))
-
     blocks.append(Text(""))
     walk_sub = cognitive_result.format_usage_summary() if cognitive_result is not None else ""
     if zh:
-        walk_title = "第 2 层 只读沙盒三支柱二元门预检 (READY / BLOCKED)"
+        walk_title = "第 2 层 只读真源码挂载三支柱预检 (READY / RISK / BLOCKED)"
     else:
-        walk_title = "Layer 2  Read-Only Three-Pillar Binary Readiness Gate (READY / BLOCKED)"
+        walk_title = "Layer 2  Read-Only Source-Mounted Three-Pillar Gate (READY / RISK / BLOCKED)"
     blocks.append(section_heading(walk_title, walk_sub))
 
     if phase == "skipped_violations":
@@ -226,29 +209,26 @@ def build_walkthrough_renderable(
         running_msg = ProseText()
         if zh:
             running_msg.append(
-                f"正在物理只读沙盒中执行三支柱二元预检 ({harness_hint} / {model_hint}，已耗时 {elapsed_int}s{limit_suffix})。\n",
+                f"正在 0o400 只读源码挂载树中执行全生命周期走查 ({harness_hint} / {model_hint}，已耗时 {elapsed_int}s{limit_suffix})。\n",
                 style=f"bold {COLOR_AMBER}",
             )
             running_msg.append(
-                f"已装载 {total_sections} 个未截断提示词截面、"
-                f"{len(bundle.role_lifecycles)} 条 Python 角色控制回路、"
-                f"{len(bundle.artifact_dataflows)} 条跨状态数据流与 "
-                f"{len(bundle.context_documents)} 份任务/引用文件（按窗口容量自动弹性分窗），禁用磁盘写入与外部命令。"
-                "等待期间可按 2 或 3 查看控制矩阵与完整提示词。"
+                f"已挂载目标工作流包、继承父包、{len(bundle.runtime_dep_files)} 个运行时依赖模块、"
+                f"{total_sections} 个未折叠提示词截面与 prompt_growth.md，仅开放只读浏览工具 (read/grep/find/ls)。"
+                "等待期间可按 2 或 3 查看静态探测表、INDEX.md 与完整提示词。"
             )
         else:
             running_msg.append(
-                f"Executing read-only three-pillar readiness gate "
+                f"Executing read-only source-mounted walkthrough "
                 f"({harness_hint} / {model_hint}, {elapsed_int}s elapsed{limit_suffix}).\n",
                 style=f"bold {COLOR_AMBER}",
             )
             running_msg.append(
-                f"Loaded {total_sections} untruncated prompt cross-sections, "
-                f"{len(bundle.role_lifecycles)} Python role lifecycles, "
-                f"{len(bundle.artifact_dataflows)} Def-Use dataflow edges, and "
-                f"{len(bundle.context_documents)} task/reference files in a 0o500 read-only sandbox "
-                "(elastically sharded across 1..N uncompacted windows when needed). "
-                "Press 2 or 3 anytime to inspect control matrices, MCP schemas, and prompts."
+                f"Mounted 0o400 workflow Python/Jinja2 package, MRO parents, "
+                f"{len(bundle.runtime_dep_files)} runtime dependency modules, "
+                f"{total_sections} unfolded cross-sections, and prompt_growth.md with read-only "
+                "file tools (read/grep/find/ls). Press 2 or 3 anytime to browse static probes, "
+                "INDEX.md, and prompts."
             )
         blocks.append(OverviewNoteBlock(running_msg, rail_text="  │ "))
     elif phase == "error":
@@ -268,6 +248,7 @@ def build_walkthrough_renderable(
         )
         blocks.append(OverviewNoteBlock(Group(err_msg, retry_row), rail_text="  │ "))
     elif cognitive_result is not None:
+        status = cognitive_result.overall_status
         if cognitive_result.budget_stopped:
             spent_label, cap_label = cognitive_result.format_budget_pair()
             banner = ProseText()
@@ -280,29 +261,44 @@ def build_walkthrough_renderable(
             else:
                 banner.append(cognitive_result.format_verdict_line(), style=f"bold {COLOR_ROSE}")
             blocks.append(OverviewNoteBlock(banner, rail_text="  │ "))
-        elif cognitive_result.fails_gate:
+        elif status == "BLOCKED":
             blocked_labels = ", ".join(item.pillar for item in cognitive_result.blocked_pillars)
             banner = ProseText()
             if zh:
-                banner.append("预检阻断 (BLOCKED)：", style=f"bold {COLOR_ROSE}")
-                banner.append(
-                    f"阻断支柱 {blocked_labels}"
-                    if blocked_labels
-                    else "报告里没有完整的三支柱 READY/BLOCKED 裁决矩阵"
-                )
+                banner.append("预检阻断 (BLOCKED，退出码 1)：", style=f"bold {COLOR_ROSE}")
+                if cognitive_result.citation_errors:
+                    banner.append(f"源码行号引用校验未通过 ({cognitive_result.citation_errors[0]})")
+                elif blocked_labels:
+                    banner.append(f"阻断支柱 {blocked_labels}")
+                else:
+                    banner.append("报告缺少完整的三支柱 READY/RISK/BLOCKED 裁决矩阵")
             else:
                 banner.append(cognitive_result.format_verdict_line(), style=f"bold {COLOR_ROSE}")
+            blocks.append(OverviewNoteBlock(banner, rail_text="  │ "))
+        elif status == "RISK":
+            risk_labels = ", ".join(item.pillar for item in cognitive_result.risk_pillars)
+            banner = ProseText()
+            if zh:
+                banner.append(
+                    "预检发现条件性风险 (RISK，默认退出码 3)：", style=f"bold {COLOR_AMBER}"
+                )
+                banner.append(
+                    f"风险支柱 {risk_labels}（确认可接受后传 --allow-risk 可按退出码 0 放行）。"
+                )
+            else:
+                banner.append(cognitive_result.format_verdict_line(), style=f"bold {COLOR_AMBER}")
             blocks.append(OverviewNoteBlock(banner, rail_text="  │ "))
         else:
             ready_banner = ProseText()
             if zh:
-                ready_banner.append("预检通过 (READY)：", style=f"bold {COLOR_GREEN}")
+                ready_banner.append("预检通过 (READY，退出码 0)：", style=f"bold {COLOR_GREEN}")
                 ready_banner.append("全部三项支柱均为 READY。")
             else:
                 ready_banner.append(
                     cognitive_result.format_verdict_line(), style=f"bold {COLOR_GREEN}"
                 )
             blocks.append(OverviewNoteBlock(ready_banner, rail_text="  │ "))
+
         if cognitive_result.report_path is not None:
             saved_line = ProseText()
             saved_line.append("完整报告: " if zh else "Saved report: ", style="dim")
@@ -314,6 +310,27 @@ def build_walkthrough_renderable(
         )
         blocks.append(MaxWidthBlock(md, max_width=PROSE_MAX_WIDTH, indent="  "))
 
+    merged_advisories = list(
+        dict.fromkeys(
+            (
+                *bundle.advisories,
+                *(inner.advisories if inner is not None else ()),
+            )
+        )
+    )
+    if merged_advisories:
+        blocks.append(Text(""))
+        if zh:
+            adv_title = f"静态分析提醒 ({len(merged_advisories)})"
+        else:
+            adv_title = f"Static Analysis Advisories ({len(merged_advisories)})"
+        blocks.append(section_heading(adv_title))
+        for index, adv in enumerate(merged_advisories, start=1):
+            row = ProseText()
+            row.append(f"{index}. ", style=f"bold {COLOR_AMBER}")
+            row.append(adv)
+            blocks.append(OverviewNoteBlock(row, rail_text="  │ "))
+
     return Group(*blocks)
 
 
@@ -322,7 +339,7 @@ def build_contracts_renderable(
     bundle: WorkflowCheckBundle,
     language: UiLanguage,
 ) -> Group:
-    """Build Tab 2: outer/inner `StateGraph`, Python control-loop IR, Def-Use edges, and MCP tools."""
+    """Build Tab 2: StateGraphs, latch closure, capacity valuation, async audit, wakeups, & tools."""
     zh = language == "zh"
     blocks: list[RenderableType] = []
     inner = bundle.coupled_inner_bundle
@@ -342,28 +359,26 @@ def build_contracts_renderable(
     blocks.append(section_heading(graph_heading, graph_sub))
 
     if not all_graphs:
-        if zh:
-            empty_msg = "当前工作流未声明显式 StateGraph，直接通过角色回合驱动运行。"
-        else:
-            empty_msg = (
-                "No declarative StateGraph declared on this workflow; "
-                "driven directly by role turn loops."
-            )
+        empty_msg = (
+            "当前工作流未声明显式 StateGraph，直接通过角色回合驱动运行。"
+            if zh
+            else "No declarative StateGraph declared on this workflow; driven directly by role turn loops."
+        )
         blocks.append(OverviewNoteBlock(ProseText(empty_msg, style="dim"), rail_text="  │ "))
     else:
         for scope_label, graph in all_graphs:
             blocks.append(Text(""))
             title_line = ProseText()
             title_line.append(f"  [{scope_label}] {graph.graph_name}", style=f"bold {COLOR_BLUE}")
-            role_label = "角色" if zh else "role"
-            title_line.append(f"   {role_label}: ", style="dim")
+            title_line.append("   角色: " if zh else "   role: ", style="dim")
             title_line.append(graph.role_name, style=f"bold {COLOR_SKY}")
             if graph.is_companion:
-                badge = " (伴随监督组件)" if zh else " (companion sidecar)"
-                title_line.append(badge, style=COLOR_LAVENDER)
+                title_line.append(
+                    " (伴随监督组件)" if zh else " (companion sidecar)",
+                    style=COLOR_LAVENDER,
+                )
             origins = ", ".join(graph.reset_origins) if graph.reset_origins else "entry"
-            origin_label = "   重置锚点: " if zh else "   reset_origins: "
-            title_line.append(origin_label, style="dim")
+            title_line.append("   重置锚点: " if zh else "   reset_origins: ", style="dim")
             title_line.append(origins, style=COLOR_GREEN)
             blocks.append(title_line)
 
@@ -395,7 +410,6 @@ def build_contracts_renderable(
                     ", ".join(step.allowed_next) if step.allowed_next else "terminal",
                     style=COLOR_GREEN,
                 )
-
                 purpose_line = ProseText(step.purpose, style="dim")
                 blocks.append(
                     OverviewNoteBlock(
@@ -405,21 +419,131 @@ def build_contracts_renderable(
                     )
                 )
 
+    # Layer-1 Probe Table 1: Capacity Boundary Valuations
+    all_caps = [
+        *bundle.capacity_profiles,
+        *(inner.capacity_profiles if inner is not None else ()),
+    ]
+    if all_caps:
+        blocks.append(Text(""))
+        blocks.append(
+            section_heading(
+                "并发槽位容量函数边界求值表"
+                if zh
+                else "Concurrency Slot-Capacity Boundary Valuation",
+                f"{len(all_caps)} functions",
+            )
+        )
+        for cap in all_caps:
+            cap_rows: list[RenderableType] = []
+            hdr = ProseText()
+            hdr.append(cap.function_name, style=f"bold {COLOR_BLUE}")
+            hdr.append(f"  @ {cap.source_location}", style="dim")
+            cap_rows.append(hdr)
+            for row in cap.rows:
+                r_line = ProseText()
+                badge_color = (
+                    COLOR_GREEN
+                    if row.finding_kind == "nominal"
+                    else (
+                        COLOR_ROSE if row.finding_kind == "mid_run_peer_collapse" else COLOR_AMBER
+                    )
+                )
+                r_line.append(f"{row.scenario}: ", style="bold")
+                r_line.append(f"active_slots={row.active_slots} ", style=f"bold {badge_color}")
+                r_line.append(f"[{row.finding_kind}] ", style=badge_color)
+                r_line.append(f"({row.inputs_repr}) — {row.detail}", style="dim")
+                cap_rows.append(r_line)
+            blocks.append(
+                OverviewNoteBlock(
+                    Group(*cap_rows),
+                    max_width=PROSE_MAX_WIDTH + 16,
+                    rail_text="    │ ",
+                )
+            )
+
+    # Layer-1 Probe Table 2: State-Latch Closure Matrix
+    all_latches = [
+        *bundle.latch_findings,
+        *(inner.latch_findings if inner is not None else ()),
+    ]
+    if all_latches:
+        blocks.append(Text(""))
+        blocks.append(
+            section_heading(
+                "状态门闩读写闭合矩阵" if zh else "State-Latch Read/Write Closure Matrix",
+                f"{len(all_latches)} latches",
+            )
+        )
+        for lf in all_latches:
+            lf_color = (
+                COLOR_ROSE
+                if lf.status in ("dead_unwritten_guard", "guarded_step_write_gap")
+                else (COLOR_AMBER if lf.status == "write_only" else COLOR_GREEN)
+            )
+            lf_line = ProseText()
+            lf_line.append(f"{lf.owner_name}.{lf.field_name}", style=f"bold {COLOR_BLUE}")
+            lf_line.append(f"  [{lf.status}]  ", style=f"bold {lf_color}")
+            lf_line.append(
+                f"reads={len(lf.read_locations)}, writes={len(lf.write_locations)} — {lf.detail}",
+                style="dim",
+            )
+            blocks.append(
+                OverviewNoteBlock(
+                    lf_line,
+                    max_width=PROSE_MAX_WIDTH + 16,
+                    rail_text="    │ ",
+                )
+            )
+
+    # Layer-1 Probe Table 3: Async Event-Loop Blocking Call-Graph Audit
+    all_async_chains = [
+        *bundle.async_blocking_chains,
+        *(inner.async_blocking_chains if inner is not None else ()),
+    ]
+    blocks.append(Text(""))
+    blocks.append(
+        section_heading(
+            "异步事件循环阻塞调用图核验" if zh else "Async Event-Loop Blocking Call-Graph Audit",
+            f"{len(all_async_chains)} chains",
+        )
+    )
+    if not all_async_chains:
+        clean_async = ProseText(
+            "所有 async def 路径均无未卸载的同步子进程或阻塞 I/O。"
+            if zh
+            else "Zero unoffloaded synchronous subprocesses or blocking I/O on async paths.",
+            style=COLOR_GREEN,
+        )
+        blocks.append(OverviewNoteBlock(clean_async, rail_text="    │ "))
+    else:
+        for ch in all_async_chains[:16]:
+            ch_color = COLOR_ROSE if ch.severity == "violation" else COLOR_AMBER
+            ch_line = ProseText()
+            loop_tag = " [O(N) loop]" if ch.loop_amplified else ""
+            ch_line.append(f"[{ch.severity.upper()}{loop_tag}] ", style=f"bold {ch_color}")
+            ch_line.append(" -> ".join(ch.call_chain))
+            blocks.append(
+                OverviewNoteBlock(
+                    ch_line,
+                    max_width=PROSE_MAX_WIDTH + 16,
+                    rail_text="    │ ",
+                )
+            )
+
+    # Role Continuity & Multi-Controller Wakeup Matrix
     if bundle.role_lifecycles or bundle.wakeup_subscriptions:
         blocks.append(Text(""))
         if zh:
-            ir_heading = "角色会话连续性与多控制器唤醒矩阵 (Python AST IR)"
+            ir_heading = "角色会话连续性与多控制器唤醒矩阵"
             ir_sub = (
-                f"{len(bundle.role_lifecycles)} 角色  "
-                f"{len(bundle.wakeup_subscriptions)} 唤醒触发源  "
-                f"{len(bundle.wakeup_overlaps)} 跨层重叠"
+                f"{len(bundle.role_lifecycles)} 角色  {len(bundle.wakeup_subscriptions)} 唤醒触发源"
             )
         else:
             ir_heading = "Role Conversation Continuity & Multi-Controller Wakeup Matrix"
             ir_sub = (
                 f"{len(bundle.role_lifecycles)} roles  "
-                f"{len(bundle.wakeup_subscriptions)} wakeup triggers  "
-                f"{len(bundle.wakeup_overlaps)} overlaps"
+                f"{len(bundle.wakeup_subscriptions)} wakeup triggers"
             )
         blocks.append(section_heading(ir_heading, ir_sub))
 
@@ -430,7 +554,7 @@ def build_contracts_renderable(
         for lc in bundle.role_lifecycles:
             hdr = ProseText()
             hdr.append(lc.controller_id, style=f"bold {COLOR_BLUE}")
-            hdr.append("   continuity: " if not zh else "   会话策略: ", style="dim")
+            hdr.append("   会话策略: " if zh else "   continuity: ", style="dim")
             cont_color = (
                 COLOR_ROSE
                 if lc.continuity_kind == "unconditional_per_turn_reset"
@@ -478,73 +602,6 @@ def build_contracts_renderable(
                 )
             )
 
-        if bundle.wakeup_overlaps:
-            for ov in bundle.wakeup_overlaps:
-                ov_row = ProseText()
-                ov_row.append(
-                    "跨控制器重叠: " if zh else "Wakeup overlap: ",
-                    style=f"bold {COLOR_AMBER}",
-                )
-                ov_row.append(ov)
-                blocks.append(
-                    OverviewNoteBlock(
-                        ov_row,
-                        max_width=PROSE_MAX_WIDTH + 16,
-                        rail_text="    │ ",
-                    )
-                )
-
-    if bundle.artifact_dataflows:
-        blocks.append(Text(""))
-        if zh:
-            df_heading = "跨状态共享产物、校验钩子与首屏账单流向 (Def-Use)"
-            df_sub = f"共 {len(bundle.artifact_dataflows)} 条通道"
-        else:
-            df_heading = "Cross-State Shared Artifact, Validation Hook & Telemetry Def-Use"
-            df_sub = f"{len(bundle.artifact_dataflows)} channels"
-        blocks.append(section_heading(df_heading, df_sub))
-
-        for edge in bundle.artifact_dataflows:
-            edge_hdr = ProseText()
-            edge_hdr.append(edge.channel_name, style=f"bold {COLOR_BLUE}")
-            edge_hdr.append(f"  ({edge.channel_kind})  ", style="dim")
-            strength_color = (
-                COLOR_AMBER
-                if edge.validation_strength in ("noop_default_hook", "unvalidated_optional")
-                else COLOR_GREEN
-            )
-            edge_hdr.append(edge.validation_strength, style=f"bold {strength_color}")
-
-            flow_line = ProseText()
-            flow_line.append("写入 (DEF): " if zh else "DEF: ", style="dim")
-            flow_line.append(
-                ", ".join(edge.producer_states) if edge.producer_states else "none",
-                style=COLOR_SKY,
-            )
-            flow_line.append("   消费 (USE): " if zh else "   USE: ", style="dim")
-            flow_line.append(
-                ", ".join(edge.consumer_states) if edge.consumer_states else "none",
-                style=COLOR_GREEN,
-            )
-            rows_list: list[RenderableType] = [edge_hdr, flow_line]
-            if edge.omitted_gatekeepers:
-                omit_line = ProseText()
-                omit_line.append(
-                    "缺失下游把关读取: " if zh else "Omitted gatekeepers: ",
-                    style=f"bold {COLOR_ROSE}",
-                )
-                omit_line.append(", ".join(edge.omitted_gatekeepers), style=COLOR_AMBER)
-                rows_list.append(omit_line)
-            if edge.evidence_locations:
-                rows_list.append(ProseText(", ".join(edge.evidence_locations), style="dim"))
-            blocks.append(
-                OverviewNoteBlock(
-                    Group(*rows_list),
-                    max_width=PROSE_MAX_WIDTH + 16,
-                    rail_text="    │ ",
-                )
-            )
-
     blocks.append(Text(""))
     if zh:
         tools_heading = "各角色 FastMCP 工具签名与必填契约"
@@ -554,9 +611,9 @@ def build_contracts_renderable(
         tools_sub = "* marks required parameters"
     blocks.append(section_heading(tools_heading, tools_sub))
 
-    append_role_tool_blocks(blocks, bundle.workflow_name, bundle.mcp_schemas, zh=zh)
+    _append_role_tool_blocks(blocks, bundle.workflow_name, bundle.mcp_schemas, zh=zh)
     if inner is not None:
-        append_role_tool_blocks(
+        _append_role_tool_blocks(
             blocks,
             f"inner:{inner.workflow_name}",
             inner.mcp_schemas,
@@ -566,7 +623,7 @@ def build_contracts_renderable(
     return Group(*blocks)
 
 
-def append_role_tool_blocks(
+def _append_role_tool_blocks(
     blocks: list[RenderableType],
     scope_label: str,
     mcp_schemas: Mapping[str, Mapping[str, Mapping[str, Any]]],
@@ -597,10 +654,7 @@ def append_role_tool_blocks(
                     sig.append(prop)
             sig.append(")")
             desc = str(tool_meta.get("description") or "").strip()
-            if desc:
-                item_group: RenderableType = Group(sig, ProseText(desc, style="dim"))
-            else:
-                item_group = sig
+            item_group: RenderableType = Group(sig, ProseText(desc, style="dim")) if desc else sig
             blocks.append(
                 OverviewNoteBlock(
                     item_group,
@@ -649,10 +703,11 @@ def build_sections_renderables(
         )
     )
     narrow_line2 = Text(no_wrap=True)
-    if zh:
-        narrow_stats = f"{current.line_count} 行  {current.byte_size:,} B  (100% 未截断)"
-    else:
-        narrow_stats = f"{current.line_count} lines  {current.byte_size:,} B  (100% untruncated)"
+    narrow_stats = (
+        f"{current.line_count} 行  {current.byte_size:,} B  (100% 未折叠)"
+        if zh
+        else f"{current.line_count} lines  {current.byte_size:,} B  (100% unfolded)"
+    )
     narrow_line2.append(narrow_stats, style="dim")
     narrow_selector = Group(narrow_line1, narrow_line2)
 
@@ -676,9 +731,9 @@ def build_sections_renderables(
             seen_groups.add(group_key)
             if group_key == "prompt":
                 heading_text = (
-                    f"主工作流提示词与账单 ({prompt_count})"
+                    f"导航索引与提示词截面 ({prompt_count})"
                     if zh
-                    else f"Rendered Prompts ({prompt_count})"
+                    else f"INDEX & Rendered Prompts ({prompt_count})"
                 )
             elif group_key == "inner_prompt":
                 heading_text = (
@@ -707,16 +762,16 @@ def build_sections_renderables(
 
     if zh:
         kind_badge = {
-            "prompt": "渲染后提示词与账单全文 (100% 未截断)",
-            "inner_prompt": "耦合内层提示词全文 (100% 未截断)",
+            "prompt": "导航索引或未折叠提示词全文",
+            "inner_prompt": "耦合内层未折叠提示词全文",
             "task": "任务规格全文",
             "reference": "引用会话 shared/ 或 knowledge_base/ 文件全文",
         }[current.kind]
         stats_sub = f"{kind_badge}  |  {current.line_count} 行  {current.byte_size:,} B"
     else:
         kind_badge = {
-            "prompt": "Full Rendered Prompt Cross-Section (100% untruncated)",
-            "inner_prompt": "Coupled Inner Prompt Cross-Section (100% untruncated)",
+            "prompt": "Navigation Index or Unfolded Prompt Cross-Section",
+            "inner_prompt": "Coupled Inner Unfolded Prompt Cross-Section",
             "task": "Task Specification",
             "reference": "Referenced Session shared/ or knowledge_base/ File",
         }[current.kind]

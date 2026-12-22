@@ -192,6 +192,8 @@ class Config:
     detach: Annotated[bool, arg(prefix_name=False)] = False
     # Run 0-token deterministic workflow contract checks and exit without invoking an LLM (`forersi check` only).
     static_only: Annotated[bool, arg(name="static-only", prefix_name=False)] = False
+    # Exit with status 0 instead of 3 when Layer-2 walkthrough reports RISK without BLOCKED (`forersi check` only).
+    allow_risk: Annotated[bool, arg(name="allow-risk", prefix_name=False)] = False
     # Wall-clock timeout in seconds for the Layer-2 cognitive walkthrough (`forersi check` only).
     timeout: Annotated[
         float | None,

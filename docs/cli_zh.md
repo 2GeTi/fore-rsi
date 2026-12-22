@@ -91,9 +91,10 @@ forersi stop --ssh gpu-box --session sglang-opt
 | `--output-dir PATH` | `./outputs` | 存放 `<output-dir>/<session>/` 的父目录；相对路径按所在 Git 仓库根目录解析，非 Git 目录按当前目录解析 |
 | `--cache-dir PATH` | `./cache` | 本地启动或恢复时跨分支、跨会话复用的仓库、虚拟环境与编译缓存目录（相对路径解析规则同上） |
 | `--detach` | `False` | 新建会话或 `resume` 已有会话时转入后台运行；在 `forersi check` 中跳过交互界面直接向标准输出打印报告 |
-| `--static-only` | `False` | 仅在 `forersi check` 中有效：执行半秒级零 Token 静态契约核验后立即退出 |
-| `--timeout SECONDS` | 无 | 仅在 `forersi check` 中有效：第 2 层只读分窗与汇总预检的总挂钟秒数上限，省略时沿用内置超时 |
-| `--budget USD` | 无 | 仅在 `forersi check` 搭配 `pi` 后端时有效：按分片子会话与汇总会话累计预估花费，超出 `USD` 美元上限即停止第 2 层预检（其他后端或无单价模型会在启动前报错退出） |
+| `--static-only` | `False` | 仅在 `forersi check` 中有效：执行零 Token 跨语言静态契约核验后立即退出 |
+| `--allow-risk` | `False` | 仅在 `forersi check` 中有效：当第 2 层无 `BLOCKED` 阻断但存在 `RISK` 条件性风险时，按退出码 `0` 放行而非默认退出码 `3` |
+| `--timeout SECONDS` | 无 | 仅在 `forersi check` 中有效：第 2 层只读源码挂载走查的总挂钟秒数上限，省略时沿用内置超时 |
+| `--budget USD` | 无 | 仅在 `forersi check` 搭配 `pi` 后端时有效：预估花费超出 `USD` 美元上限即停止第 2 层预检（其他后端或无单价模型会在启动前报错退出） |
 
 ## 工作流与 Agent 参数
 
@@ -142,9 +143,10 @@ forersi stop --ssh gpu-box --session sglang-opt
 
 | 退出码 | 含义 |
 | --- | --- |
-| `0` | 命令正常完成、`--help`、`--version`，或 `forersi check` 第 1 层零违规且第 2 层三项支柱全部为 `READY` |
-| `1` | 登录取消、`forersi check` 未通过（第 1 层契约或 `shared/*.py` 语法违规、第 2 层任一支柱为 `BLOCKED`、三支柱裁决表不完整、预检超时、触达 `--budget` 预算上限，或当前后端与模型不支持 `--budget`），或工作流运行时异常 |
+| `0` | 命令正常完成、`--help`、`--version`，或 `forersi check` 第 1 层零违规且第 2 层三项支柱全部为 `READY`（或带 `--allow-risk` 确认放行 `RISK`） |
+| `1` | 登录取消、`forersi check` 未通过（第 1 层契约或 `shared/*.py` 语法违规、第 2 层任一支柱为 `BLOCKED`、源码行号引用校验失败、三支柱裁决表不完整、预检超时、触达 `--budget` 预算上限，或当前后端与模型不支持 `--budget`），或工作流运行时异常 |
 | `2` | 命令语法错误、参数组合冲突、`--skill` 未找到或短名存在多分类歧义，或会话目标不合法 |
+| `3` | `forersi check` 未传入 `--allow-risk` 时，第 2 层无 `BLOCKED` 阻断但至少一项支柱报告了 `RISK` 条件性风险 |
 | `128 + signal` | 进程收到系统信号终止：`129`（`SIGHUP`）、`130`（`SIGINT` / `Ctrl+C`）或 `143`（`SIGTERM`） |
 
 ## 会话目录结构

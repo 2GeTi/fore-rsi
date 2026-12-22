@@ -712,10 +712,12 @@ async def execute_maintenance_decision(
                 )
                 if cand.code_workspace_path and worktree_path.is_dir():
                     resolved_wt = worktree_path.resolve()
-                    reset_maintenance_worktree_to_base(
+                    base_rev = resolve_worktree_base_revision(workflow, resolved_wt, cand)
+                    await asyncio.to_thread(
+                        reset_maintenance_worktree_to_base,
                         resolved_wt,
                         parent_base=parent_wt,
-                        git_base=resolve_worktree_base_revision(workflow, resolved_wt, cand),
+                        git_base=base_rev,
                     )
                 workflow.checkpoint.pending_cycle_state.clear()
                 workflow.checkpoint.completed_slice_ids.clear()
