@@ -1225,7 +1225,10 @@ def extract_controller_wakeups(
     criteria_tag = (
         f"InFlightWakeCriteria(min_error_streak={default_criteria.min_error_streak}, "
         f"min_unprobed_writes={default_criteria.min_unprobed_writes}, "
-        f"min_unprobed_added_lines={default_criteria.min_unprobed_added_lines})"
+        f"min_unprobed_added_lines={default_criteria.min_unprobed_added_lines}, "
+        f"step_churn_tool_calls={default_criteria.step_churn_tool_calls}, "
+        f"min_workspace_growth_added_lines={default_criteria.min_workspace_growth_added_lines}, "
+        f"min_workspace_untracked_files={default_criteria.min_workspace_untracked_files})"
     )
 
     single_event_overrides = list(
@@ -1397,7 +1400,7 @@ def extract_controller_wakeups(
                             "count_trailing_zero_hardware_retirements: "
                             f"{describe_counter_rule(lineage_queries.count_trailing_zero_hardware_retirements)}"
                         ),
-                        effective_gate_expr="streak > 2 * active_explorer_slots + 1",
+                        effective_gate_expr="streak >= max(2, active_explorer_slots)",
                         source_location=call_loc,
                     )
                 )
@@ -1424,9 +1427,9 @@ def extract_controller_wakeups(
             elif ev.kind.startswith("timer_attr:"):
                 attr_name = ev.kind.split(":", 1)[1]
                 timer_gate = (
-                    f"checkpoint.{attr_name} [disabled when inner_has_own_watchdog; wakes solely on "
-                    "outer Supervisor/Checker settlements, 2 * FRONTIER_STALL_THRESHOLD inner escalations, "
-                    "or inner Watchdog abnormal stop]"
+                    f"checkpoint.{attr_name} [scaled to 2x inner check-in horizon when "
+                    "inner_has_own_watchdog alongside outer Supervisor/Checker settlements, "
+                    "2 * FRONTIER_STALL_THRESHOLD inner escalations, or inner Watchdog abnormal stop]"
                     if unit.layer_label == "companion"
                     and "inner_has_own_watchdog" in fn.names_lower
                     else f"checkpoint.{attr_name}"

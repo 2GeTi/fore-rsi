@@ -177,6 +177,9 @@ class InFlightWakeCriteria:
     min_repeated_error_signature_streak: int = 6
     min_unprobed_writes: int = 6
     min_unprobed_added_lines: int = 240
+    step_churn_tool_calls: int = 24
+    min_workspace_growth_added_lines: int = 200
+    min_workspace_untracked_files: int = 4
 
 
 @dataclass(slots=True)
@@ -219,6 +222,12 @@ class MemberWakeWatermark:
     error_streak_watermark: int = 0
     unprobed_writes_watermark: int = 0
     unprobed_lines_watermark: int = 0
+    step_anchor: tuple[str, tuple[str, ...]] = ("", ())
+    step_baseline_tool_calls: int = 0
+    step_churn_watermark: int = 0
+    workspace_path: str = ""
+    workspace_growth_lines_watermark: int = 0
+    workspace_untracked_watermark: int = 0
 
 
 class InFlightPulseMonitor:
@@ -383,24 +392,29 @@ class InFlightPulseMonitor:
     ) -> None:
         """Record initial per-member watermarks at the start of a `wait_for_wakeup` window.
 
-        Preserves `alerted_compaction_count` whenever a member remains on the same `transcript_path`
-        so previously handled `compaction_events` generations never re-fire false wakeup storms on
-        subsequent sleep cycles.
+        Preserves `alerted_compaction_count`, same-step churn watermarks, and same-workspace
+        code-growth watermarks whenever a member stays on the same `transcript_path`, active step,
+        or checkout so previously handled mid-turn checks never re-fire false wakeup storms across
+        subsequent sleep cycles while unalerted crossings fire promptly.
         """
         with self.lock:
             for pulse in pulses:
                 key = (session_key, pulse.member)
                 tx = pulse.transcript_path or ""
+                step_anchor = ((pulse.step or "").strip().lower(), pulse.item_ids)
+                ws = pulse.workspace_path or ""
                 prior = self.wake_watermarks.get(key)
-                preserved_alerted_compactions = (
-                    prior.alerted_compaction_count
-                    if prior is not None and prior.transcript_path == tx
-                    else 0
-                )
+                same_tx = prior is not None and prior.transcript_path == tx
+                same_step = same_tx and prior is not None and prior.step_anchor == step_anchor
+                same_ws = bool(ws) and prior is not None and prior.workspace_path == ws
                 self.wake_watermarks[key] = MemberWakeWatermark(
                     transcript_path=tx,
                     compaction_events=pulse.compaction_events,
-                    alerted_compaction_count=preserved_alerted_compactions,
+                    alerted_compaction_count=(
+                        prior.alerted_compaction_count
+                        if same_tx and prior is not None
+                        else 0
+                    ),
                     error_streak_watermark=max(
                         pulse.consecutive_tool_error_streak,
                         pulse.repeated_error_signature_streak,
@@ -408,6 +422,28 @@ class InFlightPulseMonitor:
                     unprobed_writes_watermark=pulse.writes_since_last_exec,
                     unprobed_lines_watermark=(
                         pulse.workspace_added_lines if pulse.writes_since_last_exec > 0 else 0
+                    ),
+                    step_anchor=step_anchor,
+                    step_baseline_tool_calls=(
+                        prior.step_baseline_tool_calls
+                        if same_step and prior is not None
+                        else (pulse.tool_calls_total if prior is not None else 0)
+                    ),
+                    step_churn_watermark=(
+                        prior.step_churn_watermark
+                        if same_step and prior is not None
+                        else 0
+                    ),
+                    workspace_path=ws,
+                    workspace_growth_lines_watermark=(
+                        prior.workspace_growth_lines_watermark
+                        if same_ws and prior is not None
+                        else 0
+                    ),
+                    workspace_untracked_watermark=(
+                        prior.workspace_untracked_watermark
+                        if same_ws and prior is not None
+                        else 0
                     ),
                 )
 
@@ -426,9 +462,46 @@ class InFlightPulseMonitor:
                 key = (session_key, pulse.member)
                 watermark = self.wake_watermarks.get(key)
                 transcript_key = pulse.transcript_path or ""
+                step_key = (pulse.step or "").strip().lower()
+                step_anchor = (step_key, pulse.item_ids)
+                workspace_key = pulse.workspace_path or ""
                 if watermark is None or watermark.transcript_path != transcript_key:
-                    watermark = MemberWakeWatermark(transcript_path=transcript_key)
+                    watermark = MemberWakeWatermark(
+                        transcript_path=transcript_key,
+                        step_anchor=step_anchor,
+                        workspace_path=workspace_key,
+                        workspace_growth_lines_watermark=(
+                            watermark.workspace_growth_lines_watermark
+                            if (
+                                watermark is not None
+                                and workspace_key
+                                and watermark.workspace_path == workspace_key
+                            )
+                            else 0
+                        ),
+                        workspace_untracked_watermark=(
+                            watermark.workspace_untracked_watermark
+                            if (
+                                watermark is not None
+                                and workspace_key
+                                and watermark.workspace_path == workspace_key
+                            )
+                            else 0
+                        ),
+                    )
                     self.wake_watermarks[key] = watermark
+                else:
+                    if watermark.step_anchor != step_anchor:
+                        watermark.step_anchor = step_anchor
+                        watermark.step_baseline_tool_calls = pulse.tool_calls_total
+                        watermark.step_churn_watermark = 0
+                    elif pulse.tool_calls_total < watermark.step_baseline_tool_calls:
+                        watermark.step_baseline_tool_calls = 0
+                        watermark.step_churn_watermark = 0
+                    if watermark.workspace_path != workspace_key:
+                        watermark.workspace_path = workspace_key
+                        watermark.workspace_growth_lines_watermark = 0
+                        watermark.workspace_untracked_watermark = 0
 
                 compaction_advanced = pulse.compaction_events > watermark.compaction_events
                 if compaction_advanced:
@@ -495,6 +568,79 @@ class InFlightPulseMonitor:
                             f"inflight_unprobed_edits({pulse.member},"
                             f"writes={pulse.writes_since_last_exec},"
                             f"added_lines={pulse.workspace_added_lines})"
+                        )
+
+                if (
+                    criteria.step_churn_tool_calls > 0
+                    and not is_edit_exempt
+                    and pulse.state == "running"
+                    and step_key not in ("await_experiment", "blind_check")
+                ):
+                    step_tool_calls = max(
+                        0,
+                        pulse.tool_calls_total - watermark.step_baseline_tool_calls,
+                    )
+                    churn_stride = criteria.step_churn_tool_calls
+                    next_churn_target = (
+                        watermark.step_churn_watermark + churn_stride
+                        if watermark.step_churn_watermark > 0
+                        else churn_stride
+                    )
+                    if step_tool_calls >= next_churn_target:
+                        watermark.step_churn_watermark = (
+                            step_tool_calls // churn_stride
+                        ) * churn_stride
+                        signals.append(
+                            f"inflight_step_churn_checkpoint({pulse.member},"
+                            f"step={pulse.step or 'active'},"
+                            f"step_tool_calls={step_tool_calls},"
+                            f"calls={pulse.call_count})"
+                        )
+
+                if workspace_key and not is_edit_exempt:
+                    if pulse.workspace_added_lines == 0:
+                        watermark.workspace_growth_lines_watermark = 0
+                    if pulse.workspace_untracked_files == 0:
+                        watermark.workspace_untracked_watermark = 0
+
+                    growth_lines_target = (
+                        max(
+                            criteria.min_workspace_growth_added_lines,
+                            watermark.workspace_growth_lines_watermark * 2,
+                        )
+                        if criteria.min_workspace_growth_added_lines > 0
+                        else 0
+                    )
+                    untracked_target = (
+                        max(
+                            criteria.min_workspace_untracked_files,
+                            watermark.workspace_untracked_watermark * 2,
+                        )
+                        if criteria.min_workspace_untracked_files > 0
+                        else 0
+                    )
+                    crossed_growth_lines = (
+                        growth_lines_target > 0
+                        and pulse.workspace_added_lines >= growth_lines_target
+                    )
+                    crossed_untracked = (
+                        untracked_target > 0
+                        and pulse.workspace_untracked_files >= untracked_target
+                    )
+                    if crossed_growth_lines or crossed_untracked:
+                        if crossed_growth_lines:
+                            watermark.workspace_growth_lines_watermark = (
+                                pulse.workspace_added_lines
+                            )
+                        if crossed_untracked:
+                            watermark.workspace_untracked_watermark = (
+                                pulse.workspace_untracked_files
+                            )
+                        signals.append(
+                            f"inflight_workspace_growth_review({pulse.member},"
+                            f"added_lines={pulse.workspace_added_lines},"
+                            f"untracked_files={pulse.workspace_untracked_files},"
+                            f"files_changed={pulse.workspace_files_changed})"
                         )
         return signals
 

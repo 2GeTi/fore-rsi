@@ -5,7 +5,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 # `sidecar-watchdog`
 
-`SidecarWatchdogWorkflow` (`--workflow sidecar-watchdog`) is ForeRSI's anomaly-triggered oversight circuit breaker for live or saved sessions. During healthy runs, `Watchdog` sleeps at zero idle tokens and wakes on foundation file commits, hard in-flight anomalies, node settlements, or adaptive check-in horizons to catch wrong-direction work, hollow smoke probes, surface-only patchwork, and corrupted measurements early.
+`SidecarWatchdogWorkflow` (`--workflow sidecar-watchdog`) is ForeRSI's anomaly-triggered oversight circuit breaker for live or saved sessions. During healthy runs, `Watchdog` sleeps at zero idle tokens and wakes on foundation file commits, mid-step tool-call churn or live workspace growth checkpoints, single-slot `report_no_viable_direction` parking or local self-retire streaks, hard in-flight anomalies, node settlements, or bounded adaptive check-in horizons to catch wrong-direction churn, premature give-ups, messy exploratory patchwork, hollow smoke probes, and corrupted measurements early.
 
 Parent workflows (`task-default`, `task-inference`, `rsi-default`, `forersi-maintain`) attach `sidecar-watchdog` automatically under `<session>/subworkflows/sidecar-watchdog/` whenever `Watchdog` quota is allocated. Run `--workflow sidecar-watchdog` standalone with `--reference` to inspect or repair any live or saved session externally.
 

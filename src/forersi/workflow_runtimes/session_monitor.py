@@ -381,10 +381,11 @@ def derive_session_checkin_horizon_seconds(
     active_estimated_seconds: Sequence[int] = (),
     fallback_elapsed_seconds: float = 0.0,
 ) -> int | None:
-    """Derive a same-order fallback check-in interval from observed active leases or settled node p50.
+    """Derive a bounded check-in interval from active leases, settled node p50, or turn pacing.
 
-    Returns `None` when neither active experiment estimates nor settled node durations nor positive
-    session elapsed runtime exist yet, avoiding hardcoded magic-second constants.
+    Never returns raw cumulative `fallback_elapsed_seconds` directly, preventing unsettled or
+    stalled sessions from sleeping exponentially longer the longer they go without producing a
+    node while `InFlightPulseMonitor` workload watermarks guard active turns.
     """
     positive_estimates = [int(est) for est in active_estimated_seconds if int(est) > 0]
     if (
@@ -397,8 +398,13 @@ def derive_session_checkin_horizon_seconds(
         return max(1, min(positive_estimates))
     if snapshot is not None and snapshot.settled_node_p50_seconds > 0:
         return max(1, round(snapshot.settled_node_p50_seconds))
-    if fallback_elapsed_seconds > 0:
-        return max(1, round(fallback_elapsed_seconds))
+    if snapshot is not None and snapshot.settled_worker_turns > 0 and fallback_elapsed_seconds > 0:
+        per_turn_seconds = fallback_elapsed_seconds / snapshot.settled_worker_turns
+        return max(30, min(round(per_turn_seconds), 300))
+    if fallback_elapsed_seconds > 0 or (
+        snapshot is not None and snapshot.live_running_worker_agents > 0
+    ):
+        return 180
     return None
 
 
@@ -496,8 +502,9 @@ def evaluate_wakeup_reasons(
                 f"streak={current.self_retire_escalation_streak},"
                 f"slots={current.active_explorer_slots})"
             )
+        zero_hw_threshold = max(2, current.active_explorer_slots)
         if (
-            current.zero_hardware_retire_streak > 2 * current.active_explorer_slots + 1
+            current.zero_hardware_retire_streak >= zero_hw_threshold
             and current.zero_hardware_retire_streak > baseline.zero_hardware_retire_streak
         ):
             reasons.append(

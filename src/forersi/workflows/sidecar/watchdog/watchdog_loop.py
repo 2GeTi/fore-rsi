@@ -598,7 +598,17 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
         inflection_wake = any(
             token in reason
             for reason in wake_reasons
-            for token in ("stall", "lag", "reset", "zero_probe", "compaction")
+            for token in (
+                "stall",
+                "lag",
+                "reset",
+                "zero_probe",
+                "compaction",
+                "step_churn",
+                "workspace_growth",
+                "no_viable_direction",
+                "self_retire",
+            )
         )
         replenish_principles = should_replenish_full_principles(
             turn_index=rev_num,
@@ -670,6 +680,7 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
                 else derive_watchdog_checkin_horizon_seconds(
                     workflow,
                     target_dir,
+                    inner_dir=inner_target_dir,
                     fallback_elapsed_seconds=float(metrics_now.get("elapsed_seconds") or 0.0),
                 )
             )
@@ -862,7 +873,8 @@ async def wait_for_watchdog_anomaly(
                 )
 
             zero_hw_streak = count_trailing_zero_hardware_retirements(items)
-            if zero_hw_streak <= 2 * target_slots + 1:
+            zero_hw_threshold = max(2, target_slots)
+            if zero_hw_streak < zero_hw_threshold:
                 workflow.checkpoint.seen_zero_hardware_retire_watermark = 0
             elif zero_hw_streak > workflow.checkpoint.seen_zero_hardware_retire_watermark:
                 workflow.checkpoint.seen_zero_hardware_retire_watermark = zero_hw_streak
@@ -965,6 +977,25 @@ async def wait_for_watchdog_anomaly(
                             f"inner_session({inner_dir.name}): local_self_retire_without_promotion_streak("
                             f"streak={inner_self_retire},slots={inner_slots})"
                         )
+                    inner_zero_hw = count_trailing_zero_hardware_retirements(inner_items)
+                    inner_zero_hw_threshold = (
+                        max(2, inner_slots) * 2
+                        if inner_has_own_watchdog
+                        else max(2, inner_slots)
+                    )
+                    if inner_zero_hw < inner_zero_hw_threshold:
+                        workflow.checkpoint.seen_inner_zero_hardware_retire_watermark = 0
+                    elif (
+                        inner_zero_hw
+                        > workflow.checkpoint.seen_inner_zero_hardware_retire_watermark
+                    ):
+                        workflow.checkpoint.seen_inner_zero_hardware_retire_watermark = (
+                            inner_zero_hw
+                        )
+                        reasons.append(
+                            f"inner_session({inner_dir.name}): zero_hardware_local_self_retire_streak("
+                            f"streak={inner_zero_hw},slots={inner_slots})"
+                        )
                     inner_ref_lag = count_settled_candidates_behind_external_reference(
                         inner_dir, inner_items
                     )
@@ -981,11 +1012,10 @@ async def wait_for_watchdog_anomaly(
                             f"settled_behind_reference={inner_ref_lag})"
                         )
 
-        # 3. Dynamic expected check-in point derived from live experiment estimates or node p50
-        #    (disabled when an online inner Watchdog already polls Layer-1 routine turns).
+        # 3. Dynamic expected check-in point derived from live experiment estimates, node p50, or
+        #    bounded fallback pacing (covering cold-start and outer RSI fallback supervision).
         ckpt = workflow.checkpoint
         if inner_has_own_watchdog:
-            ckpt.next_check_at_epoch = None
             target_snap = (
                 workflow.target_monitor.snapshot(str(target_dir)) if parent is None else None
             )
@@ -1007,15 +1037,18 @@ async def wait_for_watchdog_anomaly(
                     ckpt.seen_target_settled_turns = max(
                         ckpt.seen_target_settled_turns, target_snap.settled_worker_turns
                     )
-        else:
-            if ckpt.initial_checkin_done and ckpt.next_check_at_epoch is None:
-                derived_horizon = derive_watchdog_checkin_horizon_seconds(workflow, target_dir)
-                if derived_horizon is not None and derived_horizon > 0:
-                    ckpt.next_check_after_seconds = derived_horizon
-                    ckpt.next_check_at_epoch = time.time() + float(derived_horizon)
-            if ckpt.next_check_at_epoch is not None and time.time() >= ckpt.next_check_at_epoch:
-                ckpt.next_check_at_epoch = None
-                reasons.append("scheduled_adaptive_checkin")
+        if ckpt.next_check_at_epoch is None:
+            derived_horizon = derive_watchdog_checkin_horizon_seconds(
+                workflow,
+                target_dir,
+                inner_dir=inner_dir if inner_has_own_watchdog else None,
+            )
+            if derived_horizon is not None and derived_horizon > 0:
+                ckpt.next_check_after_seconds = derived_horizon
+                ckpt.next_check_at_epoch = time.time() + float(derived_horizon)
+        if ckpt.next_check_at_epoch is not None and time.time() >= ckpt.next_check_at_epoch:
+            ckpt.next_check_at_epoch = None
+            reasons.append("scheduled_adaptive_checkin")
 
         if reasons:
             return reasons, pulses
@@ -1380,9 +1413,10 @@ def derive_watchdog_checkin_horizon_seconds(
     workflow: SidecarWatchdogWorkflow,
     target_dir: Path,
     *,
+    inner_dir: Path | None = None,
     fallback_elapsed_seconds: float = 0.0,
 ) -> int | None:
-    """Derive a zero-magic fallback check-in interval from active experiment leases or settled node p50."""
+    """Derive a bounded fallback check-in interval from active experiment leases, node p50, or turn pacing."""
     live_estimates: list[int] = []
     parent = workflow.attached_parent
     if parent is not None:
@@ -1398,6 +1432,20 @@ def derive_watchdog_checkin_horizon_seconds(
                     if isinstance(chk, int | float) and not isinstance(chk, bool) and int(chk) > 0:
                         live_estimates.append(round(float(chk)))
     snap = workflow.target_monitor.snapshot(str(target_dir))
+    if inner_dir is not None:
+        inner_snap = workflow.target_monitor.snapshot(str(inner_dir))
+        inner_base = derive_session_checkin_horizon_seconds(
+            inner_snap,
+            fallback_elapsed_seconds=fallback_elapsed_seconds,
+        )
+        if inner_base is not None and inner_base > 0:
+            return max(inner_base * 2, 180)
+        outer_base = derive_session_checkin_horizon_seconds(
+            snap,
+            active_estimated_seconds=live_estimates,
+            fallback_elapsed_seconds=fallback_elapsed_seconds,
+        )
+        return max(outer_base * 2, 180) if outer_base is not None else None
     return derive_session_checkin_horizon_seconds(
         snap,
         active_estimated_seconds=live_estimates,

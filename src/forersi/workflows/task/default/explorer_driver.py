@@ -885,11 +885,27 @@ class ExplorerPoolDriver:
         trigger_slot: ExplorerSlot,
         *,
         reason: str,
+        member_name: str | None = None,
     ) -> ExplorerStep:
-        """Route one slot to `STUDY_PRIMARY` (`restudy_impasse`) or wake Watchdog & outer Supervisor."""
+        """Wake Watchdog when a slot parks, and route to `STUDY_PRIMARY` or escalate if all slots deadlock."""
         trigger_slot.no_viable_direction_parked = True
         trigger_slot.live_focus = None
+        summary_reason = " ".join(reason.split())[:180]
+        resolved_member = (
+            member_name
+            or (trigger_slot.agent.get_full_name() if trigger_slot.agent is not None else None)
+            or (
+                f"{EXPLORERS_WORKGROUP_NAME}/{trigger_slot.saved_agent_name}"
+                if trigger_slot.saved_agent_name
+                else f"{EXPLORERS_WORKGROUP_NAME}/slot-{trigger_slot.slot_index}"
+            )
+        )
         if not self.is_all_parked_deadlock():
+            self.workflow.request_watchdog_review(
+                f"explorer_reported_no_viable_direction("
+                f"member={resolved_member},slot={trigger_slot.slot_index},"
+                f"reason={summary_reason or 'unspecified'})"
+            )
             return ExplorerStep.SELECT_DIRECTION
 
         items = self.workflow.exploration_pool.list()
@@ -901,12 +917,14 @@ class ExplorerPoolDriver:
             self.primary_study_owner_slot = trigger_slot.slot_index
             self.workflow.checkpoint.impasse_restudy_pending = True
             self.workflow.request_watchdog_review(
+                f"explorer_reported_no_viable_direction("
+                f"member={resolved_member},slot={trigger_slot.slot_index},"
+                f"reason={summary_reason or 'unspecified'}); "
                 f"all_explorer_slots_parked_restudy(pool_nodes={pool_count})"
             )
             return ExplorerStep.STUDY_PRIMARY
 
         desired = max(1, min(self.desired_active_slots(), len(self.slots)))
-        summary_reason = " ".join(reason.split())[:180]
         blocker = (
             f"All {desired} active Explorer slot(s) parked via report_no_viable_direction "
             f"after restudy_impasse ({summary_reason})"
@@ -915,6 +933,9 @@ class ExplorerPoolDriver:
             self.workflow.exploration_pool.set_experiment_blocker(blocker)
             self.has_published_blocker = True
         self.workflow.request_watchdog_review(
+            f"explorer_reported_no_viable_direction("
+            f"member={resolved_member},slot={trigger_slot.slot_index},"
+            f"reason={summary_reason or 'unspecified'}); "
             f"all_explorer_slots_parked_impasse(pool_nodes={pool_count})",
             urgent=True,
         )

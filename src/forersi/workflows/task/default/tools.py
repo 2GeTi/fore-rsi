@@ -622,13 +622,14 @@ class ExplorerAgent(BaseAgent):
         }
 
     async def report_no_viable_direction(self, reason: str) -> dict[str, object]:
-        """Park this Explorer slot at 0 tokens, or route to `STUDY_PRIMARY` / escalate when all slots deadlock."""
+        """Park this Explorer slot at 0 tokens after waking Watchdog, or route to `STUDY_PRIMARY` on deadlock."""
         self.require_tool_submission("report_no_viable_direction")
         cleaned_reason = reason.strip()
         if self.bound_slot is not None:
             next_step = self.workflow.explorers.resolve_all_parked_impasse(
                 self.bound_slot,
                 reason=cleaned_reason,
+                member_name=self.get_full_name(),
             )
             self.step_next_state = next_step
             return {
@@ -636,6 +637,11 @@ class ExplorerAgent(BaseAgent):
                 "next_step": str(next_step),
                 "reason": cleaned_reason,
             }
+        summary_reason = " ".join(cleaned_reason.split())[:180]
+        self.workflow.request_watchdog_review(
+            f"explorer_reported_no_viable_direction("
+            f"member={self.get_full_name()},reason={summary_reason or 'unspecified'})"
+        )
         self.step_next_state = ExplorerStep.SELECT_DIRECTION
         return {
             "parked": True,
