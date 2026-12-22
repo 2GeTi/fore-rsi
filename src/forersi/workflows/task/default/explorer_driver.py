@@ -30,6 +30,7 @@ from forersi.workflow_runtimes.experiment_report import (
 from forersi.workflow_runtimes.exploration_pool import (
     ACTIVE_EXPLORATION_STATUSES,
     ExplorationItem,
+    ExplorationPool,
     compute_settled_since_primary_advance,
     is_zero_hardware_local_retirement,
     measure_self_retire_escalation,
@@ -463,22 +464,15 @@ class ExplorerPoolDriver:
             if slot.suggested_direction is None and self.workflow.checkpoint.requested_directions:
                 slot.suggested_direction = self.workflow.checkpoint.requested_directions.pop(0)
             pool_items = self.workflow.exploration_pool.list()
-            ranked_mature = rank_mature_frontier_nodes(pool_items, include_baseline=True)
-            parent_item: ExplorationItem | None = ranked_mature[0] if ranked_mature else None
+            continuation_mature: ExplorationItem | None = None
             continuation_snapshot: ExplorationItem | None = None
             if slot.continuation_parent_id:
                 with suppress(FileNotFoundError):
                     cont_item = self.workflow.exploration_pool.get(slot.continuation_parent_id)
                     if cont_item.status == "mature":
-                        parent_item = cont_item
+                        continuation_mature = cont_item
                     else:
                         continuation_snapshot = cont_item
-            if parent_item is not None and parent_item.exploration_id:
-                pdir = self.workflow.exploration_pool.item_directory(
-                    parent_item.exploration_id, parent_item.name
-                )
-                ctx["exploration_item"] = parent_item
-                ctx["exploration_record_path"] = pdir / parent_item.exploration_record_path
             if continuation_snapshot is not None and continuation_snapshot.exploration_id:
                 cdir = self.workflow.exploration_pool.item_directory(
                     continuation_snapshot.exploration_id,
@@ -490,6 +484,16 @@ class ExplorerPoolDriver:
                 )
             ctx.update(
                 {
+                    "starting_anchors": _select_starting_anchor_entries(
+                        self.workflow.exploration_pool,
+                        pool_items,
+                        continuation_mature=continuation_mature,
+                    ),
+                    "peer_slot_activities": _collect_peer_slot_activities(
+                        self.slots,
+                        pool_items,
+                        viewer_slot_index=slot.slot_index,
+                    ),
                     "suggested_direction": slot.suggested_direction,
                     "research_corpus_path": self.workflow.research_corpus_path,
                     "untested_corpus_leads": extract_session_untested_leads(
@@ -512,7 +516,7 @@ class ExplorerPoolDriver:
             for pid in item.parent_exploration_ids:
                 with suppress(FileNotFoundError):
                     p_it = self.workflow.exploration_pool.get(pid)
-                    if p_it.code_workspace_path:
+                    if p_it.code_workspace_path and Path(p_it.code_workspace_path).is_dir():
                         parent_ws.append((pid, p_it.code_workspace_path))
             ctx.update(
                 {
@@ -738,9 +742,11 @@ class ExplorerPoolDriver:
             kind="kick",
             attribution_categories=("stochastic_worker_drift",),
             clarified_stage_goal=(
-                "Select and validate a distinct single-variable mechanism from a clean `mature` parent "
-                "after verifying primary upstream sources, bottleneck headroom in `target_profile.md`, "
-                "and a `<5-15s` discriminating local probe aligned with `#0`."
+                "Select and validate one causally attributable hypothesis (pushing a climbing route "
+                "further, keeping a parent's engineering foundation while swapping in a different "
+                "core solver approach, recombining complementary branches, or branching cleanly "
+                "from `#0`) after checking primary sources, bottleneck headroom in "
+                "`target_profile.md`, and a `<5-15s` capability probe aligned with `#0`."
             ),
             applicable_principles=(
                 "Proactively inspect firsthand raw content beyond `git diff` (`git diff` only locates changed files; read complete post-edit target source modules plus upstream callers and downstream consumers end to end, complete rendered prompts/docs, and raw `artifacts/` step-by-step or sample-by-sample behavior distributions and raw execution logs rather than diff hunks, summaries, or counters), re-read primary principle and code/doc style files in full without waiting for external reminders, and explicitly state the governing principles aloud in your output and `working_mode_reflection`.",
@@ -1612,6 +1618,122 @@ def commit_approved_knowledge_note(
     validate_knowledge_tree(kb_root, source="session")
     workflow.request_report_refresh()
     return article_path
+
+
+def _select_starting_anchor_entries(
+    pool: ExplorationPool,
+    pool_items: list[ExplorationItem],
+    *,
+    continuation_mature: ExplorationItem | None = None,
+) -> list[dict[str, str]]:
+    """Build a diverse, non-prescriptive menu of verified starting checkouts (leader, distinct approaches, and `#0`)."""
+    ranked_mature = rank_mature_frontier_nodes(pool_items, include_baseline=True)
+    baseline_item = next(
+        (it for it in ranked_mature if it.exploration_id == BASELINE_ID),
+        None,
+    )
+    selected: list[tuple[ExplorationItem, str]] = []
+    seen_ids: set[str] = set()
+    seen_families: set[str] = set()
+
+    def add_anchor(item: ExplorationItem, role: str) -> None:
+        eid = item.exploration_id
+        if not eid or eid in seen_ids:
+            return
+        seen_ids.add(eid)
+        if item.mechanism_family:
+            seen_families.add(item.mechanism_family.lower())
+        selected.append((item, role))
+
+    if continuation_mature is not None:
+        add_anchor(continuation_mature, "direct continuation from your previous turn")
+
+    non_base_ranked = [it for it in ranked_mature if it.exploration_id != BASELINE_ID]
+    if non_base_ranked:
+        top = non_base_ranked[0]
+        top_role = (
+            "current score leader"
+            if top.adopted_conditions
+            else "verified mature stepping stone"
+        )
+        add_anchor(top, top_role)
+
+    for candidate in non_base_ranked[1:]:
+        if len(selected) >= 3:
+            break
+        fam_key = candidate.mechanism_family.lower() if candidate.mechanism_family else ""
+        if fam_key and fam_key not in seen_families:
+            role = (
+                "mature anchor from another approach"
+                if candidate.adopted_conditions
+                else "stepping stone from another approach"
+            )
+            add_anchor(candidate, role)
+    for candidate in non_base_ranked[1:]:
+        if len(selected) >= 3:
+            break
+        if not candidate.adopted_conditions:
+            add_anchor(candidate, "stepping-stone foundation")
+
+    if baseline_item is not None:
+        add_anchor(baseline_item, "clean baseline root")
+
+    entries: list[dict[str, str]] = []
+    for item, role in selected:
+        assert item.exploration_id is not None
+        pdir = pool.item_directory(item.exploration_id, item.name)
+        patch_file = pdir / "workspace.patch"
+        if item.code_workspace_path and Path(item.code_workspace_path).is_dir():
+            checkout_display = item.code_workspace_path
+        elif patch_file.is_file():
+            checkout_display = f"archived snapshot (diff at {patch_file}; auto-restored on branch)"
+        else:
+            checkout_display = "archived git snapshot (auto-restored on branch)"
+        entries.append(
+            {
+                "exploration_id": item.exploration_id,
+                "name": item.name,
+                "role": role,
+                "mechanism_family": item.mechanism_family,
+                "code_workspace_path": checkout_display,
+                "record_path": str(pdir / item.exploration_record_path),
+            }
+        )
+    return entries
+
+
+def _collect_peer_slot_activities(
+    slots: list[ExplorerSlot],
+    pool_items: list[ExplorationItem],
+    *,
+    viewer_slot_index: int,
+) -> list[str]:
+    """Summarize active peer Explorer slots' in-flight nodes, mechanism families, or live focuses."""
+    items_by_id = {it.exploration_id: it for it in pool_items if it.exploration_id is not None}
+    activities: list[str] = []
+    for peer in slots:
+        if peer.slot_index == viewer_slot_index:
+            continue
+        label = (
+            peer.agent.agent_name
+            if peer.agent is not None
+            else (peer.saved_agent_name or f"explorer-{peer.slot_index + 1}")
+        )
+        if peer.active_item_id and peer.active_item_id in items_by_id:
+            active_it = items_by_id[peer.active_item_id]
+            fam_txt = (
+                f", family `{active_it.mechanism_family}`" if active_it.mechanism_family else ""
+            )
+            parents_txt = (
+                ", ".join(f"#{pid}" for pid in active_it.parent_exploration_ids) or "root"
+            )
+            activities.append(
+                f"`{label}` on `#{peer.active_item_id}` ({active_it.name}{fam_txt}, "
+                f"parents: {parents_txt}, step `{peer.state}`)"
+            )
+        elif peer.live_focus:
+            activities.append(f"`{label}` selecting direction: {peer.live_focus}")
+    return activities
 
 
 def read_bounded_excerpt(path: Path, *, max_chars: int) -> str:

@@ -105,7 +105,7 @@ EXPLORER_STATE_GRAPH: StateGraph[ExplorerStep] = StateGraph(
         ),
         StepSpec(
             state=ExplorerStep.SELECT_DIRECTION,
-            purpose="Autonomously route into primary study or register one single-variable candidate node #k.",
+            purpose="Autonomously route into primary study or register one causally attributable hypothesis, paradigm pivot, stepping stone, or synthesis node #k.",
             template="explorer/select_direction.j2",
             exit_tools=frozenset(
                 {
@@ -124,7 +124,7 @@ EXPLORER_STATE_GRAPH: StateGraph[ExplorerStep] = StateGraph(
         ),
         StepSpec(
             state=ExplorerStep.IMPLEMENT_AND_PROBE,
-            purpose="Implement the single-variable hypothesis cleanly and verify via a <5-15s local probe before queueing.",
+            purpose="Implement the candidate hypothesis cleanly on the chosen workspace base and verify via a <5-15s local capability probe before queueing.",
             template="explorer/exploration.j2",
             exit_tools=frozenset({"submit_exploration_update"}),
             allowed_next=frozenset(

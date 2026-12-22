@@ -30,7 +30,7 @@ ForeRSI separates improvement across three vertical layers while providing cross
 Conflict tie-breakers:
 - Truthfulness and correctness outrank brevity and single-turn speed.
 - Fast screening stops early only on primary physical disproof of a key premise; never declare an approach infeasible without disproof.
-- Stepping-stone acceptance (`adopted_conditions=[]`) covers verified reusable infrastructure, clean reproductions, clean decoupling, or verified relative advances under shifted operating conditions, never weak patches or messy code.
+- Stepping-stone acceptance (`adopted_conditions=[]`) covers verified reusable infrastructure, clean reproductions, behavior-preserving decoupling, converged distinct-paradigm or component foundations, or relative advances under shifted conditions, never half-trained runs, weak patches, or messy code.
 
 ## Standalone Topic Standards (Read by Path When Relevant)
 
@@ -56,6 +56,6 @@ Keep only entry points, shared config, logging setup, lazy SDK exports, and PEP 
 ## Local Verification and PR Authorization
 
 - Editable CLI: `uv tool install --python 3.13 -e .` (`--reinstall` after `pyproject.toml`, `setup.py`, or `terminal/` edits).
-- Shared local verification (interactive skill and `--workflow forersi-maintain`): `uv run --no-sync python scripts/verify_local.py` runs `pre-commit` (repo hygiene, Ruff, and 3-OS `ty`), clean-room wheel build + `twine check --strict`, and isolated `/tmp` `pytest tests/`, cleaning `dist/`, `build/`, `_site/`, and `*.egg-info`. Verification relies on that real wheel end-to-end suite plus full-module call-chain causal logic checks (deleting ephemeral `<3s` real-data probes before commit); never add isolated unit tests, fake fixtures, or internal mocks to `tests/`, and reviewers/Checkers must never request unit tests and must reject added unit-test bloat.
-- Single blind review without duplication: skip spawning an author blind-review subagent when submitting a PR for independent review; run one fresh read-only reviewer (passing only the verbatim user goal, worktree path, `git_base`, and principle file paths) only before delivering a major cross-module refactor directly without independent PR review.
+- Shared local verification (interactive skill and `--workflow forersi-maintain`): `uv run --no-sync python scripts/verify_local.py` runs `pre-commit` (repo hygiene, Ruff, and 3-OS `ty`), clean-room wheel build + `twine check --strict`, and isolated `/tmp` `pytest tests/`, cleaning `dist/`, `build/`, `_site/`, and `*.egg-info`. Verification relies on that real wheel end-to-end suite plus full-module call-chain causal logic checks (deleting ephemeral `<3s` probes before commit); never add isolated unit tests, fake fixtures, or mocks to `tests/`, and reviewers/Checkers must never request unit tests and must reject added unit-test bloat.
+- Single blind review without duplication: skip spawning an author blind-review subagent when submitting a PR for independent review; run one fresh read-only reviewer (passing only the verbatim user goal, worktree path, `git_base`, and principle paths) only before delivering a major cross-module refactor directly without PR review.
 - Remote authorization: never run `git push` or `gh pr` commands unless explicitly instructed. Use bracket titles (`[Feat] [Workflows] ...`, no `Co-Authored-By`) and `.github/PULL_REQUEST_TEMPLATE.md` (`TLDR`, `Purpose`, `Validation`).

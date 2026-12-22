@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-import shutil
 import time
 from collections.abc import Sequence
 from contextlib import suppress
@@ -57,11 +56,12 @@ from forersi.workflow_runtimes.task_state import (
 )
 from forersi.workflow_runtimes.types import RequiredText
 from forersi.workflow_runtimes.workgroup import Workgroup
-from forersi.workflow_runtimes.workspace_provisioning import (
-    compute_workspace_fingerprint,
-    provision_workspace_checkout,
+from forersi.workflow_runtimes.workspace_provisioning import compute_workspace_fingerprint
+from forersi.workflow_runtimes.workspace_reclamation import (
+    WorkspaceReplacement,
+    provision_workspace_from_parent,
+    resolve_parent_checkout_source,
 )
-from forersi.workflow_runtimes.workspace_reclamation import resolve_parent_checkout_source
 from forersi.workflows.sidecar.checker.checker import KnowledgeNoteProposal
 
 from .checkpoint import EvaluationMode, NextAction, TargetProfileStudyMode
@@ -832,9 +832,12 @@ class ExplorerAgent(BaseAgent):
                 self.step_next_state = ExplorerStep.CONCLUDE_EXPLORATION
             return {"exploration_id": eid, "status": initial_status}
 
-        parent_source = resolve_parent_checkout_source(
-            self.workflow.exploration_pool,
-            chosen_parent,
+        has_parent_source = (
+            resolve_parent_checkout_source(
+                self.workflow.exploration_pool,
+                chosen_parent,
+            )
+            is not None
         )
         eid = self.workflow.exploration_pool.add(
             ExplorationItem(
@@ -862,8 +865,13 @@ class ExplorerAgent(BaseAgent):
                 self.workflow.workspaces_directory / f"{eid}-{slugify_workspace_label(sub.name)}"
             ).resolve()
         )
-        if not target_ws.exists() and parent_source is not None:
-            provision_workspace_checkout(parent_source[0], target_ws)
+        if not target_ws.exists() and has_parent_source:
+            if not provision_workspace_from_parent(
+                self.workflow.exploration_pool,
+                chosen_parent,
+                target_ws,
+            ):
+                target_ws.mkdir(mode=0o700, parents=True, exist_ok=True)
         elif not target_ws.exists():
             target_ws.mkdir(mode=0o700, parents=True, exist_ok=True)
 
@@ -905,30 +913,25 @@ class ExplorerAgent(BaseAgent):
             )
         except ValueError as error:
             raise ToolError(str(error)) from error
-        parent_src = resolve_parent_checkout_source(
+        if not item.code_workspace_path:
+            raise ToolError(f"Candidate `#{exploration_id.strip()}` has no workspace path.")
+        ws = Path(item.code_workspace_path)
+        replacement = WorkspaceReplacement.prepare(
             self.workflow.exploration_pool,
             chosen_primary,
+            ws,
         )
-        if parent_src is None or not item.code_workspace_path:
+        if replacement is None:
             raise ToolError(f"Parent `#{chosen_primary}` has no reconstructible checkout.")
-        ws = Path(item.code_workspace_path)
-        backup = ws.with_name(f".{ws.name}.bak")
-        shutil.rmtree(backup, ignore_errors=True)
-        if ws.exists():
-            ws.rename(backup)
-        try:
-            provision_workspace_checkout(parent_src[0], ws)
-        except DOMAIN_TOOL_ERRORS as error:
-            shutil.rmtree(ws, ignore_errors=True)
-            if backup.exists():
-                backup.rename(ws)
-            raise ToolError(f"Failed to switch primary parent checkout: {error}") from error
-        finally:
-            shutil.rmtree(backup, ignore_errors=True)
         updates: dict[str, Any] = {"provisioned_from_parent_id": chosen_primary}
         if target_metrics is not None:
             updates["target_metrics"] = target_metrics
-        self.workflow.exploration_pool.update(exploration_id.strip(), updates)
+        try:
+            self.workflow.exploration_pool.update(exploration_id.strip(), updates)
+        except DOMAIN_TOOL_ERRORS as error:
+            replacement.restore()
+            raise ToolError(f"Failed to switch primary parent checkout: {error}") from error
+        replacement.discard()
         return {"switched_to": chosen_primary, "reason": reason.strip()}
 
     async def submit_exploration_update(
