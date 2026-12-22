@@ -22,6 +22,7 @@ from forersi.workflow_runtimes.turn_errors import (
     AgentTransientTurnError,
 )
 from forersi.workflow_runtimes.workspace_patches import archive_retired_workspace
+from forersi.workflow_runtimes.workspace_provisioning import compute_workspace_fingerprint
 from forersi.workflow_runtimes.workspace_reclamation import reclaim_retired_workspaces
 
 from .tools import (
@@ -243,6 +244,11 @@ async def promote_curation_batch(
         mirror_knowledge_tree(kb_dir, target_path)
         sync_note = f"\n\nSynced verified knowledge tree to `{target_path}`."
 
+    verified_fp = (
+        await asyncio.to_thread(compute_workspace_fingerprint, Path(cand.code_workspace_path))
+        if cand.code_workspace_path and Path(cand.code_workspace_path).is_dir()
+        else cand.verified_workspace_fingerprint
+    )
     pool.append_record(
         decision.candidate_id,
         f"## Checker Approved (`{checker_name}`)\n\n{verdict.summary}{sync_note}",
@@ -250,6 +256,7 @@ async def promote_curation_batch(
     pool.update(
         decision.candidate_id,
         status="mature",
+        verified_workspace_fingerprint=verified_fp,
         experiment_summary=badge,
         analysis_summary=decision.analysis_summary,
         checker_name=checker_name,
@@ -344,10 +351,13 @@ def retire_curation_batch(
     cand = pool.get(decision.candidate_id)
     parent_kb = resolve_parent_knowledge_dir(workflow, cand)
     parent_ws = parent_kb.parent if parent_kb is not None else None
+    retired_fp: str | None = None
     if cand.code_workspace_path and Path(cand.code_workspace_path).is_dir():
+        ws_path = Path(cand.code_workspace_path)
+        retired_fp = compute_workspace_fingerprint(ws_path)
         cand_dir = pool.item_directory(decision.candidate_id, cand.name)
         archive_retired_workspace(
-            Path(cand.code_workspace_path),
+            ws_path,
             cand_dir / "workspace.patch",
             base_checkout=parent_ws,
         )
@@ -358,6 +368,7 @@ def retire_curation_batch(
     pool.update(
         decision.candidate_id,
         status="retired",
+        verified_workspace_fingerprint=retired_fp or cand.verified_workspace_fingerprint,
         analysis_summary=decision.analysis_summary,
         branch_stop_reason=decision.analysis_summary,
     )

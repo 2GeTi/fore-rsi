@@ -58,6 +58,7 @@ from forersi.workflow_runtimes.working_register import (
     append_working_register_reminder,
     should_replenish_full_principles,
 )
+from forersi.workflow_runtimes.workspace_provisioning import compute_workspace_fingerprint
 from forersi.workflows.principles import resolve_principle_paths
 
 if TYPE_CHECKING:
@@ -70,10 +71,12 @@ __all__ = [
     "CurationTurnDecision",
     "CuratorAgent",
     "KnowledgeCheckDecision",
+    "KnowledgeFootprintSummary",
     "commit_curation_turn",
     "create_knowledge_batch",
     "effective_sync_target_dir",
     "require_batch_item",
+    "resolve_curator_kb_footprint",
     "resolve_parent_knowledge_dir",
     "resolve_parent_knowledge_dirs",
     "validate_knowledge_check",
@@ -99,7 +102,7 @@ type CurationAction = Literal[
 
 
 @dataclass(frozen=True, slots=True)
-class _KnowledgeFootprintSummary:
+class KnowledgeFootprintSummary:
     """Article count and `+added / -removed` line delta between two `knowledge_base/` trees."""
 
     target_label: str
@@ -329,7 +332,7 @@ class CuratorAgent(BaseAgent):
         continue_count = (
             self.workflow.checkpoint.active_candidate_continue_turns if active_cid else 0
         )
-        kb_footprint = _resolve_curator_kb_footprint(
+        kb_footprint = resolve_curator_kb_footprint(
             self.workflow,
             active_candidate_id=active_cid,
             latest_mature=latest_mature,
@@ -810,6 +813,7 @@ def initialize_baseline_knowledge_batch(
         else "Initialized clean empty baseline knowledge tree (0 entries)."
     )
     mirror_knowledge_tree(kb_dir, workflow.session_directory / KNOWLEDGE_BASE_DIR_NAME)
+    baseline_fp = compute_workspace_fingerprint(ws_dir)
     baseline_item = ExplorationItem(
         exploration_id=BASELINE_ID,
         name=submission.name,
@@ -817,6 +821,7 @@ def initialize_baseline_knowledge_batch(
         status="mature",
         parent_exploration_ids=[],
         code_workspace_path=str(ws_dir),
+        verified_workspace_fingerprint=baseline_fp,
         workflow_source=resolved_source_str,
         experiment_summary=f"{total_n} baseline entries ({domain_n} domain, {meta_n} meta)",
         analysis_summary=summary,
@@ -897,6 +902,7 @@ def branch_derived_knowledge_batch(
             description=submission.description,
             status="exploring",
             parent_exploration_ids=resolved_parents,
+            provisioned_from_parent_id=resolved_parents[0] if resolved_parents else BASELINE_ID,
             code_workspace_path=str(ws_dir),
             workgroup_name=curator.workgroup.workgroup_name,
             explorer_name=curator.agent_name,
@@ -1032,7 +1038,7 @@ def _compute_kb_tree_footprint(
     target_label: str,
     reference_kb_dir: Path | None,
     reference_label: str,
-) -> _KnowledgeFootprintSummary:
+) -> KnowledgeFootprintSummary:
     """Compute article count and `+added / -removed` line delta between two `knowledge_base/` trees."""
     target_articles = _read_kb_article_lines_map(target_kb_dir)
     ref_articles = _read_kb_article_lines_map(reference_kb_dir)
@@ -1057,7 +1063,7 @@ def _compute_kb_tree_footprint(
                     added_lines += j2 - j1
     article_delta = len(target_articles) - len(ref_articles)
     line_delta = added_lines - removed_lines
-    return _KnowledgeFootprintSummary(
+    return KnowledgeFootprintSummary(
         target_label=target_label,
         reference_label=reference_label,
         article_count=len(target_articles),
@@ -1068,13 +1074,13 @@ def _compute_kb_tree_footprint(
     )
 
 
-def _resolve_curator_kb_footprint(
+def resolve_curator_kb_footprint(
     workflow: SidecarKnowledgeWorkflow,
     *,
     active_candidate_id: str | None,
     latest_mature: ExplorationItem | None,
     latest_mature_kb_dir: Path | None,
-) -> _KnowledgeFootprintSummary:
+) -> KnowledgeFootprintSummary:
     """Resolve the active batch (or latest mature tree) footprint relative to `<latest_mature_kb_dir>` or `#0`."""
     baseline = workflow.baseline_item()
     baseline_kb_dir = workflow.item_knowledge_dir(baseline) if baseline is not None else None

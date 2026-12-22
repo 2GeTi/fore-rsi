@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from pathlib import Path
@@ -25,7 +26,10 @@ from forersi.workflow_runtimes.task import (
 )
 from forersi.workflow_runtimes.turn1_briefing import KickDirective, Turn1Briefing
 from forersi.workflow_runtimes.workspace_patches import archive_retired_workspace
-from forersi.workflow_runtimes.workspace_provisioning import remove_provisioned_workspace
+from forersi.workflow_runtimes.workspace_provisioning import (
+    compute_workspace_fingerprint,
+    remove_provisioned_workspace,
+)
 from forersi.workflows.sidecar.watchdog.attach import run_attached_watchdog_sidecar
 
 from . import KNOWLEDGE_BASE_DIR, PROMPTS_DIR
@@ -170,6 +174,82 @@ class ForersiMaintainWorkflow(
         if plan_file.is_file() and plan_file not in priority:
             priority.insert(0, plan_file)
         return tuple(priority)
+
+    def telemetry_progress_lines(self) -> tuple[str, ...]:
+        """Format single-owner frozen slice, verification, and remote-guard progress bullets."""
+        ckpt = self.checkpoint
+        planned = [e for e in ckpt.planned_slices if isinstance(e, Mapping)]
+        if not planned and self.workflow_runtime_directory.is_dir():
+            plan_files = sorted(self.workflow_runtime_directory.glob("plan_cycle_*.json"))
+            if plan_files:
+                with suppress(OSError, json.JSONDecodeError):
+                    obj = json.loads(plan_files[-1].read_text(encoding="utf-8"))
+                    if isinstance(obj, Mapping) and isinstance(obj.get("planned_slices"), list):
+                        planned = [e for e in obj["planned_slices"] if isinstance(e, Mapping)]
+
+        completed_set = {sid.strip() for sid in ckpt.completed_slice_ids if sid.strip()}
+        mature_count = sum(
+            1
+            for it in self.exploration_pool.list()
+            if it.exploration_id != BASELINE_ID and it.status == "mature"
+        )
+        latest_exec = (
+            ckpt.pending_cycle_state.get("execution")
+            if isinstance(ckpt.pending_cycle_state, Mapping)
+            else None
+        )
+        verif_txt = "passed on promoted mature worktree" if mature_count > 0 else "not run yet"
+        probes_clause = ""
+        if isinstance(latest_exec, Mapping):
+            if isinstance(latest_exec.get("local_verification_passed"), bool):
+                verif_txt = "passed" if latest_exec["local_verification_passed"] else "failed"
+            raw_probes = latest_exec.get("fast_probe_commands_executed")
+            probe_cnt = len(raw_probes) if isinstance(raw_probes, list) else 0
+            raw_defects = latest_exec.get("unresolved_defects")
+            defect_cnt = len(raw_defects) if isinstance(raw_defects, list) else 0
+            probes_clause = (
+                f", {probe_cnt} `<3s` fast probe(s) executed, {defect_cnt} unresolved defect(s)"
+            )
+
+        relay_clause = (
+            f", {ckpt.slice_relay_count} clean slice relay(s)" if ckpt.slice_relay_count > 0 else ""
+        )
+        if not planned:
+            slice_line = (
+                f"- Maintenance slice and verification ledger: Frozen slices: 0/0 completed "
+                f"(stage=`{ckpt.current_stage}`, mode=`{ckpt.active_mode}`, "
+                f"scope=`{ckpt.active_scope}`, local verification: {verif_txt}{relay_clause})."
+            )
+        else:
+            badges = [
+                f"`{str(e.get('slice_id') or '?').strip()}` "
+                f"[{'done' if str(e.get('slice_id') or '').strip() in completed_set else 'pending'}, "
+                f"expected=`{str(e.get('expected_net_direction') or 'unspecified').strip()}`]"
+                for e in planned
+            ]
+            done_count = sum(
+                1 for e in planned if str(e.get("slice_id") or "").strip() in completed_set
+            )
+            shown = ", ".join(badges[:6])
+            extra = f" (+{len(badges) - 6} more)" if len(badges) > 6 else ""
+            slice_line = (
+                f"- Maintenance slice and verification ledger: Frozen slices: {done_count}/{len(planned)} "
+                f"completed ({shown}{extra}); stage=`{ckpt.current_stage}`, "
+                f"mode=`{ckpt.active_mode}`, scope=`{ckpt.active_scope}`, "
+                f"local verification: {verif_txt}{probes_clause}{relay_clause}."
+            )
+
+        proto_clause = (
+            f", read-only prototype `{ckpt.readonly_prototype_path}`"
+            if ckpt.readonly_prototype_path
+            else ""
+        )
+        guard_line = (
+            f"- Maintenance primary references and remote guard: "
+            f"{len(ckpt.external_primary_references)} recorded primary external reference(s)"
+            f"{proto_clause}, `allow_remote_pr_actions={ckpt.allow_remote_pr_actions}`."
+        )
+        return (slice_line, guard_line)
 
     # ------------------------------------------------------------------
     # State mutations, member provisioning, and Watchdog interventions
@@ -419,8 +499,10 @@ class ForersiMaintainWorkflow(
                         )
                         else None
                     )
+                    retired_fp: str | None = None
                     if cand.code_workspace_path and Path(cand.code_workspace_path).is_dir():
                         wt_path = Path(cand.code_workspace_path)
+                        retired_fp = compute_workspace_fingerprint(wt_path)
                         patch_target = (
                             self.exploration_pool.item_directory(cid, cand.name) / "workspace.patch"
                         )
@@ -436,6 +518,8 @@ class ForersiMaintainWorkflow(
                     self.exploration_pool.update(
                         cid,
                         status="retired",
+                        verified_workspace_fingerprint=retired_fp
+                        or cand.verified_workspace_fingerprint,
                         branch_stop_reason=f"Retired on Watchdog `{sender}` reset: {reason}",
                         analysis_summary=f"Watchdog `{sender}` reset poisoned attempt: {reason}",
                     )

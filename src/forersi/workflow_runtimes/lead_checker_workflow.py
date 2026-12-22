@@ -53,6 +53,7 @@ from forersi.workflow_runtimes.task_pool_workflow import (
     record_operator_intent,
     resolve_coordinator_task_submission,
 )
+from forersi.workflow_runtimes.telemetry_header import write_workflow_telemetry_summary
 from forersi.workflow_runtimes.turn1_briefing import (
     HandoffSection,
     Turn1Briefing,
@@ -1242,6 +1243,10 @@ class LeadCheckerPoolWorkflow[
         self.workgroups.restore_pending_inboxes(self.checkpoint.pending_agent_inboxes)
         self.after_checkpoint_restored()
 
+    def telemetry_progress_lines(self) -> tuple[str, ...]:
+        """Return optional workflow-owned progress bullets projected into `telemetry_summary.json`."""
+        return ()
+
     def save_checkpoint(self) -> None:
         """Persist `self.checkpoint` and active elapsed runtime atomically to `checkpoint.json`."""
         if self.standby or self.storage_abandoned:
@@ -1274,6 +1279,12 @@ class LeadCheckerPoolWorkflow[
             }
         )
         save_pool_checkpoint(self.session_directory, self.checkpoint)
+        if self.has_owned_exploration_pool():
+            write_workflow_telemetry_summary(
+                self.session_directory,
+                self.telemetry_progress_lines(),
+                uses_experimenter="Experimenter" in self.agent_roles,
+            )
 
 
 class ResumableCycleSession:

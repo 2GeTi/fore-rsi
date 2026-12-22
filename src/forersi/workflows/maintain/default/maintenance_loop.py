@@ -37,7 +37,10 @@ from forersi.workflow_runtimes.working_register import (
     should_replenish_full_principles,
 )
 from forersi.workflow_runtimes.workspace_patches import archive_retired_workspace
-from forersi.workflow_runtimes.workspace_provisioning import remove_provisioned_workspace
+from forersi.workflow_runtimes.workspace_provisioning import (
+    compute_workspace_fingerprint,
+    remove_provisioned_workspace,
+)
 
 from .state_machine import (
     MAINTAIN_STATE_GRAPH,
@@ -614,8 +617,10 @@ async def execute_maintenance_decision(
     if decision.action == "retire_candidate":
         assert decision.candidate_id is not None
         cand = workflow.exploration_pool.get(decision.candidate_id)
+        retired_fp: str | None = None
         if cand.code_workspace_path and Path(cand.code_workspace_path).is_dir():
             worktree_path = Path(cand.code_workspace_path)
+            retired_fp = await asyncio.to_thread(compute_workspace_fingerprint, worktree_path)
             patch_target = (
                 workflow.exploration_pool.item_directory(decision.candidate_id, cand.name)
                 / "workspace.patch"
@@ -623,15 +628,17 @@ async def execute_maintenance_decision(
             parent_checkout = (
                 resolve_parent_worktree_path(workflow, worktree_path, cand) or base_repo
             )
-            archive_retired_workspace(
+            await asyncio.to_thread(
+                archive_retired_workspace,
                 worktree_path,
                 patch_target,
                 base_checkout=parent_checkout,
             )
-            remove_provisioned_workspace(worktree_path, base_repo)
+            await asyncio.to_thread(remove_provisioned_workspace, worktree_path, base_repo)
         workflow.exploration_pool.update(
             decision.candidate_id,
             status="retired",
+            verified_workspace_fingerprint=retired_fp or cand.verified_workspace_fingerprint,
             checker_name=maintainer_name,
             checker_model=maintainer_model,
             experiment_result="failed",
@@ -761,9 +768,15 @@ async def execute_maintenance_decision(
             if verdict.followup_notes
             else ""
         )
+        verified_fp = (
+            await asyncio.to_thread(compute_workspace_fingerprint, worktree_path)
+            if cand.code_workspace_path and worktree_path.is_dir()
+            else cand.verified_workspace_fingerprint
+        )
         workflow.exploration_pool.update(
             decision.candidate_id,
             status="mature",
+            verified_workspace_fingerprint=verified_fp,
             experimenter_name=maintainer_name,
             experimenter_model=maintainer_model,
             checker_name=checker_name,

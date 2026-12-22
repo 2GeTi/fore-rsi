@@ -18,7 +18,10 @@ from forersi.utils.prompt_renderer import format_human_list
 from forersi.workflow_runtimes.exploration_pool import ExplorationItem
 from forersi.workflow_runtimes.hygiene import EXCLUDED_WALK_DIRECTORIES
 from forersi.workflow_runtimes.state_graph import StateGraph, StepSpec
-from forersi.workflow_runtimes.telemetry_header import build_zero_prose_telemetry_header
+from forersi.workflow_runtimes.telemetry_header import (
+    build_zero_prose_telemetry_header,
+    write_workflow_telemetry_summary,
+)
 from forersi.workflow_runtimes.turn1_briefing import (
     TURN1_DISK_VERIFICATION_CONTRACT,
     Turn1Briefing,
@@ -179,7 +182,12 @@ def build_maintain_blind_check_header(
     candidate: ExplorationItem | None,
     orphan_new_files: Sequence[str],
 ) -> str:
-    """Build Pass-1 first-screen `Zero-Prose Telemetry Header` plus slice and orphan-file ledgers."""
+    """Build Pass-1 first-screen `Zero-Prose Telemetry Header` plus candidate diff and orphan check."""
+    write_workflow_telemetry_summary(
+        workflow.session_directory,
+        workflow.telemetry_progress_lines(),
+        uses_experimenter="Experimenter" in workflow.agent_roles,
+    )
     candidate_ids = (
         [candidate.exploration_id] if candidate is not None and candidate.exploration_id else ()
     )
@@ -187,28 +195,15 @@ def build_maintain_blind_check_header(
         workflow.session_directory,
         candidate_ids=candidate_ids,
     )
-    planned = load_planned_slices(workflow)
-    completed = set(workflow.checkpoint.completed_slice_ids)
-    remaining = [item.slice_id for item in planned if item.slice_id not in completed]
-    ext_refs = workflow.checkpoint.external_primary_references
-    refs_suffix = f" ({', '.join(ext_refs[:4])})" if ext_refs else ""
     orphan_summary = (
         format_human_list(orphan_new_files, empty="none", code=True) if orphan_new_files else "none"
     )
-    completed_txt = format_human_list(sorted(completed), empty="none", code=True)
-    remaining_txt = format_human_list(remaining, empty="none", code=True)
     return "\n".join(
         [
             base_header,
             "",
-            "Worktree diff, slice progress, and orphan-module check on disk:",
+            "Candidate worktree diff headline and orphan-module check on disk:",
             f"- {change_ledger_headline}",
-            (
-                f"- Frozen slices: {len(completed)}/{len(planned)} completed "
-                f"(done: {completed_txt}; remaining: {remaining_txt})."
-            ),
-            f"- External primary references recorded: {len(ext_refs)}{refs_suffix}.",
-            f"- Read-only prototype path: `{workflow.checkpoint.readonly_prototype_path or 'none'}`.",
             f"- Newly added Python files with zero external callers: {orphan_summary}.",
         ]
     )

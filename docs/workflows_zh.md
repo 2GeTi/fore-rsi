@@ -208,7 +208,8 @@ super().__init__(
 ```python
 from pathlib import Path
 from typing import ClassVar
-from forersi import TaskDefaultWorkflow
+from forersi import TaskDefaultWorkflow, WorkflowValidationError
+from forersi.workflow_runtimes import ExperimentReport, ExplorationItem
 
 PACKAGE_DIR = Path(__file__).resolve().parent
 
@@ -230,9 +231,18 @@ class KernelTaskWorkflow(TaskDefaultWorkflow):
             **super().extra_prompt_context(),
             "kernel_cache_dir": str(self.shared_cache.root),
         }
+
+    def validate_experiment_report(
+        self,
+        item: ExplorationItem,
+        report: ExperimentReport,
+    ) -> None:
+        super().validate_experiment_report(item, report)
+        if any(m.status == "valid" for m in report.measurements) and not report.summary:
+            raise WorkflowValidationError("请补充简明的实验结果摘要。")
 ```
 
-放在 `PACKAGE_DIR / "prompts"` 下的模板可以通过 `{% extends "task-default/explorer/exploration.j2" %}` 按需覆盖指定模板块。内置现场简报还会汇总主干与 `shared/` 的累积代码体量，支持等价减法梳理分支（`adopted_conditions=[]`）抑制多代膨胀。覆盖 `validate_direction_submission` 或 `validate_experiment_report` 等提交校验钩子时，主动退回不合规提交可抛出 `WorkflowValidationError`（`from forersi import WorkflowValidationError`），让智能体在同一轮内修正重试；未捕获的运行期异常（包括 `json.JSONDecodeError` 等意外 `ValueError` 解析报错）则会在 1 ms 内把在线热切换的工作流回滚到上一版已验证快照。
+放在 `PACKAGE_DIR / "prompts"` 下的模板可以通过 `{% extends "task-default/explorer/exploration.j2" %}` 按需覆盖指定模板块。内置现场简报会在首屏对比前沿 `mature` 节点相对 `#0` 的累计净增删行数、最大修改模块体量变化以及各活跃槽位的实时增删行数与未跟踪文件数，支持等价减法梳理分支（`adopted_conditions=[]`）抑制多代膨胀。基类的四个阶段提交钩子默认已校验父节点锚点、评测资源释放状态、`"valid"` 测量对应的非空 `artifacts/` 目录以及采纳工况的有效测量支撑。在子类中覆盖提交钩子时，先调用 `super()` 再对不合规提交抛出 `WorkflowValidationError`，即可让智能体在同一轮内修正重试；未捕获的运行期异常（包括 `json.JSONDecodeError` 等意外 `ValueError` 解析报错）则会在 1 ms 内把在线热切换的工作流回滚到上一版已验证快照。
 
 如果某个 `BaseWorkflow` 子类需要默认携带可选的 Agent Skill，可以在类属性 `skills: ClassVar[tuple[str | Path, ...]] = (...)` 中声明技能短名、分类路径或相对目录，也可以在单次运行时通过命令行 `--skill` 传入。ForeRSI 会按显式路径、项目私有 `local/skills/`、用户私有 `~/.config/forersi/skills/` 与随包公共 `skills/` 的顺序解析目标，将技能物理快照至 `<session>/runtime/skills/`，并在保留用户本机默认技能的前提下原生挂载到 Pi、Claude Code、Codex、Antigravity 以及 `delegate_subagent` 中。在 `agent_team.roles` 配置里，`AgentAllocation` 还支持可选的 `specialty` 与 `skills` 字段，方便 Coordinator 为攻坚特定瓶颈的 `Explorer` 槽位分片挂载技能子集，同时让通用槽位保持开放；独立盲审 `Checker`（`mounts_session_skills = False`）与 `forersi check` 只读走查不会挂载任务技能。
 

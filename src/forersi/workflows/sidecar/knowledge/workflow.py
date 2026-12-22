@@ -30,7 +30,7 @@ from .checkpoint import (
     KnowledgeCheckpoint,
 )
 from .curation_loop import run_curation_subflow
-from .tools import CheckerAgent, CoordinatorAgent, CuratorAgent
+from .tools import CheckerAgent, CoordinatorAgent, CuratorAgent, resolve_curator_kb_footprint
 
 __all__ = [
     "CHECKERS_WORKGROUP_NAME",
@@ -120,6 +120,31 @@ class SidecarKnowledgeWorkflow(
             return ws
         kb = ws / KNOWLEDGE_BASE_DIR_NAME
         return kb.resolve() if kb.is_dir() else None
+
+    def telemetry_progress_lines(self) -> tuple[str, ...]:
+        """Format single-owner curation batch continuation and knowledge-tree footprint bullets."""
+        active_cid = self.checkpoint.active_candidate_id
+        cont = self.checkpoint.active_candidate_continue_turns if active_cid else 0
+        latest_mature = self.latest_mature_item()
+        latest_kb = self.item_knowledge_dir(latest_mature) if latest_mature is not None else None
+        fp = resolve_curator_kb_footprint(
+            self,
+            active_candidate_id=active_cid,
+            latest_mature=latest_mature,
+            latest_mature_kb_dir=latest_kb,
+        )
+        batch_txt = (
+            f"batch `#{active_cid}` (`{cont}` consecutive `continue_curation` turn(s) unsettled)"
+            if active_cid
+            else "no open batch right now"
+        )
+        sync_txt = self.checkpoint.sync_target_dir or "session knowledge_base/"
+        return (
+            f"- Knowledge curation batch and tree footprint: {batch_txt}; "
+            f"`{fp.article_count}` article(s) (`{fp.net_article_delta}` net vs {fp.reference_label}), "
+            f"lines `+{fp.added_lines} / -{fp.removed_lines}` (`{fp.net_line_delta}` net); "
+            f"sync target: `{sync_txt}`.",
+        )
 
     # ------------------------------------------------------------------
     # Reference binding and member provisioning mutations

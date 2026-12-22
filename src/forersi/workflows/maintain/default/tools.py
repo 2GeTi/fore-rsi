@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import re
 from collections.abc import Sequence
 from pathlib import Path
@@ -42,6 +43,7 @@ from forersi.workflow_runtimes.turn1_briefing import should_rotate_conversation
 from forersi.workflow_runtimes.types import RequiredText
 from forersi.workflow_runtimes.watchdog_reports import WatchdogReports
 from forersi.workflow_runtimes.workgroup import Workgroup
+from forersi.workflow_runtimes.workspace_provisioning import compute_workspace_fingerprint
 from forersi.workflows.principles import resolve_principle_paths
 from forersi.workflows.rsi.change_ledger import run_git_query
 
@@ -488,10 +490,18 @@ async def create_maintenance_candidate(
         if repository_path and repository_path.strip()
         else (workflow.checkpoint.repository_root or str(Path.cwd()))
     )
-    repository_root = resolve_git_repository_root(Path(raw_repo))
+    repository_root = await asyncio.to_thread(resolve_git_repository_root, Path(raw_repo))
     workflow.checkpoint.repository_root = str(repository_root)
 
     if workflow.exploration_pool.is_empty():
+        repo_head = (
+            await asyncio.to_thread(run_git_query, repository_root, ["rev-parse", "HEAD"])
+        ).strip()
+        baseline_fp = (
+            f"git:{repo_head}"
+            if repo_head
+            else await asyncio.to_thread(compute_workspace_fingerprint, repository_root)
+        )
         workflow.exploration_pool.add(
             ExplorationItem(
                 exploration_id=BASELINE_ID,
@@ -500,6 +510,7 @@ async def create_maintenance_candidate(
                 status="mature",
                 parent_exploration_ids=[],
                 code_workspace_path=str(repository_root),
+                verified_workspace_fingerprint=baseline_fp,
                 experiment_result="succeeded",
                 experiment_summary=f"Repository root `{repository_root.name}`.",
                 analysis_summary="Registered ForeRSI repository baseline `#0`.",
@@ -547,7 +558,8 @@ async def create_maintenance_candidate(
         )
         else repository_root
     )
-    provision_candidate_git_worktree(
+    await asyncio.to_thread(
+        provision_candidate_git_worktree,
         repository_root=repository_root,
         worktree_dir=worktree_dir,
         git_revision=clean_rev,
@@ -558,7 +570,7 @@ async def create_maintenance_candidate(
     cand_item = ExplorationItem(
         exploration_id=next_id,
         name=submission.name,
-        description=submission.description,
+        description=description.strip(),
         status="exploring",
         parent_exploration_ids=parent_ids,
         provisioned_from_parent_id=chosen_primary,
@@ -572,7 +584,7 @@ async def create_maintenance_candidate(
         task_revision_number=revision.revision_number,
         record_entry=f"# Candidate #{next_id}: {submission.name}\n\n{submission.description}\n",
     )
-    head_sha = run_git_query(worktree_dir, ["rev-parse", "HEAD"]).strip()
+    head_sha = (await asyncio.to_thread(run_git_query, worktree_dir, ["rev-parse", "HEAD"])).strip()
     if head_sha:
         workflow.checkpoint.candidate_base_revisions[created_id] = head_sha
     maintainer.active_candidate_id = created_id

@@ -208,7 +208,8 @@ If your domain fits parallel exploration, benchmark evaluation, and blind promot
 ```python
 from pathlib import Path
 from typing import ClassVar
-from forersi import TaskDefaultWorkflow
+from forersi import TaskDefaultWorkflow, WorkflowValidationError
+from forersi.workflow_runtimes import ExperimentReport, ExplorationItem
 
 PACKAGE_DIR = Path(__file__).resolve().parent
 
@@ -230,9 +231,18 @@ class KernelTaskWorkflow(TaskDefaultWorkflow):
             **super().extra_prompt_context(),
             "kernel_cache_dir": str(self.shared_cache.root),
         }
+
+    def validate_experiment_report(
+        self,
+        item: ExplorationItem,
+        report: ExperimentReport,
+    ) -> None:
+        super().validate_experiment_report(item, report)
+        if any(m.status == "valid" for m in report.measurements) and not report.summary:
+            raise WorkflowValidationError("Include a concise measured outcome summary.")
 ```
 
-Templates in `PACKAGE_DIR / "prompts"` can override named blocks from `task-default` via `{% extends "task-default/explorer/exploration.j2" %}`. Built-in situational briefings also summarize cumulative workspace and `shared/` code footprint so metric-neutral subtractive consolidation branches (`adopted_conditions=[]`) keep multi-generation trees lean. When overriding submission checks such as `validate_direction_submission` or `validate_experiment_report`, raise `WorkflowValidationError` (`from forersi import WorkflowValidationError`) to reject invalid agent arguments without rolling back a live-switched workflow overlay; unexpected runtime exceptions, including accidental `ValueError` or `json.JSONDecodeError` parse errors, roll back to the previous verified workflow in under 1 ms.
+Templates in `PACKAGE_DIR / "prompts"` can override named blocks from `task-default` via `{% extends "task-default/explorer/exploration.j2" %}`. Built-in situational briefings summarize cumulative frontier line-count changes against `#0`, largest modified module growth, and live active-slot `+added/-removed` line deltas so metric-neutral subtractive consolidation branches (`adopted_conditions=[]`) keep multi-generation trees lean. Base submission hooks verify parent anchors, released hardware resources, non-empty `artifacts/` directories on `"valid"` measurements, and `"valid"`-backed adopted conditions before calling your subclass overrides. Call `super()` first and raise `WorkflowValidationError` to reject invalid agent arguments without rolling back a live-switched workflow overlay; unexpected runtime exceptions, including accidental `ValueError` or `json.JSONDecodeError` parse errors, roll back to the previous verified workflow in under 1 ms.
 
 To bundle or require optional Agent Skills on any `BaseWorkflow` subclass, list skill names, category paths, or relative directories in `skills: ClassVar[tuple[str | Path, ...]] = (...)`, or mount them per run from the CLI with `--skill`. ForeRSI resolves skill targets across explicit paths, project-private `local/skills/`, user-private `~/.config/forersi/skills/`, and packaged `skills/`, snapshots them into `<session>/runtime/skills/`, and mounts them natively across Pi, Claude Code, Codex, Antigravity, and `delegate_subagent` while preserving user default CLI skills. Inside `agent_team.roles`, `AgentAllocation` also accepts optional `specialty` and `skills` fields so a Coordinator can mount focused skill subsets onto specialized bottleneck `Explorer` slots while leaving general slots unsharded; blind `Checker` roles (`mounts_session_skills = False`) and read-only `forersi check` walkthroughs never mount optional task skills.
 

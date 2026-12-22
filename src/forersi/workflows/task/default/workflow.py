@@ -2271,7 +2271,22 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         submission: ExplorationSubmission,
         record_markdown: str,
     ) -> None:
-        """Validate a candidate direction proposal before SQLite registration."""
+        """Validate a derived candidate direction proposal before SQLite registration."""
+        if not submission.parent_exploration_ids:
+            raise WorkflowValidationError(
+                "Derived exploration proposals require at least one parent anchor in `parent_exploration_ids`."
+            )
+        if not record_markdown.strip():
+            raise WorkflowValidationError(
+                "Provide non-empty mechanism hypothesis and design notes in `record_draft.md` or `description`."
+            )
+        if (
+            submission.code_workspace_path is not None
+            and not Path(submission.code_workspace_path).expanduser().is_dir()
+        ):
+            raise WorkflowValidationError(
+                f"Declared `code_workspace_path` does not exist on disk: `{submission.code_workspace_path}`."
+            )
         overlay = self.dispatch_overlay(self.active_overlay)
         if overlay is not None:
             self.invoke_overlay_hook(
@@ -2322,7 +2337,47 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         item: ExplorationItem,
         report: ExperimentReport,
     ) -> None:
-        """Validate a parsed `ExperimentReport` before persisting measurements."""
+        """Validate physical cleanup, evidence, and `artifacts/` contracts on `ExperimentReport` before persisting."""
+        if not report.resources_released:
+            raise WorkflowValidationError(
+                "Release all per-item processes, ports, and hardware locks and set `resources_released=true` in `experiment_report.json` before submitting."
+            )
+        if not (report.summary or "").strip() and not report.text.strip():
+            raise WorkflowValidationError(
+                "Provide a non-empty `experiment_summary` and `experiment_report.md` body before submitting."
+            )
+        valid_rows = [m for m in report.measurements if m.status == "valid"]
+        if valid_rows:
+            if any(m.value is None or not m.evidence.strip() for m in valid_rows):
+                raise WorkflowValidationError(
+                    "Every `'valid'` measurement row requires a finite numeric `value` and a non-empty `evidence` citation."
+                )
+            if not any(cmd.strip() for cmd in report.experiment_commands):
+                raise WorkflowValidationError(
+                    "Record the executed evaluation command(s) in `experiment_commands` when reporting `'valid'` measurements."
+                )
+            if (
+                item.code_workspace_path
+                and not Path(item.code_workspace_path).expanduser().is_dir()
+            ):
+                raise WorkflowValidationError(
+                    f"Candidate workspace `{item.code_workspace_path}` is missing on disk for `'valid'` report submission."
+                )
+            if item.exploration_id:
+                item_dir: Path | None = None
+                with suppress(FileNotFoundError):
+                    self.exploration_pool.get(item.exploration_id)
+                    item_dir = self.exploration_pool.item_directory(item.exploration_id, item.name)
+                if item_dir is not None:
+                    artifacts_dir = item_dir / "artifacts"
+                    has_artifacts = False
+                    if artifacts_dir.is_dir():
+                        with suppress(OSError):
+                            has_artifacts = any(artifacts_dir.iterdir())
+                    if not has_artifacts:
+                        raise WorkflowValidationError(
+                            f"Reporting `'valid'` measurements on `#{item.exploration_id}` requires non-empty raw evaluation outputs under `{artifacts_dir}`."
+                        )
         overlay = self.overlay_for_node(item.exploration_id)
         if overlay is not None:
             self.invoke_overlay_hook(
@@ -2344,7 +2399,28 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         publish: bool,
         conclusion_markdown: str | None = None,
     ) -> None:
-        """Validate an Explorer's conclusion or promotion submission."""
+        """Validate physical workspace and `'valid'`-measurement backing on conclusion or promotion submissions."""
+        if not analysis_summary.strip():
+            raise WorkflowValidationError(
+                "Provide a non-empty `analysis_summary` explaining the measured outcome or promotion basis."
+            )
+        clean_adopted = [c.strip() for c in adopted_conditions if c and c.strip()]
+        if (publish or action == "finish") and item.exploration_id != BASELINE_ID:
+            if (
+                item.code_workspace_path
+                and not Path(item.code_workspace_path).expanduser().is_dir()
+            ):
+                raise WorkflowValidationError(
+                    f"Cannot promote `#{item.exploration_id}` because its checkout `{item.code_workspace_path}` is missing on disk."
+                )
+            if clean_adopted:
+                adoptable = set(item.adoptable_conditions)
+                unbacked = [cond for cond in clean_adopted if cond not in adoptable]
+                if unbacked:
+                    raise WorkflowValidationError(
+                        f"Cannot adopt condition(s) {unbacked!r} on `#{item.exploration_id}` without all-`'valid'` measurements "
+                        f"(adoptable conditions: {sorted(adoptable)!r}); pass `adopted_conditions=[]` for stepping-stone promotions or run a valid evaluation first."
+                    )
         overlay = self.overlay_for_node(item.exploration_id)
         if overlay is not None:
             self.invoke_overlay_hook(
