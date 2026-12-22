@@ -1777,6 +1777,8 @@ class AntigravityAgentRuntime(AgentRuntime):
         else:
             mcp_path.unlink(missing_ok=True)
 
+        self._write_member_skills_manifest(agents_root)
+
         effective_prompt = self.effective_system_prompt(system_prompt)
         rules_dir = agents_root / "rules"
         (rules_dir / "fore-rsi-role.md").unlink(missing_ok=True)
@@ -1833,6 +1835,7 @@ class AntigravityAgentRuntime(AgentRuntime):
         agents_root = self.member_workspace / ".agents"
         if not agents_root.is_dir():
             return
+        self._write_member_skills_manifest(agents_root)
         rule_path = agents_root / "rules" / "forersi-role.md"
         if effective_prompt := self.effective_system_prompt():
             write_private_text(
@@ -1841,6 +1844,21 @@ class AntigravityAgentRuntime(AgentRuntime):
             )
         else:
             rule_path.unlink(missing_ok=True)
+
+    def _write_member_skills_manifest(self, agents_root: Path) -> None:
+        """Write or remove `.agents/skills.json` for `self.skill_directories`."""
+        skills_path = agents_root / "skills.json"
+        if self.skill_directories:
+            from forersi.workflow_runtimes.skills import build_antigravity_skills_manifest
+
+            manifest = build_antigravity_skills_manifest(self.skill_directories)
+            if manifest is not None:
+                write_private_text(
+                    skills_path,
+                    json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",
+                )
+                return
+        skills_path.unlink(missing_ok=True)
 
     def record_status_cost(self, total_usd: float) -> None:
         """Persist cumulative USD cost across active and rotated `agy` conversations to `<member>.cost.json`."""
@@ -1926,6 +1944,7 @@ class AntigravityAgentRuntime(AgentRuntime):
         effort: ReasoningEffort | None = None,
         timeout_seconds: float | None = DEFAULT_EPHEMERAL_TIMEOUT_SECONDS,
         extra_directories: Sequence[Path] = (),
+        skill_directories: Sequence[Path] = (),
         read_only: bool = False,
         auto_compact_tokens: int = AgentConfig.AUTO_COMPACT_TOKENS,
         context_scope_root: Path | None = None,
@@ -1936,9 +1955,12 @@ class AntigravityAgentRuntime(AgentRuntime):
         resolved_model = (
             model_args[model_args.index("--model") + 1] if "--model" in model_args else model
         )
+        effective_prompt = (
+            sanitize_composer_prompt(prompt) if (not read_only and skill_directories) else prompt
+        )
         return await run_agy_ephemeral_subagent(
             executable,
-            prompt=prompt,
+            prompt=effective_prompt,
             cwd=cwd,
             model=resolved_model,
             model_args=model_args,
@@ -1948,6 +1970,7 @@ class AntigravityAgentRuntime(AgentRuntime):
             ),
             timeout_seconds=timeout_seconds,
             extra_directories=extra_directories,
+            skill_directories=() if read_only else skill_directories,
             read_only=read_only,
         )
 

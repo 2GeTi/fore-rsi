@@ -365,6 +365,7 @@ class CheckerAgent(BaseAgent):
     """Independent blind auditor verifying primary-source accuracy, signal-to-noise, and tree integrity."""
 
     role_name = "Checker"
+    mounts_session_skills = False
     step_models = (KnowledgeCheckDecision,)
 
     def __init__(

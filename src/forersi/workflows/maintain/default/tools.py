@@ -418,6 +418,7 @@ class CheckerAgent(BaseAgent):
     """Independent cross-family reviewer executing zero-poisoning 2-pass blind reviews."""
 
     role_name = "Checker"
+    mounts_session_skills = False
     step_models = (BlindTechnicalReview, MaintenanceCheckDecision)
 
     def __init__(

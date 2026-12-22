@@ -82,6 +82,7 @@ async def run_agy_ephemeral_subagent(
     environment: Mapping[str, str],
     timeout_seconds: float | None = DEFAULT_EPHEMERAL_TIMEOUT_SECONDS,
     extra_directories: Sequence[Path] = (),
+    skill_directories: Sequence[Path] = (),
     read_only: bool = False,
 ) -> EphemeralSubagentResult:
     """Execute `agy --print --output-format json` and remove transient host conversation files.
@@ -126,8 +127,27 @@ async def run_agy_ephemeral_subagent(
             "run_workflow",
             "schedule",
         ]
+        skill_parent_dirs: list[Path] = []
+        has_mounted_skills = False
+        if not read_only and skill_directories:
+            from forersi.workflow_runtimes.skills import build_antigravity_skills_manifest
+
+            skills_manifest = build_antigravity_skills_manifest(skill_directories)
+            if skills_manifest is not None:
+                has_mounted_skills = True
+                write_private_text(
+                    agents_dir / "skills.json",
+                    json.dumps(skills_manifest, ensure_ascii=False, indent=2) + "\n",
+                )
+                for skill_dir in skill_directories:
+                    candidate_parent = Path(skill_dir).expanduser().resolve().parent
+                    if candidate_parent.is_dir():
+                        skill_parent_dirs.append(candidate_parent)
+
         resolved_extra_dirs = tuple(
-            Path(item).expanduser().resolve() for item in extra_directories if Path(item).exists()
+            Path(item).expanduser().resolve()
+            for item in (*extra_directories, *skill_parent_dirs)
+            if Path(item).exists()
         )
         if read_only and not resolved_extra_dirs:
             tool_matcher = ".*"
@@ -193,7 +213,7 @@ async def run_agy_ephemeral_subagent(
             "--output-format",
             "stream-json",
             "--dangerously-skip-permissions",
-            "--disable-slash-commands",
+            *([] if has_mounted_skills else ["--disable-slash-commands"]),
             *(["--sandbox"] if read_only else []),
             *add_dir_args,
             "--settings",

@@ -1116,6 +1116,64 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         self.save_checkpoint()
         return relayed
 
+    def notify_operator_direction_queued(
+        self,
+        notice: str,
+        *,
+        sender: str = "coordinator",
+    ) -> list[str]:
+        """Queue a non-preempting inbox note for active/saved workers and wake idle `Explorer` slots."""
+        cleaned = notice.strip()
+        if not cleaned or self.shutting_down:
+            return []
+        sender_label = BaseAgent.sender_label(sender)
+        notified: list[str] = []
+        seen_members: set[str] = set()
+        for member in (
+            *self.agent_scheduler.active_agents,
+            *self.agent_scheduler.dormant_agents,
+        ):
+            is_dormant = member in self.agent_scheduler.dormant_agents
+            if (
+                member.agent_runtime.closed
+                or member.state == AgentState.FAILED
+                or (member.state == AgentState.RETIRED and not is_dormant)
+                or member.role_name not in (ExplorerAgent.role_name, ExperimenterAgent.role_name)
+            ):
+                continue
+            full_name = member.get_full_name()
+            if full_name in seen_members:
+                continue
+            seen_members.add(full_name)
+            member.add_to_inbox(cleaned, sender=sender_label)
+            notified.append(full_name)
+        for workgroup_name in (EXPLORERS_WORKGROUP_NAME, EXPERIMENTERS_WORKGROUP_NAME):
+            if workgroup_name == EXPERIMENTERS_WORKGROUP_NAME and not self.has_team_experimenter():
+                continue
+            existing_group = self.workgroups.workgroups_by_name.get(workgroup_name)
+            pending_names = dict.fromkeys(
+                (
+                    *self.saved_workgroup_member_names(workgroup_name),
+                    *(existing_group.saved_inboxes.keys() if existing_group is not None else ()),
+                )
+            )
+            for saved_name in pending_names:
+                if existing_group is not None and saved_name in existing_group.agents:
+                    continue
+                full_name = f"{workgroup_name}/{saved_name}"
+                if full_name in seen_members:
+                    continue
+                target_group = self.workgroups.ensure(workgroup_name)
+                target_group.stash_saved_inbox(
+                    saved_name,
+                    [{"sender": sender_label, "message": cleaned}],
+                )
+                seen_members.add(full_name)
+                notified.append(full_name)
+        self.explorers.wake_all()
+        self.save_checkpoint()
+        return notified
+
     async def on_coordinator_task_revised(
         self,
         previous: TaskRevision,
@@ -1928,6 +1986,9 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             cap = type(self).explorer_quota_cap
         else:
             self.knowledge_base.builtin_roots = overlay.knowledge_base_dirs
+            overlay_skills = getattr(overlay.workflow_cls, "skills", ())
+            if overlay_skills:
+                self.refresh_session_skills(overlay_skills, working_directory=overlay.package_dir)
             raw_cap = getattr(overlay.workflow_cls, "explorer_quota_cap", None)
             cap = (
                 raw_cap
@@ -1936,6 +1997,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             )
         self.explorer_quota_cap = cap
         for member in (*self.agent_scheduler.active_agents, *self.agent_scheduler.dormant_agents):
+            member.agent_runtime.skill_directories = member.mounted_skill_directories()
             member.sync_extra_role_tools(self.extra_role_tools(member))
             if isinstance(member, ExperimenterAgent) or (
                 isinstance(member, ExplorerAgent)
@@ -2298,6 +2360,10 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             ),
             "knowledge_base": self.knowledge_base,
             "reference_sessions": self.reference_sessions,
+            "session_skills": self.session_skills,
+            "session_skills_directory": (
+                (self.session_skills_root / "skills").resolve() if self.session_skills else None
+            ),
             "pace_telemetry": self.pace_telemetry(),
             "has_experimenter": self.has_team_experimenter(),
         }

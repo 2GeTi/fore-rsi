@@ -729,6 +729,10 @@ class TaskPoolWorkflow(BaseWorkflow):
             "overview_report_path": self.overview_report_path,
             "frontier_brief_path": self.frontier_brief_path,
             "reference_sessions": self.reference_sessions,
+            "session_skills": self.session_skills,
+            "session_skills_directory": (
+                (self.session_skills_root / "skills").resolve() if self.session_skills else None
+            ),
             **self.extra_prompt_context(),
         }
         if template.startswith("coordinator/"):

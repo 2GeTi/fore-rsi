@@ -120,6 +120,7 @@ async def delegate_subagent(
                 effort=effective_effort,
                 timeout_seconds=float(timeout_seconds),
                 extra_directories=caller.agent_runtime.accessible_directories(),
+                skill_directories=caller.mounted_skill_directories(),
                 auto_compact_tokens=caller.agent_runtime.agent_config.auto_compact_tokens,
                 context_scope_root=scope_root,
             )

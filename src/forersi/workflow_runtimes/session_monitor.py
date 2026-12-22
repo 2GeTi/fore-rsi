@@ -51,7 +51,6 @@ from forersi.workflow_runtimes.inflight_pulse import (
 )
 from forersi.workflow_runtimes.metric_comparisons import (
     FRONTIER_BRIEF_FILENAME,
-    MATURE_ARCHIVE_FILENAME,
     comparable_groups,
     evaluate_landmark_gaps,
     group_measurements,
@@ -101,7 +100,6 @@ DERIVED_SUMMARY_REPORT_FILENAMES: frozenset[str] = frozenset(
     {
         "experiment_report.md",
         FRONTIER_BRIEF_FILENAME,
-        MATURE_ARCHIVE_FILENAME,
         "record.md",
         "report.md",
     }

@@ -291,6 +291,17 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
             options.extend(["--autocompact", str(auto_compact_window)])
         if self.agent_config.effort is not None:
             options.extend(["--effort", self.agent_config.effort])
+        if self.skill_directories:
+            from forersi.workflow_runtimes.skills import ensure_claude_skill_plugin_dir
+
+            skill_plugin_dir = ensure_claude_skill_plugin_dir(self.skill_directories)
+            if skill_plugin_dir is not None:
+                options.extend(["--plugin-dir", str(skill_plugin_dir)])
+                if not any(
+                    skill_plugin_dir.is_relative_to(accessible)
+                    for accessible in self.launched_directories
+                ):
+                    options.extend(["--add-dir", str(skill_plugin_dir)])
         instructions = self.get_agent_file_path(".instructions.md")
         if system_prompt is not None:
             write_private_text(instructions, system_prompt)
@@ -1244,6 +1255,7 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         effort: ReasoningEffort | None = None,
         timeout_seconds: float | None = DEFAULT_EPHEMERAL_TIMEOUT_SECONDS,
         extra_directories: Sequence[Path] = (),
+        skill_directories: Sequence[Path] = (),
         read_only: bool = False,
         auto_compact_tokens: int = AgentConfig.AUTO_COMPACT_TOKENS,
         context_scope_root: Path | None = None,
@@ -1262,12 +1274,24 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         disallowed = ["EnterPlanMode", "ExitPlanMode", "AskUserQuestion", "Task", "Agent"]
         if read_only:
             disallowed.extend(["Bash", "Write", "Edit", "MultiEdit", "NotebookEdit"])
+        skill_plugin_dir: Path | None = None
+        if not read_only and skill_directories:
+            from forersi.workflow_runtimes.skills import ensure_claude_skill_plugin_dir
+
+            skill_plugin_dir = ensure_claude_skill_plugin_dir(skill_directories)
+        extra_candidates = (
+            (*extra_directories, skill_plugin_dir)
+            if skill_plugin_dir is not None
+            else tuple(extra_directories)
+        )
         resolved_extra_dirs = tuple(
-            Path(item).expanduser().resolve() for item in extra_directories if Path(item).exists()
+            Path(item).expanduser().resolve() for item in extra_candidates if Path(item).exists()
         )
         add_dir_args: list[str] = []
         for directory in dict.fromkeys(resolved_extra_dirs):
             add_dir_args.extend(["--add-dir", str(directory)])
+        if skill_plugin_dir is not None:
+            add_dir_args.extend(["--plugin-dir", str(skill_plugin_dir)])
         if read_only and not resolved_extra_dirs:
             tool_args = ["--tools", ""]
         elif read_only:

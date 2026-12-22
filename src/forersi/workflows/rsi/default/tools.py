@@ -962,6 +962,7 @@ class CheckerAgent(BaseAgent):
     """Fresh-context 2-pass blind `Checker` verifying evolved workflow packages and inner evidence."""
 
     role_name = "Checker"
+    mounts_session_skills = False
     pass1_tools = ExpectedToolCalls(
         step="rsi_checker_pass1",
         tools=frozenset({"submit_workflow_code_and_craft_audit"}),

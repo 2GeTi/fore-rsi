@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import inspect
 import json
 import sqlite3
 import time
@@ -46,6 +47,13 @@ from forersi.workflow_runtimes.session_location import (
     resolve_session_agent_working_directory,
 )
 from forersi.workflow_runtimes.shared_docs import SharedDocs, SharedVisibilityScope
+from forersi.workflow_runtimes.skills import (
+    SnapshottedSkill,
+    load_snapshotted_session_skills,
+    resolve_skill_specs,
+    session_skills_root,
+    snapshot_session_skills,
+)
 from forersi.workflow_runtimes.turn1_briefing import HandoffSection, should_rotate_conversation
 from forersi.workflow_runtimes.types import BASELINE_ID
 from forersi.workflow_runtimes.workspace_provisioning import (
@@ -202,6 +210,7 @@ class BaseWorkflow(ABC):
     workflow_package_dir: ClassVar[Path | None] = None
     prompts_dirs: ClassVar[tuple[Path, ...]] = ()
     knowledge_base_dirs: ClassVar[tuple[Path, ...]] = ()
+    skills: ClassVar[tuple[str | Path, ...]] = ()
     # Opening a saved session runs `run_workflow` in standby only when the workflow keeps its
     # team idle until `self.standby` clears; other workflows open the read-only viewer instead.
     supports_standby: ClassVar[bool] = False
@@ -248,6 +257,8 @@ class BaseWorkflow(ABC):
         self.shared_docs = SharedDocs(self.session_directory)
         self.shared_directory = self.shared_docs.directory.resolve()
         self.reference_sessions: tuple[ReferenceSession, ...] = ()
+        self.session_skills_root: Path = session_skills_root(self.session_directory)
+        self.session_skills: tuple[SnapshottedSkill, ...] = ()
         from forersi.agent_runtimes.tool_mcp import ToolMcpHost
         from forersi.workflow_runtimes.agent_scheduler import AgentScheduler
         from forersi.workflow_runtimes.workgroup import Workgroups
@@ -260,6 +271,7 @@ class BaseWorkflow(ABC):
             companion_role_names=self.companion_role_names,
             default_elastic_slots=config.elastic_slots,
         )
+        self._initialize_session_skills()
         self.workgroups: Workgroups = Workgroups(self)
         self.terminal_session_name: str = self.session_directory.name
         self.subworkflow_pane_prefix: str | None = None
@@ -294,6 +306,67 @@ class BaseWorkflow(ABC):
         self.parent_active_work_target: tuple[BaseWorkflow, str] | None = None
         self.auth_required_harnesses: set[str] = set()
         self.auth_badge_sync_tasks: set[asyncio.Task[None]] = set()
+
+    def _workflow_skill_base_dir(self) -> Path:
+        """Return the base directory used to resolve relative paths in `cls.skills`."""
+        if self.workflow_package_dir is not None:
+            return Path(self.workflow_package_dir).expanduser().resolve()
+        with suppress(OSError, TypeError):
+            return Path(inspect.getfile(type(self))).resolve().parent
+        return Path.cwd().resolve()
+
+    def _initialize_session_skills(self) -> None:
+        """Resolve `cls.skills` + `config.skills` and materialize `<session>/runtime/skills/`."""
+        has_existing = (self.session_skills_root / "skills").is_dir()
+        resolved_list = []
+        if self.skills:
+            resolved_list.extend(
+                resolve_skill_specs(self.skills, working_directory=self._workflow_skill_base_dir())
+            )
+        if self.config.skills:
+            resolved_list.extend(
+                resolve_skill_specs(self.config.skills, working_directory=Path.cwd().resolve())
+            )
+        if resolved_list:
+            self.session_skills = snapshot_session_skills(
+                self.session_directory,
+                resolved_list,
+                additive=has_existing,
+            )
+        elif has_existing:
+            self.session_skills = load_snapshotted_session_skills(self.session_directory)
+        else:
+            self.session_skills = ()
+        self._sync_scheduler_available_skills()
+
+    def refresh_session_skills(
+        self,
+        extra_specs: Sequence[str | Path] = (),
+        *,
+        working_directory: Path | None = None,
+    ) -> tuple[SnapshottedSkill, ...]:
+        """Additively snapshot `extra_specs` into `<session>/runtime/skills/` (used by hot-switch overlays)."""
+        if extra_specs:
+            resolved_extra = resolve_skill_specs(
+                extra_specs,
+                working_directory=working_directory or self._workflow_skill_base_dir(),
+            )
+            self.session_skills = snapshot_session_skills(
+                self.session_directory,
+                resolved_extra,
+                additive=True,
+            )
+            self._sync_scheduler_available_skills()
+        return self.session_skills
+
+    def _sync_scheduler_available_skills(self) -> None:
+        """Publish active session skill slugs and names to `self.agent_scheduler` for allocation checks."""
+        self.agent_scheduler.available_session_skill_names = frozenset(
+            {
+                *(skill.slug for skill in self.session_skills),
+                *(skill.name for skill in self.session_skills),
+            }
+        )
 
     @abstractmethod
     async def run_workflow(self, workspace_id: str) -> Literal[WorkflowState.STOPPED] | None:

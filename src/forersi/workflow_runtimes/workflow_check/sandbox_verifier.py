@@ -90,6 +90,7 @@ def verify_workflow_contracts(
     *,
     task_file: Path | None = None,
     reference_directories: Sequence[Path] = (),
+    skills: Sequence[str] = (),
     inner_workflow_spec: str | Path | None = None,
 ) -> WorkflowCheckBundle:
     """Verify any ForeRSI workflow package inside an isolated temporary sandbox (0 LLM tokens).
@@ -120,6 +121,7 @@ def verify_workflow_contracts(
                 sandbox_path,
                 task_file=task_file,
                 reference_directories=reference_directories,
+                skills=skills,
                 inner_workflow_spec=inner_workflow_spec,
                 allow_inner_coupling=True,
             ).bundle
@@ -159,6 +161,7 @@ def verify_loaded_workflow(
     task_file: Path | None = None,
     reference_directories: Sequence[Path] = (),
     *,
+    skills: Sequence[str] = (),
     inner_workflow_spec: str | Path | None = None,
     allow_inner_coupling: bool = True,
     layer_prefix: str = "primary",
@@ -234,6 +237,7 @@ def verify_loaded_workflow(
         workflow_name=workflow_name,
         task_path=task_path,
         reference_names=tuple(reference_names),
+        skills=tuple(skills),
         outputs_dir=outputs_dir,
         cache_dir=cache_dir,
     )
@@ -344,6 +348,10 @@ def verify_loaded_workflow(
                 sandbox_root=sandbox_root,
                 task_file=task_file,
                 reference_directories=reference_directories,
+                skills=(
+                    *skills,
+                    *(str(skill.directory) for skill in workflow_obj.session_skills),
+                ),
                 has_explicit_references=bool(reference_names),
                 fallback_on_reference_error=(inner_workflow_spec is None),
             )
@@ -595,6 +603,7 @@ def instantiate_coupled_inner_verification(
     sandbox_root: Path,
     task_file: Path | None,
     reference_directories: Sequence[Path],
+    skills: Sequence[str] = (),
     has_explicit_references: bool,
     fallback_on_reference_error: bool = False,
 ) -> tuple[LoadedWorkflowVerification | None, list[str]]:
@@ -620,6 +629,7 @@ def instantiate_coupled_inner_verification(
                 coupled_sandbox,
                 task_file=task_file,
                 reference_directories=reference_directories,
+                skills=skills,
                 allow_inner_coupling=False,
                 layer_prefix="inner",
             )
@@ -696,6 +706,7 @@ def instantiate_sandbox_workflow(
     workflow_name: str,
     task_path: Path,
     reference_names: tuple[str, ...],
+    skills: tuple[str, ...] = (),
     outputs_dir: Path,
     cache_dir: Path,
 ) -> BaseWorkflow:
@@ -707,6 +718,7 @@ def instantiate_sandbox_workflow(
                 workflow_name=workflow_name,
                 task=task_path,
                 references=reference_names,
+                skills=skills,
             ),
             f"check-{workflow_name}",
             outputs_dir,
@@ -727,6 +739,7 @@ def instantiate_sandbox_workflow(
                 workflow_name=workflow_name,
                 task=task_path,
                 references=("synthetic-ref",),
+                skills=skills,
             ),
             f"check-{workflow_name}",
             outputs_dir,

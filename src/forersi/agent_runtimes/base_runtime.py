@@ -110,6 +110,7 @@ class BudgetCapableEphemeralRuntime(Protocol):
         effort: ReasoningEffort | None = None,
         timeout_seconds: float | None = DEFAULT_EPHEMERAL_TIMEOUT_SECONDS,
         extra_directories: Sequence[Path] = (),
+        skill_directories: Sequence[Path] = (),
         read_only: bool = False,
         max_cost_usd: float | None = None,
         auto_compact_tokens: int = AgentConfig.AUTO_COMPACT_TOKENS,
@@ -173,6 +174,7 @@ class AgentRuntime(ABC):
         self.extra_directories: tuple[Path, ...] = tuple(
             dict.fromkeys(Path(directory).expanduser().resolve() for directory in extra_directories)
         )
+        self.skill_directories: tuple[Path, ...] = ()
         self.terminal_id: str | None = None
         self.agent_config = agent_config
         self.live_model_selection: tuple[str, str | None] | None = None
@@ -1286,7 +1288,7 @@ class AgentRuntime(ABC):
         resolved_workflow = self.workflow_directory.resolve()
         candidates = [
             directory
-            for directory in (resolved_workflow, *self.extra_directories)
+            for directory in (resolved_workflow, *self.extra_directories, *self.skill_directories)
             if directory == resolved_workflow or directory.exists()
         ]
         return prune_covered_directories(candidates)
@@ -1752,6 +1754,7 @@ class AgentRuntime(ABC):
         effort: ReasoningEffort | None = None,
         timeout_seconds: float | None = DEFAULT_EPHEMERAL_TIMEOUT_SECONDS,
         extra_directories: Sequence[Path] = (),
+        skill_directories: Sequence[Path] = (),
         read_only: bool = False,
         auto_compact_tokens: int = AgentConfig.AUTO_COMPACT_TOKENS,
         context_scope_root: Path | None = None,
@@ -1765,6 +1768,7 @@ class AgentRuntime(ABC):
             effort,
             timeout_seconds,
             extra_directories,
+            skill_directories,
             read_only,
             auto_compact_tokens,
             context_scope_root,
@@ -1784,12 +1788,14 @@ class AgentRuntime(ABC):
         effort: ReasoningEffort | None = None,
         timeout_seconds: float | None = DEFAULT_EPHEMERAL_TIMEOUT_SECONDS,
         extra_directories: Sequence[Path] = (),
+        skill_directories: Sequence[Path] = (),
         read_only: bool = False,
         max_cost_usd: float | None = None,
         auto_compact_tokens: int = AgentConfig.AUTO_COMPACT_TOKENS,
         context_scope_root: Path | None = None,
     ) -> EphemeralSubagentResult:
         """Execute `run_ephemeral_subagent`, preserving remaining time and USD budget across profile failover."""
+        effective_skill_dirs: tuple[Path, ...] = () if read_only else tuple(skill_directories)
         if max_cost_usd is not None and not cls.supports_ephemeral_budget:
             raise RuntimeError(
                 f"Harness {cls.harness_name!r} does not report token usage mid-run and cannot "
@@ -1894,6 +1900,7 @@ class AgentRuntime(ABC):
                         effort=effort,
                         timeout_seconds=remaining_timeout,
                         extra_directories=extra_directories,
+                        skill_directories=effective_skill_dirs,
                         read_only=read_only,
                         max_cost_usd=remaining_budget,
                         auto_compact_tokens=auto_compact_tokens,
@@ -1908,6 +1915,7 @@ class AgentRuntime(ABC):
                         effort=effort,
                         timeout_seconds=remaining_timeout,
                         extra_directories=extra_directories,
+                        skill_directories=effective_skill_dirs,
                         read_only=read_only,
                         auto_compact_tokens=auto_compact_tokens,
                         context_scope_root=context_scope_root,

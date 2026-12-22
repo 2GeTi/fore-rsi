@@ -246,9 +246,9 @@ class CoordinatorAgent(BaseCoordinatorAgent):
             note=cleaned,
         )
         intent_path = (workflow.session_directory / "shared" / "operator_intent.md").resolve()
-        relayed = await workflow.relay_operator_intent_update(
+        relayed = workflow.notify_operator_direction_queued(
             f"New operator direction recorded in `{intent_path}`: {cleaned}\n"
-            f"Re-read `{intent_path}` in full and align active work with the updated charter.",
+            f"Consult `{intent_path}` when picking or adjusting related branches.",
             sender=self.get_full_name(),
         )
         return {
@@ -401,7 +401,11 @@ class ExplorerAgent(BaseAgent):
                 self.workflow.render_role_prompt("common/system.j2", exploration_id=exploration_id),
                 self.workflow.render_role_prompt(
                     "explorer/system.j2",
-                    {"role_name": self.role_name},
+                    {
+                        "role_name": self.role_name,
+                        "member_specialty": self.specialty,
+                        "mounted_skills": self.mounted_skills(),
+                    },
                     exploration_id=exploration_id,
                 ),
             ]

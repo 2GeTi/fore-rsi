@@ -29,12 +29,10 @@ type ComparisonKey = tuple[str, str, str, str]
 type AnchorVerdict = Literal["BEAT", "MATCHED", "BEHIND", "GAP"]
 
 FRONTIER_BRIEF_FILENAME = "frontier_brief.md"
-MATURE_ARCHIVE_FILENAME = "mature_archive.md"
 
 __all__ = [
     "BASELINE_ID",
     "FRONTIER_BRIEF_FILENAME",
-    "MATURE_ARCHIVE_FILENAME",
     "AnchorDelta",
     "AnchorGapSummary",
     "AnchorVerdict",

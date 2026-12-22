@@ -32,6 +32,7 @@ def parse_args(args: Sequence[str] | None = None) -> Config:
         list(args) if args is not None else sys.argv[1:],
         "--reference",
     )
+    arguments = coalesce_repeated_option(arguments, "--skill")
     if arguments == ["--version"]:
         print(f"forersi {version('forersi')}")
         raise SystemExit(0)

@@ -265,6 +265,7 @@ async def dispatch_workflow_check(
             config.workflow.workflow_name,
             task_file=config.workflow.task,
             reference_directories=reference_dirs,
+            skills=config.workflow.skills,
         )
     except (OSError, ValueError, RuntimeError) as error:
         raise SystemExit(f"forersi: {error}") from None

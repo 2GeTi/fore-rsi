@@ -37,6 +37,7 @@ from forersi.workflow_runtimes.agent_scheduler import AgentAllocation
 from forersi.workflow_runtimes.base_workflow import BaseWorkflow
 from forersi.workflow_runtimes.loader import load_workflow_class_from_directory
 from forersi.workflow_runtimes.session_snapshots import snapshot_active_workflow_overlay
+from forersi.workflow_runtimes.skills import resolve_skill_specs
 from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 from forersi.workflows.sidecar.checker import PROMPTS_DIR as SIDECAR_CHECKER_PROMPTS_DIR
 from forersi.workflows.sidecar.watchdog import PROMPTS_DIR as SIDECAR_WATCHDOG_PROMPTS_DIR
@@ -130,6 +131,9 @@ def compile_workflow_overlay(
     delegate = object.__new__(workflow_type)
     delegate.__dict__ = host_workflow.__dict__
     resolved_dir = candidate_dir.expanduser().resolve()
+    declared_skills = getattr(workflow_type, "skills", ())
+    if declared_skills:
+        resolve_skill_specs(declared_skills, working_directory=resolved_dir)
 
     extra_prompts = tuple(
         Path(p).resolve()

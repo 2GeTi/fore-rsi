@@ -845,6 +845,32 @@ class WorkflowRunner:
                     requested_dirs.append(resolved_reference_dir)
             if reference_failed or tuple(requested_dirs) != saved_references:
                 conflicts.append("--reference")
+        if "--skill" in supplied_options:
+            from forersi.workflow_runtimes.skills import (
+                load_snapshotted_session_skills,
+                resolve_skill_specs,
+            )
+
+            saved_skill_slugs = tuple(
+                skill.slug for skill in load_snapshotted_session_skills(session_root)
+            )
+            if not saved_skill_slugs and isinstance(record.get("skills"), list):
+                saved_skill_slugs = tuple(
+                    str(entry).strip() for entry in record["skills"] if str(entry).strip()
+                )
+            try:
+                requested_skill_slugs = tuple(
+                    skill.slug
+                    for skill in resolve_skill_specs(
+                        requested.skills,
+                        working_directory=Path.cwd(),
+                    )
+                )
+            except (OSError, ValueError):
+                conflicts.append("--skill")
+            else:
+                if requested_skill_slugs != saved_skill_slugs:
+                    conflicts.append("--skill")
         return conflicts
 
     @staticmethod
@@ -1023,6 +1049,7 @@ class WorkflowRunner:
             workflow_name=workflow_spec,
             task=resolved_task,
             references=saved_refs,
+            skills=overrides.skills if "--skill" in supplied_options else (),
             harness=str(record.get("harness") or AgentConfig.harness),
             entry_model=(
                 overrides.entry_model
@@ -1606,6 +1633,8 @@ class WorkflowRunner:
                 {"name": reference.name, "directory": str(reference.directory)}
                 for reference in self.reference_sessions
             ]
+        if self.workflow.session_skills:
+            record["skills"] = [skill.slug for skill in self.workflow.session_skills]
         if state != WorkflowState.RUNNING:
             if self.workflow.stop_reason:
                 record["stop_reason"] = self.workflow.stop_reason

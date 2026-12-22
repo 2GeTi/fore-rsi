@@ -340,6 +340,9 @@ class PiAgentRuntime(AgentRuntime):
         launch_arguments.extend(
             ["--session-dir", str(self.session_directory), "--session", str(self.record_file)]
         )
+        for skill_dir in dict.fromkeys(self.skill_directories):
+            if skill_dir.is_dir():
+                launch_arguments.extend(["--skill", str(skill_dir)])
 
         if self.agent_config.model is not None:
             launch_arguments.extend(["--model", self.agent_config.model])
@@ -1219,6 +1222,7 @@ class PiAgentRuntime(AgentRuntime):
         effort: ReasoningEffort | None = None,
         timeout_seconds: float | None = DEFAULT_EPHEMERAL_TIMEOUT_SECONDS,
         extra_directories: Sequence[Path] = (),
+        skill_directories: Sequence[Path] = (),
         read_only: bool = False,
         max_cost_usd: float | None = None,
         auto_compact_tokens: int = AgentConfig.AUTO_COMPACT_TOKENS,
@@ -1243,6 +1247,12 @@ class PiAgentRuntime(AgentRuntime):
             tool_flags = ["--tools", "read,grep,find,ls"] if has_extra_dirs else ["--no-tools"]
         else:
             tool_flags = ["--exclude-tools", ",".join(excluded)]
+            for skill_dir in dict.fromkeys(
+                Path(item).expanduser().resolve()
+                for item in skill_directories
+                if Path(item).expanduser().is_dir()
+            ):
+                isolation_flags.extend(["--skill", str(skill_dir)])
         context_extension = stage_runtime_asset(
             Path(__file__).resolve().with_name("context_window.ts"), "pi"
         )

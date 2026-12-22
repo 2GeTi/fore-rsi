@@ -75,6 +75,7 @@ RSYNC_EXCLUDES: tuple[str, ...] = (
     "*.egg-info",
     "/outputs",
     "/cache",
+    "/local",
     "/tasks/local",
     "*.local.md",
     "/terminal/target",

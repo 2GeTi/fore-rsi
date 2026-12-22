@@ -211,6 +211,7 @@ class KernelTaskWorkflow(TaskDefaultWorkflow):
         PACKAGE_DIR / "knowledge_base",
         *TaskDefaultWorkflow.knowledge_base_dirs,
     )
+    skills: ClassVar[tuple[str | Path, ...]] = ()
 
     def extra_prompt_context(self) -> dict[str, object]:
         return {
@@ -220,6 +221,8 @@ class KernelTaskWorkflow(TaskDefaultWorkflow):
 ```
 
 Templates in `PACKAGE_DIR / "prompts"` can override named blocks from `task-default` via `{% extends "task-default/explorer/exploration.j2" %}`. Built-in situational briefings also summarize cumulative workspace and `shared/` code footprint so metric-neutral subtractive consolidation branches (`adopted_conditions=[]`) keep multi-generation trees lean. When overriding submission checks such as `validate_direction_submission` or `validate_experiment_report`, raise `WorkflowValidationError` (`from forersi import WorkflowValidationError`) to reject invalid agent arguments without rolling back a live-switched workflow overlay; unexpected runtime exceptions, including accidental `ValueError` or `json.JSONDecodeError` parse errors, roll back to the previous verified workflow in under 1 ms.
+
+To bundle or require optional Agent Skills on any `BaseWorkflow` subclass, list skill names, category paths, or relative directories in `skills: ClassVar[tuple[str | Path, ...]] = (...)`, or mount them per run from the CLI with `--skill`. ForeRSI resolves skill targets across explicit paths, project-private `local/skills/`, user-private `~/.config/forersi/skills/`, and packaged `skills/`, snapshots them into `<session>/runtime/skills/`, and mounts them natively across Pi, Claude Code, Codex, Antigravity, and `delegate_subagent` while preserving user default CLI skills. Inside `agent_team.roles`, `AgentAllocation` also accepts optional `specialty` and `skills` fields so a Coordinator can mount focused skill subsets onto specialized bottleneck `Explorer` slots while leaving general slots unsharded; blind `Checker` roles (`mounts_session_skills = False`) and read-only `forersi check` walkthroughs never mount optional task skills.
 
 To publish global deliverables only after blind review approves a candidate, place a script at `<session>/shared/on_mature_promoted.py` or override `async def on_mature_promoted(self, item: ExplorationItem) -> Path | None` on your `TaskDefaultWorkflow` subclass. Once `Checker` approves promotion and `status="mature"` is committed to `lineage.sqlite3`, the default hook runs `python <session>/shared/on_mature_promoted.py --session-dir <session_dir> --exploration-id <id> --workspace <workspace>` with `FRSI_SESSION_DIR`, `FRSI_EXPLORATION_ID`, and `FRSI_WORKSPACE` set, writing combined output to `<session>/runtime/hooks/on_mature_promoted-<id>.log`. Mid-run promotions run this hook serialized in the background so `Explorer` slots keep moving without stalling on long clean-room rebuilds, whereas final `finish` promotions wait for it to finish before recording session completion. Non-zero exits keep the `mature` promotion intact while alerting `Watchdog` and `Experimenter`. See `TaskDefaultWorkflow` in `src/forersi/workflows/task/default/workflow.py` for the full set of overridable hooks.
 

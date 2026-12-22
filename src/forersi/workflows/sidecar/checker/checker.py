@@ -258,6 +258,7 @@ class CheckerAgent(BaseAgent):
     """Fresh-context cross-family blind reviewer for `--reference` adoption and candidate promotions."""
 
     role_name = "Checker"
+    mounts_session_skills = False
     reference_tools = ExpectedToolCalls(
         step="check_reference_adoption",
         tools=frozenset({"submit_reference_check"}),

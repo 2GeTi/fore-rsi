@@ -887,7 +887,10 @@ def build_inner_launch_defaults(workflow: RsiDefaultWorkflow) -> dict[str, objec
         cli_tokens.append("--elastic-slots")
     if auto_resume:
         cli_tokens.append("--auto-resume-on-quota-reset")
-    return {
+    skill_paths = [str(skill.directory) for skill in workflow.session_skills]
+    for skill_path in skill_paths:
+        cli_tokens.extend(["--skill", skill_path])
+    defaults: dict[str, object] = {
         "workflow": workflow_target,
         "output_dir": output_dir,
         "cache_dir": cache_dir,
@@ -897,6 +900,9 @@ def build_inner_launch_defaults(workflow: RsiDefaultWorkflow) -> dict[str, objec
         "auto_resume_on_quota_reset": auto_resume,
         "cli_flags": " ".join(shlex.quote(token) for token in cli_tokens),
     }
+    if skill_paths:
+        defaults["skills"] = [skill.slug for skill in workflow.session_skills]
+    return defaults
 
 
 def build_inner_primary_paths(inner_dir: Path | None) -> dict[str, object] | None:

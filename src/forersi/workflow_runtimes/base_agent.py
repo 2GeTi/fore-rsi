@@ -83,6 +83,7 @@ from forersi.workflow_runtimes.working_register import (
 
 if TYPE_CHECKING:
     from forersi.workflow_runtimes.base_workflow import BaseWorkflow
+    from forersi.workflow_runtimes.skills import SnapshottedSkill
     from forersi.workflow_runtimes.workgroup import Workgroup
 
 __all__ = [
@@ -118,6 +119,7 @@ class BaseAgent:
 
     role_name: ClassVar[str]
     operator_chat_owned: ClassVar[bool] = False
+    mounts_session_skills: ClassVar[bool] = True
     step_models: ClassVar[tuple[type[BaseModel], ...]] = ()
     TURN_WAIT_LOG_INTERVAL_SECONDS: ClassVar[float] = 300.0
     INFLIGHT_USAGE_REFRESH_SECONDS: ClassVar[float] = 2.0
@@ -144,6 +146,8 @@ class BaseAgent:
         self.base_workflow = workflow
         self.agent_scheduler = workflow.agent_scheduler
         self.workflow_config = workflow.config
+        self.specialty: str = agent_config.specialty.strip()
+        self._allocated_skill_names: tuple[str, ...] = agent_config.skills
         self.system_prompt: str | None = None
         self.model_verified = False
         self.state = AgentState.READY
@@ -212,6 +216,7 @@ class BaseAgent:
             context_scope_root=workflow.context_scope_root,
         )
         self.agent_runtime.operator_chat_owned = self.operator_chat_owned
+        self.agent_runtime.skill_directories = self.mounted_skill_directories()
         self.agent_runtime.bind_terminal_scope(
             terminal_session_name=workflow.terminal_session_name,
             inner_session_name=workflow.subworkflow_pane_prefix,
@@ -256,6 +261,31 @@ class BaseAgent:
     def extra_accessible_directories(self) -> tuple[Path, ...]:
         """Return additional host directories this role may read/write outside `session_directory`."""
         return self.base_workflow.workflow_accessible_directories()
+
+    def mounted_skills(self) -> tuple["SnapshottedSkill", ...]:
+        """Return session skills mounted onto this member (empty when `mounts_session_skills` is `False`)."""
+        if not self.mounts_session_skills:
+            return ()
+        all_skills = self.base_workflow.session_skills
+        if not all_skills:
+            return ()
+        requested = (
+            self.agent_runtime.agent_config.skills
+            if hasattr(self, "agent_runtime")
+            else self._allocated_skill_names
+        )
+        if not requested:
+            return all_skills
+        requested_set = set(requested)
+        return tuple(
+            skill
+            for skill in all_skills
+            if skill.slug in requested_set or skill.name in requested_set
+        )
+
+    def mounted_skill_directories(self) -> tuple[Path, ...]:
+        """Return physical `<session>/runtime/skills/skills/<slug>` directories mounted onto this member."""
+        return tuple(skill.directory for skill in self.mounted_skills())
 
     def active_subagent_count(self) -> int:
         """Return total live ephemeral + native CLI subagents running under this member."""

@@ -25,12 +25,13 @@ from forersi.agent_runtimes.account_profiles import (
 )
 from forersi.agent_runtimes.codex.threads import CodexThread
 from forersi.agent_runtimes.context_window import infer_model_context_capacity
-from forersi.config import AgentConfig
+from forersi.config import AgentConfig, user_state_dir
 from forersi.utils.process import (
     BACKGROUND_PROCESS_FLAGS,
     read_stream_line,
     terminate_process_tree,
 )
+from forersi.workflow_runtimes.session_location import SESSION_CWDS_DIR_NAME
 
 __all__ = [
     "CodexAppServer",
@@ -146,8 +147,9 @@ class CodexAppServer:
         executable: Path,
         settings: Sequence[str],
         *,
-        codex_home: str | None = None,
+        codex_home: str | Path | None = None,
         cwd: Path | None = None,
+        skill_roots: Sequence[Path] = (),
     ) -> None:
         """Spawn `codex app-server` on an ephemeral loopback port and complete `initialize`.
 
@@ -221,6 +223,27 @@ class CodexAppServer:
                 )
                 self.codex_home = Path(initialized["codexHome"])
                 await self.connection.send(json.dumps({"method": "initialized", "params": {}}))
+                resolved_skill_paths = [
+                    Path(root).expanduser().resolve()
+                    for root in dict.fromkeys(skill_roots)
+                    if Path(root).expanduser().is_dir()
+                ]
+                if resolved_skill_paths:
+                    try:
+                        await self.request(
+                            "skills/extraRoots/set",
+                            {"extraRoots": [str(p) for p in resolved_skill_paths]},
+                        )
+                    except CodexAppServerError as exc:
+                        logger.debug(
+                            "Codex app-server does not support skills/extraRoots/set ({}); "
+                            "falling back to isolated session cwd links if applicable.",
+                            exc,
+                        )
+                        _stage_legacy_codex_cwd_skills(
+                            (cwd or Path.cwd()).expanduser().resolve(),
+                            resolved_skill_paths,
+                        )
         except BaseException:
             await self.close()
             raise
@@ -1104,3 +1127,22 @@ def catalog_window_spec(
                 return capacity, pct
             return None, pct
     return None, DEFAULT_CODEX_EFFECTIVE_WINDOW_PERCENT
+
+
+def _stage_legacy_codex_cwd_skills(
+    resolved_cwd: Path,
+    skill_paths: Sequence[Path],
+) -> None:
+    """Link `skill_paths` under `<isolated_session_cwd>/.agents/skills/` for pre-0.172 Codex CLIs."""
+    isolated_root = (user_state_dir() / SESSION_CWDS_DIR_NAME).resolve()
+    if not resolved_cwd.is_relative_to(isolated_root) or resolved_cwd == isolated_root:
+        return
+    skills_dir = resolved_cwd / ".agents" / "skills"
+    with suppress(OSError):
+        skills_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        for idx, skill_path in enumerate(skill_paths, start=1):
+            dest = skills_dir / skill_path.name
+            if dest.exists() or dest.is_symlink():
+                dest = skills_dir / f"{idx}-{skill_path.name}"
+            if not dest.exists() and not dest.is_symlink():
+                os.symlink(skill_path, dest, target_is_directory=True)

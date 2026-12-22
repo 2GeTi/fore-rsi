@@ -36,7 +36,6 @@ from forersi.workflow_runtimes.knowledge_base import (
 )
 from forersi.workflow_runtimes.metric_comparisons import (
     FRONTIER_BRIEF_FILENAME,
-    MATURE_ARCHIVE_FILENAME,
 )
 from forersi.workflow_runtimes.oversight_spend import resolve_effective_session_budget_and_usage
 from forersi.workflow_runtimes.shared_docs import PER_ITEM_WRAPPER_RE, SharedDocs
@@ -64,7 +63,6 @@ from . import (
 from .frontier_lineage import (
     MAX_FRONTIER_ACTIVE_ITEMS,
     MAX_FRONTIER_GRAPH_LINES,
-    MAX_FRONTIER_GRAPH_NODES,
     FrontierMetricSummary,
     format_mature_brief_metrics,
     is_foundation_milestone,
@@ -76,21 +74,16 @@ from .frontier_lineage import (
 
 __all__ = [
     "FRONTIER_BRIEF_FILENAME",
-    "MATURE_ARCHIVE_FILENAME",
     "BriefBudgetProfile",
     "write_frontier_brief",
 ]
 
-MAX_FRONTIER_BRIEF_BYTES = 16_384
-MAX_FRONTIER_CATALOG_ITEMS = 16
-MAX_FRONTIER_MATURE_UNBOUNDED = 24
-MAX_FRONTIER_MATURE_CAPPED = 14
-MAX_FRONTIER_RECENT_SETTLED = 8
-MAX_FRONTIER_PINNED_LEADERS = 6
-MAX_FRONTIER_UNMERGED_LEAVES = 10
-MAX_FRONTIER_REFERENCE_LEADERS = 6
-MAX_FRONTIER_SYNTHESIS_ATTEMPTS = 8
-MAX_FRONTIER_KNOWLEDGE_ENTRIES = 10
+MAX_FRONTIER_BRIEF_BYTES = 65_536
+MAX_FRONTIER_CATALOG_ITEMS = 24
+MAX_FRONTIER_UNMERGED_LEAVES = 16
+MAX_FRONTIER_REFERENCE_LEADERS = 12
+MAX_FRONTIER_SYNTHESIS_ATTEMPTS = 16
+MAX_FRONTIER_KNOWLEDGE_ENTRIES = 16
 
 
 @dataclass(frozen=True, slots=True)
@@ -99,12 +92,10 @@ class BriefBudgetProfile:
 
     catalog_limit: int
     graph_line_limit: int
-    mature_limit: int
     mature_desc_chars: int
     mature_metrics_chars: int
     active_limit: int
     active_desc_chars: int
-    settled_limit: int
     settled_note_chars: int
     include_synthesis: bool
     include_shared: bool
@@ -132,7 +123,6 @@ def write_frontier_brief(
         resolve `items`, `ancestors_by_id`, & `summarize_frontier_metrics()`
             --> evaluate progressive `BriefBudgetProfile`s until `<= MAX_FRONTIER_BRIEF_BYTES`
             --> [overflow] trim cleanly at line boundary without dangling fenced ```text blocks
-            --> sync or remove `explorations/mature_archive.md`
             --> write_private_text(`explorations/frontier_brief.md`)
     """
     directory = pool.directory.parent
@@ -214,8 +204,7 @@ def write_frontier_brief(
     shared_lines = render_shared_infrastructure_lines(directory, is_zh=is_zh)
 
     rendered_text = ""
-    wrote_truncated_mature = False
-    for profile in build_brief_budget_profiles(len(selected_mature), len(resolved_items)):
+    for profile in build_brief_budget_profiles():
         lines = render_brief_header_lines(
             goal,
             total_items=len(resolved_items),
@@ -246,16 +235,17 @@ def write_frontier_brief(
                 max_tree_lines=profile.graph_line_limit,
             )
         )
-        mature_lines, wrote_truncated_mature = render_brief_mature_lines(
-            selected_mature,
-            pool=pool,
-            directory=directory,
-            metrics=metrics,
-            footprints=mature_footprints,
-            profile=profile,
-            is_zh=is_zh,
+        lines.extend(
+            render_brief_mature_lines(
+                selected_mature,
+                pool=pool,
+                directory=directory,
+                metrics=metrics,
+                footprints=mature_footprints,
+                profile=profile,
+                is_zh=is_zh,
+            )
         )
-        lines.extend(mature_lines)
         lines.extend(
             render_brief_active_lines(
                 active_items,
@@ -305,39 +295,10 @@ def write_frontier_brief(
             break
 
     if len(rendered_text.encode("utf-8")) > MAX_FRONTIER_BRIEF_BYTES:
-        if selected_mature:
-            wrote_truncated_mature = True
         rendered_text = trim_brief_to_byte_budget(
             rendered_text,
             is_zh=is_zh,
-            has_mature=bool(selected_mature),
         )
-
-    mature_archive_path = pool.directory / MATURE_ARCHIVE_FILENAME
-    if selected_mature and wrote_truncated_mature:
-        archive_lines = [
-            f"# 完整成熟节点归档（共 {len(selected_mature)} 个）"
-            if is_zh
-            else f"# Complete Mature Node Archive ({len(selected_mature)} total)",
-            "",
-            *(
-                format_mature_node_bullet(
-                    item,
-                    pool=pool,
-                    directory=directory,
-                    metrics=metrics,
-                    footprints=mature_footprints,
-                    max_metrics_chars=180,
-                    max_desc_chars=180,
-                    is_zh=is_zh,
-                )
-                for item in selected_mature
-            ),
-            "",
-        ]
-        write_private_text(mature_archive_path, "\n".join(archive_lines))
-    else:
-        mature_archive_path.unlink(missing_ok=True)
 
     write_private_text(brief_path, rendered_text)
     return brief_path
@@ -348,51 +309,29 @@ def write_frontier_brief(
 # ---------------------------------------------------------------------------
 
 
-def build_brief_budget_profiles(
-    mature_count: int,
-    total_items: int,
-) -> tuple[BriefBudgetProfile, ...]:
-    """Return progressive sizing tiers so `frontier_brief.md` stays within `MAX_FRONTIER_BRIEF_BYTES`."""
-    truncated = mature_count > MAX_FRONTIER_MATURE_UNBOUNDED
-    default_mature = MAX_FRONTIER_MATURE_CAPPED if truncated else mature_count
-    default_settled = 6 if total_items > MAX_FRONTIER_GRAPH_NODES else MAX_FRONTIER_RECENT_SETTLED
+def build_brief_budget_profiles() -> tuple[BriefBudgetProfile, ...]:
+    """Return progressive per-line character tiers so full node histories fit inside `MAX_FRONTIER_BRIEF_BYTES`."""
     specs: tuple[
-        tuple[int, int, int, int, int, int, int, int, int, bool, bool, int, int | None],
+        tuple[int, int, int, int, int, int, int, bool, bool, int, int | None],
         ...,
     ] = (
         (
             MAX_FRONTIER_CATALOG_ITEMS,
-            MAX_FRONTIER_GRAPH_LINES,
-            default_mature,
-            110 if truncated else 150,
-            115 if truncated else 150,
-            MAX_FRONTIER_ACTIVE_ITEMS,
-            120,
-            default_settled,
-            160,
+            max(MAX_FRONTIER_GRAPH_LINES, 80),
+            180,
+            180,
+            max(MAX_FRONTIER_ACTIVE_ITEMS, 16),
+            150,
+            180,
             True,
             True,
             MAX_FRONTIER_KNOWLEDGE_ENTRIES,
             None,
         ),
-        (
-            14,
-            30,
-            min(mature_count, MAX_FRONTIER_MATURE_CAPPED),
-            100,
-            105,
-            8,
-            90,
-            5,
-            110,
-            True,
-            True,
-            4,
-            None,
-        ),
-        (12, 22, min(mature_count, 10), 85, 95, 6, 80, 3, 90, False, False, 0, None),
-        (8, 16, min(mature_count, 7), 70, 80, 4, 65, 2, 70, False, False, 0, 500),
-        (5, 10, min(mature_count, 4), 55, 65, 2, 55, 0, 0, False, False, 0, 300),
+        (20, 48, 130, 130, 12, 110, 130, True, True, 8, None),
+        (16, 32, 95, 100, 8, 90, 95, True, False, 4, None),
+        (12, 20, 70, 80, 6, 70, 70, False, False, 0, 500),
+        (8, 12, 55, 65, 4, 55, 55, False, False, 0, 300),
     )
     return tuple(BriefBudgetProfile(*row) for row in specs)
 
@@ -401,21 +340,13 @@ def trim_brief_to_byte_budget(
     rendered_text: str,
     *,
     is_zh: bool,
-    has_mature: bool,
 ) -> str:
     """Trim an oversized brief cleanly on line boundaries without leaving open ```text fences."""
-    if is_zh:
-        footer = (
-            f"\n（完整前沿记录详见 `explorations/{MATURE_ARCHIVE_FILENAME}` 与 `explorations/lineage.sqlite3`。）\n"
-            if has_mature
-            else "\n（完整记录详见 `explorations/lineage.sqlite3`。）\n"
-        )
-    else:
-        footer = (
-            f"\n(Full frontier archived in `explorations/{MATURE_ARCHIVE_FILENAME}` and `explorations/lineage.sqlite3`.)\n"
-            if has_mature
-            else "\n(Query `explorations/lineage.sqlite3` for full history.)\n"
-        )
+    footer = (
+        "\n（完整记录详见 `report.md` 与 `explorations/lineage.sqlite3`。）\n"
+        if is_zh
+        else "\n(See `report.md` and `explorations/lineage.sqlite3` for full history.)\n"
+    )
 
     footer_bytes = len(footer.encode("utf-8"))
     max_body_bytes = max(256, MAX_FRONTIER_BRIEF_BYTES - footer_bytes)
@@ -580,25 +511,16 @@ def render_brief_mature_lines(
     footprints: dict[str, tuple[int, str, int] | None],
     profile: BriefBudgetProfile,
     is_zh: bool,
-) -> tuple[list[str], bool]:
-    """Render ranked `Mature Nodes` bullets and report whether excess nodes were truncated."""
-    truncated = len(selected_mature) > profile.mature_limit
+) -> list[str]:
+    """Render all ranked `Mature Nodes` bullets without sliding-window truncation."""
     if not selected_mature:
-        return [], False
-    displayed = selected_mature[: profile.mature_limit]
-    if truncated:
-        heading = (
-            f"## 成熟节点（精选 {len(displayed)} / {len(selected_mature)} 个）"
-            if is_zh
-            else f"## Mature Nodes (top {len(displayed)} of {len(selected_mature)})"
-        )
-    else:
-        heading = (
-            f"## 成熟节点（全量 {len(selected_mature)} 个）"
-            if is_zh
-            else f"## Mature Nodes ({len(selected_mature)} total)"
-        )
-    lines = [
+        return []
+    heading = (
+        f"## 成熟节点（全量 {len(selected_mature)} 个）"
+        if is_zh
+        else f"## Mature Nodes ({len(selected_mature)} total)"
+    )
+    return [
         heading,
         "",
         *(
@@ -612,18 +534,10 @@ def render_brief_mature_lines(
                 max_desc_chars=profile.mature_desc_chars,
                 is_zh=is_zh,
             )
-            for item in displayed
+            for item in selected_mature
         ),
+        "",
     ]
-    if truncated:
-        omitted = len(selected_mature) - len(displayed)
-        lines.append(
-            f"- （其余 {omitted} 个成熟节点已归档至 `explorations/{MATURE_ARCHIVE_FILENAME}`，完整记录见 `explorations/lineage.sqlite3`。）"
-            if is_zh
-            else f"- ({omitted} more mature nodes archived in `explorations/{MATURE_ARCHIVE_FILENAME}`; query `explorations/lineage.sqlite3` for full history.)"
-        )
-    lines.append("")
-    return lines, truncated
 
 
 def render_brief_active_lines(
@@ -697,46 +611,23 @@ def render_brief_settled_lines(
     profile: BriefBudgetProfile,
     is_zh: bool,
 ) -> list[str]:
-    """Render bounded `Recent Retired / Rejected Attempts` with pinned metric leaders."""
+    """Render full `Retired & Rejected History` with `record.md` and `code`/`patch` entry points."""
     if not settled_items:
         return []
-    if profile.settled_limit <= 0:
-        return [
-            (
-                f"（共 {len(settled_items)} 个结项/驳回分支已折叠，详见 `report.md` 与 `explorations/lineage.sqlite3`。）"
-                if is_zh
-                else f"({len(settled_items)} retired/rejected branches omitted; see `report.md` and `explorations/lineage.sqlite3`.)"
-            ),
-            "",
-        ]
-
-    recent_settled = settled_items[-profile.settled_limit :]
-    recent_ids = {item.exploration_id for item in recent_settled}
-    pinned_leaders = [
-        item
-        for item in settled_items
-        if (
-            item.exploration_id in catalog_leader_ids
-            or item.exploration_id in imported_snapshot_ids
-        )
-        and item.exploration_id not in recent_ids
-    ][-MAX_FRONTIER_PINNED_LEADERS:]
-    displayed_settled = [*pinned_leaders, *recent_settled]
 
     lines = [
         (
-            f"## 最近结项与驳回分支（显示 {len(displayed_settled)} / {len(settled_items)}）"
+            f"## 结项与驳回历史（全量 {len(settled_items)} 个）"
             if is_zh
-            else f"## Recent Retired / Rejected Attempts (showing {len(displayed_settled)} of {len(settled_items)})"
+            else f"## Retired & Rejected History ({len(settled_items)} total)"
         ),
         "",
     ]
-    for item in reversed(displayed_settled):
+    for item in reversed(settled_items):
         eid = item.exploration_id or ""
         parent_lbl = format_parent_clause(item.parent_exploration_ids, is_zh=is_zh)
         rel_rec = format_relative_record_path(pool, directory, eid, item.name)
         code_hint = format_workspace_or_patch_hint(pool, directory, item)
-        leader_badge = ""
         if eid in catalog_leader_ids:
             leader_tag = (
                 ("单项最强纪录" if is_zh else "metric leader")
@@ -753,12 +644,8 @@ def render_brief_settled_lines(
             leader_badge = f" [{snap_tag} | record: `{rel_rec}`{code_hint}]"
         elif item.status == "retired" and not item.measurements and item.checker_name is None:
             unverified_tag = "未复核单方退役" if is_zh else "unverified self-retirement"
-            leader_badge = (
-                f" [{unverified_tag} | record: `{rel_rec}`{code_hint}]"
-                if code_hint
-                else f" [{unverified_tag}]"
-            )
-        elif item.status == "retired" and code_hint:
+            leader_badge = f" [{unverified_tag} | record: `{rel_rec}`{code_hint}]"
+        else:
             leader_badge = f" [record: `{rel_rec}`{code_hint}]"
         note = (
             item.experiment_summary
@@ -769,13 +656,6 @@ def render_brief_settled_lines(
         lines.append(
             f"- `#{eid}` {item.name} (`{item.status}`, {parent_lbl}){leader_badge}: "
             f"{compact_report_cell(note, max_chars=profile.settled_note_chars)}"
-        )
-    if len(settled_items) > len(displayed_settled):
-        omitted = len(settled_items) - len(displayed_settled)
-        lines.append(
-            f"- （其余 {omitted} 个较早结项节点已折叠；可按目录约定查看 `explorations/<id>-<slug>/record.md` 或 `report.md`。）"
-            if is_zh
-            else f"- ({omitted} older settled nodes omitted; inspect `explorations/<id>-<slug>/record.md` or `report.md` on demand.)"
         )
     lines.append("")
     return lines

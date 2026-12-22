@@ -127,7 +127,7 @@ forersi --session house-prices --task house-prices-cpu_zh --harness codex --mode
 forersi --session my-task --harness claude
 ```
 
-省略任务文件会直接打开 Coordinator 对话窗格，由你输入优化目标、约束条件与评测命令。若有 GPU 环境，可继续尝试 [SGLang 吞吐优化任务](tasks/inference/sglang-throughput_zh.md)或浏览[示例任务](tasks/README_zh.md)。编写任务文件、按角色混搭模型与运行期调控团队的方法见[用户指南](docs/guide_zh.md)。
+省略任务文件会直接打开 Coordinator 对话窗格，由你输入优化目标、约束条件与评测命令。需要挂载外部诊断或领域技能时，可传入 `--skill` 从 `local/skills/`、`~/.config/forersi/skills/`、`skills/` 或任意本地目录加载 `SKILL.md`，同时完整保留本机各 CLI 默认的全局技能。若有 GPU 环境，可继续尝试 [SGLang 吞吐优化任务](tasks/inference/sglang-throughput_zh.md)或浏览[示例任务](tasks/README_zh.md)。编写任务文件、按角色混搭模型与运行期调控团队的方法见[用户指南](docs/guide_zh.md)。
 
 ### 查看进展与控制会话
 
@@ -238,6 +238,7 @@ ForeRSI 把自主改进拆成三个衔接的层次，并从效果（目标指标
 | [CLI 参考](docs/cli_zh.md) | 命令语法、`list` 状态表、启动与日志参数、退出码与目录结构 |
 | [自定义工作流](docs/workflows_zh.md) | 内置工作流包导航，以及使用 Python 编写、预检、运行与打包自定义工作流的完整教程 |
 | [示例任务](tasks/README_zh.md) | 可直接通过 `--task` 运行的 CPU 房价预测、SGLang 推理优化与工作流演进示例 |
+| [可选技能目录](skills/README_zh.md) | 公共 `skills/` 与私有 `local/skills/` 目录结构及 `--skill` 按需挂载说明 |
 | [贡献指南](CONTRIBUTING_zh.md) | 源码编译环境、本地检查脚本、发行包构建与 Pull Request 流程 |
 
 ## 社区与参与贡献

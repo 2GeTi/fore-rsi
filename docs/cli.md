@@ -104,6 +104,7 @@ The Scope column below shows whether each option applies on initial launch, `res
 | `--workflow TARGET` | `rsi-default` | Run / Resume / Check | Built-in workflow name, installed plugin, local directory, Python script path, or `module:ClassName` |
 | `--task PATH` / `NAME` | None | Run / Check | Markdown task file path or built-in starter name (`house-prices-cpu`, `house-prices-cpu_zh`) |
 | `--reference SESSION [...]` | None | Run / Check | Mount one or more prior session names or directories read-only; accepts space-separated, comma-separated, or repeated flags (see [User Guide](guide.md#continue-or-migrate-sessions)) |
+| `--skill TARGET [...]` | None | Run / Resume / Check | Mount one or more optional Agent Skills by bare name, category subpath, or local directory path (`local/skills/`, `<user_config_dir>/skills/`, or `skills/`); expands parent category folders, snapshots into `<session>/runtime/skills/` (additive on `resume`), preserves user default CLI skills, and excludes blind `Checker` reviews and read-only `check` walkthroughs |
 | `--harness {pi,codex,claude,agy}` | `pi` | Run / Check | Default CLI backend for roles without a per-role assignment (`antigravity` accepted as alias) |
 | `--model STR` | Backend default | Run / Resume / Check | Model identifier for the entry role (or read-only walkthrough reviewer on `check`) |
 | `--effort {off,minimal,low,medium,high,xhigh,max}` | Backend default | Run / Resume / Check | Reasoning effort level for the entry role (or read-only walkthrough reviewer on `check`) |
@@ -143,7 +144,7 @@ Non-session management subcommands write diagnostic logs to standard error. Work
 | --- | --- |
 | `0` | Clean command completion, `--help`, `--version`, or `forersi check` with zero Layer 1 violations and all three pillars marked `READY` in the Layer 2 gate matrix |
 | `1` | Cancelled login, failed `forersi check` verification (a Layer 1 contract or `shared/*.py` syntax violation, any `BLOCKED` pillar, an incomplete Layer 2 three-pillar gate matrix, a check timeout, a reached `--budget` cap, or a backend/model that cannot enforce `--budget`), or runtime workflow error |
-| `2` | Invalid CLI syntax, rejected flag combination, or invalid session target |
+| `2` | Invalid CLI syntax, rejected flag combination, missing or ambiguous `--skill` target, or invalid session target |
 | `128 + signal` | Process terminated by OS signal: `129` (`SIGHUP`), `130` (`SIGINT` / `Ctrl+C`), or `143` (`SIGTERM`) |
 
 ## Session directory layout
@@ -169,6 +170,7 @@ Shared user-level files outside individual sessions live in standard OS director
 | --- | --- |
 | `<user_config_dir>/ui-language` | Saved `Work progress` interface language (`en` or `zh`) |
 | `<user_config_dir>/pricing.toml` | Custom per-1M-token USD pricing overrides checked before built-in tables |
+| `<user_config_dir>/skills/` | Optional user-level private Agent Skills searched by `--skill` |
 | `<user_state_dir>/sessions.sqlite3` | Local index mapping `--session` short names to canonical session directories |
 | `<user_state_dir>/account_profiles/` | Directory-isolated account profiles, active account markers, and quota state ledgers |
 | `<user_state_dir>/subscription_quota/` | 5-minute cached provider quota snapshots |

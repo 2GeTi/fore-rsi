@@ -348,6 +348,7 @@ class CodexAgentRuntime(AgentRuntime):
             settings,
             codex_home=str(profile_home),
             cwd=self.agent_working_directory,
+            skill_roots=self.skill_directories,
         )
         return server
 
@@ -908,6 +909,7 @@ class CodexAgentRuntime(AgentRuntime):
         effort: ReasoningEffort | None = None,
         timeout_seconds: float | None = DEFAULT_EPHEMERAL_TIMEOUT_SECONDS,
         extra_directories: Sequence[Path] = (),
+        skill_directories: Sequence[Path] = (),
         read_only: bool = False,
         auto_compact_tokens: int = AgentConfig.AUTO_COMPACT_TOKENS,
         context_scope_root: Path | None = None,
@@ -915,14 +917,29 @@ class CodexAgentRuntime(AgentRuntime):
         """Execute `codex exec --ephemeral --json` without persisting host threads."""
         resolved_cwd = cwd.resolve()
         resolved_scope = (context_scope_root or resolved_cwd).expanduser().resolve()
+        effective_skills = (
+            ()
+            if read_only
+            else tuple(
+                dict.fromkeys(
+                    Path(d).expanduser().resolve()
+                    for d in skill_directories
+                    if Path(d).expanduser().is_dir()
+                )
+            )
+        )
         add_dir_args: list[str] = []
         for item in dict.fromkeys(
-            Path(d).expanduser().resolve() for d in extra_directories if Path(d).exists()
+            (
+                *(Path(d).expanduser().resolve() for d in extra_directories if Path(d).exists()),
+                *effective_skills,
+            )
         ):
             if item != resolved_cwd:
                 add_dir_args.extend(["--add-dir", str(item)])
         sandbox_mode = "read-only" if read_only else "danger-full-access"
         codex_home = resolve_profile_config_dir("codex")
+        default_home = default_harness_config_dir("codex")
         native = await read_codex_effective_config(
             executable,
             codex_home=codex_home,
@@ -949,7 +966,17 @@ class CodexAgentRuntime(AgentRuntime):
         ):
             context_args.extend(["-c", "project_doc_max_bytes=0"])
         with TemporaryDirectory(prefix="forersi-codex-sub-") as tmp:
-            last_msg_file = Path(tmp) / "last_message.txt"
+            tmp_path = Path(tmp)
+            last_msg_file = tmp_path / "last_message.txt"
+            env_overrides: dict[str, str] | None = None
+            if effective_skills:
+                from forersi.workflow_runtimes.skills import stage_merged_codex_home
+
+                merged_home = stage_merged_codex_home(codex_home, tmp_path, effective_skills)
+                env_overrides = {"CODEX_HOME": str(merged_home)}
+                context_args.extend(["-c", "allow_symlinked_codex_home=true"])
+                if "CODEX_SQLITE_HOME" not in os.environ and default_home.exists():
+                    context_args.extend(["-c", f"sqlite_home={json.dumps(str(default_home))}"])
             cmd = [
                 str(executable),
                 "exec",
@@ -979,7 +1006,7 @@ class CodexAgentRuntime(AgentRuntime):
                 cmd,
                 cwd=cwd,
                 stdin_text=prompt,
-                env=apply_harness_profile_environment("codex"),
+                env=apply_harness_profile_environment("codex", extra_overrides=env_overrides),
                 timeout_seconds=timeout_seconds,
             )
             last_msg = (

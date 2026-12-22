@@ -89,6 +89,29 @@ class AgentAllocation(BaseModel):
             "slot expansion while members of this role passively await downstream work."
         ),
     )
+    specialty: str = Field(
+        default="",
+        description=(
+            "Optional specialization focus for members of this slot allocation (for example a "
+            "specific bottleneck or diagnostic subsystem); leave empty for general slots."
+        ),
+    )
+    skills: tuple[str, ...] = Field(
+        default=(),
+        description=(
+            "Optional subset of session skill slugs or names mounted specifically onto members "
+            "of this allocation; leave empty to mount all session skills."
+        ),
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class RoleAllocationProfile:
+    """Per-allocation `(quota, specialty, skills)` shard metadata within a `(role, settings)` slot."""
+
+    quota: Quota
+    specialty: str = ""
+    skills: tuple[str, ...] = ()
 
 
 @dataclass(eq=False)
@@ -137,6 +160,8 @@ class AgentScheduler:
             role: {(self.default_harness, None, None): 1} for role in self.role_classes.values()
         }
         self.subagent_limits: dict[Slot, int | None] = {}
+        self.allocation_profiles: dict[Slot, tuple[RoleAllocationProfile, ...]] = {}
+        self.available_session_skill_names: frozenset[str] = frozenset()
         self.default_elastic_slots: bool = default_elastic_slots
         self.team_elastic_slots: bool | None = None
         self.role_elastic_slots: dict[type[BaseAgent], bool] = {}
@@ -270,6 +295,10 @@ class AgentScheduler:
                     slot_max_subagents = agent_config.max_subagents
                 else:
                     slot_max_subagents = AgentConfig.DEFAULT_MAX_SUBAGENTS
+                chosen_specialty, chosen_skills = self._select_allocation_profile(
+                    slot_key,
+                    agent_config=agent_config,
+                )
                 config = replace(
                     agent_config or workflow.default_agent_config,
                     harness=slot_harness,
@@ -277,6 +306,8 @@ class AgentScheduler:
                     effort=effort,
                     max_subagents=slot_max_subagents,
                     auto_compact_tokens=self.auto_compact_tokens,
+                    specialty=chosen_specialty,
+                    skills=chosen_skills,
                 )
                 role_prefix = agent_class.role_name.lower()
                 role_saved = workgroup.saved_agent_names.get(agent_class.role_name)
@@ -432,6 +463,7 @@ class AgentScheduler:
         updated: dict[type[BaseAgent], dict[ModelSettings, Quota]] = {}
         updated_companions: dict[str, tuple[AgentAllocation, ...]] = {}
         updated_subagents: dict[Slot, int | None] = {}
+        updated_profiles: dict[Slot, list[RoleAllocationProfile]] = {}
         updated_role_elastic: dict[type[BaseAgent], bool] = {}
         refreshed_models: set[tuple[CanonicalHarness, str | None]] = set()
         for comp_name in self.companion_role_names:
@@ -452,10 +484,30 @@ class AgentScheduler:
                 for slot_key, sub_cap in self.subagent_limits.items():
                     if slot_key[0] is role:
                         updated_subagents[slot_key] = sub_cap
+                for slot_key, profs in self.allocation_profiles.items():
+                    if slot_key[0] is role:
+                        updated_profiles[slot_key] = list(profs)
                 continue
             merged_role: dict[ModelSettings, Quota] = {}
             explicit_elastic: list[bool] = []
             for allocation in role_allocations.get(name, ()):
+                clean_skills = tuple(
+                    dict.fromkeys(s.strip() for s in allocation.skills if s and s.strip())
+                )
+                if clean_skills:
+                    if not self.available_session_skill_names:
+                        raise ValueError(
+                            f"Role {name!r} allocation requested skills {list(clean_skills)}, "
+                            "but no session skills are mounted (pass --skill or leave skills empty)."
+                        )
+                    unknown_skills = [
+                        s for s in clean_skills if s not in self.available_session_skill_names
+                    ]
+                    if unknown_skills:
+                        raise ValueError(
+                            f"Unknown skill(s) {unknown_skills} in role {name!r} allocation; "
+                            f"available session skills: {sorted(self.available_session_skill_names)}."
+                        )
                 if allocation.elastic_slots is not None:
                     explicit_elastic.append(bool(allocation.elastic_slots))
                 norm_harness = (
@@ -470,6 +522,14 @@ class AgentScheduler:
                     merged_role[key] = "unlimited"
                 else:
                     merged_role[key] = prior + allocation.quota
+                if allocation.quota == "unlimited" or allocation.quota > 0:
+                    updated_profiles.setdefault((role, key), []).append(
+                        RoleAllocationProfile(
+                            quota=allocation.quota,
+                            specialty=allocation.specialty.strip(),
+                            skills=clean_skills,
+                        )
+                    )
                 if allocation.max_subagents is not None:
                     existing_cap = updated_subagents.get((role, key))
                     updated_subagents[role, key] = (
@@ -507,6 +567,11 @@ class AgentScheduler:
                     self.exhausted_harnesses.pop(rh, None)
             subagents_changed = self.subagent_limits != updated_subagents
             self.subagent_limits = updated_subagents
+            normalized_profiles = {
+                slot_key: tuple(profs) for slot_key, profs in updated_profiles.items()
+            }
+            profiles_changed = self.allocation_profiles != normalized_profiles
+            self.allocation_profiles = normalized_profiles
             next_compact_tokens = (
                 auto_compact_tokens
                 if auto_compact_tokens is not None
@@ -542,6 +607,7 @@ class AgentScheduler:
                 or self.exhausted_models != prior_exhausted
                 or self.exhausted_harnesses != prior_harnesses
                 or subagents_changed
+                or profiles_changed
                 or context_changed
             ):
                 self.quota_changed.set()
@@ -642,8 +708,40 @@ class AgentScheduler:
                         settings,
                     ) in self.subagent_limits:
                         self.subagent_limits[role, fallback] = self.subagent_limits[role, settings]
+                    if (role, settings) in self.allocation_profiles:
+                        existing_profs = self.allocation_profiles.get((role, fallback), ())
+                        self.allocation_profiles[role, fallback] = (
+                            *existing_profs,
+                            *self.allocation_profiles[role, settings],
+                        )
                     quotas_mutated = True
         return quotas_mutated
+
+    def _select_allocation_profile(
+        self,
+        slot_key: Slot,
+        *,
+        agent_config: AgentConfig | None,
+    ) -> tuple[str, tuple[str, ...]]:
+        """Choose `(specialty, skills)` for the next member launched on `slot_key`."""
+        if agent_config is not None and (agent_config.specialty or agent_config.skills):
+            return agent_config.specialty.strip(), agent_config.skills
+        profiles = self.allocation_profiles.get(slot_key, ())
+        if not profiles:
+            return "", ()
+        active_counts: Counter[tuple[str, tuple[str, ...]]] = Counter()
+        for member, occupied_slot in self.active_agents.items():
+            if occupied_slot == slot_key:
+                active_counts[member.specialty, member.agent_runtime.agent_config.skills] += 1
+        remaining = dict(active_counts)
+        for profile in profiles:
+            sig = (profile.specialty, profile.skills)
+            used = remaining.get(sig, 0)
+            if profile.quota == "unlimited" or used < profile.quota:
+                return profile.specialty, profile.skills
+            remaining[sig] = used - profile.quota
+        fallback = profiles[-1]
+        return fallback.specialty, fallback.skills
 
     async def report_harness_exhausted(self, harness_name: str, reason: str) -> bool:
         """Mark all slots on `harness_name` budget-depleted and fail over quotas to healthy harnesses."""

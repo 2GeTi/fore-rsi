@@ -9,6 +9,7 @@ recursive-include docs *.md
 recursive-include docs/assets *.png *.svg
 recursive-include tasks *.md
 recursive-include tasks *.csv.gz *.txt
+graft skills
 include src/forersi/py.typed src/forersi/ui/web/README.md
 graft src/forersi/workflows
 recursive-include src/forersi/reporting/templates *.j2
@@ -26,6 +27,7 @@ graft terminal/tests
 graft terminal/vendor
 
 # Rebuild native artifacts from source instead of distributing local caches.
+prune local
 prune tasks/local
 prune src/forersi/agent_runtimes/pi/node_modules
 prune terminal/vendor/libghostty-vt/.zig-cache

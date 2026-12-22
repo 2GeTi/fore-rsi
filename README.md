@@ -127,7 +127,7 @@ To work directly on your own repository without writing a task file first, chang
 forersi --session my-task --harness claude
 ```
 
-Omitting the task file opens the Coordinator chat pane where you enter your goal, constraints, and evaluation command directly. For GPU workloads, try the [SGLang throughput task](tasks/inference/sglang-throughput.md) or browse [Example Tasks](tasks/README.md). See the [User Guide](docs/guide.md) for custom task files, mixing models per role, and steering a running team.
+Omitting the task file opens the Coordinator chat pane where you enter your goal, constraints, and evaluation command directly. Pass `--skill` to mount optional Agent Skills from `local/skills/`, `~/.config/forersi/skills/`, `skills/`, or any local folder while keeping your CLI's own default skills intact. For GPU workloads, try the [SGLang throughput task](tasks/inference/sglang-throughput.md) or browse [Example Tasks](tasks/README.md). See the [User Guide](docs/guide.md) for custom task files, mixing models per role, and steering a running team.
 
 ### Inspect progress and control sessions
 
@@ -238,6 +238,7 @@ Browse the [Documentation Index](docs/README.md) or jump straight to a guide:
 | [CLI Reference](docs/cli.md) | Command syntax, `list` states, startup and logging options, exit codes, and session directory layout |
 | [Custom Workflows](docs/workflows.md) | Built-in workflow package map and tutorial for writing, checking, running, and packaging custom Python workflows |
 | [Example Tasks](tasks/README.md) | Runnable tasks for CPU House Prices, GPU SGLang inference, and RSI workflow evolution |
+| [Optional Skills](skills/README.md) | Public `skills/` and private `local/skills/` layout for mounting Agent Skills via `--skill` |
 | [Contributing](CONTRIBUTING.md) | Source build prerequisites, verification checks, packaging, and pull request workflow |
 
 ## Community and contributing
