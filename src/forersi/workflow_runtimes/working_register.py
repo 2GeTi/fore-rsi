@@ -208,7 +208,9 @@ def read_task_goal_and_constraints(session_dir: Path) -> tuple[str, list[str]]:
 
 def read_operator_intent_snapshot(session_dir: Path) -> tuple[Path, str, int, str]:
     """Return `(resolved_path, sha256_prefix, revision, full_text)` for `shared/operator_intent.md`."""
-    intent_path = (session_dir.expanduser().resolve() / SHARED_DIR_NAME / "operator_intent.md").resolve()
+    intent_path = (
+        session_dir.expanduser().resolve() / SHARED_DIR_NAME / "operator_intent.md"
+    ).resolve()
     if not intent_path.is_file():
         return intent_path, "", 0, ""
     raw_bytes = b""
@@ -596,25 +598,26 @@ def format_working_register_reminder(
         "open slices, invariants, fast probes, known dead ends, and pointer to "
         "`shared/operator_intent.md` stay current (with the complete verbatim charter delivered "
         "into context on Turn 1 and after any compaction, rotation, kick respawn, or charter "
-        "revision). Keep every decision grounded in the user's full goal and constraints, and "
-        "speak the full user intent, confirmed facts, open bottlenecks, and applied principles "
-        "aloud in your reply."
+        "revision). Keep every decision grounded in the user's real goal and long-term subsystem "
+        "simplicity, speak your full reasoning and budget-versus-gap judgment openly in visible "
+        "prose, and invoke the active step exit tool at the end of this same assistant turn."
     )
     self_check_line = ""
     if require_self_read and reanchor_paths:
         joined = ", ".join(f"`{p}`" for p in reanchor_paths)
         self_check_line = (
             "\n\nBefore you settle this step: because context compacted or you are touching "
-            "core code/prompt/doc surfaces, please do not judge from `git diff` hunks alone (`git "
-            f"diff` is only for locating touched paths). Open and read {joined} in full alongside "
+            "core code/prompt/doc surfaces, use `git diff` strictly to locate touched paths rather "
+            f"than judging from diff hunks alone. Open and read {joined} in full alongside "
             "`shared/operator_intent.md`, the complete post-edit target modules, their upstream "
-            "callers and downstream consumers (checking single-owner state, ordering, and dead "
-            "code), complete rendered prompts and full document chapters outside the diff, and "
-            "raw runtime outputs in `artifacts/`. Then write a normal, clear reply (and matching "
-            "submission reflection) stating aloud in full: (1) the user's complete original "
-            "requirements, deeper motivation, and unmet acceptance targets; (2) all verified "
-            "technical discoveries plus remaining deep bottlenecks or open subtasks; and (3) the "
-            "exact governing principles you re-read and firsthand full-file/raw-output evidence."
+            "callers and downstream consumers (checking subsystem simplicity, official framework "
+            "idioms, single-owner state, and dead code), complete rendered prompts and full "
+            "document chapters outside the diff, and raw runtime outputs in `artifacts/`. Speak "
+            "your full reasoning openly in visible prose (covering original user intent and unmet "
+            "targets, verified findings and remaining deep bottlenecks, re-read principles and "
+            "firsthand full-file/raw-output evidence, and spend-versus-gap pacing) and invoke the "
+            "step exit tool at the end of this same assistant response without re-pasting the "
+            "full visible reply into tool fields."
         )
     return f"{intro}\n\n{cleaned}{self_check_line}"
 

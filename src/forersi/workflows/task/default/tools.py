@@ -109,15 +109,11 @@ type WorkingModeReflectionInput = Annotated[
     str,
     Field(
         description=(
-            "Substantive reflection required on non-baseline `SELECT_DIRECTION`, `IMPLEMENT_AND_PROBE`, "
-            "`CONCLUDE_EXPLORATION`, and post-compaction submissions (never tick boxes via a silent "
-            "`read_file` or inspect `git diff` hunks alone; keep full user intent and open gaps intact): "
-            "(1) complete original user requirements, deeper motivation, and unmet acceptance targets "
-            "from `shared/operator_intent.md` (without simplifying into superficial rules); (2) confirmed "
-            "valid findings from your work and prior turns alongside which deeper bottlenecks or subtasks "
-            "still remain unresolved; and (3) specific governing principles re-read and applied, complete "
-            "post-edit target modules (plus upstream callers/downstream consumers) and raw `artifacts/` "
-            "behavior distributions/logs inspected directly on disk, and honest distance to external floors/targets."
+            "Concise reflection on non-baseline `SELECT_DIRECTION`, `IMPLEMENT_AND_PROBE`, "
+            "`CONCLUDE_EXPLORATION`, and post-compaction steps summarizing unmet user targets "
+            "from `shared/operator_intent.md`, verified full-module and raw `artifacts/` findings "
+            "versus remaining bottlenecks, official idioms/principles applied, and spend-versus-gap "
+            "pacing (keep concise rather than re-pasting your visible reply verbatim)."
         ),
     ),
 ]
@@ -418,7 +414,7 @@ class ExplorerAgent(BaseAgent):
         message: str,
         target: str | None = None,
     ) -> dict[str, object]:
-        """Broadcast or direct a concise factual finding to teammates."""
+        """Share verified technical findings, falsified premises, or `shared/` paths with teammates."""
         return await send_scoped_team_message(
             self,
             self.workflow,

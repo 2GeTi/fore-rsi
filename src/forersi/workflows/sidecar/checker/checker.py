@@ -83,7 +83,7 @@ class KnowledgeNoteProposal(BaseModel):
     )
     title: SingleLineText = Field(description="Concise technical article title.")
     summary: SingleLineText = Field(
-        description="1-line index summary stating applicability boundaries."
+        description="1-line index summary stating target sub-problem, applicability premises, and reuse payoff."
     )
     body_markdown: RequiredText = Field(
         description="5-section bold-free knowledge article Markdown (`# Title`, Motivation, Principles and Analysis, Method, Results and Boundaries, References)."
@@ -142,12 +142,9 @@ class PublicationVerdict(BaseModel):
     )
     independent_reconstruction: RequiredText = Field(
         description=(
-            "Independent summary stating: (1) the governing review/domain principles re-read and "
-            "applied; (2) what actually changed across complete post-edit source files, upstream "
-            "callers, downstream consumers, and rendered prompts/docs (never from `git diff` hunks "
-            "alone); and (3) what raw runtime outputs (`artifacts/`, step-by-step or "
-            "sample-by-sample actual behavior distributions, and raw logs) showed relative to `#0`, "
-            "external floors, and target ceilings."
+            "Concise summary of the applied review principles, full post-edit modules and callers "
+            "verified on disk, and raw `artifacts/` behavior compared against `#0`, external floors, "
+            "and target ceilings."
         )
     )
     adversarial_probe_attempted: RequiredText = Field(
@@ -369,7 +366,7 @@ class CheckerAgent(BaseAgent):
                 code=True,
             )
             blocks.append(
-                f"\n### Candidate `#{spec.exploration_id}`: `{item.name}` — Raw Evidence Paths\n"
+                f"\n### Candidate `#{spec.exploration_id}`: `{item.name}` (Raw Evidence Paths)\n"
                 f"- Review scope: {mode_txt}; requested `adopted_conditions`: {req_conds}\n"
                 f"- Isolated source checkout to read in full (with upstream callers and downstream consumers): `{checkout}`\n"
                 f"- Raw `artifacts/` directory (ground truth for `#0` parity, convergence, and output distributions): `{artifacts_dir}`\n"
@@ -425,12 +422,15 @@ class CheckerAgent(BaseAgent):
             "`publish=true` / `is_finish=true`, or hides degenerate output behavior or silent "
             "fallbacks behind a scalar gain over `#0`. Reserve `'prose_only'` strictly for valid, "
             "clean implementations whose conclusion wording overstated a minor detail.\n"
-            "4. Speak everything aloud in plain human prose: write a clear conversational reply "
-            "and record in `independent_reconstruction` and `reason` (a) the governing principles "
-            "applied, (b) what you verified firsthand across full modules, probes, and raw "
-            "`artifacts/`, and (c) how the candidate stands against `#0`, external floors, and "
-            "target ceilings (plus whether each author claim held up or was falsified), then call "
-            "`submit_publication_check`."
+            "4. Speak openly and submit in the same turn: in this single assistant response, "
+            "explain your full reasoning openly in natural visible prose (zero sentence caps or "
+            "rigid five-heading templates), covering the governing principles and official idioms "
+            "applied, what you verified firsthand across complete modules, probes, and raw "
+            "`artifacts/`, how the candidate stands against `#0`, external floors, target ceilings, "
+            "and remaining session budget, and whether each author claim held up or was falsified, "
+            "and invoke `submit_publication_check` at the end of this same response (passing "
+            "concise structured `independent_reconstruction` and `reason` summaries rather than "
+            "copy-pasting the entire visible reply a second time)."
         )
         return "\n".join(blocks)
 
@@ -467,8 +467,8 @@ class CheckerAgent(BaseAgent):
                 prompt,
                 self.publication_tools,
                 retry_prompt=(
-                    "Please give a brief summary reply if you have not already, then submit your "
-                    "blind review verdict via `submit_publication_check`."
+                    "Your visible blind-review analysis is already in context: call "
+                    "`submit_publication_check` directly now without repeating your prose."
                 ),
             )
             if not ok or self.pending_publication_check is None:
@@ -503,15 +503,16 @@ class CheckerAgent(BaseAgent):
             f"{ref_frame_lines}\n"
             f"{plan_summary}\n\n"
             "Open the referenced primary checkouts, raw measurements, and task constraints directly "
-            "on disk to confirm workload and invariant compatibility, write a clear brief reply "
-            "with what you verified, and call `submit_reference_check`."
+            "on disk to confirm workload and invariant compatibility. In this same assistant "
+            "response, explain what you verified openly in visible prose and invoke "
+            "`submit_reference_check` at the end of the turn."
         )
         ok = await self.request_submission(
             prompt,
             self.reference_tools,
             retry_prompt=(
-                "Please give a brief summary reply if needed and submit your verdict via "
-                "`submit_reference_check`."
+                "Your visible analysis is already in context: call `submit_reference_check` "
+                "directly now without repeating your prose."
             ),
         )
         if not ok or self.pending_reference_decision is None:
@@ -639,7 +640,7 @@ def write_candidate_author_claim_file(
     safe_id = "".join(ch if ch.isalnum() or ch in "-_." else "-" for ch in spec.exploration_id)
     claim_path = (claims_dir / f"candidate-{safe_id or 'item'}.md").resolve()
     sections = [
-        f"# Untrusted Author Submission to Falsify — Candidate `#{spec.exploration_id}` (`{item.name}`)",
+        f"# Untrusted Author Submission to Falsify: Candidate `#{spec.exploration_id}` (`{item.name}`)",
         "",
         "Treat every statement below as an author hypothesis to test against complete source modules, "
         "raw `artifacts/`, and independent probe/holdout runs.",

@@ -214,10 +214,10 @@ async def dispatch_workflow_check(
     Dispatch flow:
         resolve `--reference` dirs --> run Layer-1 `verify_workflow_contracts` (< 0.4s, 0 tokens)
           +-- `--static-only`          --> print static report (exit 1 on violations, else 0)
-          +-- `--detach` or non-TTY    --> exit 1 on violations; else run single-turn read-only
-                                           cognitive walkthrough & print report + USD cost
-                                           (exit 1 when any trajectory is BROKEN or the
-                                           verdict matrix is unreadable)
+          +-- `--detach` or non-TTY    --> exit 1 on violations; else run read-only three-pillar
+                                           readiness gate & print report + USD cost
+                                           (exit 1 when any pillar is BLOCKED or the 3-pillar
+                                           verdict matrix is incomplete)
           +-- interactive TTY          --> mount `WorkflowCheckApp` immediately (< 0.4s)
                                            while Layer-2 runs asynchronously in background
                                        --> on `q` / `Ctrl+C`, print static + completed report

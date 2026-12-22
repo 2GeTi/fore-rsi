@@ -24,11 +24,12 @@ __all__ = [
     "ContextDocument",
     "ConversationContinuityKind",
     "DataflowChannelKind",
+    "PillarVerdict",
+    "PillarVerdictStatus",
+    "ReferenceRealitySnapshot",
     "RoleLifecycleSummary",
     "StateGraphSummary",
     "StateStepSummary",
-    "TrajectoryVerdict",
-    "TrajectoryVerdictStatus",
     "WakeupSignalFamily",
     "WakeupSubscriptionFact",
     "WorkflowCheckBundle",
@@ -38,14 +39,14 @@ __all__ = [
     "format_role_controller_id",
     "format_static_check_report",
     "format_walkthrough_terminal_report",
-    "parse_trajectory_verdicts",
+    "parse_pillar_verdicts",
     "persist_workflow_check_report",
 ]
 
-type TrajectoryVerdictStatus = Literal["PASS", "AT-RISK", "BROKEN"]
-TRAJECTORY_VERDICT_CELL_RE = re.compile(r"(PASS|AT-RISK|BROKEN)")
-TRAJECTORY_ROW_LABEL_RE = re.compile(r"trajectory\s*\d|轨迹\s*\d", re.IGNORECASE)
-REPORT_SLUG_SANITIZE_RE = re.compile(r"[^A-Za-z0-9._-]+")
+type PillarVerdictStatus = Literal["READY", "BLOCKED"]
+_PILLAR_VERDICT_CELL_RE = re.compile(r"(READY|BLOCKED)")
+_PILLAR_ROW_LABEL_RE = re.compile(r"pillar\s*[1-3]|第\s*[一二三1-3]\s*支柱", re.IGNORECASE)
+_REPORT_SLUG_SANITIZE_RE = re.compile(r"[^A-Za-z0-9._-]+")
 
 
 type ConversationContinuityKind = Literal[
@@ -181,6 +182,67 @@ class ArtifactDataflowEdge:
 
 
 @dataclass(frozen=True, slots=True)
+class ReferenceRealitySnapshot:
+    """Zero-touch sandbox snapshot of a `--reference` session's lineage, landmarks, and files."""
+
+    name: str
+    source_directory: Path
+    recorded_workflow_spec: str | None = None
+    has_lineage_db: bool = False
+    wal_replayed: bool = False
+    total_nodes: int = 0
+    mature_count: int = 0
+    retired_count: int = 0
+    exploring_count: int = 0
+    failed_count: int = 0
+    baseline_summary: str = ""
+    frontier_summaries: tuple[str, ...] = ()
+    landmark_summaries: tuple[str, ...] = ()
+    falsified_summaries: tuple[str, ...] = ()
+    shared_file_count: int = 0
+    shared_total_bytes: int = 0
+    kb_article_count: int = 0
+    kb_total_bytes: int = 0
+
+    def format_markdown(self) -> str:
+        """Render a factual summary of the referenced session for Layer-2 inspection."""
+        wf_note = (
+            f", recorded workflow `{self.recorded_workflow_spec}`"
+            if self.recorded_workflow_spec
+            else ""
+        )
+        wal_note = " (with unmerged `-wal` frames replayed in sandbox)" if self.wal_replayed else ""
+        lines = [
+            f"### Reference Session `{self.name}` (`{self.source_directory}`{wf_note})",
+            (
+                f"- Staged files: `shared/` {self.shared_file_count} files "
+                f"({self.shared_total_bytes:,} B), `knowledge_base/` {self.kb_article_count} "
+                f"articles ({self.kb_total_bytes:,} B)"
+            ),
+        ]
+        if not self.has_lineage_db:
+            lines.append("- Exploration lineage: no `explorations/lineage.sqlite3` present.")
+            return "\n".join(lines)
+        lines.append(
+            f"- Exploration lineage{wal_note}: {self.total_nodes} nodes "
+            f"(`mature`={self.mature_count}, `retired`={self.retired_count}, "
+            f"`exploring`={self.exploring_count}, `failed`={self.failed_count})"
+        )
+        if self.baseline_summary:
+            lines.append(f"- Baseline `#0`: {self.baseline_summary}")
+        if self.landmark_summaries:
+            lines.append("- External reference landmarks:")
+            lines.extend(f"  - {entry}" for entry in self.landmark_summaries)
+        if self.frontier_summaries:
+            lines.append("- Verified `mature` frontier nodes:")
+            lines.extend(f"  - {entry}" for entry in self.frontier_summaries)
+        if self.falsified_summaries:
+            lines.append("- Recent retired or falsified branches:")
+            lines.extend(f"  - {entry}" for entry in self.falsified_summaries)
+        return "\n".join(lines)
+
+
+@dataclass(frozen=True, slots=True)
 class WorkflowCheckBundle:
     """Layer-1 zero-token contract verification summary, coupled control IR, and rendered cross-sections."""
 
@@ -197,6 +259,7 @@ class WorkflowCheckBundle:
     companion_workflows: tuple[str, ...] = ()
     state_graphs: tuple[StateGraphSummary, ...] = ()
     context_documents: tuple[ContextDocument, ...] = ()
+    reference_snapshots: tuple[ReferenceRealitySnapshot, ...] = ()
     coupled_inner_bundle: WorkflowCheckBundle | None = None
     role_lifecycles: tuple[RoleLifecycleSummary, ...] = ()
     wakeup_subscriptions: tuple[WakeupSubscriptionFact, ...] = ()
@@ -209,60 +272,72 @@ class WorkflowCheckBundle:
 
 
 @dataclass(frozen=True, slots=True)
-class TrajectoryVerdict:
-    """Parsed verdict row from Layer-2's four-trajectory pre-mortem matrix."""
+class PillarVerdict:
+    """Parsed binary `READY` or `BLOCKED` row from Layer-2's three-pillar gate matrix."""
 
-    trajectory: str
-    verdict: TrajectoryVerdictStatus
-    failure_mode: str = ""
+    pillar: str
+    verdict: PillarVerdictStatus
+    reason: str = ""
 
 
-def clean_markdown_cell(raw_cell: str) -> str:
+def _clean_markdown_cell(raw_cell: str) -> str:
     """Strip Markdown bold, inline code ticks, and extra spacing from a table cell."""
     return raw_cell.strip().strip("*`_").strip()
 
 
-def parse_trajectory_verdicts(output: str) -> tuple[TrajectoryVerdict, ...]:
-    """Read the `| Trajectory | Verdict | Failure Mode |` matrix rows from the Layer-2 report.
+def parse_pillar_verdicts(output: str) -> tuple[PillarVerdict, ...]:
+    """Read the `| Pillar | Verdict | Blocking Reason / Evidence |` matrix from Layer 2.
 
-    The check prompt asks for this exact Markdown table, so parsing stays a plain syntax contract:
-    a row counts when its first cell names a trajectory (`Trajectory 3`, `轨迹 3`) and one later cell
-    is exactly `PASS`, `AT-RISK`, or `BROKEN` once Markdown emphasis and code ticks are stripped.
-    Prose that merely mentions `BROKEN` elsewhere never counts.
+    A row counts when its first cell names one of the three pillars (`Pillar 1`..`Pillar 3`,
+    `第一支柱`..`第三支柱`) and a later cell is `READY` or `BLOCKED` once Markdown emphasis and
+    inline code ticks are stripped. Duplicate rows for the same pillar number keep the more
+    restrictive (`BLOCKED`) verdict so an accidental summary table cannot mask a failure.
     """
-    verdicts: list[TrajectoryVerdict] = []
+    by_key: dict[str, PillarVerdict] = {}
+    ordered_keys: list[str] = []
     for raw_line in output.splitlines():
         line = raw_line.strip()
         if not line.startswith("|"):
             continue
-        cells = [clean_markdown_cell(cell) for cell in line.strip("|").split("|")]
-        label_match = TRAJECTORY_ROW_LABEL_RE.search(cells[0]) if len(cells) >= 2 else None
+        cells = [_clean_markdown_cell(cell) for cell in line.strip("|").split("|")]
+        label_match = _PILLAR_ROW_LABEL_RE.search(cells[0]) if len(cells) >= 2 else None
         if label_match is None:
             continue
+        raw_label = " ".join(label_match.group(0).split())
+        norm_key = (
+            raw_label.lower()
+            .replace("第一支柱", "pillar 1")
+            .replace("第二支柱", "pillar 2")
+            .replace("第三支柱", "pillar 3")
+        )
+        norm_key = re.sub(r"第\s*([1-3])\s*支柱", r"pillar \1", norm_key)
+        norm_key = re.sub(r"pillar\s*([1-3])", r"pillar \1", norm_key)
         for index, cell in enumerate(cells[1:], start=1):
-            status_match = TRAJECTORY_VERDICT_CELL_RE.fullmatch(cell.upper())
+            status_match = _PILLAR_VERDICT_CELL_RE.fullmatch(cell.upper())
             if status_match is None:
                 continue
-            status: TrajectoryVerdictStatus = "PASS"
-            if status_match.group(1) == "BROKEN":
-                status = "BROKEN"
-            elif status_match.group(1) == "AT-RISK":
-                status = "AT-RISK"
-            failure_mode = cells[index + 1] if index + 1 < len(cells) else ""
-            verdicts.append(
-                TrajectoryVerdict(
-                    trajectory=label_match.group(0),
-                    verdict=status,
-                    failure_mode=failure_mode,
-                )
+            status: PillarVerdictStatus = (
+                "BLOCKED" if status_match.group(1) == "BLOCKED" else "READY"
             )
+            reason = cells[index + 1] if index + 1 < len(cells) else ""
+            candidate = PillarVerdict(
+                pillar=raw_label,
+                verdict=status,
+                reason=reason,
+            )
+            existing = by_key.get(norm_key)
+            if existing is None:
+                ordered_keys.append(norm_key)
+                by_key[norm_key] = candidate
+            elif existing.verdict != "BLOCKED" and status == "BLOCKED":
+                by_key[norm_key] = candidate
             break
-    return tuple(verdicts)
+    return tuple(by_key[key] for key in ordered_keys)
 
 
 @dataclass(frozen=True, slots=True)
 class WorkflowCognitiveCheckResult:
-    """Single-turn read-only cognitive walkthrough, STPA, and pre-mortem output with cost metrics."""
+    """Read-only three-pillar `READY`/`BLOCKED` cognitive check output with aggregated cost metrics."""
 
     harness: str
     model: str | None
@@ -276,38 +351,34 @@ class WorkflowCognitiveCheckResult:
     is_priced: bool = True
     elapsed_seconds: float = 0.0
     completed_rounds: int = 0
+    shard_subsessions: int = 0
     budget_stopped: bool = False
     budget_usd: float | None = None
     report_path: Path | None = None
 
     @property
-    def trajectory_verdicts(self) -> tuple[TrajectoryVerdict, ...]:
-        """Return the parsed four-trajectory verdict rows from `self.output`."""
+    def pillar_verdicts(self) -> tuple[PillarVerdict, ...]:
+        """Return the parsed three-pillar `READY`/`BLOCKED` rows from `self.output`."""
         if self.budget_stopped:
             return ()
-        return parse_trajectory_verdicts(self.output)
+        return parse_pillar_verdicts(self.output)
 
     @property
-    def broken_trajectories(self) -> tuple[TrajectoryVerdict, ...]:
-        """Return every trajectory marked `BROKEN`."""
-        return tuple(item for item in self.trajectory_verdicts if item.verdict == "BROKEN")
-
-    @property
-    def at_risk_trajectories(self) -> tuple[TrajectoryVerdict, ...]:
-        """Return every trajectory marked `AT-RISK`."""
-        return tuple(item for item in self.trajectory_verdicts if item.verdict == "AT-RISK")
+    def blocked_pillars(self) -> tuple[PillarVerdict, ...]:
+        """Return every pillar marked `BLOCKED`."""
+        return tuple(item for item in self.pillar_verdicts if item.verdict == "BLOCKED")
 
     @property
     def fails_gate(self) -> bool:
-        """Return `True` when the pre-mortem blocks the workflow from running unattended.
+        """Return `True` when pre-flight blocks unattended execution.
 
-        Any `BROKEN` row, a reached `--budget` stop, or a report without a readable verdict
-        matrix blocks, because exit code `0` must never stand for a verdict nobody could read.
+        Any `BLOCKED` pillar, a reached `--budget` stop, or an incomplete (< 3 pillars) verdict
+        matrix blocks with exit code `1`. There is no intermediate pass-with-warnings tier.
         """
         if self.budget_stopped:
             return True
-        verdicts = self.trajectory_verdicts
-        return not verdicts or any(item.verdict == "BROKEN" for item in verdicts)
+        verdicts = self.pillar_verdicts
+        return len(verdicts) < 3 or any(item.verdict == "BLOCKED" for item in verdicts)
 
     def format_budget_pair(self) -> tuple[str, str]:
         """Return `(spent_label, cap_label)` without rounding `spent_label` down onto `cap_label`."""
@@ -319,35 +390,35 @@ class WorkflowCognitiveCheckResult:
         return spent_label, cap_label
 
     def format_verdict_line(self) -> str:
-        """Format the one-line Layer-2 gate verdict shown above and below the report body."""
+        """Format the one-line binary Layer-2 gate verdict shown above and below the report body."""
         if self.budget_stopped:
             spent_label, cap_label = self.format_budget_pair()
             round_word = "round" if self.completed_rounds == 1 else "rounds"
             return (
-                f"Workflow cognitive pre-mortem STOPPED by budget after {self.completed_rounds} "
+                f"Workflow pre-flight check BLOCKED by budget after {self.completed_rounds} "
                 f"completed {round_word} (estimated spend {spent_label} exceeded {cap_label} budget; "
                 "no verdict produced)"
             )
-        verdicts = self.trajectory_verdicts
-        if not verdicts:
+        verdicts = self.pillar_verdicts
+        if len(verdicts) < 3:
             return (
-                "Workflow cognitive pre-mortem FAILED (no readable trajectory verdict matrix; "
+                "Workflow pre-flight check BLOCKED (no complete 3-pillar READY/BLOCKED gate matrix; "
                 "open the full report)"
             )
-        broken = self.broken_trajectories
-        if broken:
-            labels = ", ".join(item.trajectory for item in broken)
-            return f"Workflow cognitive pre-mortem FAILED (BROKEN trajectories detected: {labels})"
-        at_risk = self.at_risk_trajectories
-        if at_risk:
-            labels = ", ".join(item.trajectory for item in at_risk)
-            return f"Workflow cognitive pre-mortem PASSED with AT-RISK trajectories: {labels}"
-        return "Workflow cognitive pre-mortem PASSED (every trajectory PASS)"
+        blocked = self.blocked_pillars
+        if blocked:
+            labels = ", ".join(item.pillar for item in blocked)
+            return f"Workflow pre-flight check BLOCKED (blocked pillars: {labels})"
+        return "Workflow pre-flight check READY (all 3 pillars READY)"
 
     def format_usage_summary(self) -> str:
-        """Format model, harness, completed rounds, input/output tokens, elapsed wall time, and estimated USD cost."""
+        """Format model, harness, shard sub-sessions, rounds, tokens, elapsed time, and USD cost."""
         model_label = self.model if self.model else "default"
         cost_label = format_usd(self.cost_usd, partial=not self.is_priced)
+        shards_prefix = ""
+        if self.shard_subsessions > 0:
+            word = "shard worker" if self.shard_subsessions == 1 else "shard workers"
+            shards_prefix = f"{self.shard_subsessions} {word} | "
         rounds_prefix = ""
         if self.completed_rounds > 0:
             round_word = "round" if self.completed_rounds == 1 else "rounds"
@@ -360,7 +431,7 @@ class WorkflowCognitiveCheckResult:
             time_suffix = f" | {self.elapsed_seconds:.1f}s"
         return (
             f"{self.harness} ({model_label}) | "
-            f"{rounds_prefix}"
+            f"{shards_prefix}{rounds_prefix}"
             f"{format_token_count(self.input_tokens)} in{cache_suffix}, "
             f"{format_token_count(self.output_tokens)} out | "
             f"est. {cost_label}{time_suffix}"
@@ -393,7 +464,7 @@ def persist_workflow_check_report(
     never mutate user session directories or reference trees.
     """
     target_dir = report_dir or (user_state_dir() / "check-reports")
-    slug = REPORT_SLUG_SANITIZE_RE.sub("-", bundle.workflow_name).strip("-") or "workflow"
+    slug = _REPORT_SLUG_SANITIZE_RE.sub("-", bundle.workflow_name).strip("-") or "workflow"
     stamp = datetime.now(UTC).strftime("%Y%m%d-%H%M%S")
     report_file = target_dir / f"{stamp}-{slug}.md"
     if report_file.exists():
@@ -447,6 +518,14 @@ def format_static_check_report(bundle: WorkflowCheckBundle) -> str:
             f"{len(bundle.wakeup_subscriptions)} wakeup triggers{overlap_note} | "
             f"{len(bundle.artifact_dataflows)} Def-Use channels"
         )
+    if bundle.reference_snapshots:
+        ref_summaries = ", ".join(
+            f"{snap.name} ({snap.total_nodes} nodes, {snap.shared_file_count} shared, {snap.kb_article_count} KB)"
+            if snap.has_lineage_db
+            else f"{snap.name} ({snap.shared_file_count} shared, {snap.kb_article_count} KB)"
+            for snap in bundle.reference_snapshots
+        )
+        lines.append(f"Reference snapshots (zero-touch sandbox copy): {ref_summaries}")
     for heading, entries in (
         ("Violations", bundle.violations),
         ("Advisories", bundle.advisories),
@@ -469,7 +548,7 @@ def format_walkthrough_terminal_report(result: WorkflowCognitiveCheckResult) -> 
     lines = [
         "",
         verdict_line,
-        f"Cognitive walkthrough, STPA & four-trajectory pre-mortem ({result.format_usage_summary()}):",
+        f"Read-only three-pillar pre-flight gate ({result.format_usage_summary()}):",
     ]
     if result.report_path is not None:
         lines.append(f"Full check report saved: {result.report_path}")

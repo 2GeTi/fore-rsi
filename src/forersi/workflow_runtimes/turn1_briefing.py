@@ -53,38 +53,34 @@ TURN1_DISK_VERIFICATION_CONTRACT = (
     "summaries, or dispatching actions, run one parallel read-only batch checking live `git status`, "
     "`git diff --stat` (strictly to locate touched paths, never inspecting diff hunks alone), "
     "`git log -n 5`, complete `shared/operator_intent.md`, complete post-edit target source modules "
-    "plus upstream callers and downstream consumers, complete rendered prompts and full doc sections, "
-    "raw `artifacts/` outputs/logs, and primary principle/style files on disk; overwrite the working "
-    "register if disk truth diverges, and explicitly state aloud: (1) complete original user intent "
-    "and unmet acceptance targets, (2) confirmed technical facts plus remaining unresolved gaps, and "
-    "(3) re-read governing principles alongside your firsthand raw-evidence check."
+    "plus upstream callers and downstream consumers (and surrounding subsystem structure), complete "
+    "rendered prompts and full doc sections, raw `artifacts/` outputs/logs, and primary principle/style "
+    "files on disk; overwrite the working register if disk truth diverges, speak your full reasoning "
+    "and spend-versus-gap pacing openly in visible prose (zero sentence caps or rigid templates), and "
+    "invoke the step exit tool at the end of that same assistant turn."
 )
 
 CORE_HANDOFF_PRINCIPLES: tuple[str, ...] = (
-    "Never lose original user intent or valid technical discoveries across turns or handoffs, and "
-    "proactively inspect firsthand raw content beyond `git diff`: never rely on diff hunks, summaries, "
-    "or assumed shortcuts (`git diff` only locates changed files). Read `shared/operator_intent.md`, "
-    "complete post-edit target source modules (`<= 800` lines in parallel) plus upstream callers and "
-    "downstream consumers end to end, complete rendered prompts and full document chapters outside the "
-    "diff, raw `artifacts/` step-by-step or sample-by-sample outputs and execution logs, and full "
-    "primary principle and code/doc style files; then state aloud in every turn output, structured "
-    "submission, and handoff: (1) verbatim user requirements, deeper motivation, and unmet acceptance "
-    "standards; (2) verified technical facts, already-solved pieces, and still-unresolved bottlenecks "
-    "or dead ends; and (3) the specific governing principles applied alongside firsthand raw evidence.",
-    "Stand on the highest permissible floor and train thoroughly to the expected target level: "
-    "compare `#0`, permissible external open-source implementations/solvers/demonstration data, "
-    "and target ceilings side by side; read complete upstream modules to reproduce, warm-start, or "
-    "absorb stronger permissible floors before inventing from scratch; test bottleneck capability "
-    "ceilings with fast probes beyond wiring smoke checks; track convergence trajectories all the "
-    "way to the expected target level; and dissect raw `artifacts/` behavior distributions and "
-    "loss breakdowns after every run.",
-    "Maintain single-owner deep modules, PEP 8 `_name` private boundaries, and zero new "
-    "unit tests: solve root causes at one natural state owner without shallow single-caller "
-    "micro-helpers, compatibility shims, fallback stacks, magic thresholds, or code-golf "
-    "compression, delete superseded code and trial remnants in one cut while preserving `git log` "
+    "Answer solely to the real end user and long-term subsystem simplicity, keeping original user "
+    "intent and verified discoveries intact across turns and handoffs: inspect firsthand raw content "
+    "beyond `git diff` (`git diff` only locates changed files): read `shared/operator_intent.md`, "
+    "complete post-edit target modules (`<= 800` lines in parallel) plus upstream callers and "
+    "downstream consumers end to end, full rendered prompts and doc chapters outside the diff, raw "
+    "`artifacts/` behavior distributions and logs, and primary principle/style files; speak openly "
+    "in natural prose (covering user intent and unmet targets, verified facts and remaining bottlenecks, "
+    "applied principles and firsthand evidence, and budget-versus-gap pacing against the session budget, "
+    "default `$80`) and invoke the step exit tool in that same assistant turn.",
+    "Study official framework tutorials first, stand on the highest permissible floor, and train "
+    "thoroughly to the expected target level: before coding or reviewing, study the target language, "
+    "framework, or solver's official tutorial and flagship ecosystem primitives rather than inventing "
+    "private dialects; compare `#0`, permissible external open-source codebases/solvers, and target "
+    "ceilings side by side; test capability headroom with `~10-15s` probes and early `Experimenter` "
+    "`screen` checks; drive converging runs to target level; and dissect raw `artifacts/`.",
+    "Maintain single-owner deep modules with net subtraction, PEP 8 `_name` private internals paired "
+    "with explicit `__all__` public contracts, synchronized reader-facing docs, and zero new isolated "
+    "unit tests: clean up inherited wrapper bloat in one cut while cherishing hard-won `git log` "
     "physical invariants, and verify via ephemeral real-data probes (deleted before commit), "
-    "full-module causal logic checks, and existing E2E flows without adding isolated unit tests "
-    "or mocks.",
+    "full-module causal logic checks, and existing E2E flows.",
 )
 
 type HandoffSection = tuple[str, tuple[str, ...]]

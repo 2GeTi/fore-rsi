@@ -21,4 +21,4 @@ Remember that `#0` anchors every comparison for the rest of the session: make su
 When `#0` is ready on disk:
 1. Write clear baseline notes to `{{ record_draft_path }}` (source origin, revision, architecture notes, baseline settings, and expected artifacts).
 2. If an evaluation applies, write `{{ spec_draft_path }}` (baseline flags, conditions, quality invariants, and breakdown metrics, without hardcoding device IDs, ports, containers, or guessed durations); otherwise leave it unwritten.
-3. Give a brief, clear conversational reply confirming what `#0` points to and call `{{ tool }}` with `parent_exploration_ids=[]` (plain natural `name` `<= 32` Chinese / `<= 64` English chars, 2-3 plain sentences in `description`, and canonical `target_metrics` keys omitting `expected_value` on `#0`).
+3. In this same assistant response, explain openly in visible prose what `#0` points to and how its workload parity is anchored, and invoke `{{ tool }}` with `parent_exploration_ids=[]` at the end of the turn (plain natural `name` `<= 32` Chinese / `<= 64` English chars, 2-3 plain sentences in `description`, and canonical `target_metrics` keys omitting `expected_value` on `#0`).

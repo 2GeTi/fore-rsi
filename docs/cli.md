@@ -92,8 +92,8 @@ Inside an attached workspace, click the detach button in the sidebar footer or p
 | `--cache-dir PATH` | `./cache` | Shared directory for reusable repositories, virtual environments, and build caches on local launch or resume (resolves relative paths like `--output-dir`) |
 | `--detach` | `False` | Start a new session or `resume` a saved one in the background; on `forersi check`, print reports directly to standard output without opening the TUI |
 | `--static-only` | `False` | Valid with `forersi check` only: run sub-second 0-token static contract checks and exit immediately |
-| `--timeout SECONDS` | None | Valid with `forersi check` only: wall-clock timeout in seconds before stopping the Layer 2 walkthrough (uses the built-in limit when omitted) |
-| `--budget USD` | None | Valid with `forersi check` on `pi` only: stop the Layer 2 walkthrough once cumulative per-message estimated spend exceeds `USD` (rejected up front on other backends or unpriced models) |
+| `--timeout SECONDS` | None | Valid with `forersi check` only: wall-clock timeout in seconds across Layer 2 read-only shard and synthesis sessions (uses the built-in limit when omitted) |
+| `--budget USD` | None | Valid with `forersi check` on `pi` only: stop Layer 2 once cumulative estimated spend across shard and synthesis sessions exceeds `USD` (rejected up front on other backends or unpriced models) |
 
 ## Workflow and agent options
 
@@ -141,8 +141,8 @@ Non-session management subcommands write diagnostic logs to standard error. Work
 
 | Code | Meaning |
 | --- | --- |
-| `0` | Clean command completion, `--help`, `--version`, or `forersi check` with zero violations and no `BROKEN` trajectory in the Layer 2 walkthrough |
-| `1` | Cancelled login, failed `forersi check` verification (a Layer 1 violation, a `BROKEN` trajectory, an unreadable Layer 2 verdict table, a walkthrough timeout, a reached `--budget` cap, or a backend/model that cannot enforce `--budget`), or runtime workflow error |
+| `0` | Clean command completion, `--help`, `--version`, or `forersi check` with zero Layer 1 violations and all three pillars marked `READY` in the Layer 2 gate matrix |
+| `1` | Cancelled login, failed `forersi check` verification (a Layer 1 contract or `shared/*.py` syntax violation, any `BLOCKED` pillar, an incomplete Layer 2 three-pillar gate matrix, a check timeout, a reached `--budget` cap, or a backend/model that cannot enforce `--budget`), or runtime workflow error |
 | `2` | Invalid CLI syntax, rejected flag combination, or invalid session target |
 | `128 + signal` | Process terminated by OS signal: `129` (`SIGHUP`), `130` (`SIGINT` / `Ctrl+C`), or `143` (`SIGTERM`) |
 

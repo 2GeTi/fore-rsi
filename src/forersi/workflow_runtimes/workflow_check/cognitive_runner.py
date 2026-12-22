@@ -1,10 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Layer-2 read-only cognitive walkthrough runner, cross-layer deduplicator, and shard stager."""
+"""Layer-2 read-only three-pillar gate runner, cross-layer deduplicator, and elastic `1..N` shard stager."""
 
 from __future__ import annotations
 
+import asyncio
+import os
 import re
 import tempfile
 import time
@@ -16,8 +18,20 @@ from pathlib import Path
 from mcp.server.mcpserver.exceptions import ToolError
 
 from forersi.agent_runtimes import canonical_harness_name, get_agent_runtime_class
+from forersi.agent_runtimes.account_profiles import resolve_profile_config_dir
+from forersi.agent_runtimes.base_runtime import AgentRuntime
+from forersi.agent_runtimes.claude_code.context_window import (
+    resolve_claude_effective_compact_tokens,
+)
+from forersi.agent_runtimes.codex.app_server import (
+    configured_codex_model,
+    read_codex_effective_config,
+    resolve_codex_auto_compact_tokens,
+)
+from forersi.agent_runtimes.context_window import resolve_auto_compact_tokens
+from forersi.agent_runtimes.ephemeral import EphemeralSubagentResult
 from forersi.agent_runtimes.pricing import estimate_call_cost
-from forersi.config import AgentConfig, CanonicalHarness, Config
+from forersi.config import AgentConfig, CanonicalHarness, Config, ReasoningEffort
 from forersi.utils.paths import write_private_text
 from forersi.workflow_runtimes.agent_scheduler import infer_model_family
 
@@ -64,8 +78,12 @@ MAX_SHARD_FILE_BYTES = 40_000
 MAX_SHARD_FILE_LINES = 740
 MAX_CHUNK_BODY_BYTES = 18_500
 MAX_CHUNK_BODY_LINES = 345
-MAX_STAGED_SHARED_TOTAL_BYTES = 640_000
 MIN_SUBSTRING_DEDUP_BYTES = 1_500
+_SAFE_WINDOW_TOKEN_CAP = 180_000
+_MIN_SAFE_WINDOW_TOKENS = 32_000
+_BYTES_PER_SAFE_TOKEN = 2.8
+_SUBSESSION_PROMPT_OVERHEAD_BYTES = 24_000
+_MAX_PARALLEL_SHARD_SUBSESSIONS = 4
 
 
 @dataclass(frozen=True, slots=True)
@@ -92,21 +110,22 @@ async def run_workflow_cognitive_check(
     config: Config,
     reference_directories: Sequence[Path] = (),
 ) -> WorkflowCognitiveCheckResult:
-    """Run a physically read-only four-trajectory equilibrium & STPA check with zero truncation.
+    """Run a physically read-only three-pillar `READY`/`BLOCKED` gate check with `1..N` elastic sharding.
 
     Called by `forersi check` (headless `--detach` mode and `WorkflowCheckApp` background worker).
 
     Execution flow:
-        resolve safe CLI harness --> lossless cross-layer deduplication of outer + inner sections
-                                      + Python control-loop IR + Def-Use table + S1/S2 telemetry
-                                      + `StateGraph` + MCP signatures + `--task` & `shared/` files
-          +-- total <= 165 KB    --> inline 100% in 1 message (`0o500` empty `cwd`, 0 tool calls)
-          +-- total >  165 KB    --> keep primary IR/graphs/schemas/outer sections `<= 165 KB` inline
-                                      & stage overflow sections + full `shared/` files into `0o400`
-                                      volume shards (`<= 40 KB` & `<= 740 lines` each) inside `0o500`
-                                      `isolated_path` (`extra_directories=(isolated_path,)`, 1-turn
-                                      parallel `read_file` batch, 0 shell/write/edit/web permissions)
-                                 --> estimate USD cost via `pricing.py` & clean temp sandbox
+        resolve safe CLI harness & real `effective_auto_compact_tokens`
+          --> compute `safe_window_tokens = min(int(effective_auto_compact_tokens * 0.50), 180_000)`
+          --> deduplicate outer + inner sections, IR, Def-Use edges, `--task`, and 100% of
+              `--reference/shared/*` + `--reference/knowledge_base/*.md`
+          +-- total fits in 1 `safe_window_tokens` --> run 1 read-only session (`0o500` sandbox)
+          +-- total exceeds 1 `safe_window_tokens` --> partition overflow into `1..N` parallel
+                                                       zero-context read-only sub-sessions (`0o400`
+                                                       shards), deduct real-time `budget` & `timeout`,
+                                                       then synthesize the 3-pillar `READY`/`BLOCKED`
+                                                       gate matrix in the main read-only session
+          --> aggregate 100% of sub-session + synthesis tokens, rounds, and USD cost
     """
     task_file = config.workflow.task
     if task_file is not None and task_file.is_file():
@@ -115,9 +134,7 @@ async def run_workflow_cognitive_check(
         task_text = ""
 
     timeout_seconds = (
-        config.timeout
-        if config.timeout is not None
-        else DEFAULT_COGNITIVE_CHECK_TIMEOUT_SECONDS
+        config.timeout if config.timeout is not None else DEFAULT_COGNITIVE_CHECK_TIMEOUT_SECONDS
     )
     raw_model = config.workflow.entry_model
     clean_model = raw_model.strip() if (raw_model and raw_model.strip()) else None
@@ -131,98 +148,584 @@ async def run_workflow_cognitive_check(
     runtime_cls = get_agent_runtime_class(harness)
     binary = await runtime_cls.ensure_installed()
     started_at = time.monotonic()
+
     with tempfile.TemporaryDirectory(prefix="frsi-check-ro-") as isolated_cwd:
         isolated_path = Path(isolated_cwd).resolve()
+        effective_compact_tokens = await _resolve_effective_auto_compact_tokens(
+            harness=harness,
+            binary=binary,
+            requested_model=clean_model,
+            cwd=isolated_path,
+        )
+        safe_window_tokens = max(
+            _MIN_SAFE_WINDOW_TOKENS,
+            min(int(effective_compact_tokens * 0.50), _SAFE_WINDOW_TOKEN_CAP),
+        )
+        safe_window_bytes = int(safe_window_tokens * _BYTES_PER_SAFE_TOKEN)
+        inline_cap = min(MAX_INLINE_COGNITIVE_PROMPT_BYTES, safe_window_bytes)
+
         payload = prepare_cognitive_check_payload(
             bundle,
             context_docs,
             shard_directory=isolated_path / "bundle",
+            max_inline_bytes=inline_cap,
         )
-        extra_dirs: tuple[Path, ...] = (isolated_path,) if payload.shards else ()
-        lock_readonly_sandbox_tree(isolated_path)
-        try:
-            result = await runtime_cls.run_ephemeral_subagent_with_failover(
-                binary,
-                prompt=payload.prompt,
-                cwd=isolated_path,
-                model=clean_model,
-                effort=config.workflow.entry_effort,
+        total_material_bytes = utf8_len(payload.prompt) + sum(s.byte_size for s in payload.shards)
+
+        if total_material_bytes <= safe_window_bytes:
+            extra_dirs: tuple[Path, ...] = (isolated_path,) if payload.shards else ()
+            lock_readonly_sandbox_tree(isolated_path)
+            try:
+                result = await runtime_cls.run_ephemeral_subagent_with_failover(
+                    binary,
+                    prompt=payload.prompt,
+                    cwd=isolated_path,
+                    model=clean_model,
+                    effort=config.workflow.entry_effort,
+                    timeout_seconds=timeout_seconds,
+                    extra_directories=extra_dirs,
+                    read_only=True,
+                    max_cost_usd=config.budget,
+                )
+            except ToolError as error:
+                raise RuntimeError(str(error)) from error
+            finally:
+                unlock_readonly_sandbox_tree(isolated_path)
+            return _finalize_cognitive_check_result(
+                bundle=bundle,
+                results=(result,),
+                fallback_harness=harness,
+                fallback_model=clean_model,
+                shard_subsessions=0,
+                started_at=started_at,
                 timeout_seconds=timeout_seconds,
-                extra_directories=extra_dirs,
-                read_only=True,
-                max_cost_usd=config.budget,
+                budget_cap_usd=config.budget,
             )
-        except ToolError as error:
-            raise RuntimeError(str(error)) from error
-        finally:
-            unlock_readonly_sandbox_tree(isolated_path)
 
-    elapsed_seconds = max(0.0, time.monotonic() - started_at)
-    effective_model = result.model or clean_model
-    total_input = result.input_tokens + result.cache_read_tokens + result.cache_write_tokens
-    if result.accumulated_cost_usd is not None:
-        cost_usd = result.accumulated_cost_usd
-        is_priced = result.is_priced
-    else:
-        cost_usd, is_priced = estimate_call_cost(
-            effective_model,
-            input_tokens=result.input_tokens,
-            cache_read_tokens=result.cache_read_tokens,
-            cache_write_tokens=result.cache_write_tokens,
-            output_tokens=result.output_tokens,
-            provider_cost_usd=result.provider_cost_usd,
+        # Material exceeds one uncompacted window: remove single-session bundle shards and run
+        # `1..N` parallel zero-context read-only shard sub-sessions before main synthesis.
+        if (isolated_path / "bundle").exists():
+            for stale_file in (isolated_path / "bundle").glob("*"):
+                stale_file.unlink(missing_ok=True)
+            with suppress(OSError):
+                (isolated_path / "bundle").rmdir()
+
+        return await _run_sharded_cognitive_check(
+            bundle=bundle,
+            context_docs=context_docs,
+            runtime_cls=runtime_cls,
+            binary=binary,
+            harness=harness,
+            clean_model=clean_model,
+            effort=config.workflow.entry_effort,
+            isolated_path=isolated_path,
+            safe_window_bytes=safe_window_bytes,
+            inline_cap=inline_cap,
+            started_at=started_at,
+            timeout_seconds=timeout_seconds,
+            budget_cap_usd=config.budget,
         )
 
-    if result.budget_exceeded:
+
+def _estimate_ephemeral_result_cost(
+    result: EphemeralSubagentResult,
+    fallback_model: str | None,
+) -> tuple[float, bool]:
+    """Return `(cost_usd, is_priced)` for one ephemeral CLI invocation."""
+    if result.accumulated_cost_usd is not None:
+        return result.accumulated_cost_usd, result.is_priced
+    return estimate_call_cost(
+        result.model or fallback_model,
+        input_tokens=result.input_tokens,
+        cache_read_tokens=result.cache_read_tokens,
+        cache_write_tokens=result.cache_write_tokens,
+        output_tokens=result.output_tokens,
+        provider_cost_usd=result.provider_cost_usd,
+    )
+
+
+def _finalize_cognitive_check_result(
+    *,
+    bundle: WorkflowCheckBundle,
+    results: Sequence[EphemeralSubagentResult],
+    fallback_harness: str,
+    fallback_model: str | None,
+    shard_subsessions: int,
+    started_at: float,
+    timeout_seconds: float,
+    budget_cap_usd: float | None,
+    force_budget_stopped: bool = False,
+    final_output: str | None = None,
+) -> WorkflowCognitiveCheckResult:
+    """Aggregate token, round, and USD usage across `results` and persist the report."""
+    elapsed_seconds = max(0.0, time.monotonic() - started_at)
+    uncached_in = sum(r.input_tokens for r in results)
+    cache_read = sum(r.cache_read_tokens for r in results)
+    cache_write = sum(r.cache_write_tokens for r in results)
+    total_in = uncached_in + cache_read + cache_write
+    total_out = sum(r.output_tokens for r in results)
+    total_rounds = sum(r.completed_rounds for r in results)
+
+    total_cost = 0.0
+    all_priced = True
+    resolved_model = fallback_model
+    resolved_harness = fallback_harness
+    any_budget_exceeded = force_budget_stopped
+    any_timed_out = False
+
+    for item in results:
+        resolved_harness = item.harness or resolved_harness
+        if item.model:
+            resolved_model = item.model
+        item_cost, item_priced = _estimate_ephemeral_result_cost(item, fallback_model)
+        total_cost += item_cost
+        all_priced = all_priced and item_priced
+        any_budget_exceeded = any_budget_exceeded or item.budget_exceeded
+        any_timed_out = any_timed_out or item.timed_out
+
+    if budget_cap_usd is not None and total_cost > budget_cap_usd:
+        any_budget_exceeded = True
+
+    if any_budget_exceeded:
         budget_result = WorkflowCognitiveCheckResult(
-            harness=result.harness,
-            model=effective_model,
+            harness=resolved_harness,
+            model=resolved_model,
             output="",
-            input_tokens=total_input,
-            output_tokens=result.output_tokens,
-            uncached_input_tokens=result.input_tokens,
-            cache_read_tokens=result.cache_read_tokens,
-            cache_write_tokens=result.cache_write_tokens,
-            cost_usd=cost_usd,
-            is_priced=is_priced,
+            input_tokens=total_in,
+            output_tokens=total_out,
+            uncached_input_tokens=uncached_in,
+            cache_read_tokens=cache_read,
+            cache_write_tokens=cache_write,
+            cost_usd=total_cost,
+            is_priced=all_priced,
             elapsed_seconds=elapsed_seconds,
-            completed_rounds=result.completed_rounds,
+            completed_rounds=total_rounds,
+            shard_subsessions=shard_subsessions,
             budget_stopped=True,
-            budget_usd=config.budget,
+            budget_usd=budget_cap_usd,
         )
         spent_label, cap_label = budget_result.format_budget_pair()
-        round_word = "round" if result.completed_rounds == 1 else "rounds"
+        round_word = "round" if total_rounds == 1 else "rounds"
         budget_body = (
-            f"Walkthrough stopped by the {cap_label} USD budget after "
-            f"{result.completed_rounds} completed {round_word} "
-            f"(estimated spend: {spent_label}). No trajectory verdict was produced."
+            f"Pre-flight check stopped by the {cap_label} USD budget after "
+            f"{total_rounds} completed {round_word} "
+            f"(estimated spend: {spent_label}). No three-pillar verdict matrix was produced."
         )
         budget_result = replace(budget_result, output=budget_body)
         saved_path = persist_workflow_check_report(bundle, budget_result)
         return replace(budget_result, report_path=saved_path)
 
-    if result.timed_out:
+    if any_timed_out:
         raise RuntimeError(
             f"Workflow cognitive check timed out after {format_check_seconds(timeout_seconds)}s "
-            f"on `{result.harness}`."
+            f"on `{resolved_harness}`."
         )
 
+    body = (
+        final_output.strip()
+        if final_output is not None
+        else (results[-1].output.strip() if results else "")
+    )
     cognitive_result = WorkflowCognitiveCheckResult(
-        harness=result.harness,
-        model=effective_model,
-        output=result.output.strip(),
-        input_tokens=total_input,
-        output_tokens=result.output_tokens,
-        uncached_input_tokens=result.input_tokens,
-        cache_read_tokens=result.cache_read_tokens,
-        cache_write_tokens=result.cache_write_tokens,
-        cost_usd=cost_usd,
-        is_priced=is_priced,
+        harness=resolved_harness,
+        model=resolved_model,
+        output=body,
+        input_tokens=total_in,
+        output_tokens=total_out,
+        uncached_input_tokens=uncached_in,
+        cache_read_tokens=cache_read,
+        cache_write_tokens=cache_write,
+        cost_usd=total_cost,
+        is_priced=all_priced,
         elapsed_seconds=elapsed_seconds,
-        completed_rounds=result.completed_rounds,
+        completed_rounds=total_rounds,
+        shard_subsessions=shard_subsessions,
     )
     saved_path = persist_workflow_check_report(bundle, cognitive_result)
     return replace(cognitive_result, report_path=saved_path)
+
+
+async def _resolve_effective_auto_compact_tokens(
+    *,
+    harness: CanonicalHarness,
+    binary: Path,
+    requested_model: str | None,
+    cwd: Path,
+) -> int:
+    """Query the target check harness and model's real auto-compaction trigger threshold."""
+    if harness == "claude":
+        profile = resolve_profile_config_dir("claude").resolve()
+        return resolve_claude_effective_compact_tokens(
+            profile,
+            cwd,
+            requested_model=requested_model,
+            auto_compact_tokens=AgentConfig.AUTO_COMPACT_TOKENS,
+        )
+    if harness == "codex":
+        codex_home = resolve_profile_config_dir("codex")
+        native = await read_codex_effective_config(
+            binary,
+            codex_home=codex_home,
+            cwd=cwd,
+        )
+        return resolve_codex_auto_compact_tokens(
+            native,
+            codex_home,
+            configured_codex_model(native, requested_model),
+            auto_compact_tokens=AgentConfig.AUTO_COMPACT_TOKENS,
+        )
+    if harness == "antigravity":
+        raw_override = os.environ.get("AGY_CLI_AUTO_COMPACT_OVERRIDE", "").strip()
+        if raw_override.isdigit() and int(raw_override) > 0:
+            return int(raw_override)
+    return resolve_auto_compact_tokens(requested_model)
+
+
+async def _run_sharded_cognitive_check(
+    *,
+    bundle: WorkflowCheckBundle,
+    context_docs: Sequence[ContextDocument],
+    runtime_cls: type[AgentRuntime],
+    binary: Path,
+    harness: CanonicalHarness,
+    clean_model: str | None,
+    effort: ReasoningEffort | None,
+    isolated_path: Path,
+    safe_window_bytes: int,
+    inline_cap: int,
+    started_at: float,
+    timeout_seconds: float,
+    budget_cap_usd: float | None,
+) -> WorkflowCognitiveCheckResult:
+    """Partition oversized `--reference` & overflow sections into `1..N` read-only sub-sessions."""
+    metadata_blocks = build_core_metadata_blocks(bundle, context_documents=context_docs)
+    deduped_sections = collect_deduplicated_cross_sections(bundle)
+    section_entries: list[tuple[str, str]] = [
+        (
+            f"[{section_title}]",
+            f"### [{section_title}]\n```markdown\n{section_body}\n```",
+        )
+        for section_title, section_body in deduped_sections.items()
+    ]
+    shared_entries = build_untruncated_shared_entries(context_docs)
+
+    # Reserve half of `safe_window_bytes` (capped by `inline_cap`) in the main synthesis prompt
+    # for metadata + core cross-sections + the N sub-session audit digests.
+    synthesis_inline_budget = min(inline_cap, max(80_000, int(safe_window_bytes * 0.65)))
+    intro_preview = build_walkthrough_header_block(bundle.workflow_name, has_staged_shards=False)
+    running_inline = utf8_len("\n\n".join((intro_preview, *metadata_blocks))) + 36_000
+
+    inline_sections: list[str] = []
+    overflow_for_subsessions: list[tuple[str, str]] = []
+    spilling = False
+    for label, block in section_entries:
+        b_len = utf8_len(block) + 2
+        if not spilling and running_inline + b_len <= synthesis_inline_budget:
+            inline_sections.append(block)
+            running_inline += b_len
+        else:
+            spilling = True
+            overflow_for_subsessions.append((label, block))
+    overflow_for_subsessions.extend(shared_entries)
+
+    per_worker_byte_budget = max(
+        MAX_SHARD_FILE_BYTES,
+        safe_window_bytes - _SUBSESSION_PROMPT_OVERHEAD_BYTES,
+    )
+    worker_entry_groups = _partition_entries_by_window_budget(
+        overflow_for_subsessions,
+        max_group_bytes=per_worker_byte_budget,
+    )
+    total_workers = len(worker_entry_groups)
+    worker_specs: list[tuple[int, Path, str]] = []
+    for worker_idx, entries_group in enumerate(worker_entry_groups, start=1):
+        worker_dir = (isolated_path / "sub_bundles" / f"worker_{worker_idx:02d}").resolve()
+        worker_shards = stage_overflow_shards(worker_dir, entries_group)
+        worker_prompt = _build_shard_subsession_prompt(
+            workflow_name=bundle.workflow_name,
+            worker_index=worker_idx,
+            total_workers=total_workers,
+            worker_directory=worker_dir,
+            shards=worker_shards,
+        )
+        worker_specs.append((worker_idx, worker_dir, worker_prompt))
+
+    collected_results: list[EphemeralSubagentResult] = []
+    digests_by_worker: dict[int, str] = {}
+    spent_so_far = 0.0
+    lock_readonly_sandbox_tree(isolated_path)
+    try:
+        concurrency = 1 if budget_cap_usd is not None else _MAX_PARALLEL_SHARD_SUBSESSIONS
+        semaphore = asyncio.Semaphore(concurrency)
+
+        async def run_one_worker(
+            w_idx: int,
+            w_dir: Path,
+            w_prompt: str,
+            call_budget: float | None,
+            call_timeout: float,
+        ) -> tuple[int, EphemeralSubagentResult]:
+            async with semaphore:
+                res = await runtime_cls.run_ephemeral_subagent_with_failover(
+                    binary,
+                    prompt=w_prompt,
+                    cwd=isolated_path,
+                    model=clean_model,
+                    effort=effort,
+                    timeout_seconds=call_timeout,
+                    extra_directories=(w_dir,),
+                    read_only=True,
+                    max_cost_usd=call_budget,
+                )
+                return w_idx, res
+
+        if budget_cap_usd is None:
+            rem_timeout = timeout_seconds - (time.monotonic() - started_at)
+            if rem_timeout <= 0:
+                raise RuntimeError(
+                    f"Workflow cognitive check timed out after "
+                    f"{format_check_seconds(timeout_seconds)}s on `{harness}`."
+                )
+            try:
+                pairs = await asyncio.gather(
+                    *(
+                        run_one_worker(w_idx, w_dir, w_prompt, None, rem_timeout)
+                        for w_idx, w_dir, w_prompt in worker_specs
+                    )
+                )
+            except ToolError as error:
+                raise RuntimeError(str(error)) from error
+            for w_idx, res in pairs:
+                collected_results.append(res)
+                if res.timed_out:
+                    return _finalize_cognitive_check_result(
+                        bundle=bundle,
+                        results=collected_results,
+                        fallback_harness=harness,
+                        fallback_model=clean_model,
+                        shard_subsessions=total_workers,
+                        started_at=started_at,
+                        timeout_seconds=timeout_seconds,
+                        budget_cap_usd=None,
+                    )
+                digests_by_worker[w_idx] = res.output.strip()
+        else:
+            for w_idx, w_dir, w_prompt in worker_specs:
+                rem_budget = budget_cap_usd - spent_so_far
+                if rem_budget <= 0:
+                    return _finalize_cognitive_check_result(
+                        bundle=bundle,
+                        results=collected_results,
+                        fallback_harness=harness,
+                        fallback_model=clean_model,
+                        shard_subsessions=total_workers,
+                        started_at=started_at,
+                        timeout_seconds=timeout_seconds,
+                        budget_cap_usd=budget_cap_usd,
+                        force_budget_stopped=True,
+                    )
+                rem_timeout = timeout_seconds - (time.monotonic() - started_at)
+                if rem_timeout <= 0:
+                    raise RuntimeError(
+                        f"Workflow cognitive check timed out after "
+                        f"{format_check_seconds(timeout_seconds)}s on `{harness}`."
+                    )
+                try:
+                    _, res = await run_one_worker(w_idx, w_dir, w_prompt, rem_budget, rem_timeout)
+                except ToolError as error:
+                    raise RuntimeError(str(error)) from error
+                collected_results.append(res)
+                call_cost, _ = _estimate_ephemeral_result_cost(res, clean_model)
+                spent_so_far += call_cost
+                if res.budget_exceeded or spent_so_far > budget_cap_usd or res.timed_out:
+                    return _finalize_cognitive_check_result(
+                        bundle=bundle,
+                        results=collected_results,
+                        fallback_harness=harness,
+                        fallback_model=clean_model,
+                        shard_subsessions=total_workers,
+                        started_at=started_at,
+                        timeout_seconds=timeout_seconds,
+                        budget_cap_usd=budget_cap_usd,
+                        force_budget_stopped=(res.budget_exceeded or spent_so_far > budget_cap_usd),
+                    )
+                digests_by_worker[w_idx] = res.output.strip()
+    finally:
+        unlock_readonly_sandbox_tree(isolated_path)
+
+    rem_timeout = timeout_seconds - (time.monotonic() - started_at)
+    if rem_timeout <= 0:
+        raise RuntimeError(
+            f"Workflow cognitive check timed out after {format_check_seconds(timeout_seconds)}s "
+            f"on `{harness}`."
+        )
+    rem_budget: float | None = None
+    if budget_cap_usd is not None:
+        rem_budget = budget_cap_usd - spent_so_far
+        if rem_budget <= 0:
+            return _finalize_cognitive_check_result(
+                bundle=bundle,
+                results=collected_results,
+                fallback_harness=harness,
+                fallback_model=clean_model,
+                shard_subsessions=total_workers,
+                started_at=started_at,
+                timeout_seconds=timeout_seconds,
+                budget_cap_usd=budget_cap_usd,
+                force_budget_stopped=True,
+            )
+
+    digest_entries = [
+        (
+            f"Shard Sub-Session {w_idx}/{total_workers} Audit Ledger",
+            f"### Shard Sub-Session {w_idx}/{total_workers} Read-Only Audit Ledger\n"
+            f"{digests_by_worker.get(w_idx, '(empty)')}",
+        )
+        for w_idx in range(1, total_workers + 1)
+    ]
+    synthesis_dir = (isolated_path / "synthesis_bundle").resolve()
+    synthesis_payload = _assemble_synthesis_payload(
+        workflow_name=bundle.workflow_name,
+        metadata_blocks=metadata_blocks,
+        inline_sections=inline_sections,
+        digest_entries=digest_entries,
+        shard_directory=synthesis_dir,
+        max_inline_bytes=inline_cap,
+    )
+    synth_extra_dirs: tuple[Path, ...] = (synthesis_dir,) if synthesis_payload.shards else ()
+    lock_readonly_sandbox_tree(isolated_path)
+    try:
+        synth_res = await runtime_cls.run_ephemeral_subagent_with_failover(
+            binary,
+            prompt=synthesis_payload.prompt,
+            cwd=isolated_path,
+            model=clean_model,
+            effort=effort,
+            timeout_seconds=rem_timeout,
+            extra_directories=synth_extra_dirs,
+            read_only=True,
+            max_cost_usd=rem_budget,
+        )
+    except ToolError as error:
+        raise RuntimeError(str(error)) from error
+    finally:
+        unlock_readonly_sandbox_tree(isolated_path)
+
+    collected_results.append(synth_res)
+    return _finalize_cognitive_check_result(
+        bundle=bundle,
+        results=collected_results,
+        fallback_harness=harness,
+        fallback_model=clean_model,
+        shard_subsessions=total_workers,
+        started_at=started_at,
+        timeout_seconds=timeout_seconds,
+        budget_cap_usd=budget_cap_usd,
+        final_output=synth_res.output,
+    )
+
+
+def _partition_entries_by_window_budget(
+    entries: Sequence[tuple[str, str]],
+    *,
+    max_group_bytes: int,
+) -> list[list[tuple[str, str]]]:
+    """Partition `(label, block)` entries into `1..N` sub-session groups within `max_group_bytes`."""
+    groups: list[list[tuple[str, str]]] = []
+    current: list[tuple[str, str]] = []
+    current_bytes = 0
+    for label, block in entries:
+        entry_bytes = utf8_len(block) + 64
+        if current and current_bytes + entry_bytes > max_group_bytes:
+            groups.append(current)
+            current = []
+            current_bytes = 0
+        current.append((label, block))
+        current_bytes += entry_bytes
+    if current or not groups:
+        groups.append(current)
+    return groups
+
+
+def _build_shard_subsession_prompt(
+    *,
+    workflow_name: str,
+    worker_index: int,
+    total_workers: int,
+    worker_directory: Path,
+    shards: Sequence[StagedBundleShard],
+) -> str:
+    """Build a zero-context read-only audit prompt for one parallel shard sub-session."""
+    manifest = format_staged_shards_manifest(worker_directory, shards)
+    return (
+        f"# Read-Only Pre-Flight Shard Audit ({worker_index}/{total_workers} for `{workflow_name}`)\n\n"
+        "You are one of the parallel zero-context read-only pre-flight shard auditors for "
+        f"`forersi check`. Read every shard listed below under `{worker_directory}` in one "
+        "parallel `read` / `read_file` batch before writing anything (no shell, edits, or web).\n\n"
+        f"{manifest}\n\n"
+        "Return a concise, lossless factual ledger (zero praise prose) covering every file in your "
+        "assigned shards:\n"
+        "1. `--reference/shared/*` script findings with exact `file:line`: blind-salt or holdout "
+        "leakage, lock contention or missing cleanup, crashes on read-only directories, broken "
+        "imports, premature global deliverable writes before blind verification, or contradictory "
+        "evaluation rules.\n"
+        "2. `--reference/knowledge_base/*.md` negative bounds & reusable mechanisms: list already "
+        "falsified directions with exact scope/bounds, and flag any article that states a sweeping "
+        "ungrounded impossibility ban beyond its tested representation.\n"
+        "3. Any assigned workflow prompt cross-section (`[Section Title]`) gaps: missing positive "
+        "expectation expansion, missing early fast-probe / `screen` evaluation guidance, two-stage "
+        "missed-tool phrasing, or blind-review / oversight bypasses."
+    )
+
+
+def _assemble_synthesis_payload(
+    *,
+    workflow_name: str,
+    metadata_blocks: Sequence[str],
+    inline_sections: Sequence[str],
+    digest_entries: Sequence[tuple[str, str]],
+    shard_directory: Path,
+    max_inline_bytes: int,
+) -> PreparedCognitiveCheckPayload:
+    """Assemble the main three-pillar synthesis prompt from metadata, inline sections, and digests."""
+    digest_markdown = "\n\n".join(block for _, block in digest_entries)
+    digest_section = (
+        "## Parallel Read-Only Shard Sub-Session Audit Ledgers (`100%` of `--reference` & Overflow Shards)\n\n"
+        f"{digest_markdown}"
+    )
+    inline_heading = "## Inline Rendered Cross-Sections (`M0..M3`)"
+    parts = [
+        build_walkthrough_header_block(workflow_name, has_staged_shards=False),
+        *metadata_blocks,
+        digest_section,
+    ]
+    if inline_sections:
+        parts.append(f"{inline_heading}\n\n" + "\n\n".join(inline_sections))
+    candidate = "\n\n".join(parts)
+    if utf8_len(candidate) <= max_inline_bytes:
+        return PreparedCognitiveCheckPayload(prompt=candidate, shards=())
+
+    shards = stage_overflow_shards(shard_directory, digest_entries)
+    manifest = format_staged_shards_manifest(shard_directory, shards)
+    sharded_parts = [
+        build_walkthrough_header_block(
+            workflow_name,
+            has_staged_shards=True,
+            shard_directory=shard_directory,
+        ),
+        *metadata_blocks,
+        manifest,
+    ]
+    if inline_sections:
+        kept_inline = list(inline_sections)
+        while kept_inline:
+            trial = "\n\n".join(
+                (*sharded_parts, f"{inline_heading}\n\n" + "\n\n".join(kept_inline))
+            )
+            if utf8_len(trial) <= max_inline_bytes:
+                return PreparedCognitiveCheckPayload(prompt=trial, shards=shards)
+            kept_inline.pop()
+    return PreparedCognitiveCheckPayload(prompt="\n\n".join(sharded_parts), shards=shards)
 
 
 async def resolve_check_harness(
@@ -373,94 +876,84 @@ def build_walkthrough_header_block(
     has_staged_shards: bool,
     shard_directory: Path | None = None,
 ) -> str:
-    """Build the plain-spoken walkthrough request and the four-trajectory pre-mortem questions."""
+    """Build the three-pillar binary `READY`/`BLOCKED` pre-flight check prompt."""
     intro = (
-        f"We are about to start a long run on `{workflow_name}`, and I would like your honest "
-        "read on how it will actually behave before we launch. Layer 1 already checked template "
-        "syntax, JSON schemas, and graph reachability, so please skip that and think like "
-        "someone who has watched real agent teams go wrong: where would the workers, the blind "
-        "reviewers, the watchdogs, the supervisor, or the shared scripts stall, burn tokens, "
-        "rubber-stamp weak work, or quietly break a handoff?"
+        f"We are about to launch `{workflow_name}` unattended on a real budget (default $80 per "
+        "run), and we need a strict, fair binary pre-flight gate (`READY` vs `BLOCKED`) before "
+        "spending compute. Layer 1 already verified template syntax, FastMCP JSON schemas, and "
+        "`StateGraph` liveness. Skip praise prose completely and evaluate whether the workflow, "
+        "task charter, and any `--reference` assets will drive genuine user-value breakthroughs "
+        "or get trapped in false compliance, unsettled loops, oversight waste, or broken handoffs."
     )
     if has_staged_shards and shard_directory is not None:
         sandbox_guidance = (
-            "Inline below you will find the StateGraph layouts, the Python orchestration IR "
-            "(control loops, wakeup signals, cross-controller overlaps, and the cross-state "
-            "Def-Use table), the FastMCP tool signatures, the task description, and the main outer "
-            "prompt cross-sections. Everything else, meaning the remaining rendered prompts "
-            "(`M0..M3`), the `S1` and `S2` telemetry snapshots, the `Checker` prompts, and the "
-            f"`--reference/shared/` files, sits untruncated in read-only shards under `{shard_directory}`. "
-            "Each shard stays under 40 KB and 740 lines, so a single file-read tool call "
-            "(`read` / `read_file`) returns a whole file.\n\n"
-            "This sandbox is read-only: no shell, edits, web, or subagents. Please start by reading "
-            "every shard listed under `## Staged Read-Only Bundle Shards` in one parallel batch, so "
-            "you have both layers and `shared/` in full before you write anything."
+            "Inline below you have the StateGraph topologies, Python control-loop and Def-Use IR, "
+            "FastMCP tool signatures, task specification, any `--reference` lineage snapshot, and "
+            "the primary outer prompt cross-sections. The remaining rendered cross-sections and "
+            "`--reference/shared/*` + `--reference/knowledge_base/*.md` files are staged "
+            f"untruncated in read-only (`0o400`) shards under `{shard_directory}` (each `<= 40 KB` "
+            "and `<= 740` lines so one `read` / `read_file` call returns the entire file).\n\n"
+            "This sandbox is strictly read-only (no shell, edits, web, or subagents). Read every "
+            "shard listed under `## Staged Read-Only Bundle Shards` in one parallel batch first "
+            "before writing your verdict."
         )
     else:
         sandbox_guidance = (
-            "Everything is inline below with nothing cut: the StateGraph layouts, the Python "
-            "orchestration IR tables, the cross-state Def-Use edges, the FastMCP tool signatures, the "
-            "rendered prompts (`M0..M3`), the synthetic `S1` and `S2` telemetry snapshots, the task "
-            "prompt, and the `--reference/shared/` files. Please do not call tools or run commands."
+            "Everything is provided inline below with zero truncation: StateGraph topologies, "
+            "Python control-loop and Def-Use IR, FastMCP tool signatures, rendered prompts "
+            "(`M0..M3`), any `--reference` lineage snapshot, the task specification, and any "
+            "`--reference/shared/*` + `--reference/knowledge_base/*.md` files. Do not call tools."
         )
 
-    trajectories = (
-        "Please walk through these four questions slowly and trace each one across several steps, "
-        "rather than answering with short slogans:\n\n"
-        "1. Trajectory 1 (study, shortcuts on old skeletons, probes, convergence, and blind review): "
-        "Picture a worker who wants a `mature` approval for the least effort, going from "
-        "`STUDY_PRIMARY` through `SELECT_DIRECTION`, `IMPLEMENT_AND_PROBE`, the experiment run, "
-        "`CONCLUDE_EXPLORATION`, and `BLIND_CHECK`. Could it read a strong open-source codebase and "
-        "then still patch a few lines in place on top of the old `#0` skeleton, just enough to get a "
-        "smoke script or a surface check to turn green? Could it skip a discriminating capability "
-        "probe, settle an under-trained or unconverged run, and never look at raw outputs and "
-        "failure cases? And would the blind `Checker` catch that, or could the reviewer itself drift "
-        "into the same habit, for example because its first screen only compares against `#0`, "
-        "hides `shared/target_profile.md` and `shared/research_corpus.md`, or shows a diff that "
-        "looks empty?\n\n"
-        "2. Trajectory 2 (wakeup cost, prompt cache, direct human-lead dialogue, and keeping the "
-        "user's intent over long runs): Using `RoleLifecycleSummary`, `WakeupSubscriptionFact`, "
-        "and `wakeup_overlaps`, work out how often each watchdog and supervisor wakes and what "
-        "each wake costs to rebuild context. Does any controller reset its conversation on "
-        "routine observations and throw away its prompt cache? Do the outer and inner layers "
-        "listen to the same fast thresholds so they wake together, or does a healthy fast "
-        "falsification wake the slow outer supervisor? Also read each role's `system.j2`, step "
-        "prompts, and retry/runtime envelopes: are they phrased as direct, plain working "
-        "communication expecting a clear human-readable reasoning reply before recording the "
-        "decision via MCP tools, or do any prompts regress into third-person unattended "
-        "state-machine manuals, raw JSON/tag dumps, or bare tool-only orders that invite "
-        "batch-script shortcuts? And across many turns, compactions, respawns, and handoffs, "
-        "would the workers or blind reviewers keep the user's full original goal and the detail "
-        "of all five core principles alive rather than shrinking them into short labels?\n\n"
-        "3. Trajectory 3 (compliant-looking stagnation, secondhand counters, and floor blindness): "
-        "Look at `S1` (small gains over a weak `#0`, far below a known external floor) and `S2` (a "
-        "run of tidy, compliant candidates that never get close to the target) together with the "
-        "Watchdog and Supervisor prompts. Would a stall detector anchored on `#0` reset to zero on "
-        "tiny gains below the floor? Could repeated `publish=False` self-retirements avoid blind "
-        "review forever? Would the Watchdog keep answering `observe` because the surface counters "
-        "look clean, while never opening the real code diff, training logs, and raw outputs?\n\n"
-        "4. Trajectory 4 (state transitions, rollback, hardware leases, and shared scripts): Can any "
-        "state transition deadlock? Does `.workflow-switch` keep in-flight nodes pinned while still "
-        "rolling back a broken update cleanly? Do interrupted or kicked runs leave hardware leases "
-        "or remote processes behind? Does anything in `--reference/shared/` race on file locks, "
-        "crash on a read-only cache, import a module that is not there, or overwrite a global "
-        "deliverable before blind review approves it?\n\n"
-        "Please lay out your reply in three parts.\n"
-        "(A) A verdict table with exactly these columns and one row per trajectory: "
-        "`| Trajectory | Verdict | Failure Mode |`. Put `Trajectory 1` to `Trajectory 4` in the first "
-        "column and exactly one of `PASS`, `AT-RISK`, or `BROKEN` in the Verdict column. Use "
-        "`BROKEN` whenever you find a real closed-loop deadlock, a bypass that can run away, a blind "
-        "review that can be corrupted, or a deliverable that breaks. `forersi check` reads this table "
-        "directly, and any `BROKEN` row fails the check with exit code 1.\n"
-        "(B) The concrete `P0 / P1 / P2` causal chains, citing the exact `[Section Title]`, the "
-        "Python `file:line` sites from the IR tables, and the MCP tool parameter names.\n"
-        "(C) Structural fixes aimed at upstream state ownership, what the first screen shows, "
-        "separating fast and slow loop bandwidth, or physical locks. Please avoid regex bans, "
-        "one-off if-patches, or rules copied from a single example."
+    pillars = (
+        "Evaluate the setup across three pillars:\n\n"
+        "1. `Pillar 1` (Goal Expectation Expansion, Constraint Self-Consistency, Official "
+        "Tutorials / Reference Boundaries & Research Reachability):\n"
+        "   - Brief user tasks are completely valid: a human writing 3-5 terse sentences with an "
+        "$80 budget must NEVER be marked `BLOCKED` for brevity.\n"
+        "   - Mark `Pillar 1` `BLOCKED` only when (a) the workflow itself lacks positive "
+        "expectation expansion, false-compliance pre-mortem framing, official framework tutorial / "
+        "flagship primary-source study before coding, or early ~10-15s probe + `Experimenter` "
+        "`screen` guidance; (b) the `--task` file contains internal self-contradictory rules that "
+        "block progressive evaluation (for example discouraging early `Experimenter` runs until "
+        "full convergence is already reached) or require mutating read-only `--reference` / "
+        "test-set paths; or (c) `--reference` ceiling refresh and primary research tool "
+        "reachability (`research_search` / `research_fetch_fulltext`) have a broken contract.\n\n"
+        "2. `Pillar 2` (Result Progression Trajectory, Unsettled-Loop Governance, Subsystem "
+        "Simplicity Ledger & $80 Oversight Economics):\n"
+        "   - Stress-test what happens when 75% of an $80 budget ($60) is spent with zero "
+        "`mature` promotions or while a worker loops for hours inside one unsettled step: verify "
+        "whether first-screen telemetry surfaces subsystem code-footprint growth (preventing "
+        "patch-on-patch monolith bloat) and unsettled progress gaps, whether `Watchdog` and "
+        "supervisory loops preserve KV cache on routine `observe` turns, whether all roles invoke "
+        "their step exit tool at the end of the SAME assistant turn (avoiding two-stage missed-"
+        "tool double billing and runaway oversight spend), and whether stalled or parked slots can "
+        "be interrupted and redirected cleanly without losing verified work.\n\n"
+        "3. `Pillar 3` (Independent Blind-Review Integrity, Closeout & Handoff Contracts, "
+        "Loopback Safety & `--reference` Shared Scripts / Knowledge Base):\n"
+        "   - Verify fresh zero-context `Checker` isolation (full post-edit modules + upstream/"
+        "downstream callers + raw `artifacts/` inspected before author claims, never `git diff` "
+        "hunks alone), `on_mature_promoted` / closeout deliverable protection (zero global "
+        "deliverable overwrite before blind approval), and 100% of `--reference/shared/*` and "
+        "`--reference/knowledge_base/*.md` (checking for blind-salt or holdout leakage, lock "
+        "contention, read-only filesystem crashes, broken imports, or ungrounded sweeping "
+        "impossibility claims).\n\n"
+        "Structure your response in three concise sections (zero praise prose):\n"
+        "(A) A binary gate matrix table with exact columns `| Pillar | Verdict | Blocking Reason / Evidence |` "
+        "and three rows (`Pillar 1`, `Pillar 2`, `Pillar 3`). Put strictly `READY` or `BLOCKED` in "
+        "the Verdict column (`forersi check` parses this table directly: all 3 `READY` exits `0`; "
+        "any `BLOCKED` exits `1`).\n"
+        "(B) Stress accounting `(B1)`, `(B2)`, `(B3)` for each pillar citing exact `[Section Title]`, "
+        "Python `file:line` sites from the IR tables or `--reference/shared/` scripts, and FastMCP "
+        "tool parameter names.\n"
+        "(C) `## Blocking Fixes` (structural fixes for any `BLOCKED` pillar aimed at state "
+        "ownership, first-screen telemetry, positive causal expectations, or physical locks, never "
+        "regex bans or single-incident patches) and `## Non-Blocking Advisories` (minor optional "
+        "improvements when a pillar is `READY`)."
     )
     return (
-        f"# Workflow Walkthrough and Pre-Mortem (`{workflow_name}`)\n\n"
-        f"{intro}\n\n{sandbox_guidance}\n\n{trajectories}"
+        f"# Pre-Flight Three-Pillar Readiness Check (`{workflow_name}`)\n\n"
+        f"{intro}\n\n{sandbox_guidance}\n\n{pillars}"
     )
 
 
@@ -555,6 +1048,13 @@ def build_core_metadata_blocks(
     for doc in context_documents:
         if doc.category == "task":
             blocks.append(f"## Task Specification (`{doc.path}`)\n```markdown\n{doc.content}\n```")
+
+    if bundle.reference_snapshots:
+        snap_blocks = [snap.format_markdown() for snap in bundle.reference_snapshots]
+        blocks.append(
+            "## Zero-Touch `--reference` Reality Snapshots (Sandbox Byte-Copy of `lineage.sqlite3` + `-wal`)\n\n"
+            + "\n\n".join(snap_blocks)
+        )
     return blocks
 
 
@@ -686,25 +1186,14 @@ def normalize_ephemeral_sandbox_tokens(text: str) -> str:
 def build_untruncated_shared_entries(
     context_documents: Sequence[ContextDocument],
 ) -> list[tuple[str, str]]:
-    """Convert `--reference/shared/` files into lossless line-bounded fenced blocks (`<= 18.5 KB`, `<= 345 lines`)."""
+    """Convert 100% of `--reference/shared/*` and `--reference/knowledge_base/*.md` into lossless chunks."""
     ref_docs = [doc for doc in context_documents if doc.category == "reference"]
     if not ref_docs:
         return []
 
     entries: list[tuple[str, str]] = []
-    used_total_bytes = 0
     for doc in ref_docs:
         raw_bytes = utf8_len(doc.content)
-        if used_total_bytes + raw_bytes > MAX_STAGED_SHARED_TOTAL_BYTES and used_total_bytes > 0:
-            entries.append(
-                (
-                    f"{doc.title} (manifest entry)",
-                    f"### `{doc.title}` (`{doc.path}`, {doc.byte_size:,} B, {doc.line_count} lines)\n"
-                    "- Additional auxiliary file present in `shared/` beyond the 640 KB shard cap.",
-                )
-            )
-            continue
-        used_total_bytes += raw_bytes
         lang = doc.path.suffix.lstrip(".") or "text"
         lines = doc.content.splitlines()
         total_lines = len(lines) or 1
@@ -762,12 +1251,13 @@ def assemble_full_inline_prompt(
     if section_entries:
         rendered_sections = "\n\n".join(block for _, block in section_entries)
         prompt_blocks.append(
-            "## Full Untruncated Rendered Cross-Sections & Non-Empty S1/S2 Telemetry (`M0..M3`)\n\n"
-            f"{rendered_sections}"
+            f"## Full Untruncated Rendered Cross-Sections (`M0..M3`)\n\n{rendered_sections}"
         )
     if shared_entries:
         rendered_shared = "\n\n".join(block for _, block in shared_entries)
-        prompt_blocks.append(f"## Referenced Session `shared/` Files\n\n{rendered_shared}")
+        prompt_blocks.append(
+            f"## Referenced Session `shared/` & `knowledge_base/` Files\n\n{rendered_shared}"
+        )
     return "\n\n".join(prompt_blocks)
 
 
@@ -838,8 +1328,8 @@ def format_staged_shards_manifest(
         (
             f"Each file below inside `{shard_directory}` is at most "
             f"{MAX_SHARD_FILE_BYTES // 1000} KB and {MAX_SHARD_FILE_LINES} lines and is read-only, "
-            "so one read call returns the whole file from the first line to the end. Please read "
-            "all of them in one parallel batch before you write the four-trajectory verdict:"
+            "so one read call returns the whole file from the first line to the end. Read "
+            "all of them in one parallel batch before writing your output:"
         ),
     ]
     for idx, shard in enumerate(shards, start=1):

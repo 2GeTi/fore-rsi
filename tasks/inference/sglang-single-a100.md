@@ -11,7 +11,7 @@ Optimize BF16 streaming inference for `Qwen/Qwen3.5-35B-A3B` on a single NVIDIA 
 - Objectives: increase output throughput (`output_token_throughput`, tokens/s) and P95 interactivity (tok/s derived from `full_response_inter_token_latency`), and reduce mean and P95 TTFT (ms) and ITL (ms/token), reported separately at concurrency 1 and 16.
 - Hardware budget: 1 NVIDIA A100 80GB GPU per service instance; up to 4 idle A100 80GB GPUs acquired dynamically across the shared cluster without pinning fixed GPU IDs or disturbing external jobs.
 - Scope: execution graphs, scheduling, hierarchical or recurrent state management, CUDA/Triton/CUTLASS kernels, speculative execution, and launch flags within single-GPU 80GB capacity.
-- Time budget: 8 hours.
+- Time and cost budget: 8 hours, $80 estimated API spend.
 
 ## Agent team
 

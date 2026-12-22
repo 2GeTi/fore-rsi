@@ -29,6 +29,7 @@ from .cross_sections import (
     CompanionSidecarSpec,
     collect_check_context_documents,
     render_neutral_cross_sections,
+    snapshot_reference_reality_in_sandbox,
 )
 from .graph_contracts import (
     match_role_for_graph,
@@ -101,8 +102,9 @@ def verify_workflow_contracts(
           --> when outer meta-workflow supervises an inner workflow, instantiate coupled inner
               workflow + inner `sidecar-checker` & `sidecar-watchdog` in the same temp sandbox
           --> extract & lint live FastMCP schemas --> verify `StateGraph` reachability & liveness
-          --> parse `.j2` AST chains --> render `M0..M3` + non-empty `S1/S2` telemetry cross-sections
-          --> extract zero-magic Python control-loop & cross-state Def-Use IR (`orchestration_ir`)
+          --> parse `.j2` AST chains --> byte-copy `--reference` `lineage.sqlite3` (`+ -wal`)
+              into sandbox `ref_snapshots/` (zero touch on `--reference`) & AST-check `shared/*.py`
+          --> render `M0..M3` cross-sections + extract Python control-loop & Def-Use IR
     """
     canonical_spec = loader.canonicalize_workflow_spec(str(workflow_spec).strip())
     prior_no_bytecode = sys.dont_write_bytecode
@@ -119,7 +121,6 @@ def verify_workflow_contracts(
                 task_file=task_file,
                 reference_directories=reference_directories,
                 inner_workflow_spec=inner_workflow_spec,
-                telemetry_probe_root=sandbox_path / "_telemetry_probes",
                 allow_inner_coupling=True,
             ).bundle
     finally:
@@ -134,7 +135,6 @@ def verify_all_builtin_workflows() -> dict[str, WorkflowCheckBundle]:
     try:
         with tempfile.TemporaryDirectory(prefix="frsi-builtin-check-") as sandbox:
             sandbox_root = Path(sandbox).resolve()
-            shared_probe_root = sandbox_root / "_telemetry_probes"
             for workflow_name in sorted(loader.discover_builtin_workflows()):
                 workflow_sandbox = sandbox_root / workflow_name
                 workflow_sandbox.mkdir(parents=True, exist_ok=True)
@@ -144,7 +144,6 @@ def verify_all_builtin_workflows() -> dict[str, WorkflowCheckBundle]:
                     workflow_name,
                     workflow_name,
                     workflow_sandbox,
-                    telemetry_probe_root=shared_probe_root,
                     allow_inner_coupling=True,
                 ).bundle
     finally:
@@ -161,7 +160,6 @@ def verify_loaded_workflow(
     reference_directories: Sequence[Path] = (),
     *,
     inner_workflow_spec: str | Path | None = None,
-    telemetry_probe_root: Path | None = None,
     allow_inner_coupling: bool = True,
     layer_prefix: str = "primary",
 ) -> LoadedWorkflowVerification:
@@ -170,23 +168,20 @@ def verify_loaded_workflow(
     cache_dir = sandbox_root / "cache"
     outputs_dir.mkdir(parents=True, exist_ok=True)
     cache_dir.mkdir(parents=True, exist_ok=True)
-    effective_probe_root = (
-        telemetry_probe_root.resolve()
-        if telemetry_probe_root is not None
-        else (sandbox_root / "_telemetry_probes").resolve()
-    )
 
     # Stage: synthesize sandbox-local stub reference sessions so `WorkflowRunner` never opens or
     # mutates SQLite / `.host-location.json` files inside the caller's real `--reference` folders,
     # while preserving each reference's recorded workflow spec for coupled outer/inner resolution.
     reference_names: list[str] = []
     reference_workflow_specs: list[str] = []
+    recorded_specs_by_ref: dict[Path, str | None] = {}
     resolved_reference_sessions: list[ReferenceSession] = []
     for idx, ref_dir in enumerate(reference_directories, start=1):
         resolved_ref = ref_dir.expanduser().resolve()
         if not resolved_ref.is_dir():
             continue
         recorded_spec = read_recorded_session_workflow_spec(resolved_ref)
+        recorded_specs_by_ref[resolved_ref] = recorded_spec
         if recorded_spec:
             reference_workflow_specs.append(recorded_spec)
         stub_name = f"ref-{idx}"
@@ -275,17 +270,28 @@ def verify_loaded_workflow(
     )
     prompts_dirs = tuple(Path(p).resolve() for p in raw_prompt_dirs)
 
-    state_graphs = discover_workflow_state_graphs(
+    uses_resident_coord = bool(
+        getattr(workflow_cls, "uses_resident_coordinator", False)
+        and getattr(workflow_obj, "attached_parent", None) is None
+    )
+    raw_state_graphs = discover_workflow_state_graphs(
         workflow_cls,
         package_dir,
         workflow_obj=workflow_obj,
     )
+    filtered_graphs = []
     graph_summaries: list[StateGraphSummary] = []
-    for graph in state_graphs:
+    for graph in raw_state_graphs:
         matched_role, matched_tools = match_role_for_graph(graph, role_schemas)
+        if (
+            matched_role == "Coordinator" or graph.name.lower().startswith("coordinator/")
+        ) and not uses_resident_coord:
+            continue
+        filtered_graphs.append(graph)
         if matched_tools is not None:
             violations.extend(verify_state_graph(graph, matched_tools))
         graph_summaries.append(summarize_state_graph(graph, matched_role, workflow_name))
+    state_graphs = tuple(filtered_graphs)
 
     lower_role_schemas = {role.lower(): schemas for role, schemas in role_schemas.items()}
     templates_checked, branches_checked, ast_violations, ast_advisories = (
@@ -339,7 +345,6 @@ def verify_loaded_workflow(
                 task_file=task_file,
                 reference_directories=reference_directories,
                 has_explicit_references=bool(reference_names),
-                telemetry_probe_root=effective_probe_root,
                 fallback_on_reference_error=(inner_workflow_spec is None),
             )
             advisories.extend(coupled_warnings)
@@ -387,6 +392,19 @@ def verify_loaded_workflow(
         else tuple(own_units)
     )
 
+    reference_snapshots = ()
+    sandbox_ref_copies: tuple[tuple[str, Path], ...] = ()
+    if layer_prefix != "inner" and reference_directories:
+        reference_snapshots, sandbox_ref_copies, ref_v, ref_a = (
+            snapshot_reference_reality_in_sandbox(
+                reference_directories,
+                sandbox_root / "ref_snapshots",
+                recorded_specs=recorded_specs_by_ref,
+            )
+        )
+        violations.extend(ref_v)
+        advisories.extend(ref_a)
+
     cross_sections, render_v, render_a = render_neutral_cross_sections(
         workflow_obj=workflow_obj,
         workflow_name=workflow_name,
@@ -398,7 +416,7 @@ def verify_loaded_workflow(
         companion_specs=companion_specs,
         has_explicit_references=bool(reference_names),
         drift_auditor=audit_rendered_prompt_tool_drift,
-        telemetry_probe_root=effective_probe_root,
+        sandbox_reference_copies=sandbox_ref_copies,
     )
     violations.extend(render_v)
     advisories.extend(render_a)
@@ -445,6 +463,7 @@ def verify_loaded_workflow(
         companion_workflows=tuple(companion_workflows),
         state_graphs=tuple(graph_summaries),
         context_documents=context_documents,
+        reference_snapshots=reference_snapshots,
         coupled_inner_bundle=(
             coupled_verification.bundle if coupled_verification is not None else None
         ),
@@ -577,7 +596,6 @@ def instantiate_coupled_inner_verification(
     task_file: Path | None,
     reference_directories: Sequence[Path],
     has_explicit_references: bool,
-    telemetry_probe_root: Path,
     fallback_on_reference_error: bool = False,
 ) -> tuple[LoadedWorkflowVerification | None, list[str]]:
     """Instantiate and verify `inner_spec` + its companion sidecars inside `<sandbox>/coupled_inner/`."""
@@ -602,7 +620,6 @@ def instantiate_coupled_inner_verification(
                 coupled_sandbox,
                 task_file=task_file,
                 reference_directories=reference_directories,
-                telemetry_probe_root=telemetry_probe_root,
                 allow_inner_coupling=False,
                 layer_prefix="inner",
             )

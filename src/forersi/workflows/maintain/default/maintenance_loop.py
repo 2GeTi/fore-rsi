@@ -341,9 +341,8 @@ async def run_maintainer_graph_cycle(
                     completed=workflow.checkpoint.completed_slice_ids,
                 ),
                 retry_prompt=(
-                    "Please give a brief clear summary reply if needed, then submit your "
-                    "blank-slate causal audit, primary references, route tradeoffs, and frozen "
-                    f"slices via `{ScopeAndDesignPlan.tool_name}`."
+                    "Your visible design analysis is already in context: call "
+                    f"`{ScopeAndDesignPlan.tool_name}` directly now without repeating your prose."
                 ),
             )
             maintainer.current_plan = plan
@@ -444,9 +443,9 @@ async def run_maintainer_graph_cycle(
                             )
                         ),
                         retry_prompt=(
-                            "Please give a brief clear summary reply if needed, finish your slice "
-                            "verification, and submit via "
-                            f"`{SliceExecutionReport.tool_name}`."
+                            "Your visible slice analysis is already in context: finish any pending "
+                            f"check and call `{SliceExecutionReport.tool_name}` directly now "
+                            "without repeating your prose."
                         ),
                     )
                     maintainer.current_execution = execution
@@ -575,8 +574,9 @@ async def run_maintainer_graph_cycle(
                     touched=final_touched,
                 ),
                 retry_prompt=(
-                    "Please give a brief clear summary reply if needed and finalize this cycle "
-                    f"via `{MaintenanceTurnDecision.tool_name}`."
+                    "Your visible settlement analysis is already in context: call "
+                    f"`{MaintenanceTurnDecision.tool_name}` directly now without repeating your "
+                    "prose."
                 ),
             )
             workflow.checkpoint.pending_cycle_state.clear()
@@ -953,9 +953,9 @@ async def run_blind_check_passes(
                 base_directory=audit_base,
             ),
             retry_prompt=(
-                "Without repeating module reads or checks you already finished, please address "
-                "any missing inspection or validation item above, summarize your Pass-1 findings "
-                f"briefly if you have not already, and submit them via `{BlindTechnicalReview.tool_name}`."
+                "Your visible Pass-1 analysis is already in context: address any validation item "
+                f"above and call `{BlindTechnicalReview.tool_name}` directly now without "
+                "repeating prior reads or prose."
             ),
         )
         pass2_ctx: dict[str, object] = {
@@ -977,9 +977,9 @@ async def run_blind_check_passes(
                 is_zero_code_closure=zero_code,
             ),
             retry_prompt=(
-                "Without repeating file reads or local checks you already ran, please address "
-                "any remaining Pass-2 validation item above, summarize your verdict briefly if "
-                f"you have not already, and submit it via `{MaintenanceCheckDecision.tool_name}`."
+                "Your visible Pass-2 analysis is already in context: address any validation item "
+                f"above and call `{MaintenanceCheckDecision.tool_name}` directly now without "
+                "repeating prior checks or prose."
             ),
         )
     finally:

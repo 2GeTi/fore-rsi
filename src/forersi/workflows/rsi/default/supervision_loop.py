@@ -399,8 +399,9 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
                     ),
                     RSI_STATE_GRAPH.get(RsiStep.BOOTSTRAP_BASELINE).expected_tool_calls(),
                     retry_prompt=(
-                        "Please register `#0` via `create_workflow_candidate` if not yet created, "
-                        "give a brief clear reply, and complete this step via `submit_supervision_turn`."
+                        "Your visible analysis is already in context: register `#0` via "
+                        "`create_workflow_candidate` if not yet created and call "
+                        "`submit_supervision_turn` directly now without repeating your prose."
                     ),
                 )
                 decision = supervisor.pending_turn_decision
@@ -429,8 +430,9 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
                     ),
                     RSI_STATE_GRAPH.get(RsiStep.DIAGNOSE_INNER).expected_tool_calls(),
                     retry_prompt=(
-                        "Please write a brief clear reply with your diagnosis if you have not "
-                        "already, then call `submit_evidence_and_dynamics_review`."
+                        "Your visible diagnosis is already in context: call "
+                        "`submit_evidence_and_dynamics_review` directly now without repeating "
+                        "your prose."
                     ),
                 )
                 review = supervisor.current_review
@@ -515,8 +517,8 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
                         tools=frozenset({"submit_supervision_turn"}),
                     ),
                     retry_prompt=(
-                        "Please give a brief clear summary reply if needed and complete this step "
-                        "via `submit_supervision_turn`."
+                        "Your visible analysis is already in context: call "
+                        "`submit_supervision_turn` directly now without repeating your prose."
                     ),
                 )
                 decision = supervisor.pending_turn_decision
@@ -805,9 +807,9 @@ async def run_blind_rsi_checker(
             p1_body,
             checker.pass1_tools,
             retry_prompt=(
-                "Without repeating file reads or checks you already ran, please summarize your "
-                "Pass-1 findings briefly if you have not already and submit them via "
-                "`submit_workflow_code_and_craft_audit`."
+                "Your visible Pass-1 analysis is already in context: call "
+                "`submit_workflow_code_and_craft_audit` directly now without repeating prior "
+                "checks or prose."
             ),
         )
 
@@ -836,9 +838,8 @@ async def run_blind_rsi_checker(
             p2_body,
             checker.pass2_tools,
             retry_prompt=(
-                "Without repeating file reads or checks you already ran, please summarize your "
-                "Pass-2 findings briefly if you have not already and submit your verdict via "
-                "`submit_workflow_check`."
+                "Your visible Pass-2 analysis is already in context: call "
+                "`submit_workflow_check` directly now without repeating prior checks or prose."
             ),
         )
         if checker.pending_pass2 is None:

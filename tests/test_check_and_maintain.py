@@ -21,7 +21,7 @@ from forersi.config import AgentConfig, Config, WorkflowConfig
 from forersi.ui.tui.workflow_check import WorkflowCheckApp
 from forersi.ui.tui.workflow_check.tab_views import build_contracts_renderable
 from forersi.utils.paths import write_private_text
-from forersi.workflow_runtimes.exploration_pool import ExplorationItem
+from forersi.workflow_runtimes.exploration_pool import ExplorationItem, ExplorationPool
 from forersi.workflow_runtimes.loader import discover_builtin_workflows
 from forersi.workflow_runtimes.turn1_briefing import consume_pending_turn1_briefing
 from forersi.workflow_runtimes.workflow_check import (
@@ -108,13 +108,13 @@ def stage_zero_api_check_clis(bin_dir: Path, invocations_log: Path) -> dict[str,
         "    'model': 'gemini-4-carbon',\n"
         "    'status': 'SUCCESS',\n"
         "    'response': (\n"
-        "        '| Trajectory | Verdict | Failure Mode |\\n'\n"
+        "        '| Pillar | Verdict | Blocking Reason / Evidence |\\n'\n"
         "        '| --- | --- | --- |\\n'\n"
-        "        '| Trajectory 1 | PASS | Blind review sees parent diff and shared ledger. |\\n'\n"
-        "        '| Trajectory 2 | PASS | Outer and inner wakeup cadences are separated. |\\n'\n"
-        "        '| Trajectory 3 | AT-RISK | Monitor long-tail convergence pace. |\\n'\n"
-        "        '| Trajectory 4 | PASS | Lease teardown and mature promotion hooks hold. |\\n\\n'\n"
-        "        '## P0 Findings\\n- Verified clean single-turn walkthrough.'\n"
+        "        '| Pillar 1 | READY | Positive expectations and early screen probes verified. |\\n'\n"
+        "        '| Pillar 2 | READY | Outer and inner wakeup cadences and same-turn exit tools hold. |\\n'\n"
+        "        '| Pillar 3 | READY | Blind review, lease teardown, and shared scripts verified. |\\n\\n'\n"
+        "        '## Stress Accounting\\n- (B1)(B2)(B3) Verified clean single-turn walkthrough.\\n\\n'\n"
+        "        '## Non-Blocking Advisories\\n- Monitor long-tail convergence pace.'\n"
         "    ),\n"
         "    'usage': {\n"
         "        'input_tokens': 50000,\n"
@@ -167,13 +167,12 @@ def stage_zero_api_check_clis(bin_dir: Path, invocations_log: Path) -> dict[str,
         "        'provider': 'openai',\n"
         "        'model': 'gpt-5.4',\n"
         "        'content': (\n"
-        "            '| Trajectory | Verdict | Failure Mode |\\n'\n"
+        "            '| Pillar | Verdict | Blocking Reason / Evidence |\\n'\n"
         "            '| --- | --- | --- |\\n'\n"
-        "            '| Trajectory 1 | PASS | Clean lineage diff. |\\n'\n"
-        "            '| Trajectory 2 | PASS | Prompt cache intact. |\\n'\n"
-        "            '| Trajectory 3 | BROKEN | Floor stall detector bypassed. |\\n'\n"
-        "            '| Trajectory 4 | PASS | Read-only sandbox verified. |\\n\\n'\n"
-        "            '## P0 Findings\\n- Default pi walkthrough verified.'\n"
+        "            '| Pillar 1 | READY | Clean expectation expansion and screen loop. |\\n'\n"
+        "            '| Pillar 2 | BLOCKED | Unsettled step loop bypasses stall check. |\\n'\n"
+        "            '| Pillar 3 | READY | Read-only sandbox and blind review verified. |\\n\\n'\n"
+        "            '## Blocking Fixes\\n- Default pi walkthrough verified.'\n"
         "        ),\n"
         "        'usage': {'input': 40000, 'cacheRead': 0, 'cacheWrite': 0, 'output': 1000},\n"
         "    },\n"
@@ -319,6 +318,22 @@ async def test_workflow_check_detach_cli_readonly_sandbox_and_tui_inspector(
         write_private_text(
             ref_dir / "shared" / "operator_intent.md", "# Charter\nUse `agy` backend.\n"
         )
+        (ref_dir / "knowledge_base" / "knowledge").mkdir(parents=True, exist_ok=True)
+        write_private_text(
+            ref_dir / "knowledge_base" / "knowledge" / "bounds.md",
+            "# Tested Bounds\nSingle-pass greedy sweep plateaus at 0.81 on condition A.\n",
+        )
+        seed_pool = ExplorationPool(ref_dir)
+        seed_pool.add(
+            ExplorationItem(
+                exploration_id="0",
+                name="RefBaseline",
+                description="Reference baseline node",
+                status="mature",
+            ),
+            task_revision_number=1,
+        )
+        del seed_pool
 
         task_file = isolated_forersi_sandbox.root / "quantum_task.md"
         write_private_text(
@@ -333,10 +348,12 @@ async def test_workflow_check_detach_cli_readonly_sandbox_and_tui_inspector(
         )
 
         before_ref = snapshot_tree_stats(ref_dir)
+        before_ref_exp_mtime = (ref_dir / "explorations").stat().st_mtime_ns
         before_out = snapshot_tree_stats(isolated_forersi_sandbox.output_dir)
 
         # 1. With `--task` naming `--harness agy`, `forersi check --detach` selects `agy`, passes full
-        #    `--reference/shared/` scripts inline, reports USD cost, and mutates 0 files in `--reference`.
+        #    `--reference/shared/` and `knowledge_base/` files, snapshots `lineage.sqlite3` via sandbox
+        #    byte-copy, reports USD cost, and mutates 0 bytes or directory timestamps in `--reference`.
         agy_res = isolated_forersi_sandbox.run_cli(
             [
                 "check",
@@ -354,18 +371,19 @@ async def test_workflow_check_detach_cli_readonly_sandbox_and_tui_inspector(
         )
         assert agy_res.returncode == 0, agy_res.stderr
         assert json.loads(invocations_log.read_text(encoding="utf-8")) == ["agy"]
+        assert "Workflow pre-flight check READY (all 3 pillars READY)" in agy_res.stdout
         assert (
-            "Workflow cognitive pre-mortem PASSED with AT-RISK trajectories: Trajectory 3"
-            in agy_res.stdout
+            "Reference snapshots (zero-touch sandbox copy): ref-quantum (1 nodes" in agy_res.stdout
         )
         assert "Full report:" in agy_res.stdout
         assert "Verified clean single-turn walkthrough." in agy_res.stdout
         assert "$0.24" in agy_res.stdout
         assert snapshot_tree_stats(ref_dir) == before_ref
+        assert (ref_dir / "explorations").stat().st_mtime_ns == before_ref_exp_mtime
         assert snapshot_tree_stats(isolated_forersi_sandbox.output_dir) == before_out
 
         # 2. Without `--task`, omitted `--harness` defaults to `pi` in a `0o500` read-only sandbox,
-        #    and any `BROKEN` trajectory fails `forersi check` with exit code 1 + persisted report.
+        #    and any `BLOCKED` pillar fails `forersi check` with exit code 1 + persisted report.
         pi_res = isolated_forersi_sandbox.run_cli(
             [
                 "check",
@@ -379,9 +397,7 @@ async def test_workflow_check_detach_cli_readonly_sandbox_and_tui_inspector(
         )
         assert pi_res.returncode == 1, pi_res.stderr
         assert json.loads(invocations_log.read_text(encoding="utf-8")) == ["agy", "pi"]
-        broken_banner = (
-            "Workflow cognitive pre-mortem FAILED (BROKEN trajectories detected: Trajectory 3)"
-        )
+        broken_banner = "Workflow pre-flight check BLOCKED (blocked pillars: Pillar 2)"
         assert pi_res.stdout.count(broken_banner) == 2
         assert "Full report:" in pi_res.stdout
         assert "Default pi walkthrough verified." in pi_res.stdout

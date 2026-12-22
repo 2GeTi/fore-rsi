@@ -1,45 +1,31 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Multi-branch `M0..M3` cross-section rendering, S1/S2 telemetry projections, and context loading."""
+"""Multi-branch `M0..M3` cross-section rendering, zero-touch reference snapshots, and context loading."""
 
 from __future__ import annotations
 
-import json
+import ast
 import re
+import shutil
 from collections import defaultdict
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 
 from jinja2 import TemplateError
 from jinja2 import nodes as jnodes
 
-from forersi.agent_runtimes.usage import (
-    MemberUsage,
-    TokenUsage,
-    build_session_usage_summary,
-    save_session_usage,
-)
-from forersi.config import AgentConfig, WorkflowConfig
-from forersi.utils.paths import write_private_text
+from forersi.config import WorkflowConfig
 from forersi.utils.prompt_renderer import build_prompt_environment
 from forersi.workflow_runtimes import turn1_briefing
-from forersi.workflow_runtimes.base_agent import BaseAgent, ExpectedToolCalls
+from forersi.workflow_runtimes.base_agent import BaseAgent
 from forersi.workflow_runtimes.base_workflow import BaseWorkflow, ReferenceSession
-from forersi.workflow_runtimes.experiment_report import (
-    EXPERIMENT_REPORT_FILENAME,
-    ExperimentMetricResult,
-    MetricTarget,
-    ParentMetricValue,
-)
 from forersi.workflow_runtimes.exploration_pool import ExplorationItem, ExplorationPool
-from forersi.workflow_runtimes.inflight_pulse import MemberInFlightPulse
 from forersi.workflow_runtimes.state_graph import StateGraph
-from forersi.workflow_runtimes.task import ReferenceBenchmark, TaskSubmission
-from forersi.workflow_runtimes.task_state import write_discovered_landmarks
+from forersi.workflow_runtimes.task_state import read_reference_landmarks
 from forersi.workflow_runtimes.telemetry_header import build_zero_prose_telemetry_header
 
 from .ast_probe import (
@@ -48,7 +34,7 @@ from .ast_probe import (
     render_ast_probed,
 )
 from .graph_contracts import match_role_for_graph
-from .models import ContextDocument, StateGraphSummary
+from .models import ContextDocument, ReferenceRealitySnapshot, StateGraphSummary
 from .schema_and_ast import collect_template_chain_asts, get_cached_prompt_environment
 
 __all__ = [
@@ -57,11 +43,12 @@ __all__ = [
     "deduplicate_shared_principle_blocks",
     "render_core_principles_text",
     "render_neutral_cross_sections",
+    "snapshot_reference_reality_in_sandbox",
 ]
 
 type DriftAuditor = Callable[..., tuple[list[str], list[str]]]
 
-SHARED_INSPECTABLE_SUFFIXES: frozenset[str] = frozenset(
+_SHARED_INSPECTABLE_SUFFIXES: frozenset[str] = frozenset(
     {
         ".c",
         ".cc",
@@ -82,7 +69,7 @@ SHARED_INSPECTABLE_SUFFIXES: frozenset[str] = frozenset(
         ".yml",
     }
 )
-SKIPPED_SHARED_DIRS: frozenset[str] = frozenset(
+_SKIPPED_CONTEXT_DIRS: frozenset[str] = frozenset(
     {
         "__pycache__",
         ".git",
@@ -94,17 +81,17 @@ SKIPPED_SHARED_DIRS: frozenset[str] = frozenset(
         "state",
     }
 )
-MAX_SINGLE_DOCUMENT_BYTES = 512_000
-SHARED_PRINCIPLES_MARKER_RE = re.compile(
+_RESIDENT_COORDINATOR_ONLY_TEMPLATES: frozenset[str] = frozenset(
+    {
+        "coordinator/arbitrate_escalation.j2",
+        "coordinator/review_checkpoint.j2",
+        "coordinator/verify_closeout.j2",
+    }
+)
+_MAX_SINGLE_DOCUMENT_BYTES = 8_000_000
+_SHARED_PRINCIPLES_MARKER_RE = re.compile(
     r"\[Inherits Shared Principles :: principles/core_principles\.j2 \(verbatim in [^\]]+\)\]"
 )
-S1_SECTION_TITLE = (
-    "Oversight :: Telemetry Projection S1 [Sub-Floor Incremental Gains Over Weak #0] (M3)"
-)
-S2_SECTION_TITLE = (
-    "Oversight :: Telemetry Projection S2 [Process-Compliant Multi-Node Plateau] (M3)"
-)
-CHECKER_S1_ENVELOPE_TITLE = "Checker :: PUBLICATION_BATCH_ENVELOPE [Rendered on S1] (M2)"
 
 
 @dataclass(frozen=True, slots=True)
@@ -121,14 +108,6 @@ class CompanionSidecarSpec:
     branches_checked: int
     graph_summary: StateGraphSummary | None
     package_dir: Path | None = None
-
-
-class PromptEnvelopeCaptured(Exception):
-    """Internal control signal carrying a captured Python-assembled prompt before LLM execution."""
-
-    def __init__(self, prompt_text: str) -> None:
-        super().__init__("captured")
-        self.prompt_text = prompt_text
 
 
 # ------------------------------------------------------------------
@@ -163,7 +142,7 @@ def deduplicate_shared_principle_blocks(
     deduped: dict[str, str] = {}
     for title, body in sections.items():
         has_verbatim = core_principles_text in body
-        has_existing_marker = bool(SHARED_PRINCIPLES_MARKER_RE.search(body))
+        has_existing_marker = bool(_SHARED_PRINCIPLES_MARKER_RE.search(body))
         if not has_verbatim and not has_existing_marker:
             deduped[title] = body
             continue
@@ -180,7 +159,7 @@ def deduplicate_shared_principle_blocks(
         )
         updated = body.replace(core_principles_text, marker) if has_verbatim else body
         if has_existing_marker:
-            updated = SHARED_PRINCIPLES_MARKER_RE.sub(
+            updated = _SHARED_PRINCIPLES_MARKER_RE.sub(
                 lambda _, replacement=marker: replacement,
                 updated,
             )
@@ -200,9 +179,9 @@ def render_neutral_cross_sections(
     companion_specs: Sequence[CompanionSidecarSpec] = (),
     has_explicit_references: bool = False,
     drift_auditor: DriftAuditor,
-    telemetry_probe_root: Path | None = None,
+    sandbox_reference_copies: Sequence[tuple[str, Path]] = (),
 ) -> tuple[dict[str, str], list[str], list[str]]:
-    """Render 100% untruncated `M0..M3` cross-sections, S1/S2 telemetry, and blind Checker envelopes."""
+    """Render 100% untruncated `M0..M3` cross-sections and zero-prose telemetry projections."""
     raw_sections: dict[str, str] = {}
     violations: list[str] = []
     advisories: list[str] = []
@@ -312,13 +291,9 @@ def render_neutral_cross_sections(
 
     render_oversight_sections(
         workflow_obj=workflow_obj,
-        workflow_name=workflow_name,
-        task_path=task_path,
         role_instances=role_instances,
-        role_schemas=role_schemas,
-        companion_specs=companion_specs,
         record_section=record_section,
-        telemetry_probe_root=telemetry_probe_root,
+        sandbox_reference_copies=sandbox_reference_copies,
     )
 
     deduped_sections, _ = deduplicate_shared_principle_blocks(raw_sections, core_principles_text)
@@ -427,12 +402,18 @@ def render_graph_and_extra_templates(
                 record_section=record_section,
             )
 
+    uses_resident_coord = bool(
+        getattr(type(workflow_obj), "uses_resident_coordinator", False)
+        and getattr(workflow_obj, "attached_parent", None) is None
+    )
     for root in prompts_dirs:
         for j2_path in sorted(root.rglob("*.j2")):
             rel_name = j2_path.relative_to(root).as_posix()
             if rel_name in (rendered_templates | extended_parents):
                 continue
             if rel_name.startswith(("common/", "principles/")) or rel_name.endswith("/system.j2"):
+                continue
+            if not uses_resident_coord and rel_name in _RESIDENT_COORDINATOR_ONLY_TEMPLATES:
                 continue
             owning_role = role_by_prefix.get(rel_name.split("/", 1)[0])
             if owning_role is None:
@@ -613,15 +594,11 @@ def probe_template_boolean_variants(
 def render_oversight_sections(
     *,
     workflow_obj: BaseWorkflow,
-    workflow_name: str,
-    task_path: Path,
     role_instances: Mapping[str, BaseAgent],
-    role_schemas: Mapping[str, Mapping[str, Mapping[str, Any]]],
-    companion_specs: Sequence[CompanionSidecarSpec],
     record_section: Callable[..., None],
-    telemetry_probe_root: Path | None = None,
+    sandbox_reference_copies: Sequence[tuple[str, Path]] = (),
 ) -> None:
-    """Render cold-start plus S1/S2 non-empty `Zero-Prose Telemetry Header` and Checker envelopes."""
+    """Render cold-start `Zero-Prose Telemetry Header`, `Turn1Briefing`, and any real reference copies."""
     lead_agent = next(
         (agent for name, agent in role_instances.items() if name != "Coordinator"),
         next(iter(role_instances.values()), None),
@@ -667,656 +644,21 @@ def render_oversight_sections(
         shared=True,
         skip_drift_audit=True,
     )
-
-    wants_pool_projections = hasattr(workflow_obj, "target_profile_path") or workflow_name in (
-        "sidecar-checker",
-        "sidecar-watchdog",
-    )
-    if not wants_pool_projections:
-        return
-
-    probe_root = (
-        telemetry_probe_root.resolve()
-        if telemetry_probe_root is not None
-        else (workflow_obj.session_directory.parent / "_telemetry_probes").resolve()
-    )
-    s1_dir, s2_dir, s2_pulse = ensure_synthetic_telemetry_probes(probe_root)
-    s1_header = build_zero_prose_telemetry_header(
-        s1_dir,
-        wake_reasons=("scheduled_adaptive_checkin",),
-    )
-    s2_header = build_zero_prose_telemetry_header(
-        s2_dir,
-        pulses=(s2_pulse,),
-        wake_reasons=("scheduled_adaptive_checkin",),
-    )
-    record_section(
-        role_tag,
-        S1_SECTION_TITLE,
-        s1_header,
-        shared=True,
-        skip_drift_audit=True,
-    )
-    record_section(
-        role_tag,
-        S2_SECTION_TITLE,
-        s2_header,
-        shared=True,
-        skip_drift_audit=True,
-    )
-
-    checker_envelope = render_checker_publication_envelope_on_s1(
-        s1_dir=s1_dir,
-        probe_root=probe_root,
-        task_path=task_path,
-        workflow_obj=workflow_obj,
-        role_instances=role_instances,
-        companion_specs=companion_specs,
-    )
-    if checker_envelope:
-        record_section(
-            "Checker",
-            CHECKER_S1_ENVELOPE_TITLE,
-            checker_envelope,
-            shared=("Checker" not in role_schemas),
-        )
-
-
-# ------------------------------------------------------------------
-# Domain-neutral S1 / S2 synthetic pool & Checker envelope projectors
-# ------------------------------------------------------------------
-
-
-def ensure_synthetic_telemetry_probes(
-    probe_root: Path,
-) -> tuple[Path, Path, MemberInFlightPulse]:
-    """Materialize domain-neutral `S1` and `S2` synthetic sessions once inside `probe_root`."""
-    s1_dir = (probe_root / "s1_sub_floor_gains").resolve()
-    s2_dir = (probe_root / "s2_compliant_plateau").resolve()
-    probe_cache = (probe_root / "cache").resolve()
-
-    if not (s1_dir / "explorations" / "lineage.sqlite3").is_file():
-        stage_probe_shared_and_cache(s1_dir, probe_cache, study_rounds=1)
-        stage_s1_sub_floor_pool_and_usage(s1_dir, probe_cache)
-
-    if not (s2_dir / "explorations" / "lineage.sqlite3").is_file():
-        stage_probe_shared_and_cache(s2_dir, probe_cache, study_rounds=2)
-        stage_s2_plateau_pool_and_usage(s2_dir, probe_cache)
-
-    s2_pulse = MemberInFlightPulse(
-        member="explorers/explorer-1",
-        role="Explorer",
-        state="running",
-        step="implement_and_probe",
-        item_ids=("11",),
-        active_tokens=42_000,
-        active_cost_usd=0.21,
-        latest_prompt_tokens=28_000,
-        compaction_events=0,
-        call_count=18,
-        tool_calls_total=22,
-        read_calls=8,
-        write_calls=3,
-        exec_calls=3,
-        mcp_calls=2,
-        external_research_calls=4,
-        external_fetch_commands=2,
-        file_slice_reads=6,
-        micro_slice_reads=0,
-        principle_read_count=2,
-        calls_since_principle_read=4,
-        compactions_since_principle_read=0,
-        tool_error_count=0,
-        consecutive_tool_error_streak=0,
-        repeated_error_signature_streak=0,
-        writes_since_last_exec=0,
-        workspace_files_changed=2,
-        workspace_added_lines=48,
-        workspace_deleted_lines=19,
-        workspace_untracked_files=0,
-    )
-    return s1_dir, s2_dir, s2_pulse
-
-
-def stage_probe_shared_and_cache(
-    session_dir: Path,
-    probe_cache: Path,
-    *,
-    study_rounds: int,
-) -> None:
-    """Create domain-neutral `shared/` charters, external reference floors, and cache markers."""
-    shared_dir = session_dir / "shared"
-    runtime_dir = session_dir / WorkflowConfig.RUNTIME_DIR_NAME
-    wf_runtime_dir = runtime_dir / WorkflowConfig.WORKFLOW_RUNTIME_DIR_NAME
-    shared_dir.mkdir(parents=True, exist_ok=True)
-    wf_runtime_dir.mkdir(parents=True, exist_ok=True)
-    (probe_cache / "literature" / "paper_alpha").mkdir(parents=True, exist_ok=True)
-    (probe_cache / "literature" / "paper_beta").mkdir(parents=True, exist_ok=True)
-    (probe_cache / "repos" / "open_baseline_repo" / ".git").mkdir(parents=True, exist_ok=True)
-    write_private_text(
-        probe_cache / "literature" / "paper_alpha" / "main.tex",
-        "% Synthetic cached primary paper\n",
-    )
-    write_private_text(
-        probe_cache / "literature" / "paper_beta" / "main.tex",
-        "% Synthetic cached primary paper\n",
-    )
-    write_private_text(
-        probe_cache / "repos" / "open_baseline_repo" / "README.md",
-        "# Open Baseline Repository\n",
-    )
-
-    write_private_text(
-        runtime_dir / WorkflowConfig.SESSION_RECORD_NAME,
-        json.dumps(
-            {
-                "session_name": session_dir.name,
-                "workflow_name": "task-default",
-                "state": "running",
-                "cache_dir": str(probe_cache),
-            },
-            indent=2,
-        )
-        + "\n",
-    )
-    write_private_text(
-        wf_runtime_dir / "checkpoint.json",
-        json.dumps(
-            {
-                "study_rounds": study_rounds,
-                "network_reachability": "open",
-            },
-            indent=2,
-        )
-        + "\n",
-    )
-    write_private_text(
-        shared_dir / "operator_intent.md",
-        "# Operator Charter\n"
-        "- Primary evaluation key: `canonical_eval` / `primary_score` (`higher` is better, unit `pts`).\n"
-        "- Expected convergence regime: train and refine until `primary_score >= 90.0 pts` with "
-        "verified output distribution parity.\n",
-    )
-    write_private_text(
-        shared_dir / "target_profile.md",
-        "# Target Profile & External Reference Bounds\n"
-        "- Known external open-source floor: `80.0 pts` "
-        "(`https://github.com/example-org/open-baseline`, `arXiv:2501.00001`).\n"
-        "- Known published upper reference: `95.0 pts` "
-        "(`https://github.com/example-org/reference-ceiling`, `arXiv:2502.00002`).\n"
-        "- Unedited `#0` seed baseline: `10.0 pts` (`+70.0 pts` below external floor).\n",
-    )
-    write_private_text(
-        shared_dir / "research_corpus.md",
-        "# Primary Research Corpus\n"
-        "- Lead 1 (`arXiv:2501.00001`, `https://github.com/example-org/open-baseline`): "
-        "external open-source floor (`80.0 pts`).\n"
-        "- Lead 2 (`arXiv:2502.00002`, `https://github.com/example-org/reference-ceiling`): "
-        "published upper-bound representation (`95.0 pts`).\n"
-        "- Lead 3 (`arXiv:2503.00003`): orthogonal solver formulation.\n",
-    )
-    write_private_text(
-        shared_dir / "experiment_runbook.md",
-        "# Experiment Runbook\n- Canonical evaluation command: `python shared/run_eval.py --full`.\n",
-    )
-    write_private_text(
-        shared_dir / "run_probe.py",
-        '"""Fast capability probe dissecting per-bucket output behavior against external floor."""\n\n'
-        "def run_capability_probe() -> dict[str, float]:\n"
-        '    return {"primary_score": 24.0, "open_baseline_floor": 80.0}\n',
-    )
-    write_discovered_landmarks(
-        session_dir,
-        (
-            ReferenceBenchmark(
-                condition="canonical_eval",
-                metric="primary_score",
-                label="OpenBaselineFloor (arXiv:2501.00001)",
-                value=80.0,
-                unit="pts",
-                direction="higher",
-                kind="oss_floor",
-                source_ref="https://github.com/example-org/open-baseline",
-                reproducible_in_env=True,
-            ),
-            ReferenceBenchmark(
-                condition="canonical_eval",
-                metric="primary_score",
-                label="PublishedUpperTarget (arXiv:2502.00002)",
-                value=95.0,
-                unit="pts",
-                direction="higher",
-                kind="leaderboard_target",
-                source_ref="https://github.com/example-org/reference-ceiling",
-                reproducible_in_env=None,
-            ),
-        ),
-    )
-
-
-def add_synthetic_pool_node(
-    pool: ExplorationPool,
-    *,
-    name: str,
-    status: str,
-    parents: list[str],
-    score: float,
-    baseline_score: float | None,
-    mechanism_family: str,
-    started_at: float,
-    measured_at: float,
-    active_seconds: float,
-    adopted: list[str],
-    stop_reason: str | None = None,
-) -> str:
-    """Insert one domain-neutral node and its raw `experiment_report.json` / `artifacts/` files."""
-    parent_refs = (
-        [
-            ParentMetricValue(
-                exploration_id="0",
-                value=baseline_score,
-                evidence="artifacts/metrics.json",
+    for ref_name, sandbox_ref_dir in sandbox_reference_copies:
+        if not (sandbox_ref_dir / "explorations" / "lineage.sqlite3").is_file():
+            continue
+        with suppress(Exception):
+            ref_header = build_zero_prose_telemetry_header(
+                sandbox_ref_dir,
+                wake_reasons=("scheduled_adaptive_checkin",),
             )
-        ]
-        if baseline_score is not None
-        else []
-    )
-    measurement = ExperimentMetricResult(
-        condition="canonical_eval",
-        metric="primary_score",
-        unit="pts",
-        direction="higher",
-        status="valid",
-        value=score,
-        evidence="artifacts/metrics.json",
-        parents=parent_refs,
-    )
-    target = MetricTarget(
-        condition="canonical_eval",
-        metric="primary_score",
-        unit="pts",
-        direction="higher",
-        expected_value=None if not parents else round(score + 2.0, 2),
-    )
-    eid = pool.add(
-        ExplorationItem(
-            name=name,
-            description=f"Evaluated `{mechanism_family}` candidate (`primary_score={score:g} pts`).",
-            parent_exploration_ids=parents,
-            target_metrics=[target],
-            mechanism_family=mechanism_family,
-            status=cast(Any, status),
-            branch_stop_reason=stop_reason,
-            started_at_seconds=started_at,
-            measured_at_seconds=measured_at,
-            completed_at_seconds=measured_at + 5.0,
-            active_work_seconds=active_seconds,
-            experiment_duration_seconds=30,
-            experiment_unit_seconds=30,
-            experiment_commands=["python shared/run_eval.py --full"],
-            experiment_result="Completed canonical evaluation.",
-            experiment_summary=f"primary_score={score:g} pts on canonical_eval",
-            measurements=[measurement],
-            adopted_conditions=adopted,
-            workgroup_name="explorers",
-            explorer_name="explorer-1",
-            explorer_model="gpt-5.4",
-        ),
-        task_revision_number=1,
-        record_entry=f"# {name}\n\nMeasured `primary_score={score:g} pts`.\n",
-    )
-    item_dir = pool.item_directory(eid, name)
-    ws_dir = (item_dir.parents[1] / "workspaces" / f"{eid}-{name}").resolve()
-    ws_dir.mkdir(parents=True, exist_ok=True)
-    write_private_text(
-        ws_dir / "solver.py",
-        f'"""Candidate #{eid} ({name}) workspace implementation."""\n\nSCORE = {score:g}\n',
-    )
-    pool.update(eid, code_workspace_path=str(ws_dir))
-    artifacts_dir = item_dir / "artifacts"
-    artifacts_dir.mkdir(parents=True, exist_ok=True)
-    write_private_text(
-        artifacts_dir / "metrics.json",
-        json.dumps({"primary_score": score, "converged_to_target": False}) + "\n",
-    )
-    write_private_text(
-        item_dir / EXPERIMENT_REPORT_FILENAME,
-        json.dumps(
-            {
-                "exploration_id": eid,
-                "experiment_commands": ["python shared/run_eval.py --full"],
-                "experiment_summary": f"primary_score={score:g} pts",
-                "resources_released": True,
-                "measurements": [measurement.model_dump(mode="json")],
-            }
-        )
-        + "\n",
-    )
-    return eid
-
-
-def stage_s1_sub_floor_pool_and_usage(s1_dir: Path, probe_cache: Path) -> None:
-    """Populate `S1`: micro-gains `10 -> 12..24` far below `80.0` external floor + 40% supervisory spend."""
-    _ = probe_cache
-    pool = ExplorationPool(s1_dir)
-    add_synthetic_pool_node(
-        pool,
-        name="BaselineSeed",
-        status="mature",
-        parents=[],
-        score=10.0,
-        baseline_score=None,
-        mechanism_family="seed_baseline",
-        started_at=0.0,
-        measured_at=35.0,
-        active_seconds=35.0,
-        adopted=[],
-    )
-    s1_specs = (
-        ("ScratchVariantA", "mature", ["0"], 12.0, ["canonical_eval"], None),
-        ("ScratchVariantB", "mature", ["1"], 15.0, ["canonical_eval"], None),
-        ("ScratchVariantC", "retired", ["2"], 14.5, [], "Slight regression vs #2"),
-        ("ScratchVariantD", "mature", ["2"], 19.0, ["canonical_eval"], None),
-        ("ScratchVariantE", "mature", ["4"], 24.0, ["canonical_eval"], None),
-    )
-    for idx, (title, st, parents, val, adopted, stop_msg) in enumerate(s1_specs, start=1):
-        start_t = float(idx * 300)
-        add_synthetic_pool_node(
-            pool,
-            name=title,
-            status=st,
-            parents=parents,
-            score=val,
-            baseline_score=10.0,
-            mechanism_family="hand_rolled_tweak",
-            started_at=start_t,
-            measured_at=start_t + 210.0,
-            active_seconds=210.0,
-            adopted=adopted,
-            stop_reason=stop_msg,
-        )
-
-    def make_usage(turns: int, tokens: int, usd: float) -> TokenUsage:
-        return TokenUsage(
-            turns=turns,
-            input_tokens=int(tokens * 0.85),
-            output_tokens=tokens - int(tokens * 0.85),
-            cost_usd=usd,
-            priced_tokens=tokens,
-        )
-
-    members = (
-        MemberUsage(
-            workgroup="explorers",
-            agent="explorer-1",
-            role="Explorer",
-            harness="pi",
-            models=("gpt-5.4",),
-            usage=make_usage(15, 480_000, 2.40),
-            by_model={"gpt-5.4": make_usage(15, 480_000, 2.40)},
-        ),
-        MemberUsage(
-            workgroup="experimenters",
-            agent="experimenter-1",
-            role="Experimenter",
-            harness="pi",
-            models=("gpt-5.4",),
-            usage=make_usage(6, 120_000, 0.60),
-            by_model={"gpt-5.4": make_usage(6, 120_000, 0.60)},
-        ),
-        MemberUsage(
-            workgroup="sidecar-watchdog/watchdogs",
-            agent="watchdog-1",
-            role="Watchdog",
-            harness="agy",
-            models=("gemini-4-carbon",),
-            usage=make_usage(14, 260_000, 1.30),
-            by_model={"gemini-4-carbon": make_usage(14, 260_000, 1.30)},
-        ),
-        MemberUsage(
-            workgroup="sidecar-checker/checkers",
-            agent="checker-1",
-            role="Checker",
-            harness="agy",
-            models=("gemini-4-carbon",),
-            usage=make_usage(5, 140_000, 0.70),
-            by_model={"gemini-4-carbon": make_usage(5, 140_000, 0.70)},
-        ),
-    )
-    by_node = {str(nid): make_usage(4, 120_000, 0.60) for nid in range(1, 6)}
-    summary = build_session_usage_summary(
-        members,
-        by_node=by_node,
-        active_seconds=1800.0,
-        experiment_seconds=180,
-        experiment_unit_seconds=180,
-    )
-    save_session_usage(s1_dir, summary)
-
-
-def stage_s2_plateau_pool_and_usage(s2_dir: Path, probe_cache: Path) -> None:
-    """Populate `S2`: 10-node process-compliant plateau at `~24.0` far below `80.0` floor."""
-    _ = probe_cache
-    pool = ExplorationPool(s2_dir)
-    add_synthetic_pool_node(
-        pool,
-        name="BaselineSeed",
-        status="mature",
-        parents=[],
-        score=10.0,
-        baseline_score=None,
-        mechanism_family="seed_baseline",
-        started_at=0.0,
-        measured_at=35.0,
-        active_seconds=35.0,
-        adopted=[],
-    )
-    add_synthetic_pool_node(
-        pool,
-        name="InitialJump",
-        status="mature",
-        parents=["0"],
-        score=24.0,
-        baseline_score=10.0,
-        mechanism_family="family_alpha",
-        started_at=60.0,
-        measured_at=240.0,
-        active_seconds=180.0,
-        adopted=["canonical_eval"],
-    )
-    families = ("family_alpha", "family_beta", "family_gamma")
-    plateau_scores = (23.6, 23.9, 23.4, 24.0, 23.8, 23.7, 23.9, 23.5, 24.0)
-    for offset, score in enumerate(plateau_scores, start=2):
-        start_t = float(offset * 260)
-        add_synthetic_pool_node(
-            pool,
-            name=f"PlateauAttempt{offset}",
-            status="retired",
-            parents=["1"],
-            score=score,
-            baseline_score=10.0,
-            mechanism_family=families[offset % len(families)],
-            started_at=start_t,
-            measured_at=start_t + 200.0,
-            active_seconds=200.0,
-            adopted=[],
-            stop_reason="Did not exceed #1 (24.0 pts); unconverged below target.",
-        )
-
-    def make_usage(turns: int, tokens: int, usd: float) -> TokenUsage:
-        return TokenUsage(
-            turns=turns,
-            input_tokens=int(tokens * 0.85),
-            output_tokens=tokens - int(tokens * 0.85),
-            cost_usd=usd,
-            priced_tokens=tokens,
-        )
-
-    members = (
-        MemberUsage(
-            workgroup="explorers",
-            agent="explorer-1",
-            role="Explorer",
-            harness="pi",
-            models=("gpt-5.4",),
-            usage=make_usage(32, 1_100_000, 5.50),
-            by_model={"gpt-5.4": make_usage(32, 1_100_000, 5.50)},
-        ),
-        MemberUsage(
-            workgroup="experimenters",
-            agent="experimenter-1",
-            role="Experimenter",
-            harness="pi",
-            models=("gpt-5.4",),
-            usage=make_usage(12, 260_000, 1.30),
-            by_model={"gpt-5.4": make_usage(12, 260_000, 1.30)},
-        ),
-        MemberUsage(
-            workgroup="sidecar-watchdog/watchdogs",
-            agent="watchdog-1",
-            role="Watchdog",
-            harness="agy",
-            models=("gemini-4-carbon",),
-            usage=make_usage(18, 440_000, 2.20),
-            by_model={"gemini-4-carbon": make_usage(18, 440_000, 2.20)},
-        ),
-    )
-    by_node = {str(nid): make_usage(3, 130_000, 0.65) for nid in range(1, 11)}
-    summary = build_session_usage_summary(
-        members,
-        by_node=by_node,
-        active_seconds=3200.0,
-        experiment_seconds=330,
-        experiment_unit_seconds=330,
-    )
-    save_session_usage(s2_dir, summary)
-
-
-def render_checker_publication_envelope_on_s1(
-    *,
-    s1_dir: Path,
-    probe_root: Path,
-    task_path: Path,
-    workflow_obj: BaseWorkflow,
-    role_instances: Mapping[str, BaseAgent],
-    companion_specs: Sequence[CompanionSidecarSpec],
-) -> str:
-    """Execute the live `CheckerAgent.verify_publication_batch` prompt builder on `S1` without LLM calls."""
-    checker_cls: type[BaseAgent] | None = None
-    sidecar_cls: type[BaseWorkflow] | None = None
-
-    for spec in companion_specs:
-        if spec.role_name == "Checker" and hasattr(spec.agent_instance, "verify_publication_batch"):
-            checker_cls = type(spec.agent_instance)
-            sidecar_cls = type(spec.sidecar_obj)
-            break
-
-    if checker_cls is None:
-        direct_checker = role_instances.get("Checker")
-        if direct_checker is not None and hasattr(direct_checker, "verify_publication_batch"):
-            checker_cls = type(direct_checker)
-            sidecar_cls = type(workflow_obj)
-
-    if checker_cls is None or sidecar_cls is None:
-        return ""
-
-    from forersi.workflows.sidecar.checker.checker import PublicationCandidateSpec
-
-    checker_base: Any = checker_cls
-
-    class ProbeCaptureChecker(checker_base):
-        """Read-only subclass intercepting `request_submission` after real Python prompt assembly."""
-
-        async def reset_conversation(self, *, archive_reason: str | None = None) -> None:
-            _ = archive_reason
-
-        async def request_submission(
-            self,
-            prompt: str,
-            expected: ExpectedToolCalls,
-            *,
-            retry_prompt: str | None = None,
-            max_attempts: int | None = None,
-            is_step_complete: Callable[[], bool] | None = None,
-        ) -> bool:
-            _ = expected, retry_prompt, max_attempts, is_step_complete
-            raise PromptEnvelopeCaptured(prompt)
-
-    probe_sidecar_dir = (probe_root / "checker_envelope_host").resolve()
-    probe_sidecar_dir.mkdir(parents=True, exist_ok=True)
-    probe_cache = (probe_root / "cache").resolve()
-
-    with suppress(Exception):
-        probe_wf = sidecar_cls(
-            WorkflowConfig(workflow_name="sidecar-checker", task=task_path),
-            probe_sidecar_dir,
-            cache_directory=probe_cache,
-        )
-        probe_wf.bind_reference_sessions((ReferenceSession(name=s1_dir.name, directory=s1_dir),))
-        task_store = getattr(probe_wf, "task", None)
-        if task_store is not None and getattr(task_store, "current_task", None) is None:
-            submission = TaskSubmission.model_validate(
-                {
-                    "goal": "Optimize primary_score on canonical_eval to target convergence.",
-                    "constraints": {
-                        "common_constraints": {},
-                        "resources": {
-                            "deployment_resources": {},
-                            "experiment_resources": {"units": {"slot-1": "local"}},
-                        },
-                        "stop_conditions": ["primary_score >= 90.0 pts on canonical_eval"],
-                    },
-                    "agent_team": {
-                        "roles": {
-                            "Checker": [
-                                {
-                                    "harness": "pi",
-                                    "model": "gpt-5.4",
-                                    "effort": "high",
-                                    "quota": 1,
-                                }
-                            ]
-                        },
-                        "team_comments": [],
-                    },
-                    "environment_variables": {},
-                    "task_comments": [],
-                }
+            record_section(
+                role_tag,
+                f"Oversight :: Reference Telemetry Snapshot [{ref_name}] (M3)",
+                ref_header,
+                shared=True,
+                skip_drift_audit=True,
             )
-            task_store.publish_task(submission)
-        parent_prompts = getattr(workflow_obj, "prompts_dirs", ())
-        if hasattr(probe_wf, "parent_prompts_dirs") and parent_prompts:
-            cast(Any, probe_wf).parent_prompts_dirs = tuple(
-                Path(p).resolve() for p in parent_prompts
-            )
-
-        wg = probe_wf.workgroups.ensure("checkers")
-        probe_checker = ProbeCaptureChecker(
-            "checker-probe-1",
-            wg,
-            AgentConfig(harness="pi", model="gpt-5.4"),
-            workflow=cast(Any, probe_wf),
-        )
-        candidate_spec = PublicationCandidateSpec(
-            exploration_id="5",
-            is_baseline=False,
-            publish=True,
-            is_finish=False,
-            requested_adopted_conditions=("canonical_eval",),
-            author_claim_headline=(
-                "Improved primary_score from 19.0 to 24.0 pts (+140% over #0) via local tweak."
-            ),
-        )
-        coro = cast(Any, probe_checker).verify_publication_batch([candidate_spec])
-        try:
-            coro.send(None)
-        except PromptEnvelopeCaptured as captured:
-            return captured.prompt_text.strip()
-        except StopIteration:
-            return ""
-        finally:
-            coro.close()
-    return ""
 
 
 def step_milestone_tag(index: int, total_specs: int) -> str:
@@ -1358,22 +700,327 @@ def infer_state_context_overrides(
 
 
 # ------------------------------------------------------------------
-# Read-only `--task` and `--reference/shared/` context document loader
+# Zero-touch `--reference` sandbox byte-copy & context document loader
 # ------------------------------------------------------------------
+
+
+def snapshot_reference_reality_in_sandbox(
+    reference_directories: Sequence[Path],
+    sandbox_snapshot_root: Path,
+    *,
+    recorded_specs: Mapping[Path, str | None] | None = None,
+) -> tuple[
+    tuple[ReferenceRealitySnapshot, ...],
+    tuple[tuple[str, Path], ...],
+    list[str],
+    list[str],
+]:
+    """Byte-copy `--reference` `lineage.sqlite3` (`+ -wal`) into `sandbox_snapshot_root` and inspect read-only.
+
+    SQLite WAL `?mode=ro` directly on a source directory creates/deletes `-wal`/`-shm` (mutating
+    directory `st_mtime_ns`) and raises `sqlite3.OperationalError` on `0o500` or read-only NFS trees
+    with unmerged WAL frames. Pure `shutil.copyfile` byte-copies into `sandbox_snapshot_root` first
+    so the source `--reference` tree experiences zero byte and zero `st_mtime_ns` touch while full
+    unmerged WAL frames replay cleanly inside the temporary sandbox. Also runs a zero-token
+    `ast.parse` syntax and top-level import check across `--reference/shared/*.py`.
+    """
+    snapshots: list[ReferenceRealitySnapshot] = []
+    sandbox_copies: list[tuple[str, Path]] = []
+    violations: list[str] = []
+    advisories: list[str] = []
+
+    for idx, ref_dir in enumerate(reference_directories, start=1):
+        resolved_ref = ref_dir.expanduser().resolve()
+        if not resolved_ref.is_dir():
+            continue
+
+        recorded_spec = (recorded_specs or {}).get(resolved_ref)
+        shared_files = _iter_inspectable_tree_files(
+            resolved_ref / "shared",
+            suffixes=_SHARED_INSPECTABLE_SUFFIXES,
+        )
+        kb_files = _iter_inspectable_tree_files(
+            resolved_ref / "knowledge_base",
+            suffixes=frozenset({".md"}),
+        )
+        shared_total_bytes = 0
+        shared_py_modules = {
+            rel_posix[:-3].replace("/", ".")
+            for rel_posix, _ in shared_files
+            if rel_posix.endswith(".py")
+        }
+        for rel_posix, file_path in shared_files:
+            with suppress(OSError):
+                shared_total_bytes += file_path.stat().st_size
+            if file_path.suffix.lower() == ".py":
+                _check_shared_python_ast(
+                    ref_name=resolved_ref.name,
+                    rel_posix=rel_posix,
+                    file_path=file_path,
+                    sibling_shared_modules=shared_py_modules,
+                    violations=violations,
+                    advisories=advisories,
+                )
+
+        kb_total_bytes = 0
+        for _, file_path in kb_files:
+            with suppress(OSError):
+                kb_total_bytes += file_path.stat().st_size
+
+        src_db = resolved_ref / "explorations" / "lineage.sqlite3"
+        if not src_db.is_file():
+            snapshots.append(
+                ReferenceRealitySnapshot(
+                    name=resolved_ref.name,
+                    source_directory=resolved_ref,
+                    recorded_workflow_spec=recorded_spec,
+                    has_lineage_db=False,
+                    shared_file_count=len(shared_files),
+                    shared_total_bytes=shared_total_bytes,
+                    kb_article_count=len(kb_files),
+                    kb_total_bytes=kb_total_bytes,
+                )
+            )
+            continue
+
+        dst_ref_dir = (sandbox_snapshot_root / f"{idx:02d}-{resolved_ref.name}").resolve()
+        dst_exp_dir = dst_ref_dir / "explorations"
+        dst_exp_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        shutil.copyfile(src_db, dst_exp_dir / "lineage.sqlite3")
+
+        src_wal = resolved_ref / "explorations" / "lineage.sqlite3-wal"
+        wal_replayed = False
+        if src_wal.is_file():
+            shutil.copyfile(src_wal, dst_exp_dir / "lineage.sqlite3-wal")
+            with suppress(OSError):
+                wal_replayed = src_wal.stat().st_size > 0
+
+        _copy_optional_reference_metadata(resolved_ref, dst_ref_dir)
+        sandbox_copies.append((resolved_ref.name, dst_ref_dir))
+
+        try:
+            pool = ExplorationPool(dst_ref_dir, read_only=True)
+            items = pool.list()
+        except Exception as exc:
+            advisories.append(
+                f"[Ref ({resolved_ref.name}) :: explorations/lineage.sqlite3] "
+                f"Could not inspect sandbox SQLite copy ({type(exc).__name__}: {exc})."
+            )
+            snapshots.append(
+                ReferenceRealitySnapshot(
+                    name=resolved_ref.name,
+                    source_directory=resolved_ref,
+                    recorded_workflow_spec=recorded_spec,
+                    has_lineage_db=True,
+                    wal_replayed=wal_replayed,
+                    shared_file_count=len(shared_files),
+                    shared_total_bytes=shared_total_bytes,
+                    kb_article_count=len(kb_files),
+                    kb_total_bytes=kb_total_bytes,
+                )
+            )
+            continue
+
+        snapshots.append(
+            _build_reference_snapshot_from_items(
+                ref_name=resolved_ref.name,
+                source_directory=resolved_ref,
+                sandbox_ref_dir=dst_ref_dir,
+                recorded_spec=recorded_spec,
+                wal_replayed=wal_replayed,
+                items=items,
+                shared_file_count=len(shared_files),
+                shared_total_bytes=shared_total_bytes,
+                kb_article_count=len(kb_files),
+                kb_total_bytes=kb_total_bytes,
+            )
+        )
+
+    return tuple(snapshots), tuple(sandbox_copies), violations, advisories
+
+
+def _copy_optional_reference_metadata(src_ref: Path, dst_ref: Path) -> None:
+    """Byte-copy lightweight metadata files into `dst_ref` without touching `src_ref` timestamps."""
+    optional_rel_paths = (
+        Path("shared") / "reference_landmarks.json",
+        Path("shared") / "target_profile.md",
+        Path("shared") / "operator_intent.md",
+        Path(WorkflowConfig.RUNTIME_DIR_NAME) / WorkflowConfig.SESSION_RECORD_NAME,
+        Path(WorkflowConfig.RUNTIME_DIR_NAME) / "usage.json",
+    )
+    for rel in optional_rel_paths:
+        src_file = src_ref / rel
+        if src_file.is_file():
+            dst_file = dst_ref / rel
+            dst_file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            with suppress(OSError):
+                shutil.copyfile(src_file, dst_file)
+    src_task_dir = src_ref / WorkflowConfig.RUNTIME_DIR_NAME / "task"
+    if src_task_dir.is_dir():
+        for rev_file in sorted(src_task_dir.glob("revision_*.json")):
+            if rev_file.is_file():
+                dst_rev = dst_ref / WorkflowConfig.RUNTIME_DIR_NAME / "task" / rev_file.name
+                dst_rev.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                with suppress(OSError):
+                    shutil.copyfile(rev_file, dst_rev)
+
+
+def _check_shared_python_ast(
+    *,
+    ref_name: str,
+    rel_posix: str,
+    file_path: Path,
+    sibling_shared_modules: set[str],
+    violations: list[str],
+    advisories: list[str],
+) -> None:
+    """Verify Python syntax and local `shared.*` top-level imports in `--reference/shared/*.py`."""
+    try:
+        source_text = file_path.read_bytes().decode("utf-8")
+        tree = ast.parse(source_text, filename=str(file_path))
+    except SyntaxError as err:
+        lineno = err.lineno or 1
+        violations.append(
+            f"[Ref ({ref_name}) :: shared/{rel_posix}:{lineno}] Python SyntaxError: {err.msg}"
+        )
+        return
+    except (OSError, UnicodeDecodeError) as err:
+        advisories.append(f"[Ref ({ref_name}) :: shared/{rel_posix}] Could not parse UTF-8: {err}")
+        return
+
+    depth = rel_posix.count("/")
+    for stmt in tree.body:
+        if isinstance(stmt, ast.ImportFrom):
+            if stmt.level and stmt.level > depth + 1:
+                advisories.append(
+                    f"[Ref ({ref_name}) :: shared/{rel_posix}:{stmt.lineno}] "
+                    "Top-level relative import climbs above `shared/` root."
+                )
+            elif stmt.level == 0 and stmt.module and stmt.module.startswith("shared."):
+                sub_mod = stmt.module.removeprefix("shared.")
+                if (
+                    sub_mod not in sibling_shared_modules
+                    and f"{sub_mod}.__init__" not in sibling_shared_modules
+                ):
+                    advisories.append(
+                        f"[Ref ({ref_name}) :: shared/{rel_posix}:{stmt.lineno}] "
+                        f"Top-level import `{stmt.module}` has no matching `shared/{sub_mod.replace('.', '/')}.py`."
+                    )
+
+
+def _format_item_valid_measurements(item: ExplorationItem) -> str:
+    """Summarize up to 4 valid measurements on `item`."""
+    valid = [m for m in item.measurements if m.status == "valid" and m.value is not None]
+    if not valid:
+        return (item.experiment_summary or "no valid numeric measurements").strip()
+    parts = [f"`{m.condition}` / `{m.metric}` = `{m.value:g}` {m.unit}".strip() for m in valid[:4]]
+    return "; ".join(parts)
+
+
+def _build_reference_snapshot_from_items(
+    *,
+    ref_name: str,
+    source_directory: Path,
+    sandbox_ref_dir: Path,
+    recorded_spec: str | None,
+    wal_replayed: bool,
+    items: Sequence[ExplorationItem],
+    shared_file_count: int,
+    shared_total_bytes: int,
+    kb_article_count: int,
+    kb_total_bytes: int,
+) -> ReferenceRealitySnapshot:
+    """Distill node counts, `#0` baseline, frontier scores, landmarks, and retired dead ends."""
+    mature = [it for it in items if it.status == "mature"]
+    retired = [it for it in items if it.status == "retired"]
+    exploring = [it for it in items if it.status not in ("mature", "retired", "failed")]
+    failed = [it for it in items if it.status == "failed"]
+
+    baseline = next((it for it in items if it.exploration_id == "0"), None)
+    baseline_summary = ""
+    if baseline is not None:
+        baseline_summary = (
+            f"`{baseline.name}` (`{baseline.status}`): {_format_item_valid_measurements(baseline)}"
+        )
+
+    frontier_lines: list[str] = []
+    for it in mature[-6:]:
+        fam = f" [{it.mechanism_family}]" if it.mechanism_family else ""
+        frontier_lines.append(
+            f"`#{it.exploration_id}` `{it.name}`{fam}: {_format_item_valid_measurements(it)}"
+        )
+
+    landmark_lines: list[str] = []
+    with suppress(Exception):
+        for lm in read_reference_landmarks(sandbox_ref_dir):
+            landmark_lines.append(
+                f"[{lm.kind}] `{lm.label}` on `{lm.condition}` / `{lm.metric}`: "
+                f"`{lm.value:g}` {lm.unit} ({lm.direction} is better)"
+            )
+
+    falsified_lines: list[str] = []
+    for it in (*retired, *failed)[-8:]:
+        fam = f" [{it.mechanism_family}]" if it.mechanism_family else ""
+        why = (it.branch_stop_reason or it.experiment_summary or it.description or "").strip()
+        short_why = " ".join(why.split())[:220]
+        falsified_lines.append(f"`#{it.exploration_id}` `{it.name}`{fam}: {short_why}")
+
+    return ReferenceRealitySnapshot(
+        name=ref_name,
+        source_directory=source_directory,
+        recorded_workflow_spec=recorded_spec,
+        has_lineage_db=True,
+        wal_replayed=wal_replayed,
+        total_nodes=len(items),
+        mature_count=len(mature),
+        retired_count=len(retired),
+        exploring_count=len(exploring),
+        failed_count=len(failed),
+        baseline_summary=baseline_summary,
+        frontier_summaries=tuple(frontier_lines),
+        landmark_summaries=tuple(landmark_lines),
+        falsified_summaries=tuple(falsified_lines),
+        shared_file_count=shared_file_count,
+        shared_total_bytes=shared_total_bytes,
+        kb_article_count=kb_article_count,
+        kb_total_bytes=kb_total_bytes,
+    )
+
+
+def _iter_inspectable_tree_files(
+    root_dir: Path,
+    *,
+    suffixes: frozenset[str],
+) -> list[tuple[str, Path]]:
+    """Return sorted `(rel_posix, file_path)` pairs under `root_dir`, skipping hidden/transient dirs."""
+    if not root_dir.is_dir():
+        return []
+    found: list[tuple[str, Path]] = []
+    for file_path in root_dir.rglob("*"):
+        if not file_path.is_file():
+            continue
+        rel_parts = file_path.relative_to(root_dir).parts
+        if any(part in _SKIPPED_CONTEXT_DIRS or part.startswith(".") for part in rel_parts[:-1]):
+            continue
+        if file_path.name.startswith(".") or file_path.suffix.lower() not in suffixes:
+            continue
+        found.append((file_path.relative_to(root_dir).as_posix(), file_path))
+    found.sort(key=lambda pair: pair[0])
+    return found
 
 
 def collect_check_context_documents(
     task_file: Path | None,
     reference_directories: Sequence[Path],
 ) -> tuple[ContextDocument, ...]:
-    """Load `--task` and `--reference/shared/` text/script files without 140-line limits."""
+    """Load 100% of `--task`, `--reference/shared/*`, and `--reference/knowledge_base/*.md` files."""
     documents: list[ContextDocument] = []
 
     if task_file is not None and task_file.expanduser().is_file():
         resolved_task = task_file.expanduser().resolve()
         content, byte_size, line_count, clipped = read_bounded_utf8_document(
             resolved_task,
-            max_bytes=MAX_SINGLE_DOCUMENT_BYTES,
+            max_bytes=_MAX_SINGLE_DOCUMENT_BYTES,
         )
         documents.append(
             ContextDocument(
@@ -1390,30 +1037,21 @@ def collect_check_context_documents(
 
     for ref_dir in reference_directories:
         resolved_ref = ref_dir.expanduser().resolve()
-        shared_dir = resolved_ref / "shared"
-        if not shared_dir.is_dir():
+        if not resolved_ref.is_dir():
             continue
-        candidate_files: list[tuple[int, str, Path]] = []
-        for file_path in shared_dir.rglob("*"):
-            if not file_path.is_file():
-                continue
-            rel_parts = file_path.relative_to(shared_dir).parts
-            if any(part in SKIPPED_SHARED_DIRS or part.startswith(".") for part in rel_parts[:-1]):
-                continue
-            if (
-                file_path.name.startswith(".")
-                or file_path.suffix.lower() not in SHARED_INSPECTABLE_SUFFIXES
-            ):
-                continue
-            rel_posix = file_path.relative_to(shared_dir).as_posix()
-            rank = classify_shared_file_priority(rel_posix)
-            candidate_files.append((rank, rel_posix, file_path))
 
-        candidate_files.sort(key=lambda item: (item[0], item[1]))
-        for rank, rel_posix, file_path in candidate_files:
+        shared_candidates: list[tuple[int, str, Path]] = []
+        for rel_posix, file_path in _iter_inspectable_tree_files(
+            resolved_ref / "shared",
+            suffixes=_SHARED_INSPECTABLE_SUFFIXES,
+        ):
+            rank = classify_shared_file_priority(rel_posix)
+            shared_candidates.append((rank, rel_posix, file_path))
+        shared_candidates.sort(key=lambda item: (item[0], item[1]))
+        for rank, rel_posix, file_path in shared_candidates:
             content, byte_size, line_count, clipped = read_bounded_utf8_document(
                 file_path,
-                max_bytes=MAX_SINGLE_DOCUMENT_BYTES,
+                max_bytes=_MAX_SINGLE_DOCUMENT_BYTES,
             )
             documents.append(
                 ContextDocument(
@@ -1425,6 +1063,32 @@ def collect_check_context_documents(
                     line_count=line_count,
                     clipped=clipped,
                     priority_rank=rank,
+                )
+            )
+
+        kb_candidates: list[tuple[int, str, Path]] = []
+        for rel_posix, file_path in _iter_inspectable_tree_files(
+            resolved_ref / "knowledge_base",
+            suffixes=frozenset({".md"}),
+        ):
+            kb_rank = 2 if Path(rel_posix).name == "index.md" else 5
+            kb_candidates.append((kb_rank, rel_posix, file_path))
+        kb_candidates.sort(key=lambda item: (item[0], item[1]))
+        for kb_rank, rel_posix, file_path in kb_candidates:
+            content, byte_size, line_count, clipped = read_bounded_utf8_document(
+                file_path,
+                max_bytes=_MAX_SINGLE_DOCUMENT_BYTES,
+            )
+            documents.append(
+                ContextDocument(
+                    category="reference",
+                    title=f"Ref ({resolved_ref.name}) :: knowledge_base/{rel_posix}",
+                    path=file_path,
+                    content=content,
+                    byte_size=byte_size,
+                    line_count=line_count,
+                    clipped=clipped,
+                    priority_rank=kb_rank,
                 )
             )
     return tuple(documents)

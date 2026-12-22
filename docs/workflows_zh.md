@@ -237,22 +237,22 @@ result = await self.run_subworkflow(
 
 ## 预检工作流契约
 
-正式启动长时会话前，先用 `forersi check` 核验自定义工作流包与任务配置。第 1 层在半秒内完成零 Token 静态检查，覆盖包结构规范、Jinja2 模板继承与条件分支、`StateGraph` 可达性与活性、配套监督角色（`Checker` 与 `Watchdog`）以及 FastMCP 工具参数一致性。第 2 层提取 Python 控制循环中间表示与读写数据流（校验 `rsi-default` 时自动耦合挂载对应的内层任务工作流），并在物理只读沙盒中执行单回合认知走查，一次性读取完整未截断的各阶段渲染提示词与 `--reference` 下的 `shared/` 脚本，不会在 `outputs/` 创建会话目录，也不会改动历史会话文件。
+正式启动长时会话前，先用 `forersi check` 核验工作流包、任务文件与 `--reference` 历史会话。第 1 层在半秒内完成零 Token 静态检查，覆盖包结构规范、Jinja2 模板继承与条件分支、`StateGraph` 可达性与活性、配套监督角色（`Checker` 与 `Watchdog`）、FastMCP 工具参数一致性、`--reference/shared/*.py` 语法检查，并先把 `--reference` 的探索数据库拷贝进临时沙盒再只读检查，对原参考目录不产生任何字节或时间戳改动。第 2 层追踪 Python 控制循环与共享文件读写流向（校验 `rsi-default` 时自动联动底层任务工作流），将全量渲染提示词、`--reference/shared/*` 脚本与 `--reference/knowledge_base/*.md` 知识条目完整装入隔离只读沙盒；当材料总量超出当前后端单次未压缩窗口的安全容量时，自动拆分为多个并行只读子会话分片精读后再由主会话汇总，全部子会话与汇总调用的耗时和花费统一计入 `--timeout` 与 `--budget`。
 
-在交互终端运行 `forersi check` 会立即打开可视化页面，方便一边翻看状态图、MCP 工具表与各阶段渲染提示词全文，一边等待后台认知走查出报告：
+在交互终端运行 `forersi check` 会立即打开可视化页面，方便一边翻看状态图、MCP 工具表与各阶段渲染提示词全文，一边等待后台预检出报告：
 
 ```bash
 forersi check --workflow ./my_workflow --task task.md
 ```
 
-在 CI 脚本中加上 `--static-only` 可执行零开销静态校验，在自动化流水线中加上 `--detach` 则直接输出带 Token 与美元估算的纯文本报告。需要限制第 2 层走查开销时，可用 `--timeout` 按秒设置超时上限，或在 `pi` 后端下用 `--budget` 设定按消息累计的美元花费上限：
+在 CI 脚本中加上 `--static-only` 可执行零开销静态校验，在自动化流水线中加上 `--detach` 则直接输出带累计 Token 与美元估算的纯文本报告。需要限制第 2 层开销时，可用 `--timeout` 按秒设置总超时上限，或在 `pi` 后端下用 `--budget` 设定跨子会话累计的美元花费上限：
 
 ```bash
 forersi check --workflow ./my_workflow --static-only
 forersi check --workflow ./my_workflow --task task.md --detach --timeout 600 --budget 0.50
 ```
 
-第 2 层报告开头是一张裁决表，给四条轨迹各自标上 `PASS`、`AT-RISK` 或 `BROKEN`。只要有一行是 `BROKEN`，就说明走查发现了真实的闭环故障，比如死锁、盲审被绕过，或者全局产物在盲审前就被覆写。这时即使第 1 层已经通过，命令也会在报告上方和末尾各打印一次 `Workflow cognitive pre-mortem FAILED`，并以退出码 `1` 结束。报告里找不到可读的裁决表时同样按未通过处理，因为没人读得懂的通过不算通过。`AT-RISK` 的轨迹会被点名列出，但退出码仍是 `0`。每份完整报告还会保存到 ForeRSI 状态目录（`$XDG_STATE_HOME/forersi`、`~/.local/state/forersi` 或 `%LOCALAPPDATA%\forersi`）下的 `check-reports/`，终端会打印保存路径，方便人或智能体事后回看。
+第 2 层报告开头是一张二元门裁决表，对 `Pillar 1`、`Pillar 2`、`Pillar 3` 三项支柱分别给出 `READY` 或 `BLOCKED`，不设折中放行档。人类用户随手写三五句简短目标配 `$80` 默认预算完全合法，不会因篇幅简短被拦下；仅当工作流自身缺少预期展开与早期 `screen` 快筛引导，或任务文件内部存在阻碍早期送测、要求改动只读目录等自相矛盾限制时才会判 `BLOCKED`。三项支柱全部为 `READY` 时以退出码 `0` 结束，细微改进建议归入 `Non-Blocking Advisories`；只要任一支柱为 `BLOCKED` 或缺少完整三支柱裁决表，命令就会在报告首尾打印 `Workflow pre-flight check BLOCKED` 并以退出码 `1` 结束。每份完整报告都会保存在 ForeRSI 状态目录（`$XDG_STATE_HOME/forersi`、`~/.local/state/forersi` 或 `%LOCALAPPDATA%\forersi`）下的 `check-reports/`，并在终端打印保存路径方便回看。
 
 ## 打包成插件复用
 

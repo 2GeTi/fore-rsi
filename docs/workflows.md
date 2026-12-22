@@ -237,22 +237,22 @@ Token usage and cost roll up into the parent session automatically, and the chil
 
 ## Check workflow contracts
 
-Before starting a multi-hour session, verify your workflow package and task setup with `forersi check`. Layer 1 runs in under half a second with zero LLM tokens, checking package hygiene, Jinja2 template inheritance and conditional branches, `StateGraph` reachability and liveness, companion supervisory sidecars (`Checker` and `Watchdog`), and FastMCP tool parameter parity. Layer 2 extracts Python orchestration control-loop IR and Def-Use edges (pairing `rsi-default` automatically with its coupled inner task workflow) and runs a single-turn physically read-only cognitive walkthrough against the full untruncated rendered prompts and any `--reference` shared evaluation scripts without writing to `outputs/` or modifying referenced directories.
+Before starting a multi-hour session, verify your workflow package, task file, and any `--reference` sessions with `forersi check`. Layer 1 runs in under half a second with zero LLM tokens, checking package structure, Jinja2 template inheritance and conditional branches, `StateGraph` reachability and liveness, companion supervisory sidecars (`Checker` and `Watchdog`), FastMCP tool parameter parity, Python syntax across `--reference/shared/*.py`, and sandbox copies of `--reference` exploration databases without touching a single byte or timestamp in the referenced directories. Layer 2 traces Python control loops and shared-file handoffs (pairing `rsi-default` automatically with its inner task workflow) and stages every rendered prompt, `--reference/shared/*` script, and `--reference/knowledge_base/*.md` article inside an isolated read-only sandbox. When the combined materials exceed one uncompacted context window on the chosen backend, `forersi check` splits the overflow across parallel read-only sub-sessions before synthesizing the final verdict, counting every sub-session and synthesis call toward `--timeout` and `--budget`.
 
-Open the interactive TUI inspector to browse the walkthrough report, `StateGraph` and MCP signatures, and full rendered prompts while Layer 2 runs in the background:
+Open the interactive TUI inspector to browse the gate report, `StateGraph` and MCP signatures, and full rendered prompts while Layer 2 runs in the background:
 
 ```bash
 forersi check --workflow ./my_workflow --task task.md
 ```
 
-Use `--static-only` in CI hooks or `--detach` for headless plain-text output with token and USD cost estimates. Add `--timeout` to cap wall-clock seconds, or `--budget` on `pi` to stop the walkthrough once completed assistant messages exceed a USD cap:
+Use `--static-only` in CI hooks or `--detach` for headless plain-text output with aggregated token and USD cost estimates. Add `--timeout` to cap total wall-clock seconds, or `--budget` on `pi` to stop once cumulative spend across shard and synthesis sessions crosses a USD cap:
 
 ```bash
 forersi check --workflow ./my_workflow --static-only
 forersi check --workflow ./my_workflow --task task.md --detach --timeout 600 --budget 0.50
 ```
 
-The Layer 2 report opens with a table that gives each of the four trajectories a verdict of `PASS`, `AT-RISK`, or `BROKEN`. A single `BROKEN` row means the walkthrough found a real closed-loop failure, such as a deadlock, a review bypass, or a deliverable overwritten before blind review, so the command prints `Workflow cognitive pre-mortem FAILED` above and below the report and exits with code `1` even though Layer 1 passed. The same happens when the report has no readable verdict table, because a pass nobody can read is not a pass. `AT-RISK` rows still exit `0` but are listed by name. Every full report is also saved under `check-reports/` in the ForeRSI state directory (`$XDG_STATE_HOME/forersi`, `~/.local/state/forersi`, or `%LOCALAPPDATA%\forersi`), and the saved path is printed so you or an agent can reread it later.
+The Layer 2 report opens with a three-pillar binary gate table marking `Pillar 1`, `Pillar 2`, and `Pillar 3` as either `READY` or `BLOCKED`, with no gray-area pass tier. Brief 3-5 sentence user task files with an `$80` budget pass cleanly whenever their rules are self-consistent; `Pillar 1` blocks only if the workflow lacks positive expectation expansion and early `screen` evaluation guidance or the task file contradicts itself (such as discouraging early evaluation or asking agents to modify read-only directories). All three pillars `READY` exits with code `0` and lists optional improvements under `Non-Blocking Advisories`. Any `BLOCKED` pillar, or a report without a complete three-pillar table, prints `Workflow pre-flight check BLOCKED` above and below the report and exits with code `1`. Every full report is saved under `check-reports/` in the ForeRSI state directory (`$XDG_STATE_HOME/forersi`, `~/.local/state/forersi`, or `%LOCALAPPDATA%\forersi`), and the saved path is printed so you or an agent can reread it later.
 
 ## Package as a plugin
 

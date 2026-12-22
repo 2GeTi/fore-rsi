@@ -19,6 +19,7 @@ keywords, and without arbitrary numeric thresholds:
 from __future__ import annotations
 
 import ast
+import importlib.util
 import inspect
 import sys
 from collections.abc import Mapping, Sequence
@@ -292,11 +293,16 @@ def infer_role_continuity_policy(
 ) -> tuple[ConversationContinuityKind, tuple[str, ...], tuple[str, ...]]:
     """Infer `(continuity_kind, reset_sites, rotation_sites)` for one role via cached AST index."""
     unit_modules = collect_unit_python_modules(workflow_obj, package_dir)
+    uses_resident_coord = bool(
+        getattr(type(workflow_obj), "uses_resident_coordinator", False)
+        and getattr(workflow_obj, "attached_parent", None) is None
+    )
     return classify_role_continuity_from_modules(
         role_name=role_name,
         agent_instance=agent_instance,
         role_tools=role_tools,
         unit_modules=unit_modules,
+        uses_resident_coordinator=uses_resident_coord,
     )
 
 
@@ -786,8 +792,26 @@ def collect_unit_python_modules(
                 if parent_dir not in candidate_dirs:
                     candidate_dirs.append(parent_dir)
 
+    if getattr(type(workflow_obj), "uses_resident_coordinator", False):
+        with suppress(Exception):
+            coord_spec = importlib.util.find_spec("forersi.workflow_runtimes.coordinator_loop")
+            if coord_spec is not None and coord_spec.origin:
+                coord_file = Path(coord_spec.origin).resolve()
+                if coord_file.is_file() and coord_file.parent not in candidate_dirs:
+                    seen_paths_init = {coord_file}
+                else:
+                    seen_paths_init = set()
+            else:
+                seen_paths_init = set()
+    else:
+        seen_paths_init = set()
+
     seen_paths: set[Path] = set()
     records: list[ParsedModuleRecord] = []
+    for extra_file in sorted(seen_paths_init):
+        seen_paths.add(extra_file)
+        if (parsed := load_parsed_module(extra_file)) is not None:
+            records.append(parsed)
     for directory in candidate_dirs:
         for py_file in sorted(directory.glob("*.py")):
             resolved = py_file.resolve()
@@ -917,9 +941,13 @@ def classify_role_continuity_from_modules(
     role_tools: set[str],
     unit_modules: Sequence[ParsedModuleRecord],
     peer_role_names: set[str] | None = None,
+    uses_resident_coordinator: bool = False,
 ) -> tuple[ConversationContinuityKind, tuple[str, ...], tuple[str, ...]]:
     """Classify a role's conversation continuity policy purely from cached AST summaries."""
-    if agent_instance.agent_runtime.operator_chat_owned or role_name == "Coordinator":
+    is_entry_coordinator = (
+        agent_instance.agent_runtime.operator_chat_owned or role_name == "Coordinator"
+    )
+    if is_entry_coordinator and not uses_resident_coordinator:
         base_wf_mod = load_parsed_module(Path(inspect.getfile(BaseWorkflow)).resolve())
         rot_sites: tuple[str, ...] = ()
         if base_wf_mod is not None:
@@ -947,6 +975,12 @@ def classify_role_continuity_from_modules(
         )
         has_any_while_loop = has_any_while_loop or fn.has_turn_while_loop
 
+    if is_entry_coordinator and not rotation_sites:
+        base_wf_mod = load_parsed_module(Path(inspect.getfile(BaseWorkflow)).resolve())
+        if base_wf_mod is not None:
+            for fn in base_wf_mod.functions_by_name.get("poll_operator_chat_lifecycle", ()):
+                rotation_sites.append(f"{base_wf_mod.display_path}:{fn.lineno}")
+
     dedup_resets = tuple(dict.fromkeys(reset_sites))
     dedup_rotations = tuple(dict.fromkeys(rotation_sites))
 
@@ -954,7 +988,7 @@ def classify_role_continuity_from_modules(
         kind: ConversationContinuityKind = "unconditional_per_turn_reset"
     elif dedup_resets and not has_any_while_loop and not dedup_rotations:
         kind = "per_invocation_blind_reset"
-    elif dedup_rotations:
+    elif dedup_rotations or is_entry_coordinator:
         kind = "continuous_watermark_rotated"
     elif dedup_resets:
         kind = "conditional_fault_reset"
@@ -1066,6 +1100,10 @@ def infer_concurrency_driver(
 ) -> str:
     """Identify the slot scaling or concurrency driver governing `role_name`."""
     if agent_instance.agent_runtime.operator_chat_owned or role_name == "Coordinator":
+        if getattr(type(workflow_obj), "uses_resident_coordinator", False) and (
+            getattr(workflow_obj, "attached_parent", None) is None
+        ):
+            return "resident_entry_coordinator_loop(RESIDENT_WATCH)"
         return "single_entry_operator_pane"
     if role_name == "Explorer" and hasattr(workflow_obj, "explorers"):
         return "elastic_slot_pool(1..authorized_explorer_slots)"
@@ -1091,12 +1129,17 @@ def build_role_lifecycle_summary(
 ) -> RoleLifecycleSummary:
     """Build a complete `RoleLifecycleSummary` for `(unit, role_name)`."""
     peer_roles = set(unit.role_instances) - {role_name}
+    uses_resident_coord = bool(
+        getattr(type(unit.workflow_obj), "uses_resident_coordinator", False)
+        and getattr(unit.workflow_obj, "attached_parent", None) is None
+    )
     continuity_kind, reset_sites, rotation_sites = classify_role_continuity_from_modules(
         role_name=role_name,
         agent_instance=agent_instance,
         role_tools=role_tools,
         unit_modules=unit_modules,
         peer_role_names=peer_roles,
+        uses_resident_coordinator=uses_resident_coord,
     )
 
     preemption_found: list[str] = []
@@ -1117,7 +1160,12 @@ def build_role_lifecycle_summary(
 
     role_lower = role_name.lower()
     cadence_params: list[CadenceParameterFact] = []
-    if role_name not in ("Coordinator", "Checker"):
+    if role_name == "Coordinator":
+        if uses_resident_coord:
+            for model_name, facts in cadence_by_model.items():
+                if "coordinator" in model_name.lower():
+                    cadence_params.extend(facts)
+    elif role_name != "Checker":
         for model_name, facts in cadence_by_model.items():
             model_lower = model_name.lower()
             if (
@@ -1157,8 +1205,6 @@ def extract_controller_wakeups(
     unit_modules: Sequence[ParsedModuleRecord],
 ) -> list[WakeupSubscriptionFact]:
     """Extract deterministic wakeup triggers subscribed by `unit::role_name`'s Python driver loop."""
-    if role_name == "Coordinator":
-        return []
     peer_roles = set(unit.role_instances) - {role_name}
     role_fns = collect_role_functions(
         role_name=role_name,

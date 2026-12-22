@@ -50,7 +50,7 @@ ForeRSI validates candidate workflow changes on real inner task runs and saves b
 
 ## Write a task
 
-Omit `--task` when you want to describe your objective directly in the Coordinator chat pane. For repeatable multi-hour runs, put your goal, fixed constraints, budgets, and evaluation command in a Markdown file and pass `--task`:
+Omit `--task` when you want to describe your objective directly in the Coordinator chat pane. A brief 3-5 sentence note with the standard `$80` session budget works out of the box: the Coordinator expands your goal into positive expectations, early `screen` evaluation checkpoints, and false-compliance guardrails in `shared/operator_intent.md`. For repeatable multi-hour runs, state whose problem you are solving, satisfactory versus stretch targets, what matters versus what does not, hard boundaries (and what they protect), budgets, and the evaluation command in a Markdown file and pass `--task`:
 
 ```markdown
 # Minimize RMSE on tabular validation split
@@ -58,12 +58,14 @@ Omit `--task` when you want to describe your objective directly in the Coordinat
 ## Goal
 Reduce 5-fold cross-validation RMSE on data/train.csv using feature
 engineering and gradient-boosted trees without touching data/test.csv labels.
+Reaching CV RMSE <= 0.120 is a solid baseline win; push toward <= 0.112.
 
 ## Constraints
 - CPU only, up to 8 threads, under 120 seconds per evaluation run
-- Stop condition: reach CV RMSE <= 0.115 verified on held-out folds
-- Global budgets: 2 hours active runtime or $30 estimated API spend
-- Harness caps: limit claude to $15, failing over to codex if reached
+- Keep data/test.csv read-only so held-out evaluation stays leak-free
+- Stop condition: reach CV RMSE <= 0.112 verified on held-out folds
+- Global budgets: 2 hours active runtime or $80 estimated API spend
+- Harness caps: limit claude to $40, failing over to codex if reached
 
 ## Agent team
 - Explorer: 1 on claude (claude-opus-4-6, medium), 1 on codex (gpt-5.3-codex, medium)
@@ -79,12 +81,12 @@ python eval.py --output-dir "$ARTIFACTS_DIR"
 
 Four habits keep long runs focused and easy to verify:
 
-- Right-size team concurrency: Two to four Explorers explore orthogonal branches cleanly, while one Experimenter schedules shared hardware and one Checker verifies candidates. Set the entry Coordinator's backend and model with `--harness` and `--model`, and list the remaining roles under your team section.
-- Use a cross-family Checker: Assign Checker to a different model family than Explorers so subtle leakage and evaluation bugs get caught in a fresh context.
-- Separate stop conditions from budgets: Put scientific or engineering target scores in stop conditions, and keep time, token, USD, and per-backend caps in budgets so extending a budget later never alters the goal.
+- Lead with positive expectations and progressive `screen` checks: Encourage ~10-15 second local probes followed by early `Experimenter` `screen` runs on the first runnable slice before full-scale sweeps, and state why hard boundaries exist instead of stacking contradictory bans.
+- Right-size team concurrency and use a cross-family Checker: Two to four Explorers explore orthogonal branches cleanly, while one Experimenter schedules shared hardware and one Checker from a different model family verifies candidates in a fresh context. Set the entry Coordinator's backend and model with `--harness` and `--model`, and list the remaining roles under your team section.
+- Separate stop conditions from budgets: Put scientific or engineering target scores in stop conditions, and keep time, token, USD (default `$80`), and per-backend caps in budgets so extending a budget later never alters the goal.
 - Isolate evaluation outputs: Write predictions, logs, and temporary build artifacts into `$ARTIFACTS_DIR` so candidate Git checkouts under `workspaces/` stay clean.
 
-Before starting a full run, inspect the rendered prompts, state graphs, and single-turn read-only walkthrough for the default `rsi-default` pair with `forersi check` (or add `--static-only` for a sub-second 0-token check, or `--workflow task-default` to check or run a single layer directly):
+Before starting a full run, inspect the rendered prompts, state graphs, and read-only three-pillar `READY`/`BLOCKED` readiness gate for the default `rsi-default` pair with `forersi check` (or add `--static-only` for a sub-second 0-token check, or `--workflow task-default` to check or run a single layer directly):
 
 ```bash
 forersi check --task house-prices-cpu
@@ -170,7 +172,7 @@ While attached to a workspace, the left sidebar footer provides session lifecycl
 | `[|| Pause]` / `[▶ Resume]` | Pause all active members at a clean checkpoint, or resume execution |
 | `[■ Terminate]` | Finalize the session and write the closing report |
 | `[detach]` | Close the terminal viewer while keeping the workflow running in the background |
-| `[+2h & Resume]`, `[+$200 & Resume]`, `[+500M & Resume]` | Extend a reached runtime, USD, or token budget cap and resume in one click |
+| `[+2h & Resume]`, `[+$80 & Resume]`, `[+500M & Resume]` | Extend a reached runtime, USD, or token budget cap and resume in one click |
 | `[Sign in / Switch]` | Re-authenticate or switch to another saved account when sign-in expires or hits a cap |
 | `[○ Auto-resume]` | Wait for a provider-reported quota reset timestamp and resume automatically (matches `--auto-resume-on-quota-reset`) |
 

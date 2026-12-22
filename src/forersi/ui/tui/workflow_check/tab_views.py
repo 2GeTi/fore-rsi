@@ -66,7 +66,7 @@ def build_walkthrough_renderable(
     language: UiLanguage,
     light_theme: bool,
 ) -> Group:
-    """Build Tab 1: coupled Layer-1 contract & control-IR verdict + Layer-2 four-trajectory report."""
+    """Build Tab 1: coupled Layer-1 contract & control-IR verdict + Layer-2 three-pillar READY/BLOCKED report."""
     zh = language == "zh"
     blocks: list[RenderableType] = []
     inner = bundle.coupled_inner_bundle
@@ -117,7 +117,7 @@ def build_walkthrough_renderable(
                 else ""
             )
             verdict_prose.append(
-                f"全部 Jinja2 继承链、StateGraph 活性、FastMCP 参数契约及非空 S1/S2 账单截面均已核验{coupled_note}。"
+                f"全部 Jinja2 继承链、StateGraph 活性、FastMCP 参数契约及只读引用沙盒快照均已核验{coupled_note}。"
             )
         else:
             coupled_note = (
@@ -127,7 +127,7 @@ def build_walkthrough_renderable(
             )
             verdict_prose.append(
                 "All Jinja2 inheritance chains, StateGraph liveness, FastMCP schemas, "
-                f"and non-empty S1/S2 telemetry projections verified{coupled_note}."
+                f"and zero-touch reference snapshots verified{coupled_note}."
             )
 
     action_row = Text(no_wrap=True)
@@ -141,7 +141,7 @@ def build_walkthrough_renderable(
     action_row.append("  ")
     action_row.append_text(
         format_action_button(
-            "翻阅提示词与 S1/S2 账单" if zh else "Browse Prompts & S1/S2",
+            "翻阅提示词与引用文件" if zh else "Browse Prompts & Files",
             action="app.switch_tab('sections')",
             color=COLOR_SKY,
         )
@@ -199,11 +199,9 @@ def build_walkthrough_renderable(
     blocks.append(Text(""))
     walk_sub = cognitive_result.format_usage_summary() if cognitive_result is not None else ""
     if zh:
-        walk_title = "第 2 层 只读单回合四轨迹对抗均衡与控制安全预演"
+        walk_title = "第 2 层 只读沙盒三支柱二元门预检 (READY / BLOCKED)"
     else:
-        walk_title = (
-            "Layer 2  Single-Turn Four-Trajectory Adversarial Equilibrium & STPA Pre-Mortem"
-        )
+        walk_title = "Layer 2  Read-Only Three-Pillar Binary Readiness Gate (READY / BLOCKED)"
     blocks.append(section_heading(walk_title, walk_sub))
 
     if phase == "skipped_violations":
@@ -228,34 +226,35 @@ def build_walkthrough_renderable(
         running_msg = ProseText()
         if zh:
             running_msg.append(
-                f"正在物理只读沙盒中执行四轨迹对抗均衡预演 ({harness_hint} / {model_hint}，已耗时 {elapsed_int}s{limit_suffix})。\n",
+                f"正在物理只读沙盒中执行三支柱二元预检 ({harness_hint} / {model_hint}，已耗时 {elapsed_int}s{limit_suffix})。\n",
                 style=f"bold {COLOR_AMBER}",
             )
             running_msg.append(
-                f"已一次性内联 {total_sections} 个未截断提示词与 S1/S2 账单截面、"
+                f"已装载 {total_sections} 个未截断提示词截面、"
                 f"{len(bundle.role_lifecycles)} 条 Python 角色控制回路、"
                 f"{len(bundle.artifact_dataflows)} 条跨状态数据流与 "
-                f"{len(bundle.context_documents)} 份任务/引用文件，禁用磁盘写入与外部命令。"
+                f"{len(bundle.context_documents)} 份任务/引用文件（按窗口容量自动弹性分窗），禁用磁盘写入与外部命令。"
                 "等待期间可按 2 或 3 查看控制矩阵与完整提示词。"
             )
         else:
             running_msg.append(
-                f"Executing single-turn four-trajectory adversarial pre-mortem "
+                f"Executing read-only three-pillar readiness gate "
                 f"({harness_hint} / {model_hint}, {elapsed_int}s elapsed{limit_suffix}).\n",
                 style=f"bold {COLOR_AMBER}",
             )
             running_msg.append(
-                f"Inlined {total_sections} untruncated prompt and S1/S2 telemetry cross-sections, "
+                f"Loaded {total_sections} untruncated prompt cross-sections, "
                 f"{len(bundle.role_lifecycles)} Python role lifecycles, "
                 f"{len(bundle.artifact_dataflows)} Def-Use dataflow edges, and "
-                f"{len(bundle.context_documents)} task/reference files in a 0o500 read-only sandbox. "
+                f"{len(bundle.context_documents)} task/reference files in a 0o500 read-only sandbox "
+                "(elastically sharded across 1..N uncompacted windows when needed). "
                 "Press 2 or 3 anytime to inspect control matrices, MCP schemas, and prompts."
             )
         blocks.append(OverviewNoteBlock(running_msg, rail_text="  │ "))
     elif phase == "error":
         err_msg = ProseText()
         err_msg.append(
-            "四轨迹预演未能完成：" if zh else "Cognitive walkthrough failed: ",
+            "三支柱预检未能完成：" if zh else "Pre-flight check failed: ",
             style=f"bold {COLOR_ROSE}",
         )
         err_msg.append(cognitive_error or "Unknown error")
@@ -273,29 +272,37 @@ def build_walkthrough_renderable(
             spent_label, cap_label = cognitive_result.format_budget_pair()
             banner = ProseText()
             if zh:
-                banner.append("预演因预算上限停止：", style=f"bold {COLOR_ROSE}")
+                banner.append("预检因预算上限阻断：", style=f"bold {COLOR_ROSE}")
                 banner.append(
                     f"已完成 {cognitive_result.completed_rounds} 轮，预估花费 {spent_label} "
-                    f"超出 {cap_label} 预算上限，未生成轨迹裁决。"
+                    f"超出 {cap_label} 预算上限，未生成三支柱裁决矩阵。"
                 )
             else:
                 banner.append(cognitive_result.format_verdict_line(), style=f"bold {COLOR_ROSE}")
             blocks.append(OverviewNoteBlock(banner, rail_text="  │ "))
         elif cognitive_result.fails_gate:
-            broken_labels = ", ".join(
-                item.trajectory for item in cognitive_result.broken_trajectories
-            )
+            blocked_labels = ", ".join(item.pillar for item in cognitive_result.blocked_pillars)
             banner = ProseText()
             if zh:
-                banner.append("预演未通过：", style=f"bold {COLOR_ROSE}")
+                banner.append("预检阻断 (BLOCKED)：", style=f"bold {COLOR_ROSE}")
                 banner.append(
-                    f"BROKEN 轨迹 {broken_labels}"
-                    if broken_labels
-                    else "报告里没有可读的轨迹裁决表"
+                    f"阻断支柱 {blocked_labels}"
+                    if blocked_labels
+                    else "报告里没有完整的三支柱 READY/BLOCKED 裁决矩阵"
                 )
             else:
                 banner.append(cognitive_result.format_verdict_line(), style=f"bold {COLOR_ROSE}")
             blocks.append(OverviewNoteBlock(banner, rail_text="  │ "))
+        else:
+            ready_banner = ProseText()
+            if zh:
+                ready_banner.append("预检通过 (READY)：", style=f"bold {COLOR_GREEN}")
+                ready_banner.append("全部三项支柱均为 READY。")
+            else:
+                ready_banner.append(
+                    cognitive_result.format_verdict_line(), style=f"bold {COLOR_GREEN}"
+                )
+            blocks.append(OverviewNoteBlock(ready_banner, rail_text="  │ "))
         if cognitive_result.report_path is not None:
             saved_line = ProseText()
             saved_line.append("完整报告: " if zh else "Saved report: ", style="dim")
@@ -675,15 +682,15 @@ def build_sections_renderables(
                 )
             elif group_key == "inner_prompt":
                 heading_text = (
-                    f"耦合内层与 S1/S2 截面 ({inner_prompt_count})"
+                    f"耦合内层提示词截面 ({inner_prompt_count})"
                     if zh
-                    else f"Coupled Inner & S1/S2 ({inner_prompt_count})"
+                    else f"Coupled Inner Prompts ({inner_prompt_count})"
                 )
             else:
                 heading_text = (
-                    f"任务书与引用脚本 ({doc_count})"
+                    f"任务书、引用脚本与知识库 ({doc_count})"
                     if zh
-                    else f"Task & Reference Files ({doc_count})"
+                    else f"Task, Shared & Knowledge Files ({doc_count})"
                 )
             hdr = Text()
             hdr.append("▍ ", style=f"bold {COLOR_BLUE}")
@@ -701,17 +708,17 @@ def build_sections_renderables(
     if zh:
         kind_badge = {
             "prompt": "渲染后提示词与账单全文 (100% 未截断)",
-            "inner_prompt": "耦合内层提示词与非空 S1/S2 账单全文 (100% 未截断)",
+            "inner_prompt": "耦合内层提示词全文 (100% 未截断)",
             "task": "任务规格全文",
-            "reference": "引用会话 shared/ 脚本全文",
+            "reference": "引用会话 shared/ 或 knowledge_base/ 文件全文",
         }[current.kind]
         stats_sub = f"{kind_badge}  |  {current.line_count} 行  {current.byte_size:,} B"
     else:
         kind_badge = {
             "prompt": "Full Rendered Prompt Cross-Section (100% untruncated)",
-            "inner_prompt": "Coupled Inner Prompt & Non-Empty S1/S2 Telemetry (100% untruncated)",
+            "inner_prompt": "Coupled Inner Prompt Cross-Section (100% untruncated)",
             "task": "Task Specification",
-            "reference": "Referenced Session shared/ File",
+            "reference": "Referenced Session shared/ or knowledge_base/ File",
         }[current.kind]
         stats_sub = f"{kind_badge}  |  {current.line_count} lines  {current.byte_size:,} B"
 

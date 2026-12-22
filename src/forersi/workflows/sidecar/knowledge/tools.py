@@ -354,9 +354,9 @@ class CuratorAgent(BaseAgent):
             step="curate_knowledge",
             validate=lambda item: commit_curation_turn(self, item),
             retry_prompt=(
-                "Without repeating file reads or searches you already finished, please address "
-                "any validation issue above, share a brief plain-text summary if anything "
-                f"changed, and submit your turn via `{CurationTurnDecision.tool_name}`."
+                "Your visible curation analysis is already in context: address any validation "
+                f"error above and call `{CurationTurnDecision.tool_name}` directly now without "
+                "repeating prior searches or prose."
             ),
         )
 
@@ -473,9 +473,9 @@ class CheckerAgent(BaseAgent):
                     decision=item,
                 ),
                 retry_prompt=(
-                    "Without repeating file reads or checks you already ran, please summarize your "
-                    "review findings briefly if you have not already (and address any validation "
-                    f"issue above), then submit your verdict via `{KnowledgeCheckDecision.tool_name}`."
+                    "Your visible review analysis is already in context: address any validation "
+                    f"error above and call `{KnowledgeCheckDecision.tool_name}` directly now "
+                    "without repeating prior reads or prose."
                 ),
             )
         finally:

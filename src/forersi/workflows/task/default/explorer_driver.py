@@ -239,9 +239,9 @@ class ExplorerPoolDriver:
                         prompt,
                         spec.expected_tool_calls(),
                         retry_prompt=(
-                            f"Please give a brief clear summary reply if you have not already, "
-                            f"then complete the `{slot.state}` step by calling one of "
-                            f"{', '.join(f'`{t}`' for t in sorted(spec.exit_tools))}."
+                            f"Your visible analysis is already in context: call one of "
+                            f"{', '.join(f'`{t}`' for t in sorted(spec.exit_tools))} directly now "
+                            f"to complete `{slot.state}` without repeating your prose."
                         ),
                     )
                 finally:

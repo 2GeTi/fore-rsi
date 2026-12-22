@@ -72,7 +72,7 @@ VIEW_PANE_DOM_IDS: dict[CheckTabKey, str] = {
 
 @dataclass(frozen=True, slots=True)
 class CheckInspectorEntry:
-    """One 100% untruncated rendered prompt section, S1/S2 telemetry view, or task/ref file."""
+    """One 100% untruncated rendered prompt section, oversight telemetry view, or task/ref file."""
 
     kind: Literal["prompt", "inner_prompt", "task", "reference"]
     title: str
@@ -103,19 +103,7 @@ def combined_tool_count(bundle: WorkflowCheckBundle) -> int:
 def compact_section_catalog_label(title: str) -> str:
     """Shorten verbose cross-section titles cleanly for the 42-column Tab 3 catalog."""
     compact = title.replace(" [menu_mode=true]", " [menu]")
-    compact = compact.replace(
-        "Telemetry Projection S1 [Sub-Floor Incremental Gains Over Weak #0]",
-        "Telemetry S1 [Sub-Floor]",
-    )
-    compact = compact.replace(
-        "Telemetry Projection S2 [Process-Compliant Multi-Node Plateau]",
-        "Telemetry S2 [Plateau]",
-    )
-    compact = compact.replace(
-        "PUBLICATION_BATCH_ENVELOPE [Rendered on S1]",
-        "PUBLICATION_ENVELOPE [S1]",
-    )
-    return compact
+    return compact.replace("Reference Telemetry Snapshot", "Ref Telemetry")
 
 
 def build_inspector_entries(bundle: WorkflowCheckBundle) -> tuple[CheckInspectorEntry, ...]:
@@ -268,9 +256,9 @@ def build_masthead_badges(
     elif phase == "running":
         secs_int = int(max(0.0, elapsed_seconds))
         if compact:
-            label = f"预演 {secs_int}s" if zh else f"Run {secs_int}s"
+            label = f"预检 {secs_int}s" if zh else f"Run {secs_int}s"
         else:
-            label = f"四轨迹预演 {secs_int}s" if zh else f"Pre-mortem {secs_int}s"
+            label = f"三支柱预检 {secs_int}s" if zh else f"3-pillar check {secs_int}s"
         status_text.append(label, style=f"bold {COLOR_AMBER}")
     elif phase == "completed" and cognitive_result is not None:
         secs = cognitive_result.elapsed_seconds or max(0.0, elapsed_seconds)
@@ -279,27 +267,21 @@ def build_masthead_badges(
             if compact:
                 label = f"超预算({rounds}轮)" if zh else f"Budget({rounds}r)"
             elif zh:
-                label = f"超预算停止 ({rounds} 轮)"
+                label = f"超预算阻断 ({rounds} 轮)"
             else:
-                label = f"Budget cap ({rounds}r) {secs:.1f}s"
+                label = f"BLOCKED budget ({rounds}r) {secs:.1f}s"
             status_text.append(label, style=f"bold {COLOR_ROSE}")
         elif cognitive_result.fails_gate:
-            broken_count = len(cognitive_result.broken_trajectories)
+            blocked_count = len(cognitive_result.blocked_pillars)
             if compact:
-                label = f"未通过({broken_count})" if zh else f"Failed({broken_count})"
+                label = f"阻断({blocked_count})" if zh else f"BLOCKED({blocked_count})"
             elif zh:
-                label = f"预演未通过 {broken_count} 条 BROKEN"
+                label = f"BLOCKED ({blocked_count} 项阻断) {secs:.1f}s"
             else:
-                label = f"Failed {broken_count} BROKEN {secs:.1f}s"
+                label = f"BLOCKED ({blocked_count}) {secs:.1f}s"
             status_text.append(label, style=f"bold {COLOR_ROSE}")
         else:
-            if compact:
-                label = f"{secs:.1f}s"
-            elif zh:
-                label = f"完成 {secs:.1f}s"
-            else:
-                label = f"Ready {secs:.1f}s"
-            status_text.append(label, style=f"bold {COLOR_GREEN}")
+            status_text.append(f"READY {secs:.1f}s", style=f"bold {COLOR_GREEN}")
     else:
         label = "异常" if zh else "Error"
         status_text.append(label, style=f"bold {COLOR_ROSE}")

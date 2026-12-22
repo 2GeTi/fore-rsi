@@ -148,14 +148,10 @@ class EvidenceAndDynamicsReview(BaseModel):
     reanchored_principles_and_raw_evidence: str = ""
     corruption_self_and_inner_audit: RequiredText = Field(
         description=(
-            "Explicit self-check and inner-team anti-corruption audit: (1) self-check whether you read complete "
-            "inner candidate source modules, `shared/` primary files, and raw `artifacts/` rather than "
-            "`checkpoint.json`/`record.md`/`watchdog/*.md` or diff snippets alone, and whether your prior "
-            "`.workflow-switch` candidate actually narrowed external-floor/target gaps without inflating oversight "
-            "spend or sneaking in magic constants/counters (retire cleanly if falsified); (2) cross-audit inner "
-            "workers, inner `Watchdog`, and inner `Checker` against raw artifacts and invoke "
-            "`replace_inner_watchdog` if inner `Watchdog` rubber-stamped weak floors, premature under-trained "
-            "handoffs, hollow smoke probes, or nitpicking."
+            "Honest self-and-inner check: whether you read complete inner business modules, "
+            "`shared/` primary files, and raw `artifacts/` directly, whether any active "
+            "`.workflow-switch` candidate genuinely reduced external-floor/target gaps in budget, "
+            "and how inner workers, `Watchdog`, and `Checker` performed."
         ),
     )
     evaluation_complete_and_accurate: bool = True
@@ -200,10 +196,8 @@ class SupervisionTurnDecision(BaseModel):
     analysis_summary: str | None = Field(
         default=None,
         description=(
-            "Explicit plain-language summary preserving and stating aloud: (1) complete original user intent and "
-            "unmet acceptance targets from `shared/operator_intent.md`; (2) confirmed inner discoveries alongside "
-            "remaining unresolved workflow/inner bottlenecks; and (3) governing principles re-read and applied, "
-            "firsthand full inner/workflow source and `artifacts/` evidence beyond `git diff`, and self/inner anti-corruption findings."
+            "Concise summary of unmet user targets from `shared/operator_intent.md`, verified "
+            "inner/workflow findings versus open gaps, applied principles, and anti-corruption check."
         ),
     )
     experiment_summary: str | None = None

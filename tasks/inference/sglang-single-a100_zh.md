@@ -11,7 +11,7 @@
 - 优化指标：提高输出吞吐（`output_token_throughput`，tokens/s）与 P95 交互速度（tok/s，由 `full_response_inter_token_latency` 换算），降低平均及 P95 首 token 延迟（TTFT，ms）与 token 间延迟（ITL，ms/token），两档并发分别报告。
 - 硬件预算：单服务使用 1 张 NVIDIA A100 80GB GPU；在共享集群上最多并行动态借用 4 张空闲 A100 80GB，不绑定固定卡号，不干扰外部任务。
 - 可改范围：单卡 80GB 容量内的执行图架构、调度策略、分层缓存与循环状态管理、CUDA/Triton/CUTLASS 算子、投机机制及启动参数。
-- 时间预算：8 小时。
+- 时间与费用预算：8 小时，模型预估费用上限 $80。
 
 ## Agent 团队
 

@@ -1822,9 +1822,10 @@ class BaseCoordinatorAgent(BaseAgent):
                     self.parse_task_tools,
                     max_attempts=2,
                     retry_prompt=(
-                        f"Using the task declaration you already read at `{startup_task_file}`, "
-                        f"write the `TaskSubmission` JSON directly to `{submission_path}` and call "
-                        "`submit_task(submission_file=...)` now without repeating prior reads."
+                        f"Your task analysis for `{startup_task_file}` is already in context: "
+                        f"write the `TaskSubmission` JSON to `{submission_path}` if not yet "
+                        "written and call `submit_task(submission_file=...)` directly now without "
+                        "repeating prior reads or prose."
                     ),
                 )
                 break
@@ -1883,7 +1884,7 @@ def resolve_coordinator_task_submission(
         raise ToolError(
             "Provide either `task_submission` or `submission_file`. If an inline "
             "`task_submission` arrived as `null`, the harness dropped a large or deeply "
-            "quoted payload during tool-call serialization—write the JSON object via "
+            "quoted payload during tool-call serialization: write the JSON object via "
             f"`write_file` to `{suggested_path}` and call `submit_task(submission_file=...)`."
         )
     candidate = Path(clean_file).expanduser()

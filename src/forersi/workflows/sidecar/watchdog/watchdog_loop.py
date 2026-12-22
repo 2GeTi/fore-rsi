@@ -114,37 +114,30 @@ class WatchdogDecision(BaseModel):
     inspected_paths: list[RequiredText] = Field(
         min_length=1,
         description=(
-            "Existing first-hand on-disk files directly read on this turn (full workspace source modules, "
-            "raw `artifacts/` and training logs, `shared/` probes, and re-read `workflows/principles/` guides; "
-            "never derived `record.md` or `report.md` summaries alone)."
+            "Firsthand on-disk files read on this turn (complete workspace modules, raw `artifacts/` "
+            "and execution logs, `shared/` probes, and `workflows/principles/` guides)."
         ),
     )
     summary: RequiredText = Field(
         description=(
-            "Plain, direct diagnosis explicitly stating: (1) complete original user intent, motivation, and unmet "
-            "acceptance targets from `shared/operator_intent.md`; (2) confirmed valid progress alongside remaining "
-            "unresolved bottlenecks, target gaps, or dead ends; and (3) concrete governing principles re-read and "
-            "applied (effectiveness/efficiency/cost value, standing on the strongest floor and driving training to "
-            "full target convergence, deep single-owner code without shallow single-caller micro-helpers or isolated unit "
-            "tests) together with verified raw source/artifact facts, plus any cross-slot blind spot for outer Supervisor."
+            "Concise diagnosis of unmet user targets from `shared/operator_intent.md`, verified "
+            "progress versus remaining bottlenecks or spend-to-progress imbalances, applied "
+            "principles and official idioms, and any cross-slot blind spot for outer Supervisor."
         ),
     )
     stated_principles: list[RequiredText] = Field(
         default_factory=list,
         description=(
-            "Full plain-language principles re-read from `workflows/principles/` and code/doc guides and applied in this "
-            "verdict (spell out each principle in complete everyday sentences without shorthand slogans or patch recipes)."
+            "Governing principles from `workflows/principles/` and code/doc guides applied in this "
+            "decision, written in plain everyday sentences."
         ),
     )
     corruption_self_and_peer_check: RequiredText = Field(
         description=(
-            "Explicit self-check and peer-check anti-corruption audit: (1) self-check whether your prior "
-            "`expected_delta_evidence` held, whether you inspected full raw code and `artifacts/` beyond diffs and "
-            "second-hand `record.md`, avoided rubber-stamp `observe` while behind floor/target, avoided missed "
-            "interceptions or nitpicking/patch recipes, and checked your own context compaction health; (2) peer-check "
-            "every role visible at your layer (Layer 1: `Explorer`/`Experimenter`/`Maintainer` plus `Checker`-approved "
-            "`mature` nodes via `repair_pool`; Layer 2: `Supervisor`, outer `Checker`, and managed Layer-1 workers, "
-            "inner `Watchdog`, and inner `Checker`)."
+            "Honest self-and-peer check: whether prior `expected_delta_evidence` materialized in "
+            "raw files, whether you read complete modules and `artifacts/` directly, and how visible "
+            "workers and `Checker`-promoted `mature` nodes (plus outer `Supervisor`/outer `Checker` "
+            "when running at Layer 2) hold up against the real user goal and external floors."
         ),
     )
     steers: dict[SingleLineText, RequiredText] = Field(
@@ -630,8 +623,8 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
                 merge_prompts([user_hdr, review_body]),
                 auditor.audit_tools,
                 retry_prompt=(
-                    "Please write a brief, clear reply summarizing your firsthand findings if you "
-                    "have not already, then submit your check-in verdict via `submit_watchdog_audit`."
+                    "Your visible check-in analysis is already in context: call "
+                    "`submit_watchdog_audit` directly now without repeating your prose."
                 ),
             )
         except AgentKickedTurnError:
@@ -1098,7 +1091,7 @@ async def maybe_rotate_watchdog_causally(
                 "Never stop at `git diff` snippets, `numstat` counters, or `record.md` narratives: read modified core workspace source files and their upstream/downstream call chains in full, inspect `shared/` behavioral probes, and open raw `artifacts/` outputs and execution logs directly while re-reading `workflows/principles/` on every check-in.",
                 "Audit both yourself and visible roles against corruption: verify your own prior expectations and guard against rubber-stamp `observe`, missed interceptions, or nitpicking; cross-check `Checker`-approved `mature` nodes at Layer 1 (demoting/invalidating flawed promotions via `repair_pool`), and at Layer 2 audit both `Supervisor`/outer `Checker` and managed Layer-1 workers, inner `Watchdog`, and inner `Checker`.",
                 "Judge work by real user outcome per unit time and compute cost: stand on the strongest available open-source floor first, verify that the core mechanism genuinely fires by unpacking real output behavior distributions, and stay in tight tracking posture until training genuinely converges along its trajectory to the expected target level rather than relaxing after non-crashing smoke checks or mid-run plateaus.",
-                "Enforce clean single-owner deep modules with unabbreviated names, PEP 8 `_name` private internals paired with explicit `__all__` public contracts, zero shallow single-caller micro-helpers, plain everyday documentation free of insider buzzwords, real end-to-end verification with zero new isolated unit tests, and full principle-first `Turn1Briefing` handoffs with zero local code patch recipes.",
+                "Focus structural oversight on subsystem net simplicity, official target-framework idioms, single-owner deep modules (preserving `git log` physical safeguards and synchronized reader-facing docs), real end-to-end verification, and positive causal `Turn1Briefing` handoffs without surface syntax policing or local code patch recipes.",
             ),
             observed_defect_phenomena=tuple(reset_reasons),
             verified_code_and_env_facts=principle_facts,

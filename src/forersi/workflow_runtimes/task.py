@@ -160,8 +160,10 @@ class TaskConstraints(BaseModel):
     cost_budget: Annotated[FiniteFloat, Field(strict=True, gt=0)] | None = Field(
         default=None,
         description=(
-            "Maximum cumulative estimated LLM cost in USD across all roles for the entire session. "
-            "Revisions do not reset prior spend. Use null for no USD cost limit."
+            "Maximum cumulative estimated LLM cost in USD across all roles for the entire session "
+            "(use 80.0 as the default single-session USD budget when the user did not specify a "
+            "different figure and active models are priced; use null when models are unpriced or "
+            "the user requested no USD cap). Revisions do not reset prior spend."
         ),
     )
     harness_budgets: dict[RequiredText, HarnessBudget] = Field(

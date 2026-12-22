@@ -176,8 +176,9 @@ class ExperimentLeaseTable:
                         study_prompt,
                         spec.expected_tool_calls(),
                         retry_prompt=(
-                            f"Please make sure `{self.workflow.runbook_path}` is written on disk, "
-                            "give a brief clear summary reply, and call `complete_environment_study`."
+                            f"Your visible analysis is already in context: ensure "
+                            f"`{self.workflow.runbook_path}` is saved on disk and call "
+                            "`complete_environment_study` directly without repeating your prose."
                         ),
                         is_step_complete=self.workflow.runbook_path.is_file,
                     )
@@ -359,9 +360,10 @@ class ExperimentLeaseTable:
                         run_prompt,
                         spec.expected_tool_calls(),
                         retry_prompt=(
-                            "Please give a brief clear summary reply if needed, then settle or "
-                            "track your claimed/queued experiment via `submit_experiment_report`, "
-                            "`track_experiment`, `return_queued_experiment`, or `release_interrupted_lease`."
+                            "Your visible analysis is already in context: call "
+                            "`submit_experiment_report`, `track_experiment`, "
+                            "`return_queued_experiment`, or `release_interrupted_lease` directly "
+                            "now without repeating your prose."
                         ),
                     )
                 else:
@@ -453,9 +455,10 @@ class ExperimentLeaseTable:
                         check_prompt,
                         spec.expected_tool_calls(),
                         retry_prompt=(
-                            "Please give a brief clear summary reply if needed, then call "
+                            "Your visible analysis is already in context: call "
                             "`submit_experiment_report`, `track_experiment`, "
-                            "`return_queued_experiment`, or `release_interrupted_lease` for your due run(s)."
+                            "`return_queued_experiment`, or `release_interrupted_lease` for your "
+                            "due run(s) directly now without repeating your prose."
                         ),
                     )
 

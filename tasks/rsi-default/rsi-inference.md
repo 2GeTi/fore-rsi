@@ -21,6 +21,7 @@ To co-evolve alongside a live inference session, add the inner session launch co
 - Objectives: increase inner-session breakthrough rate per hour, keep multi-agent exploration and GPU evaluation collision-free, and reduce wasted LLM tokens and GPU cold-boot overhead.
 - Permitted scope inside candidate directories: `workflow.py` and submodules, `prompts/` Jinja2 block overrides, and `knowledge_base/` articles.
 - Fixed boundaries: do not modify `src/forersi/` core runtime source or active inner candidate worktrees, and do not hard-code single-incident recipes or workspace regex/AST linters.
+- Cost budget: $80 combined outer and inner estimated API spend.
 
 ## Agent team
 
