@@ -31,8 +31,8 @@ forersi --help
 | `resume` | 是 | 从最新断点继续已保存的会话，若已在运行则直接接入界面；支持搭配 `--detach` 后台恢复 |
 | `check` | 否 | 不创建会话目录，核验工作流包结构、状态图、MCP 工具签名与完整渲染提示词（校验 `rsi-default` 时自动联动底层任务工作流） |
 | `list` | 是 | 列出本地或远端已知会话及运行状态（不接受 `--session`） |
-| `stop` | 是 | 安全停止运行中的工作流宿主进程并保存断点（需指定 `--session`） |
-| `delete` | 否 | 停止相关进程，删除会话目录与关联对话日志，保留 `--cache-dir` 共享缓存（需指定 `--session`） |
+| `stop` | 是 | 安全停止工作流宿主进程，清理在跑后台实验进程并保存断点（需指定 `--session`） |
+| `delete` | 否 | 停止相关宿主与实验进程，删除会话目录与关联对话日志，保留 `--cache-dir` 共享缓存（需指定 `--session`） |
 
 在后台新建并启动会话：
 
@@ -132,7 +132,7 @@ forersi stop --ssh gpu-box --session sglang-opt
 | `PI_CODING_AGENT_DIR` | 覆盖 Pi 配置目录（默认 `~/.pi/agent`） |
 | `CODEX_HOME` | 覆盖 Codex 配置目录 |
 | `CLAUDE_CONFIG_DIR` | 覆盖 Claude Code 配置目录 |
-| `OPENAI_API_KEY`、`ANTHROPIC_API_KEY`、`CLAUDE_CODE_OAUTH_TOKEN`、`GEMINI_API_KEY`、`GOOGLE_API_KEY` | 无头环境下启动时自动读取的后端认证密钥或令牌 |
+| `OPENAI_API_KEY`、`ANTHROPIC_API_KEY`、`CLAUDE_CODE_OAUTH_TOKEN`、`GEMINI_API_KEY`、`GOOGLE_API_KEY` | 启动或 `resume` 时读取的后端认证密钥；`agy` 后端同时支持写入 `<session>/runtime/harnesses/agy/api_key`（`0600`）或携带新 `GEMINI_API_KEY` 执行 `forersi resume` 原地热更新，无需重启 `forersi-terminal` |
 | `GEMINI_API_KEYS` | 以逗号或空白分隔的显式 `GEMINI_API_KEY` 密钥池，按 `--harness agy` 成员槽位确定性分片固定（可由会话目录 `<session>/runtime/harnesses/agy/api_keys.json` 或 `api_key` 单独覆盖，并在回合边界热加载） |
 | `DEEPSEEK_API_KEY`、`OPENROUTER_API_KEY`、`MOONSHOT_API_KEY` | 供 Pi 调用模型及在账号与预算面板中查询可用余额的密钥 |
 | `AGY_ADC_AUTH` | 设为 `true` 时使用 Google Cloud ADC（`gcloud auth application-default login`）认证 Antigravity |

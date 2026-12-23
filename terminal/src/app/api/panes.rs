@@ -222,7 +222,13 @@ impl App {
                 .terminals
                 .get(&terminal_id)
                 .is_some_and(|terminal| terminal.dormant);
-            if !has_runtime && is_dormant {
+            let can_respawn_exited_argv = !params.argv.is_empty()
+                && self
+                    .state
+                    .terminals
+                    .get(&terminal_id)
+                    .is_some_and(|terminal| terminal.pending_agent_resume_plan.is_none());
+            if !has_runtime && (is_dormant || can_respawn_exited_argv) {
                 if let Err(error) = self.attach_runtime_to_dormant_pane(
                     ws_idx,
                     pane_id,

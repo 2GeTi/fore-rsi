@@ -23,24 +23,25 @@ Accounting rules from upstream production harnesses:
 - Split fixed process startup (`init`, `header`, `io`, `tensor instantiation`, `JIT compile`, `graph capture`, `warmup`) from steady-state request timing; never amortize startup into TTFT or TPOT.
 - Validate warmup by cache-hit criteria rather than total elapsed seconds: check populated compiler cache directories, graph-capture bucket logs, and zero JIT compilation events during the timed window. Mismatched warmup shapes silently warm the wrong kernel specializations.
 
-## 2. Bind persistent compiler and JIT caches across restarts and containers
+## 2. Bind per-host persistent compiler caches and verify multi-node connectivity
 
-Export a single persistent host cache root (never an unmounted `/tmp` inside `docker run --rm`, which wipes compiled binaries on container exit and costs 10-15 minutes per restart) and isolate `TORCH_EXTENSIONS_DIR` per port or worker slot so parallel CPU builds never contend on file locks:
+Export a persistent cache root (never an unmounted `/tmp` inside `docker run --rm`, which wipes compiled binaries on container exit and costs 10-15 minutes per restart). When multiple hosts share an NFS or Lustre filesystem, isolate every writable compiler and JIT cache under `<cache_dir>/hosts/<hostname>/` (and `TORCH_EXTENSIONS_DIR` per build slot) so concurrent nodes never corrupt SQLite/file locks or cross-host binaries, sharing only read-only `$CACHE_HOME/hf` weights and captured reference tensors across hosts:
 
 ```bash
-export CACHE_HOME="/path/to/persistent/host_cache"
-mkdir -p "$CACHE_HOME"/{triton,tilelang,inductor,flashinfer,sglang_jit,ccache,xdg,hf} \
-  "$CACHE_HOME/torch_ext/slot_${SLOT_ID:-0}"
+export CACHE_HOME="/path/to/persistent/cache_root"
+HOST_CACHE="$CACHE_HOME/hosts/$(hostname -s)"
+mkdir -p "$HOST_CACHE"/{triton,tilelang,inductor,flashinfer,sglang_jit,ccache,xdg} \
+  "$HOST_CACHE/torch_ext/slot_${SLOT_ID:-0}" "$CACHE_HOME/hf"
 
-export TRITON_CACHE_DIR="$CACHE_HOME/triton"
-export TILELANG_CACHE_DIR="$CACHE_HOME/tilelang"
-export TORCHINDUCTOR_CACHE_DIR="$CACHE_HOME/inductor"
+export TRITON_CACHE_DIR="$HOST_CACHE/triton"
+export TILELANG_CACHE_DIR="$HOST_CACHE/tilelang"
+export TORCHINDUCTOR_CACHE_DIR="$HOST_CACHE/inductor"
 export TORCHINDUCTOR_FX_GRAPH_CACHE=1
-export FLASHINFER_WORKSPACE_BASE="$CACHE_HOME/flashinfer"
-export SGLANG_JIT_CACHE_DIR="$CACHE_HOME/sglang_jit"
-export TORCH_EXTENSIONS_DIR="$CACHE_HOME/torch_ext/slot_${SLOT_ID:-0}"
-export CCACHE_DIR="$CACHE_HOME/ccache"
-export XDG_CACHE_HOME="$CACHE_HOME/xdg"
+export FLASHINFER_WORKSPACE_BASE="$HOST_CACHE/flashinfer"
+export SGLANG_JIT_CACHE_DIR="$HOST_CACHE/sglang_jit"
+export TORCH_EXTENSIONS_DIR="$HOST_CACHE/torch_ext/slot_${SLOT_ID:-0}"
+export CCACHE_DIR="$HOST_CACHE/ccache"
+export XDG_CACHE_HOME="$HOST_CACHE/xdg"
 export HF_HOME="$CACHE_HOME/hf"
 
 # Skip redundant startup version checks and 65k-shape eager precompile sweeps during iteration:
@@ -49,7 +50,7 @@ export SGLANG_SKIP_SGL_KERNEL_VERSION_CHECK=1
 export FLASHINFER_DISABLE_VERSION_CHECK=1
 ```
 
-When launching inside Docker, mount `-v "$CACHE_HOME:$CACHE_HOME"` explicitly and check any existing wrapper scripts (such as vendor `serve-*.sh` launchers) that override `TRITON_CACHE_DIR`, `TILELANG_CACHE_DIR`, or `TORCHINDUCTOR_CACHE_DIR` back to `/tmp`.
+When launching inside Docker, mount `-v "$CACHE_HOME:$CACHE_HOME"` explicitly and check any existing wrapper scripts (such as vendor `serve-*.sh` launchers) that override `TRITON_CACHE_DIR`, `TILELANG_CACHE_DIR`, or `TORCHINDUCTOR_CACHE_DIR` back to `/tmp`. On multi-node clusters, run a `<5 s` dual-ended cross-host connectivity and RDMA/NIC/GID consistency precheck during `STUDY_ENVIRONMENT`, scope `find` and `grep` strictly to session-owned directories (never scanning shared NFS/Lustre root trees), and make health-timeout watchdogs compiler-aware so active `compile_worker`, `ptxas`, `nvcc`, `mxcc`, or `tilelang` subprocesses compiling a cold long-context shape are never killed as a hung `/health` endpoint.
 
 ## 3. Verify checkpoint shards and pre-warm Host-RAM PageCache or GPU IPC
 
@@ -85,10 +86,10 @@ Always run `sglang-daemon stop` or `vllm-daemon stop` before changing `TP/DP/EP/
 
 ## Platform-specific cache variables
 
-- NVIDIA CUDA: also export `CUDA_CACHE_PATH="$CACHE_HOME/nv_ComputeCache"` and `CUDA_CACHE_MAXSIZE=2147483648` to persist PTX-to-SASS driver JIT binaries.
-- AMD ROCm / HIP: also export `MIOPEN_USER_DB_PATH="$CACHE_HOME/miopen_db"`, `MIOPEN_CUSTOM_CACHE_DIR="$CACHE_HOME/miopen_cache"`, and `PYTORCH_TUNABLEOP_FILENAME="$CACHE_HOME/tunableop_%d.csv"`.
-- MetaX MACA: ensure `MACA_PATH=/opt/maca` and `/opt/maca/lib:/opt/maca/lib64:/opt/maca/ompi/lib` sit on `LD_LIBRARY_PATH` before JIT compilation; persist `TILELANG_CACHE_DIR` and `TRITON_CACHE_DIR` on host disk because cold TileLang/MACA builds take 10-15 minutes.
-- Huawei Ascend NPU: also export `ASCEND_CACHE_PATH="$CACHE_HOME/ascend_atc"` and `TORCH_NPU_COMPILER_CACHE_DIR="$CACHE_HOME/npu_inductor"` so CANN graph/operator binaries persist across restarts.
+- NVIDIA CUDA: also export `CUDA_CACHE_PATH="$HOST_CACHE/nv_ComputeCache"` and `CUDA_CACHE_MAXSIZE=2147483648` to persist PTX-to-SASS driver JIT binaries per host.
+- AMD ROCm / HIP: also export `MIOPEN_USER_DB_PATH="$HOST_CACHE/miopen_db"`, `MIOPEN_CUSTOM_CACHE_DIR="$HOST_CACHE/miopen_cache"`, and `PYTORCH_TUNABLEOP_FILENAME="$HOST_CACHE/tunableop_%d.csv"`.
+- MetaX MACA: ensure `MACA_PATH=/opt/maca` and `/opt/maca/lib:/opt/maca/lib64:/opt/maca/ompi/lib` sit on `LD_LIBRARY_PATH` before JIT compilation; persist `TILELANG_CACHE_DIR` and `TRITON_CACHE_DIR` per host on disk because cold TileLang/MACA builds take 10-15 minutes.
+- Huawei Ascend NPU: also export `ASCEND_CACHE_PATH="$HOST_CACHE/ascend_atc"` and `TORCH_NPU_COMPILER_CACHE_DIR="$HOST_CACHE/npu_inductor"` so CANN graph/operator binaries persist across restarts.
 
 ## Attribution
 

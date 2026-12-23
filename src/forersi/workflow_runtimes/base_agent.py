@@ -104,6 +104,7 @@ class AgentState(StrEnum):
     READY = "ready"
     QUEUED = "queued"
     RUNNING = "running"
+    WAITING = "waiting"
     SLEEPING = "sleeping"
     PAUSING = "pausing"
     PAUSED = "paused"
@@ -246,11 +247,17 @@ class BaseAgent:
     # Read-only role queries, state properties, and inbox snapshots
     # ------------------------------------------------------------------
 
+    def has_inflight_external_wait(self) -> bool:
+        """Return whether this member is waiting at zero tokens on live external or downstream work."""
+        return False
+
     @property
     def idle_state(self) -> AgentState:
-        """Return post-turn resting state (`READY` for always-on Coordinator/entry, `SLEEPING` for workers)."""
+        """Return post-turn resting state (`READY` for Coordinator/entry, `WAITING` on in-flight wait, else `SLEEPING`)."""
         if self.role_name == "Coordinator" or self.agent_runtime.is_entry_pane:
             return AgentState.READY
+        if self.has_inflight_external_wait():
+            return AgentState.WAITING
         return AgentState.SLEEPING
 
     @property
@@ -1146,6 +1153,7 @@ class BaseAgent:
         if mode == "queue" and self.state in (
             AgentState.READY,
             AgentState.QUEUED,
+            AgentState.WAITING,
             AgentState.SLEEPING,
             AgentState.PAUSED,
         ):

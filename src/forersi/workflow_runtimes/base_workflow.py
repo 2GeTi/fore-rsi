@@ -42,6 +42,12 @@ from forersi.utils.paths import (
     write_private_text,
 )
 from forersi.workflow_runtimes.activity_log import ActivityRecord, append_activity_record
+from forersi.workflow_runtimes.member_state_snapshot import (
+    list_workflow_team_members,
+    publish_workflow_agent_states,
+    resolve_effective_member_state,
+    sync_workflow_sidebar_panes,
+)
 from forersi.workflow_runtimes.run_state import WorkflowState
 from forersi.workflow_runtimes.session_location import (
     read_session_workflow_record,
@@ -55,7 +61,7 @@ from forersi.workflow_runtimes.skills import (
     session_skills_root,
     snapshot_session_skills,
 )
-from forersi.workflow_runtimes.turn1_briefing import HandoffSection, should_rotate_conversation
+from forersi.workflow_runtimes.turn1_briefing import HandoffSection
 from forersi.workflow_runtimes.types import BASELINE_ID, RoleActivityKind
 from forersi.workflow_runtimes.workspace_provisioning import (
     prune_git_common_dir,
@@ -511,6 +517,19 @@ class BaseWorkflow(ABC):
         """Return `(workgroup_name, agent_name)` pairs active at pause when not `COMPLETED`."""
         return set()
 
+    def saved_live_member_states(self) -> dict[tuple[str, str], str]:
+        """Return `(workgroup_name, agent_name) -> state` for active checkpointed members on resume."""
+        return {}
+
+    def uninstantiated_member_state_entries(
+        self,
+        *,
+        paused_all: bool = False,
+    ) -> Sequence[dict[str, object]]:
+        """Return `agent_states.json` member entries for active checkpointed members not yet instantiated."""
+        _ = paused_all
+        return ()
+
     def saved_workgroup_member_names(self, workgroup_name: str) -> tuple[str, ...]:
         """Return saved member names belonging to `workgroup_name` awaiting lazy re-instantiation."""
         group = self.workgroups.workgroups_by_name.get(workgroup_name)
@@ -706,7 +725,40 @@ class BaseWorkflow(ABC):
         )
 
     @classmethod
-    def finalize_paused_session_stop(cls, session_directory: Path, reason: str) -> None:
+    async def cleanup_stopped_session_resources(
+        cls,
+        session_directory: Path,
+        *,
+        reason: str,
+        retire: bool = False,
+    ) -> None:
+        """Release persisted background or external session resources on explicit stop or delete."""
+        from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
+
+        sub_root = session_directory / WorkflowConfig.SUBWORKFLOWS_DIR_NAME
+        if not sub_root.is_dir():
+            return
+        resolved_self = (
+            session_directory.resolve() if session_directory.exists() else session_directory
+        )
+        with suppress(OSError):
+            child_dirs = [
+                entry
+                for entry in sorted(sub_root.iterdir())
+                if entry.is_dir() and not entry.is_symlink()
+            ]
+        for child_dir in child_dirs:
+            if child_dir.resolve() == resolved_self:
+                continue
+            child_cls = WorkflowRunner.resolve_saved_workflow_class(child_dir)
+            await child_cls.cleanup_stopped_session_resources(
+                child_dir,
+                reason=reason,
+                retire=retire,
+            )
+
+    @classmethod
+    async def finalize_paused_session_stop(cls, session_directory: Path, reason: str) -> None:
         """Finalize an already-paused session offline when the user terminates it from the UI."""
         from forersi.workflow_runtimes.exploration_pool import (
             ACTIVE_EXPLORATION_STATUSES,
@@ -737,26 +789,37 @@ class BaseWorkflow(ABC):
                     "mature" if item.exploration_id == BASELINE_ID and baseline_ok else "retired"
                 )
                 pool.update(item.exploration_id, status=status, branch_stop_reason=stop.reason)
-        reclaim_retired_workspaces(
-            pool,
-            session_directory / WorkflowConfig.WORKSPACES_DIR_NAME,
+        await cls.cleanup_stopped_session_resources(
+            session_directory,
+            reason=f"Workflow finalized (operator): {stop.reason}",
+            retire=True,
         )
-        record_path = (
-            WorkflowRunner.runtime_directory(session_directory) / WorkflowConfig.SESSION_RECORD_NAME
-        )
-        if record_path.is_file():
-            with suppress(OSError, UnicodeError, json.JSONDecodeError):
-                record = json.loads(record_path.read_text(encoding="utf-8"))
-                record["state"] = WorkflowState.STOPPED.value
-                record["stop_reason"] = stop.reason
-                write_private_text(record_path, json.dumps(record, indent=2) + "\n")
-        builtin_roots = tuple(getattr(cls, "knowledge_base_dirs", ()))
-        cls.render_session_report(
-            pool,
-            task.current_task.task_submission.goal,
-            outcome=stop.reason,
-            knowledge_base=KnowledgeBase(session_directory, builtin_roots=builtin_roots),
-        )
+
+        def _finalize_on_disk() -> None:
+            reclaim_retired_workspaces(
+                pool,
+                session_directory / WorkflowConfig.WORKSPACES_DIR_NAME,
+            )
+            record_path = (
+                WorkflowRunner.runtime_directory(session_directory)
+                / WorkflowConfig.SESSION_RECORD_NAME
+            )
+            if record_path.is_file():
+                with suppress(OSError, UnicodeError, json.JSONDecodeError):
+                    record = json.loads(record_path.read_text(encoding="utf-8"))
+                    record["state"] = WorkflowState.STOPPED.value
+                    record["stop_reason"] = stop.reason
+                    write_private_text(record_path, json.dumps(record, indent=2) + "\n")
+            builtin_roots = tuple(getattr(cls, "knowledge_base_dirs", ()))
+            assert task.current_task is not None
+            cls.render_session_report(
+                pool,
+                task.current_task.task_submission.goal,
+                outcome=stop.reason,
+                knowledge_base=KnowledgeBase(session_directory, builtin_roots=builtin_roots),
+            )
+
+        await asyncio.to_thread(_finalize_on_disk)
 
     def collect_usage(
         self,
@@ -1219,45 +1282,14 @@ class BaseWorkflow(ABC):
         include_retired: bool = False,
     ) -> list[dict[str, object]]:
         """Return live team member identities, active steps/nodes, harnesses, and native session IDs."""
-        from forersi.workflow_runtimes.base_agent import AgentState
-
-        role_filter = role.strip().lower() if role and role.strip() else None
-        workgroup_filter = workgroup.strip() if workgroup and workgroup.strip() else None
-        node_filter = node_id.strip() if node_id and node_id.strip() else None
-        members: list[dict[str, object]] = []
-        for group in self.workgroups.values():
-            if workgroup_filter is not None and group.workgroup_name != workgroup_filter:
-                continue
-            for agent in group.agents.values():
-                if not include_retired and agent.state == AgentState.RETIRED:
-                    continue
-                if role_filter is not None and agent.role_name.lower() != role_filter:
-                    continue
-                active_nodes = list(agent.active_usage_node_ids())
-                if node_filter is not None and node_filter not in active_nodes:
-                    continue
-                runtime = agent.agent_runtime
-                cfg = runtime.agent_config
-                files = runtime.conversation_files()
-                entry: dict[str, object] = {
-                    "member": f"{group.workgroup_name}/{agent.agent_name}",
-                    "workgroup": group.workgroup_name,
-                    "agent": agent.agent_name,
-                    "role": agent.role_name,
-                    "harness": runtime.harness_name,
-                    "model": cfg.model,
-                    "state": agent.state.value,
-                    "active_step": agent.active_step_name,
-                    "active_node_ids": active_nodes,
-                    "active_subagents": agent.active_subagent_count(),
-                    "max_subagents": agent.effective_max_subagents(),
-                    "native_session_id": runtime.native_session_id(),
-                    "transcript_path": str(files[-1]) if files else None,
-                }
-                if caller is not None:
-                    entry["is_self"] = agent is caller
-                members.append(entry)
-        return members
+        return list_workflow_team_members(
+            self,
+            caller=caller,
+            role=role,
+            workgroup=workgroup,
+            node_id=node_id,
+            include_retired=include_retired,
+        )
 
     async def deliver_agent_notice(
         self,
@@ -1536,28 +1568,8 @@ class BaseWorkflow(ABC):
         raise ValueError(f"Unknown team member {raw_member!r} (eligible members: {known_members}).")
 
     def effective_sidebar_state(self, agent: BaseAgent) -> str:
-        """Return `agent`'s published state, surfacing `'auth_required'` on entry/Coordinator and affected backends."""
-        raw = agent.state.value
-        if self.shutting_down or raw in ("retired", "failed"):
-            return raw
-        if self.auth_required_harnesses and (
-            agent.agent_runtime.is_entry_pane or agent.role_name == "Coordinator"
-        ):
-            return "auth_required"
-        if raw == "paused":
-            return raw
-        if raw == "sleeping" and (
-            agent.agent_runtime.is_entry_pane or agent.role_name == "Coordinator"
-        ):
-            return "ready"
-        if (
-            raw == "ready"
-            and not agent.agent_runtime.is_entry_pane
-            and agent.role_name != "Coordinator"
-            and agent.active_step_name is not None
-        ):
-            return "running"
-        return raw
+        """Return `agent`'s published state, surfacing `'auth_required'` on entry/Coordinator and resting waits."""
+        return resolve_effective_member_state(self, agent)
 
     def set_harness_auth_required(self, harness_name: str, required: bool) -> None:
         """Update live sign-in-required status for `harness_name` and refresh Coordinator/sidebar badges."""
@@ -1583,163 +1595,13 @@ class BaseWorkflow(ABC):
             loop = asyncio.get_running_loop()
         except RuntimeError:
             return
-        task = loop.create_task(self.sync_sidebar_auth_badges())
+        task = loop.create_task(sync_workflow_sidebar_panes(self, include_live_panes=True))
         self.auth_badge_sync_tasks.add(task)
         task.add_done_callback(self.auth_badge_sync_tasks.discard)
 
-    async def sync_sidebar_auth_badges(self) -> None:
-        """Push `effective_sidebar_state` to every mounted terminal pane (including `Coordinator`)."""
-        for group in self.workgroups.values():
-            for agent in list(group.agents.values()):
-                if agent.agent_runtime.pane_id is None or self.shutting_down:
-                    continue
-                await agent.agent_runtime.publish_agent_state_to_pane(
-                    self.effective_sidebar_state(agent)
-                )
-
     def publish_agent_states(self, *, paused_all: bool = False) -> None:
         """Persist `<session>/runtime/agent_states.json` for real-time `Agent team` visualization."""
-        if self.storage_abandoned or (self.shutting_down and not paused_all):
-            return
-        states_file = self.runtime_directory / "agent_states.json"
-        members: list[dict[str, object]] = []
-        for group in self.workgroups.values():
-            for agent in group.agents.values():
-                runtime = agent.agent_runtime
-                model, effort = runtime.model_selection()
-                files = runtime.conversation_files()
-                active_nodes = (
-                    () if paused_all else tuple(nid for nid in agent.active_usage_node_ids() if nid)
-                )
-                state_val = (
-                    "paused"
-                    if (paused_all and agent.state.value != "failed")
-                    else self.effective_sidebar_state(agent)
-                )
-                rotation_due = (not paused_all) and (
-                    should_rotate_conversation(
-                        compaction_events=agent.observed_compaction_events,
-                        latest_prompt_tokens=agent.last_observed_prompt_tokens,
-                        auto_compact_tokens=runtime.effective_auto_compact_tokens(),
-                        call_count=agent.observed_call_count,
-                    )
-                    is not None
-                )
-                tracker = agent.active_turn_work
-                turn_started = (
-                    round(float(tracker.activity_slice_start), 3)
-                    if (
-                        not paused_all
-                        and state_val == "running"
-                        and tracker is not None
-                        and tracker.attempt_active
-                    )
-                    else None
-                )
-                members.append(
-                    {
-                        "workgroup": group.workgroup_name,
-                        "agent": agent.agent_name,
-                        "role": agent.role_name,
-                        "activity_kind": agent.activity_kind,
-                        "harness": runtime.harness_name,
-                        "state": state_val,
-                        "step": None if paused_all else agent.active_step_name,
-                        "turn_started_at_seconds": turn_started,
-                        "item_ids": list(active_nodes),
-                        "model": model,
-                        "effort": effort,
-                        "active_subagents": 0 if paused_all else agent.active_subagent_count(),
-                        "max_subagents": agent.effective_max_subagents(),
-                        "native_session_id": runtime.native_session_id(),
-                        "transcript_path": str(files[-1]) if files else None,
-                        "compaction_events": agent.observed_compaction_events,
-                        "rotation_recommended": rotation_due,
-                    }
-                )
-        if self.standby and states_file.is_file():
-            live_keys = {(m["workgroup"], m["agent"]) for m in members}
-            with suppress(OSError, UnicodeError, json.JSONDecodeError):
-                existing = json.loads(states_file.read_text(encoding="utf-8"))
-                raw_members = existing.get("members") if isinstance(existing, dict) else None
-                if isinstance(raw_members, list):
-                    for entry in raw_members:
-                        if (
-                            isinstance(entry, dict)
-                            and (entry.get("workgroup"), entry.get("agent")) not in live_keys
-                        ):
-                            if paused_all and entry.get("state") != "failed":
-                                entry["state"] = "paused"
-                            if paused_all:
-                                entry["turn_started_at_seconds"] = None
-                            members.append(entry)
-        if paused_all and not members:
-            if not states_file.is_file():
-                return
-            with suppress(OSError, UnicodeError, json.JSONDecodeError):
-                existing = json.loads(states_file.read_text(encoding="utf-8"))
-                raw_members = existing.get("members") if isinstance(existing, dict) else None
-                if isinstance(raw_members, list) and raw_members:
-                    for entry in raw_members:
-                        if isinstance(entry, dict):
-                            if entry.get("state") != "failed":
-                                entry["state"] = "paused"
-                            entry["step"] = None
-                            entry["turn_started_at_seconds"] = None
-                            entry["item_ids"] = []
-                            entry["active_subagents"] = 0
-                    paused_payload = (
-                        json.dumps(
-                            {
-                                "members": raw_members,
-                                "role_activity_kinds": self.declared_role_activity_kinds(),
-                            },
-                            ensure_ascii=False,
-                        )
-                        + "\n"
-                    )
-                    write_private_text(states_file, paused_payload)
-                    st = states_file.stat()
-                    self.last_published_states_entry = (
-                        (st.st_mtime_ns, st.st_size),
-                        paused_payload,
-                    )
-            return
-
-        payload_obj: dict[str, object] = {
-            "members": members,
-            "role_activity_kinds": self.declared_role_activity_kinds(),
-        }
-        if not paused_all:
-            if self.auth_required_harnesses:
-                payload_obj["auth_required_harnesses"] = sorted(self.auth_required_harnesses)
-            if quota_notices := self.agent_scheduler.quota_notices_snapshot():
-                payload_obj["quota_notices"] = quota_notices
-            with suppress(OSError, sqlite3.Error, ValueError, RuntimeError):
-                for key, val in self.team_graph_metadata().items():
-                    if key != "members" and val:
-                        payload_obj[key] = val
-        payload = json.dumps(payload_obj, ensure_ascii=False) + "\n"
-        try:
-            current_stat = states_file.stat()
-            current_signature: tuple[int, int] | None = (
-                current_stat.st_mtime_ns,
-                current_stat.st_size,
-            )
-        except OSError:
-            current_signature = None
-        if (
-            not paused_all
-            and self.last_published_states_entry is not None
-            and current_signature is not None
-            and self.last_published_states_entry == (current_signature, payload)
-        ):
-            return
-        with suppress(OSError):
-            self.runtime_directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-            write_private_text(states_file, payload)
-            new_st = states_file.stat()
-            self.last_published_states_entry = ((new_st.st_mtime_ns, new_st.st_size), payload)
+        publish_workflow_agent_states(self, paused_all=paused_all)
 
     def persist_usage_coalesced(self, summary: SessionUsageSummary) -> None:
         """Write `runtime/usage.json` immediately on idle or coalesce rapid multi-agent bursts."""
@@ -2139,7 +2001,11 @@ class BaseWorkflow(ABC):
             workspaces = json.loads(ws_res.stdout).get("result", {}).get("workspaces", ())
             if not any(ws.get("workspace_id") == workspace_id for ws in workspaces):
                 return
-            paused_set = discover_saved_members(self.session_directory) if paused else set()
+            paused_set = (
+                (self.paused_checkpoint_members() or discover_saved_members(self.session_directory))
+                if paused
+                else set()
+            )
             await mount_saved_member_panes(
                 session_name,
                 self.session_directory,

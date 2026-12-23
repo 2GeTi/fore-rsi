@@ -3,6 +3,7 @@
 
 """Replay-safe stdlib launcher starting or resuming a native `agy` TUI conversation."""
 
+import json
 import os
 import signal
 import subprocess
@@ -14,6 +15,7 @@ from uuid import UUID
 
 __all__ = [
     "SHUTDOWN_GRACE_SECONDS",
+    "apply_session_api_key_override",
     "main",
     "read_conversation_args",
     "run_without_controlling_tty",
@@ -41,6 +43,7 @@ def main() -> None:
             +-- Other POSIX       --> `os.execv(executable, argv)`
     """
     id_path_arg, executable, *options = sys.argv[1:]
+    apply_session_api_key_override()
     conversation_args = read_conversation_args(Path(id_path_arg)) if id_path_arg else []
     argv = [executable, *conversation_args, *options]
     if os.name == "nt":
@@ -222,6 +225,61 @@ def terminate_child_process_group(proc: subprocess.Popen[bytes]) -> None:
     if proc.poll() is None:
         with suppress(OSError):
             proc.wait()
+
+
+def apply_session_api_key_override() -> None:
+    """Overlay manual `<session>/runtime/harnesses/agy/api_key` onto `os.environ` and `--settings`."""
+    raw_key_file = os.environ.get("FORERSI_AGY_API_KEY_FILE", "").strip()
+    candidate_files: list[Path] = []
+    if raw_key_file:
+        key_path = Path(raw_key_file)
+        candidate_files.append(key_path)
+        # Walk `<root>/subworkflows/<name>/runtime/harnesses/agy/api_key` up to `<root>/runtime/harnesses/agy/api_key`.
+        current_session = key_path.parent.parent.parent.parent
+        for _ in range(3):
+            if current_session.parent.name != "subworkflows":
+                break
+            current_session = current_session.parent.parent
+            parent_key = current_session / "runtime" / "harnesses" / "agy" / "api_key"
+            if parent_key not in candidate_files:
+                candidate_files.append(parent_key)
+
+    resolved_file_key = ""
+    for candidate in candidate_files:
+        if candidate.with_name("api_keys.json").is_file():
+            break
+        if not candidate.is_file():
+            continue
+        if os.name != "nt":
+            with suppress(OSError):
+                if (candidate.stat().st_mode & 0o777) != 0o600:
+                    os.chmod(candidate, 0o600)
+        with suppress(OSError, UnicodeError):
+            for raw_line in candidate.read_text(encoding="utf-8").splitlines():
+                cleaned = raw_line.strip()
+                if cleaned and not cleaned.startswith("#"):
+                    resolved_file_key = cleaned
+                    break
+        if resolved_file_key:
+            break
+
+    adc_enabled = os.environ.get("AGY_ADC_AUTH", "").strip().lower() == "true"
+    if resolved_file_key and not adc_enabled:
+        os.environ["GEMINI_API_KEY"] = resolved_file_key
+
+    effective_key = os.environ.get("GEMINI_API_KEY", "").strip()
+    raw_settings = os.environ.get("FORERSI_AGY_SETTINGS_FILE", "").strip()
+    if effective_key and not adc_enabled and raw_settings:
+        settings_path = Path(raw_settings)
+        if settings_path.is_file():
+            with suppress(OSError, UnicodeError, ValueError):
+                parsed = json.loads(settings_path.read_text(encoding="utf-8"))
+                if isinstance(parsed, dict) and parsed.get("modelProvider") != "gemini":
+                    parsed["modelProvider"] = "gemini"
+                    settings_path.write_text(
+                        json.dumps(parsed, ensure_ascii=False) + "\n",
+                        encoding="utf-8",
+                    )
 
 
 def read_conversation_args(id_file: Path) -> list[str]:

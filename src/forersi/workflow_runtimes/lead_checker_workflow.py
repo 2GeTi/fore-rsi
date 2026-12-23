@@ -43,6 +43,7 @@ from forersi.workflow_runtimes.exploration_pool import (
     ExplorationItem,
     ExplorationPool,
 )
+from forersi.workflow_runtimes.member_state_snapshot import build_saved_member_state_entry
 from forersi.workflow_runtimes.run_state import WorkflowState
 from forersi.workflow_runtimes.session_location import rebase_session_internal_path
 from forersi.workflow_runtimes.step_tools import StepModelValidator
@@ -395,7 +396,7 @@ class LeadCheckerPoolWorkflow[
             ) from error
 
     @classmethod
-    def finalize_paused_session_stop(cls, session_directory: Path, reason: str) -> None:
+    async def finalize_paused_session_stop(cls, session_directory: Path, reason: str) -> None:
         """Finalize an already-paused session offline when terminated from `forersi stop` or the UI."""
         task = Task(session_directory, auto_start_clock=False)
         if task.current_task is None:
@@ -417,8 +418,11 @@ class LeadCheckerPoolWorkflow[
                         status="retired",
                         branch_stop_reason=stop.reason,
                     )
-            with suppress(OSError):
-                reclaim_retired_workspaces(pool, session_directory / "workspaces")
+        await cls.cleanup_stopped_session_resources(
+            session_directory,
+            reason=f"Workflow finalized (operator): {stop.reason}",
+            retire=True,
+        )
         saved_checkpoint = load_pool_checkpoint(session_directory, cls.checkpoint_cls)
         save_pool_checkpoint(
             session_directory,
@@ -432,7 +436,8 @@ class LeadCheckerPoolWorkflow[
                 }
             ),
         )
-        cls.finalize_stopped_pool_artifacts(
+        await asyncio.to_thread(
+            cls.finalize_stopped_pool_artifacts,
             session_directory,
             pool,
             task.current_task.task_submission.goal,
@@ -872,6 +877,63 @@ class LeadCheckerPoolWorkflow[
     # ------------------------------------------------------------------
     # Standby, operator steering, stop handling, and checkpoint helpers
     # ------------------------------------------------------------------
+
+    def lead_saved_idle_state(self) -> str:
+        """Return the running idle state (`'waiting'` or `'sleeping'`) for an uninstantiated lead member."""
+        return "sleeping"
+
+    def saved_live_member_states(self) -> dict[tuple[str, str], str]:
+        """Return `(workgroup_name, agent_name) -> state` for active checkpointed members on resume."""
+        if self.prior_state == WorkflowState.COMPLETED and not self.active_event.is_set():
+            return {}
+        states: dict[tuple[str, str], str] = {}
+        if self.checkpoint.coordinator_name:
+            states[self.config.GLOBAL_WORKGROUP_NAME, self.checkpoint.coordinator_name] = "ready"
+        if lead_name := self.saved_lead_agent_name:
+            states[self.lead_workgroup_name, lead_name] = self.lead_saved_idle_state()
+        if self.checkpoint.checker_name:
+            states[self.checker_workgroup_name, self.checkpoint.checker_name] = "sleeping"
+        return states
+
+    def uninstantiated_member_state_entries(
+        self,
+        *,
+        paused_all: bool = False,
+    ) -> Sequence[dict[str, object]]:
+        """Return `agent_states.json` member entries for saved lead/checker members not yet spawned."""
+        if self.prior_state == WorkflowState.COMPLETED and not self.active_event.is_set():
+            return ()
+        entries: list[dict[str, object]] = []
+        if lead_name := self.saved_lead_agent_name:
+            lead_group = self.workgroups.workgroups_by_name.get(self.lead_workgroup_name)
+            if lead_group is None or lead_name not in lead_group.agents:
+                obs_cid = getattr(self.checkpoint, "observing_candidate_id", None)
+                item_ids = (str(obs_cid),) if isinstance(obs_cid, str) and obs_cid else ()
+                entries.append(
+                    build_saved_member_state_entry(
+                        self,
+                        workgroup=self.lead_workgroup_name,
+                        agent_name=lead_name,
+                        role_name=self.lead_role_cls.role_name,
+                        state=self.lead_saved_idle_state(),
+                        item_ids=item_ids,
+                        paused_all=paused_all,
+                    )
+                )
+        if checker_name := self.checkpoint.checker_name:
+            checker_group = self.workgroups.workgroups_by_name.get(self.checker_workgroup_name)
+            if checker_group is None or checker_name not in checker_group.agents:
+                entries.append(
+                    build_saved_member_state_entry(
+                        self,
+                        workgroup=self.checker_workgroup_name,
+                        agent_name=checker_name,
+                        role_name=self.checker_role_cls.role_name,
+                        state="sleeping",
+                        paused_all=paused_all,
+                    )
+                )
+        return entries
 
     def paused_checkpoint_members(self) -> set[tuple[str, str]]:
         """Return `(workgroup_name, agent_name)` pairs active at pause when not `COMPLETED`."""

@@ -459,13 +459,22 @@ class AntigravityAgentRuntime(AgentRuntime):
         """
         candidate_dirs: list[Path] = []
         if workflow_directory is not None:
-            candidate_dirs.append(cls.harness_dir(workflow_directory))
-            if workflow_directory.parent.name == "subworkflows":
-                candidate_dirs.append(cls.harness_dir(workflow_directory.parent.parent))
+            current = workflow_directory.expanduser().resolve()
+            for _ in range(4):
+                agy_dir = cls.harness_dir(current)
+                if agy_dir not in candidate_dirs:
+                    candidate_dirs.append(agy_dir)
+                if current.parent.name != "subworkflows":
+                    break
+                current = current.parent.parent
 
         for agy_dir in candidate_dirs:
             pool_file = agy_dir / AGY_API_KEYS_FILENAME
             if pool_file.is_file():
+                if os.name != "nt":
+                    with suppress(OSError):
+                        if (pool_file.stat().st_mode & 0o777) != 0o600:
+                            os.chmod(pool_file, 0o600)
                 try:
                     raw_pool = json.loads(pool_file.read_text(encoding="utf-8"))
                 except (OSError, json.JSONDecodeError):
@@ -505,6 +514,10 @@ class AntigravityAgentRuntime(AgentRuntime):
 
             single_file = agy_dir / AGY_SINGLE_API_KEY_FILENAME
             if single_file.is_file():
+                if os.name != "nt":
+                    with suppress(OSError):
+                        if (single_file.stat().st_mode & 0o777) != 0o600:
+                            os.chmod(single_file, 0o600)
                 with suppress(OSError):
                     for raw_line in single_file.read_text(encoding="utf-8").splitlines():
                         cleaned = raw_line.strip()
@@ -669,18 +682,26 @@ class AntigravityAgentRuntime(AgentRuntime):
         command.extend(resolve_agy_model_args(self.agent_config.model, self.agent_config.effort))
         return command
 
-    def launch_environment(self) -> dict[str, str]:
+    def launch_environment(self) -> dict[str, str | None]:
         """Return pane environment variables configuring compaction, auth passthrough, status, and hooks."""
         compact_tokens = resolve_auto_compact_tokens(
             self.agent_config.model,
             target=self.agent_config.auto_compact_tokens,
         )
-        environment = {
+        adc_auth = os.environ.get("AGY_ADC_AUTH", "").strip()
+        gemini_api_key = self.resolve_member_gemini_api_key()
+        environment: dict[str, str | None] = {
             "HERDR_AGENT": self.harness_name,
+            "GEMINI_API_KEY": gemini_api_key or None,
+            "AGY_ADC_AUTH": adc_auth or None,
             "AGY_CLI_AUTO_COMPACT_OVERRIDE": os.environ.get(
                 "AGY_CLI_AUTO_COMPACT_OVERRIDE", str(compact_tokens)
             ),
             "FORERSI_AGY_TURN_HOOK": str(stage_agy_script("turn_events.py")),
+            "FORERSI_AGY_API_KEY_FILE": str(
+                (self.harness_directory / AGY_SINGLE_API_KEY_FILENAME).resolve()
+            ),
+            "FORERSI_AGY_SETTINGS_FILE": str(self.settings_file.resolve()),
             **status_line_environment(
                 self.status_file,
                 id_file=self.id_file,
@@ -688,12 +709,6 @@ class AntigravityAgentRuntime(AgentRuntime):
                 user_statusline=self.user_statusline_command,
             ),
         }
-        adc_auth = os.environ.get("AGY_ADC_AUTH", "").strip()
-        if adc_auth:
-            environment["AGY_ADC_AUTH"] = adc_auth
-        gemini_api_key = self.resolve_member_gemini_api_key()
-        if gemini_api_key:
-            environment["GEMINI_API_KEY"] = gemini_api_key
         return environment
 
     async def wait_for_dispatch_ready(self, agent: dict[str, object]) -> None:

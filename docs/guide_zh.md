@@ -253,7 +253,7 @@ ForeRSI 将单场会话的账单消耗与账号剩余额度分开记录，支持
 在本地运行中或可恢复的会话里，切到 `Work progress` 按 `b` 可打开账号与预算面板（已结束的根会话与 `--ssh` 远程镜像不查本机账号余量）：
 
 - 目录隔离多账号：在 Codex、Claude Code 与 Pi 下点击新增账号按钮，会在独立配置目录中调用原生 CLI 登录，不会覆盖宿主机全局默认凭据。登录成功才启用新账号，中途按 `Ctrl+C` 取消不影响原账号；运行中的成员会在回合边界平滑切换并保留对话上下文。
-- Antigravity 换号与多密钥分片：桌面端使用操作系统钥匙串保存单实例登录态，点击换号按钮会原地运行 `agy acp --login`。多槽位并发调用 API 触及单把密钥的每分钟输入 Token 上限时，可通过 `GEMINI_API_KEYS="keyA,keyB"` 或会话内 `<session>/runtime/harnesses/agy/api_keys.json`（写成 `["keyA", "keyB"]` 或 `{"keys": [...], "assignments": {"explorers/explorer-1": 0}}`）显式提供多把授权密钥；各成员槽位固定绑定同一把密钥以保留提示词缓存，运行中修改 `api_keys.json` 会在回合边界平滑生效，无需重启会话。
+- Antigravity 换号、单密钥热更新与多密钥分片：桌面端使用操作系统钥匙串保存单实例登录态，点击换号按钮会原地运行 `agy acp --login`。使用单把 `GEMINI_API_KEY` 时，直接更新 `<session>/runtime/harnesses/agy/api_key`（`0600`）或携带新 `GEMINI_API_KEY` 执行 `forersi resume --session <name>`，TUI 窗格与后台回合会原地热生效，无需重启终端服务。多槽位并发调用 API 触及单把密钥的每分钟输入 Token 上限时，可通过 `GEMINI_API_KEYS="keyA,keyB"` 或会话内 `<session>/runtime/harnesses/agy/api_keys.json`（写成 `["keyA", "keyB"]` 或 `{"keys": [...], "assignments": {"explorers/explorer-1": 0}}`）显式提供多把授权密钥；各成员槽位固定绑定同一把密钥以保留提示词缓存，运行中修改 `api_keys.json` 会在回合边界平滑生效，无需重启会话。
 - 额度与 API 余额：面板展示 Codex、Claude Code 与 Antigravity 的滚动窗口剩余比例与重置时刻；当 Pi 启用标准 DeepSeek、OpenRouter 或 Moonshot 密钥时，同步展示可用余额。
 - 本地缓存刷新：查询结果在本地缓存 5 分钟，关闭面板后不会在后台轮询；需要最新读数时点击面板内的刷新按钮。
 
@@ -287,12 +287,14 @@ forersi --session nightly-run
 
 | 界面按钮或开关 | 作用 |
 | --- | --- |
-| `[|| 暂停]` / `[▶ 恢复运行]` | 安全暂停所有成员并保存断点，或从最新断点恢复执行 |
-| `[■ 终止]` | 结束当前会话并整理最终报告 |
+| `[|| 暂停]` / `[▶ 恢复运行]` | 暂停新回合调度并保存断点，同时保留健康运行中的后台实验租约，恢复后直接无缝续接 |
+| `[■ 终止]` | 停止所有成员与后台在跑实验进程，结束会话并整理最终报告 |
 | `[后台运行]`（英文 `detach`） | 仅关闭当前终端查看窗口，让工作流留在后台继续运行 |
 | `[+2h 并恢复]`、`[+$80 并恢复]`、`[+500M 并恢复]` | 遇到时长、美元或 Token 预算上限暂停时，一键追加额度并立即续跑 |
 | `[去登录 / 换号]` | 登录态失效或单账号限流时，直接打开账号面板完成登录或切换备选账号 |
 | `[○ 自动续跑]` | 开启后在服务商返回的确定性额度重置时刻到期后自动恢复，与命令行 `--auto-resume-on-quota-reset` 对应 |
+
+点击 `[|| 暂停]` 或因触达预算、API 额度上限进入暂停时，系统只停止发起新的模型回合，不会触发 `cleanup_command` 强杀正在健康运行的后台压测；恢复运行后，`Experimenter` 会直接检查原进程与已落盘的 `artifacts/` 结果，避免多卡长实验因暂停或换号作废。显式执行 `forersi stop`、`forersi delete`、连按两次 `Ctrl+C` 或点击 `[■ 终止]` 时，则会立即终止本地与远端实验进程以释放加速卡。
 
 当会话因触达活跃时长、美元（默认 `$80`）或 Token 预算上限而暂停时，运行 `forersi --session nightly-run` 打开面板点击顶部提示栏的一键追加恢复按钮（或按 `b` 在账号与预算面板输入新上限并恢复）；也可以运行 `forersi resume --session nightly-run` 后在聊天窗让 Coordinator 上调预算（命令行的 `--budget` 参数仅用于 `forersi check` 预检）。
 
@@ -385,7 +387,7 @@ forersi resume --session /data/runs/sglang-round1
 
 ### Work progress 界面与快捷键
 
-左侧边栏列出所有角色对话窗格、运行状态按钮、账号与预算入口，以及内嵌或关联的子会话列表。点击任意条目即可切换窗格；选中运行中的子会话或 `--ssh` 远端会话的 Coordinator 时，会按需直连其原生交互终端。
+左侧边栏列出所有角色对话窗格、运行状态按钮、账号与预算入口，以及内嵌或关联的子会话列表。左侧边栏与 `Work progress` 的 Agent 团队拓扑卡片会明确区分 `运行中`（当前正在执行大模型回合）、`等待中`（零 Token 挂起等待后台在途实验、排队评测、独立 `Checker` 盲审或运行中的内层子会话唤醒）与 `休眠`（名下无任何在途等待工作的真正空闲态）。点击任意条目即可切换窗格；选中运行中的子会话或 `--ssh` 远端会话的 Coordinator 时，会按需直连其原生交互终端。
 
 在 `Work progress` 焦点下可直接使用的快捷键：
 

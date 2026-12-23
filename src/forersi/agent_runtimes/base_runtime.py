@@ -598,7 +598,14 @@ class AgentRuntime(ABC):
                 or self.is_entry_pane
                 or self.dormant
                 or self.turn_in_progress
-                or self.current_pane_state not in {"sleeping", "paused", "retired", "failed"}
+                or self.current_pane_state
+                not in {
+                    "waiting",
+                    "sleeping",
+                    "paused",
+                    "retired",
+                    "failed",
+                }
             ):
                 return
             await self.suspend_to_dormant_pane()
@@ -1124,7 +1131,7 @@ class AgentRuntime(ABC):
         """
         async with self.pane_state_lock:
             self.current_pane_state = state
-            if state in {"ready", "sleeping", "paused", "retired", "failed"}:
+            if state in {"ready", "waiting", "sleeping", "paused", "retired", "failed"}:
                 self.turn_in_progress = False
             if self.pane_id is None:
                 return
@@ -1145,6 +1152,7 @@ class AgentRuntime(ABC):
                 )
         if bool(self.workspace_id) and state in {
             "ready",
+            "waiting",
             "sleeping",
             "paused",
             "retired",

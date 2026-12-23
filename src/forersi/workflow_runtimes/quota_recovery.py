@@ -20,6 +20,7 @@ recovers automatically across three symmetric execution modes without burning id
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import math
@@ -1169,22 +1170,13 @@ def run_quota_resume_watcher_cli(argv: list[str]) -> int:
     if argv and argv[0] == "--finalize-paused-stop":
         if len(argv) != 2:
             return 2
-        # Break import cycle with workflow_runtimes.base_workflow / loader / workflow_runner.
-        from forersi.workflow_runtimes.base_workflow import BaseWorkflow
-        from forersi.workflow_runtimes.loader import load_workflow_class
         from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 
         target_directory = Path(argv[1]).resolve()
-        saved_record = WorkflowRunner.read_workflow_session(target_directory)
-        inferred_workflow_name = WorkflowRunner.infer_saved_workflow_name(
-            target_directory, saved_record
+        workflow_class = WorkflowRunner.resolve_saved_workflow_class(target_directory)
+        asyncio.run(
+            workflow_class.finalize_paused_session_stop(target_directory, "Stopped from UI")
         )
-        workflow_spec = str((saved_record or {}).get("workflow_spec") or inferred_workflow_name)
-        try:
-            workflow_class: type[BaseWorkflow] = load_workflow_class(workflow_spec)
-        except (ImportError, AttributeError, OSError, ValueError, RuntimeError, SyntaxError):
-            workflow_class = BaseWorkflow
-        workflow_class.finalize_paused_session_stop(target_directory, "Stopped from UI")
         WorkflowRunner.stop_request_path(target_directory).unlink(missing_ok=True)
         return 0
     if len(argv) != 4:

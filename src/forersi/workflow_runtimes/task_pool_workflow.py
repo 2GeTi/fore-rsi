@@ -74,6 +74,7 @@ from forersi.workflow_runtimes.exploration_pool import (
     ExplorationPool,
 )
 from forersi.workflow_runtimes.knowledge_base import KnowledgeBase
+from forersi.workflow_runtimes.member_state_snapshot import sync_workflow_sidebar_panes
 from forersi.workflow_runtimes.metric_comparisons import FRONTIER_BRIEF_FILENAME
 from forersi.workflow_runtimes.oversight_spend import (
     read_parent_outer_session_dir,
@@ -300,11 +301,16 @@ class TaskPoolWorkflow(BaseWorkflow):
                 initial_state=None,
             )
             if self.resume:
+                live_states = self.saved_live_member_states()
+                fallback_state = (
+                    "retired" if (live_states or self.paused_checkpoint_members()) else "sleeping"
+                )
                 await mount_saved_member_panes(
                     self.terminal_session_name,
                     self.session_directory,
                     workspace_id,
-                    default_state="sleeping",
+                    member_states=live_states,
+                    default_state=fallback_state,
                     role_configs=self.saved_standby_role_configs(),
                     skip_members=(
                         (
@@ -318,8 +324,11 @@ class TaskPoolWorkflow(BaseWorkflow):
         self.workgroups.global_workgroup.saved_agent_names[coordinator_class.role_name] = (
             coordinator.agent_name
         )
-        if not self.standby:
+        if self.standby:
+            self.publish_agent_states(paused_all=True)
+        else:
             self.save_checkpoint()
+            self.publish_agent_states()
         return coordinator
 
     async def focus_work_progress_if_viewing_key(self, managed_key: str) -> None:
@@ -782,6 +791,8 @@ class TaskPoolWorkflow(BaseWorkflow):
         self.was_activated = True
         self.active_event.set()
         self.save_checkpoint()
+        self.publish_agent_states()
+        await sync_workflow_sidebar_panes(self)
 
     async def wait_until_active(self) -> None:
         """Block until `active_event` or `stop_requested` fires."""

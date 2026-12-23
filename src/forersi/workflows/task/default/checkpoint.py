@@ -105,6 +105,7 @@ class TaskDefaultWorkflowCheckpoint(BaseModel):
     network_reachability: str = ""
     last_impasse_restudy_settled_count: int = 0
     suggested_orthogonal_tracks: int = 0
+    last_infra_frontier_id: str | None = None
     requested_directions: list[str] = Field(default_factory=list)
     experimenter_pool_agents: list[str] = Field(default_factory=list)
     experiment_resource_units: dict[str, str] = Field(default_factory=dict)

@@ -1173,11 +1173,14 @@ fn render_row(
             let agent_state = match (raw_agent_state, session_wf_status) {
                 (Some("auth_required"), _) if has_budget_entry => Some("sleeping"),
                 (
-                    Some("running" | "queued" | "ready" | "sleeping" | "pausing" | "paused"),
+                    Some(
+                        "running" | "queued" | "ready" | "waiting" | "sleeping" | "pausing"
+                        | "paused",
+                    ),
                     Some("completed" | "stopped_condition"),
                 ) if !is_global_entry => Some("retired"),
                 (
-                    Some("running" | "queued" | "ready" | "sleeping" | "pausing"),
+                    Some("running" | "queued" | "ready" | "waiting" | "sleeping" | "pausing"),
                     Some(
                         "paused" | "stopped" | "stopped_budget" | "stopped_deadline"
                         | "interrupted" | "failed",
@@ -1205,6 +1208,7 @@ fn render_row(
             let state_color = match agent_state {
                 Some("ready") => palette.blue,
                 Some("running") => palette.green,
+                Some("waiting") => palette.teal,
                 Some("auth_required" | "queued" | "pausing") => palette.yellow,
                 Some("sleeping" | "paused") => palette.overlay1,
                 Some("retired") => palette.overlay0,
@@ -1213,12 +1217,19 @@ fn render_row(
             };
             let status = if agent_state == Some("auth_required") {
                 crate::api::types::AgentStatus::Blocked
+            } else if agent_state == Some("waiting") {
+                crate::api::types::AgentStatus::Idle
             } else if matches!(agent_state, Some("paused" | "retired" | "sleeping")) {
                 crate::api::types::AgentStatus::Unknown
             } else {
                 agent
                     .map(|agent| agent.agent_status)
                     .unwrap_or(crate::api::types::AgentStatus::Unknown)
+            };
+            let icon_color = if agent_state == Some("waiting") {
+                palette.teal
+            } else {
+                status_color(status, palette)
             };
             let status_icon = status_icon(status, context.config.status_indicators);
             let status_icon_width = display_width(status_icon);
@@ -1251,7 +1262,7 @@ fn render_row(
                 content.y,
                 status_icon_width,
                 status_icon,
-                Style::default().fg(status_color(status, palette)),
+                Style::default().fg(icon_color),
             );
             put_text(
                 buffer,
@@ -1504,6 +1515,7 @@ fn compact_agent_state(state: &str, is_zh: bool) -> &str {
         "queued" => "排队",
         "running" => "运行",
         "auth_required" => "需登录",
+        "waiting" => "等待",
         "sleeping" => "休眠",
         "pausing" | "paused" => "暂停",
         "retired" => "结束",
@@ -1524,6 +1536,7 @@ fn localized_agent_state(state: &str, is_zh: bool) -> &str {
         "queued" => "排队中",
         "running" => "运行中",
         "auth_required" => "需登录",
+        "waiting" => "等待中",
         "sleeping" => "休眠",
         "pausing" => "暂停中",
         "paused" => "已暂停",

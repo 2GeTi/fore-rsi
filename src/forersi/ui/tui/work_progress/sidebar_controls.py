@@ -35,7 +35,6 @@ from forersi.utils.terminal import (
 )
 from forersi.workflow_runtimes.base_workflow import BaseWorkflow
 from forersi.workflow_runtimes.exploration_pool import SessionProgress, format_seconds
-from forersi.workflow_runtimes.loader import load_workflow_class
 from forersi.workflow_runtimes.quota_recovery import (
     effective_quota_auto_resume_enabled,
     quota_auto_resume_due_signature,
@@ -407,20 +406,8 @@ async def terminate_root_session(
     if root_workflow_state == WorkflowState.RUNNING or root_standby_live:
         write_private_text(WorkflowRunner.stop_request_path(root_session_directory), "finish\n")
         return
-    saved_record = WorkflowRunner.read_workflow_session(root_session_directory)
-    inferred_wf_name = WorkflowRunner.infer_saved_workflow_name(
-        root_session_directory, saved_record
-    )
-    wf_spec = str((saved_record or {}).get("workflow_spec") or inferred_wf_name)
-    try:
-        wf_cls: type[BaseWorkflow] = load_workflow_class(wf_spec)
-    except (ImportError, OSError, ValueError, TypeError, RuntimeError):
-        wf_cls = BaseWorkflow
-    await asyncio.to_thread(
-        wf_cls.finalize_paused_session_stop,
-        root_session_directory,
-        "Stopped from UI",
-    )
+    wf_cls = WorkflowRunner.resolve_saved_workflow_class(root_session_directory)
+    await wf_cls.finalize_paused_session_stop(root_session_directory, "Stopped from UI")
 
 
 async def build_budget_settings_modal(

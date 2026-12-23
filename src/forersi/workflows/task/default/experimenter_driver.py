@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from forersi.reporting import BASELINE_ID
+from forersi.reporting.frontier_lineage import rank_mature_frontier_nodes
 from forersi.utils.prompt_renderer import merge_prompts
 from forersi.workflow_runtimes.base_agent import AgentState
 from forersi.workflow_runtimes.experiment_report import (
@@ -79,10 +80,14 @@ class ExperimentLeaseTable:
         self.runbook_ready: bool = False
         self.study_in_progress: bool = False
         self.reference_adoption_resolved: bool = False
+        self.last_infra_frontier_id: str | None = None
         self.saved_agent_names: list[str] = []
         self._worker_tasks: dict[int, asyncio.Task[None]] = {}
         self._live_worker_agents: dict[int, ExperimenterAgent] = {}
+        self._pending_handoff_by_worker: dict[int, str] = {}
         self._agent_lock = asyncio.Lock()
+        self._proactive_infra_agent: ExperimenterAgent | None = None
+        self._proactive_infra_preempted: bool = False
 
     async def run_experimenter_worker(
         self,
@@ -92,8 +97,9 @@ class ExperimentLeaseTable:
         """Drive one `Experimenter` worker slot across `EXPERIMENTER_STATE_GRAPH`.
 
         Called by `TaskDefaultWorkflow.run_workflow` for each authorized `Experimenter` slot.
-        Releases and requeues any held hardware leases on `AgentKickedTurnError` or
-        `AgentQuotaExhaustedError` so queued candidate measurements never stall on an orphaned unit.
+        Releases and requeues held hardware leases on `AgentKickedTurnError`, while preserving
+        live background experiment leases across `AgentQuotaExhaustedError` failover and live
+        backend switches so running measurements never lose in-flight progress.
 
         Worker step loop:
             STUDY_ENVIRONMENT (worker 0 writes shared/experiment_runbook.md)
@@ -243,13 +249,100 @@ class ExperimentLeaseTable:
                         worker_index < desired_workers
                         and self.workflow.agent_scheduler.has_healthy_quota((ExperimenterAgent,))
                     ):
-                        agent = await self.ensure_worker_agent(worker_index, workspace_id, agent)
+                        agent = await self.ensure_worker_agent(
+                            worker_index,
+                            workspace_id,
+                            agent,
+                            park_idle=True,
+                        )
                         has_inbox = bool(agent.inbox)
                     else:
                         await self._retire_worker_agent_if_over_quota(worker_index, agent)
                         agent = None
                         has_inbox = False
                 if not has_claimable and not has_inbox:
+                    proactive_frontier = (
+                        self.resolve_proactive_infra_frontier_item()
+                        if (
+                            worker_index == 0
+                            and self.runbook_ready
+                            and not self.study_in_progress
+                            and not self.workflow.has_pending_closeout_request()
+                            and bool(self.free_units())
+                        )
+                        else None
+                    )
+                    if (
+                        proactive_frontier is not None
+                        and proactive_frontier.exploration_id is not None
+                        and proactive_frontier.exploration_id != self.last_infra_frontier_id
+                    ):
+                        target_frontier_id = proactive_frontier.exploration_id
+                        EXPERIMENTER_STATE_GRAPH.validate_transition(
+                            state, ExperimenterStep.STUDY_ENVIRONMENT
+                        )
+                        self.study_in_progress = True
+                        self._proactive_infra_preempted = False
+                        try:
+                            agent = await self.ensure_worker_agent(
+                                worker_index, workspace_id, agent
+                            )
+                            if self.has_claimable_queued_experiment() or bool(agent.inbox):
+                                continue
+                            self._proactive_infra_agent = agent
+                            rev = self.workflow.task.current_task
+                            assert rev is not None
+                            frontier_dir = self.workflow.exploration_pool.item_directory(
+                                target_frontier_id, proactive_frontier.name
+                            )
+                            infra_prompt = self.render_worker_prompt(
+                                agent,
+                                "experimenter/study_framework.j2",
+                                {
+                                    "maintenance_mode": "proactive_frontier_infra",
+                                    "task_file": rev.revision_file_path.resolve(),
+                                    "resource_units": dict(self.resource_units),
+                                    "free_units": self.free_units(),
+                                    "allocations": {
+                                        eid: list(lease.units)
+                                        for eid, lease in self.active_leases.items()
+                                    },
+                                    "frontier_exploration_id": target_frontier_id,
+                                    "frontier_item": proactive_frontier,
+                                    "frontier_workspace_path": proactive_frontier.code_workspace_path,
+                                    "frontier_artifacts_directory": frontier_dir
+                                    / ARTIFACTS_DIR_NAME,
+                                    "comparison_catalog": self.workflow.comparison_catalog_summary(),
+                                },
+                            )
+                            spec = EXPERIMENTER_STATE_GRAPH.get(ExperimenterStep.STUDY_ENVIRONMENT)
+                            await agent.request_submission(
+                                infra_prompt,
+                                spec.expected_tool_calls(),
+                                retry_prompt=(
+                                    f"Your visible infrastructure analysis is already in context: "
+                                    f"save `{self.workflow.runbook_path}` and call "
+                                    "`complete_environment_study` directly without repeating prose."
+                                ),
+                            )
+                            self.last_infra_frontier_id = target_frontier_id
+                            self.workflow.checkpoint.last_infra_frontier_id = target_frontier_id
+                            self.workflow.save_checkpoint()
+                            EXPERIMENTER_STATE_GRAPH.validate_transition(
+                                ExperimenterStep.STUDY_ENVIRONMENT,
+                                ExperimenterStep.AWAIT_QUEUE,
+                            )
+                            await agent.rotate_conversation_if_needed()
+                        except (AgentKickedTurnError, AgentTransientTurnError):
+                            await asyncio.sleep(0.5)
+                        except AgentQuotaExhaustedError as quota_err:
+                            agent = await self.handle_experimenter_quota_failover(agent, quota_err)
+                        finally:
+                            self._proactive_infra_agent = None
+                            self._proactive_infra_preempted = False
+                            self.study_in_progress = False
+                        continue
+
                     await self.workflow.wait_for_first_signal(
                         wake_signal.wait(),
                         self.workflow.stop_requested.wait(),
@@ -584,6 +677,29 @@ class ExperimentLeaseTable:
         leased = {u for lease in self.active_leases.values() for u in lease.units}
         return [u for u in self.resource_units if u not in leased]
 
+    def resolve_proactive_infra_frontier_item(self) -> Any:
+        """Return the latest measured `#0` baseline or `mature` frontier node eligible for idle infra polish."""
+        items = self.workflow.exploration_pool.list()
+        if not items:
+            return None
+        measured_mature = [
+            it
+            for it in items
+            if it.exploration_id
+            and it.status == "mature"
+            and any(m.status == "valid" and m.value is not None for m in it.measurements)
+        ]
+        if measured_mature:
+            non_base_ranked = rank_mature_frontier_nodes(measured_mature)
+            if non_base_ranked and measured_mature[-1].exploration_id == BASELINE_ID:
+                return non_base_ranked[0]
+            return measured_mature[-1]
+        with suppress(FileNotFoundError):
+            base_item = self.workflow.exploration_pool.get(BASELINE_ID)
+            if any(m.status == "valid" and m.value is not None for m in base_item.measurements):
+                return base_item
+        return None
+
     def is_lease_due(self, exploration_id: str, *, now: float | None = None) -> bool:
         """Return `True` when `exploration_id`'s tracked PID exited or its check timer elapsed."""
         lease = self.active_leases.get(exploration_id)
@@ -855,11 +971,13 @@ class ExperimentLeaseTable:
         """Clear tracked `run_experimenter_worker` handles when `run_workflow` tears down."""
         self._worker_tasks.clear()
         self._live_worker_agents.clear()
+        self._pending_handoff_by_worker.clear()
 
     def restore_from_checkpoint(self) -> None:
         """Reconstruct `fifo_queue`, `active_leases`, `resource_units`, and `runbook_ready` on resume."""
         self.runbook_ready = self.workflow.runbook_path.is_file()
         self.reference_adoption_resolved = self.workflow.has_baseline_item()
+        self.last_infra_frontier_id = self.workflow.checkpoint.last_infra_frontier_id
         self.saved_agent_names = list(self.workflow.checkpoint.experimenter_pool_agents)
         for eid, saved in self.workflow.checkpoint.interrupted_runs.items():
             with suppress(FileNotFoundError):
@@ -873,7 +991,7 @@ class ExperimentLeaseTable:
                         pid=saved.pid,
                         note=saved.note,
                         cleanup_command=saved.cleanup_command,
-                        interrupted=True,
+                        interrupted=bool(saved.interrupted),
                         last_cleanup_status=saved.last_cleanup_status,
                         due_at_monotonic=0.0,
                         experiment_commands=tuple(saved.experiment_commands),
@@ -937,7 +1055,34 @@ class ExperimentLeaseTable:
                 self.fifo_queue.appendleft(eid)
             else:
                 self.fifo_queue.append(eid)
+        self.workflow.publish_agent_states()
         self.notify_queue()
+        infra_agent = self._proactive_infra_agent
+        if (
+            infra_agent is not None
+            and not self._proactive_infra_preempted
+            and not self.workflow.should_stop_execution()
+        ):
+            self._proactive_infra_preempted = True
+            with suppress(RuntimeError):
+                asyncio.get_running_loop()
+                self.workflow.subflow_tasks.create_task(
+                    self._preempt_proactive_infra_for_queued_candidate(infra_agent, eid)
+                )
+
+    async def _preempt_proactive_infra_for_queued_candidate(
+        self,
+        agent: ExperimenterAgent,
+        exploration_id: str,
+    ) -> None:
+        """Steer an in-flight `proactive_frontier_infra` turn to release locks and evaluate `exploration_id`."""
+        await agent.preempt_and_steer(
+            f"Formal experiment candidate `#{exploration_id}` just entered the measurement queue. "
+            f"Wrap up your current atomic `shared/` write immediately, release any temporary "
+            f"hardware lock or diagnostic probe, update `{self.workflow.runbook_path}`, and call "
+            "`complete_environment_study` right away so candidate evaluation starts without delay.",
+            sender="workflow",
+        )
 
     async def wait_until_measured(self, exploration_id: str) -> None:
         """Sleep at 0 LLM tokens until `exploration_id` leaves `queued_for_experiment`/`experimenting`."""
@@ -1265,6 +1410,7 @@ class ExperimentLeaseTable:
                 briefing=briefing,
             )
             handoff_member = prior_full
+            self._pending_handoff_by_worker[worker_index] = prior_full
         return True, prior_short, handoff_member
 
     async def ensure_worker_agent(
@@ -1272,6 +1418,8 @@ class ExperimentLeaseTable:
         worker_index: int,
         workspace_id: str,
         current: ExperimenterAgent | None,
+        *,
+        park_idle: bool = False,
     ) -> ExperimenterAgent:
         """Return a live quota-eligible `ExperimenterAgent` for `worker_index`, preserving active leases."""
         async with self._agent_lock:
@@ -1287,6 +1435,9 @@ class ExperimentLeaseTable:
                 if not retired:
                     self._live_worker_agents[worker_index] = active
                     return active
+            pending_handoff = self._pending_handoff_by_worker.pop(worker_index, None)
+            if handoff_from is None:
+                handoff_from = pending_handoff
             saved_name = (
                 self.saved_agent_names[worker_index]
                 if (
@@ -1295,12 +1446,27 @@ class ExperimentLeaseTable:
                 )
                 else None
             )
+            max_exp = self.workflow.authorized_experimenter_slots()
+            desired_workers = min(max_exp, max(1, len(self.resource_units))) if max_exp > 0 else 1
+            has_pending_wait = bool(
+                self.owned_lease_ids_for_worker(
+                    worker_index,
+                    None,
+                    desired_workers=desired_workers,
+                )
+            ) or bool(self.fifo_queue and self.active_leases)
+            initial_state = (
+                AgentState.WAITING
+                if has_pending_wait
+                else (AgentState.SLEEPING if park_idle else None)
+            )
             created = await self.workflow.agent_scheduler.create_agent(
                 agent_class=ExperimenterAgent,
                 workgroup=group,
                 workflow=self.workflow,
                 workspace_id=workspace_id,
                 is_entry_agent=False,
+                initial_state=initial_state,
                 saved_agent_name=saved_name,
             )
             self._live_worker_agents[worker_index] = created
@@ -1310,8 +1476,6 @@ class ExperimentLeaseTable:
                 while len(self.saved_agent_names) < worker_index:
                     self.saved_agent_names.append("")
                 self.saved_agent_names.append(created.agent_name)
-            max_exp = self.workflow.authorized_experimenter_slots()
-            desired_workers = min(max_exp, max(1, len(self.resource_units))) if max_exp > 0 else 1
             for adopted_eid in self.owned_lease_ids_for_worker(
                 worker_index,
                 created,
@@ -1350,7 +1514,12 @@ class ExperimentLeaseTable:
                 and w_idx < desired_workers
                 and self.workflow.agent_scheduler.has_healthy_quota((ExperimenterAgent,))
             ):
-                await self.ensure_worker_agent(w_idx, workspace_id, current_agent)
+                await self.ensure_worker_agent(
+                    w_idx,
+                    workspace_id,
+                    current_agent,
+                    park_idle=True,
+                )
             else:
                 async with self._agent_lock:
                     retired, _, _ = await self._retire_worker_agent_if_over_quota(
@@ -1369,24 +1538,43 @@ class ExperimentLeaseTable:
         agent: ExperimenterAgent | None,
         error: AgentQuotaExhaustedError,
     ) -> None:
-        """Fail over an exhausted `ExperimenterAgent`, tearing down its in-flight leases for requeue."""
+        """Fail over an exhausted `ExperimenterAgent` while keeping live background experiment leases running."""
         if agent is not None:
+            prior_full = agent.get_full_name()
+            prior_short = agent.agent_name
+            has_owned = any(lease.owner == prior_short for lease in self.active_leases.values())
+            briefing = self._build_lease_handoff_briefing(agent) if has_owned else None
+            matched_worker_idx: int | None = None
             for w_idx, live in list(self._live_worker_agents.items()):
                 if live is agent:
+                    matched_worker_idx = w_idx
                     self._live_worker_agents.pop(w_idx, None)
                     if (
                         w_idx < len(self.saved_agent_names)
-                        and self.saved_agent_names[w_idx] == agent.agent_name
+                        and self.saved_agent_names[w_idx] == prior_short
                     ):
                         self.saved_agent_names[w_idx] = ""
-            await teardown_owner_experiment_leases(
-                self,
-                agent.agent_name,
-                reason=f"Experimenter {agent.agent_name} quota failover: {error}",
-                requeue=True,
-            )
+            for lease in self.active_leases.values():
+                if lease.owner == prior_short:
+                    lease.owner = ""
+            if briefing is not None:
+                write_pending_turn1_briefing(
+                    self.workflow.workflow_runtime_directory,
+                    prior_full,
+                    kind="boundary",
+                    reason=f"Quota failover from {prior_full}: {error}",
+                    role=agent.role_name,
+                    slot_reserved=True,
+                    briefing=briefing,
+                )
+                self._pending_handoff_by_worker[
+                    0 if matched_worker_idx is None else matched_worker_idx
+                ] = prior_full
             await self.workflow.agent_scheduler.report_quota_exhausted(agent, reason=str(error))
             await agent.workgroup.discard_member(agent)
+            self.workflow.save_checkpoint()
+            self.workflow.publish_agent_states()
+            self.notify_queue()
         if not self.workflow.agent_scheduler.has_healthy_quota((ExperimenterAgent,)):
             raise error
         return None

@@ -31,8 +31,8 @@ When you omit the subcommand, `forersi` branches on the target session state: it
 | `resume` | Yes | Continues a saved session from its latest checkpoint, or attaches if already running; accepts `--detach` |
 | `check` | No | Verifies workflow package structure, state graphs, MCP schemas, and rendered prompts (coupling inner task workflows when checking `rsi-default`) without creating a session |
 | `list` | Yes | Prints known local or remote sessions and status columns (rejects `--session`) |
-| `stop` | Yes | Stops a running workflow host cleanly and saves checkpoints (requires `--session`) |
-| `delete` | No | Stops any active host, deletes the session folder and transcripts, and preserves `--cache-dir` (requires `--session`) |
+| `stop` | Yes | Stops a running workflow host, cleans up active background experiments, and saves checkpoints (requires `--session`) |
+| `delete` | No | Stops any active host and background experiments, deletes the session folder and transcripts, and preserves `--cache-dir` (requires `--session`) |
 
 Start a new detached session:
 
@@ -132,7 +132,7 @@ Non-session management subcommands write diagnostic logs to standard error. Work
 | `PI_CODING_AGENT_DIR` | Override Pi profile directory (`~/.pi/agent` by default) |
 | `CODEX_HOME` | Override Codex profile directory |
 | `CLAUDE_CONFIG_DIR` | Override Claude Code configuration directory |
-| `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `CLAUDE_CODE_OAUTH_TOKEN`, `GEMINI_API_KEY`, `GOOGLE_API_KEY` | Headless backend credentials read automatically at launch |
+| `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `CLAUDE_CODE_OAUTH_TOKEN`, `GEMINI_API_KEY`, `GOOGLE_API_KEY` | Headless backend credentials read at launch or `resume`; for `agy`, writing `<session>/runtime/harnesses/agy/api_key` (`0600`) or passing a new `GEMINI_API_KEY` to `forersi resume` refreshes credentials in place without restarting `forersi-terminal` |
 | `GEMINI_API_KEYS` | Comma- or whitespace-separated explicit `GEMINI_API_KEY` pool sharded deterministically per `--harness agy` member slot (overridden per session by `<session>/runtime/harnesses/agy/api_keys.json` or `api_key`, hot-reloaded at turn boundaries) |
 | `DEEPSEEK_API_KEY`, `OPENROUTER_API_KEY`, `MOONSHOT_API_KEY` | Pi provider keys and live balance endpoints queried in Accounts & Budgets |
 | `AGY_ADC_AUTH` | Set `true` to authenticate Antigravity with Google Cloud ADC (`gcloud auth application-default login`) |

@@ -382,6 +382,12 @@ class ExplorerAgent(BaseAgent):
             return (self.bound_slot.active_item_id,)
         return ()
 
+    def has_inflight_external_wait(self) -> bool:
+        """Return `True` while waiting at zero tokens on `Experimenter` or blind `Checker`."""
+        return self.bound_slot is not None and self.bound_slot.is_waiting_externally_at(
+            self.step_next_state
+        )
+
     def read_draft_text(self, draft_path: Path | None) -> str:
         """Read and strip text written to a temporary step draft path if present."""
         if draft_path is None or not draft_path.is_file():
@@ -1182,6 +1188,34 @@ class ExplorerAgent(BaseAgent):
         if publish or action == "finish" or eid == BASELINE_ID:
             if eid == BASELINE_ID:
                 self.workflow.refresh_baseline_profile_calibration()
+                latest_base = self.workflow.exploration_pool.get(BASELINE_ID)
+                can_fast_promote = (
+                    action != "finish"
+                    and knowledge_note is None
+                    and self.workflow.has_team_experimenter()
+                    and bool(latest_base.experimenter_name)
+                    and any(
+                        m.status == "valid" and m.value is not None
+                        for m in latest_base.measurements
+                    )
+                    and await asyncio.to_thread(
+                        self.workflow.is_baseline_workspace_unmodified,
+                        latest_base,
+                    )
+                )
+                if can_fast_promote:
+                    next_step = await self.workflow.explorers.fast_promote_unmodified_baseline(
+                        slot,
+                        latest_base,
+                        analysis_summary=analysis_summary.strip(),
+                        reusable_contributions=clean_reusable,
+                    )
+                    self.step_next_state = next_step
+                    return {
+                        "exploration_id": eid,
+                        "status": "mature",
+                        "next_step": str(next_step),
+                    }
             self.workflow.exploration_pool.update(eid, status="pending_confirmation")
             slot.pending_conclusion = PendingConclusionSubmission(
                 exploration_id=eid,
@@ -1255,6 +1289,13 @@ class ExperimenterAgent(BaseAgent):
             for eid, lease in self.workflow.experiments.active_leases.items()
             if lease.owner == self.agent_name
         )
+
+    def has_inflight_external_wait(self) -> bool:
+        """Return `True` while holding active hardware leases or waiting on busy capacity for queued runs."""
+        table = self.workflow.experiments
+        if any(lease.owner == self.agent_name for lease in table.active_leases.values()):
+            return True
+        return bool(table.fifo_queue and table.active_leases)
 
     def handoff_state_lines(self) -> tuple[str, ...]:
         """Surface active persisted hardware leases, live PIDs, free units, and queued items across rotations."""

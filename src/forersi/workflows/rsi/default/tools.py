@@ -335,6 +335,7 @@ class SupervisorAgent(BaseAgent):
         self.current_review: EvidenceAndDynamicsReview | None = None
         self.pending_turn_decision: SupervisionTurnDecision | None = None
         self.active_candidate_id: str | None = None
+        self.awaiting_blind_check: bool = False
 
         tools = [
             register_agent_tool(self.prepare_managed_inner_session),
@@ -362,6 +363,14 @@ class SupervisorAgent(BaseAgent):
     def active_usage_node_ids(self) -> tuple[str, ...]:
         """Expose the active candidate workflow ID for `agent_states.json` and per-node usage."""
         return (self.active_candidate_id,) if self.active_candidate_id else ()
+
+    def has_inflight_external_wait(self) -> bool:
+        """Return `True` while waiting at zero tokens on a live running inner session or blind review."""
+        return (
+            self.awaiting_blind_check
+            or bool(self.workflow.checkpoint.pending_closeout_due)
+            or self.workflow.has_live_running_inner_session()
+        )
 
     async def prepare_managed_inner_session(
         self,

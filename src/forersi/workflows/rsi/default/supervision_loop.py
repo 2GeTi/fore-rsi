@@ -244,6 +244,7 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
                 continue
 
             workflow.operator_interrupt.clear()
+            workflow.publish_agent_states()
             sleep_inner_dir = resolve_active_inner_dir(workflow)
             macro_wave_target = max(
                 workflow.default_outer_wave_events(sleep_inner_dir),
@@ -714,7 +715,13 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
         # `local_defect` rework turn retains accurate live-candidate observation state.
         RSI_STATE_GRAPH.validate_transition(state, RsiStep.BLIND_CHECK)
         state = RsiStep.BLIND_CHECK
-        checker, verdict = await run_blind_rsi_checker(workflow, workspace_id, decision)
+        supervisor.awaiting_blind_check = True
+        workflow.publish_agent_states()
+        try:
+            checker, verdict = await run_blind_rsi_checker(workflow, workspace_id, decision)
+        finally:
+            supervisor.awaiting_blind_check = False
+            workflow.publish_agent_states()
         cid = decision.candidate_id
 
         if verdict.approved:

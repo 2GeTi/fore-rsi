@@ -32,10 +32,17 @@ from typing import TYPE_CHECKING, Literal
 
 import psutil
 
+from forersi.config import WorkflowConfig
 from forersi.reporting import BASELINE_ID
 from forersi.utils.paths import write_private_text
 from forersi.utils.process import BACKGROUND_PROCESS_FLAGS, terminate_process_tree
+from forersi.workflow_runtimes.exploration_pool import (
+    EXPLORATION_DB_FILENAME,
+    EXPLORATIONS_DIR_NAME,
+    ExplorationPool,
+)
 
+from .checkpoint import checkpoint_file_path, load_checkpoint, save_checkpoint
 from .promotion_hooks import HOOKS_DIR_NAME, publish_runtime_hook_alert
 
 if TYPE_CHECKING:
@@ -56,6 +63,7 @@ __all__ = [
     "teardown_invalidated_node_lease",
     "teardown_kicked_explorer_slot_lease",
     "teardown_owner_experiment_leases",
+    "teardown_saved_checkpoint_leases",
     "terminate_local_pid_tree",
     "verify_and_release_interrupted_lease",
 ]
@@ -220,7 +228,7 @@ async def drain_active_experiment_leases(
     reason: str,
     requeue: bool,
 ) -> list[tuple[str, bool, str]]:
-    """Concurrently tear down all remaining active experiment leases on session stop or pause."""
+    """Concurrently tear down all remaining active experiment leases on terminal session stop."""
     active_eids = list(table.active_leases)
     if not active_eids:
         return []
@@ -231,6 +239,70 @@ async def drain_active_experiment_leases(
         )
     )
     return [(eid, ok, summary) for eid, (ok, summary) in zip(active_eids, outcomes, strict=True)]
+
+
+async def teardown_saved_checkpoint_leases(
+    session_directory: Path,
+    *,
+    reason: str,
+    retire: bool = False,
+) -> list[tuple[str, bool, str]]:
+    """Tear down persisted `checkpoint.json` `interrupted_runs` leases on explicit stop or delete."""
+    ckpt_file = checkpoint_file_path(session_directory)
+    if not ckpt_file.is_file():
+        return []
+    try:
+        ckpt = load_checkpoint(session_directory)
+    except (OSError, ValueError, TypeError, KeyError):
+        return []
+    if not ckpt.interrupted_runs:
+        return []
+
+    runtime_dir = session_directory / WorkflowConfig.RUNTIME_DIR_NAME
+    active_items = list(ckpt.interrupted_runs.items())
+
+    async def _teardown_one(eid: str, saved_pid: int | None, cleanup_cmd: str) -> tuple[bool, str]:
+        local_dead = await terminate_local_pid_tree(saved_pid)
+        if cleanup_cmd:
+            cmd_ok, status_summary, _ = await run_lease_cleanup_command(
+                session_directory,
+                runtime_dir,
+                eid,
+                cleanup_cmd,
+                reason=reason,
+            )
+        else:
+            cmd_ok = True
+            status_summary = (
+                "local_pid_terminated" if saved_pid is not None else "no_tracked_process"
+            )
+        if local_dead and cmd_ok:
+            return True, status_summary
+        return (
+            False,
+            f"cleanup_incomplete ({reason}): local_pid_dead={local_dead}, {status_summary}",
+        )
+
+    outcomes = await asyncio.gather(
+        *(_teardown_one(eid, saved.pid, saved.cleanup_command) for eid, saved in active_items)
+    )
+    has_pool_db = (session_directory / EXPLORATIONS_DIR_NAME / EXPLORATION_DB_FILENAME).is_file()
+    pool = ExplorationPool(session_directory) if has_pool_db and not retire else None
+    results: list[tuple[str, bool, str]] = []
+    for (eid, saved), (ok, summary) in zip(active_items, outcomes, strict=True):
+        results.append((eid, ok, summary))
+        if ok:
+            ckpt.interrupted_runs.pop(eid, None)
+            if pool is not None:
+                with suppress(FileNotFoundError, OSError, ValueError):
+                    if pool.get(eid).status == "experimenting":
+                        pool.update(eid, status="queued_for_experiment")
+        else:
+            saved.interrupted = True
+            saved.last_cleanup_status = summary
+    with suppress(OSError, ValueError):
+        save_checkpoint(session_directory, ckpt)
+    return results
 
 
 def find_units_requiring_cleanup_command(

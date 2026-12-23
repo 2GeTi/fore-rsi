@@ -380,10 +380,19 @@ async def resume_existing_workflow(
                         session_dir=session_dir,
                     )
             env_changed = dict(os.environ) != env_before
+            agy_env_supplied = any(
+                rt.harness_name == "agy" for rt, _, _ in resolved_targets
+            ) and bool(
+                os.environ.get("GEMINI_API_KEY", "").strip()
+                or os.environ.get("GEMINI_API_KEYS", "").strip()
+                or os.environ.get("AGY_ADC_AUTH", "").strip()
+            )
 
-            # Wake an already-open standby host once foreground CLI/auth checks pass, or restart on overrides/new env.
+            # Wake an already-open standby host once foreground CLI/auth checks pass, or respawn
+            # the workflow host in place (keeping a healthy `forersi-terminal` server live) when
+            # new credentials or CLI overrides were supplied.
             if standby_live:
-                if not has_cli_overrides and not env_changed:
+                if not has_cli_overrides and not env_changed and not agy_env_supplied:
                     setup_logging(config.logging)
                     if await request_standby_resume(session_dir):
                         await terminal.start_server()
@@ -392,7 +401,25 @@ async def resume_existing_workflow(
                         return True
                 else:
                     existing_terminal = await find_terminal_session(name)
-                    await stop_workflow_and_terminal(name, config.output_dir, existing_terminal)
+                    if (
+                        not has_cli_overrides
+                        and existing_terminal is not None
+                        and bool(existing_terminal.get("running"))
+                        and existing_terminal.get("connection_error") is None
+                    ):
+                        await WorkflowRunner.stop_workflow_session(
+                            name,
+                            config.output_dir,
+                            teardown_leases=False,
+                        )
+                        server_ready = True
+                    else:
+                        await stop_workflow_and_terminal(
+                            name,
+                            config.output_dir,
+                            existing_terminal,
+                            teardown_leases=False,
+                        )
 
         if not server_ready:
             await reset_stopped_terminal_session(name)

@@ -103,6 +103,7 @@ async def mount_saved_member_panes(
     workspace_id: str,
     *,
     paused_members: AbstractSet[tuple[str, str]] | None = None,
+    member_states: Mapping[tuple[str, str], str] | None = None,
     default_state: str = "retired",
     role_configs: Mapping[str, AgentConfig] | None = None,
     skip_members: Collection[tuple[str, str]] = (),
@@ -133,8 +134,15 @@ async def mount_saved_member_panes(
     cwd = Path(tempfile.gettempdir())
 
     async def mount_member(workgroup_name: str, agent_name: str) -> None:
-        is_paused = paused_members is not None and (workgroup_name, agent_name) in paused_members
-        state = "paused" if is_paused else default_state
+        explicit_state = (
+            member_states.get((workgroup_name, agent_name)) if member_states is not None else None
+        )
+        if explicit_state:
+            state = explicit_state
+        elif paused_members is not None and (workgroup_name, agent_name) in paused_members:
+            state = "paused"
+        else:
+            state = default_state
         tokens = {
             "forersi_group": workgroup_name,
             "forersi_group_order": workgroup_order(workgroup_name),
@@ -220,6 +228,7 @@ def resolve_external_session_member_roster(
                     "running",
                     "queued",
                     "ready",
+                    "waiting",
                     "sleeping",
                 ):
                     member_state = inactive_fallback_state
@@ -227,7 +236,7 @@ def resolve_external_session_member_roster(
                     session_live
                     and workgroup_name == "global"
                     and agent_name == "coordinator"
-                    and member_state in ("", "sleeping")
+                    and member_state in ("", "waiting", "sleeping")
                 ):
                     member_state = "ready"
                 model_name = str(entry.get("model") or "").strip()

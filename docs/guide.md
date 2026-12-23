@@ -255,7 +255,7 @@ ForeRSI tracks session spend separately from provider account balances so you ca
 In a running or resumable local session, focus `Work progress` and press `b` to open the Accounts & Budgets panel (completed root sessions and `--ssh` mirrors skip local balance queries):
 
 - Directory-isolated profiles: Clicking add-account under Codex, Claude Code, or Pi runs native CLI login inside an isolated profile directory without touching global credentials on the host. Profiles activate only after login succeeds, so cancelling with `Ctrl+C` leaves your active account intact, and running agents pick up account switches between turns without losing chat history.
-- Antigravity login and multi-key sharding: Desktop login uses a single OS Keychain session, so clicking switch runs `agy acp --login` in place. For high-concurrency API runs that exceed a single key's input TPM limit, supply multiple operator-authorized keys via `GEMINI_API_KEYS="keyA,keyB"` or `<session>/runtime/harnesses/agy/api_keys.json` (`["keyA", "keyB"]` or `{"keys": [...], "assignments": {"explorers/explorer-1": 0}}`); each member slot stays deterministically pinned to one key to preserve prompt caches and picks up edits to `api_keys.json` at turn boundaries without restarting the session.
+- Antigravity login, manual key refresh, and multi-key sharding: Desktop login uses a single OS Keychain session, so clicking switch runs `agy acp --login` in place. For single-key API runs, update `<session>/runtime/harnesses/agy/api_key` (`0600`) or run `GEMINI_API_KEY=<new_key> forersi resume --session <name>` to refresh TUI panes and headless turns in place without restarting the terminal server. For high-concurrency API runs that exceed one key's input TPM limit, supply multiple operator-authorized keys via `GEMINI_API_KEYS="keyA,keyB"` or `<session>/runtime/harnesses/agy/api_keys.json` (`["keyA", "keyB"]` or `{"keys": [...], "assignments": {"explorers/explorer-1": 0}}`); each member slot stays deterministically pinned to one key to preserve prompt caches and picks up edits to `api_keys.json` at turn boundaries without restarting the session.
 - Subscription windows and API balances: Displays rolling remaining percentages and reset timestamps for Codex, Claude Code, and Antigravity, plus live API balances for Pi when standard DeepSeek, OpenRouter, or Moonshot keys are active.
 - Cached queries: Readings cache locally for 5 minutes with zero background polling while closed; click the refresh button inside the panel to re-query immediately.
 
@@ -289,12 +289,14 @@ While attached to a workspace, the left sidebar footer provides session lifecycl
 
 | Control or alert button | Action |
 | --- | --- |
-| `[|| Pause]` / `[▶ Resume]` | Pause all active members at a clean checkpoint, or resume execution |
-| `[■ Terminate]` | Finalize the session and write the closing report |
+| `[|| Pause]` / `[▶ Resume]` | Pause new agent turns at a clean checkpoint while keeping healthy background experiments alive for seamless pickup on resume |
+| `[■ Terminate]` | Stop all active and background experiment processes, finalize the session, and write the closing report |
 | `[detach]` | Close the terminal viewer while keeping the workflow running in the background |
 | `[+2h & Resume]`, `[+$80 & Resume]`, `[+500M & Resume]` | Extend a reached runtime, USD, or token budget cap and resume in one click |
 | `[Sign in / Switch]` | Re-authenticate or switch to another saved account when sign-in expires or hits a cap |
 | `[○ Auto-resume]` | Wait for a provider-reported quota reset timestamp and resume automatically (matches `--auto-resume-on-quota-reset`) |
+
+Pausing a session via `[|| Pause]` (or when a budget or API quota limit pauses execution) halts new LLM turns without running `cleanup_command` against healthy background benchmarks; on resume, `Experimenter` inspects the live PIDs and `artifacts/` outputs directly so long multi-GPU runs are never wasted. Running `forersi stop`, `forersi delete`, double `Ctrl+C`, or `[■ Terminate]` terminates local and remote experiment processes immediately so shared accelerators never leak.
 
 When a session pauses after reaching its active runtime, USD (default `$80`), or token budget cap, reopen `forersi --session nightly-run` and click one of the `+Resume` buttons in the top bar (or press `b` to set custom limits in Accounts & Budgets and resume); alternatively, run `forersi resume --session nightly-run` and ask the Coordinator in chat to raise the budget (note that CLI `--budget` applies only to `forersi check`).
 
@@ -387,7 +389,7 @@ Attach to any active or saved session to explore the live `Work progress` canvas
 
 ### Work progress workspace
 
-The left sidebar lists every agent pane, lifecycle controls, the Accounts & Budgets button, and active or saved inner sessions. Click any entry to switch panes; selecting the Coordinator of a live child session or `--ssh` remote session connects directly to its native interactive CLI.
+The left sidebar lists every agent pane, lifecycle controls, the Accounts & Budgets button, and active or saved inner sessions. Both the sidebar and `Work progress` Agent team cards distinguish `running` (executing an LLM turn), `waiting` (0-token event wait on an in-flight background experiment, queued evaluation, blind `Checker` review, or live inner session), and `sleeping` (truly idle with no pending downstream work). Click any entry to switch panes; selecting the Coordinator of a live child session or `--ssh` remote session connects directly to its native interactive CLI.
 
 Keyboard shortcuts when `Work progress` is focused:
 

@@ -189,8 +189,9 @@ def build_agent_team_snapshot(
                 if not isinstance(entry, Mapping):
                     continue
                 ex = str(entry.get("explorer_name") or "")
-                if not ex or entry.get("dormant") is True:
+                if not ex:
                     continue
+                is_dormant_entry = entry.get("dormant") is True
                 awaiting_id = (
                     str(entry["awaiting_experiment_id"])
                     if entry.get("awaiting_experiment_id") is not None
@@ -203,8 +204,11 @@ def build_agent_team_snapshot(
                     if awaiting_id is not None
                     else (str(entry["item_id"]) if entry.get("item_id") is not None else None)
                 )
+                if is_dormant_entry and item_id is None:
+                    continue
                 slot_meta[ex] = (stage, item_id)
-                saved_members["explorers", ex] = ("Explorer", "paused")
+                if not is_dormant_entry or item_id is not None:
+                    saved_members["explorers", ex] = ("Explorer", "paused")
         if isinstance(ready_list := raw_checkpoint.get("pending_conclusion_items"), list):
             for raw_id in ready_list:
                 if raw_id is not None and str(raw_id) and str(raw_id) not in pending_conclusion_ids:
@@ -428,12 +432,27 @@ def build_agent_team_snapshot(
             saved_item_ids = exp_item_ids or ((fallback_cid,) if fallback_cid is not None else ())
             is_resource_pool = wg == "experimenters" or bool(units)
             inherited_model, inherited_effort = wg_uniform_models.get(wg, (None, None))
+            live_member_state = (
+                (
+                    "waiting"
+                    if (
+                        bool(exp_item_ids)
+                        or (
+                            slot_item_id is not None
+                            and stage in ("await_experiment", "blind_check")
+                        )
+                    )
+                    else "sleeping"
+                )
+                if live_default is not None
+                else fallback_state
+            )
             members.append(
                 AgentMemberSnapshot(
                     workgroup=wg,
                     agent=ag,
                     role=role,
-                    state=live_default or fallback_state,
+                    state=live_member_state,
                     model=inherited_model,
                     effort=inherited_effort,
                     item_ids=saved_item_ids,

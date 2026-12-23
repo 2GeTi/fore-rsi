@@ -48,6 +48,8 @@ python3 "$HOT_DIR/sglang_hot_hook.py" rollback --url http://127.0.0.1:30000
 
 Pre-compile custom C++ extensions on CPU (`CUDA_VISIBLE_DEVICES=""`) under a unique module name on `PYTHONPATH` before `apply` so workers load the `.so` in `<0.05 s`.
 
+In multi-node disaggregated serving (`Prefill + Decode`), mount the hot-reload hook (`FORERSI_SGLANG_HOT_HOOK=1` or `ForeRSIHotWorkerExtension`) across every role node (`Prefill` and `Decode` workers alike) at initial server startup and attach an idle auto-exit TTL daemon so idle accelerators release automatically after the campaign ends. Scope per-trial `cleanup_command` scripts strictly to stopping that trial's benchmark client driver and releasing per-trial locks while keeping healthy resident servers warm across `screen` candidates; restart the resident cluster only when an edit requires `cold_restart_required: true` (launch topology or compiled startup bindings), after a device fault, or when running final `"valid"` clean-restart promotion verification.
+
 ## 4. vLLM / vLLM-Ascend workflow and sleep-wake memory yield
 
 ```bash

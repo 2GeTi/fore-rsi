@@ -176,7 +176,11 @@ pub(in crate::client::shell) fn has_active_workflow_agents(snapshot: &ClientShel
         let is_workflow_member = token(&pane.tokens, GROUP_TOKEN).is_some()
             || token(&pane.tokens, MEMBER_TOKEN).is_some();
         let state = token(&pane.tokens, AGENT_STATE_METADATA_KEY);
-        is_workflow_member && matches!(state, Some("queued" | "running" | "sleeping" | "pausing"))
+        is_workflow_member
+            && matches!(
+                state,
+                Some("queued" | "running" | "waiting" | "sleeping" | "pausing")
+            )
     })
 }
 

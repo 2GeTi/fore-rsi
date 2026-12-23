@@ -249,7 +249,14 @@ class AgentTeamGraph(VirtualizedCardCanvas[TeamPlacedCard]):
                     queued_experiment_ids=snapshot.queued_experiment_ids,
                     review_count=reports_by_agent.get(member.agent, 0),
                 )
-                if card.working:
+                if card.working or (
+                    live
+                    and (
+                        effective_member_state(member.state, live=live, completed=completed)
+                        == "waiting"
+                        or (member.monitoring_gpu and bool(member.item_ids))
+                    )
+                ):
                     col_busy += 1
                 self.place_card(card)
                 mid_y = node_midpoint(col_y, card.height)
@@ -558,6 +565,7 @@ class AgentTeamGraph(VirtualizedCardCanvas[TeamPlacedCard]):
         """Build a 4-row Column 0 entry or auxiliary oversight/review card."""
         eff_state = effective_member_state(member.state, live=live, completed=completed)
         working = live and eff_state in ("running", "queued")
+        is_waiting = live and eff_state == "waiting"
         auth_needed = eff_state == "auth_required"
         is_entry = not in_aux_pool and member.workgroup == "global"
         refresh_due = (
@@ -581,14 +589,16 @@ class AgentTeamGraph(VirtualizedCardCanvas[TeamPlacedCard]):
             else (
                 COLOR_AMBER
                 if (auth_needed or refresh_due)
-                else (active_color if (is_entry or working) else "default")
+                else (active_color if (is_entry or working or is_waiting) else "default")
             )
         )
         muted_states = ("paused", "sleeping") if in_aux_pool else ("paused", "sleeping", "retired")
         muted = eff_state in muted_states and not working
 
         if in_aux_pool:
-            item_badge = " ".join(f"#{eid}" for eid in member.item_ids) if working else ""
+            item_badge = (
+                " ".join(f"#{eid}" for eid in member.item_ids) if (working or is_waiting) else ""
+            )
             top_line = format_left_right_card_line(
                 left=Text(member.agent, style="dim" if muted else "bold", no_wrap=True),
                 right=Text(item_badge, style=f"bold {active_color}", no_wrap=True),
@@ -616,7 +626,7 @@ class AgentTeamGraph(VirtualizedCardCanvas[TeamPlacedCard]):
             else (
                 f"bold {color}"
                 if (working or auth_needed or refresh_due) and color != "default"
-                else (color if (not in_aux_pool and color != "default") else "")
+                else (color if ((not in_aux_pool or is_waiting) and color != "default") else "")
             )
         )
         return self.bake_team_member_card(
@@ -650,6 +660,8 @@ class AgentTeamGraph(VirtualizedCardCanvas[TeamPlacedCard]):
         working = live and ex_state in ("running", "queued")
         item_id = member.item_id
         awaiting_exp = live and member.slot_stage == "await_experiment" and item_id is not None
+        awaiting_review = live and member.slot_stage == "blind_check" and item_id is not None
+        is_waiting = live and (ex_state == "waiting" or awaiting_exp or awaiting_review)
         is_queued = awaiting_exp and item_id in queued_ids
 
         if ex_state == "failed":
@@ -660,7 +672,7 @@ class AgentTeamGraph(VirtualizedCardCanvas[TeamPlacedCard]):
             color, muted = COLOR_BLUE, False
         elif is_queued:
             color, muted = COLOR_AMBER, False
-        elif awaiting_exp:
+        elif is_waiting:
             color, muted = COLOR_SKY, False
         elif ex_state == "ready" and live:
             color, muted = "default", False
@@ -670,17 +682,17 @@ class AgentTeamGraph(VirtualizedCardCanvas[TeamPlacedCard]):
         item_badge = " ".join(f"#{eid}" for eid in member.item_ids[:2]) if member.item_ids else ""
         badge_style = (
             COLOR_SKY
-            if awaiting_exp and not is_queued
+            if is_waiting and not is_queued
             else (COLOR_AMBER if is_queued else ("dim" if muted else f"bold {COLOR_BLUE}"))
         )
         ex_label = self.describe_member_activity(member, ex_state, queued_ids=queued_ids)
-        if review_count > 0 and not working and not awaiting_exp:
+        if review_count > 0 and not working and not is_waiting:
             reviews_note = self.app.tr("{count} reviews").format(count=review_count)
             ex_label = f"{ex_label} · {reviews_note}"
         top_line = format_left_right_card_line(
             left=Text(
                 member.agent,
-                style="bold" if working else ("dim" if (muted and not awaiting_exp) else ""),
+                style="bold" if working else ("dim" if muted else ""),
                 no_wrap=True,
             ),
             right=Text(item_badge, style=badge_style, no_wrap=True),
@@ -692,12 +704,16 @@ class AgentTeamGraph(VirtualizedCardCanvas[TeamPlacedCard]):
             else (
                 f"bold {COLOR_BLUE}"
                 if working
-                else (COLOR_SKY if awaiting_exp else ("dim" if muted else ""))
+                else (
+                    COLOR_AMBER
+                    if is_queued
+                    else (COLOR_SKY if is_waiting else ("dim" if muted else ""))
+                )
             )
         )
         wire_ids = (
             member.item_ids
-            if (working or awaiting_exp or (member.workgroup != "explorers" and member.item_ids))
+            if (working or is_waiting or (member.workgroup != "explorers" and member.item_ids))
             else ()
         )
         return (
@@ -730,14 +746,17 @@ class AgentTeamGraph(VirtualizedCardCanvas[TeamPlacedCard]):
         """Build a resource-leasing worker card showing model, compute leases, and active `#ID` runs."""
         eff_state = effective_member_state(member.state, live=live, completed=completed)
         active_ids = member.item_ids
-        working = live and (
-            eff_state in ("running", "queued") or (member.monitoring_gpu and bool(active_ids))
+        working = live and eff_state in ("running", "queued")
+        is_waiting = (
+            live
+            and not working
+            and (eff_state == "waiting" or (member.monitoring_gpu and bool(active_ids)))
         )
         if eff_state == "failed":
             color, muted = COLOR_ROSE, False
         elif eff_state == "auth_required":
             color, muted = COLOR_AMBER, False
-        elif working or member.leased_units:
+        elif working or member.leased_units or is_waiting:
             color, muted = COLOR_SKY, False
         elif eff_state == "ready" and live:
             color, muted = COLOR_GREEN, False
@@ -771,7 +790,9 @@ class AgentTeamGraph(VirtualizedCardCanvas[TeamPlacedCard]):
                 else (
                     f"bold {COLOR_SKY}"
                     if working
-                    else (COLOR_GREEN if color == COLOR_GREEN else "")
+                    else (
+                        COLOR_SKY if is_waiting else (COLOR_GREEN if color == COLOR_GREEN else "")
+                    )
                 )
             )
         )
@@ -936,17 +957,22 @@ class AgentTeamGraph(VirtualizedCardCanvas[TeamPlacedCard]):
                 if member.item_id in queued_ids:
                     return self.app.tr("Queued {item} for experiment").format(item=item_tag)
                 return self.app.tr("Waiting on {item} experiment").format(item=item_tag)
+            if member.slot_stage == "blind_check" and item_tag:
+                return self.app.tr("Waiting on {item} review").format(item=item_tag)
             if (
                 member.leased_units or member.monitoring_gpu or member.workgroup == "experimenters"
             ) and item_tag:
-                if member.monitoring_gpu:
-                    return self.app.tr("Running {item}…").format(item=item_tag)
                 return self.app.tr("Monitoring {item}").format(item=item_tag)
+            if member.workgroup == "supervisors" and eff_state == "waiting":
+                if item_tag:
+                    return self.app.tr("Monitoring {item}").format(item=item_tag)
+                return self.app.tr("Monitoring inner run")
 
         state_labels = {
             "ready": "Ready",
             "queued": "Queued",
             "auth_required": "Sign in required",
+            "waiting": "Waiting",
             "sleeping": "Idle",
             "paused": "Paused",
             "retired": "Finished",

@@ -1185,7 +1185,7 @@ fn fore_rsi_confirms_live_ctrl_c_and_locks_window_topology() {
     assert_eq!(confirmed.exit, Some(crate::client::ClientExit::StopSession));
 
     // Standby, ready, retired, and failed states exit on a single Ctrl+C, whereas active
-    // `queued` / `running` / `sleeping` / `pausing` states on a live agent require two presses.
+    // `queued` / `running` / `waiting` / `sleeping` / `pausing` states on a live agent require two presses.
     let make_progress_config = || {
         let mut progress_config = ClientShellConfig::from_config(&Config::default());
         progress_config.fore_rsi = true;
@@ -1212,7 +1212,7 @@ fn fore_rsi_confirms_live_ctrl_c_and_locks_window_topology() {
         );
     }
 
-    for active_state in ["queued", "running", "sleeping", "pausing"] {
+    for active_state in ["queued", "running", "waiting", "sleeping", "pausing"] {
         let mut active_snap = snap.clone();
         active_snap.panes[1]
             .tokens
@@ -1348,7 +1348,7 @@ fn fore_rsi_sidebar_footer_actions_and_bilingual_chrome() {
             "experimenters",
             "5",
             "experimenter-2",
-            "ready",
+            "waiting",
             false,
         ));
         snap.panes.push(make_member(
@@ -1380,7 +1380,7 @@ fn fore_rsi_sidebar_footer_actions_and_bilingual_chrome() {
             "designers",
             "7",
             "designer-1",
-            "sleeping",
+            "waiting",
             false,
         ));
 
@@ -1486,6 +1486,13 @@ fn fore_rsi_sidebar_footer_actions_and_bilingual_chrome() {
         let en_text = en_rows.join("\n");
         assert!(en_text.contains("global"));
         assert!(en_text.contains("coordinator  running"));
+        assert!(en_text.contains("○ designer-1  waiting"), "{en_text}");
+        let en_buf = en_frame.to_ratatui_buffer().expect("english buffer");
+        let designer_row = en_rows
+            .iter()
+            .position(|row| row.contains("designer-1  waiting"))
+            .expect("designer-1 row") as u16;
+        assert_eq!(en_buf[(2, designer_row)].fg, state.config.palette.teal);
         assert!(en_text.contains("[EN/中]"), "{en_text}");
         assert!(en_text.contains("[detach]"), "{en_text}");
         assert!(en_text.contains("[menu]"), "{en_text}");
@@ -1540,13 +1547,13 @@ fn fore_rsi_sidebar_footer_actions_and_bilingual_chrome() {
         assert!(zh_text.contains("监督池"), "{zh_text}");
         assert!(zh_text.contains("supervisor-1  运行中"), "{zh_text}");
         assert!(zh_text.contains("设计池"), "{zh_text}");
-        assert!(zh_text.contains("designer-1  休眠"), "{zh_text}");
+        assert!(zh_text.contains("○ designer-1  等待中"), "{zh_text}");
         assert!(zh_text.contains("实验池"), "{zh_text}");
         let exp1_pos = zh_text
             .find("experimenter-1  休眠")
             .expect("experimenter-1 row");
         let exp2_pos = zh_text
-            .find("experimenter-2  就绪")
+            .find("experimenter-2 等待中")
             .expect("experimenter-2 row");
         assert!(exp1_pos < exp2_pos, "{zh_text}");
         assert!(zh_text.contains("探索池"), "{zh_text}");
@@ -1569,6 +1576,10 @@ fn fore_rsi_sidebar_footer_actions_and_bilingual_chrome() {
         assert!(zh_wide_text.contains("[EN/中文]"), "{zh_wide_text}");
         assert!(zh_wide_text.contains("[后台运行]"), "{zh_wide_text}");
         assert!(zh_wide_text.contains("[菜单]"), "{zh_wide_text}");
+        assert!(
+            zh_wide_text.contains("experimenter-2  等待中"),
+            "{zh_wide_text}"
+        );
         state.sidebar_width = 26;
         state.sidebar_width_manual = false;
 
@@ -1654,6 +1665,10 @@ fn fore_rsi_sidebar_footer_actions_and_bilingual_chrome() {
         assert!(focused_zh_text.contains("◉ 工作进展"), "{focused_zh_text}");
         assert!(
             focused_zh_text.contains("|| 当前状态：已暂停"),
+            "{focused_zh_text}"
+        );
+        assert!(
+            focused_zh_text.contains("experimenter-2 暂停"),
             "{focused_zh_text}"
         );
         assert!(

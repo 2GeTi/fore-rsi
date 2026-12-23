@@ -50,6 +50,7 @@ if TYPE_CHECKING:
 __all__ = [
     "AgentAllocation",
     "AgentScheduler",
+    "ModelSettings",
     "Quota",
     "Slot",
     "infer_model_family",
@@ -417,14 +418,15 @@ class AgentScheduler:
                     return False
             else:
                 limit = self.quotas.get(role, {}).get(settings, 0)
+                slot_cap = self.max_role_slots(role, limit)
                 occupied = Counter(self.active_agents.values())
-                if limit != "unlimited" and occupied[role, settings] >= limit:
+                if slot_cap is not None and occupied[role, settings] >= slot_cap:
                     return False
             self.active_agents[agent] = self.dormant_agents.pop(agent)
             self.scheduler_condition.notify_all()
             if self.on_capacity_change is not None:
                 self.on_capacity_change()
-        await agent.set_state(AgentState.SLEEPING)
+        await agent.set_state(agent.idle_state)
         return True
 
     async def release(self, agent: BaseAgent) -> bool:
@@ -1089,13 +1091,13 @@ class AgentScheduler:
         if self.is_pair_exhausted(settings[0], settings[1]):
             return True
         limit = self.quotas.get(role, {}).get(settings, 0)
-        if limit == "unlimited":
+        slot_cap = self.max_role_slots(role, limit)
+        if slot_cap is None:
             return False
-        if limit <= 0:
+        if slot_cap <= 0:
             return True
-        effective_limit = int(limit) * 2 if self.is_role_elastic(role) else int(limit)
         occupied = sum(1 for occupied_slot in self.active_agents.values() if occupied_slot == slot)
-        return occupied > effective_limit
+        return occupied > slot_cap
 
     def select_workgroup_to_retire(
         self,
@@ -1117,7 +1119,8 @@ class AgentScheduler:
                 if self.is_pair_exhausted(settings[0], settings[1])
                 else self.quotas.get(role, {}).get(settings, 0)
             )
-            if limit != "unlimited" and count > limit:
+            slot_cap = self.max_role_slots(role, limit)
+            if slot_cap is not None and count > slot_cap:
                 over_quota.add(slot)
 
         retiring = idle_groups[-1] if capacity is not None and len(idle_groups) > capacity else None
@@ -1157,7 +1160,8 @@ class AgentScheduler:
                 if request.settings is not None and request.settings != settings:
                     continue
                 cur = occupied[request.role, settings]
-                if not request.allow_over_quota and limit != "unlimited" and cur >= limit:
+                slot_cap = self.max_role_slots(request.role, limit)
+                if not request.allow_over_quota and slot_cap is not None and cur >= slot_cap:
                     continue
                 zero_limit_penalty = 1 if limit == 0 else 0
                 harness_penalty = pref_rank.get(settings[0], len(pref_rank) + 1)
