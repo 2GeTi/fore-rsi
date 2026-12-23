@@ -75,6 +75,7 @@ from forersi.agent_runtimes.installation import find_installed_cli, get_or_insta
 from forersi.agent_runtimes.pricing import int_field
 from forersi.agent_runtimes.tool_mcp import AgentTool, ToolMcpHost
 from forersi.config import AgentConfig, ReasoningEffort
+from forersi.workflow_runtimes.skills import stage_merged_codex_home
 
 __all__ = [
     "CodexAgentRuntime",
@@ -157,6 +158,7 @@ class CodexAgentRuntime(AgentRuntime):
         self.last_codex_home: Path | None = None
         self.launched_system_prompt: str | None = None
         self.launched_directories: tuple[Path, ...] = self.accessible_directories()
+        self.launched_skill_directories: tuple[Path, ...] = self.skill_directories
         self.config_restart_pending = False
 
     # -------------------------------------------------------------------------
@@ -360,16 +362,29 @@ class CodexAgentRuntime(AgentRuntime):
             if key_entry is not None
             else resolve_profile_config_dir("codex")
         )
+        member_home_root = (
+            self.harness_dir(self.workflow_directory)
+            / "homes"
+            / self.get_agent_file_path("").name
+        )
+        isolated_home = stage_merged_codex_home(
+            profile_home,
+            member_home_root,
+            self.skill_directories,
+            isolate_skills=True,
+        )
         default_home = default_harness_config_dir("codex")
         settings = [
             *self.NON_INTERACTIVE_SETTINGS,
+            "-c",
+            "allow_symlinked_codex_home=true",
             *self.permission_settings(),
             *self.subagent_settings(),
             *self.tool_mcp_args(),
         ]
         if (
             "CODEX_SQLITE_HOME" not in os.environ
-            and profile_home.resolve() != default_home.resolve()
+            and isolated_home.resolve() != default_home.resolve()
         ):
             default_home.mkdir(mode=0o700, parents=True, exist_ok=True)
             settings.extend(["-c", f"sqlite_home={json.dumps(str(default_home))}"])
@@ -379,11 +394,12 @@ class CodexAgentRuntime(AgentRuntime):
         self.launched_context_settings = self.agent_config.auto_compact_tokens
         self.launched_system_prompt = effective_prompt
         self.launched_directories = self.accessible_directories()
+        self.launched_skill_directories = self.skill_directories
         self.acknowledge_profile_reload()
         await server.start(
             await self.ensure_installed(),
             settings,
-            codex_home=str(profile_home),
+            codex_home=str(isolated_home),
             cwd=self.agent_working_directory,
             skill_roots=self.skill_directories,
             env_overrides=self.member_session_key_overrides(),
@@ -456,6 +472,7 @@ class CodexAgentRuntime(AgentRuntime):
             or self.launched_context_settings != current_context
             or self.launched_system_prompt != self.effective_system_prompt()
             or self.launched_directories != self.accessible_directories()
+            or self.launched_skill_directories != self.skill_directories
         ):
             self.config_restart_pending = True
 
@@ -1038,14 +1055,16 @@ class CodexAgentRuntime(AgentRuntime):
             tmp_path = Path(tmp)
             last_msg_file = tmp_path / "last_message.txt"
             env_overrides: dict[str, str | None] = dict(key_overrides)
-            if effective_skills:
-                from forersi.workflow_runtimes.skills import stage_merged_codex_home
-
-                merged_home = stage_merged_codex_home(codex_home, tmp_path, effective_skills)
-                env_overrides["CODEX_HOME"] = str(merged_home)
-                context_args.extend(["-c", "allow_symlinked_codex_home=true"])
-                if "CODEX_SQLITE_HOME" not in os.environ and default_home.exists():
-                    context_args.extend(["-c", f"sqlite_home={json.dumps(str(default_home))}"])
+            merged_home = stage_merged_codex_home(
+                codex_home,
+                tmp_path,
+                effective_skills,
+                isolate_skills=True,
+            )
+            env_overrides["CODEX_HOME"] = str(merged_home)
+            context_args.extend(["-c", "allow_symlinked_codex_home=true"])
+            if "CODEX_SQLITE_HOME" not in os.environ and default_home.exists():
+                context_args.extend(["-c", f"sqlite_home={json.dumps(str(default_home))}"])
             cmd = [
                 str(executable),
                 "exec",

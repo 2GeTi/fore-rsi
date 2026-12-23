@@ -401,11 +401,21 @@ impl App {
         let Some((ws_idx, pane_id)) = self.parse_pane_id(&target.pane_id) else {
             return pane_not_found(id, &target.pane_id);
         };
-        let Some(_tab_idx) = self.state.workspaces[ws_idx].find_tab_index_for_pane(pane_id) else {
+        let Some(tab_idx) = self.state.workspaces[ws_idx].find_tab_index_for_pane(pane_id) else {
             return pane_not_found(id, &target.pane_id);
         };
+        let switching_tab_or_ws = self.state.active != Some(ws_idx)
+            || self.state.workspaces[ws_idx].active_tab != tab_idx;
 
         self.state.focus_pane_in_workspace(ws_idx, pane_id);
+        if switching_tab_or_ws {
+            if let Some(runtime) =
+                self.state
+                    .runtime_for_pane_in_workspace(&self.terminal_runtimes, ws_idx, pane_id)
+            {
+                runtime.set_scroll_offset_from_bottom(0);
+            }
+        }
         self.state.mark_active_tab_seen();
         self.state.mode = crate::app::Mode::Terminal;
 

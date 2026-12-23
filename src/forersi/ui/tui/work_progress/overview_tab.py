@@ -791,7 +791,12 @@ def render_overview_measurements(
                 for _ in range(pad_cols):
                     cells.append(Text(""))
                 table.add_row(*cells)
-            blocks.append(MaxWidthBlock(table, max_width=None, indent="  "))
+            table_max_width = (
+                min(TABLE_MAX_WIDTH, node_col_width + 4 + cols_per_row * 26)
+                if len(chunks) == 1 and cols_per_row <= 3
+                else None
+            )
+            blocks.append(MaxWidthBlock(table, max_width=table_max_width, indent="  "))
 
     return blocks
 

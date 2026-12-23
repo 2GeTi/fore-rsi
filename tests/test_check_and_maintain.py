@@ -679,11 +679,20 @@ async def test_forersi_maintain_worktree_lifecycle_slice_relay_and_fast_pulse(
             relay_briefing=briefing,
         )
         assert rotated is True
+        assert maintainer.state.value == "retired"
+        assert wf.saved_lead_agent_name == "maintainer-1-2"
         assert wf.exploration_pool.get(cid).status == "exploring"
         assert (worktree_dir / "src" / "core.py").read_text(encoding="utf-8") == (
             "def run() -> int:\n    return 2\n"
         )
 
+        maintainer = maintainer_cls(
+            wf.saved_lead_agent_name,
+            wf.workgroups.ensure("maintainers"),
+            AgentConfig(harness="pi", model="gpt-5.4"),
+            workflow=wf,
+        )
+        assert isinstance(maintainer, MaintainerAgent)
         maintainer.active_step_name = MaintainStep.IMPLEMENT_SLICE_AND_VERIFY.value
         rendered_handoff = consume_pending_turn1_briefing(maintainer)
         assert rendered_handoff is not None

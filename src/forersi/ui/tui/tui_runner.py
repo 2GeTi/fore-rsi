@@ -20,6 +20,8 @@ from forersi.utils.terminal import (
     call_terminal_rpc,
     run_terminal,
     terminal_command,
+    terminal_executable,
+    terminal_session_snapshot,
     terminal_socket_path,
 )
 
@@ -77,13 +79,20 @@ class TuiRunner:
         subprocess forks; passing `FORERSI_SAVED_SESSION` on cold server starts suppresses
         automatic command replay when opening an archived session only to browse `Work progress`.
         """
+        socket_path = terminal_socket_path(self.session_name)
         if await call_terminal_rpc(self.session_name, "ping") is not None:
-            self.progress_archive = await prepare_progress_runtime(
+            if not await _should_bounce_idle_stale_server(self.session_name, socket_path):
+                self.progress_archive = await prepare_progress_runtime(
+                    self.session_name,
+                    known_session_dir=socket_path.parent,
+                    server_running=True,
+                )
+                return
+            await run_terminal(
+                ["session", "stop"],
                 self.session_name,
-                known_session_dir=terminal_socket_path(self.session_name).parent,
-                server_running=True,
+                env=sanitized_terminal_env(strip_forersi_pane=True),
             )
-            return
 
         progress_archive, _ = await asyncio.gather(
             prepare_progress_runtime(self.session_name),
@@ -208,3 +217,30 @@ def sanitized_terminal_env(
     if extra:
         env.update(extra)
     return env
+
+
+async def _should_bounce_idle_stale_server(session_name: str, socket_path: Path) -> bool:
+    """Return `True` when `forersi-terminal` was rebuilt after `socket_path` and owns zero live agent PTYs."""
+    try:
+        binary_mtime_ns = terminal_executable().stat().st_mtime_ns
+        socket_mtime_ns = socket_path.stat().st_mtime_ns
+    except OSError:
+        return False
+    if binary_mtime_ns <= socket_mtime_ns:
+        return False
+    snapshot = await terminal_session_snapshot(session_name)
+    if not isinstance(snapshot, Mapping):
+        return False
+    raw_clients = snapshot.get("attached_clients")
+    if isinstance(raw_clients, int) and raw_clients > 0:
+        return False
+    raw_panes = snapshot.get("panes")
+    if not isinstance(raw_panes, list):
+        return False
+    for entry in raw_panes:
+        if not isinstance(entry, Mapping) or bool(entry.get("dormant")):
+            continue
+        managed_key = str(entry.get("managed_key") or entry.get("key") or "").strip()
+        if managed_key != "forersi.progress":
+            return False
+    return True

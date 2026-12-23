@@ -356,13 +356,46 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             return self.tr("Stopped")
         return None if self.show_live_progress else self.tr("Paused")
 
+    def live_exploring_subphase(
+        self,
+        item: ExplorationItem | None,
+    ) -> Literal["blind_check", "waiting"] | None:
+        """Project live `AgentTeamSnapshot` review/wait sub-phases onto `"exploring"` pool nodes."""
+        if (
+            item is None
+            or not item.exploration_id
+            or item.status != "exploring"
+            or not self.show_live_progress
+            or item.branch_stop_reason
+        ):
+            return None
+        eid = item.exploration_id
+        for member in self.team_snapshot.members:
+            if eid not in member.item_ids:
+                continue
+            if member.slot_stage == "blind_check" or member.step == "blind_check":
+                return "blind_check"
+            if member.state == "waiting":
+                return "waiting"
+            if member.state in ("running", "queued"):
+                return None
+        if eid in self.team_snapshot.pending_conclusion_ids:
+            return "waiting"
+        return None
+
     def exploration_status_label(
         self,
         status: DisplayStatus,
         item: ExplorationItem | None = None,
     ) -> str:
         """Label the saved phase and qualify it when an item or session is inactive."""
-        phase = self.status_phase_label(status)
+        subphase = self.live_exploring_subphase(item) if status == "exploring" else None
+        if subphase == "blind_check":
+            phase = self.tr("Awaiting review")
+        elif subphase == "waiting":
+            phase = self.tr("Waiting")
+        else:
+            phase = self.status_phase_label(status)
         if lifecycle := self.inactive_exploration_label(status, item):
             return self.tr("{phase} ({state})").format(phase=phase, state=lifecycle)
         return phase
@@ -1236,6 +1269,8 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
 
     async def poll_ui_controls(self) -> None:
         """Coalesce language sync, host theme sync, SSH client mode, and sidebar request-file checks."""
+        if self.check_stamp_reload():
+            return
         self.sync_language()
         await self.sync_client_theme()
         ssh_now = client_ssh_active(self.root_session_directory)

@@ -27,12 +27,14 @@ Use `scripts/sglang_hot_hook.py`, `scripts/vllm_hot_extension.py`, and `scripts/
 HOT_DIR="<session>/runtime/skills/skills/hot-reload-live-server/scripts"
 python3 "$HOT_DIR/sglang_hot_hook.py" install-hook --hook-dir /path/to/shared/sglang_hook
 
-# Launch resident server once (weights stay resident in HBM across dozens of trials)
+# Launch resident server once with --admin-api-key (SGLang classifies /set_internal_state as admin_force and returns HTTP 403 without it)
+export SGLANG_ADMIN_API_KEY="${SGLANG_ADMIN_API_KEY:-forersi-local-hot-admin}"
 PYTHONPATH="/path/to/shared/sglang_hook:/path/to/plugin/pythonpath:/path/to/sglang/python:${PYTHONPATH:-}" \
 FORERSI_SGLANG_HOT_HOOK=1 \
-  python3 -m sglang.launch_server --model-path "$MODEL_PATH" --tp-size 8 --port 30000
+  python3 -m sglang.launch_server --model-path "$MODEL_PATH" --tp-size 8 --port 30000 \
+  --admin-api-key "$SGLANG_ADMIN_API_KEY"
 
-# 1) Live out-of-graph scheduler policy toggle (<0.1s)
+# 1) Live out-of-graph scheduler policy toggle (<0.1s; sglang_hot_hook.py reads SGLANG_ADMIN_API_KEY automatically)
 python3 "$HOT_DIR/sglang_hot_hook.py" policy --url http://127.0.0.1:30000 \
   --updates-json '{"chunked_prefill_size": 8192}'
 

@@ -208,13 +208,29 @@ impl AppState {
             return false;
         }
 
+        let switching_tab_or_ws = self.active != Some(ws_idx) || ws.active_tab != tab_idx;
         self.switch_workspace_tab(ws_idx, tab_idx);
+        let attached_tid = self
+            .workspaces
+            .get(ws_idx)
+            .and_then(|w| w.pane_state(pane_id))
+            .map(|p| p.attached_terminal_id.clone());
         if let Some(tab) = self
             .workspaces
             .get_mut(ws_idx)
             .and_then(|ws| ws.tabs.get_mut(tab_idx))
         {
             tab.layout.focus_pane(pane_id);
+            if switching_tab_or_ws {
+                if let Some(tid) = attached_tid {
+                    if let Some(terminal) = self.terminals.get_mut(&tid) {
+                        if terminal.dormant && terminal.dormant_scroll_offset != 0 {
+                            terminal.dormant_scroll_offset = 0;
+                            terminal.revision = terminal.revision.saturating_add(1);
+                        }
+                    }
+                }
+            }
             self.previous_pane_focus = previous;
             self.mark_session_dirty();
             return true;

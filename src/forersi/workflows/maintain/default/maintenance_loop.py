@@ -28,6 +28,7 @@ from forersi.workflow_runtimes.task_pool_workflow import (
     operator_intent_digest,
 )
 from forersi.workflow_runtimes.turn1_briefing import (
+    retire_agent_onto_successor_seat,
     should_rotate_conversation,
     write_pending_turn1_briefing,
 )
@@ -1111,29 +1112,28 @@ async def _replace_maintainer_onto_successor_seat(
     prior_full = maintainer.get_full_name()
     active_cid = maintainer.active_candidate_id or workflow.checkpoint.active_candidate_id
     active_wt = resolve_active_maintainer_worktree(maintainer) if active_cid else None
-    successor_name = maintainer.workgroup.allocate_successor_member_name(maintainer.agent_name)
-    workflow.set_saved_lead_agent_name(successor_name)
-    maintainer.workgroup.saved_agent_names[MaintainerAgent.role_name] = successor_name
-    await maintainer.workgroup.discard_member(maintainer, forget_saved_name=True)
-    maintainer.workgroup.saved_agent_names[MaintainerAgent.role_name] = successor_name
-    if active_cid and active_wt is not None:
-        write_pending_turn1_briefing(
-            workflow.workflow_runtime_directory,
-            f"{workflow.lead_workgroup_name}/{successor_name}",
-            kind="boundary",
-            reason=reason,
-            role=MaintainerAgent.role_name,
-            slot_reserved=True,
-            briefing=build_slice_relay_turn1_briefing(
-                workflow,
-                candidate_id=active_cid,
-                worktree_path=active_wt,
-                summary_of_evidence=(
-                    f"Recovered after fault on `{prior_full}`; continue frozen slices on "
-                    f"preserved worktree `{active_wt}`."
-                ),
+    workgroup = maintainer.workgroup
+    relay_briefing = (
+        build_slice_relay_turn1_briefing(
+            workflow,
+            candidate_id=active_cid,
+            worktree_path=active_wt,
+            summary_of_evidence=(
+                f"Recovered after fault on `{prior_full}`; continue frozen slices on "
+                f"preserved worktree `{active_wt}`."
             ),
         )
+        if active_cid and active_wt is not None
+        else None
+    )
+    successor_name = await retire_agent_onto_successor_seat(
+        maintainer,
+        reason=reason,
+        briefing=relay_briefing,
+        planned=False,
+    )
+    workflow.set_saved_lead_agent_name(successor_name)
+    workgroup.saved_agent_names[MaintainerAgent.role_name] = successor_name
     workflow.save_checkpoint()
     workflow.publish_agent_states()
     return successor_name

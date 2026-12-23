@@ -532,8 +532,10 @@ def stage_merged_codex_home(
     real_codex_home: Path,
     temp_root: Path,
     skill_directories: Sequence[Path],
+    *,
+    isolate_skills: bool = True,
 ) -> Path:
-    """Create a `<3ms` temporary `CODEX_HOME` merging user auth/config/skills with `skill_directories`."""
+    """Create or refresh a `<3ms` `CODEX_HOME` binding user auth/config with exact seat `skill_directories`."""
     resolved_dirs = tuple(
         dict.fromkeys(
             Path(d).expanduser().resolve()
@@ -554,24 +556,27 @@ def stage_merged_codex_home(
                     or entry.name.endswith(".lock")
                 ):
                     continue
-                _symlink_or_copy_entry(entry, merged_home / entry.name)
+                dest = merged_home / entry.name
+                if not dest.exists() and not dest.is_symlink():
+                    _symlink_or_copy_entry(entry, dest)
 
     merged_skills = merged_home / "skills"
+    if merged_skills.exists() or merged_skills.is_symlink():
+        if merged_skills.is_symlink() or merged_skills.is_file():
+            merged_skills.unlink(missing_ok=True)
+        else:
+            remove_directory_tree(merged_skills, ignore_errors=True)
     merged_skills.mkdir(mode=0o700, parents=True, exist_ok=True)
-    source_skills = source_home / "skills"
-    if source_skills.is_dir():
-        with suppress(OSError):
-            for entry in source_skills.iterdir():
-                _symlink_or_copy_entry(entry, merged_skills / entry.name)
+    if not isolate_skills:
+        source_skills = source_home / "skills"
+        if source_skills.is_dir():
+            with suppress(OSError):
+                for entry in source_skills.iterdir():
+                    _symlink_or_copy_entry(entry, merged_skills / entry.name)
 
-    for idx, skill_dir in enumerate(resolved_dirs, start=1):
-        slug = _sanitize_skill_slug(skill_dir.name)
-        mount_name = (
-            f"forersi-{slug}"
-            if not (merged_skills / f"forersi-{slug}").exists()
-            else f"forersi-{idx}-{slug}"
-        )
-        _symlink_or_copy_entry(skill_dir, merged_skills / mount_name)
+    used_slugs = _assign_unique_skill_slugs(resolved_dirs) if resolved_dirs else ()
+    for skill_dir, slug in zip(resolved_dirs, used_slugs, strict=True):
+        _symlink_or_copy_entry(skill_dir, merged_skills / slug)
 
     return merged_home
 

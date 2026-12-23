@@ -101,6 +101,7 @@ __all__ = [
     "Turn1Briefing",
     "VerifiedFact",
     "build_agent_compaction_note",
+    "check_boundary_rotation_due",
     "clear_pending_turn1_briefing",
     "consume_pending_turn1_briefing",
     "has_pending_turn1_briefing",
@@ -109,6 +110,7 @@ __all__ = [
     "read_planned_rotation_counts",
     "rebind_pending_turn1_briefing",
     "render_turn1_briefing_markdown",
+    "retire_agent_onto_successor_seat",
     "rotate_agent_conversation",
     "should_rotate_conversation",
     "write_pending_turn1_briefing",
@@ -487,12 +489,17 @@ def observe_agent_prompt_tokens(
     return False
 
 
-async def rotate_agent_conversation(agent: BaseAgent) -> bool:
-    """Rotate `agent` to a fresh conversation and arm a Turn-1 briefing marker when degraded."""
+def check_boundary_rotation_due(agent: BaseAgent) -> str | None:
+    """Return the trigger reason when `agent` has crossed its clean-boundary rotation watermark."""
     rt = agent.agent_runtime
-    blocked = (rt.operator_chat_owned, rt.closed, agent.base_workflow.shutting_down)
+    blocked = (
+        rt.operator_chat_owned,
+        rt.is_entry_pane,
+        rt.closed,
+        agent.base_workflow.shutting_down,
+    )
     if agent.role_name == "Checker" or any(blocked) or agent.state.value in ("retired", "failed"):
-        return False
+        return None
     if (
         agent.last_observed_prompt_tokens == 0
         and agent.observed_compaction_events == 0
@@ -500,12 +507,57 @@ async def rotate_agent_conversation(agent: BaseAgent) -> bool:
         and rt.has_saved_conversation()
     ):
         agent.base_workflow.hydrate_member_prompt_trace(agent)
-    reason = should_rotate_conversation(
+    return should_rotate_conversation(
         compaction_events=agent.observed_compaction_events,
         latest_prompt_tokens=agent.last_observed_prompt_tokens,
         auto_compact_tokens=rt.effective_auto_compact_tokens(),
         call_count=agent.observed_call_count,
     )
+
+
+async def retire_agent_onto_successor_seat(
+    agent: BaseAgent,
+    *,
+    reason: str,
+    briefing: Turn1Briefing | None = None,
+    planned: bool = True,
+) -> str:
+    """Archive `agent` as `RETIRED` in its workgroup and arm a Turn-1 briefing for its `-2/-3/-4` successor seat."""
+    wg = agent.workgroup
+    prior_short = agent.agent_name
+    prior_full = agent.get_full_name()
+    role_name = agent.role_name
+    runtime_dir = agent.base_workflow.workflow_runtime_directory
+    effective_briefing = briefing or build_default_boundary_briefing(agent, kind="boundary")
+    successor_name = wg.allocate_successor_member_name(prior_short)
+    successor_full = f"{wg.workgroup_name}/{successor_name}"
+    await wg.discard_member(agent, forget_saved_name=True)
+    if moved_inbox := wg.saved_inboxes.pop(prior_short, None):
+        wg.stash_saved_inbox(successor_name, moved_inbox, prepend=True)
+    write_pending_turn1_briefing(
+        runtime_dir,
+        successor_full,
+        kind="boundary",
+        reason=reason,
+        role=role_name,
+        planned=planned,
+        slot_reserved=True,
+        briefing=effective_briefing,
+        predecessor_member=prior_full,
+        ledger_member=prior_full,
+    )
+    logger.info(
+        "Retired {} at clean boundary ({}) onto successor seat {} with pending Turn-1 briefing.",
+        prior_full,
+        reason,
+        successor_full,
+    )
+    return successor_name
+
+
+async def rotate_agent_conversation(agent: BaseAgent) -> bool:
+    """Rotate `agent` to a fresh conversation and arm a Turn-1 briefing marker when degraded."""
+    reason = check_boundary_rotation_due(agent)
     if reason is None:
         return False
     from forersi.workflow_runtimes.turn_errors import TURN_RUNTIME_EXCEPTIONS
@@ -538,6 +590,8 @@ def write_pending_turn1_briefing(
     planned: bool = False,
     slot_reserved: bool = False,
     briefing: Turn1Briefing | None = None,
+    predecessor_member: str | None = None,
+    ledger_member: str | None = None,
 ) -> Path:
     """Persist a crash-safe pending Turn-1 briefing marker on disk and record rotations/kicks."""
     clean_member = member.strip().strip("/")
@@ -553,13 +607,16 @@ def write_pending_turn1_briefing(
     }
     if slot_reserved:
         payload["slot_reserved"] = True
+    if predecessor_member and predecessor_member.strip():
+        payload["predecessor_member"] = predecessor_member.strip().strip("/")
     if briefing is not None:
         payload["briefing"] = briefing.model_dump(mode="json")
     write_private_text(marker, json.dumps(payload, ensure_ascii=False) + "\n")
     if planned or kind == "kick":
         ledger = briefings_dir / "rotations.jsonl"
         prior = ledger.read_text(encoding="utf-8") if ledger.is_file() else ""
-        row = {"member": member.strip(), "kind": kind, "reason": reason}
+        recorded_member = (ledger_member or member).strip()
+        row = {"member": recorded_member, "kind": kind, "reason": reason}
         write_private_text(ledger, f"{prior}{json.dumps(row, ensure_ascii=False)}\n")
     return marker
 
@@ -683,6 +740,7 @@ def consume_pending_turn1_briefing(
 
     kind: BriefingKind = "boundary"
     reason = ""
+    predecessor_member = ""
     parsed_briefing: Turn1Briefing | None = None
     with suppress(OSError, json.JSONDecodeError, TypeError, ValueError):
         if isinstance(payload := json.loads(marker.read_text(encoding="utf-8")), dict):
@@ -690,6 +748,7 @@ def consume_pending_turn1_briefing(
             if raw_kind in ("boundary", "overflow", "kick"):
                 kind = raw_kind
             reason = str(payload.get("reason") or "")
+            predecessor_member = str(payload.get("predecessor_member") or "").strip().strip("/")
             if isinstance(raw_briefing := payload.get("briefing"), dict):
                 parsed_briefing = Turn1Briefing.model_validate(raw_briefing)
 
@@ -717,6 +776,7 @@ def consume_pending_turn1_briefing(
         briefing=parsed_briefing,
         kind=kind,
         include_core_principles=include_core_principles,
+        predecessor_member=predecessor_member or None,
     )
     with suppress(OSError):
         write_private_text(briefings_dir / f"{stem}.md", rendered.rstrip() + "\n")
@@ -1015,6 +1075,7 @@ def build_agent_turn1_briefing(
     briefing: Turn1Briefing | None = None,
     kind: BriefingKind = "boundary",
     include_core_principles: bool = True,
+    predecessor_member: str | None = None,
 ) -> str:
     """Assemble a full Turn-1 briefing combining structured `briefing`, live stores, and noise-stripped heritage."""
     full_headline = format_agent_focus_headline(agent, headline)
@@ -1043,6 +1104,14 @@ def build_agent_turn1_briefing(
         agent.workgroup.workgroup_name,
         agent.agent_name,
     )
+    if not archived_transcripts and predecessor_member:
+        pred_wg, sep, pred_agent = predecessor_member.strip().strip("/").partition("/")
+        if sep and pred_wg and pred_agent:
+            archived_transcripts = list_saved_member_transcript_files(
+                session_dir,
+                pred_wg,
+                pred_agent,
+            )
 
     reanchor_files = agent.compaction_reanchor_paths()
     effective_briefing = briefing

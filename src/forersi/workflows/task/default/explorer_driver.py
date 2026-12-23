@@ -59,7 +59,9 @@ from forersi.workflow_runtimes.turn1_briefing import (
     KickDirective,
     Turn1Briefing,
     VerifiedFact,
+    check_boundary_rotation_due,
     rebind_pending_turn1_briefing,
+    retire_agent_onto_successor_seat,
     write_pending_turn1_briefing,
 )
 from forersi.workflow_runtimes.turn_errors import (
@@ -261,7 +263,7 @@ class ExplorerPoolDriver:
                 slot.state = next_step
                 self.workflow.save_checkpoint()
                 if slot.agent is not None:
-                    await slot.agent.rotate_conversation_if_needed()
+                    await self._rotate_slot_agent_if_needed(slot, slot.agent)
                 continue
 
             agent = await self.ensure_slot_agent(slot, workspace_id)
@@ -280,7 +282,7 @@ class ExplorerPoolDriver:
                 await self.execute_blind_check_step(slot, agent)
                 self.workflow.save_checkpoint()
                 self.workflow.publish_agent_states()
-                await agent.rotate_conversation_if_needed()
+                await self._rotate_slot_agent_if_needed(slot, agent)
                 continue
 
             spec = EXPLORER_STATE_GRAPH.get(slot.state)
@@ -346,7 +348,7 @@ class ExplorerPoolDriver:
                     )
                     continue
                 if next_state != ExplorerStep.BLIND_CHECK:
-                    await agent.rotate_conversation_if_needed()
+                    await self._rotate_slot_agent_if_needed(slot, agent)
 
             except AgentKickedTurnError as kick:
                 self.apply_in_flight_kick_reset(slot, kick)
@@ -1998,6 +2000,28 @@ class ExplorerPoolDriver:
         slot.saved_agent_name = agent.workgroup.allocate_successor_member_name(agent.agent_name)
         self.workflow.save_checkpoint()
         return True
+
+    async def _rotate_slot_agent_if_needed(
+        self,
+        slot: ExplorerSlot,
+        agent: ExplorerAgent,
+    ) -> bool:
+        """Retire a watermark-degraded `ExplorerAgent` into `RETIRED` and advance `slot` onto `explorer-N-2`."""
+        reason = check_boundary_rotation_due(agent)
+        if reason is None:
+            return False
+        async with self._agent_lock:
+            if slot.agent is not agent or agent.state in (AgentState.RETIRED, AgentState.FAILED):
+                return False
+            if slot.active_item_id is not None:
+                slot.preserve_existing_drafts_once = True
+            successor_name = await retire_agent_onto_successor_seat(agent, reason=reason)
+            slot.agent = None
+            slot.saved_agent_name = successor_name
+            slot.pending_failover_briefing_member = None
+            self.workflow.save_checkpoint()
+            self.workflow.publish_agent_states()
+            return True
 
     async def ensure_slot_agent(
         self,

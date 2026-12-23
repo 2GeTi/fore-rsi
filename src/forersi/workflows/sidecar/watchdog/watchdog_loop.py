@@ -1622,7 +1622,7 @@ async def maybe_rotate_watchdog_causally(
         )
         return
 
-    await auditor.rotate_conversation_if_needed()
+    await workflow.rotate_lead_if_needed(auditor, allow_active_worktree_relay=True)
 
 
 async def apply_watchdog_decision(

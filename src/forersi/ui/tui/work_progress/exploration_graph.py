@@ -202,19 +202,29 @@ class ExplorationGraph(VirtualizedCardCanvas[RenderedCard]):
 
         # Single-pass per-node header metadata `(status, color, glyph, raw_label, status_label)`.
         node_headers: dict[str, tuple[DisplayStatus | None, str, str, str, str]] = {}
+        node_subphases: dict[str, str | None] = {}
         for key in base_positions:
             if not isinstance(key, str):
                 continue
             item = by_id.get(key)
             status = statuses.get(key)
+            subphase = self.app.live_exploring_subphase(item) if status == "exploring" else None
+            node_subphases[key] = subphase
             if status is not None:
-                color = resolve_node_display_color(
-                    item,
-                    status,
-                    baselines=self.app.baselines,
-                    items_by_id=by_id,
-                )
-                glyph = STATUS_GLYPHS.get(status, "◦")
+                if subphase == "blind_check":
+                    color = COLOR_SKY
+                    glyph = STATUS_GLYPHS.get("experimenting", "●")
+                elif subphase == "waiting":
+                    color = COLOR_AMBER
+                    glyph = STATUS_GLYPHS.get("queued_for_experiment", "◦")
+                else:
+                    color = resolve_node_display_color(
+                        item,
+                        status,
+                        baselines=self.app.baselines,
+                        items_by_id=by_id,
+                    )
+                    glyph = STATUS_GLYPHS.get(status, "◦")
                 raw_label = self.app.exploration_status_label(status, item)
             else:
                 color = "default"
@@ -420,6 +430,7 @@ class ExplorationGraph(VirtualizedCardCanvas[RenderedCard]):
                 and item is not None
                 and not item.branch_stop_reason
                 and status in ACTIVE_STATUSES
+                and node_subphases.get(key) != "waiting"
             )
             muted = status == "retired"
             lineage_tag, lineage_style = self.lineage_badge(

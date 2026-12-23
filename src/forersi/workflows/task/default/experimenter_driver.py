@@ -352,7 +352,7 @@ class ExperimentLeaseTable:
                                 ExperimenterStep.STUDY_ENVIRONMENT,
                                 ExperimenterStep.AWAIT_QUEUE,
                             )
-                            await agent.rotate_conversation_if_needed()
+                            agent = await self._rotate_worker_agent_if_needed(worker_index, agent)
                         except (AgentKickedTurnError, AgentTransientTurnError):
                             await asyncio.sleep(0.5)
                         except AgentQuotaExhaustedError as quota_err:
@@ -562,7 +562,7 @@ class ExperimentLeaseTable:
                                 maint_prompt,
                                 step="host_maintenance",
                             )
-                            await agent.rotate_conversation_if_needed()
+                            agent = await self._rotate_worker_agent_if_needed(worker_index, agent)
                         continue
                     due_runs = [self.build_item_prompt_entry(eid) for eid in due_ids]
                     other_active_runs = [
@@ -628,7 +628,7 @@ class ExperimentLeaseTable:
                 state = next_state
                 if still_owned:
                     self.workflow.save_checkpoint()
-                await agent.rotate_conversation_if_needed()
+                agent = await self._rotate_worker_agent_if_needed(worker_index, agent)
             except AgentKickedTurnError:
                 await teardown_owner_experiment_leases(
                     self,
@@ -1577,6 +1577,46 @@ class ExperimentLeaseTable:
             handoff_member = prior_full
             self._pending_handoff_by_worker[worker_index] = prior_full
         return True, prior_short, handoff_member
+
+    async def _rotate_worker_agent_if_needed(
+        self,
+        worker_index: int,
+        agent: ExperimenterAgent,
+    ) -> ExperimenterAgent | None:
+        """Retire a watermark-degraded `ExperimenterAgent` into `RETIRED` and advance its seat (`experimenter-N-2`)."""
+        from forersi.workflow_runtimes.turn1_briefing import (
+            check_boundary_rotation_due,
+            retire_agent_onto_successor_seat,
+        )
+
+        reason = check_boundary_rotation_due(agent)
+        if reason is None:
+            return agent
+        async with self._agent_lock:
+            if agent.state in (AgentState.RETIRED, AgentState.FAILED):
+                return None
+            prior_short = agent.agent_name
+            has_owned = any(lease.owner == prior_short for lease in self.active_leases.values())
+            briefing = self._build_lease_handoff_briefing(agent) if has_owned else None
+            successor_name = await retire_agent_onto_successor_seat(
+                agent,
+                reason=reason,
+                briefing=briefing,
+            )
+            if self._live_worker_agents.get(worker_index) is agent:
+                self._live_worker_agents.pop(worker_index, None)
+            if worker_index < len(self.saved_agent_names):
+                self.saved_agent_names[worker_index] = successor_name
+            else:
+                while len(self.saved_agent_names) < worker_index:
+                    self.saved_agent_names.append("")
+                self.saved_agent_names.append(successor_name)
+            for lease in self.active_leases.values():
+                if lease.owner == prior_short:
+                    lease.owner = successor_name
+            self.workflow.save_checkpoint()
+            self.workflow.publish_agent_states()
+            return None
 
     async def ensure_worker_agent(
         self,

@@ -585,9 +585,9 @@ fn bracket_button_if_fits(raw: &str, max_width: u16) -> Cow<'_, str> {
     }
 }
 
-/// Return `Color::Reset` so bracketed sidebar buttons inherit the clean sidebar background without muddy gray boxes.
-fn sidebar_pill_bg(_light_theme: bool, _config: &ClientShellConfig) -> ratatui::style::Color {
-    ratatui::style::Color::Reset
+/// Inherit `config.palette.sidebar_bg` so bracketed sidebar buttons blend seamlessly into the sidebar surface without gray boxes.
+fn sidebar_pill_bg(_light_theme: bool, config: &ClientShellConfig) -> ratatui::style::Color {
+    config.palette.sidebar_bg
 }
 
 fn sidebar_pill_text_fg(light_theme: bool, config: &ClientShellConfig) -> ratatui::style::Color {
