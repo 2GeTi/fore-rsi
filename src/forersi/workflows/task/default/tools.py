@@ -157,7 +157,7 @@ class DiscoveredReferenceLandmark(BaseModel):
 
 
 class CoordinatorAgent(BaseCoordinatorAgent):
-    """Global-charter author and zero-blocking read-only `GlobalSituationSnapshot` interface."""
+    """Task-requirements author and zero-blocking read-only `GlobalSituationSnapshot` interface."""
 
     def __init__(
         self,
@@ -242,12 +242,12 @@ class CoordinatorAgent(BaseCoordinatorAgent):
             workflow.checkpoint.suggested_orthogonal_tracks = int(suggested_parallel_explorers)
         record_operator_intent(
             workflow.session_directory,
-            source="Operator direction request (`Coordinator`)",
+            source="User direction request (`Coordinator`)",
             note=cleaned,
         )
         intent_path = (workflow.session_directory / "shared" / "operator_intent.md").resolve()
         relayed = workflow.notify_operator_direction_queued(
-            f"New operator direction recorded in `{intent_path}`: {cleaned}\n"
+            f"New direction recorded in `{intent_path}`: {cleaned}\n"
             f"Consult `{intent_path}` when picking or adjusting related branches.",
             sender=self.get_full_name(),
         )
@@ -1342,9 +1342,7 @@ class ExperimenterAgent(BaseAgent):
             )
         if resource_units is not None:
             clean = {
-                k.strip(): v.strip()
-                for k, v in resource_units.items()
-                if k.strip() and v.strip()
+                k.strip(): v.strip() for k, v in resource_units.items() if k.strip() and v.strip()
             }
             if not clean:
                 raise ToolError(

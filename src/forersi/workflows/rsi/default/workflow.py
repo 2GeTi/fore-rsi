@@ -618,7 +618,7 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
                             kind="intent_notice",
                             source="outer-rsi/coordinator",
                             summary=(
-                                f"Outer operator charter synced into `{inner_intent_path.resolve()}`. "
+                                f"Outer task requirements synced into `{inner_intent_path.resolve()}`. "
                                 f"Re-read `{inner_intent_path.resolve()}` in full and align running work:\n"
                                 f"{latest_preview}"
                             ),
@@ -629,10 +629,12 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
                 existing_inner = inner_intent_path.read_text(encoding="utf-8")
                 inner_preamble, inner_parsed = split_operator_intent_document(existing_inner)
                 existing_bodies = {" ".join(body.split()) for _, _, body in inner_parsed}
-                existing_charter_sources = {
-                    src
-                    for _, src, _ in inner_parsed
-                    if src.startswith("Coordinator expanded task charter (revision #")
+                revision_prefixes = (
+                    "Task requirements (revision #",
+                    "Coordinator expanded task charter (revision #",
+                )
+                existing_revision_sources = {
+                    src for _, src, _ in inner_parsed if src.startswith(revision_prefixes)
                 }
                 missing_blocks: list[str] = []
                 for full_block, outer_source, outer_body in outer_parsed:
@@ -640,8 +642,8 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
                     if norm_body in existing_bodies:
                         continue
                     if (
-                        outer_source.startswith("Coordinator expanded task charter (revision #")
-                        and outer_source in existing_charter_sources
+                        outer_source.startswith(revision_prefixes)
+                        and outer_source in existing_revision_sources
                     ):
                         continue
                     missing_blocks.append(full_block)
@@ -663,7 +665,7 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
                         kind="intent_notice",
                         source="outer-rsi/coordinator",
                         summary=(
-                            f"Outer operator intent updated in `{inner_intent_path.resolve()}`. "
+                            f"Outer task requirements updated in `{inner_intent_path.resolve()}`. "
                             f"Re-read `{inner_intent_path.resolve()}` in full and align running work "
                             f"and active verification checks:\n{latest_preview}"
                         ),
@@ -687,7 +689,7 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
         self.sync_outer_operator_intent_to_inner()
 
     async def notify_task_revision_updated(self, revision: TaskRevision) -> None:
-        """Sync updated outer task charter intent to managed inner sessions and wake `Supervisor`."""
+        """Sync updated outer task requirements to managed inner sessions and wake `Supervisor`."""
         self.sync_outer_operator_intent_to_inner()
         await super().notify_task_revision_updated(revision)
 

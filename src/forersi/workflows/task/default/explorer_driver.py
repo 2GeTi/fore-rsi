@@ -118,6 +118,7 @@ class ExplorerPoolDriver:
         self.last_all_parked_restudy_pool_count: int = -1
         self.has_published_blocker: bool = False
         self._slot_tasks: dict[int, asyncio.Task[None]] = {}
+        self._agent_lock = asyncio.Lock()
 
     async def run_slot_loop(self, slot: ExplorerSlot, workspace_id: str) -> None:
         """Drive `slot` across `EXPLORER_STATE_GRAPH` with elastic zero-token sleep and clean kick resets.
@@ -174,6 +175,15 @@ class ExplorerPoolDriver:
                 )
             )
             if should_sleep:
+                if slot.agent is not None and self.workflow.agent_scheduler.is_agent_over_quota(
+                    slot.agent
+                ):
+                    async with self._agent_lock:
+                        await self._retire_slot_agent_if_over_quota(
+                            slot,
+                            record_draft=record_draft,
+                            spec_draft=spec_draft,
+                        )
                 async with self.wake_condition:
                     await self.workflow.wait_for_first_signal(
                         self.wake_condition.wait(),
@@ -800,11 +810,9 @@ class ExplorerPoolDriver:
                 VerifiedFact(
                     source=str(intent_path.resolve()),
                     fact=(
-                        f"Authoritative single-owner operator charter & active steering updates "
-                        f"(`shared/operator_intent.md`, sha256=`{digest}`, {size_bytes:,} bytes). "
-                        f"Open and read `{intent_path.resolve()}` in full on Turn 1 before selecting "
-                        "or implementing a direction, and state the user's complete original "
-                        "requirements, underlying motivation, and unmet acceptance targets aloud."
+                        f"Task requirements & user notes (`shared/operator_intent.md`, "
+                        f"sha256=`{digest}`, {size_bytes:,} bytes). Read `{intent_path.resolve()}` "
+                        "in full on Turn 1 before selecting or implementing a direction."
                     ),
                 )
             )
@@ -895,7 +903,7 @@ class ExplorerPoolDriver:
                 "`target_profile.md`, and a `<5-15s` capability probe aligned with `#0`."
             ),
             applicable_principles=(
-                "Proactively inspect firsthand raw content beyond `git diff` (`git diff` only locates changed files; read complete post-edit target source modules plus upstream callers and downstream consumers end to end, complete rendered prompts/docs, and raw `artifacts/` step-by-step or sample-by-sample behavior distributions and raw execution logs rather than diff hunks, summaries, or counters), re-read primary principle and code/doc style files in full without waiting for external reminders, and explicitly state the governing principles aloud in your output and `working_mode_reflection`.",
+                "Inspect firsthand raw content beyond `git diff` (`git diff` only locates changed files; read complete post-edit target source modules plus upstream callers and downstream consumers end to end, complete rendered prompts/docs, and raw `artifacts/` step-by-step or sample-by-sample behavior distributions and raw execution logs rather than diff hunks, summaries, or counters), and re-read relevant principle and code/doc style files in full.",
                 "Stand on the strongest permissible external floor (`cache/repos/`, solvers, or reference assets) by reading full core modules to reproduce, warm-start, or absorb at parity before layering original mechanisms; on open problems with no external floor, redesign the dominant bottleneck rather than micro-tuning weak baselines.",
                 "Separate wiring smoke checks from `<5-15s` bottleneck capability probes that test real headroom and intermediate physical observables on representative hard sub-problems; retire low-headroom or disproved premises immediately via `has_experiment=false, disproof_summary=...`.",
                 "Train and optimize thoroughly along the convergence trajectory to the expected target level (stopping early only when the asymptote plateaus far below target), open raw `artifacts/` directly after every run to dissect behavior distributions and loss breakdowns, and keep single-owner deep modules free of shallow single-caller micro-helpers, wrapper glue, or newly added unit tests.",
@@ -1151,7 +1159,7 @@ class ExplorerPoolDriver:
                     "`restudy_impasse`; inspect `shared/decision_ledger.md`, "
                     "`shared/experiment_runbook.md`, and recent raw `artifacts/` to verify "
                     "whether evaluation budgets, hardware concurrency, baseline floor, or "
-                    "charter constraints are blocking further progress."
+                    "task constraints are blocking further progress."
                 ),
             )
         return ExplorerStep.SELECT_DIRECTION
@@ -1823,39 +1831,121 @@ class ExplorerPoolDriver:
             slot.live_focus = None
             slot.feedback = None
 
+    async def _retire_slot_agent_if_over_quota(
+        self,
+        slot: ExplorerSlot,
+        *,
+        record_draft: Path | None = None,
+        spec_draft: Path | None = None,
+    ) -> bool:
+        """Retire idle over-quota `slot.agent` under `self._agent_lock`, preserving in-flight Turn-1 state."""
+        agent = slot.agent
+        if agent is None or agent.state in (AgentState.RETIRED, AgentState.FAILED):
+            return False
+        if (
+            agent.foreground_turn_lock.locked()
+            or agent.agent_runtime.turn_active
+            or not self.workflow.agent_scheduler.is_agent_over_quota(agent)
+        ):
+            return False
+        prior_full_name = agent.get_full_name()
+        draft_dir = self.workflow.workflow_runtime_directory / "drafts" / f"slot-{slot.slot_index}"
+        rec_path = record_draft or (draft_dir / "record_draft.md")
+        spc_path = spec_draft or (draft_dir / "spec_draft.md")
+        failover_briefing: Turn1Briefing | None = None
+        if slot.active_item_id is not None:
+            slot.preserve_existing_drafts_once = True
+            failover_briefing = await asyncio.to_thread(
+                self.build_quota_failover_briefing,
+                slot,
+                prior_member=prior_full_name,
+                reason="Live backend/model allocation switch",
+                record_draft=rec_path,
+                spec_draft=spc_path,
+            )
+        if not await agent.retire_if_over_quota():
+            return False
+        if failover_briefing is not None:
+            write_pending_turn1_briefing(
+                self.workflow.workflow_runtime_directory,
+                prior_full_name,
+                kind="boundary",
+                reason=f"Live backend/model switch from {prior_full_name}",
+                role=agent.role_name,
+                slot_reserved=True,
+                briefing=failover_briefing,
+            )
+            slot.pending_failover_briefing_member = prior_full_name
+        slot.agent = None
+        slot.saved_agent_name = None
+        self.workflow.save_checkpoint()
+        return True
+
     async def ensure_slot_agent(
         self,
         slot: ExplorerSlot,
         workspace_id: str,
     ) -> ExplorerAgent:
         """Ensure one live quota-eligible `ExplorerAgent` bound to `slot`."""
-        group = self.workflow.workgroups.ensure(EXPLORERS_WORKGROUP_NAME)
-        await group.reactivate_members(self.workflow)
-        if slot.agent is not None and slot.agent.state not in (
-            AgentState.RETIRED,
-            AgentState.FAILED,
-        ):
-            return slot.agent
-        created = await self.workflow.agent_scheduler.create_agent(
-            agent_class=ExplorerAgent,
-            workgroup=group,
-            workflow=self.workflow,
-            workspace_id=workspace_id,
-            is_entry_agent=False,
-            saved_agent_name=slot.saved_agent_name,
-        )
-        if slot.pending_failover_briefing_member:
-            rebind_pending_turn1_briefing(
-                self.workflow.workflow_runtime_directory,
-                slot.pending_failover_briefing_member,
-                created.get_full_name(),
+        async with self._agent_lock:
+            group = self.workflow.workgroups.ensure(EXPLORERS_WORKGROUP_NAME)
+            await group.reactivate_members(self.workflow)
+            existing = slot.agent
+            if (
+                existing is not None
+                and existing.state not in (AgentState.RETIRED, AgentState.FAILED)
+                and not await self._retire_slot_agent_if_over_quota(slot)
+            ):
+                return existing
+            created = await self.workflow.agent_scheduler.create_agent(
+                agent_class=ExplorerAgent,
+                workgroup=group,
+                workflow=self.workflow,
+                workspace_id=workspace_id,
+                is_entry_agent=False,
+                saved_agent_name=slot.saved_agent_name,
             )
-            slot.pending_failover_briefing_member = None
-        slot.agent = created
-        slot.saved_agent_name = created.agent_name
-        created.bound_slot = slot
-        self.workflow.save_checkpoint()
-        return created
+            if slot.pending_failover_briefing_member:
+                rebind_pending_turn1_briefing(
+                    self.workflow.workflow_runtime_directory,
+                    slot.pending_failover_briefing_member,
+                    created.get_full_name(),
+                )
+                slot.pending_failover_briefing_member = None
+            slot.agent = created
+            slot.saved_agent_name = created.agent_name
+            created.bound_slot = slot
+            self.workflow.save_checkpoint()
+            return created
+
+    async def rotate_over_quota_idle_agents(self) -> None:
+        """Immediately retire idle over-quota `Explorer` slot agents and spawn replacements on the new backend."""
+        desired = self.desired_active_slots()
+        workspace_id = self.workflow.active_pool_workspace_id
+        for slot in list(self.slots):
+            agent = slot.agent
+            if agent is None or agent.state in (AgentState.RETIRED, AgentState.FAILED):
+                continue
+            if not self.workflow.agent_scheduler.is_agent_over_quota(agent):
+                continue
+            if agent.foreground_turn_lock.locked() or agent.agent_runtime.turn_active:
+                continue
+            should_replace = (
+                workspace_id is not None
+                and (
+                    slot.active_item_id is not None
+                    or slot.slot_index < desired
+                    or self.primary_study_owner_slot == slot.slot_index
+                    or self.baseline_claim_owner_slot == slot.slot_index
+                )
+                and self.workflow.agent_scheduler.has_healthy_quota((ExplorerAgent,))
+            )
+            if should_replace:
+                assert workspace_id is not None
+                await self.ensure_slot_agent(slot, workspace_id)
+            else:
+                async with self._agent_lock:
+                    await self._retire_slot_agent_if_over_quota(slot)
 
     async def handle_explorer_quota_failover(
         self,

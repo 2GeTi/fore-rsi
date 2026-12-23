@@ -49,27 +49,24 @@ UNCOMPACTED_ROTATION_RATIO = 1.15
 SAFE_BRIEFING_TOKEN_RE = re.compile(r"[^A-Za-z0-9._-]+")
 FENCED_CODE_BLOCK_RE = re.compile(r"```")
 TURN1_DISK_VERIFICATION_CONTRACT = (
-    "Turn-1 disk reality, user-intent & principle check: before editing files, trusting inherited "
-    "summaries, or dispatching actions, run one parallel read-only batch checking live `git status`, "
+    "Turn-1 disk reality check: before editing files, trusting inherited summaries, or "
+    "dispatching actions, run one parallel read-only batch checking live `git status`, "
     "`git diff --stat` (strictly to locate touched paths, never inspecting diff hunks alone), "
-    "`git log -n 5`, complete `shared/operator_intent.md`, complete post-edit target source modules "
-    "plus upstream callers and downstream consumers (and surrounding subsystem structure), complete "
-    "rendered prompts and full doc sections, raw `artifacts/` outputs/logs, and primary principle/style "
-    "files on disk; overwrite the working register if disk truth diverges, speak your full reasoning "
-    "and spend-versus-gap pacing openly in visible prose (zero sentence caps or rigid templates), and "
-    "invoke the step exit tool at the end of that same assistant turn."
+    "`git log -n 5`, `shared/operator_intent.md`, complete post-edit target source modules "
+    "plus upstream callers and downstream consumers, full rendered prompts and doc sections, "
+    "raw `artifacts/` outputs/logs, and relevant principle/style files on disk; align in 1-2 "
+    "natural sentences on the real bottleneck and remaining gap to target, share your concrete "
+    "reasoning plainly, and call the step exit tool in that same turn."
 )
 
 CORE_HANDOFF_PRINCIPLES: tuple[str, ...] = (
-    "Answer solely to the real end user and long-term subsystem simplicity, keeping original user "
-    "intent and verified discoveries intact across turns and handoffs: inspect firsthand raw content "
-    "beyond `git diff` (`git diff` only locates changed files): read `shared/operator_intent.md`, "
-    "complete post-edit target modules (`<= 800` lines in parallel) plus upstream callers and "
-    "downstream consumers end to end, full rendered prompts and doc chapters outside the diff, raw "
-    "`artifacts/` behavior distributions and logs, and primary principle/style files; speak openly "
-    "in natural prose (covering user intent and unmet targets, verified facts and remaining bottlenecks, "
-    "applied principles and firsthand evidence, and budget-versus-gap pacing against the session budget, "
-    "default `$80`) and invoke the step exit tool in that same assistant turn.",
+    "Answer solely to the real end user and long-term subsystem simplicity: inspect firsthand raw "
+    "content beyond `git diff` (`git diff` only locates changed files): read "
+    "`shared/operator_intent.md`, complete post-edit target modules (`<= 800` lines in parallel) "
+    "plus upstream callers and downstream consumers end to end, full rendered prompts and doc "
+    "chapters outside the diff, raw `artifacts/` behavior distributions and logs, and primary "
+    "principle/style files; share your concrete findings and budget-versus-gap pacing against the "
+    "session budget (default `$80`) plainly and call the step exit tool in that same turn.",
     "Study official framework tutorials first, stand on the highest permissible floor, and train "
     "thoroughly to the expected target level: before coding or reviewing, study the target language, "
     "framework, or solver's official tutorial and flagship ecosystem primitives rather than inventing "
@@ -331,9 +328,9 @@ def render_turn1_briefing_markdown(
         sec_d = [f"- {entry}" for entry in briefing.invariants_and_acceptance]
         if not any("operator_intent.md" in entry for entry in sec_d):
             sec_d.append(
-                "- Turn-1 charter re-anchor: open and re-read `shared/operator_intent.md` in full "
-                "on disk before deciding or editing so domain constraints and latest steering updates "
-                "never erode into short labels."
+                "- Turn-1 task requirements check: re-read `shared/operator_intent.md` in full "
+                "on disk before deciding or editing so user constraints and recent task notes "
+                "stay exact."
             )
         if sec_d:
             merged_sections.append(("Historical Invariants & Acceptance Contract", sec_d))
@@ -421,10 +418,10 @@ def render_turn1_briefing_markdown(
 def build_agent_compaction_note(agent: BaseAgent, *, max_bytes: int = 1024) -> str:
     """Build a compact (`<= 1 KB`) natural on-disk re-anchor reminder after compaction or reconnect."""
     msg = (
-        "Quick heads-up: your earlier conversation history was just compacted or reconnected. "
-        "Before acting, re-open `shared/operator_intent.md`, full primary source/artifact/log "
-        "files, and the principle guides on disk, then state aloud in a normal reply: (1) the "
-        "user's complete original intent, (2) verified findings plus open gaps, and (3) applied principles."
+        "Your earlier conversation context was just compacted or reconnected. Re-open "
+        "`shared/operator_intent.md`, the primary source/artifact/log files you are working on, "
+        "and the relevant principle guides on disk before acting so no task requirements or "
+        "verified facts are lost."
     )
     head = format_agent_focus_headline(agent, msg)
     return render_turn1_briefing_markdown(
@@ -876,8 +873,8 @@ def ensure_turn1_verification_contract(
         for item in principles
     ):
         principles.append(
-            "Re-read full primary standards on disk before editing sensitive surfaces and state "
-            "the applied principles explicitly: " + ", ".join(f"`{p}`" for p in reanchor_files[:6])
+            "Re-read full primary standards on disk before editing sensitive surfaces: "
+            + ", ".join(f"`{p}`" for p in reanchor_files[:6])
         )
     invariants = list(briefing.invariants_and_acceptance)
     if not any("Turn-1 disk reality" in item for item in invariants):
@@ -917,7 +914,7 @@ def build_default_boundary_briefing(
         if intent_exists:
             goal_parts.append(
                 f"for task revision r{current_rev.revision_number} "
-                f"(full charter in `{(shared_dir / 'operator_intent.md').resolve()}`)"
+                f"(task requirements in `{(shared_dir / 'operator_intent.md').resolve()}`)"
             )
         else:
             clean_goal = " ".join(current_rev.task_submission.goal.split())
@@ -929,7 +926,7 @@ def build_default_boundary_briefing(
         for doc_name, desc in (
             (
                 "operator_intent.md",
-                "Authoritative operator task charter and active steering revisions.",
+                "Task requirements and user notes.",
             ),
             (
                 "decision_ledger.md",
@@ -990,8 +987,8 @@ def build_default_boundary_briefing(
     principles: list[str] = list(CORE_HANDOFF_PRINCIPLES)
     if reanchor_files:
         principles.append(
-            "Re-read full primary on-disk standards before editing sensitive surfaces and state "
-            "the applied principles explicitly: " + ", ".join(f"`{p}`" for p in reanchor_files[:6])
+            "Re-read full primary on-disk standards before editing sensitive surfaces: "
+            + ", ".join(f"`{p}`" for p in reanchor_files[:6])
         )
 
     invariants: list[str] = []
@@ -1124,10 +1121,7 @@ def build_agent_turn1_briefing(
             intent_blocks.append(f"- North-star goal: {goal}")
         intent_blocks.extend(constraint_lines)
         if intent_blocks:
-            objective_intent = (
-                "## Authoritative Hard Constraints (Zero Predecessor Reasoning)\n"
-                + "\n".join(intent_blocks)
-            )
+            objective_intent = "## Task Goal & Hard Constraints\n" + "\n".join(intent_blocks)
             rendered = f"{rendered.rstrip()}\n\n{objective_intent}"
     return rendered
 

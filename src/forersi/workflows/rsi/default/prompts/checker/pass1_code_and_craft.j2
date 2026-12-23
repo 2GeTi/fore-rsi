@@ -8,7 +8,7 @@ Please run Pass 1 of 2 of our fresh, zero-context blind Workflow-layer review (c
 - What we are reviewing: `{{ "whole-session finish sign-off" if (is_finish is defined and is_finish) else (("workflow candidate #" ~ candidate.exploration_id ~ " (" ~ candidate.name ~ ")") if (candidate is defined and candidate) else "workflow candidate") }}`
 {% if baseline_path is defined and baseline_path %}- Baseline `#0` directory: `{{ baseline_path }}`
 {% endif %}{% if inherited_prompt_directories is defined and inherited_prompt_directories %}- Inherited parent prompt directories: {{ inherited_prompt_directories | human_list(code=true) }}
-{% endif %}{% if operator_intent_path is defined and operator_intent_path %}- Operator task charter: `{{ operator_intent_path }}`{% if decision_ledger_path is defined and decision_ledger_path %}; decision ledger: `{{ decision_ledger_path }}`{% endif %}
+{% endif %}{% if operator_intent_path is defined and operator_intent_path %}- Task requirements: `{{ operator_intent_path }}`{% if decision_ledger_path is defined and decision_ledger_path %}; decision ledger: `{{ decision_ledger_path }}`{% endif %}
 {% endif %}{% if principle_paths is defined and principle_paths %}- Primary principle standards on disk: {% for p in principle_paths %}`{{ p }}`{% if not loop.last %}, {% endif %}{% endfor %}
 {% endif %}{% if coordinator_transcript_paths is defined and coordinator_transcript_paths %}- Outer `Coordinator` transcripts: {{ coordinator_transcript_paths | human_list(code=true) }}
 {% endif %}{% if prompt_volume is defined and prompt_volume %}- Prompt volume snapshot: {{ prompt_volume | human_kv }}

@@ -103,6 +103,7 @@ class SidecarWatchdogWorkflow(
         self.target_monitor = SessionMonitor(resolve_session_sibling_root(self.session_directory))
         self.alerted_zero_probe_keys: set[tuple[str, str]] = set()
         self.cached_target_reset_origins: tuple[Path, frozenset[str]] | None = None
+        self._cached_target_shared_docs: tuple[Path, SharedDocs] | None = None
 
     def after_checkpoint_restored(self) -> None:
         """Restore Coordinator state and align cold-start + hardware-settled watermarks on resume."""
@@ -230,7 +231,7 @@ class SidecarWatchdogWorkflow(
         return prune_covered_directories(dirs)
 
     def compaction_reanchor_paths(self, agent: BaseAgent) -> tuple[Path, ...]:
-        """Prioritize monitored `<target_session>` (and managed inner) charter and frontier files."""
+        """Prioritize monitored `<target_session>` (and managed inner) requirements and frontier files."""
         base_paths = list(super().compaction_reanchor_paths(agent))
         priority: list[Path] = []
         target_dir = self.resolve_target_session_dir()
@@ -255,7 +256,7 @@ class SidecarWatchdogWorkflow(
         return tuple(priority)
 
     def handoff_sections(self, agent: BaseAgent) -> tuple[HandoffSection, ...]:
-        """Include monitored `<target_session>` operator charter and decision ledger lines."""
+        """Include monitored `<target_session>` task requirements and decision ledger lines."""
         sections = list(super().handoff_sections(agent))
         target_dir = self.resolve_target_session_dir()
         if target_dir is not None and target_dir != self.session_directory.resolve():
@@ -274,11 +275,15 @@ class SidecarWatchdogWorkflow(
         if self.attached_parent is not None:
             return self.attached_parent.shared_docs
         target_dir = self.resolve_target_session_dir()
-        return (
-            SharedDocs(target_dir)
-            if target_dir and target_dir != self.session_directory.resolve()
-            else self.shared_docs
-        )
+        if not target_dir or target_dir.resolve() == self.session_directory.resolve():
+            return self.shared_docs
+        resolved_target = target_dir.resolve()
+        if (
+            self._cached_target_shared_docs is None
+            or self._cached_target_shared_docs[0] != resolved_target
+        ):
+            self._cached_target_shared_docs = (resolved_target, SharedDocs(resolved_target))
+        return self._cached_target_shared_docs[1]
 
     def target_knowledge_base(self) -> KnowledgeBase:
         """Return `KnowledgeBase` bound to the monitored target session."""
@@ -406,6 +411,9 @@ class SidecarWatchdogWorkflow(
             self.synced_parent_revision = parent_revision.revision_number
 
         await self.agent_scheduler.sync_exhaustion_from(parent.agent_scheduler)
+        if (group := self.workgroups.workgroups_by_name.get(self.lead_workgroup_name)) is not None:
+            for member in list(group.agents.values()):
+                await member.retire_if_over_quota()
 
     def render_role_prompt(
         self,

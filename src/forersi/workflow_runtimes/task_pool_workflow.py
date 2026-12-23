@@ -171,7 +171,7 @@ SubmissionFileInput = Annotated[
     Field(
         description=(
             "Path (relative to the session directory or absolute) to a UTF-8 JSON file containing "
-            "the `TaskSubmission` object. Recommended for detailed, CJK, or shell-quoted charters "
+            "the `TaskSubmission` object. Recommended for detailed, CJK, or shell-quoted task specs "
             "(especially on `agy`) so large nested payloads are never dropped in transit."
         )
     ),
@@ -664,7 +664,7 @@ class TaskPoolWorkflow(BaseWorkflow):
         return {"approved": approved, "summary": summary}
 
     def notify_intent_ambiguity(self, note: str, *, source: str = "sidecar-watchdog") -> None:
-        """Deliver a non-blocking charter ambiguity or shared-constraint escalation to `Coordinator`."""
+        """Deliver a non-blocking task-requirement ambiguity or shared-constraint escalation to `Coordinator`."""
         cleaned = note.strip()
         if not cleaned or self.shutting_down:
             return
@@ -673,13 +673,13 @@ class TaskPoolWorkflow(BaseWorkflow):
             self.emit_coordinator_event(
                 kind="escalation_request",
                 source=source,
-                summary=f"Charter or shared-constraint escalation flagged by `{source}`:\n{cleaned}",
+                summary=cleaned,
                 coalesce_key=f"ambiguity:{source}:{digest}",
             )
             return
         if self.coordinator is not None:
             self.coordinator.deliver_inbox_message(
-                f"Heads-up from `{source}` about a charter ambiguity or shared constraint mismatch:\n{cleaned}",
+                cleaned,
                 sender=source,
             )
 
@@ -915,36 +915,19 @@ class TaskPoolWorkflow(BaseWorkflow):
         default_completion_reason: str = "Prior workflow run finished.",
         idle_resume_actions: str = "call `resume_workflow` or `submit_task` to continue.",
     ) -> str:
-        """Build a concise `[Session recovery]` summary orienting the resumed `Coordinator`."""
-        items = self.exploration_pool.list()
-        counts: dict[str, int] = {}
-        for item in items:
-            counts[item.status] = counts.get(item.status, 0) + 1
-        summary = (
-            ", ".join(f"{status}={count}" for status, count in sorted(counts.items())) or "empty"
-        )
+        """Build a concise natural recovery note orienting the resumed `Coordinator`."""
         revision = self.task.current_task
-        rev_text = (
-            f"task revision {revision.revision_number} ({revision.revision_file_path.resolve()})"
+        rev_clause = (
+            f" on task revision {revision.revision_number} (`{revision.revision_file_path.resolve()}`)"
             if revision is not None
-            else "no accepted task yet"
+            else " before any task submission was accepted"
         )
-        elapsed = f"{self.task.elapsed_seconds:.1f}s"
-        usage_note = ""
-        if self.task.used_tokens > 0:
-            cost_suffix = (
-                f" ({format_usd(self.task.used_cost_usd)})" if self.task.used_cost_usd > 0 else ""
-            )
-            usage_note = (
-                f"; accumulated usage: {format_token_count(self.task.used_tokens)} tokens"
-                f"{cost_suffix}"
-            )
         recorded_stop = self.task.recorded_stop
         reason = (
             recorded_stop.reason
             if recorded_stop is not None
             else (self.stop_reason or default_completion_reason)
-        )
+        ).rstrip(".")
         if recorded_stop is None:
             next_action = idle_resume_actions
         elif recorded_stop.cause == "operator":
@@ -962,20 +945,19 @@ class TaskPoolWorkflow(BaseWorkflow):
                 "call `submit_task` with updated `stop_conditions` or budgets to continue."
             )
         if self.standby:
-            mode = (
-                f"Session is paused in standby ({reason}). Team execution remains paused until "
-                f"the user confirms how to proceed; once confirmed, {next_action}"
+            return (
+                f"{SESSION_RECOVERY_PREFIX}{rev_clause} — we are paused in standby ({reason}). "
+                "Team execution stays paused until the user confirms how they would like to "
+                f"proceed; once confirmed, {next_action}"
             )
-        elif needs_operator_update:
-            mode = (
-                f"Session resumed in interactive mode ({reason}). Wait for the user's "
-                f"instructions, then {next_action}"
+        if needs_operator_update:
+            return (
+                f"{SESSION_RECOVERY_PREFIX}{rev_clause} ({reason}). "
+                f"Wait for the user's instructions, then {next_action}"
             )
-        else:
-            mode = "Session resumed; in-flight workgroups and tasks are continuing."
         return (
-            f"{SESSION_RECOVERY_PREFIX}. Prior state: {self.prior_state or 'unknown'}; {rev_text}; "
-            f"accumulated active runtime: {elapsed}{usage_note}; pool items: {summary}. {mode}"
+            f"{SESSION_RECOVERY_PREFIX}{rev_clause} — in-flight workgroups and tasks are "
+            "continuing where they left off."
         )
 
     async def prompt_coordinator_for_resume_decision(self) -> None:
@@ -1500,7 +1482,7 @@ class BaseCoordinatorAgent(BaseAgent):
                 invariant_note=clarified,
             )
             await self.workflow.relay_operator_intent_update(
-                f"Coordinator escalation clarification:\n{clarified}",
+                clarified,
                 sender=self.get_full_name(),
             )
         if cleaned_directions:
@@ -1557,7 +1539,7 @@ class BaseCoordinatorAgent(BaseAgent):
                     source_summary=cleaned_summary,
                 )
             await self.workflow.relay_operator_intent_update(
-                f"Coordinator checkpoint guidance:\n{cleaned_summary}",
+                cleaned_summary,
                 sender=self.get_full_name(),
             )
         write_coordinator_register(
@@ -1693,7 +1675,7 @@ class BaseCoordinatorAgent(BaseAgent):
             verified.append(
                 VerifiedFact(
                     source=str(intent_file),
-                    fact="Authoritative live operator charter and active task revisions.",
+                    fact="Live task requirements and active user notes.",
                 )
             )
         ledger_file = shared_dir / "decision_ledger.md"
@@ -1798,7 +1780,7 @@ class BaseCoordinatorAgent(BaseAgent):
             / "submission.json"
         ).resolve()
         submission_file_hint = (
-            "For detailed, CJK, or shell-quoted charters (especially on `agy`), write the "
+            "For detailed, CJK, or shell-quoted task specs (especially on `agy`), write the "
             f"`TaskSubmission` JSON object directly to `{submission_path}` via `write_file` "
             "and call `submit_task(submission_file=...)` instead of nesting the entire payload inline."
         )
@@ -2178,11 +2160,10 @@ def record_operator_intent(
     target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     stamp = datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%SZ")
     header = (
-        "# Operator Intent & Extrapolated Verification Ledger\n\n"
-        "Durable log of operator-to-Coordinator remarks, interpreted underlying motivations, and "
-        "expanded symmetric/sibling acceptance checks. Users often speak concisely by pointing at "
-        "one visible symptom; `Coordinator`, `Supervisor`, `Watchdog`, and blind `Checker` expand "
-        "and re-verify every entry across all subsequent turns and milestone promotions."
+        "# Task Requirements & Verification Notes\n\n"
+        "Durable log of user requests, underlying goals, and expanded acceptance checks across "
+        "sibling surfaces. `Coordinator`, `Supervisor`, `Watchdog`, and blind `Checker` keep "
+        "every requirement verified against primary on-disk evidence across revisions."
     )
     existing = ""
     if target.is_file():
@@ -2197,18 +2178,17 @@ def record_operator_intent(
     clean_checks = [
         item.strip() for item in (expanded_checks or ()) if isinstance(item, str) and item.strip()
     ]
-    sections: list[str] = [f"### Verbatim operator input\n\n{cleaned}"]
+    sections: list[str] = [f"### User request\n\n{cleaned}"]
     if clean_intent:
-        sections.append(f"### Interpreted underlying intent\n\n{clean_intent}")
+        sections.append(f"### Underlying goal & context\n\n{clean_intent}")
     if clean_checks:
         bullets = "\n".join(f"- {chk}" for chk in clean_checks)
-        sections.append(f"### Expanded symmetric & sibling checks\n\n{bullets}")
+        sections.append(f"### Expanded checks\n\n{bullets}")
     if not clean_intent or not clean_checks:
         sections.append(
-            "### Required downstream expansion\n\n"
-            "- Infer the deeper quality bar and root tension behind this concise operator remark, "
-            "expand it in place across all sibling surfaces and symmetric lifecycle states, and "
-            "re-verify every item against primary evidence on subsequent turns."
+            "### Follow-up checks\n\n"
+            "- Carry this requirement across affected sibling surfaces and lifecycle states, and "
+            "verify against primary on-disk evidence."
         )
     joined_sections = "\n\n".join(sections).strip()
     normalized_body = " ".join(joined_sections.split())
@@ -2218,11 +2198,13 @@ def record_operator_intent(
     if any(" ".join(prev_body.split()) == normalized_body for _, _, prev_body in existing_blocks):
         return target
 
-    is_charter_revision = clean_source.startswith("Coordinator expanded task charter (revision #")
+    is_task_revision = clean_source.startswith(
+        ("Task requirements (revision #", "Coordinator expanded task charter (revision #")
+    )
     kept_blocks: list[str] = []
     replaced = False
     for full_block, prev_source, _ in existing_blocks:
-        if is_charter_revision and prev_source == clean_source:
+        if is_task_revision and prev_source == clean_source:
             if not replaced:
                 kept_blocks.append(new_block)
                 replaced = True
@@ -2321,7 +2303,7 @@ def record_task_submission_intent(
     *,
     task_file: Path | None = None,
 ) -> None:
-    """Persist verbatim task charter, operator comments, and revision deltas into `shared/operator_intent.md`."""
+    """Persist verbatim task requirements, user notes, and revision deltas into `shared/operator_intent.md`."""
     submission = current.task_submission
     comments = format_task_comments(submission.task_comments)
     if previous is None:
@@ -2350,7 +2332,7 @@ def record_task_submission_intent(
         if raw_parts or interpreted_parts:
             record_operator_intent(
                 session_directory,
-                source=f"Coordinator expanded task charter (revision #{current.revision_number})",
+                source=f"Task requirements (revision #{current.revision_number})",
                 note="\n\n".join(raw_parts) if raw_parts else goal_text,
                 interpreted_intent="\n".join(interpreted_parts) if interpreted_parts else None,
             )
@@ -2361,7 +2343,7 @@ def record_task_submission_intent(
     if submission.goal.strip() != previous_submission.goal.strip():
         deltas.append(f"- Updated `goal`: {submission.goal.strip()}")
     if comments and comments != previous_comments:
-        deltas.append(f"Operator `task_comments`:\n{comments}")
+        deltas.append(f"Task notes (`task_comments`):\n{comments}")
     if submission.constraints.stop_conditions != previous_submission.constraints.stop_conditions:
         deltas.append(
             f"- Updated `stop_conditions`: {list(submission.constraints.stop_conditions)}"

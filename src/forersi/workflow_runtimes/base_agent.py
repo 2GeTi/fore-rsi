@@ -9,7 +9,6 @@ import sqlite3
 import time
 from collections.abc import AsyncGenerator, Callable, Generator, Sequence
 from contextlib import AsyncExitStack, asynccontextmanager, contextmanager, suppress
-from datetime import UTC, datetime
 from enum import StrEnum
 from functools import wraps
 from pathlib import Path
@@ -44,6 +43,7 @@ from forersi.workflow_runtimes.step_tools import (
     build_step_submission_tool,
     coalesce_inbox_messages,
     format_bounded_inbox_notes,
+    format_direct_speaker_note,
     list_team_members,
     send_team_message,
     step_model_tool_name,
@@ -1116,15 +1116,12 @@ class BaseAgent:
                 intent_context_block=intent_context_block,
             )
             if pending:
-                now = datetime.now(UTC).astimezone().isoformat(sep=" ", timespec="seconds")
                 inbox_notes = format_bounded_inbox_notes(
                     pending,
                     max_bytes=self.MAX_DRAINED_INBOX_BYTES,
                 )
-                composed = (
-                    f"New notes from your teammates and workflow (as of {now}):\n"
-                    f"{inbox_notes}\n\n{composed}"
-                )
+                if inbox_notes:
+                    composed = f"{inbox_notes}\n\n{composed}"
             await self.agent_runtime.send_message(
                 composed, mode=mode, sender=self.sender_label(sender)
             )
@@ -1274,10 +1271,9 @@ class BaseAgent:
                 emergency_compaction_steered = True
                 with suppress(*TURN_RUNTIME_EXCEPTIONS):
                     await self.agent_runtime.send_message(
-                        "Quick heads-up on context length: this turn has already gone through 3+ "
-                        "context compactions. Please wrap up your current edit, run its fast "
-                        "probe, give a clear summary reply, and submit the active step tool so we "
-                        "can rotate cleanly onto a fresh conversation window.",
+                        "This turn has gone through 3+ context compactions. Wrap up your current "
+                        "edit, run its fast probe, and submit the active step tool so we can "
+                        "continue in a fresh conversation window.",
                         mode="steer",
                         sender="workflow",
                     )
@@ -1321,7 +1317,7 @@ class BaseAgent:
             ):
                 self.add_to_inbox(cleaned, sender=sender_label)
                 return False
-            notice = f"Urgent update from `{sender_label}` while you are working:\n{cleaned}"
+            notice = format_direct_speaker_note(sender_label, cleaned, multi_speaker=False)
             if not self.agent_runtime.operator_chat_owned and self.role_name not in (
                 "Coordinator",
                 "Checker",
@@ -1963,6 +1959,38 @@ class BaseAgent:
         """Rotate to a fresh conversation with an on-disk handoff card when thresholds are met."""
         return await rotate_agent_conversation(self)
 
+    async def retire_if_over_quota(self) -> bool:
+        """Retire and discard this agent at an idle turn boundary when its scheduler slot is over quota.
+
+        Never interrupts an active foreground turn (`foreground_turn_lock` or `turn_active`) and
+        never retires the user-facing entry `Coordinator`. Returns `True` when this member was
+        retired and removed from its `Workgroup` so the caller can spawn a replacement on the
+        updated backend or model.
+        """
+        if (
+            self.base_workflow.shutting_down
+            or self.agent_runtime.operator_chat_owned
+            or self.agent_runtime.is_entry_pane
+            or self.foreground_turn_lock.locked()
+            or self.agent_runtime.turn_active
+            or self.state in (AgentState.RUNNING, AgentState.RETIRED, AgentState.FAILED)
+        ):
+            return False
+        if not self.agent_scheduler.is_agent_over_quota(self):
+            return False
+        logger.info(
+            "Retiring idle over-quota agent {} ({}/{}) after live role allocation update.",
+            self.get_full_name(),
+            self.agent_runtime.harness_name,
+            self.agent_runtime.agent_config.model or "default",
+        )
+        if self.workgroup.saved_agent_names.get(self.role_name) == self.agent_name:
+            self.workgroup.saved_agent_names.pop(self.role_name, None)
+        if self.agent_name in self.workgroup.saved_member_names:
+            self.workgroup.saved_member_names.remove(self.agent_name)
+        await self.workgroup.discard_member(self)
+        return True
+
     async def set_state(self, state: AgentState) -> None:
         """Transition `self.state` and update the agent's status badge in the terminal sidebar."""
         if self.state != state:
@@ -2002,7 +2030,7 @@ class BaseAgent:
         return reset
 
     def clear_prompt_observation_state(self) -> None:
-        """Reset per-conversation prompt token, compaction, and handoff watermarks."""
+        """Reset per-conversation prompt token, compaction, shared-index, and handoff watermarks."""
         self.last_observed_prompt_tokens = 0
         self.peak_prompt_tokens = 0
         self.observed_compaction_events = 0
@@ -2014,6 +2042,15 @@ class BaseAgent:
         self.last_dispatched_handoff = False
         self.delivered_operator_intent_digest = ""
         self.last_dispatched_operator_intent_digest = ""
+        member_key = self.get_full_name()
+        self.base_workflow.shared_docs.reset_viewer(member_key)
+        target_docs_fn = getattr(self.base_workflow, "target_shared_docs", None)
+        if callable(target_docs_fn):
+            with suppress(Exception):
+                target_docs = target_docs_fn()
+                reset_fn = getattr(target_docs, "reset_viewer", None)
+                if callable(reset_fn):
+                    reset_fn(member_key)
 
     async def refresh_tools_if_needed(self) -> bool:
         """Reconnect the live CLI in place when MCP tools, runtime config, or account profile changed."""
@@ -2263,7 +2300,7 @@ class BaseAgent:
                         "context_reanchor_notice": (
                             "Your earlier context just compacted, so please re-read "
                             "`shared/operator_intent.md` and `shared/decision_ledger.md` before "
-                            "modifying task charters or steering teammates."
+                            "updating task requirements or steering teammates."
                         ),
                     }
             return result

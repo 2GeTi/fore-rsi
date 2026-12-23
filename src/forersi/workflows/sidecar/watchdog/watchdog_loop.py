@@ -165,7 +165,12 @@ class WatchdogDecision(BaseModel):
     )
     steers: dict[SingleLineText, RequiredText] = Field(
         default_factory=dict,
-        description="For `preempt_steer`: map `<workgroup>/<agent>` (or `<agent>`) to an objective factual update and stated principle reminder (healthy direction only, zero patch recipes).",
+        description=(
+            "For `preempt_steer`: map `<workgroup>/<agent>` (or `<agent>`) to direct, candid "
+            "feedback written like a real tech lead — point out the concrete file, log, or "
+            "behavior you noticed and the straightest course correction, without bureaucratic "
+            "headers or code-block patch recipes."
+        ),
     )
     kick_target_member: SingleLineText | None = Field(
         default=None,
@@ -187,18 +192,19 @@ class WatchdogDecision(BaseModel):
     kick_briefing: Turn1Briefing | None = Field(
         default=None,
         description=(
-            "For `kick_respawn`: four-section de-poisoned `Turn1Briefing` whose `applicable_principles` spells out the "
-            "re-read governing principles in full plain language alongside verified raw file facts, dead-end falsification, "
-            "and acceptance invariants (zero shorthand slogans, zero code-block patch recipes)."
+            "For `kick_respawn`: four-section de-poisoned `Turn1Briefing` written like a candid "
+            "tech-lead handoff — spell out the governing principles in plain everyday language "
+            "alongside verified raw file facts, falsified dead ends, and acceptance invariants "
+            "(zero bureaucratic boilerplate, zero code-block patch recipes)."
         ),
     )
     intent_ambiguity_notice: str | None = Field(
         default=None,
         description=(
             "Optional non-blocking escalation to `Coordinator` when `shared/operator_intent.md` "
-            "contains a genuine user-intent contradiction OR when primary evidence shows multiple "
-            "independent branches hitting the same shared charter, evaluation-budget, hardware-concurrency, "
-            "or stale-baseline constraint mismatch that single-worker interventions cannot resolve."
+            "contains a genuine user-requirement contradiction OR when primary evidence shows "
+            "multiple independent branches hitting the same shared requirement, evaluation-budget, "
+            "hardware-concurrency, or stale-baseline mismatch that single-worker steers cannot resolve."
         ),
     )
     invalidate_node_ids: list[SingleLineText] = Field(default_factory=list)
@@ -428,7 +434,7 @@ class AuditorAgent(BaseAgent):
         if not filter_non_report_primary_paths(decision.inspected_paths):
             raise ToolError(
                 "`inspected_paths` must include at least one first-hand primary file (workspace source, "
-                "raw `artifacts/` output/log, `shared/` charter/probe, or `workflows/principles/` guide), "
+                "raw `artifacts/` output/log, `shared/` requirements/probe, or `workflows/principles/` guide), "
                 "never derived `record.md` or `report.md` summaries alone."
             )
 
@@ -592,19 +598,19 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
             raw_task_decl_path = resolve_target_task_declaration_path(target_dir) or (
                 target_dir / WorkflowConfig.RUNTIME_DIR_NAME / "task" / "revision_1.json"
             )
-            inner_charter_paths: list[str] = []
+            inner_intent_paths: list[str] = []
             if inner_target_dir is not None:
                 inner_intent = operator_intent_file_path(inner_target_dir)
                 if inner_intent.is_file():
-                    inner_charter_paths.append(str(inner_intent))
+                    inner_intent_paths.append(str(inner_intent))
                 elif (
                     inner_decl := resolve_target_task_declaration_path(inner_target_dir)
                 ) is not None:
-                    inner_charter_paths.append(str(inner_decl))
+                    inner_intent_paths.append(str(inner_decl))
             reanchor_paths = [
                 str(intent_path if intent_exists else raw_task_decl_path),
                 *([str(local_intent_path)] if local_intent_path is not None else []),
-                *inner_charter_paths,
+                *inner_intent_paths,
                 *(str(p) for p in resolve_principle_paths(("oversight", "eval", "code_style"))),
             ]
             header_lead_ws: Path | None = None
@@ -694,6 +700,7 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
                     "zero_probe",
                     "compaction",
                     "step_churn",
+                    "idle_lease",
                     "workspace_growth",
                     "no_viable_direction",
                     "self_retire",
@@ -1228,7 +1235,7 @@ async def maybe_rotate_watchdog_causally(
         principle_facts = tuple(
             VerifiedFact(
                 source=str(path),
-                fact="Primary cross-layer principle and code/doc guide; re-read directly on Turn 1 and state applied principles explicitly.",
+                fact="Primary cross-layer principle and code/doc guide; re-read directly on Turn 1.",
             )
             for path in resolve_principle_paths(("oversight", "eval", "code_style"))
         )
@@ -1236,11 +1243,10 @@ async def maybe_rotate_watchdog_causally(
             kind="kick",
             attribution_categories=("stochastic_worker_drift",),
             clarified_stage_goal=(
-                "Re-read the primary `workflows/principles/` guides and `shared/operator_intent.md`, read the candidate "
-                "workspaces' modified core source files and upstream/downstream call chains in full (never judging from "
-                "`numstat` or isolated `git diff` snippets alone), open raw `artifacts/` outputs and training/execution logs "
-                "directly, and state both the governing principles and raw primary evidence explicitly in every audit verdict "
-                "and respawn handoff."
+                "Re-read `workflows/principles/` and `shared/operator_intent.md`, read candidate "
+                "workspaces' modified core source files and upstream/downstream call chains in full "
+                "(never judging from `numstat` or isolated `git diff` snippets alone), and open raw "
+                "`artifacts/` outputs and training/execution logs directly before every audit verdict."
             ),
             applicable_principles=(
                 "Never stop at `git diff` snippets, `numstat` counters, or `record.md` narratives: read modified core workspace source files and their upstream/downstream call chains in full, inspect `shared/` behavioral probes, and open raw `artifacts/` outputs and execution logs directly while re-reading `workflows/principles/` on every check-in.",
@@ -1302,7 +1308,7 @@ async def apply_watchdog_decision(
             source=auditor.get_full_name(),
         )
         report_lines.append(
-            f"- Async charter/constraint escalation sent to Coordinator: {decision.intent_ambiguity_notice}"
+            f"- Async task-requirement/constraint escalation sent to Coordinator: {decision.intent_ambiguity_notice}"
         )
 
     if decision.action == "observe":

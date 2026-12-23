@@ -573,9 +573,7 @@ class AgentScheduler:
             profiles_changed = self.allocation_profiles != normalized_profiles
             self.allocation_profiles = normalized_profiles
             next_compact_tokens = (
-                auto_compact_tokens
-                if auto_compact_tokens is not None
-                else self.auto_compact_tokens
+                auto_compact_tokens if auto_compact_tokens is not None else self.auto_compact_tokens
             )
             context_changed = next_compact_tokens != self.auto_compact_tokens
             self.auto_compact_tokens = next_compact_tokens
@@ -1077,6 +1075,27 @@ class AgentScheduler:
     def can_reuse_workgroup(self, workgroup: "Workgroup") -> bool:
         """Return whether every member in `workgroup` still fits within current model quotas."""
         return self.select_workgroup_to_retire([workgroup]) is None
+
+    def is_agent_over_quota(self, agent: BaseAgent) -> bool:
+        """Return whether `agent` occupies a depleted, zeroed, or over-allocated `(role, settings)` slot."""
+        if agent.state in (AgentState.RETIRED, AgentState.FAILED):
+            return False
+        slot = self.active_agents.get(agent) or self.dormant_agents.get(agent)
+        if slot is None:
+            return True
+        role, settings = slot
+        if role in self.entry_roles:
+            return False
+        if self.is_pair_exhausted(settings[0], settings[1]):
+            return True
+        limit = self.quotas.get(role, {}).get(settings, 0)
+        if limit == "unlimited":
+            return False
+        if limit <= 0:
+            return True
+        effective_limit = int(limit) * 2 if self.is_role_elastic(role) else int(limit)
+        occupied = sum(1 for occupied_slot in self.active_agents.values() if occupied_slot == slot)
+        return occupied > effective_limit
 
     def select_workgroup_to_retire(
         self,

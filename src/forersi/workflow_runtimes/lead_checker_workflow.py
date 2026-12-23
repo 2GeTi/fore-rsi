@@ -290,8 +290,8 @@ class LeadCheckerPoolWorkflow[
             cleaned_dirs = [d.strip() for d in followup_directions if d and d.strip()]
             dir_text = "\n".join(f"- {d}" for d in cleaned_dirs) if cleaned_dirs else f"- {summary}"
             feedback_text = (
-                f"Coordinator rejected premature closeout during `VERIFY_CLOSEOUT`:\n"
-                f"{summary}\nRequired deliverables / follow-up before closeout:\n{dir_text}"
+                f"Hold off on closing out the session yet — {summary}\n"
+                f"Please finish these items before closing out:\n{dir_text}"
             )
             append_decision_ledger_entry(
                 self.session_directory,
@@ -465,18 +465,11 @@ class LeadCheckerPoolWorkflow[
             normalized[lead_role] = [checker_allocations[0].model_copy(update={"quota": 1})]
         elif not lead_allocations and not checker_allocations:
             donor = next(
-                (
-                    alloc
-                    for allocs in normalized.values()
-                    for alloc in allocs
-                    if alloc.quota != 0
-                ),
+                (alloc for allocs in normalized.values() for alloc in allocs if alloc.quota != 0),
                 None,
             )
             if donor is not None:
-                fallback = donor.model_copy(
-                    update={"quota": 1, "specialty": "", "skills": ()}
-                )
+                fallback = donor.model_copy(update={"quota": 1, "specialty": "", "skills": ()})
             else:
                 allocation_kwargs: dict[str, object] = {
                     "model": self.config.entry_model or "gpt-5.4",
@@ -775,6 +768,8 @@ class LeadCheckerPoolWorkflow[
         """Ensure one live quota-eligible `role_cls` member in `workgroup_name` (preferring cross-family)."""
         group = self.workgroups.ensure(workgroup_name)
         await group.reactivate_members(self)
+        for existing_member in list(group.members_of_role(role_cls)):
+            await existing_member.retire_if_over_quota()
         if group.agents and not self.agent_scheduler.can_reuse_workgroup(group):
             await group.close_members()
         existing = group.members_of_role(role_cls)
@@ -1180,19 +1175,19 @@ class LeadCheckerPoolWorkflow[
         self.checkpoint.pending_cycle_state.clear()
         record_operator_intent(
             self.session_directory,
-            source="Operator steering (`Coordinator`)",
+            source="User note (`Coordinator`)",
             note=cleaned,
             interpreted_intent=interpreted_intent,
             expanded_checks=expanded_checks,
         )
         self.save_checkpoint()
-        message_parts = [f"The user sent a new steering note: {cleaned}"]
+        message_parts = [cleaned]
         if interpreted_intent and interpreted_intent.strip():
-            message_parts.append(f"Interpreted intent: {interpreted_intent.strip()}")
+            message_parts.append(interpreted_intent.strip())
         if expanded_checks:
             clean_checks = [check.strip() for check in expanded_checks if check and check.strip()]
             if clean_checks:
-                message_parts.append("Expanded checks: " + "; ".join(clean_checks))
+                message_parts.append("Make sure we cover: " + "; ".join(clean_checks))
         await self.wake_lead_member(
             "operator_steering",
             "\n".join(message_parts),
@@ -1200,8 +1195,12 @@ class LeadCheckerPoolWorkflow[
         )
 
     async def notify_task_revision_updated(self, revision: TaskRevision) -> None:
-        """Apply updated role quotas and queue a `task_revision_updated` wakeup for `lead_role_cls`."""
+        """Apply updated role quotas, retire idle over-quota members, and queue a wakeup for `lead_role_cls`."""
         await self.apply_saved_task_quotas(revision)
+        for wg_name in dict.fromkeys((self.lead_workgroup_name, self.checker_workgroup_name)):
+            if (group := self.workgroups.workgroups_by_name.get(wg_name)) is not None:
+                for member in list(group.agents.values()):
+                    await member.retire_if_over_quota()
         message = (
             f"Task revision {revision.revision_number} was just updated. "
             f"Please read `{revision.revision_file_path.resolve()}` for the updated requirements and budgets."
@@ -1361,13 +1360,6 @@ class ResumableCycleSession:
             / workflow.config.WORKFLOW_RUNTIME_DIR_NAME
             / "cycle_state_card.md"
         ).resolve()
-        self.user_header = workflow.render_role_prompt(
-            "common/user.j2",
-            {
-                "viewer_workgroup": agent.workgroup.workgroup_name,
-                "viewer_member": agent.get_full_name(),
-            },
-        )
         self.header_emitted = False
 
     def read_carryover_items(self) -> list[str]:
@@ -1483,7 +1475,14 @@ class ResumableCycleSession:
         if self.header_emitted:
             return rendered_step
         self.header_emitted = True
-        return merge_prompts([self.user_header, rendered_step])
+        user_header = self.workflow.render_role_prompt(
+            "common/user.j2",
+            {
+                "viewer_workgroup": self.agent.workgroup.workgroup_name,
+                "viewer_member": self.agent.get_full_name(),
+            },
+        )
+        return merge_prompts([user_header, rendered_step])
 
 
 def pool_checkpoint_path(session_directory: Path) -> Path:

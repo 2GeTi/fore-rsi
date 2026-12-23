@@ -71,7 +71,7 @@ def build_task_pool_handoff_sections(
                     directive_lines.append(f"- Task comment: {cleaned_comment}")
     directive_lines.extend(extract_recent_operator_intent_lines(intent_path))
     if directive_lines:
-        sections.append(("Task & Operator Directives", tuple(directive_lines)))
+        sections.append(("Task Requirements & Notes", tuple(directive_lines)))
 
     history_lines, covered_ids = extract_recent_decision_ledger_lines(ledger_path)
     with suppress(OSError, sqlite3.Error, ValueError):
@@ -131,9 +131,7 @@ def extract_recent_operator_intent_lines(intent_path: Path) -> list[str]:
         digest = hashlib.sha256(raw_bytes).hexdigest()[:16]
         session_dir = resolved.parents[1] if len(resolved.parents) >= 2 else resolved.parent
         state_path = (
-            session_dir
-            / WorkflowConfig.RUNTIME_DIR_NAME
-            / ".operator-intent-revision.json"
+            session_dir / WorkflowConfig.RUNTIME_DIR_NAME / ".operator-intent-revision.json"
         )
         revision = 0
         if state_path.is_file():
@@ -152,11 +150,10 @@ def extract_recent_operator_intent_lines(intent_path: Path) -> list[str]:
         )
         return [
             (
-                f"- Authoritative operator charter (`{resolved}`, {rev_clause}"
+                f"- Task requirements (`{resolved}`, {rev_clause}"
                 f"sha256=`{digest}`, {len(raw_bytes):,} bytes{entries_clause}): "
-                f"open and read `{resolved}` in full on Turn 1 and after any compaction or "
-                "charter revision so the user's complete verbatim task, motivation, and "
-                "expanded acceptance checks guide your judgment, and state them aloud in full."
+                f"read `{resolved}` in full on Turn 1 and after any compaction or "
+                "task update so the user's exact goal, context, and acceptance checks stay clear."
             )
         ]
     return []

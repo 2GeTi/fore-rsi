@@ -119,6 +119,7 @@ from .experimenter_driver import ExperimentLeaseTable
 from .explorer_driver import ExplorerPoolDriver
 from .lease_teardown import (
     drain_active_experiment_leases,
+    is_pid_alive,
     teardown_invalidated_node_lease,
     teardown_kicked_explorer_slot_lease,
     teardown_owner_experiment_leases,
@@ -772,12 +773,29 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             for s in self.explorers.slots
             if s.agent is not None and s.agent.state == AgentState.RUNNING
         )
+        hardware_leases = [
+            {
+                "item_id": eid,
+                "owner": (
+                    f"{EXPERIMENTERS_WORKGROUP_NAME}/{lease.owner}"
+                    if lease.owner and "/" not in lease.owner
+                    else lease.owner
+                ),
+                "units": list(lease.units),
+                "pid": lease.pid,
+                "pid_running": bool(lease.pid is not None and is_pid_alive(lease.pid)),
+                "interrupted": bool(lease.interrupted),
+                "evaluation_mode": lease.evaluation_mode,
+            }
+            for eid, lease in self.experiments.active_leases.items()
+        ]
         return {
             "explorer_slots": [active_explorers, max_auth],
             "pending_explorer_slots": max(0, desired - len(self.explorers.slots)),
             "queued_experiment_ids": queued_ids,
             "pending_conclusion_ids": pending_conclusions,
             "experiment_authors": authors,
+            "hardware_leases": hardware_leases,
             "authored_workgroups": [EXPLORERS_WORKGROUP_NAME],
             "control_pools": ["watchdogs", "checkers"],
         }
@@ -1075,7 +1093,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             invariant_note="; ".join(cleaned_dirs),
         )
         await self.relay_operator_intent_update(
-            f"Coordinator rejected premature closeout on `#{cid or '?'}`:\n{summary}\n"
+            f"Hold off on closing out `#{cid or '?'}` — a few items still need work:\n{summary}\n"
             + "\n".join(f"- {d}" for d in cleaned_dirs),
             sender="coordinator",
         )
@@ -1253,14 +1271,16 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         previous: TaskRevision,
         current: TaskRevision,
     ) -> None:
-        """Sync units, grow Explorer/Experimenter worker pools if authorized quota expanded, and steer healthy workers."""
+        """Sync units, grow or hot-switch Explorer/Experimenter pools, and steer healthy workers."""
         self.experiments.sync_units_from_revision(previous=previous, current=current)
         self.ensure_worker_pool_capacity()
         await self.checker_sidecar.sync_with_parent(current)
+        await self.explorers.rotate_over_quota_idle_agents()
+        await self.experiments.rotate_over_quota_idle_agents()
         if not self.same_task_requirements(previous, current):
             intent_path = operator_intent_file_path(self.session_directory)
             notice = (
-                f"Task charter updated to revision #{current.revision_number}; "
+                f"Task requirements updated to revision #{current.revision_number}; "
                 f"re-read `{current.revision_file_path.resolve()}` and `{intent_path}` in full."
             )
             await self.relay_operator_intent_update(notice, sender="coordinator")
@@ -1270,7 +1290,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         self.save_checkpoint()
 
     async def on_external_task_revision(self, revision: TaskRevision) -> None:
-        """Apply externally persisted `TaskRevision` updates, preserving dynamic units unless explicitly modified."""
+        """Apply externally persisted `TaskRevision` updates, rotating idle over-quota workers immediately."""
         prior_revision = (
             self.task.task_revisions[-2] if len(self.task.task_revisions) >= 2 else None
         )
@@ -1278,6 +1298,8 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         self.experiments.sync_units_from_revision(previous=prior_revision, current=revision)
         self.ensure_worker_pool_capacity()
         await self.checker_sidecar.sync_with_parent(revision)
+        await self.explorers.rotate_over_quota_idle_agents()
+        await self.experiments.rotate_over_quota_idle_agents()
         self.explorers.wake_all()
         self.experiments.notify_queue()
         self.save_checkpoint()
@@ -2261,7 +2283,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
     # ------------------------------------------------------------------
 
     def compaction_reanchor_paths(self, agent: BaseAgent) -> tuple[Path, ...]:
-        """Prioritize Stigmergy charter, profile, runbook, and frontier brief paths."""
+        """Prioritize Stigmergy task requirements, profile, runbook, and frontier brief paths."""
         if agent.role_name == "Checker":
             return ()
         overlay = self.dispatch_overlay(self.active_overlay)

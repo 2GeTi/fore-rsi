@@ -42,7 +42,7 @@ WAKE_REASON_LABELS: Mapping[str, str] = {
     "cold_start_bootstrap": "initial session startup",
     "scheduled_adaptive_checkin": "scheduled adaptive check-in",
     "baseline_settled": "baseline #0 just settled",
-    "operator_task_update": "operator updated the task charter",
+    "operator_task_update": "user updated the task requirements",
     "frontier_stagnation": "frontier progress has stalled across recent settled nodes",
     "inner_session_stopped": "the managed inner session stopped",
     "periodic_supervision": "periodic supervision check-in",
@@ -280,8 +280,13 @@ def format_single_wake_reason(raw_reason: str) -> str:
             return f"an in-flight worker accumulated unprobed edits ({detail})"
         if head == "inflight_step_churn_checkpoint":
             return (
-                "an in-flight worker reached a high tool-call workload within the same step "
+                "an in-flight worker reached a high tool-call count within its current turn "
                 f"without settling ({detail})"
+            )
+        if head == "inflight_idle_lease_churn":
+            return (
+                "an in-flight worker is holding idle leased hardware while running repeated "
+                f"read or slice-read calls in one turn ({detail})"
             )
         if head == "inflight_workspace_growth_review":
             return (

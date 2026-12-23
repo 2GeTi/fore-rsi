@@ -1269,13 +1269,16 @@ class BaseWorkflow(ABC):
         coalesce_key: str | None = None,
     ) -> bool:
         """Deliver `message` via bounded mid-turn `steer` when `agent` is `RUNNING`, else via `inbox`."""
-        from forersi.workflow_runtimes.base_agent import AgentState
+        from forersi.workflow_runtimes.base_agent import AgentState, BaseAgent
+        from forersi.workflow_runtimes.step_tools import format_direct_speaker_note
         from forersi.workflow_runtimes.turn_errors import TURN_RUNTIME_EXCEPTIONS
 
+        sender_label = BaseAgent.sender_label(sender)
         if steer and agent.state == AgentState.RUNNING:
+            steered_msg = format_direct_speaker_note(sender_label, message, multi_speaker=False)
             try:
                 async with asyncio.timeout(5.0):
-                    if await agent.send_message(message, mode="steer", sender=sender):
+                    if await agent.send_message(steered_msg, mode="steer", sender=sender):
                         return True
             except (TimeoutError, *TURN_RUNTIME_EXCEPTIONS) as error:
                 logger.warning(
@@ -1350,20 +1353,19 @@ class BaseWorkflow(ABC):
                 audience="global",
                 message=clean_msg,
             )
-            notice = f"Team message for everyone from {sender_id} (logged at `{channel_path}`):\n{clean_msg}"
             for group in self.workgroups.values():
                 if group.workgroup_name == "checkers":
                     continue
                 for member in tuple(group.agents.values()):
                     if is_eligible_recipient(member) and await self.deliver_agent_notice(
-                        member, notice, sender=sender, steer=urgent
+                        member, clean_msg, sender=sender, steer=urgent
                     ):
                         delivered_to.append(member.get_full_name())
                 if group.workgroup_name != self.config.GLOBAL_WORKGROUP_NAME:
                     for saved_name in self.saved_workgroup_member_names(group.workgroup_name):
                         if saved_name not in group.agents:
                             group.stash_saved_inbox(
-                                saved_name, [{"sender": sender_id, "message": notice}]
+                                saved_name, [{"sender": sender_id, "message": clean_msg}]
                             )
                             self.save_checkpoint()
                             delivered_to.append(f"{group.workgroup_name}/{saved_name}")
@@ -1408,7 +1410,7 @@ class BaseWorkflow(ABC):
                 and not self.saved_workgroup_member_names(matched_group.workgroup_name)
             ):
                 raise ValueError(
-                    "Use scope='global' to broadcast across all working roles rather than targeting the Coordinator workgroup."
+                    "Use scope='global' to message all working roles rather than targeting the Coordinator workgroup."
                 )
             resolved_audience = matched_group.workgroup_name
             channel_path = self.shared_docs.append_message(
@@ -1417,19 +1419,15 @@ class BaseWorkflow(ABC):
                 audience=resolved_audience,
                 message=clean_msg,
             )
-            notice = (
-                f"Team message for workgroup `{resolved_audience}` from {sender_id} "
-                f"(logged at `{channel_path}`):\n{clean_msg}"
-            )
             for member in tuple(matched_group.agents.values()):
                 if is_eligible_recipient(member) and await self.deliver_agent_notice(
-                    member, notice, sender=sender, steer=urgent
+                    member, clean_msg, sender=sender, steer=urgent
                 ):
                     delivered_to.append(member.get_full_name())
             for saved_name in self.saved_workgroup_member_names(matched_group.workgroup_name):
                 if saved_name not in matched_group.agents:
                     matched_group.stash_saved_inbox(
-                        saved_name, [{"sender": sender_id, "message": notice}]
+                        saved_name, [{"sender": sender_id, "message": clean_msg}]
                     )
                     self.save_checkpoint()
                     delivered_to.append(f"{matched_group.workgroup_name}/{saved_name}")
@@ -1484,9 +1482,7 @@ class BaseWorkflow(ABC):
             if target_agent is sender:
                 raise ValueError("Cannot send a direct message to yourself.")
             if is_entry_or_coordinator(target_agent):
-                raise ValueError(
-                    "The operator-facing entry pane does not accept peer team messages."
-                )
+                raise ValueError("The user-facing entry pane does not accept peer team messages.")
             if target_agent.role_name == "Checker":
                 raise ValueError("Independent Checker agents do not accept team messages.")
             resolved_audience = target_agent.get_full_name()
@@ -1496,10 +1492,9 @@ class BaseWorkflow(ABC):
                 audience=resolved_audience,
                 message=clean_msg,
             )
-            notice = (
-                f"Direct note from teammate {sender_id} (logged at `{channel_path}`):\n{clean_msg}"
-            )
-            if await self.deliver_agent_notice(target_agent, notice, sender=sender, steer=urgent):
+            if await self.deliver_agent_notice(
+                target_agent, clean_msg, sender=sender, steer=urgent
+            ):
                 delivered_to.append(resolved_audience)
             return {
                 "scope": scope,
@@ -1521,11 +1516,8 @@ class BaseWorkflow(ABC):
                 audience=resolved_audience,
                 message=clean_msg,
             )
-            notice = (
-                f"Direct note from teammate {sender_id} (logged at `{channel_path}`):\n{clean_msg}"
-            )
             saved_workgroup.stash_saved_inbox(
-                saved_name, [{"sender": sender_id, "message": notice}]
+                saved_name, [{"sender": sender_id, "message": clean_msg}]
             )
             self.save_checkpoint()
             delivered_to.append(resolved_audience)

@@ -61,7 +61,7 @@ __all__ = [
     "working_register_path",
 ]
 
-OPERATOR_INTENT_CONTEXT_HEADING = "## Authoritative Operator Intent (`shared/operator_intent.md`)"
+OPERATOR_INTENT_CONTEXT_HEADING = "## Task Requirements (`shared/operator_intent.md`)"
 PERIODIC_PRINCIPLE_REPLENISH_STRIDE = 6
 STAGNATION_PRINCIPLE_REPLENISH_STEP = 4
 WORKING_REGISTER_FILENAME = "working_register.md"
@@ -228,7 +228,7 @@ def read_operator_intent_snapshot(session_dir: Path) -> tuple[Path, str, int, st
 
 
 def read_active_operator_intent_lines(shared_dir: Path) -> list[str]:
-    """Read root operator charter plus all active steering constraints across revisions without dropping middle sections."""
+    """Read root task requirements plus active user updates across revisions without dropping middle sections."""
     intent_path = shared_dir / "operator_intent.md"
     if not intent_path.is_file():
         return []
@@ -283,10 +283,7 @@ def format_operator_intent_context_block(session_dir: Path) -> tuple[str, str]:
     body = "\n".join(active_lines).strip() if active_lines else full_text
     block = (
         f"{OPERATOR_INTENT_CONTEXT_HEADING}\n"
-        f"- Source: `{intent_path}` ({rev_clause}sha256=`{digest}`)\n"
-        "- State aloud in your reply and structured reflection the user's complete original "
-        "requirements, deeper motivation, and unmet acceptance targets below without compressing "
-        "them into shorthand labels.\n\n"
+        f"- Source: `{intent_path}` ({rev_clause}sha256=`{digest}`)\n\n"
         f"{body}"
     )
     return block, digest
@@ -307,12 +304,11 @@ def build_operator_intent_pointer_lines(session_dir: Path) -> list[str]:
     rev_clause = f"revision={revision}, " if revision > 0 else ""
     return [
         (
-            f"- Authoritative operator charter (`{intent_path}`, "
+            f"- Task requirements (`{intent_path}`, "
             f"{rev_clause}sha256=`{digest}`, {raw_bytes_len:,} bytes{latest_clause}): "
-            "the complete verbatim charter and active steering directives were delivered into "
-            "this conversation on Turn 1 (and are re-injected automatically after any context "
-            "compaction, rotation, kick respawn, or charter revision); re-open the file on disk "
-            "anytime you want to cross-check exact wording."
+            "delivered in full on Turn 1 and re-injected automatically after any context "
+            "compaction, rotation, reset, or task update; re-open on disk anytime you want to "
+            "check exact wording."
         ),
     ]
 
@@ -517,15 +513,15 @@ def build_and_persist_working_register(
     lines.append("- Live focus: " + " | ".join(focus_bits))
 
     if goal or task_constraint_lines or intent_pointer_lines:
-        lines.append("\n## 1. Active North-Star Goal, Operator Intent & Hard Invariants")
+        lines.append("\n## 1. Task Goal, Requirements & Invariants")
         if goal:
-            lines.append(f"- North-star goal: {goal}")
+            lines.append(f"- Goal: {goal}")
         lines.extend(task_constraint_lines)
         lines.extend(intent_pointer_lines)
 
     clean_steers = [s.strip() for s in latest_steers if s and s.strip()]
     if clean_steers:
-        lines.append("\n## 2. Active Operator / Watchdog Steering Updates")
+        lines.append("\n## 2. Recent Task & Watchdog Notes")
         for steer in clean_steers:
             lines.append(f"- {steer}")
 
@@ -608,38 +604,23 @@ def format_working_register_reminder(
     reanchor_paths: Sequence[Path] = (),
     require_self_read: bool = False,
 ) -> str:
-    """Render `register_markdown` as a plain closing note preserving prefix KV-cache."""
+    """Render `register_markdown` as a clean tail section preserving prefix KV-cache."""
     cleaned = register_markdown.strip()
     if not cleaned:
         return ""
-    intro = (
-        "One more thing before you continue. Below is this session's live working register. It is "
-        "rewritten in place every step so stale history drops out while your live member state, "
-        "open slices, invariants, fast probes, known dead ends, and pointer to "
-        "`shared/operator_intent.md` stay current (with the complete verbatim charter delivered "
-        "into context on Turn 1 and after any compaction, rotation, kick respawn, or charter "
-        "revision). Keep every decision grounded in the user's real goal and long-term subsystem "
-        "simplicity, speak your full reasoning and budget-versus-gap judgment openly in visible "
-        "prose, and invoke the active step exit tool at the end of this same assistant turn."
-    )
     self_check_line = ""
     if require_self_read and reanchor_paths:
         joined = ", ".join(f"`{p}`" for p in reanchor_paths)
         self_check_line = (
             "\n\nBefore you settle this step: because context compacted or you are touching "
-            "core code/prompt/doc surfaces, use `git diff` strictly to locate touched paths rather "
-            f"than judging from diff hunks alone. Open and read {joined} in full alongside "
-            "`shared/operator_intent.md`, the complete post-edit target modules, their upstream "
-            "callers and downstream consumers (checking subsystem simplicity, official framework "
-            "idioms, single-owner state, and dead code), complete rendered prompts and full "
-            "document chapters outside the diff, and raw runtime outputs in `artifacts/`. Speak "
-            "your full reasoning openly in visible prose (covering original user intent and unmet "
-            "targets, verified findings and remaining deep bottlenecks, re-read principles and "
-            "firsthand full-file/raw-output evidence, and spend-versus-gap pacing) and invoke the "
-            "step exit tool at the end of this same assistant response without re-pasting the "
-            "full visible reply into tool fields."
+            "core code, prompt, or doc files, use `git diff` only to locate changed paths and "
+            f"read {joined} in full alongside `shared/operator_intent.md`, the complete post-edit "
+            "target modules (plus their callers and consumers), full rendered prompts or doc "
+            "sections outside the diff, and raw runtime outputs in `artifacts/`. Share your "
+            "concrete findings and budget-versus-gap judgment plainly in your reply, then call "
+            "the active step exit tool in this same turn."
         )
-    return f"{intro}\n\n{cleaned}{self_check_line}"
+    return f"{cleaned}{self_check_line}"
 
 
 def append_working_register_reminder(

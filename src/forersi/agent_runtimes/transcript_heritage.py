@@ -68,16 +68,11 @@ AUTOMATED_COORDINATOR_STARTUP_MARKERS = (
     "Please read the task file at ",
 )
 WORKFLOW_NOTICE_HEADER_RE = re.compile(
-    r"(?:Workflow notices:\s*\[.*?\]"
-    r"|New notes from your teammates and workflow \(as of [^)]+\):"
-    r"|Urgent update from `[^`]+` while you are working:[^\n]*"
-    r"|The user sent a new steering note:[^\n]*"
-    r"|Team message for [^\n]*"
-    r"|Direct note from teammate [^\n]*"
-    r"|Heads-up from `[^`]+` about a possible ambiguity in the task charter:[^\n]*"
-    r"|\[Message from [^\]]+\][^\n]*"
-    r"|\[Operator steering[^\]]*\][^\n]*)",
-    flags=re.DOTALL,
+    r"(?:^[a-z0-9_.-]+/[a-z0-9_.-]+:\s*[^\n]+"
+    r"|^coordinator:\s*[^\n]+"
+    r"|^workflow:\s*[^\n]+"
+    r"|The user sent a new (?:steering )?note:[^\n]*)",
+    flags=re.IGNORECASE | re.MULTILINE,
 )
 STRUCTURED_SUBMISSION_TOOLS = frozenset(
     {

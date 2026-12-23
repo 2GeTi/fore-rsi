@@ -748,7 +748,6 @@ async def test_forersi_maintain_worktree_lifecycle_slice_relay_and_fast_pulse(
         assert "<system-reminder>" not in first_prompt
         assert "</system-reminder>" not in first_prompt
         assert "# Live Working Register" in first_prompt
-        assert "One more thing before you continue." in first_prompt
         assert "Before you settle this step:" in first_prompt
         assert str((sess_dir / "shared" / "operator_intent.md").resolve()) in first_prompt
         assert "Constraint 44:" not in first_prompt

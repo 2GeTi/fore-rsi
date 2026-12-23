@@ -426,7 +426,7 @@ class AntigravityAgentRuntime(AgentRuntime):
         return command
 
     def launch_environment(self) -> dict[str, str]:
-        """Return pane environment variables configuring compaction, status reporting, and hooks."""
+        """Return pane environment variables configuring compaction, auth passthrough, status, and hooks."""
         compact_tokens = resolve_auto_compact_tokens(
             self.agent_config.model,
             target=self.agent_config.auto_compact_tokens,
@@ -444,6 +444,12 @@ class AntigravityAgentRuntime(AgentRuntime):
                 user_statusline=self.user_statusline_command,
             ),
         }
+        adc_auth = os.environ.get("AGY_ADC_AUTH", "").strip()
+        if adc_auth:
+            environment["AGY_ADC_AUTH"] = adc_auth
+        gemini_api_key = os.environ.get("GEMINI_API_KEY", "").strip()
+        if gemini_api_key and adc_auth.lower() != "true":
+            environment["GEMINI_API_KEY"] = gemini_api_key
         return environment
 
     async def wait_for_dispatch_ready(self, agent: dict[str, object]) -> None:

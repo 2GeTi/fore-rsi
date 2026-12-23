@@ -28,6 +28,8 @@ from pathlib import Path
 from statistics import median
 from typing import TYPE_CHECKING, cast
 
+import psutil
+
 from forersi.agent_runtimes.usage import SessionUsageSummary, format_token_count, format_usd
 from forersi.config import WorkflowConfig
 from forersi.utils.paths import write_private_text
@@ -105,6 +107,7 @@ class _SessionTelemetryContext:
     uses_experimenter: bool
     workflow_summary_lines: tuple[str, ...]
     agent_states: dict[str, Mapping[str, object]]
+    hardware_leases: tuple[Mapping[str, object], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -309,9 +312,9 @@ def build_zero_prose_telemetry_header(
         if ctx.landmarks:
             has_lm_json = (sh_root / REFERENCE_LANDMARKS_FILENAME).is_file()
             lm_src = (
-                "from task charter + `shared/reference_landmarks.json`"
+                "from task requirements + `shared/reference_landmarks.json`"
                 if has_lm_json
-                else "from task charter"
+                else "from task requirements"
             )
             lm_txt = f"{len(ctx.landmarks)} external reference anchor(s) ({lm_src})"
         promo_entries: list[str] = []
@@ -378,7 +381,7 @@ def build_zero_prose_telemetry_header(
         )
     else:
         lines.append(
-            f"- Charter and primary cache anchors (network is `{net_tag}`): {intent_txt}, {cache_txt}."
+            f"- Task requirements and primary cache anchors (network is `{net_tag}`): {intent_txt}, {cache_txt}."
         )
         lines.append(
             f"- Candidate file-touch diversity and promotion momentum: {len(distinct_files)} distinct file(s) modified "
@@ -420,10 +423,34 @@ def build_zero_prose_telemetry_header(
     if shared_diffs := ledger_mod.collect_session_shared_diff_lines(ctx.session_dir):
         lines.extend(["\nShared directory changes since baseline:", *shared_diffs])
 
+    if ctx.hardware_leases:
+        lease_summaries: list[str] = []
+        for lrow in ctx.hardware_leases:
+            lid = str(lrow.get("item_id") or "?")
+            lowner = str(lrow.get("owner") or "unassigned")
+            raw_u = lrow.get("units")
+            u_list = [str(u) for u in raw_u] if isinstance(raw_u, list) else []
+            u_txt = ", ".join(f"`{u}`" for u in u_list) or "none"
+            lpid = lrow.get("pid")
+            if isinstance(lpid, int) and not isinstance(lpid, bool) and lpid > 0:
+                lrunning = False
+                with suppress(OSError, ValueError):
+                    lrunning = psutil.pid_exists(lpid)
+            else:
+                lrunning = bool(lrow.get("pid_running"))
+            if lrunning and lpid is not None:
+                status_txt = f"detached PID {lpid} running"
+            elif lpid is not None:
+                status_txt = f"PID {lpid} exited (hardware lease idle)"
+            else:
+                status_txt = "no detached PID active (hardware lease idle)"
+            lease_summaries.append(f"`#{lid}` on {u_txt} ({lowner}, {status_txt})")
+        lines.append(f"- Held hardware leases on disk: {'; '.join(lease_summaries)}.")
+
     if pulses:
         lines.append("\nLive in-flight worker activity right now:")
         for p in pulses:
-            deg = " (heads-up: 3+ context compactions)" if p.compaction_events >= 3 else ""
+            deg = " (3+ context compactions)" if p.compaction_events >= 3 else ""
             its = ", ".join(f"`#{i}`" for i in p.item_ids) if p.item_ids else "none"
             tx = (
                 f"; live transcript (`session.jsonl`): `{p.transcript_path}`"
@@ -431,13 +458,34 @@ def build_zero_prose_telemetry_header(
                 else ""
             )
             age_s = step_age_seconds(ctx.agent_states.get(p.member))
-            age_txt = f"{age_s}s in current step, " if age_s is not None else ""
+            age_txt = f"{age_s}s in current turn, " if age_s is not None else ""
+            slice_txt = (
+                f" [{p.turn_file_slice_reads} slice(s), {p.turn_micro_slice_reads} <=120L]"
+                if p.turn_file_slice_reads > 0
+                else ""
+            )
+            lease_txt = ""
+            if p.leased_units:
+                run_n = len(p.running_leased_units)
+                idle_n = len(p.idle_leased_units)
+                idle_tag = (
+                    f", idle={', '.join(f'`{u}`' for u in p.idle_leased_units)}"
+                    if idle_n > 0
+                    else ""
+                )
+                lease_txt = (
+                    f", held hardware units={len(p.leased_units)} "
+                    f"({run_n} with running detached PID, {idle_n} idle{idle_tag})"
+                )
             lines.append(
                 f"- `{p.member}` is `{p.state}` on step `{p.step}` (items: {its}){deg}: "
-                f"{age_txt}{format_token_count(p.active_tokens)} active tokens ({format_usd(p.active_cost_usd)}) "
-                f"across {p.tool_calls_total} tool call(s) / {p.call_count} LLM call(s) "
-                f"(reads={p.read_calls}, writes={p.write_calls}, execs={p.exec_calls}), {p.compaction_events} compaction(s), "
-                f"{p.writes_since_last_exec} write(s) since last exec, error streak {p.consecutive_tool_error_streak}, "
+                f"{age_txt}this turn {p.turn_tool_calls} tool call(s) "
+                f"(reads={p.turn_read_calls}{slice_txt}, writes={p.turn_write_calls}, execs={p.turn_exec_calls}); "
+                f"conversation total {p.tool_calls_total} tool call(s) / {p.call_count} LLM call(s), "
+                f"{format_token_count(p.active_tokens)} active tokens ({format_usd(p.active_cost_usd)}), "
+                f"{p.compaction_events} compaction(s), "
+                f"{p.writes_since_last_exec} write(s) since last exec, error streak {p.consecutive_tool_error_streak}"
+                f"{lease_txt}, "
                 f"workspace diff +{p.workspace_added_lines}/-{p.workspace_deleted_lines} across "
                 f"{p.workspace_files_changed} file(s) (+{p.workspace_untracked_files} untracked){tx}."
             )
@@ -706,9 +754,14 @@ def _load_session_telemetry_context(
     )
     rt_dir = resolved / WorkflowConfig.RUNTIME_DIR_NAME
     agent_states: dict[str, Mapping[str, object]] = {}
+    hardware_leases: list[Mapping[str, object]] = []
     if (states_file := rt_dir / "agent_states.json").is_file():
         with suppress(OSError, json.JSONDecodeError):
             payload = json.loads(states_file.read_text(encoding="utf-8"))
+            if isinstance(payload, Mapping) and isinstance(
+                hl := payload.get("hardware_leases"), list
+            ):
+                hardware_leases = [row for row in hl if isinstance(row, Mapping)]
             for e in (
                 payload.get("members")
                 if isinstance(payload, Mapping) and isinstance(payload.get("members"), list)
@@ -784,6 +837,7 @@ def _load_session_telemetry_context(
         uses_exp,
         wf_lines,
         agent_states,
+        tuple(hardware_leases),
     )
 
 

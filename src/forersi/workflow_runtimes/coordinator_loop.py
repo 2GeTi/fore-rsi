@@ -714,6 +714,12 @@ async def _dispatch_coordinator_event_turn(
     candidate_id = latest_event.candidate_id or workflow.pending_closeout_candidate_id()
     candidate_context = workflow.build_coordinator_candidate_context(candidate_id)
 
+    distinct_sources = {ev.source.rsplit("/", 1)[-1].strip().lower() for ev in events if ev.source}
+    primary_summary = (
+        "\n\n".join(f"{ev.source.rsplit('/', 1)[-1]}: {ev.summary}" for ev in events)
+        if len(distinct_sources) > 1
+        else "\n\n".join(ev.summary for ev in events)
+    )
     context = {
         "step": step.value,
         "workflow_name": workflow.workflow_name,
@@ -724,7 +730,7 @@ async def _dispatch_coordinator_event_turn(
         "coordinator_register_path": coordinator_register_path(workflow.session_directory),
         "situation_snapshot": build_global_situation_snapshot(workflow),
         "events": [ev.model_dump() for ev in events],
-        "primary_summary": "\n\n".join(f"[{ev.source}] {ev.summary}" for ev in events),
+        "primary_summary": primary_summary,
         "candidate_id": candidate_id,
         "candidate_context": candidate_context,
     }

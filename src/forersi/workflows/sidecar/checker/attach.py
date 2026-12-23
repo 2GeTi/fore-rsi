@@ -282,6 +282,17 @@ class AttachedCheckerSidecar:
                         sub_wf.task.publish_task(new_sub)
                     self.synced_revision_number = active_rev.revision_number
             await sub_wf.agent_scheduler.sync_exhaustion_from(self.parent.agent_scheduler)
+            if (
+                group := sub_wf.workgroups.workgroups_by_name.get(sub_wf.checker_workgroup_name)
+            ) is not None:
+                async with self.pool_condition:
+                    idle_members = [
+                        m
+                        for m in list(group.members_of_role(CheckerAgent))
+                        if m not in self.busy_checkers
+                    ]
+                for member in idle_members:
+                    await member.retire_if_over_quota()
 
     async def acquire_checker(self, *, author: BaseAgent | None = None) -> CheckerAgent:
         """Lease a cross-family `CheckerAgent` up to active `Checker` quota."""
@@ -294,6 +305,15 @@ class AttachedCheckerSidecar:
         group = sub_wf.workgroups.ensure(sub_wf.checker_workgroup_name)
         await group.reactivate_members(sub_wf)
         while True:
+            async with self.pool_condition:
+                idle_candidates = [
+                    m
+                    for m in list(group.members_of_role(CheckerAgent))
+                    if m not in self.busy_checkers
+                    and m.state not in (AgentState.RETIRED, AgentState.FAILED, AgentState.RUNNING)
+                ]
+            for member in idle_candidates:
+                await member.retire_if_over_quota()
             async with self.pool_condition:
                 candidates = [
                     m

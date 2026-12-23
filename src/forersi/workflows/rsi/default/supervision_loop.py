@@ -819,13 +819,12 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
                         clarified_stage_goal=(
                             "Re-read `workflows/principles/` and `docs/code-style.md` plus inner "
                             "`shared/research_corpus.md`, candidate business source files, and raw "
-                            "`artifacts/` in full from a blank sheet, state the governing principles "
-                            "and verified raw evidence explicitly out loud, and author a minimal, "
+                            "`artifacts/` in full from a blank sheet, and author a minimal, "
                             "task-agnostic delta-only workflow overlay."
                         ),
                         applicable_principles=(
                             "Never inspect `git diff` hunks alone: read complete inner candidate source modules, `shared/research_corpus.md`, and raw training/experiment `artifacts/` plus complete target workflow `.py` files, upstream/downstream runtime call chains, full rendered `.j2` prompt cross-sections outside `git diff`, and `workflows/principles/` + `docs/code-style.md` in full; never judge from diff snippets, `record.md`, `watchdog` digests, or runtime status counters.",
-                            "State the governing principles (effectiveness/efficiency/cost, direct raw-content and full-module/rendered-prompt inspection beyond diffs, standing on strongest external floors with full training convergence to target, and code/doc style standards) and verified raw evidence explicitly out loud in your output, diagnosis record, and handoffs.",
+                            "Anchor workflow edits on real progress per unit time and compute cost: stand on strongest external floors, verify real behavior distributions, and drive full training convergence to target while upholding code/doc style standards.",
                             "Store only delta files in candidate overlays while subtracting superseded prose in the same edit, with zero hardcoded task answers or trivial plumbing micromanagement.",
                         ),
                         verified_code_and_env_facts=tuple(
@@ -1405,7 +1404,7 @@ def build_supervisor_observe_briefing(
         facts.append(
             VerifiedFact(
                 source=str(outer_intent_file.resolve()),
-                fact="Complete outer operator charter & constraints (`shared/operator_intent.md`).",
+                fact="Complete outer task requirements & constraints (`shared/operator_intent.md`).",
             )
         )
     if inner_dir is not None:
@@ -1414,7 +1413,7 @@ def build_supervisor_observe_briefing(
             facts.append(
                 VerifiedFact(
                     source=str(inner_intent.resolve()),
-                    fact="Complete inner session operator charter & active steering (`shared/operator_intent.md`).",
+                    fact="Complete inner session task requirements & active notes (`shared/operator_intent.md`).",
                 )
             )
     for principle_path in supervisor_principle_file_paths():
@@ -1446,7 +1445,7 @@ def build_supervisor_observe_briefing(
     hyp = workflow.checkpoint.first_lap_hypothesis
     invariants = [
         TURN1_DISK_VERIFICATION_CONTRACT,
-        "Preserve and state aloud on every turn and handoff: (1) complete original user intent, motivation, and unmet acceptance targets from outer/inner `shared/operator_intent.md`; (2) all verified technical facts, already-solved bottlenecks, and still-unresolved floor or training-convergence gaps; and (3) re-read governing principles alongside firsthand full-module source, full rendered `.j2` prompts, and raw `artifacts/` outputs beyond `git diff`.",
+        "Keep every user requirement from outer/inner `shared/operator_intent.md` active across turns, track solved bottlenecks versus open floor or convergence gaps, and inspect full-module source, full rendered `.j2` prompts, and raw `artifacts/` outputs beyond `git diff`.",
     ]
     if hyp is not None:
         invariants.append(
@@ -1459,12 +1458,11 @@ def build_supervisor_observe_briefing(
         kind="boundary",
         clarified_stage_goal=(
             "Resume Workflow-layer inner session supervision from a clean observation boundary, "
-            "re-reading primary principles and raw inner corpus/source/artifacts in full and stating "
-            "governing principles and raw evidence explicitly out loud."
+            "re-reading primary principles and raw inner corpus/source/artifacts in full."
         ),
         applicable_principles=(
             "Never inspect `git diff` hunks alone: read complete inner `shared/research_corpus.md`, `shared/target_profile.md`, `shared/reference_landmarks.json`, complete candidate business source modules, and raw experiment/training `artifacts/` directly, plus complete target workflow `.py` files, upstream/downstream runtime call chains, and full rendered `.j2` prompts outside `git diff`.",
-            "Re-read `workflows/principles/` and `docs/code-style.md` in full at stage transitions and post-compaction recovery, and articulate the applied principles and raw evidence explicitly in outputs and handoffs.",
+            "Re-read `workflows/principles/` and `docs/code-style.md` in full at stage transitions and post-compaction recovery, citing concrete primary evidence in diagnoses and handoffs.",
             "Keep workflow overlays minimal, task-agnostic, and delta-only, targeting exploration guidance, behavioral probes, training convergence to target, and blind-review mechanisms.",
         ),
         verified_code_and_env_facts=tuple(facts),
@@ -1512,7 +1510,7 @@ def append_rsi_working_register(
         ),
         f"- Wake reasons: {list(wake_reasons)}",
         f"- Active/observing workflow candidate: `{cand_id or 'none'}`",
-        "- Mandatory full-source, raw-artifact & principle discipline (never inspect `git diff` hunks alone): re-read `workflows/principles/` and `docs/code-style.md` in full at stage transitions and post-compaction recovery alongside complete inner `shared/research_corpus.md`, complete candidate business source files, raw training/experiment `artifacts/`, complete target workflow `.py` modules + runtime call chains, and full rendered `.j2` prompts outside `git diff`, and state the governing principles and verified raw evidence explicitly out loud in your output, diagnosis, and handoffs.",
+        "- Full-source & raw-artifact discipline (never inspect `git diff` hunks alone): re-read `workflows/principles/` and `docs/code-style.md` in full at stage transitions and post-compaction recovery alongside complete inner `shared/research_corpus.md`, complete candidate business source files, raw training/experiment `artifacts/`, complete target workflow `.py` modules + runtime call chains, and full rendered `.j2` prompts outside `git diff`.",
     ]
     if first_lap_summary is not None:
         rsi_dyn_rows.append(

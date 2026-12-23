@@ -147,6 +147,40 @@ def test_session_stores_and_git_lineage_lifecycle(
             viewer_member="explorers/explorer-2",
         )
     } == {"global", "member"}
+    write_private_text(
+        session_dir / "shared" / "reference_landmarks.json",
+        '{"engine": "sglang", "landmarks": []}\n',
+    )
+    write_private_text(
+        session_dir / "shared" / "target_profile.md",
+        "# Bottleneck Roofline Profile\n\nHBM bound on M=1 decode.\n",
+    )
+    first_map = docs.render_prompt_index(
+        viewer_workgroup="explorers",
+        viewer_member="explorers/explorer-2",
+        reuse_hint=True,
+    )
+    assert f"Shared files in `{session_dir / 'shared'}`" in first_map
+    assert "`target_profile.md` (Bottleneck Roofline Profile)" in first_map
+    assert "`reference_landmarks.json`" in first_map
+    assert '"engine": "sglang"' not in first_map
+    assert "[global]" not in first_map
+    assert "(new)" not in first_map
+    write_private_text(session_dir / "shared" / "tools" / "probe_sram.py", "TILE = 228\n")
+    docs.append_message(
+        sender="experimenters/experimenter-1",
+        scope="global",
+        audience="global",
+        message="Updated runbook timings.",
+    )
+    second_map = docs.render_prompt_index(
+        viewer_workgroup="explorers",
+        viewer_member="explorers/explorer-2",
+        reuse_hint=True,
+    )
+    assert "`target_profile.md` (Bottleneck Roofline Profile)" in second_map
+    assert "`probe_sram.py` (new)" in second_map
+    assert "`global.md` (updated)" in second_map
 
     pool = ExplorationPool(session_dir)
     ws0 = session_dir / "workspaces" / "0-baseline"
