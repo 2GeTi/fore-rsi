@@ -45,6 +45,7 @@ class SidecarWatchdogCheckpoint(LeadCheckerCheckpoint):
     seen_inner_retired_streak_watermark: int = 0
     seen_inner_reference_lag_watermark: int = 0
     seen_inner_self_retire_streak_watermark: int = 0
+    seen_inner_zero_hardware_retire_watermark: int = 0
     initial_checkin_done: bool = False
     next_check_after_seconds: int | None = None
     next_check_at_epoch: float | None = None
@@ -52,3 +53,5 @@ class SidecarWatchdogCheckpoint(LeadCheckerCheckpoint):
     horizon_mode: str = "tight"
     prior_due_reason: str = ""
     last_checkin_metrics: dict[str, int | float | str] = Field(default_factory=dict)
+    last_reviewed_tree_digest: str = ""
+    last_reviewed_file_digests: dict[str, str] = Field(default_factory=dict)

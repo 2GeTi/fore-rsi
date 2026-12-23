@@ -9,70 +9,6 @@ use crate::detect::{Agent, AgentState};
 use crate::layout::PaneId;
 use crate::workspace::{GitStatusCacheEntry, WorkspaceGitStatus};
 
-#[derive(Debug)]
-pub struct ApiWorktreeAddRequest {
-    pub id: String,
-    pub operation_id: u64,
-    pub checkout_key: std::path::PathBuf,
-    pub source_workspace_id: Option<String>,
-    pub source_existing_membership: Option<crate::workspace::WorktreeSpaceMembership>,
-    pub source_checkout_path: std::path::PathBuf,
-    pub source_repo_root: std::path::PathBuf,
-    pub repo_key: String,
-    pub repo_name: String,
-    pub label: Option<String>,
-    pub focus: bool,
-    pub respond_to: std::sync::mpsc::Sender<String>,
-}
-
-#[derive(Debug)]
-pub struct WorktreeAddResult {
-    pub path: std::path::PathBuf,
-    pub api_request: Option<ApiWorktreeAddRequest>,
-    pub result: Result<(), String>,
-}
-
-#[derive(Debug)]
-pub struct ApiWorktreeRemoveRequest {
-    pub id: String,
-    pub operation_id: u64,
-    pub checkout_key: std::path::PathBuf,
-    pub shutdown_panes: Vec<crate::layout::PaneId>,
-    pub respond_to: std::sync::mpsc::Sender<String>,
-}
-
-#[derive(Debug)]
-pub struct WorktreeRemoveResult {
-    pub workspace_id: String,
-    pub path: std::path::PathBuf,
-    pub workspace: Option<Box<crate::api::schema::WorkspaceInfo>>,
-    pub worktree: Option<Box<crate::api::schema::WorktreeInfo>>,
-    pub forced: bool,
-    pub api_request: Option<ApiWorktreeRemoveRequest>,
-    pub result: Result<(), String>,
-}
-
-#[derive(Debug)]
-pub struct WorktreeReadResult {
-    // Keep the slot until completion is consumed, including time queued on the app loop.
-    pub(crate) _permit: tokio::sync::OwnedSemaphorePermit,
-    pub(crate) client_local: bool,
-    pub(crate) request: crate::api::schema::Request,
-    pub(crate) source_workspace_id: Option<String>,
-    pub(crate) source_cwd: Option<std::path::PathBuf>,
-    pub(crate) result: Result<WorktreeReadData, (String, String)>,
-    pub(crate) respond_to: std::sync::mpsc::Sender<String>,
-}
-
-#[derive(Debug)]
-pub(crate) struct WorktreeReadData {
-    pub source_checkout_path: std::path::PathBuf,
-    pub source_repo_root: std::path::PathBuf,
-    pub repo_key: String,
-    pub repo_name: String,
-    pub entries: Vec<crate::worktree::ExistingWorktree>,
-}
-
 /// An event from a background task to the main loop.
 #[derive(Debug)]
 pub enum AppEvent {
@@ -81,8 +17,6 @@ pub enum AppEvent {
         pane_id: PaneId,
         exit_reason: crate::platform::ChildExitReason,
     },
-    /// A worktree-removal runtime could not be restored normally.
-    WorktreeRuntimeRestoreFailed { pane_id: PaneId, operation_id: u64 },
     /// Process detection identified an agent before its screen state was confirmed.
     AgentProcessDetected {
         pane_id: PaneId,
@@ -162,11 +96,6 @@ pub enum AppEvent {
         known_agent: Option<Agent>,
         seq: Option<u64>,
     },
-    /// A new version is available through the active installation manager.
-    UpdateReady {
-        version: String,
-        install_command: String,
-    },
     /// Remote agent detection manifest update check finished.
     AgentDetectionManifestsUpdated {
         updated: Vec<crate::detect::manifest_update::ManifestUpdateCommit>,
@@ -202,19 +131,4 @@ pub enum AppEvent {
         segment_index: usize,
         result: Result<Option<String>, String>,
     },
-    /// A plugin action or event command finished.
-    PluginCommandFinished {
-        log_id: String,
-        finished_unix_ms: u64,
-        exit_code: Option<i32>,
-        stdout: String,
-        stderr: String,
-        error: Option<String>,
-    },
-    /// Background `git worktree add` completed.
-    WorktreeAddFinished(Box<WorktreeAddResult>),
-    /// Background `git worktree remove` completed.
-    WorktreeRemoveFinished(Box<WorktreeRemoveResult>),
-    /// Background worktree discovery completed for an API list/open request.
-    WorktreeReadFinished(Box<WorktreeReadResult>),
 }

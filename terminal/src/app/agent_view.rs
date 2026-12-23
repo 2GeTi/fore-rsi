@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 
 use crate::agent_view_eval::{AgentViewContext as EvaluationContext, AgentViewEntry};
-use crate::api::schema::{
+use crate::api::types::{
     AgentViewBuiltinField, AgentViewContext, AgentViewField, AgentViewFilter, AgentViewSetParams,
     AgentViewSortField, AgentViewValue,
 };
@@ -353,7 +353,7 @@ fn public_pane_id(app: &AppState, entry: &AgentPanelEntry) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::api::schema::{
+    use crate::api::types::{
         AgentViewBuiltinSortField, AgentViewSort, AgentViewSortField, AgentViewSortOrder,
     };
     use crate::detect::{Agent, AgentState};

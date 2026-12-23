@@ -23,6 +23,7 @@ __all__ = [
     "CLAUDE_AUTOCOMPACT_RESERVE_TOKENS",
     "SUBSCRIPTION_OPUS_1M_ORGS",
     "TRUTHY_VALUES",
+    "build_claude_ancestor_exclude_patterns",
     "has_configured_autocompact_window",
     "is_recognized_claude_model",
     "load_claude_context_settings",
@@ -419,3 +420,27 @@ def configured_autocompact_window(
             ):
                 return model_win
     return parse_positive_int(settings.get("autoCompactWindow"))
+
+
+def build_claude_ancestor_exclude_patterns(
+    context_scope_root: Path,
+    *,
+    profile: Path | None = None,
+) -> list[str]:
+    """Build `claudeMdExcludes` patterns blocking ancestor project files above `context_scope_root`."""
+    resolved_scope = context_scope_root.expanduser().resolve()
+    protected_user_dirs = {
+        default_harness_config_dir("claude").expanduser().resolve(),
+    }
+    if profile is not None:
+        protected_user_dirs.add(profile.expanduser().resolve())
+    patterns: list[str] = []
+    for ancestor in resolved_scope.parents:
+        patterns.append((ancestor / "CLAUDE.md").as_posix())
+        patterns.append((ancestor / "CLAUDE.local.md").as_posix())
+        patterns.append((ancestor / "AGENTS.md").as_posix())
+        dot_claude = (ancestor / ".claude").resolve()
+        if dot_claude not in protected_user_dirs:
+            patterns.append((ancestor / ".claude" / "CLAUDE.md").as_posix())
+            patterns.append((ancestor / ".claude" / "rules" / "**").as_posix())
+    return list(dict.fromkeys(patterns))

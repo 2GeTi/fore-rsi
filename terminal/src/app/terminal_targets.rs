@@ -15,7 +15,7 @@ pub(crate) struct TerminalTargetCandidate {
     pub workspace_id: String,
     pub tab_id: String,
     pub cwd: Option<String>,
-    pub agent_status: crate::api::schema::AgentStatus,
+    pub agent_status: crate::api::types::AgentStatus,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

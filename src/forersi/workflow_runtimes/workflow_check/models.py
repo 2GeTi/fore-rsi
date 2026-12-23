@@ -1,10 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Immutable data models and terminal report formatters for `forersi check`."""
+"""Data models and report formatters for `forersi check` static and source-mounted verification."""
 
 from __future__ import annotations
 
+import math
 import re
 from collections.abc import Mapping
 from contextlib import suppress
@@ -13,77 +14,96 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
 
-from forersi.agent_runtimes.usage import format_token_count, format_usd
 from forersi.config import user_state_dir
 from forersi.utils.paths import write_private_text
 
 __all__ = [
-    "ArtifactDataflowEdge",
-    "ArtifactValidationStrength",
+    "AsyncBlockingChain",
     "CadenceParameterFact",
+    "CapacityBoundaryProfile",
+    "CapacityBoundaryRow",
+    "CapacityFindingKind",
     "ContextDocument",
+    "ContinuousWindowByteProfile",
     "ConversationContinuityKind",
-    "DataflowChannelKind",
+    "LatchClosureFinding",
+    "LatchClosureStatus",
+    "LifecycleEntrypoint",
+    "LifecycleStage",
+    "PillarGateStatus",
+    "PillarVerdict",
+    "PromptCallSiteBinding",
+    "PromptCrossSection",
+    "ReferenceRealitySnapshot",
     "RoleLifecycleSummary",
     "StateGraphSummary",
     "StateStepSummary",
-    "TrajectoryVerdict",
-    "TrajectoryVerdictStatus",
-    "WakeupSignalFamily",
     "WakeupSubscriptionFact",
     "WorkflowCheckBundle",
     "WorkflowCognitiveCheckResult",
     "format_check_seconds",
     "format_check_usd_cap",
-    "format_role_controller_id",
     "format_static_check_report",
     "format_walkthrough_terminal_report",
-    "parse_trajectory_verdicts",
+    "parse_pillar_verdicts",
     "persist_workflow_check_report",
 ]
 
-type TrajectoryVerdictStatus = Literal["PASS", "AT-RISK", "BROKEN"]
-TRAJECTORY_VERDICT_CELL_RE = re.compile(r"(PASS|AT-RISK|BROKEN)")
-TRAJECTORY_ROW_LABEL_RE = re.compile(r"trajectory\s*\d|轨迹\s*\d", re.IGNORECASE)
-REPORT_SLUG_SANITIZE_RE = re.compile(r"[^A-Za-z0-9._-]+")
+PillarGateStatus = Literal["READY", "RISK", "BLOCKED"]
 
-
-type ConversationContinuityKind = Literal[
-    "continuous_watermark_rotated",
-    "unconditional_per_turn_reset",
+ConversationContinuityKind = Literal[
+    "continuous_with_watermark_rotation",
+    "continuous_until_reset_origin",
+    "continuous_session_resident",
     "per_invocation_blind_reset",
-    "conditional_fault_reset",
-    "single_shot_or_unspecified",
+    "ephemeral_subagent",
+    "unconditional_per_turn_reset",
 ]
-type WakeupSignalFamily = Literal[
-    "periodic_timer",
-    "inflight_pulse",
-    "pool_progress_delta",
-    "peer_controller_event",
-    "frontier_stall_streak",
-    "lifecycle_or_stop",
+
+LatchClosureStatus = Literal[
+    "closed",
+    "dead_unwritten_guard",
+    "guarded_step_write_gap",
+    "write_only",
 ]
-type DataflowChannelKind = Literal[
-    "shared_file",
-    "pool_schema_field",
-    "telemetry_projection",
-    "validation_hook",
+
+CapacityFindingKind = Literal[
+    "nominal",
+    "mid_run_peer_collapse",
+    "idle_starvation",
+    "exceeds_configured_max",
 ]
-type ArtifactValidationStrength = Literal[
-    "typed_schema_and_value_check",
-    "file_existence_or_hash_only",
-    "noop_default_hook",
-    "unvalidated_optional",
-]
+
+_PILLAR_LINE_RE = re.compile(
+    r"^\s*(?:[-*+]|\d+\.)?\s*(?:\*\*)?"
+    r"Pillar\s+([123])(?:\s*\(([^)\n]{1,80})\))?"
+    r"(?:\*\*)?\s*:\s*(?:\*\*)?(READY|RISK|BLOCKED)(?:\*\*)?"
+    r"(?:\s*(?:—|--|-|:)\s*(.+))?\s*$",
+    re.IGNORECASE | re.MULTILINE,
+)
+_PILLAR_TABLE_LABEL_RE = re.compile(
+    r"(?:Pillar\s*([123])|第\s*([一二三123])\s*支柱)",
+    re.IGNORECASE,
+)
+_PILLAR_CELL_STATUS_RE = re.compile(r"^(READY|RISK|BLOCKED)\b", re.IGNORECASE)
+_ZH_NUM_MAP: dict[str, int] = {"一": 1, "二": 2, "三": 3, "1": 1, "2": 2, "3": 3}
+_STATUS_SEVERITY: dict[PillarGateStatus, int] = {"READY": 0, "RISK": 1, "BLOCKED": 2}
+_REPORT_SLUG_SANITIZE_RE = re.compile(r"[^A-Za-z0-9_.-]+")
+
+_DEFAULT_PILLAR_NAMES: dict[int, str] = {
+    1: "Goal & Deliverable Integrity",
+    2: "Concurrency, Pacing & Runtime Liveness",
+    3: "Context, Handoff & Tool Contract Hygiene",
+}
 
 
 @dataclass(frozen=True, slots=True)
 class StateStepSummary:
-    """Read-only summary of one declarative `StateGraph` state or companion turn gate."""
+    """Static summary of one step inside a declarative `StateGraph` or companion turn gate."""
 
     state: str
-    purpose: str
     template: str
+    purpose: str
     exit_tools: tuple[str, ...]
     allowed_next: tuple[str, ...]
     require_all_exit_tools: bool = False
@@ -92,391 +112,564 @@ class StateStepSummary:
 
 @dataclass(frozen=True, slots=True)
 class StateGraphSummary:
-    """Read-only topology summary for one workflow `StateGraph` or companion sidecar gate."""
+    """Static summary of a workflow's `StateGraph` or companion sidecar turn gate."""
 
     graph_name: str
     role_name: str
-    source_workflow: str
     reset_origins: tuple[str, ...]
     steps: tuple[StateStepSummary, ...]
+    source_workflow: str = ""
     is_companion: bool = False
 
 
 @dataclass(frozen=True, slots=True)
-class ContextDocument:
-    """Task specification or `--reference` shared file loaded for TUI and cognitive inspection."""
+class PromptCallSiteBinding:
+    """One traced Python `render_*_prompt` / `run_step` call site bound to a `.j2` template."""
 
-    category: str
+    template_name: str
+    role_name: str
+    caller_qualname: str
+    source_location: str
+    step_name: str | None
+    passed_keys: tuple[str, ...]
+    literal_overrides: Mapping[str, Any]
+    negated_latch_guards: Mapping[str, str]
+    sticky_true_booleans: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class ContinuousWindowByteProfile:
+    """Turn 1..4 prompt byte profile for a continuous-window role template."""
+
+    role_name: str
+    template_name: str
+    source_location: str
+    continuity_kind: ConversationContinuityKind
+    turn_bytes: tuple[int, int, int, int]
+    repeated_static_bytes: int
+    sticky_uncompacted_keys: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class LatchClosureFinding:
+    """Read/write closure record for one boolean latch on a checkpoint, driver, or workflow."""
+
+    owner_name: str
+    field_name: str
+    default_repr: str
+    read_locations: tuple[str, ...]
+    write_locations: tuple[str, ...]
+    status: LatchClosureStatus
+    detail: str
+
+
+@dataclass(frozen=True, slots=True)
+class CapacityBoundaryRow:
+    """One finite-domain evaluation point of a concurrency slot-capacity pure function."""
+
+    scenario: str
+    inputs_repr: str
+    active_slots: int
+    finding_kind: CapacityFindingKind
+    detail: str
+
+
+@dataclass(frozen=True, slots=True)
+class CapacityBoundaryProfile:
+    """Finite-domain boundary valuation summary for one workflow concurrency capacity function."""
+
+    function_name: str
+    source_location: str
+    rows: tuple[CapacityBoundaryRow, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class AsyncBlockingChain:
+    """Reachable synchronous blocking sink from an `async def` without `asyncio.to_thread`."""
+
+    entry_async_fn: str
+    entry_location: str
+    sink_call: str
+    sink_location: str
+    call_chain: tuple[str, ...]
+    loop_amplified: bool
+    severity: Literal["violation", "advisory"]
+
+
+LifecycleStage = Literal[
+    "1_cold_start_bootstrap",
+    "2_steady_state_dispatch",
+    "3_convergence_and_oversight",
+    "4_resume_and_recovery",
+    "5_coupled_boundary",
+]
+
+
+@dataclass(frozen=True, slots=True)
+class LifecycleEntrypoint:
+    """Mounted Python entrypoint mapped to one of the 5 lifecycle walkthrough stages."""
+
+    stage: LifecycleStage
+    qualname: str
+    mounted_location: str
+    summary: str
+
+
+@dataclass(frozen=True, slots=True)
+class PromptCrossSection:
+    """100% unfolded rendered prompt view bound to real call-site overrides."""
+
+    role_name: str
+    template_name: str
+    variant_label: str
+    step_name: str | None
+    expected_tools: tuple[str, ...]
+    rendered_text: str
+    call_site_location: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ContextDocument:
+    """Operator `--task` or `--reference` file mounted into Tab 3 and `readonly_mount/`."""
+
+    category: Literal["task", "reference"]
     title: str
     path: Path
     content: str
     byte_size: int
     line_count: int
     clipped: bool = False
-    priority_rank: int = 50
+    priority_rank: int = 5
 
 
 @dataclass(frozen=True, slots=True)
 class CadenceParameterFact:
-    """Timer, event-count, or watermark field metadata extracted from Checkpoint/Tool Pydantic models."""
+    """Numeric cadence or rotation threshold extracted from a workflow Pydantic config model."""
 
     owner_model: str
     field_name: str
     default_repr: str
     constraints_repr: str
-    description: str
     source_location: str
-
-
-def format_role_controller_id(layer_label: str, workflow_name: str, role_name: str) -> str:
-    """Build the canonical layer-qualified controller identifier shared by IR, prompts, and TUI."""
-    clean_layer = layer_label.strip()
-    if clean_layer:
-        return f"[{clean_layer}] {workflow_name}::{role_name}"
-    return f"{workflow_name}::{role_name}"
 
 
 @dataclass(frozen=True, slots=True)
 class RoleLifecycleSummary:
-    """Python-level conversation continuity, preemption primitives, and slot scaling for one role."""
+    """Static conversation continuity and cadence profile for one role loop."""
 
-    layer_label: str
-    workflow_name: str
+    controller_id: str
+    scope_name: str
     role_name: str
+    agent_class_name: str
+    is_companion: bool
     continuity_kind: ConversationContinuityKind
     reset_call_sites: tuple[str, ...]
     rotation_call_sites: tuple[str, ...]
-    preemption_primitives: tuple[str, ...]
     concurrency_driver: str
     cadence_parameters: tuple[CadenceParameterFact, ...]
-
-    @property
-    def controller_id(self) -> str:
-        """Return the canonical controller identifier matching `WakeupSubscriptionFact.controller_id`."""
-        return format_role_controller_id(self.layer_label, self.workflow_name, self.role_name)
 
 
 @dataclass(frozen=True, slots=True)
 class WakeupSubscriptionFact:
-    """Deterministic wakeup trigger subscribed by a supervisory or worker driver loop."""
+    """One wakeup trigger condition extracted from a role controller's wait/monitor path."""
 
     controller_id: str
-    signal_family: WakeupSignalFamily
+    signal_family: Literal[
+        "lineage_retirement",
+        "inflight_pulse",
+        "peer_controller_event",
+        "frontier_stall_streak",
+        "periodic_timer",
+        "lifecycle_or_stop",
+    ]
     signal_detail: str
     effective_gate_expr: str
     source_location: str
 
 
 @dataclass(frozen=True, slots=True)
-class ArtifactDataflowEdge:
-    """Cross-state Def-Use and validation strength summary for a shared file, field, or telemetry channel."""
+class ReferenceRealitySnapshot:
+    """Read-only `--reference` snapshot captured inside a temporary copy without touching original."""
 
-    channel_name: str
-    channel_kind: DataflowChannelKind
-    producer_states: tuple[str, ...]
-    validation_strength: ArtifactValidationStrength
-    consumer_states: tuple[str, ...]
-    omitted_gatekeepers: tuple[str, ...]
-    evidence_locations: tuple[str, ...]
+    reference_dir: Path
+    recorded_workflow: str | None = None
+    has_lineage_db: bool = False
+    total_nodes: int = 0
+    mature_nodes: int = 0
+    terminal_failures: int = 0
+    in_progress_nodes: int = 0
+    best_mature_node_id: str | None = None
+    best_mature_primary_metric: str | None = None
+    recent_retired_window_summary: str = ""
+    shared_files: tuple[str, ...] = ()
+    shared_python_syntax_errors: tuple[str, ...] = ()
+    knowledge_entries_count: int = 0
+    active_workflow_switch_target: str | None = None
+
+    def format_markdown_block(self) -> str:
+        """Render a concise factual summary for `INDEX.md` and TUI panels."""
+        lines = [f"- Reference path: `{self.reference_dir}`"]
+        if self.recorded_workflow:
+            lines.append(f"- Recorded session workflow: `{self.recorded_workflow}`")
+        if self.active_workflow_switch_target:
+            lines.append(f"- Active `.workflow-switch`: `{self.active_workflow_switch_target}`")
+        if self.has_lineage_db:
+            lines.append(
+                f"- Lineage SQLite (sandbox copy): `{self.total_nodes}` total (`{self.mature_nodes}` "
+                f"mature, `{self.in_progress_nodes}` in-progress, `{self.terminal_failures}` failed)"
+            )
+            if self.best_mature_node_id:
+                m_note = (
+                    f" ({self.best_mature_primary_metric})"
+                    if self.best_mature_primary_metric
+                    else ""
+                )
+                lines.append(f"- Frontier mature node: `{self.best_mature_node_id}`{m_note}")
+            if self.recent_retired_window_summary:
+                lines.append(f"- Recent retired window: {self.recent_retired_window_summary}")
+        else:
+            lines.append("- Lineage SQLite: none (`lineage.sqlite3` absent)")
+        lines.append(
+            f"- `shared/` files: `{len(self.shared_files)}` | "
+            f"`knowledge_base/` entries: `{self.knowledge_entries_count}`"
+        )
+        if self.shared_python_syntax_errors:
+            for err in self.shared_python_syntax_errors:
+                lines.append(f"- `shared/*.py` syntax error: {err}")
+        return "\n".join(lines)
+
+
+@dataclass(frozen=True, slots=True)
+class PillarVerdict:
+    """Structured `READY / RISK / BLOCKED` gate outcome for one walkthrough pillar."""
+
+    number: int
+    label: str
+    status: PillarGateStatus
+    summary: str
+
+    @property
+    def passed(self) -> bool:
+        return self.status == "READY"
+
+    @property
+    def pillar(self) -> str:
+        return f"Pillar {self.number} ({self.label})"
 
 
 @dataclass(frozen=True, slots=True)
 class WorkflowCheckBundle:
-    """Layer-1 zero-token contract verification summary, coupled control IR, and rendered cross-sections."""
+    """Complete zero-token static & cross-section bundle produced by Layer 1."""
 
-    workflow_name: str
     workflow_spec: str
+    workflow_name: str
+    package_dir: Path | None
+    inherited_package_dirs: tuple[Path, ...]
+    runtime_dep_files: tuple[Path, ...]
+    companion_workflows: tuple[str, ...]
+    companion_package_dirs: Mapping[str, Path]
     templates_checked: int
     branches_checked: int
-    mcp_tools_checked: int
-    violations: tuple[str, ...]
-    advisories: tuple[str, ...]
     mcp_schemas: Mapping[str, Mapping[str, Mapping[str, Any]]]
-    cross_sections: Mapping[str, str]
-    package_dir: Path | None = None
-    companion_workflows: tuple[str, ...] = ()
-    state_graphs: tuple[StateGraphSummary, ...] = ()
-    context_documents: tuple[ContextDocument, ...] = ()
+    state_graphs: tuple[StateGraphSummary, ...]
+    call_site_bindings: tuple[PromptCallSiteBinding, ...]
+    window_byte_profiles: tuple[ContinuousWindowByteProfile, ...]
+    latch_findings: tuple[LatchClosureFinding, ...]
+    capacity_profiles: tuple[CapacityBoundaryProfile, ...]
+    async_blocking_chains: tuple[AsyncBlockingChain, ...]
+    lifecycle_entrypoints: tuple[LifecycleEntrypoint, ...]
+    cross_sections: tuple[PromptCrossSection, ...]
+    violations: tuple[str, ...]
+    advisories: tuple[str, ...] = ()
     coupled_inner_bundle: WorkflowCheckBundle | None = None
+    reference_snapshot: ReferenceRealitySnapshot | None = None
+    task_text: str | None = None
+    task_path: Path | None = None
+    context_documents: tuple[ContextDocument, ...] = ()
     role_lifecycles: tuple[RoleLifecycleSummary, ...] = ()
     wakeup_subscriptions: tuple[WakeupSubscriptionFact, ...] = ()
-    wakeup_overlaps: tuple[str, ...] = ()
-    artifact_dataflows: tuple[ArtifactDataflowEdge, ...] = ()
+    navigation_index_markdown: str = ""
+    prompt_growth_markdown: str = ""
+
+    @property
+    def mcp_tools_checked(self) -> int:
+        """Total registered FastMCP tools verified across roles of this workflow."""
+        return sum(len(tools) for tools in self.mcp_schemas.values())
 
     def format_static_report(self) -> str:
-        """Render a plain-text report of Layer-1 static contract verification."""
+        """Format the Layer-1 zero-token static check summary for CLI output."""
         return format_static_check_report(self)
 
 
-@dataclass(frozen=True, slots=True)
-class TrajectoryVerdict:
-    """Parsed verdict row from Layer-2's four-trajectory pre-mortem matrix."""
-
-    trajectory: str
-    verdict: TrajectoryVerdictStatus
-    failure_mode: str = ""
-
-
-def clean_markdown_cell(raw_cell: str) -> str:
-    """Strip Markdown bold, inline code ticks, and extra spacing from a table cell."""
+def _clean_md_cell(raw_cell: str) -> str:
     return raw_cell.strip().strip("*`_").strip()
 
 
-def parse_trajectory_verdicts(output: str) -> tuple[TrajectoryVerdict, ...]:
-    """Read the `| Trajectory | Verdict | Failure Mode |` matrix rows from the Layer-2 report.
+def _to_gate_status(raw: str) -> PillarGateStatus:
+    up = raw.upper()
+    if up == "READY":
+        return "READY"
+    if up == "RISK":
+        return "RISK"
+    return "BLOCKED"
 
-    The check prompt asks for this exact Markdown table, so parsing stays a plain syntax contract:
-    a row counts when its first cell names a trajectory (`Trajectory 3`, `轨迹 3`) and one later cell
-    is exactly `PASS`, `AT-RISK`, or `BROKEN` once Markdown emphasis and code ticks are stripped.
-    Prose that merely mentions `BROKEN` elsewhere never counts.
-    """
-    verdicts: list[TrajectoryVerdict] = []
-    for raw_line in output.splitlines():
+
+def parse_pillar_verdicts(markdown_text: str) -> tuple[PillarVerdict, ...]:
+    """Extract `Pillar 1..3: READY | RISK | BLOCKED` from Markdown gate tables or bullet matrices."""
+    if not markdown_text:
+        return ()
+    by_number: dict[int, PillarVerdict] = {}
+
+    def _record(num: int, label: str, status: PillarGateStatus, summary: str) -> None:
+        cand = PillarVerdict(number=num, label=label, status=status, summary=summary)
+        prev = by_number.get(num)
+        if prev is None or _STATUS_SEVERITY[status] > _STATUS_SEVERITY[prev.status]:
+            by_number[num] = cand
+
+    for raw_line in markdown_text.splitlines():
         line = raw_line.strip()
         if not line.startswith("|"):
             continue
-        cells = [clean_markdown_cell(cell) for cell in line.strip("|").split("|")]
-        label_match = TRAJECTORY_ROW_LABEL_RE.search(cells[0]) if len(cells) >= 2 else None
-        if label_match is None:
+        cells = [_clean_md_cell(c) for c in line.strip("|").split("|")]
+        if len(cells) < 2:
             continue
-        for index, cell in enumerate(cells[1:], start=1):
-            status_match = TRAJECTORY_VERDICT_CELL_RE.fullmatch(cell.upper())
-            if status_match is None:
-                continue
-            status: TrajectoryVerdictStatus = "PASS"
-            if status_match.group(1) == "BROKEN":
-                status = "BROKEN"
-            elif status_match.group(1) == "AT-RISK":
-                status = "AT-RISK"
-            failure_mode = cells[index + 1] if index + 1 < len(cells) else ""
-            verdicts.append(
-                TrajectoryVerdict(
-                    trajectory=label_match.group(0),
-                    verdict=status,
-                    failure_mode=failure_mode,
-                )
-            )
-            break
-    return tuple(verdicts)
+        m_lbl = _PILLAR_TABLE_LABEL_RE.search(cells[0])
+        if m_lbl is None:
+            continue
+        num = int(m_lbl.group(1)) if m_lbl.group(1) else _ZH_NUM_MAP[m_lbl.group(2)]
+        paren = re.search(r"\(([^)]{1,80})\)", cells[0])
+        label = paren.group(1).strip() if paren else _DEFAULT_PILLAR_NAMES[num]
+        for idx, cell in enumerate(cells[1:], start=1):
+            m_st = _PILLAR_CELL_STATUS_RE.match(cell)
+            if m_st is not None:
+                reason = cells[idx + 1] if idx + 1 < len(cells) else ""
+                _record(num, label, _to_gate_status(m_st.group(1)), reason)
+                break
+
+    for match in _PILLAR_LINE_RE.finditer(markdown_text):
+        num = int(match.group(1))
+        label = (match.group(2) or "").strip() or _DEFAULT_PILLAR_NAMES[num]
+        _record(num, label, _to_gate_status(match.group(3)), (match.group(4) or "").strip())
+
+    return tuple(by_number[idx] for idx in sorted(by_number))
 
 
 @dataclass(frozen=True, slots=True)
 class WorkflowCognitiveCheckResult:
-    """Single-turn read-only cognitive walkthrough, STPA, and pre-mortem output with cost metrics."""
+    """Result of the Layer-2 read-only source-mounted three-pillar walkthrough."""
 
     harness: str
     model: str | None
     output: str
-    input_tokens: int
-    output_tokens: int
+    input_tokens: int = 0
+    output_tokens: int = 0
     uncached_input_tokens: int = 0
     cache_read_tokens: int = 0
     cache_write_tokens: int = 0
     cost_usd: float = 0.0
     is_priced: bool = True
     elapsed_seconds: float = 0.0
-    completed_rounds: int = 0
+    pillar_verdicts: tuple[PillarVerdict, ...] = ()
+    citation_errors: tuple[str, ...] = ()
+    completed_rounds: int = 1
     budget_stopped: bool = False
     budget_usd: float | None = None
     report_path: Path | None = None
 
     @property
-    def trajectory_verdicts(self) -> tuple[TrajectoryVerdict, ...]:
-        """Return the parsed four-trajectory verdict rows from `self.output`."""
-        if self.budget_stopped:
-            return ()
-        return parse_trajectory_verdicts(self.output)
+    def has_complete_verdict_matrix(self) -> bool:
+        return {item.number for item in self.pillar_verdicts} == {1, 2, 3}
 
     @property
-    def broken_trajectories(self) -> tuple[TrajectoryVerdict, ...]:
-        """Return every trajectory marked `BROKEN`."""
-        return tuple(item for item in self.trajectory_verdicts if item.verdict == "BROKEN")
+    def blocked_pillars(self) -> tuple[PillarVerdict, ...]:
+        return tuple(item for item in self.pillar_verdicts if item.status == "BLOCKED")
 
     @property
-    def at_risk_trajectories(self) -> tuple[TrajectoryVerdict, ...]:
-        """Return every trajectory marked `AT-RISK`."""
-        return tuple(item for item in self.trajectory_verdicts if item.verdict == "AT-RISK")
+    def risk_pillars(self) -> tuple[PillarVerdict, ...]:
+        return tuple(item for item in self.pillar_verdicts if item.status == "RISK")
+
+    @property
+    def overall_status(self) -> PillarGateStatus:
+        """Compute aggregate `READY / RISK / BLOCKED` gate status."""
+        if (
+            self.budget_stopped
+            or self.citation_errors
+            or not self.has_complete_verdict_matrix
+            or self.blocked_pillars
+        ):
+            return "BLOCKED"
+        return "RISK" if self.risk_pillars else "READY"
+
+    @property
+    def has_blockers(self) -> bool:
+        return self.overall_status == "BLOCKED"
 
     @property
     def fails_gate(self) -> bool:
-        """Return `True` when the pre-mortem blocks the workflow from running unattended.
+        """Return `True` unless all three pillars passed cleanly with `READY`."""
+        return self.overall_status != "READY"
 
-        Any `BROKEN` row, a reached `--budget` stop, or a report without a readable verdict
-        matrix blocks, because exit code `0` must never stand for a verdict nobody could read.
-        """
-        if self.budget_stopped:
-            return True
-        verdicts = self.trajectory_verdicts
-        return not verdicts or any(item.verdict == "BROKEN" for item in verdicts)
+    def exit_code(self, *, allow_risk: bool = False) -> int:
+        """Map `READY -> 0`, `RISK -> 3` (`0` with `--allow-risk`), `BLOCKED -> 1`."""
+        status = self.overall_status
+        if status == "READY":
+            return 0
+        if status == "RISK":
+            return 0 if allow_risk else 3
+        return 1
 
     def format_budget_pair(self) -> tuple[str, str]:
-        """Return `(spent_label, cap_label)` without rounding `spent_label` down onto `cap_label`."""
-        budget_val = self.budget_usd or 0.0
-        cap_label = format_check_usd_cap(budget_val)
-        spent_label = format_usd(self.cost_usd, partial=not self.is_priced)
-        if self.cost_usd > budget_val and spent_label == cap_label:
-            spent_label = f"${self.cost_usd:,.4f}"
-        return spent_label, cap_label
-
-    def format_verdict_line(self) -> str:
-        """Format the one-line Layer-2 gate verdict shown above and below the report body."""
-        if self.budget_stopped:
-            spent_label, cap_label = self.format_budget_pair()
-            round_word = "round" if self.completed_rounds == 1 else "rounds"
-            return (
-                f"Workflow cognitive pre-mortem STOPPED by budget after {self.completed_rounds} "
-                f"completed {round_word} (estimated spend {spent_label} exceeded {cap_label} budget; "
-                "no verdict produced)"
-            )
-        verdicts = self.trajectory_verdicts
-        if not verdicts:
-            return (
-                "Workflow cognitive pre-mortem FAILED (no readable trajectory verdict matrix; "
-                "open the full report)"
-            )
-        broken = self.broken_trajectories
-        if broken:
-            labels = ", ".join(item.trajectory for item in broken)
-            return f"Workflow cognitive pre-mortem FAILED (BROKEN trajectories detected: {labels})"
-        at_risk = self.at_risk_trajectories
-        if at_risk:
-            labels = ", ".join(item.trajectory for item in at_risk)
-            return f"Workflow cognitive pre-mortem PASSED with AT-RISK trajectories: {labels}"
-        return "Workflow cognitive pre-mortem PASSED (every trajectory PASS)"
+        spent = f"${self.cost_usd:.4f}" if self.is_priced else f"~${self.cost_usd:.4f}"
+        cap = (
+            format_check_usd_cap(self.budget_usd)
+            if self.budget_usd is not None
+            else "configured cap"
+        )
+        return spent, cap
 
     def format_usage_summary(self) -> str:
-        """Format model, harness, completed rounds, input/output tokens, elapsed wall time, and estimated USD cost."""
-        model_label = self.model if self.model else "default"
-        cost_label = format_usd(self.cost_usd, partial=not self.is_priced)
-        rounds_prefix = ""
-        if self.completed_rounds > 0:
-            round_word = "round" if self.completed_rounds == 1 else "rounds"
-            rounds_prefix = f"{self.completed_rounds} {round_word} | "
-        cache_suffix = ""
-        if self.cache_read_tokens > 0:
-            cache_suffix = f" ({format_token_count(self.cache_read_tokens)} cached)"
-        time_suffix = ""
-        if self.elapsed_seconds > 0:
-            time_suffix = f" | {self.elapsed_seconds:.1f}s"
-        return (
-            f"{self.harness} ({model_label}) | "
-            f"{rounds_prefix}"
-            f"{format_token_count(self.input_tokens)} in{cache_suffix}, "
-            f"{format_token_count(self.output_tokens)} out | "
-            f"est. {cost_label}{time_suffix}"
+        model_label = self.model or "default"
+        cost_prefix = "$" if self.is_priced else "~$"
+        cost_str = (
+            f"{self.cost_usd:.2f}"
+            if round(self.cost_usd, 2) == round(self.cost_usd, 4)
+            else f"{self.cost_usd:.4f}".rstrip("0").rstrip(".")
         )
+        cost_part = f"  {cost_prefix}{cost_str}" if self.cost_usd > 0 else ""
+        budget_part = "  [budget cap reached]" if self.budget_stopped else ""
+        return (
+            f"{self.harness} ({model_label})  {self.elapsed_seconds:.1f}s  "
+            f"in={self.input_tokens:,} out={self.output_tokens:,}{cost_part}{budget_part}"
+        )
+
+    def format_verdict_line(self) -> str:
+        if self.budget_stopped:
+            spent, cap = self.format_budget_pair()
+            return (
+                f"Workflow pre-flight check BLOCKED (budget cap): spent {spent} > {cap} "
+                "before the three-pillar verdict matrix could be completed."
+            )
+        if self.citation_errors:
+            return (
+                f"Workflow pre-flight check BLOCKED ({len(self.citation_errors)} unverified source "
+                f"citation(s)): {self.citation_errors[0]}"
+            )
+        if not self.has_complete_verdict_matrix:
+            return "Workflow pre-flight check INCOMPLETE (BLOCKED): output omitted `Pillar 1..3: READY|RISK|BLOCKED`."
+        if self.blocked_pillars:
+            names = ", ".join(f"Pillar {item.number}" for item in self.blocked_pillars)
+            return f"Workflow pre-flight check BLOCKED (blocked pillars: {names})"
+        if self.risk_pillars:
+            names = ", ".join(f"Pillar {item.number}" for item in self.risk_pillars)
+            return (
+                f"Workflow pre-flight check RISK (risk pillars: {names}; "
+                "exit code 3, pass `--allow-risk` to proceed)"
+            )
+        return "Workflow pre-flight check READY (all 3 pillars READY)"
 
 
 def format_check_seconds(seconds: float) -> str:
-    """Format a positive check timeout in seconds without trailing zeros or scientific notation."""
-    if float(seconds).is_integer():
-        return str(int(seconds))
-    return f"{seconds:.3f}".rstrip("0").rstrip(".") or f"{seconds:g}"
+    return f"{seconds:g}" if math.isfinite(seconds) else str(seconds)
 
 
-def format_check_usd_cap(amount: float) -> str:
-    """Format a positive USD budget cap preserving sub-cent precision when specified."""
-    if round(amount, 2) == amount:
-        return f"${amount:,.2f}"
-    return f"${amount:,.6f}".rstrip("0").rstrip(".")
+def format_check_usd_cap(amount_usd: float) -> str:
+    if not math.isfinite(amount_usd):
+        return f"${amount_usd}"
+    formatted = f"{amount_usd:.4f}".rstrip("0").rstrip(".")
+    if "." not in formatted:
+        formatted = f"{formatted}.00"
+    elif len(formatted.split(".", 1)[1]) == 1:
+        formatted = f"{formatted}0"
+    return f"${formatted}"
 
 
 def persist_workflow_check_report(
-    bundle: WorkflowCheckBundle,
-    cognitive: WorkflowCognitiveCheckResult,
     *,
+    bundle: WorkflowCheckBundle,
+    result: WorkflowCognitiveCheckResult,
     report_dir: Path | None = None,
 ) -> Path | None:
-    """Persist the complete Layer-1 + Layer-2 `forersi check` report outside `--output-dir` and `--reference`.
-
-    Stores reports under `user_state_dir() / "check-reports"` by default so read-only checks
-    never mutate user session directories or reference trees.
-    """
+    """Persist the check report under `user_state_dir() / 'check-reports'` (zero touch on `--output-dir`)."""
     target_dir = report_dir or (user_state_dir() / "check-reports")
-    slug = REPORT_SLUG_SANITIZE_RE.sub("-", bundle.workflow_name).strip("-") or "workflow"
+    slug = _REPORT_SLUG_SANITIZE_RE.sub("-", bundle.workflow_name).strip("-") or "workflow"
     stamp = datetime.now(UTC).strftime("%Y%m%d-%H%M%S")
-    report_file = target_dir / f"{stamp}-{slug}.md"
-    if report_file.exists():
-        report_file = target_dir / f"{stamp}-{slug}-{datetime.now(UTC).microsecond:06d}.md"
+    report_path = target_dir / f"{stamp}-{slug}.md"
+    if report_path.exists():
+        report_path = target_dir / f"{stamp}-{slug}-{datetime.now(UTC).microsecond:06d}.md"
     static_text = format_static_check_report(bundle)
-    walkthrough_text = format_walkthrough_terminal_report(cognitive)
-    full_body = f"# ForeRSI Check Report: {bundle.workflow_name}\n\n```text\n{static_text}\n```\n{walkthrough_text}\n"
+    walkthrough_text = format_walkthrough_terminal_report(result)
+    full_body = (
+        f"# ForeRSI Check Report: {bundle.workflow_name} (`{bundle.workflow_spec}`)\n\n"
+        f"```text\n{static_text}\n```\n{walkthrough_text}\n"
+    )
     with suppress(OSError):
-        write_private_text(report_file, full_body)
-        return report_file
+        write_private_text(report_path, full_body)
+        return report_path
     return None
 
 
 def format_static_check_report(bundle: WorkflowCheckBundle) -> str:
-    """Format a plain-text Layer-1 contract verification summary for terminal stdout/stderr."""
-    status_word = "FAILED" if bundle.violations else "PASSED"
+    """Format the Layer-1 zero-token static check summary for CLI output."""
+    status = "FAILED" if bundle.violations else "PASSED"
+    total_tools = bundle.mcp_tools_checked
+    sidecars = ", ".join(bundle.companion_workflows) if bundle.companion_workflows else "none"
     lines = [
-        f"Workflow static contract check {status_word}: "
-        f"{bundle.workflow_name} ({bundle.workflow_spec})"
+        f"Workflow static contract check {status}: {bundle.workflow_name} ({bundle.workflow_spec})",
+        f"Package: {bundle.package_dir or '(dynamic)'} | Companion sidecars: {sidecars}",
+        (
+            f"Templates verified: {bundle.templates_checked} "
+            f"({bundle.branches_checked} conditional branches) | "
+            f"MCP tools verified: {total_tools} | "
+            f"Cross-sections rendered: {len(bundle.cross_sections)}"
+        ),
+        (
+            f"Static compiler probes: {len(bundle.call_site_bindings)} call-site bindings | "
+            f"{len(bundle.latch_findings)} state latches | "
+            f"{len(bundle.capacity_profiles)} capacity functions | "
+            f"{len(bundle.role_lifecycles)} role loops "
+            f"({len(bundle.wakeup_subscriptions)} wakeup triggers)"
+        ),
     ]
-    if bundle.package_dir is not None:
-        companion_note = ""
-        if bundle.companion_workflows:
-            companion_note = f" | Companion sidecars: {', '.join(bundle.companion_workflows)}"
-        lines.append(f"Package: {bundle.package_dir}{companion_note}")
-    inner = bundle.coupled_inner_bundle
-    if inner is not None:
-        inner_companions = ""
-        if inner.companion_workflows:
-            inner_companions = f" | Inner sidecars: {', '.join(inner.companion_workflows)}"
+    if bundle.coupled_inner_bundle is not None:
+        inner = bundle.coupled_inner_bundle
         lines.append(
-            f"Coupled inner workflow: {inner.workflow_name} ({inner.workflow_spec})"
-            f"{inner_companions} | Inner templates: {inner.templates_checked} | "
-            f"Inner MCP tools: {inner.mcp_tools_checked} | "
-            f"Inner cross-sections: {len(inner.cross_sections)}"
+            f"Coupled inner workflow: {inner.workflow_name} "
+            f"({inner.templates_checked} templates, {inner.mcp_tools_checked} MCP tools, "
+            f"{len(inner.cross_sections)} cross-sections)"
         )
-    lines.append(
-        f"Templates verified: {bundle.templates_checked} "
-        f"({bundle.branches_checked} conditional branches) | "
-        f"MCP tools verified: {bundle.mcp_tools_checked} | "
-        f"Cross-sections rendered: {len(bundle.cross_sections)}"
-    )
-    if bundle.role_lifecycles or bundle.wakeup_subscriptions or bundle.artifact_dataflows:
-        overlap_note = (
-            f" ({len(bundle.wakeup_overlaps)} cross-controller overlaps)"
-            if bundle.wakeup_overlaps
-            else ""
-        )
+    if bundle.reference_snapshot is not None:
+        snap = bundle.reference_snapshot
         lines.append(
-            f"Control & dataflow IR: {len(bundle.role_lifecycles)} role lifecycles | "
-            f"{len(bundle.wakeup_subscriptions)} wakeup triggers{overlap_note} | "
-            f"{len(bundle.artifact_dataflows)} Def-Use channels"
+            f"Reference snapshots (zero-touch sandbox copy): {snap.reference_dir.name} "
+            f"({snap.total_nodes} nodes, {snap.mature_nodes} mature, "
+            f"{len(snap.shared_files)} shared, {snap.knowledge_entries_count} KB)"
         )
-    for heading, entries in (
-        ("Violations", bundle.violations),
-        ("Advisories", bundle.advisories),
-    ):
-        if not entries:
-            continue
-        lines.append(f"{heading} ({len(entries)}):")
-        for index, entry in enumerate(entries, start=1):
-            lines.append(f"  {index}. {entry}")
+    if bundle.advisories:
+        lines.append(f"Static advisories ({len(bundle.advisories)}):")
+        for idx, adv in enumerate(bundle.advisories, start=1):
+            lines.append(f"  {idx}. {adv}")
+    if bundle.violations:
+        lines.append("Violations:")
+        for idx, item in enumerate(bundle.violations, start=1):
+            lines.append(f"  {idx}. {item}")
     return "\n".join(lines)
 
 
-def format_walkthrough_terminal_report(result: WorkflowCognitiveCheckResult) -> str:
-    """Format the Layer-2 verdict line, usage, saved report path, Markdown body, and closing verdict.
-
-    The verdict line is printed both before and after the long body so whoever reads only the
-    top or only the tail of the terminal output still sees whether the gate failed.
-    """
+def format_walkthrough_terminal_report(
+    result: WorkflowCognitiveCheckResult,
+) -> str:
+    """Format the Layer-2 walkthrough report with top-and-bottom verdict lines for `--detach`."""
     verdict_line = result.format_verdict_line()
-    lines = [
+    parts = [
         "",
         verdict_line,
-        f"Cognitive walkthrough, STPA & four-trajectory pre-mortem ({result.format_usage_summary()}):",
+        f"Source-mounted three-pillar walkthrough [{result.format_usage_summary()}]:",
     ]
     if result.report_path is not None:
-        lines.append(f"Full check report saved: {result.report_path}")
-    lines.append(result.output)
-    lines.append("")
+        parts.append(f"Full report: {result.report_path}")
+    parts.extend(("", result.output, ""))
     closing = f"forersi check result: {verdict_line}"
     if result.report_path is not None:
         closing += f" | Full report: {result.report_path}"
-    lines.append(closing)
-    return "\n".join(lines)
+    parts.append(closing)
+    return "\n".join(parts)

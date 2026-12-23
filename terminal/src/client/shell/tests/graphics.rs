@@ -235,20 +235,6 @@ fn every_dialog_and_menu_occludes_its_panel_not_the_whole_screen() {
     let palette = ClientShellConfig::from_config(&Config::default()).palette;
     let overlays = vec![
         ClientShellOverlay::Onboarding,
-        ClientShellOverlay::ProductAnnouncement(crate::app::state::ProductAnnouncementState {
-            version: "1".into(),
-            id: "test".into(),
-            title: "news".into(),
-            body: "body".into(),
-            scroll: 0,
-            preview: false,
-        }),
-        ClientShellOverlay::ReleaseNotes(crate::app::state::ReleaseNotesState {
-            version: "1".into(),
-            body: "body".into(),
-            scroll: 0,
-            preview: false,
-        }),
         ClientShellOverlay::Rename(ClientRenameOverlay {
             title: "rename",
             input: "name".into(),
@@ -274,30 +260,6 @@ fn every_dialog_and_menu_occludes_its_panel_not_the_whole_screen() {
             selected: None,
             scroll: 0,
             filter: None,
-        }),
-        ClientShellOverlay::WorktreeCreate(ClientWorktreeCreateOverlay {
-            source_workspace_id: "ws_1".into(),
-            repo_name: "repo".into(),
-            branch: "branch".into(),
-            checkout_path: "path".into(),
-            error: None,
-            creating: false,
-        }),
-        ClientShellOverlay::WorktreeOpen(ClientWorktreeOpenOverlay {
-            source_workspace_id: "ws_1".into(),
-            entries: Vec::new(),
-            selected: 0,
-            query: TextEditor::default(),
-            search_focused: false,
-            error: None,
-            opening: false,
-        }),
-        ClientShellOverlay::WorktreeRemove(ClientWorktreeRemoveOverlay {
-            workspace_id: "ws_1".into(),
-            path: "path".into(),
-            error: None,
-            removing: false,
-            force_confirmation: false,
         }),
         ClientShellOverlay::ContextMenu(ClientContextMenuOverlay {
             close_protected: false,
@@ -438,9 +400,9 @@ fn selection_copy_cursor_and_search_hide_only_the_highlighted_images() {
         .as_mut()
         .unwrap()
         .search_matches
-        .push(crate::api::schema::PaneTextRange {
-            start: crate::api::schema::PaneTextPoint { row: 0, col: 2 },
-            end: crate::api::schema::PaneTextPoint { row: 0, col: 2 },
+        .push(crate::api::types::PaneTextRange {
+            start: crate::api::types::PaneTextPoint { row: 0, col: 2 },
+            end: crate::api::types::PaneTextPoint { row: 0, col: 2 },
         });
     let frame = state.compose(106, 20).unwrap();
     for point in &points[..3] {

@@ -152,50 +152,6 @@ fn server_restores_while_git_metadata_is_blocked() {
         assert_eq!(restored["label"], "restored");
         assert_eq!(restored["active_tab_id"], "w1:t2");
         assert_eq!(restored["pane_count"], 1);
-        if saved_membership {
-            for (method, params) in [
-                (
-                    "worktree.create",
-                    serde_json::json!({"workspace_id": "w1", "branch": "blocked"}),
-                ),
-                (
-                    "worktree.open",
-                    serde_json::json!({"workspace_id": "w1", "branch": "main"}),
-                ),
-                ("worktree.list", serde_json::json!({"workspace_id": "w1"})),
-                (
-                    "worktree.remove",
-                    serde_json::json!({"workspace_id": "w1", "force": true}),
-                ),
-            ] {
-                let response = restore_request_with_params(&socket_path, method, params);
-                assert_eq!(
-                    response["error"]["code"], "worktree_operation_in_progress",
-                    "{method}: {response}"
-                );
-            }
-        }
-        if saved_membership {
-            // A blocked saved membership must not keep unrelated saved
-            // memberships pending or prevent their worktree operations.
-            let deadline = std::time::Instant::now() + Duration::from_secs(5);
-            loop {
-                let response = restore_request_with_params(
-                    &socket_path,
-                    "worktree.list",
-                    serde_json::json!({"workspace_id": "w2"}),
-                );
-                if response.get("error").is_none() {
-                    break;
-                }
-                assert_eq!(response["error"]["code"], "worktree_operation_in_progress");
-                assert!(
-                    std::time::Instant::now() < deadline,
-                    "healthy workspace validation waited for another checkout's blocked metadata"
-                );
-                std::thread::sleep(Duration::from_millis(25));
-            }
-        }
         restore_request(&socket_path, "session.snapshot");
         restore_request(&socket_path, "agent.list");
         restore_request(&socket_path, "server.stop");

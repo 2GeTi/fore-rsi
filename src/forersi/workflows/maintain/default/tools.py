@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import re
 from collections.abc import Sequence
 from pathlib import Path
@@ -34,6 +35,7 @@ from forersi.workflow_runtimes.task_pool_workflow import (
     TaskSubmissionInput,
     decision_ledger_file_path,
     operator_intent_file_path,
+    resolve_coordinator_task_submission,
     resume_pool_workflow,
     stop_pool_workflow,
 )
@@ -41,6 +43,7 @@ from forersi.workflow_runtimes.turn1_briefing import should_rotate_conversation
 from forersi.workflow_runtimes.types import RequiredText
 from forersi.workflow_runtimes.watchdog_reports import WatchdogReports
 from forersi.workflow_runtimes.workgroup import Workgroup
+from forersi.workflow_runtimes.workspace_provisioning import compute_workspace_fingerprint
 from forersi.workflows.principles import resolve_principle_paths
 from forersi.workflows.rsi.change_ledger import run_git_query
 
@@ -126,11 +129,9 @@ class CausalAndAssetAudit(BaseModel):
     maintenance_liability_risk: RequiredText
     rationale: RequiredText = Field(
         description=(
-            "Explicitly state: (1) complete original user requirements, deeper motivation, and unmet acceptance "
-            "targets from `shared/operator_intent.md`; (2) confirmed findings from disk/history alongside "
-            "remaining unresolved gaps or symmetric surfaces; and (3) governing principles re-read and applied, "
-            "firsthand full source modules/callers/consumers and raw logs/artifacts inspected directly, and why "
-            "the design blocks the causal failure mode without maintenance liability."
+            "Concise causal explanation of unmet user targets from `shared/operator_intent.md`, "
+            "verified full-module/history facts versus open gaps, official idioms and principles "
+            "applied, and why this design solves the root cause cleanly."
         )
     )
 
@@ -198,11 +199,8 @@ class SliceExecutionReport(BaseModel):
     zero_code_disproof_log_evidence: str | None = None
     summary_of_evidence: RequiredText = Field(
         description=(
-            "Explicitly state in full: (1) complete original user intent and unmet acceptance targets from "
-            "`shared/operator_intent.md`; (2) verified slice findings, solved mechanisms, and still-unresolved "
-            "defects or pending slices; and (3) the specific principles and code/doc standards re-read in full "
-            "alongside complete post-edit source modules/callers/consumers, full rendered prompts/doc chapters, "
-            "and `<3s` real-data probe outputs/logs inspected directly (never from `git diff` hunks alone)."
+            "Concise summary of unmet user targets, verified slice outcomes and `<3s` real-data "
+            "probe results across full modules/callers/rendered prompts/docs, and any open items."
         )
     )
 
@@ -217,10 +215,8 @@ class MaintenanceTurnDecision(BaseModel):
     report_path: str | None = None
     analysis_summary: RequiredText = Field(
         description=(
-            "Explicitly state: (1) complete original user intent and acceptance criteria from `shared/operator_intent.md`; "
-            "(2) verified outcomes alongside any remaining follow-up notes; and (3) the governing principles re-read "
-            "and applied, complete post-edit source modules plus upstream callers/downstream consumers, full rendered "
-            "prompts/doc chapters, and real verification/probe outputs inspected directly beyond `git diff`."
+            "Concise settlement summary covering unmet user criteria, verified full-module and "
+            "bilingual-doc checks, applied principles, and any remaining follow-ups."
         )
     )
     experiment_summary: str | None = None
@@ -312,7 +308,18 @@ class CoordinatorAgent(BaseCoordinatorAgent):
         allow_remote_pr_actions: bool = False,
         workflow: ForersiMaintainWorkflow,
     ) -> dict[str, object]:
-        """Publish a repository maintenance or PR review task (`Maintainer` + `Checker` + optional `Watchdog`)."""
+        """Publish or revise a repository maintenance or PR review task (`Maintainer` + `Checker` + `Watchdog`)."""
+        prior_revision = workflow.task.current_task
+        if prior_revision is not None:
+            resolved = resolve_coordinator_task_submission(
+                task_submission,
+                submission_file,
+                session_directory=workflow.session_directory,
+            )
+            workflow.sync_watchdog_override_on_revision(
+                prior_revision.task_submission.agent_team.roles,
+                resolved.agent_team.roles,
+            )
         workflow.checkpoint.allow_remote_pr_actions = bool(allow_remote_pr_actions)
         workflow.save_checkpoint()
         result = await submit_lead_checker_task(
@@ -320,7 +327,7 @@ class CoordinatorAgent(BaseCoordinatorAgent):
             submission_file,
             workflow=workflow,
             role_guidance=(
-                "(allocate `Maintainer` and `Checker`, plus optional `Watchdog` on `major_structural` "
+                "(allocate `Maintainer` and `Checker`, plus `Watchdog` on `major_structural` "
                 "runs; omit `Watchdog` on `small_local` and `review_pr`)."
             ),
         )
@@ -410,7 +417,7 @@ class MaintainerAgent(BaseAgent):
         super().__init__(agent_name, workgroup, agent_config, workflow=workflow, tools=tools)
         self.system_prompt = merge_prompts(
             [
-                workflow.render_role_prompt("common/system.j2"),
+                workflow.render_role_prompt("common/system.j2", {"role_name": self.role_name}),
                 workflow.render_role_prompt("maintainer/system.j2", {"role_name": self.role_name}),
             ]
         )
@@ -425,6 +432,8 @@ class CheckerAgent(BaseAgent):
     """Independent cross-family reviewer executing zero-poisoning 2-pass blind reviews."""
 
     role_name = "Checker"
+    mounts_session_skills = False
+    activity_kind = "reviewing"
     step_models = (BlindTechnicalReview, MaintenanceCheckDecision)
 
     def __init__(
@@ -440,7 +449,7 @@ class CheckerAgent(BaseAgent):
         super().__init__(agent_name, workgroup, agent_config, workflow=workflow)
         self.system_prompt = merge_prompts(
             [
-                workflow.render_role_prompt("common/system.j2"),
+                workflow.render_role_prompt("common/system.j2", {"role_name": self.role_name}),
                 workflow.render_role_prompt("checker/system.j2", {"role_name": self.role_name}),
             ]
         )
@@ -481,10 +490,18 @@ async def create_maintenance_candidate(
         if repository_path and repository_path.strip()
         else (workflow.checkpoint.repository_root or str(Path.cwd()))
     )
-    repository_root = resolve_git_repository_root(Path(raw_repo))
+    repository_root = await asyncio.to_thread(resolve_git_repository_root, Path(raw_repo))
     workflow.checkpoint.repository_root = str(repository_root)
 
     if workflow.exploration_pool.is_empty():
+        repo_head = (
+            await asyncio.to_thread(run_git_query, repository_root, ["rev-parse", "HEAD"])
+        ).strip()
+        baseline_fp = (
+            f"git:{repo_head}"
+            if repo_head
+            else await asyncio.to_thread(compute_workspace_fingerprint, repository_root)
+        )
         workflow.exploration_pool.add(
             ExplorationItem(
                 exploration_id=BASELINE_ID,
@@ -493,6 +510,7 @@ async def create_maintenance_candidate(
                 status="mature",
                 parent_exploration_ids=[],
                 code_workspace_path=str(repository_root),
+                verified_workspace_fingerprint=baseline_fp,
                 experiment_result="succeeded",
                 experiment_summary=f"Repository root `{repository_root.name}`.",
                 analysis_summary="Registered ForeRSI repository baseline `#0`.",
@@ -540,7 +558,8 @@ async def create_maintenance_candidate(
         )
         else repository_root
     )
-    provision_candidate_git_worktree(
+    await asyncio.to_thread(
+        provision_candidate_git_worktree,
         repository_root=repository_root,
         worktree_dir=worktree_dir,
         git_revision=clean_rev,
@@ -551,7 +570,7 @@ async def create_maintenance_candidate(
     cand_item = ExplorationItem(
         exploration_id=next_id,
         name=submission.name,
-        description=submission.description,
+        description=description.strip(),
         status="exploring",
         parent_exploration_ids=parent_ids,
         provisioned_from_parent_id=chosen_primary,
@@ -565,7 +584,7 @@ async def create_maintenance_candidate(
         task_revision_number=revision.revision_number,
         record_entry=f"# Candidate #{next_id}: {submission.name}\n\n{submission.description}\n",
     )
-    head_sha = run_git_query(worktree_dir, ["rev-parse", "HEAD"]).strip()
+    head_sha = (await asyncio.to_thread(run_git_query, worktree_dir, ["rev-parse", "HEAD"])).strip()
     if head_sha:
         workflow.checkpoint.candidate_base_revisions[created_id] = head_sha
     maintainer.active_candidate_id = created_id
@@ -594,10 +613,16 @@ async def create_maintenance_candidate(
 def validate_scope_and_design_plan(
     maintainer: MaintainerAgent,
     plan: ScopeAndDesignPlan,
+    *,
+    is_restored: bool = False,
 ) -> ScopeAndDesignPlan:
     """Verify Stage-1 causal audit, primary archaeology, bidirectional tradeoffs, and frozen slices."""
     workflow = maintainer.workflow
-    repository_root = resolve_git_repository_root(Path(plan.repository_root))
+    raw_repo_path = Path(plan.repository_root).expanduser()
+    if is_restored and (raw_repo_path / ".git").exists():
+        repository_root = raw_repo_path.resolve()
+    else:
+        repository_root = resolve_git_repository_root(raw_repo_path)
     workflow.checkpoint.repository_root = str(repository_root)
     workflow.checkpoint.active_mode = plan.mode
     workflow.checkpoint.active_scope = plan.scope
@@ -659,9 +684,13 @@ def validate_scope_and_design_plan(
         item.exploration_id != BASELINE_ID and item.status == "mature"
         for item in workflow.exploration_pool.list()
     )
-    if not plan.requires_new_worktree_execution and not has_mature_derived:
+    if (
+        not plan.requires_new_worktree_execution
+        and not has_mature_derived
+        and plan.mode not in ("audit", "review_pr")
+    ):
         raise ToolError(
-            "`requires_new_worktree_execution=False` requires a `'mature'` derived candidate."
+            "`requires_new_worktree_execution=False` in `evolve` mode requires a `'mature'` derived candidate."
         )
 
     workflow.checkpoint.external_primary_references = cleaned_ext_refs
@@ -669,8 +698,9 @@ def validate_scope_and_design_plan(
     workflow.checkpoint.planned_slices = [
         slice_item.model_dump(mode="json") for slice_item in plan.planned_slices
     ]
-    workflow.checkpoint.completed_slice_ids = []
-    workflow.save_checkpoint()
+    if not is_restored:
+        workflow.checkpoint.completed_slice_ids = []
+        workflow.save_checkpoint()
     return plan.model_copy(
         update={
             "repository_root": str(repository_root),
@@ -910,19 +940,38 @@ def commit_maintenance_turn(
                         "zero-code disproof."
                     )
     elif decision.action == "finish":
+        active_mode = (
+            maintainer.current_plan.mode
+            if maintainer.current_plan is not None
+            else workflow.checkpoint.active_mode
+        )
         mature_items = [
             item
             for item in workflow.exploration_pool.list()
             if item.exploration_id != BASELINE_ID and item.status == "mature"
         ]
-        if not mature_items:
+        if not mature_items and active_mode not in ("audit", "review_pr"):
             raise ToolError("Promote at least one candidate to `mature` before calling `finish`.")
-        if cid:
-            chosen = require_maintenance_candidate_item(workflow, cid)
-            if chosen.exploration_id == BASELINE_ID or chosen.status != "mature":
+        if (
+            active_mode in ("audit", "review_pr")
+            and not mature_items
+            and not (decision.report_path and decision.report_path.strip())
+            and not workflow.published_maintainer_reports(maintainer)
+        ):
+            raise ToolError(
+                f"In `{active_mode}` mode without a promoted candidate worktree, write your "
+                "findings report on disk and pass `report_path` (for example `review_path`) when "
+                "calling `finish` so blind `Checker` can verify it firsthand."
+            )
+        if mature_items:
+            if cid:
+                chosen = require_maintenance_candidate_item(workflow, cid)
+                if chosen.exploration_id == BASELINE_ID or chosen.status != "mature":
+                    cid = mature_items[-1].exploration_id
+            else:
                 cid = mature_items[-1].exploration_id
         else:
-            cid = mature_items[-1].exploration_id
+            cid = None
 
     clean_stop = validate_stop_condition(
         workflow,
@@ -932,13 +981,14 @@ def commit_maintenance_turn(
     published_report: str | None = None
     if decision.report_path and decision.report_path.strip():
         try:
-            published_report = str(
-                maintainer.reports.publish(
-                    Path(decision.report_path.strip()), maintainer.review_path
-                )
+            published_path = maintainer.reports.publish(
+                Path(decision.report_path.strip()), maintainer.review_path
             )
         except (OSError, ValueError) as error:
             raise ToolError(str(error)) from error
+        published_report = str(published_path)
+        if published_path.name not in workflow.checkpoint.published_report_names:
+            workflow.checkpoint.published_report_names.append(published_path.name)
 
     should_bind_active = bool(
         cid

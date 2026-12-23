@@ -6,14 +6,6 @@ use ratatui::style::Color;
 use crate::detect::AgentState;
 use crate::layout::{PaneId, PaneInfo};
 
-pub(crate) type InstalledPluginRegistry =
-    std::collections::HashMap<String, crate::api::schema::InstalledPluginInfo>;
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct PluginPaneRecord {
-    pub plugin_id: String,
-    pub entrypoint: String,
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PopupPaneState {
     pub pane_id: PaneId,
@@ -708,7 +700,7 @@ pub struct ThemeRuntimeConfig {
 pub enum ToastKind {
     NeedsAttention,
     Finished,
-    UpdateInstalled,
+    Info,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -754,24 +746,6 @@ pub struct CopyFeedback {
     pub message: String,
 }
 
-#[derive(Debug)]
-pub struct ReleaseNotesState {
-    pub version: String,
-    pub body: String,
-    pub scroll: u16,
-    pub preview: bool,
-}
-
-#[derive(Debug)]
-pub struct ProductAnnouncementState {
-    pub version: String,
-    pub id: String,
-    pub title: String,
-    pub body: String,
-    pub scroll: u16,
-    pub preview: bool,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PaneFocusTarget {
     pub workspace_id: String,
@@ -802,17 +776,8 @@ pub struct AppState {
     /// Set when the headless server should ask attached clients to reload
     /// their client-local sound config from disk.
     pub request_client_config_reload: bool,
-    pub worktree_directory: std::path::PathBuf,
-    /// Latest endpoint-owned release notes, cached outside render paths.
-    pub latest_release_notes: Option<crate::release_notes::ReleaseNotes>,
-    pub product_announcement: Option<ProductAnnouncementState>,
     // Geometry of the most recently computed server pane surface.
     pub view: ViewState,
-    // Notifications
-    pub update_available: Option<String>,
-    pub update_install_command: String,
-    pub latest_release_notes_available: bool,
-    pub update_dismissed: bool,
     pub config_diagnostic: Option<String>,
     pub toast: Option<ToastNotification>,
     pub pending_agent_notifications: std::collections::HashMap<PaneId, PendingAgentNotification>,
@@ -825,7 +790,7 @@ pub struct AppState {
     pub(crate) headless_size: (u16, u16),
     pub agent_panel_sort: AgentPanelSort,
     /// Transient session-wide projection override for the built-in Agents view.
-    pub agent_view_override: Option<crate::api::schema::AgentViewSetParams>,
+    pub agent_view_override: Option<crate::api::types::AgentViewSetParams>,
     pub sidebar_agents: crate::config::AgentsSidebarConfig,
     pub sidebar_spaces: crate::config::SpacesSidebarConfig,
     pub next_agent_state_change_seq: u64,
@@ -869,16 +834,8 @@ pub struct AppState {
     pub agent_manifest_summaries: Vec<crate::detect::manifest::AgentManifestSummary>,
     /// Cached remote detection manifest update diagnostics for runtime/API status.
     pub agent_manifest_update_status: crate::detect::manifest_update::ManifestUpdateStatus,
-    /// Installed or linked plugins known to this running Herdr instance.
-    pub(crate) installed_plugins: InstalledPluginRegistry,
-    /// Pane ids opened through the plugin pane API.
-    pub(crate) plugin_panes: std::collections::HashMap<PaneId, PluginPaneRecord>,
     /// Session-modal terminal popup. This is intentionally outside workspace layouts.
     pub(crate) popup_pane: Option<PopupPaneState>,
-    /// Recent plugin action/event command executions.
-    pub(crate) plugin_command_logs: Vec<crate::api::schema::PluginCommandLogInfo>,
-    pub(crate) next_plugin_command_log_id: u64,
-    pub(crate) plugin_commands_in_flight: usize,
     /// Resolved host terminal default colors for theming embedded panes.
     pub host_terminal_theme: TerminalTheme,
     /// Last known foreground host terminal cell size in pixels.
@@ -1046,17 +1003,10 @@ impl AppState {
             mode: Mode::Navigate,
             should_quit: false,
             request_client_config_reload: false,
-            worktree_directory: std::path::PathBuf::from("/tmp/herdr-worktrees"),
-            latest_release_notes: None,
-            product_announcement: None,
             view: ViewState {
                 terminal_area: Rect::default(),
                 pane_infos: Vec::new(),
             },
-            update_available: None,
-            update_install_command: "herdr update".into(),
-            latest_release_notes_available: false,
-            update_dismissed: false,
             config_diagnostic: None,
             toast: None,
             pending_agent_notifications: std::collections::HashMap::new(),
@@ -1110,12 +1060,7 @@ impl AppState {
             agent_manifest_summaries: Vec::new(),
             agent_manifest_update_status:
                 crate::detect::manifest_update::ManifestUpdateStatus::default(),
-            installed_plugins: std::collections::HashMap::new(),
-            plugin_panes: std::collections::HashMap::new(),
             popup_pane: None,
-            plugin_command_logs: Vec::new(),
-            next_plugin_command_log_id: 1,
-            plugin_commands_in_flight: 0,
             host_terminal_theme: TerminalTheme::default(),
             host_cell_size: crate::kitty_graphics::HostCellSize::default(),
             session_dirty: false,
@@ -1173,10 +1118,6 @@ impl AppState {
             assert!(
                 self.previous_pane_focus.is_none(),
                 "empty app state must not keep previous pane focus"
-            );
-            assert!(
-                self.plugin_panes.is_empty(),
-                "empty app state must not keep plugin pane records"
             );
             assert!(
                 self.pending_agent_notifications.is_empty(),
@@ -1299,9 +1240,6 @@ impl AppState {
                 "popup terminal {} must not be attached to a tiled pane",
                 popup.terminal_id
             );
-        }
-        for &pane_id in self.plugin_panes.keys() {
-            assert_live_pane(pane_id, "plugin pane record");
         }
     }
 

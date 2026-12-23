@@ -2155,50 +2155,6 @@ fn active_tab_suppression_preserves_unknown_focus_behavior() {
 }
 
 #[test]
-fn update_ready_sets_manual_update_toast() {
-    let mut state = AppState::test_new();
-    state.toast_config.delivery = crate::config::ToastDelivery::Herdr;
-
-    let updates = state.handle_app_event(AppEvent::UpdateReady {
-        version: "0.5.0".into(),
-        install_command: "herdr update".into(),
-    });
-
-    assert!(updates.is_empty());
-    assert_eq!(state.update_available.as_deref(), Some("0.5.0"));
-    assert!(state.latest_release_notes_available);
-    assert!(state.update_dismissed);
-    let toast = state.toast.as_ref().expect("update toast");
-    assert_eq!(toast.kind, ToastKind::UpdateInstalled);
-    assert_eq!(toast.title, "v0.5.0 available");
-    assert_eq!(
-        toast.context,
-        "detach, run `herdr update`, then run Herdr again to reconnect"
-    );
-}
-
-#[test]
-fn update_ready_uses_event_install_command_in_toast() {
-    let mut state = AppState::test_new();
-    state.toast_config.delivery = crate::config::ToastDelivery::Herdr;
-
-    state.handle_app_event(AppEvent::UpdateReady {
-        version: "0.5.0".into(),
-        install_command: "brew update && brew upgrade herdr".into(),
-    });
-
-    assert_eq!(
-        state.update_install_command,
-        "brew update && brew upgrade herdr"
-    );
-    let toast = state.toast.as_ref().expect("update toast");
-    assert_eq!(
-        toast.context,
-        "detach, run `brew update && brew upgrade herdr`, then run Herdr again to reconnect"
-    );
-}
-
-#[test]
 fn agent_detection_manifest_update_event_updates_status_and_toast() {
     let mut state = AppState::test_new();
     state.toast_config.delivery = crate::config::ToastDelivery::Herdr;
@@ -2223,7 +2179,7 @@ fn agent_detection_manifest_update_event_updates_status_and_toast() {
         Some("checked")
     );
     let toast = state.toast.as_ref().expect("manifest update toast");
-    assert_eq!(toast.kind, ToastKind::UpdateInstalled);
+    assert_eq!(toast.kind, ToastKind::Info);
     assert_eq!(toast.title, "Agent detection rules updated");
     assert_eq!(toast.context, "codex 2026.06.10.1");
 }
@@ -2385,19 +2341,11 @@ fn swap_pane_direction_stays_zoomed_and_mutates_hidden_layout() {
 #[test]
 fn close_pane_removes_from_workspace() {
     let mut state = app_with_workspaces(&["test"]);
-    let closed = state.workspaces[0].test_split(Direction::Horizontal);
+    let _closed = state.workspaces[0].test_split(Direction::Horizontal);
     state.ensure_test_terminals();
     assert_eq!(state.workspaces[0].panes.len(), 2);
-    state.plugin_panes.insert(
-        closed,
-        crate::app::state::PluginPaneRecord {
-            plugin_id: "example.pane".into(),
-            entrypoint: "board".into(),
-        },
-    );
     state.close_pane();
     assert_eq!(state.workspaces[0].panes.len(), 1);
-    assert!(!state.plugin_panes.contains_key(&closed));
     state.assert_invariants_for_test();
 }
 
@@ -2431,7 +2379,7 @@ fn pane_process_exit_publish_marks_agent_idle_before_pane_removal() {
     assert!(update.agent_released);
     assert_eq!(
         update.agent_release_status,
-        Some(crate::api::schema::AgentStatus::Done)
+        Some(crate::api::types::AgentStatus::Done)
     );
     assert!(matches!(
         state.toast.as_ref().map(|toast| toast.kind),
@@ -2460,17 +2408,9 @@ fn close_tab_removes_unattached_terminal_states() {
     state.workspaces[0].switch_tab(tab_idx);
     let pane_id = state.workspaces[0].tabs[tab_idx].root_pane;
     let terminal_id = state.terminal_id_for_pane(0, pane_id).unwrap();
-    state.plugin_panes.insert(
-        pane_id,
-        crate::app::state::PluginPaneRecord {
-            plugin_id: "example.pane".into(),
-            entrypoint: "board".into(),
-        },
-    );
     state.close_tab();
 
     assert!(!state.terminals.contains_key(&terminal_id));
-    assert!(!state.plugin_panes.contains_key(&pane_id));
     state.assert_invariants_for_test();
 }
 
@@ -2479,17 +2419,9 @@ fn close_workspace_removes_unattached_terminal_states() {
     let mut state = app_with_workspaces(&["one", "two"]);
     let pane_id = state.workspaces[0].tabs[0].root_pane;
     let terminal_id = state.terminal_id_for_pane(0, pane_id).unwrap();
-    state.plugin_panes.insert(
-        pane_id,
-        crate::app::state::PluginPaneRecord {
-            plugin_id: "example.pane".into(),
-            entrypoint: "board".into(),
-        },
-    );
     state.close_selected_workspace();
 
     assert!(!state.terminals.contains_key(&terminal_id));
-    assert!(!state.plugin_panes.contains_key(&pane_id));
     state.assert_invariants_for_test();
 }
 

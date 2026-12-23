@@ -1,5 +1,5 @@
 use super::*;
-use crate::api::schema::AgentStatus;
+use crate::api::types::AgentStatus;
 use crate::protocol::{
     ClientShellAgent, ClientShellPane, ClientShellTab, ClientShellWorktree, PaneSurfacePane,
     PaneSurfaceSplit, PaneSurfaceSplitDirection, SurfaceRect,
@@ -13,14 +13,8 @@ pub(super) fn snapshot() -> ClientShellSnapshot {
         boot_id: "boot-1".into(),
         revision: 1,
         config_diagnostic: None,
-        product_announcement: None,
-        update_available: None,
-        update_install_command: "herdr update".into(),
         server_keybindings_toml: None,
-        latest_release_notes_available: false,
         integration_updates_available: false,
-        worktree_directory: "/tmp/herdr-worktrees".into(),
-        release_notes: None,
         focused_workspace_id: Some("ws_1".into()),
         focused_tab_id: Some("tab_1".into()),
         focused_pane_id: Some("pane_1".into()),
@@ -66,28 +60,6 @@ pub(super) fn snapshot() -> ClientShellSnapshot {
         }],
         agents: Vec::new(),
         commands: Vec::new(),
-    }
-}
-
-fn worktree_list_result(open_workspace_id: Option<&str>) -> crate::api::schema::ResponseResult {
-    crate::api::schema::ResponseResult::WorktreeList {
-        source: crate::api::schema::WorktreeSourceInfo {
-            repo_key: "repo-key".into(),
-            repo_name: "repo".into(),
-            repo_root: "/repo".into(),
-            source_checkout_path: "/repo".into(),
-            source_workspace_id: Some("ws_1".into()),
-        },
-        worktrees: vec![crate::api::schema::WorktreeInfo {
-            path: "/repo-feature".into(),
-            branch: Some("feature".into()),
-            is_bare: false,
-            is_detached: false,
-            is_prunable: false,
-            is_linked_worktree: true,
-            open_workspace_id: open_workspace_id.map(str::to_owned),
-            label: "repo".into(),
-        }],
     }
 }
 
@@ -176,9 +148,9 @@ fn pane_scroll_result(
     offset_from_bottom: u64,
     max_offset_from_bottom: u64,
     viewport_rows: u64,
-) -> crate::api::schema::ResponseResult {
-    crate::api::schema::ResponseResult::PaneInfo {
-        pane: crate::api::schema::PaneInfo {
+) -> crate::api::types::ResponseResult {
+    crate::api::types::ResponseResult::PaneInfo {
+        pane: crate::api::types::PaneInfo {
             managed_key: None,
             created: false,
             dormant: false,
@@ -196,26 +168,27 @@ fn pane_scroll_result(
             terminal_title: None,
             terminal_title_stripped: None,
             display_agent: None,
-            agent_status: crate::api::schema::AgentStatus::Unknown,
+            agent_status: crate::api::types::AgentStatus::Unknown,
             state_labels: HashMap::new(),
             tokens: HashMap::new(),
             agent_session: None,
-            scroll: Some(crate::api::schema::PaneScrollInfo {
+            scroll: Some(crate::api::types::PaneScrollInfo {
                 offset_from_bottom,
                 max_offset_from_bottom,
                 viewport_rows,
             }),
+            last_input_unix_ms: None,
             revision: 0,
         },
     }
 }
 
 fn copy_search_result(
-    matches: Vec<crate::api::schema::PaneTextRange>,
+    matches: Vec<crate::api::types::PaneTextRange>,
     current: Option<u32>,
-) -> crate::api::schema::ResponseResult {
+) -> crate::api::types::ResponseResult {
     let total = matches.len() as u64;
-    crate::api::schema::ResponseResult::PaneCopySearch {
+    crate::api::types::ResponseResult::PaneCopySearch {
         pane_id: "pane_1".into(),
         content_revision: 0,
         matches,

@@ -5,7 +5,7 @@ pub(crate) struct ClientEndpointAgentViewProjection {
     generation: Option<u64>,
     boot_id: String,
     revision: u64,
-    pub(crate) view: Result<Option<crate::api::schema::AgentViewSetParams>, ()>,
+    pub(crate) view: Result<Option<crate::api::types::AgentViewSetParams>, ()>,
 }
 
 #[derive(Clone, Debug)]
@@ -364,7 +364,7 @@ impl ClientShellState {
         generation: Option<u64>,
         boot_id: String,
         revision: u64,
-        view: Result<Option<crate::api::schema::AgentViewSetParams>, ()>,
+        view: Result<Option<crate::api::types::AgentViewSetParams>, ()>,
     ) {
         let Some(endpoint) = self
             .endpoints
@@ -408,7 +408,7 @@ impl ClientShellState {
 
     pub(crate) fn endpoint_agent_view(
         endpoint: &ClientShellEndpoint,
-    ) -> Option<&Result<Option<crate::api::schema::AgentViewSetParams>, ()>> {
+    ) -> Option<&Result<Option<crate::api::types::AgentViewSetParams>, ()>> {
         let snapshot = endpoint.snapshot.as_deref()?;
         let projection = endpoint.agent_view_projection.as_ref()?;
         (projection.generation == endpoint.snapshot_generation
@@ -454,7 +454,7 @@ impl ClientShellState {
         self.set_endpoint_methods_for(&endpoint_id, methods);
     }
 
-    pub(super) fn supports_endpoint_method(&self, method: &crate::api::schema::Method) -> bool {
+    pub(super) fn supports_endpoint_method(&self, method: &crate::api::types::Method) -> bool {
         self.endpoints
             .iter()
             .find(|endpoint| endpoint.endpoint_id == self.active_endpoint_id)

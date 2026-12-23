@@ -72,7 +72,7 @@ VIEW_PANE_DOM_IDS: dict[CheckTabKey, str] = {
 
 @dataclass(frozen=True, slots=True)
 class CheckInspectorEntry:
-    """One 100% untruncated rendered prompt section, S1/S2 telemetry view, or task/ref file."""
+    """One 100% untruncated rendered prompt section, oversight telemetry view, or task/ref file."""
 
     kind: Literal["prompt", "inner_prompt", "task", "reference"]
     title: str
@@ -103,25 +103,43 @@ def combined_tool_count(bundle: WorkflowCheckBundle) -> int:
 def compact_section_catalog_label(title: str) -> str:
     """Shorten verbose cross-section titles cleanly for the 42-column Tab 3 catalog."""
     compact = title.replace(" [menu_mode=true]", " [menu]")
-    compact = compact.replace(
-        "Telemetry Projection S1 [Sub-Floor Incremental Gains Over Weak #0]",
-        "Telemetry S1 [Sub-Floor]",
-    )
-    compact = compact.replace(
-        "Telemetry Projection S2 [Process-Compliant Multi-Node Plateau]",
-        "Telemetry S2 [Plateau]",
-    )
-    compact = compact.replace(
-        "PUBLICATION_BATCH_ENVELOPE [Rendered on S1]",
-        "PUBLICATION_ENVELOPE [S1]",
-    )
-    return compact
+    return compact.replace("Reference Telemetry Snapshot", "Ref Telemetry")
 
 
 def build_inspector_entries(bundle: WorkflowCheckBundle) -> tuple[CheckInspectorEntry, ...]:
-    """Assemble ordered Tab 3 entries across primary prompts, coupled inner prompts, and files."""
+    """Assemble ordered Tab 3 entries across navigation index, growth profile, prompts, and files."""
     entries: list[CheckInspectorEntry] = []
-    for title, body in bundle.cross_sections.items():
+    if bundle.navigation_index_markdown:
+        nav_md = bundle.navigation_index_markdown
+        entries.append(
+            CheckInspectorEntry(
+                kind="prompt",
+                title="Navigation :: INDEX.md",
+                catalog_label="INDEX.md (Source Map)",
+                subtitle=f"Read-only mount navigation index ({bundle.workflow_name})",
+                content=nav_md,
+                lexer="markdown",
+                line_count=len(nav_md.splitlines()) or 1,
+                byte_size=len(nav_md.encode("utf-8", errors="replace")),
+            )
+        )
+    if bundle.prompt_growth_markdown:
+        growth_md = bundle.prompt_growth_markdown
+        entries.append(
+            CheckInspectorEntry(
+                kind="prompt",
+                title="Prompt Growth :: Turn 1..4 Byte Profile",
+                catalog_label="prompt_growth.md (Turn 1..4)",
+                subtitle=f"Uncompacted 4-turn byte profile ({bundle.workflow_name})",
+                content=growth_md,
+                lexer="markdown",
+                line_count=len(growth_md.splitlines()) or 1,
+                byte_size=len(growth_md.encode("utf-8", errors="replace")),
+            )
+        )
+    for sec in bundle.cross_sections:
+        title = f"{sec.role_name} :: {sec.template_name} [{sec.variant_label}]"
+        body = sec.rendered_text
         byte_size = len(body.encode("utf-8", errors="replace"))
         line_count = len(body.splitlines()) or 1
         entries.append(
@@ -139,7 +157,9 @@ def build_inspector_entries(bundle: WorkflowCheckBundle) -> tuple[CheckInspector
 
     inner = bundle.coupled_inner_bundle
     if inner is not None:
-        for inner_title, inner_body in inner.cross_sections.items():
+        for sec in inner.cross_sections:
+            inner_title = f"{sec.role_name} :: {sec.template_name} [{sec.variant_label}]"
+            inner_body = sec.rendered_text
             byte_size = len(inner_body.encode("utf-8", errors="replace"))
             line_count = len(inner_body.splitlines()) or 1
             entries.append(
@@ -218,13 +238,13 @@ def format_tab_label(
     if compact and zh:
         return {
             "walkthrough": "1 走查",
-            "contracts": f"2 状态与工具 ({tool_count})",
+            "contracts": f"2 契约 ({tool_count})",
             "sections": f"3 截面 ({entry_count})",
         }[tab_key]
     if compact:
         return {
-            "walkthrough": "1 Report",
-            "contracts": f"2 IR & Tools ({tool_count})",
+            "walkthrough": "1 Gate",
+            "contracts": f"2 Graph ({tool_count})",
             "sections": f"3 Prompts ({entry_count})",
         }[tab_key]
     if zh:
@@ -268,9 +288,9 @@ def build_masthead_badges(
     elif phase == "running":
         secs_int = int(max(0.0, elapsed_seconds))
         if compact:
-            label = f"预演 {secs_int}s" if zh else f"Run {secs_int}s"
+            label = f"预检 {secs_int}s" if zh else f"Run {secs_int}s"
         else:
-            label = f"四轨迹预演 {secs_int}s" if zh else f"Pre-mortem {secs_int}s"
+            label = f"三支柱预检 {secs_int}s" if zh else f"3-pillar check {secs_int}s"
         status_text.append(label, style=f"bold {COLOR_AMBER}")
     elif phase == "completed" and cognitive_result is not None:
         secs = cognitive_result.elapsed_seconds or max(0.0, elapsed_seconds)
@@ -279,27 +299,30 @@ def build_masthead_badges(
             if compact:
                 label = f"超预算({rounds}轮)" if zh else f"Budget({rounds}r)"
             elif zh:
-                label = f"超预算停止 ({rounds} 轮)"
+                label = f"超预算阻断 ({rounds} 轮)"
             else:
-                label = f"Budget cap ({rounds}r) {secs:.1f}s"
+                label = f"BLOCKED budget ({rounds}r) {secs:.1f}s"
             status_text.append(label, style=f"bold {COLOR_ROSE}")
-        elif cognitive_result.fails_gate:
-            broken_count = len(cognitive_result.broken_trajectories)
+        elif cognitive_result.overall_status == "BLOCKED":
+            blocked_count = len(cognitive_result.blocked_pillars)
             if compact:
-                label = f"未通过({broken_count})" if zh else f"Failed({broken_count})"
+                label = f"阻断({blocked_count})" if zh else f"BLOCKED({blocked_count})"
             elif zh:
-                label = f"预演未通过 {broken_count} 条 BROKEN"
+                label = f"BLOCKED ({blocked_count} 项阻断) {secs:.1f}s"
             else:
-                label = f"Failed {broken_count} BROKEN {secs:.1f}s"
+                label = f"BLOCKED ({blocked_count}) {secs:.1f}s"
             status_text.append(label, style=f"bold {COLOR_ROSE}")
+        elif cognitive_result.overall_status == "RISK":
+            risk_count = len(cognitive_result.risk_pillars)
+            if compact:
+                label = f"风险({risk_count})" if zh else f"RISK({risk_count})"
+            elif zh:
+                label = f"RISK ({risk_count} 项风险) {secs:.1f}s"
+            else:
+                label = f"RISK ({risk_count}) {secs:.1f}s"
+            status_text.append(label, style=f"bold {COLOR_AMBER}")
         else:
-            if compact:
-                label = f"{secs:.1f}s"
-            elif zh:
-                label = f"完成 {secs:.1f}s"
-            else:
-                label = f"Ready {secs:.1f}s"
-            status_text.append(label, style=f"bold {COLOR_GREEN}")
+            status_text.append(f"READY {secs:.1f}s", style=f"bold {COLOR_GREEN}")
     else:
         label = "异常" if zh else "Error"
         status_text.append(label, style=f"bold {COLOR_ROSE}")

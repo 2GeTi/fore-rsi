@@ -13,7 +13,7 @@ mod topology;
 pub(crate) use content::strip_ansi_codes;
 
 use super::responses::{encode_error, encode_success};
-use crate::api::schema::{
+use crate::api::types::{
     EventData, EventEnvelope, EventKind, PaneCurrentParams, PaneEnsureParams, PaneInfo,
     PaneInputSetParams, PaneListParams, PaneProcessInfo, PaneProcessInfoParams,
     PaneProcessInfoProcess, PaneRemoveParams, PaneRenameParams, PaneSplitParams, PaneTarget,
@@ -188,7 +188,7 @@ impl App {
             if params.dormant {
                 if has_runtime {
                     *self
-                        .pending_worktree_remove_runtime_exits
+                        .pending_expected_runtime_exits
                         .entry(pane_id)
                         .or_default() += 1;
                     self.shutdown_terminal_runtime(terminal_id.clone());
@@ -303,8 +303,8 @@ impl App {
             Err((code, message)) => return encode_error(id, &code, message),
         };
         let direction = match params.direction {
-            crate::api::schema::SplitDirection::Right => ratatui::layout::Direction::Horizontal,
-            crate::api::schema::SplitDirection::Down => ratatui::layout::Direction::Vertical,
+            crate::api::types::SplitDirection::Right => ratatui::layout::Direction::Horizontal,
+            crate::api::types::SplitDirection::Down => ratatui::layout::Direction::Vertical,
         };
         let (rows, cols) = self
             .state
@@ -364,7 +364,7 @@ impl App {
         if let Some(pane) = self.state.workspaces[ws_idx].pane_state_mut(new_pane.pane_id) {
             pane.right_click_passthrough = matches!(
                 params.right_click,
-                crate::api::schema::PaneRightClickTarget::Pane
+                crate::api::types::PaneRightClickTarget::Pane
             );
         }
         if params.focus {
@@ -427,7 +427,7 @@ impl App {
         };
         pane.right_click_passthrough = matches!(
             params.right_click,
-            crate::api::schema::PaneRightClickTarget::Pane
+            crate::api::types::PaneRightClickTarget::Pane
         );
         encode_success(id, ResponseResult::Ok {})
     }
@@ -710,7 +710,7 @@ impl App {
             };
             ws.close_pane(pane_id)
         };
-        self.state.remove_plugin_pane_records([pane_id]);
+        self.state.clear_previous_focus_for_panes([pane_id]);
         if should_close_workspace {
             self.state.selected = ws_idx;
             self.state.close_selected_workspace();

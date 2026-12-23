@@ -17,12 +17,12 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 On-disk entry changes relative to parent tree:
 {% for line in tree_diff.to_markdown_lines() %}{{ line }}
 {% endfor %}{% endif %}
-Batches in the curation pool:
-{% for item in pool_items %}- `#{{ item.exploration_id }}` ({{ item.name }}, status `{{ item.status }}`, parents: {{ item.parent_exploration_ids | human_list(prefix="#", code=true) }}){% if item.experiment_summary %}: {{ item.experiment_summary }}{% endif %}
+Batches in the curation pool (neutral initial batch scope and objective on-disk entry diff stats only; `Curator` turn summaries withheld):
+{% for batch in neutral_pool_batches %}- `#{{ batch.exploration_id }}` ({{ batch.name }}, status `{{ batch.status }}`, parents: {{ batch.parent_exploration_ids | human_list(prefix="#", code=true) }}, scope: {{ batch.scope_description }}){% if batch.tree_diff_badge %}: {{ batch.tree_diff_badge }}{% endif %}
 {% endfor %}
 
 Note that `Curator`'s persuasive summary and `record.md` are deliberately withheld so you can judge the tree firsthand:
 - Open `{{ task_file }}` and read every added, updated, and pruned Markdown article in full (running `diff -ru` against {% if parent_kb_dirs and (parent_kb_dirs | length) > 1 %}every parent `knowledge_base/` directory{% else %}`{{ parent_kb_dir or baseline_kb_dir }}`{% endif %}, while reading the complete resulting articles rather than diff hunks alone).
 - Cross-check cited upstream source code, papers (via `research_search` / `research_fetch_fulltext` or cached literature/repos), and raw `--reference` `artifacts/`, `lineage.sqlite3`, and workspaces directly on disk.
 - Confirm every article is free of `**` bold emphasis walls and insider buzzwords, states assumptions and remaining ceiling headroom honestly, scopes negative findings strictly to tested representations rather than sweeping impossibility claims, avoids single-incident paths/magic numbers or duplicate overlap, and writes back only to an authorized `sync_target_dir`.
-- Write a clear conversational reply summarizing what you verified firsthand and any concrete fixes needed, then submit your verdict via `{{ tool }}` (setting `confirmed_stop_condition` only when `is_finish` and `approved=true` and an exact declared stop string holds).
+- In this same assistant response, speak openly in visible prose about what you verified firsthand and any concrete fixes needed, and invoke `{{ tool }}` at the end of the turn (setting `confirmed_stop_condition` only when `is_finish` and `approved=true` and an exact declared stop string holds).

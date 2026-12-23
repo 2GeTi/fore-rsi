@@ -17,8 +17,8 @@ and `<session>/runtime/.workflow-switch` with `<1ms` automatic fault rollback:
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
-import math
 import os
 import traceback
 import weakref
@@ -44,6 +44,7 @@ from forersi.utils.research_fetch import NETWORK_REACHABILITY_ENV_VAR
 from forersi.workflow_runtimes import HandoffSection
 from forersi.workflow_runtimes.agent_scheduler import AgentAllocation
 from forersi.workflow_runtimes.base_agent import AgentState, BaseAgent
+from forersi.workflow_runtimes.coordinator_loop import run_resident_coordinator_loop
 from forersi.workflow_runtimes.experiment_report import ExperimentReport
 from forersi.workflow_runtimes.exploration_pool import (
     ACTIVE_EXPLORATION_STATUSES,
@@ -57,34 +58,47 @@ from forersi.workflow_runtimes.loader import (
     evict_dynamic_workflow_package,
 )
 from forersi.workflow_runtimes.metric_comparisons import evaluate_landmark_gaps
+from forersi.workflow_runtimes.oversight_spend import resolve_effective_session_budget_and_usage
 from forersi.workflow_runtimes.run_state import WorkflowState
 from forersi.workflow_runtimes.session_location import (
     PORTABLE_ACTIVE_WORKFLOW_DIR_NAME,
     PORTABLE_WORKFLOW_DIR_NAME,
+    read_session_workflow_record,
     rebase_session_internal_path,
     resolve_archived_workflow_source,
     resolve_local_workflow_spec_dir,
 )
-from forersi.workflow_runtimes.task import Task, TaskRevision
+from forersi.workflow_runtimes.task import Task, TaskRevision, TaskStop
 from forersi.workflow_runtimes.task_pool_workflow import (
     SESSION_RECOVERY_PREFIX,
     TaskPoolWorkflow,
+    append_decision_ledger_entry,
     decision_ledger_file_path,
     operator_intent_file_path,
 )
 from forersi.workflow_runtimes.task_state import (
     read_reference_landmarks,
-    read_task_budgets,
 )
 from forersi.workflow_runtimes.turn1_briefing import (
+    DeadEndAutopsy,
     KickDirective,
     Turn1Briefing,
+    VerifiedFact,
+    write_pending_turn1_briefing,
 )
 from forersi.workflow_runtimes.turn_errors import (
+    AgentKickedTurnError,
     AgentTurnError,
+    archive_and_reset_git_workspace,
     first_recoverable_fault,
+    snapshot_git_workspace_patch,
 )
 from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
+from forersi.workflow_runtimes.workspace_change_ledger import (
+    collect_workspace_numstat_lines,
+    resolve_clean_parent_git_commit,
+)
+from forersi.workflow_runtimes.workspace_provisioning import resolve_git_head
 from forersi.workflow_runtimes.workspace_reclamation import (
     reclaim_retired_workspaces,
 )
@@ -130,7 +144,7 @@ from .promotion_hooks import (
     MaturePromotionHookRunner,
     execute_default_mature_promotion_hook,
 )
-from .state_machine import ExplorerStep
+from .state_machine import ExplorerSlot, ExplorerStep
 from .tools import CoordinatorAgent, ExperimenterAgent, ExplorerAgent
 
 __all__ = [
@@ -170,6 +184,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
     )
     prompts_dirs: ClassVar[tuple[Path, ...]] = (PROMPTS_DIR,)
     knowledge_base_dirs: ClassVar[tuple[Path, ...]] = (KNOWLEDGE_BASE_DIR,)
+    uses_resident_coordinator: ClassVar[bool] = True
     explorer_quota_cap: int | None = None
     companion_role_names: ClassVar[frozenset[str]] = frozenset({"Checker", "Watchdog"})
     required_team_role_names: ClassVar[tuple[str, ...]] = ("Explorer", "Checker")
@@ -256,6 +271,9 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         )
         self.experiments = ExperimentLeaseTable(self)
         self.explorers = ExplorerPoolDriver(self)
+        self._active_pool_workspace_id: str | None = None
+        self._pool_tasks: set[asyncio.Task[Any]] = set()
+        self._pool_tasks_changed = asyncio.Event()
 
     # ------------------------------------------------------------------
     # Primary lifecycle entry points and offline session recovery
@@ -315,8 +333,8 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         """
         if self.resume or self.standby:
             self.restore_saved_state()
-            if self.task.current_task is not None and not self.subworkflow_reparse_task:
-                await self.apply_saved_task_quotas(self.task.current_task)
+        if self.task.current_task is not None and not self.subworkflow_reparse_task:
+            await self.apply_saved_task_quotas(self.task.current_task)
 
         needs_operator_update = (
             bool(workspace_id)
@@ -344,7 +362,16 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         self.subflow_tasks.create_task(self.watch_resume_requests())
         self.subflow_tasks.create_task(self.watch_workflow_switches())
         self.subflow_tasks.create_task(self.publish_task_reports())
-        receive_task_worker = self.subflow_tasks.create_task(coordinator.receive_task())
+        if self.is_resident_coordinator_enabled():
+            receive_task_worker = (
+                self.subflow_tasks.create_task(coordinator.receive_task())
+                if self.subworkflow_reparse_task
+                else None
+            )
+            if not self.subworkflow_reparse_task:
+                self.subflow_tasks.create_task(run_resident_coordinator_loop(self, coordinator))
+        else:
+            receive_task_worker = self.subflow_tasks.create_task(coordinator.receive_task())
         if not self.standby and needs_operator_update:
             self.subflow_tasks.create_task(self.prompt_coordinator_for_resume_decision())
 
@@ -364,7 +391,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                 return cast("Literal[WorkflowState.STOPPED] | None", self.prior_state)
             return WorkflowState.STOPPED
 
-        if self.subworkflow_reparse_task:
+        if self.subworkflow_reparse_task and receive_task_worker is not None:
             stop_task = asyncio.create_task(self.stop_requested.wait())
             try:
                 await asyncio.wait(
@@ -378,6 +405,8 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                 if (err := receive_task_worker.exception()) is not None:
                     raise err
                 self.subworkflow_reparse_task = False
+                if self.is_resident_coordinator_enabled():
+                    self.subflow_tasks.create_task(run_resident_coordinator_loop(self, coordinator))
 
         revision = self.task.current_task or await self.task.wait_for_revision()
         if revision is None or self.shutting_down or self.stop_requested.is_set():
@@ -390,21 +419,13 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         self.save_checkpoint()
         self.request_report_refresh()
 
-        max_explorers = max(self.authorized_explorer_slots(), len(self.explorers.slots), 1)
-        self.explorers.ensure_slot_capacity(max_explorers)
-        max_experimenters = self.authorized_experimenter_slots()
-
-        pool_tasks: list[asyncio.Task[Any]] = [
-            asyncio.create_task(self.explorers.run_slot_loop(slot, workspace_id))
-            for slot in self.explorers.slots
-        ]
-        for exp_idx in range(max_experimenters):
-            pool_tasks.append(
-                asyncio.create_task(self.experiments.run_experimenter_worker(exp_idx, workspace_id))
-            )
-        pool_tasks.append(asyncio.create_task(run_attached_watchdog_sidecar(self)))
+        self._active_pool_workspace_id = workspace_id
+        self._pool_tasks.clear()
+        self._pool_tasks_changed.clear()
+        self.ensure_worker_pool_capacity()
+        self.spawn_pool_worker_task(run_attached_watchdog_sidecar(self))
         for extra_coro in self.extra_subflow_workers(workspace_id, revision):
-            pool_tasks.append(asyncio.create_task(extra_coro))
+            self.spawn_pool_worker_task(extra_coro)
 
         stop_waiter = asyncio.create_task(
             self.wait_for_first_signal(
@@ -413,23 +434,40 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             )
         )
         try:
-            done, _ = await asyncio.wait(
-                {*pool_tasks, stop_waiter},
-                return_when=asyncio.FIRST_COMPLETED,
-            )
-            for finished in done:
-                if (
-                    finished is not stop_waiter
-                    and not finished.cancelled()
-                    and (worker_err := finished.exception()) is not None
-                ):
-                    raise worker_err
+            while not stop_waiter.done() and self._pool_tasks:
+                self._pool_tasks_changed.clear()
+                change_waiter = asyncio.create_task(self._pool_tasks_changed.wait())
+                try:
+                    done, _ = await asyncio.wait(
+                        {*self._pool_tasks, stop_waiter, change_waiter},
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                finally:
+                    if not change_waiter.done():
+                        change_waiter.cancel()
+                        await asyncio.gather(change_waiter, return_exceptions=True)
+                for finished in done:
+                    if finished in (stop_waiter, change_waiter):
+                        continue
+                    self._pool_tasks.discard(finished)
+                    if (
+                        not finished.cancelled()
+                        and (worker_err := finished.exception()) is not None
+                    ):
+                        raise worker_err
+                if self.should_stop_execution():
+                    break
         finally:
+            self._active_pool_workspace_id = None
             stop_waiter.cancel()
-            for task_handle in pool_tasks:
+            active_handles = tuple(self._pool_tasks)
+            self._pool_tasks.clear()
+            self.explorers.clear_slot_tasks()
+            self.experiments.clear_worker_tasks()
+            for task_handle in active_handles:
                 if not task_handle.done():
                     task_handle.cancel()
-            await asyncio.gather(stop_waiter, *pool_tasks, return_exceptions=True)
+            await asyncio.gather(stop_waiter, *active_handles, return_exceptions=True)
             task_stop = self.task.recorded_stop
             is_terminal_stop = task_stop is not None and not task_stop.is_budget_limit
             if self.experiments.active_leases:
@@ -487,7 +525,8 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                     branch_stop_reason=reason,
                 )
         self.workgroups.clear_pending_inboxes()
-        reclaim_retired_workspaces(
+        await asyncio.to_thread(
+            reclaim_retired_workspaces,
             self.exploration_pool,
             self.workspaces_directory,
             shared_cache=self.shared_cache,
@@ -560,6 +599,24 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         """Return `<session>/runtime/active_workflow.json`."""
         return WorkflowRunner.runtime_directory(self.session_directory) / ACTIVE_WORKFLOW_STATE_NAME
 
+    @property
+    def active_pool_workspace_id(self) -> str | None:
+        """Return `workspace_id` while the active worker pool is running inside `run_workflow`."""
+        return self._active_pool_workspace_id
+
+    def spawn_pool_worker_task(self, coro: Coroutine[Any, Any, Any]) -> asyncio.Task[Any]:
+        """Register and wake supervision on a worker coroutine inside `run_workflow`'s live task pool."""
+        task_handle = asyncio.create_task(coro)
+        self._pool_tasks.add(task_handle)
+        self._pool_tasks_changed.set()
+        return task_handle
+
+    def ensure_worker_pool_capacity(self) -> None:
+        """Align `ExplorerSlot` and `Experimenter` worker coroutines with current authorized capacities."""
+        max_explorers = max(self.authorized_explorer_slots(), len(self.explorers.slots), 1)
+        self.explorers.ensure_slot_capacity(max_explorers)
+        self.experiments.ensure_worker_capacity(self.authorized_experimenter_slots())
+
     def should_stop_execution(self) -> bool:
         """Return `True` when shutdown, operator pause, or a terminal `TaskStop` has latched."""
         return self.shutting_down or self.stop_requested.is_set() or self.task.should_stop
@@ -571,6 +628,38 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             return True
         except FileNotFoundError:
             return False
+
+    def _current_target_profile_sha256(self) -> str:
+        """Return the SHA-256 hex digest of `shared/target_profile.md`, or `''` if absent/empty."""
+        if not self.target_profile_path.is_file():
+            return ""
+        with suppress(OSError):
+            raw = self.target_profile_path.read_bytes()
+            if raw.strip():
+                return hashlib.sha256(raw).hexdigest()
+        return ""
+
+    def record_baseline_measured_profile_digest(self) -> None:
+        """Snapshot `shared/target_profile.md`'s digest when `#0` measurement lands on disk."""
+        if self.checkpoint.target_profile_baseline_calibrated:
+            return
+        self.checkpoint.baseline_measured_profile_sha256 = self._current_target_profile_sha256()
+
+    def refresh_baseline_profile_calibration(self) -> bool:
+        """Latch `target_profile_baseline_calibrated` once `target_profile.md` is written or updated after `#0` is measured."""
+        if self.checkpoint.target_profile_baseline_calibrated:
+            return True
+        if (
+            self.reference_profile_needs_refresh
+            or self.checkpoint.reference_profile_needs_refresh
+            or self.checkpoint.baseline_measured_profile_sha256 is None
+        ):
+            return False
+        current_sha = self._current_target_profile_sha256()
+        if current_sha and current_sha != self.checkpoint.baseline_measured_profile_sha256:
+            self.checkpoint.target_profile_baseline_calibrated = True
+            return True
+        return False
 
     def has_team_experimenter(self) -> bool:
         """Return `True` when `Experimenter` holds active quota in the current `TaskRevision`."""
@@ -601,14 +690,22 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
 
     def remaining_budget_ratio(self) -> float | None:
         """Return the tightest remaining `(time, token, cost)` ratio in `[0.0, 1.0]`, or `None` if unbounded."""
-        budgets = read_task_budgets(self.session_directory)
+        eff = resolve_effective_session_budget_and_usage(
+            self.session_directory,
+            own_usage=self.cached_usage_summary,
+            active_seconds=self.task.elapsed_seconds,
+        )
+        budgets = eff.budgets
+        combined = eff.combined_usage.total
         ratios: list[float] = []
         if budgets.time_budget and budgets.time_budget > 0:
-            ratios.append(max(0.0, 1.0 - (self.task.elapsed_seconds / float(budgets.time_budget))))
+            ratios.append(
+                max(0.0, 1.0 - (eff.effective_elapsed_seconds / float(budgets.time_budget)))
+            )
         if budgets.token_budget and budgets.token_budget > 0:
-            ratios.append(max(0.0, 1.0 - (self.task.used_tokens / float(budgets.token_budget))))
+            ratios.append(max(0.0, 1.0 - (combined.total_tokens / float(budgets.token_budget))))
         if budgets.cost_budget and budgets.cost_budget > 0:
-            ratios.append(max(0.0, 1.0 - (self.task.used_cost_usd / float(budgets.cost_budget))))
+            ratios.append(max(0.0, 1.0 - (combined.cost_usd / float(budgets.cost_budget))))
         return min(ratios) if ratios else None
 
     def live_selecting_focuses(self) -> tuple[str, ...]:
@@ -690,15 +787,24 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         rev = self.task.current_task
         if rev is None:
             return None
-        constraints = rev.task_submission.constraints
+        eff = resolve_effective_session_budget_and_usage(
+            self.session_directory,
+            own_usage=self.cached_usage_summary,
+            active_seconds=self.task.elapsed_seconds,
+        )
+        budgets = eff.budgets
+        combined = eff.combined_usage.total
         leased_count = sum(len(lease.units) for lease in self.experiments.active_leases.values())
         return {
-            "elapsed_seconds": round(self.task.elapsed_seconds, 1),
-            "time_budget_seconds": constraints.time_budget,
-            "used_tokens": self.task.used_tokens,
-            "token_budget": constraints.token_budget,
-            "used_cost_usd": round(self.task.used_cost_usd, 4),
-            "cost_budget_usd": constraints.cost_budget,
+            "elapsed_seconds": round(eff.effective_elapsed_seconds, 1),
+            "time_budget_seconds": budgets.time_budget,
+            "used_tokens": combined.total_tokens if eff.is_coupled else self.task.used_tokens,
+            "token_budget": budgets.token_budget,
+            "used_cost_usd": round(
+                combined.cost_usd if eff.is_coupled else self.task.used_cost_usd,
+                4,
+            ),
+            "cost_budget_usd": budgets.cost_budget,
             "experiment_units_total": len(self.experiments.resource_units),
             "experiment_units_leased": leased_count,
             "experiment_queue_depth": len(self.experiments.fifo_queue),
@@ -849,13 +955,139 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                 "interrupted_runs": self.experiments.snapshot_interrupted_runs(),
                 "pending_agent_inboxes": self.workgroups.snapshot_pending_inboxes(),
                 "retired_records": retired_records,
+                "coordinator_decision_log": list(self.coordinator_decision_log),
+                "coordinator_open_watchpoints": list(self.coordinator_open_watchpoints),
             }
         )
         save_checkpoint(self.session_directory, self.checkpoint)
 
+    def has_pending_closeout_request(self) -> bool:
+        """Return `True` when a promoted candidate is awaiting `VERIFY_CLOSEOUT` sign-off."""
+        return bool(
+            self.checkpoint.pending_closeout_candidate_id and self.task.recorded_stop is None
+        )
+
+    def pending_closeout_candidate_id(self) -> str | None:
+        """Return the exploration item ID currently awaiting `VERIFY_CLOSEOUT`, if any."""
+        return self.checkpoint.pending_closeout_candidate_id
+
+    def describe_pending_closeout_request(self) -> str:
+        """Describe a persisted closeout audit request after `forersi resume`."""
+        cid = self.checkpoint.pending_closeout_candidate_id
+        cond = (self.checkpoint.pending_stop_condition or "").strip()
+        ev = (self.checkpoint.pending_stop_evidence or "").strip()
+        is_finish = self.checkpoint.pending_closeout_is_finish
+        if cond and is_finish:
+            prefix = f"Candidate `#{cid}` whole-task `finish` + stop condition `{cond}`: "
+        elif cond:
+            prefix = f"Candidate `#{cid}` stop condition `{cond}`: "
+        elif is_finish:
+            prefix = f"Candidate `#{cid}` open-ended `finish` closeout: "
+        else:
+            prefix = f"Candidate `#{cid}` closeout verification: "
+        return prefix + (ev or "Verify deliverables on disk against `shared/operator_intent.md`.")
+
+    def enqueue_coordinator_followup_directions(
+        self,
+        directions: Sequence[str],
+        *,
+        source_summary: str = "",
+    ) -> None:
+        """Push resident `Coordinator` follow-up directions into `checkpoint.requested_directions` and wake slots."""
+        cleaned = [d.strip() for d in directions if d and d.strip()]
+        if not cleaned:
+            return
+        for direction in cleaned:
+            if direction not in self.checkpoint.requested_directions:
+                self.checkpoint.requested_directions.append(direction)
+        for slot in self.explorers.slots:
+            slot.no_viable_direction_parked = False
+        _ = source_summary
+        self.explorers.wake_all()
+
+    async def apply_coordinator_closeout_verdict(
+        self,
+        *,
+        approved: bool,
+        summary: str,
+        followup_directions: Sequence[str] = (),
+    ) -> dict[str, object]:
+        """Execute deferred `on_mature_promoted` + `TaskStop` on `approved=True`, or resume slots on `False`."""
+        cid = self.checkpoint.pending_closeout_candidate_id
+        hook_due = bool(self.checkpoint.pending_closeout_hook_due)
+        stop_cond = self.checkpoint.pending_stop_condition
+        is_finish = bool(self.checkpoint.pending_closeout_is_finish)
+        prior_evidence = (self.checkpoint.pending_stop_evidence or "").strip()
+
+        if approved:
+            if hook_due and cid:
+                with suppress(FileNotFoundError):
+                    closeout_item = self.exploration_pool.get(cid)
+                    await self.promotion_hooks.execute_confirmed_closeout_hook(closeout_item)
+            self.checkpoint.pending_closeout_hook_due = False
+            self.checkpoint.pending_closeout_candidate_id = None
+            self.checkpoint.pending_stop_condition = None
+            self.checkpoint.pending_stop_evidence = None
+            self.checkpoint.pending_closeout_is_finish = False
+            append_decision_ledger_entry(
+                self.session_directory,
+                candidate_id=cid or "closeout",
+                title="Coordinator closeout verification",
+                outcome="approved_closeout",
+                rationale=summary,
+            )
+            if self.task.recorded_stop is None:
+                rev = self.task.current_task
+                merged_evidence = (
+                    f"{prior_evidence}\nCoordinator closeout verification: {summary}".strip()
+                    if prior_evidence
+                    else summary
+                )
+                default_reason = (
+                    "Coordinator verified final `finish` deliverable"
+                    if is_finish
+                    else "Coordinator verified final closeout"
+                )
+                self.task.record_stop(
+                    TaskStop(
+                        cause="condition",
+                        reason=stop_cond if stop_cond else default_reason,
+                        revision_number=rev.revision_number if rev is not None else 1,
+                        evidence=merged_evidence,
+                    )
+                )
+            self.save_checkpoint()
+            return {"approved": True, "candidate_id": cid, "summary": summary}
+
+        self.checkpoint.pending_closeout_hook_due = False
+        self.checkpoint.pending_closeout_candidate_id = None
+        self.checkpoint.pending_stop_condition = None
+        self.checkpoint.pending_stop_evidence = None
+        self.checkpoint.pending_closeout_is_finish = False
+        cleaned_dirs = [d.strip() for d in followup_directions if d and d.strip()] or [summary]
+        self.enqueue_coordinator_followup_directions(cleaned_dirs, source_summary=summary)
+        append_decision_ledger_entry(
+            self.session_directory,
+            candidate_id=cid or "closeout",
+            title="Coordinator closeout verification",
+            outcome="rejected_closeout",
+            rationale=summary,
+            invariant_note="; ".join(cleaned_dirs),
+        )
+        await self.relay_operator_intent_update(
+            f"Coordinator rejected premature closeout on `#{cid or '?'}`:\n{summary}\n"
+            + "\n".join(f"- {d}" for d in cleaned_dirs),
+            sender="coordinator",
+        )
+        self.explorers.wake_all()
+        self.save_checkpoint()
+        return {"approved": False, "candidate_id": cid, "followup_directions": cleaned_dirs}
+
     def restore_saved_state(self) -> None:
         """Restore `checkpoint.json`, member counters, retired transcripts, and subflow drivers."""
         self.checkpoint = load_checkpoint(self.session_directory)
+        self.coordinator_decision_log = list(self.checkpoint.coordinator_decision_log)
+        self.coordinator_open_watchpoints = list(self.checkpoint.coordinator_open_watchpoints)
         self.agent_scheduler.agent_name_counters.update(self.checkpoint.agent_name_counters)
         if self.checkpoint.coordinator_name:
             self.workgroups.global_workgroup.saved_agent_names[CoordinatorAgent.role_name] = (
@@ -958,15 +1190,72 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         self.save_checkpoint()
         return relayed
 
+    def notify_operator_direction_queued(
+        self,
+        notice: str,
+        *,
+        sender: str = "coordinator",
+    ) -> list[str]:
+        """Queue a non-preempting inbox note for active/saved workers and wake idle `Explorer` slots."""
+        cleaned = notice.strip()
+        if not cleaned or self.shutting_down:
+            return []
+        sender_label = BaseAgent.sender_label(sender)
+        notified: list[str] = []
+        seen_members: set[str] = set()
+        for member in (
+            *self.agent_scheduler.active_agents,
+            *self.agent_scheduler.dormant_agents,
+        ):
+            is_dormant = member in self.agent_scheduler.dormant_agents
+            if (
+                member.agent_runtime.closed
+                or member.state == AgentState.FAILED
+                or (member.state == AgentState.RETIRED and not is_dormant)
+                or member.role_name not in (ExplorerAgent.role_name, ExperimenterAgent.role_name)
+            ):
+                continue
+            full_name = member.get_full_name()
+            if full_name in seen_members:
+                continue
+            seen_members.add(full_name)
+            member.add_to_inbox(cleaned, sender=sender_label)
+            notified.append(full_name)
+        for workgroup_name in (EXPLORERS_WORKGROUP_NAME, EXPERIMENTERS_WORKGROUP_NAME):
+            if workgroup_name == EXPERIMENTERS_WORKGROUP_NAME and not self.has_team_experimenter():
+                continue
+            existing_group = self.workgroups.workgroups_by_name.get(workgroup_name)
+            pending_names = dict.fromkeys(
+                (
+                    *self.saved_workgroup_member_names(workgroup_name),
+                    *(existing_group.saved_inboxes.keys() if existing_group is not None else ()),
+                )
+            )
+            for saved_name in pending_names:
+                if existing_group is not None and saved_name in existing_group.agents:
+                    continue
+                full_name = f"{workgroup_name}/{saved_name}"
+                if full_name in seen_members:
+                    continue
+                target_group = self.workgroups.ensure(workgroup_name)
+                target_group.stash_saved_inbox(
+                    saved_name,
+                    [{"sender": sender_label, "message": cleaned}],
+                )
+                seen_members.add(full_name)
+                notified.append(full_name)
+        self.explorers.wake_all()
+        self.save_checkpoint()
+        return notified
+
     async def on_coordinator_task_revised(
         self,
         previous: TaskRevision,
         current: TaskRevision,
     ) -> None:
-        """Sync units, grow slots if authorized quota expanded, and steer healthy in-flight workers."""
-        self.experiments.sync_units_from_revision()
-        new_max = self.authorized_explorer_slots()
-        self.explorers.ensure_slot_capacity(new_max)
+        """Sync units, grow Explorer/Experimenter worker pools if authorized quota expanded, and steer healthy workers."""
+        self.experiments.sync_units_from_revision(previous=previous, current=current)
+        self.ensure_worker_pool_capacity()
         await self.checker_sidecar.sync_with_parent(current)
         if not self.same_task_requirements(previous, current):
             intent_path = operator_intent_file_path(self.session_directory)
@@ -978,6 +1267,20 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             return
         self.explorers.wake_all()
         self.experiments.notify_queue()
+        self.save_checkpoint()
+
+    async def on_external_task_revision(self, revision: TaskRevision) -> None:
+        """Apply externally persisted `TaskRevision` updates, preserving dynamic units unless explicitly modified."""
+        prior_revision = (
+            self.task.task_revisions[-2] if len(self.task.task_revisions) >= 2 else None
+        )
+        await super().on_external_task_revision(revision)
+        self.experiments.sync_units_from_revision(previous=prior_revision, current=revision)
+        self.ensure_worker_pool_capacity()
+        await self.checker_sidecar.sync_with_parent(revision)
+        self.explorers.wake_all()
+        self.experiments.notify_queue()
+        self.save_checkpoint()
 
     def mark_watchdog_sidecar_running(self, *, running: bool) -> None:
         """Record whether the attached `sidecar-watchdog` subworkflow is active."""
@@ -1055,6 +1358,132 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             self.experiments.notify_queue()
         return delivered
 
+    def _match_watchdog_explorer_slot(self, target: str) -> ExplorerSlot | None:
+        """Resolve an `ExplorerSlot` by live agent, saved agent name, slot alias, or `#<item_id>`."""
+        if ExplorerAgent.role_name not in self.watchdog_preemptable_role_names:
+            return None
+        clean = target.strip().strip("\"'`").strip()
+        if not clean:
+            return None
+        item_token = clean.lstrip("#") if clean.startswith("#") else ""
+        for slot in self.explorers.slots:
+            if slot.agent is not None and clean in (
+                slot.agent.get_full_name(),
+                slot.agent.agent_name,
+            ):
+                return slot
+            default_short = slot.saved_agent_name or f"explorer-{slot.slot_index + 1}"
+            aliases = {
+                default_short,
+                f"{EXPLORERS_WORKGROUP_NAME}/{default_short}",
+                f"slot-{slot.slot_index}",
+                f"{EXPLORERS_WORKGROUP_NAME}/slot-{slot.slot_index}",
+                f"explorer-{slot.slot_index + 1}",
+                f"{EXPLORERS_WORKGROUP_NAME}/explorer-{slot.slot_index + 1}",
+            }
+            if clean in aliases:
+                return slot
+            if item_token and slot.active_item_id == item_token:
+                return slot
+        return None
+
+    def _resolve_item_patch_base(self, item: ExplorationItem) -> tuple[str | None, str | None]:
+        """Resolve `(base_workspace_path, base_git_commit)` from `item`'s clean parent node or root checkout."""
+        item_ws = (
+            Path(item.code_workspace_path).resolve()
+            if item.code_workspace_path and Path(item.code_workspace_path).is_dir()
+            else None
+        )
+        parent_ids: list[str] = []
+        if item.provisioned_from_parent_id:
+            parent_ids.append(item.provisioned_from_parent_id)
+        for pid in item.parent_exploration_ids:
+            if pid and pid not in parent_ids:
+                parent_ids.append(pid)
+        if item.exploration_id != BASELINE_ID and BASELINE_ID not in parent_ids:
+            parent_ids.append(BASELINE_ID)
+        for pid in parent_ids:
+            with suppress(FileNotFoundError):
+                parent_item = self.exploration_pool.get(pid)
+                parent_ws_path = (
+                    Path(parent_item.code_workspace_path).resolve()
+                    if parent_item.code_workspace_path
+                    and Path(parent_item.code_workspace_path).is_dir()
+                    else None
+                )
+                parent_fp = (
+                    parent_item.verified_workspace_fingerprint
+                    or parent_item.submitted_workspace_fingerprint
+                )
+                parent_commit = (
+                    resolve_clean_parent_git_commit(
+                        item_ws,
+                        baseline_workspace_path=parent_ws_path,
+                        baseline_fingerprint=parent_fp,
+                    )
+                    if item_ws is not None
+                    else (resolve_git_head(parent_ws_path) if parent_ws_path is not None else None)
+                )
+                if parent_ws_path is not None or parent_commit is not None:
+                    return (
+                        str(parent_ws_path) if parent_ws_path is not None else None,
+                        parent_commit,
+                    )
+        record = read_session_workflow_record(self.session_directory) or {}
+        raw_wd = record.get("working_directory")
+        if isinstance(raw_wd, str) and raw_wd.strip():
+            root_path = Path(raw_wd.strip()).expanduser()
+            if root_path.is_dir():
+                resolved_root = root_path.resolve()
+                return str(resolved_root), resolve_git_head(resolved_root)
+        return None, None
+
+    def _enrich_preserved_node_briefing(
+        self,
+        slot: ExplorerSlot,
+        briefing: Turn1Briefing,
+        *,
+        archive_patch: str | None,
+    ) -> Turn1Briefing:
+        """Append live workspace diff summary, safety patch path, and preserved slot drafts to `briefing`."""
+        facts = list(briefing.verified_code_and_env_facts)
+        if slot.active_item_id:
+            with suppress(FileNotFoundError):
+                item = self.exploration_pool.get(slot.active_item_id)
+                item_dir = self.exploration_pool.item_directory(slot.active_item_id, item.name)
+                ws_block = ""
+                if item.code_workspace_path and Path(item.code_workspace_path).is_dir():
+                    ws_lines = collect_workspace_numstat_lines(Path(item.code_workspace_path))
+                    if ws_lines:
+                        ws_block = "\n" + "\n".join(ws_lines)
+                patch_note = f" | safety_patch=`{archive_patch}`" if archive_patch else ""
+                facts.append(
+                    VerifiedFact(
+                        source=str((item_dir / item.exploration_record_path).resolve()),
+                        fact=(
+                            f"Preserved candidate `#{slot.active_item_id}` (`{item.name}`) in step "
+                            f"`{slot.state}` (workspace=`{item.code_workspace_path}`{patch_note}). "
+                            f"Inspect existing edits before modifying or submitting.{ws_block}"
+                        ),
+                    )
+                )
+        draft_dir = self.workflow_runtime_directory / "drafts" / f"slot-{slot.slot_index}"
+        for draft_name in ("record_draft.md", "spec_draft.md"):
+            draft_path = draft_dir / draft_name
+            if draft_path.is_file():
+                with suppress(OSError):
+                    if draft_path.stat().st_size > 0:
+                        facts.append(
+                            VerifiedFact(
+                                source=str(draft_path.resolve()),
+                                fact=(
+                                    f"Preserved slot draft `{draft_name}` (`{draft_path.resolve()}`): "
+                                    f"review and update before calling the step submission tool."
+                                ),
+                            )
+                        )
+        return briefing.model_copy(update={"verified_code_and_env_facts": tuple(facts)})
+
     async def execute_watchdog_kick(
         self,
         target_member: str,
@@ -1062,29 +1491,48 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         briefing: Turn1Briefing,
         reason: str,
         requires_restudy: bool,
+        preserve_node: bool = False,
         sender: str,
     ) -> bool:
         """Execute `<1s` decentralized `kick_and_respawn` on `target_member` and tear down held leases."""
         target = target_member.strip().strip("\"'`").strip()
-        slot = next(
-            (
-                s
-                for s in self.explorers.slots
-                if s.agent is not None
-                and s.agent.role_name in self.watchdog_preemptable_role_names
-                and target in (s.agent.get_full_name(), s.agent.agent_name)
-            ),
-            None,
-        )
-        if slot is not None and slot.agent is not None:
+        slot = self._match_watchdog_explorer_slot(target)
+        if slot is not None:
+            if slot.state == ExplorerStep.BLIND_CHECK:
+                return False
+            if slot.state == ExplorerStep.AWAIT_EXPERIMENT and slot.active_item_id == BASELINE_ID:
+                return False
+
+            slot_short_name = (
+                slot.agent.agent_name
+                if slot.agent is not None
+                else (slot.saved_agent_name or f"explorer-{slot.slot_index + 1}")
+            )
+            slot_member_name = (
+                slot.agent.get_full_name()
+                if slot.agent is not None
+                else f"{EXPLORERS_WORKGROUP_NAME}/{slot_short_name}"
+            )
+            effective_preserve = (
+                True
+                if slot.active_item_id == BASELINE_ID
+                else (preserve_node and slot.active_item_id is not None)
+            )
             reset_ws: str | None = None
+            snapshot_ws: str | None = None
             archive_patch: str | None = None
-            if slot.active_item_id and slot.active_item_id != BASELINE_ID:
+            base_ws: str | None = None
+            base_commit: str | None = None
+
+            if slot.active_item_id:
                 active_eid = slot.active_item_id
                 with suppress(FileNotFoundError):
                     item = self.exploration_pool.get(active_eid)
+                    base_ws, base_commit = await asyncio.to_thread(
+                        self._resolve_item_patch_base,
+                        item,
+                    )
                     if item.code_workspace_path and Path(item.code_workspace_path).is_dir():
-                        reset_ws = item.code_workspace_path
                         attempts_dir = (
                             self.exploration_pool.item_directory(active_eid, item.name) / "attempts"
                         )
@@ -1094,27 +1542,161 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                             else 1
                         )
                         archive_patch = str(attempts_dir / f"attempt-{seq}.patch")
+                        if effective_preserve:
+                            snapshot_ws = item.code_workspace_path
+                        else:
+                            reset_ws = item.code_workspace_path
+
+            if effective_preserve:
+                slot.preserve_existing_drafts_once = True
+                slot.kick_preserve_node = True
+                slot.kick_reset_target = (
+                    slot.state
+                    if slot.active_item_id == BASELINE_ID
+                    else (
+                        ExplorerStep.CONCLUDE_EXPLORATION
+                        if slot.state == ExplorerStep.CONCLUDE_EXPLORATION
+                        else ExplorerStep.IMPLEMENT_AND_PROBE
+                    )
+                )
+                briefing = await asyncio.to_thread(
+                    self._enrich_preserved_node_briefing,
+                    slot,
+                    briefing,
+                    archive_patch=archive_patch,
+                )
+            else:
+                slot.preserve_existing_drafts_once = False
+                slot.kick_preserve_node = False
+                if requires_restudy or (preserve_node and slot.state == ExplorerStep.STUDY_PRIMARY):
+                    reset_target = (
+                        ExplorerStep.STUDY_PRIMARY
+                        if self.explorers.primary_study_owner_slot in (None, slot.slot_index)
+                        else self.explorers.default_reset_origin()
+                    )
+                elif not self.has_baseline_item():
+                    if preserve_node and slot.state in (
+                        ExplorerStep.ADOPT_REFERENCE,
+                        ExplorerStep.PREPARE_BASELINE,
+                    ):
+                        reset_target = slot.state
+                    else:
+                        reset_target = self.explorers.default_reset_origin()
+                else:
+                    reset_target = ExplorerStep.SELECT_DIRECTION
+                slot.kick_reset_target = reset_target
+
+            if slot.active_item_id and slot.active_item_id != BASELINE_ID:
                 await teardown_kicked_explorer_slot_lease(
                     self.experiments,
-                    active_item_id=active_eid,
-                    explorer_member_name=slot.agent.get_full_name(),
+                    active_item_id=slot.active_item_id,
+                    explorer_member_name=slot_member_name,
                     kick_reason=reason,
+                    preserve_node=effective_preserve,
                 )
 
-            slot.kick_reset_target = (
-                ExplorerStep.STUDY_PRIMARY if requires_restudy else ExplorerStep.SELECT_DIRECTION
-            )
-            kicked = await slot.agent.kick_and_respawn(
-                KickDirective(
+            if slot.agent is not None:
+                directive = KickDirective(
                     reason=reason,
                     sender=sender,
                     briefing=briefing,
                     reset_workspace_path=reset_ws,
+                    snapshot_workspace_path=snapshot_ws,
                     archive_patch_path=archive_patch,
+                    base_workspace_path=base_ws,
+                    base_git_commit=base_commit,
                 )
+                was_mid_turn = (
+                    slot.agent.foreground_turn_lock.locked() or slot.agent.agent_runtime.turn_active
+                )
+                kicked = await slot.agent.kick_and_respawn(directive)
+                if kicked and not was_mid_turn and slot.state != ExplorerStep.AWAIT_EXPERIMENT:
+                    self.explorers.apply_in_flight_kick_reset(
+                        slot,
+                        AgentKickedTurnError(directive, agent=slot.agent),
+                    )
+                    if slot.state == ExplorerStep.STUDY_PRIMARY:
+                        if self.explorers.primary_study_owner_slot in (None, slot.slot_index):
+                            self.explorers.primary_study_owner_slot = slot.slot_index
+                    elif self.explorers.primary_study_owner_slot == slot.slot_index:
+                        self.explorers.primary_study_owner_slot = None
+                    if slot.state in (ExplorerStep.PREPARE_BASELINE, ExplorerStep.ADOPT_REFERENCE):
+                        if self.explorers.baseline_claim_owner_slot in (None, slot.slot_index):
+                            self.explorers.baseline_claim_owner_slot = slot.slot_index
+                    elif self.explorers.baseline_claim_owner_slot == slot.slot_index:
+                        self.explorers.baseline_claim_owner_slot = None
+                    self.save_checkpoint()
+                self.explorers.wake_all()
+                return kicked
+
+            base_checkout = Path(base_ws) if base_ws else None
+            if reset_ws:
+                await asyncio.to_thread(
+                    archive_and_reset_git_workspace,
+                    Path(reset_ws),
+                    Path(archive_patch) if archive_patch else None,
+                    base_checkout=base_checkout,
+                    base_git_commit=base_commit,
+                )
+            elif snapshot_ws and archive_patch:
+                await asyncio.to_thread(
+                    snapshot_git_workspace_patch,
+                    Path(snapshot_ws),
+                    Path(archive_patch),
+                    base_checkout=base_checkout,
+                    base_git_commit=base_commit,
+                )
+
+            if (
+                not effective_preserve
+                and slot.active_item_id
+                and slot.active_item_id != BASELINE_ID
+            ):
+                eid = slot.active_item_id
+                with suppress(FileNotFoundError):
+                    item = self.exploration_pool.get(eid)
+                    if item.status in ("exploring", "pending_confirmation"):
+                        self.exploration_pool.update(
+                            eid,
+                            status="retired",
+                            branch_stop_reason=f"Watchdog circuit-breaker respawn: {reason}",
+                        )
+                        slot.dead_ends.append(
+                            DeadEndAutopsy(
+                                attempted_route=f"#{eid} ({item.name})",
+                                physical_falsification=reason,
+                                archived_patch_path=archive_patch,
+                            )
+                        )
+                slot.active_item_id = None
+                slot.pending_conclusion = None
+                slot.prose_fix_used = False
+                slot.live_focus = None
+                slot.feedback = None
+            elif effective_preserve and slot.active_item_id:
+                with suppress(FileNotFoundError):
+                    item = self.exploration_pool.get(slot.active_item_id)
+                    if item.status == "pending_confirmation":
+                        self.exploration_pool.update(slot.active_item_id, status="exploring")
+
+            next_target = slot.kick_reset_target or self.explorers.default_reset_origin()
+            slot.kick_reset_target = None
+            slot.kick_preserve_node = False
+            if slot.state != ExplorerStep.AWAIT_EXPERIMENT:
+                slot.state = next_target
+            write_pending_turn1_briefing(
+                self.workflow_runtime_directory,
+                slot_member_name,
+                kind=briefing.kind,
+                reason=reason,
+                role=ExplorerAgent.role_name,
+                slot_reserved=True,
+                briefing=briefing,
             )
+            slot.pending_failover_briefing_member = slot_member_name
+            self.save_checkpoint()
             self.explorers.wake_all()
-            return kicked
+            return True
 
         exp_member = next(
             (
@@ -1211,7 +1793,31 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                         *existing[1:],
                     ]
                 else:
-                    roles_map[role_name] = [AgentAllocation.model_validate({"quota": norm_quota})]
+                    donor = next(
+                        (
+                            alloc
+                            for allocs in roles_map.values()
+                            for alloc in allocs
+                            if alloc.quota != 0
+                        ),
+                        None,
+                    )
+                    if donor is not None:
+                        roles_map[role_name] = [
+                            donor.model_copy(
+                                update={"quota": norm_quota, "specialty": "", "skills": ()}
+                            )
+                        ]
+                    else:
+                        roles_map[role_name] = [
+                            AgentAllocation.model_validate(
+                                {
+                                    "model": self.config.entry_model or "gpt-5.4",
+                                    "effort": self.config.entry_effort or "high",
+                                    "quota": norm_quota,
+                                }
+                            )
+                        ]
                 updated_quotas[role_name] = norm_quota
             if updated_quotas:
                 team = rev.task_submission.agent_team
@@ -1225,8 +1831,11 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                     elastic_slots=team.elastic_slots,
                 ):
                     pass
+                self.ensure_worker_pool_capacity()
                 self.experiments.notify_queue()
         self.explorers.wake_all()
+        if invalidated or demoted or updated_quotas:
+            self.save_checkpoint()
         return {
             "invalidated": invalidated,
             "demoted": demoted,
@@ -1348,6 +1957,8 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                 self.node_overlays[eid] = None
                 continue
             src_path = Path(rebase_session_internal_path(src, self.session_directory)).expanduser()
+            if src_path.is_file() and src_path.name == "workflow.py":
+                src_path = src_path.parent
             if not src_path.is_dir():
                 archived = resolve_archived_workflow_source(self.session_directory, src)
                 if archived is None:
@@ -1419,10 +2030,11 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                 --> apply_active_overlay_assets() + write active_workflow.json + sync_live_overlay_team()
                 --> [on subsequent hook/template fault]: rollback_overlay() in <1ms to fallback stack
         """
-        overlay = compile_workflow_overlay(self, candidate_dir)
+        overlay = await asyncio.to_thread(compile_workflow_overlay, self, candidate_dir)
         switched_at = round(self.task.elapsed_seconds, 3)
         with suppress(OSError):
-            archive_prior_session_workflow(
+            await asyncio.to_thread(
+                archive_prior_session_workflow,
                 self.session_directory,
                 overlay.package_dir,
                 action="hot_switch",
@@ -1449,7 +2061,8 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         self.active_overlay = overlay
         self.apply_active_overlay_assets()
         if not self.storage_abandoned:
-            write_active_workflow_state(
+            await asyncio.to_thread(
+                write_active_workflow_state,
                 self.session_directory,
                 host_workflow_spec=str(self.config.workflow_name),
                 status="active",
@@ -1479,7 +2092,9 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                     except OVERLAY_COMPILE_ERRORS as error:
                         logger.warning("Rejected live workflow switch to {}: {}", raw_target, error)
                         if not self.storage_abandoned:
-                            write_active_workflow_state(
+                            err_tb = traceback.format_exc()
+                            await asyncio.to_thread(
+                                write_active_workflow_state,
                                 self.session_directory,
                                 host_workflow_spec=str(self.config.workflow_name),
                                 status="rejected",
@@ -1487,7 +2102,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                                 fallback_dir=(
                                     self.active_overlay.package_dir if self.active_overlay else None
                                 ),
-                                error=traceback.format_exc(),
+                                error=err_tb,
                                 switched_at_elapsed_seconds=self.task.elapsed_seconds,
                             )
             await asyncio.sleep(WorkflowConfig.STOP_POLL_INTERVAL_SECONDS)
@@ -1500,6 +2115,9 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             cap = type(self).explorer_quota_cap
         else:
             self.knowledge_base.builtin_roots = overlay.knowledge_base_dirs
+            overlay_skills = getattr(overlay.workflow_cls, "skills", ())
+            if overlay_skills:
+                self.refresh_session_skills(overlay_skills, working_directory=overlay.package_dir)
             raw_cap = getattr(overlay.workflow_cls, "explorer_quota_cap", None)
             cap = (
                 raw_cap
@@ -1508,6 +2126,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             )
         self.explorer_quota_cap = cap
         for member in (*self.agent_scheduler.active_agents, *self.agent_scheduler.dormant_agents):
+            member.agent_runtime.skill_directories = member.mounted_skill_directories()
             member.sync_extra_role_tools(self.extra_role_tools(member))
             if isinstance(member, ExperimenterAgent) or (
                 isinstance(member, ExplorerAgent)
@@ -1535,6 +2154,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             ):
                 pass
             await self.checker_sidecar.sync_with_parent(current_rev)
+            self.ensure_worker_pool_capacity()
             self.explorers.wake_all()
             self.experiments.notify_queue()
         finally:
@@ -1598,8 +2218,9 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                     fallback_dir=fallback_target,
                     error=tb,
                     switched_at_elapsed_seconds=switched_at,
+                    snapshot_portable=False,
                 )
-        self.evict_overlay_if_unused(failed_overlay)
+        evict_dynamic_workflow_package(failed_overlay.workflow_cls, force=True)
 
     def invoke_overlay_hook(
         self,
@@ -1744,7 +2365,22 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         submission: ExplorationSubmission,
         record_markdown: str,
     ) -> None:
-        """Validate a candidate direction proposal before SQLite registration."""
+        """Validate a derived candidate direction proposal before SQLite registration."""
+        if not submission.parent_exploration_ids:
+            raise WorkflowValidationError(
+                "Derived exploration proposals require at least one parent anchor in `parent_exploration_ids`."
+            )
+        if not record_markdown.strip():
+            raise WorkflowValidationError(
+                "Provide non-empty mechanism hypothesis and design notes in `record_draft.md` or `description`."
+            )
+        if (
+            submission.code_workspace_path is not None
+            and not Path(submission.code_workspace_path).expanduser().is_dir()
+        ):
+            raise WorkflowValidationError(
+                f"Declared `code_workspace_path` does not exist on disk: `{submission.code_workspace_path}`."
+            )
         overlay = self.dispatch_overlay(self.active_overlay)
         if overlay is not None:
             self.invoke_overlay_hook(
@@ -1795,7 +2431,47 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         item: ExplorationItem,
         report: ExperimentReport,
     ) -> None:
-        """Validate a parsed `ExperimentReport` before persisting measurements."""
+        """Validate physical cleanup, evidence, and `artifacts/` contracts on `ExperimentReport` before persisting."""
+        if not report.resources_released:
+            raise WorkflowValidationError(
+                "Release all per-item processes, ports, and hardware locks and set `resources_released=true` in `experiment_report.json` before submitting."
+            )
+        if not (report.summary or "").strip() and not report.text.strip():
+            raise WorkflowValidationError(
+                "Provide a non-empty `experiment_summary` and `experiment_report.md` body before submitting."
+            )
+        valid_rows = [m for m in report.measurements if m.status == "valid"]
+        if valid_rows:
+            if any(m.value is None or not m.evidence.strip() for m in valid_rows):
+                raise WorkflowValidationError(
+                    "Every `'valid'` measurement row requires a finite numeric `value` and a non-empty `evidence` citation."
+                )
+            if not any(cmd.strip() for cmd in report.experiment_commands):
+                raise WorkflowValidationError(
+                    "Record the executed evaluation command(s) in `experiment_commands` when reporting `'valid'` measurements."
+                )
+            if (
+                item.code_workspace_path
+                and not Path(item.code_workspace_path).expanduser().is_dir()
+            ):
+                raise WorkflowValidationError(
+                    f"Candidate workspace `{item.code_workspace_path}` is missing on disk for `'valid'` report submission."
+                )
+            if item.exploration_id:
+                item_dir: Path | None = None
+                with suppress(FileNotFoundError):
+                    self.exploration_pool.get(item.exploration_id)
+                    item_dir = self.exploration_pool.item_directory(item.exploration_id, item.name)
+                if item_dir is not None:
+                    artifacts_dir = item_dir / "artifacts"
+                    has_artifacts = False
+                    if artifacts_dir.is_dir():
+                        with suppress(OSError):
+                            has_artifacts = any(artifacts_dir.iterdir())
+                    if not has_artifacts:
+                        raise WorkflowValidationError(
+                            f"Reporting `'valid'` measurements on `#{item.exploration_id}` requires non-empty raw evaluation outputs under `{artifacts_dir}`."
+                        )
         overlay = self.overlay_for_node(item.exploration_id)
         if overlay is not None:
             self.invoke_overlay_hook(
@@ -1817,7 +2493,28 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         publish: bool,
         conclusion_markdown: str | None = None,
     ) -> None:
-        """Validate an Explorer's conclusion or promotion submission."""
+        """Validate physical workspace and `'valid'`-measurement backing on conclusion or promotion submissions."""
+        if not analysis_summary.strip():
+            raise WorkflowValidationError(
+                "Provide a non-empty `analysis_summary` explaining the measured outcome or promotion basis."
+            )
+        clean_adopted = [c.strip() for c in adopted_conditions if c and c.strip()]
+        if (publish or action == "finish") and item.exploration_id != BASELINE_ID:
+            if (
+                item.code_workspace_path
+                and not Path(item.code_workspace_path).expanduser().is_dir()
+            ):
+                raise WorkflowValidationError(
+                    f"Cannot promote `#{item.exploration_id}` because its checkout `{item.code_workspace_path}` is missing on disk."
+                )
+            if clean_adopted:
+                adoptable = set(item.adoptable_conditions)
+                unbacked = [cond for cond in clean_adopted if cond not in adoptable]
+                if unbacked:
+                    raise WorkflowValidationError(
+                        f"Cannot adopt condition(s) {unbacked!r} on `#{item.exploration_id}` without all-`'valid'` measurements "
+                        f"(adoptable conditions: {sorted(adoptable)!r}); pass `adopted_conditions=[]` for stepping-stone promotions or run a valid evaluation first."
+                    )
         overlay = self.overlay_for_node(item.exploration_id)
         if overlay is not None:
             self.invoke_overlay_hook(
@@ -1843,35 +2540,6 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         without rolling back promotion on non-zero exit.
         """
         return await execute_default_mature_promotion_hook(self, item)
-
-    def effective_watchdog_interval_seconds(
-        self,
-        interval_seconds: int | None,
-        *,
-        time_budget: float | None = None,
-    ) -> float:
-        """Retained public SDK hook returning Watchdog fallback interval bounds."""
-        overlay = self.dispatch_overlay(self.active_overlay)
-        if overlay is None:
-            return self.base_watchdog_interval_seconds(interval_seconds, time_budget=time_budget)
-        result = self.invoke_overlay_hook(
-            "effective_watchdog_interval_seconds",
-            self.base_watchdog_interval_seconds,
-            interval_seconds,
-            overlay=overlay,
-            time_budget=time_budget,
-        )
-        if (
-            not isinstance(result, bool)
-            and isinstance(result, (int, float))
-            and math.isfinite(result)
-            and result >= 60.0
-        ):
-            return float(result)
-        self.rollback_overlay(
-            overlay, "effective_watchdog_interval_seconds", ValueError("Invalid interval")
-        )
-        return self.base_watchdog_interval_seconds(interval_seconds, time_budget=time_budget)
 
     def extra_prompt_context(self) -> dict[str, object]:
         """Return workflow-scoped Jinja2 variables merged into `render_role_prompt`."""
@@ -1899,6 +2567,10 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             ),
             "knowledge_base": self.knowledge_base,
             "reference_sessions": self.reference_sessions,
+            "session_skills": self.session_skills,
+            "session_skills_directory": (
+                (self.session_skills_root / "skills").resolve() if self.session_skills else None
+            ),
             "pace_telemetry": self.pace_telemetry(),
             "has_experimenter": self.has_team_experimenter(),
         }

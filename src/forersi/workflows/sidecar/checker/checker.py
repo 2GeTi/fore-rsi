@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -50,6 +51,7 @@ type RejectionKind = Literal["none", "prose_only", "premise_or_bloat"]
 type ConclusionValidator = Callable[[ExplorationItem, Sequence[str], bool, str], None]
 
 __all__ = [
+    "UNATTENDED_CHECKER_TURN_TIMEOUT_SECONDS",
     "CheckerAgent",
     "ConclusionValidator",
     "CoordinatorAgent",
@@ -63,6 +65,8 @@ __all__ = [
     "collect_shared_reference_frame_paths",
     "provision_verification_workspace",
 ]
+
+UNATTENDED_CHECKER_TURN_TIMEOUT_SECONDS = 1800.0
 
 SHARED_REFERENCE_FRAME_SPECS: tuple[tuple[str, str], ...] = (
     ("Target bottleneck & capability-probe profile", "target_profile.md"),
@@ -83,7 +87,7 @@ class KnowledgeNoteProposal(BaseModel):
     )
     title: SingleLineText = Field(description="Concise technical article title.")
     summary: SingleLineText = Field(
-        description="1-line index summary stating applicability boundaries."
+        description="1-line index summary stating target sub-problem, applicability premises, and reuse payoff."
     )
     body_markdown: RequiredText = Field(
         description="5-section bold-free knowledge article Markdown (`# Title`, Motivation, Principles and Analysis, Method, Results and Boundaries, References)."
@@ -142,12 +146,9 @@ class PublicationVerdict(BaseModel):
     )
     independent_reconstruction: RequiredText = Field(
         description=(
-            "Independent summary stating: (1) the governing review/domain principles re-read and "
-            "applied; (2) what actually changed across complete post-edit source files, upstream "
-            "callers, downstream consumers, and rendered prompts/docs (never from `git diff` hunks "
-            "alone); and (3) what raw runtime outputs (`artifacts/`, step-by-step or "
-            "sample-by-sample actual behavior distributions, and raw logs) showed relative to `#0`, "
-            "external floors, and target ceilings."
+            "Concise summary of the applied review principles, full post-edit modules and callers "
+            "verified on disk, and raw `artifacts/` behavior compared against `#0`, external floors, "
+            "and target ceilings."
         )
     )
     adversarial_probe_attempted: RequiredText = Field(
@@ -261,6 +262,11 @@ class CheckerAgent(BaseAgent):
     """Fresh-context cross-family blind reviewer for `--reference` adoption and candidate promotions."""
 
     role_name = "Checker"
+    mounts_session_skills = False
+    allows_team_messaging = False
+    turn_timeout_seconds = UNATTENDED_CHECKER_TURN_TIMEOUT_SECONDS
+    turn_timeout_retry_limit = 0
+    activity_kind = "reviewing"
     reference_tools = ExpectedToolCalls(
         step="check_reference_adoption",
         tools=frozenset({"submit_reference_check"}),
@@ -295,9 +301,17 @@ class CheckerAgent(BaseAgent):
         super().__init__(agent_name, workgroup, agent_config, workflow=workflow, tools=tools)
         self.refresh_system_prompt()
 
+    def active_usage_node_ids(self) -> tuple[str, ...]:
+        """Expose candidate exploration ID(s) under blind review in the active turn."""
+        return tuple(self.expected_candidate_specs)
+
     def build_publication_verification_prompt(
         self,
         specs: Sequence[PublicationCandidateSpec],
+        *,
+        telemetry_header_override: str | None = None,
+        local_operator_intent_path: Path | None = None,
+        steering_feedback: str | None = None,
     ) -> str:
         """Assemble the de-primed blind-check prompt: principles -> raw evidence -> on-disk claim to falsify -> restated principles."""
         target_dir = self.workflow.resolve_target_session_dir()
@@ -321,29 +335,16 @@ class CheckerAgent(BaseAgent):
         )
         stops_txt = format_human_list(stop_conditions, empty="none declared", code=True)
 
-        # 1. Governing principles and verification charter first (before any metrics or claims).
-        blocks = [
-            f"Please run a fresh, zero-context blind verification on session `{target_dir}`. "
-            f"{task_file_line}, the operator charter is at `{operator_intent_file_path(target_dir)}`, "
-            f"declared whole-task stop conditions are {stops_txt}, and our verification standards on "
-            f"disk are {standards}."
-        ]
-
-        # 2. Objective on-disk telemetry, shared reference frame, raw source checkouts, and artifacts/.
-        header = build_zero_prose_telemetry_header(
-            target_dir,
-            candidate_ids=[s.exploration_id for s in specs],
-        )
-        blocks.append(f"\n### Raw On-Disk Evidence & Source Checkouts (Inspect First)\n\n{header}")
-        ref_frame_items = collect_shared_reference_frame_paths(target_dir)
-        if ref_frame_items:
-            blocks.append(
-                "\nShared reference-frame files on disk (open and verify before touching author prose):"
+        header = (
+            telemetry_header_override
+            if telemetry_header_override is not None
+            else build_zero_prose_telemetry_header(
+                target_dir,
+                candidate_ids=[s.exploration_id for s in specs],
             )
-            for ref_label, ref_path in ref_frame_items:
-                blocks.append(f"- {ref_label}: `{ref_path}`")
-
-        falsification_entries: list[str] = []
+        )
+        ref_frame_items = collect_shared_reference_frame_paths(target_dir)
+        candidate_entries: list[dict[str, object]] = []
         claims_dir = self.workflow.workflow_runtime_directory / "author_claims"
         claims_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         for spec in specs:
@@ -368,71 +369,44 @@ class CheckerAgent(BaseAgent):
                 empty="none (stepping-stone / infrastructure / external-floor parity candidate)",
                 code=True,
             )
-            blocks.append(
-                f"\n### Candidate `#{spec.exploration_id}`: `{item.name}` — Raw Evidence Paths\n"
-                f"- Review scope: {mode_txt}; requested `adopted_conditions`: {req_conds}\n"
-                f"- Isolated source checkout to read in full (with upstream callers and downstream consumers): `{checkout}`\n"
-                f"- Raw `artifacts/` directory (ground truth for `#0` parity, convergence, and output distributions): `{artifacts_dir}`\n"
-                f"- Experiment report JSON: `{item_dir / 'experiment_report.json'}`"
-            )
-
             claim_file = write_candidate_author_claim_file(claims_dir, spec=spec, item=item)
-            note_clause = (
-                f"; includes attached `{spec.knowledge_note.kind}` knowledge note proposal "
-                f"`{spec.knowledge_note.relative_path}` to verify for primary-artifact grounding "
-                "before setting `approve_knowledge_note`"
-                if spec.knowledge_note is not None
-                else ""
+            candidate_entries.append(
+                {
+                    "exploration_id": spec.exploration_id,
+                    "name": item.name,
+                    "review_scope": mode_txt,
+                    "requested_adopted_conditions": req_conds,
+                    "checkout_path": checkout,
+                    "artifacts_dir": artifacts_dir,
+                    "experiment_report_json_path": item_dir / "experiment_report.json",
+                    "claim_file_path": claim_file,
+                    "exploration_record_path": item_dir / item.exploration_record_path,
+                    "knowledge_note_kind": (
+                        spec.knowledge_note.kind if spec.knowledge_note is not None else ""
+                    ),
+                    "knowledge_note_rel_path": (
+                        spec.knowledge_note.relative_path if spec.knowledge_note is not None else ""
+                    ),
+                }
             )
-            falsification_entries.append(
-                f"- Candidate `#{spec.exploration_id}` (`{item.name}`): author claim & reflection "
-                f"stored on disk at `{claim_file}`{note_clause}; author working record at "
-                f"`{item_dir / item.exploration_record_path}`."
-            )
-
-        # 3. Untrusted author claim on disk last, framed explicitly as hypotheses to test and falsify.
-        blocks.append(
-            "\n### Untrusted Author Claims on Disk to Falsify (Open Only After Raw Inspection)\n"
-            "Author prose is deliberately kept on disk rather than inlined above so it cannot "
-            "prime your reading of the code or raw measurements. Only after you have inspected "
-            "`shared/operator_intent.md`, the shared reference-frame files, complete post-edit "
-            "source modules (and their callers/consumers), and raw `artifacts/` (and run any "
-            "independent probes, unseen salts, or holdout checks required by `shared/operator_intent.md`), "
-            "open the author files below and treat every claim as a hypothesis to test and falsify:\n"
-            + "\n".join(falsification_entries)
+        primary_eid = specs[0].exploration_id if len(specs) == 1 else None
+        return self.workflow.render_role_prompt(
+            "checker/verify_publication.j2",
+            {
+                "target_session_directory": target_dir,
+                "task_file_line": task_file_line,
+                "operator_intent_path": operator_intent_file_path(target_dir),
+                "local_operator_intent_path": local_operator_intent_path,
+                "steering_feedback": steering_feedback,
+                "stop_conditions_text": stops_txt,
+                "standards_text": standards,
+                "telemetry_header": header,
+                "reference_frame_items": ref_frame_items,
+                "candidate_entries": candidate_entries,
+                "tool": "submit_publication_check",
+            },
+            exploration_id=primary_eid,
         )
-
-        # 4. Restate the core blind-verification principles at the end before verdict submission.
-        blocks.append(
-            "\n### Closing Verification Principles & Verdict Contract (Restated)\n"
-            "Keep these blind-review principles front of mind as you decide and call "
-            "`submit_publication_check`:\n"
-            "1. Never judge from `git diff` hunks or summary scalars alone: use `git diff` only "
-            "to locate touched files, read complete post-edit modules plus upstream callers and "
-            "downstream consumers (checking single-owner state, call-chain wiring, and zero `_foo` "
-            "helpers or unit-test/trial-remnant bloat), read full rendered prompts or doc chapters "
-            "outside the diff when touched, and unpack raw `artifacts/` behavior distributions and "
-            "logs alongside independent boundary/holdout probes mandated by `shared/operator_intent.md`.\n"
-            "2. Anchor on real user value (`Effectiveness × Efficiency ÷ Cost`) against the full "
-            "external reference frame: verify 100% `#0` workload parity and judge distance to `#0`, "
-            "permissible external floors, and declared leaderboard/target ceilings. Approve clean "
-            "external-floor reproductions, verified evaluation infrastructure, or clean dead-path "
-            "decomposition stepping stones with `adopted_conditions=[]`.\n"
-            "3. Classify rejections honestly: reject with `rejection_kind='premise_or_bloat'` "
-            "(never `'prose_only'`) any candidate that bypasses a known stronger permissible "
-            "external floor to reinvent a weak wheel, cuts training or optimization short far below "
-            "target, leaves wrapper/unit-test/dead-code bloat, drops charter requirements on "
-            "`publish=true` / `is_finish=true`, or hides degenerate output behavior or silent "
-            "fallbacks behind a scalar gain over `#0`. Reserve `'prose_only'` strictly for valid, "
-            "clean implementations whose conclusion wording overstated a minor detail.\n"
-            "4. Speak everything aloud in plain human prose: write a clear conversational reply "
-            "and record in `independent_reconstruction` and `reason` (a) the governing principles "
-            "applied, (b) what you verified firsthand across full modules, probes, and raw "
-            "`artifacts/`, and (c) how the candidate stands against `#0`, external floors, and "
-            "target ceilings (plus whether each author claim held up or was falsified), then call "
-            "`submit_publication_check`."
-        )
-        return "\n".join(blocks)
 
     async def verify_publication_batch(
         self,
@@ -451,13 +425,28 @@ class CheckerAgent(BaseAgent):
                     +-- approved --> validate conclusion hook & optional stop_confirmation
                     +-> rejected --> classify premise_or_bloat vs prose_only
         """
+        target_dir = self.workflow.resolve_target_session_dir()
+        local_intent_path, steering_feedback = await self.workflow.acquire_steering_context(
+            self,
+            target_dir,
+        )
         await self.reset_conversation()
         primary_eid = specs[0].exploration_id if len(specs) == 1 else None
         self.refresh_system_prompt(exploration_id=primary_eid)
         self.pending_publication_check = None
         self.expected_candidate_specs = {s.exploration_id: s for s in specs}
         self.active_conclusion_validator = validate_conclusion_fn
-        prompt = self.build_publication_verification_prompt(specs)
+        precomputed_header = await asyncio.to_thread(
+            build_zero_prose_telemetry_header,
+            target_dir,
+            candidate_ids=[s.exploration_id for s in specs],
+        )
+        prompt = self.build_publication_verification_prompt(
+            specs,
+            telemetry_header_override=precomputed_header,
+            local_operator_intent_path=local_intent_path,
+            steering_feedback=steering_feedback,
+        )
         prior_bound = self.temporary_bound_node_ids
         self.temporary_bound_node_ids = tuple(
             s.exploration_id for s in specs if s.exploration_id != BASELINE_ID
@@ -467,14 +456,15 @@ class CheckerAgent(BaseAgent):
                 prompt,
                 self.publication_tools,
                 retry_prompt=(
-                    "Please give a brief summary reply if you have not already, then submit your "
-                    "blind review verdict via `submit_publication_check`."
+                    "Your visible blind-review analysis is already in context: call "
+                    "`submit_publication_check` directly now without repeating your prose."
                 ),
             )
             if not ok or self.pending_publication_check is None:
                 raise RuntimeError(
                     f"{self.get_full_name()} did not call `submit_publication_check`."
                 )
+            await self.workflow.commit_consumed_steering_feedback(steering_feedback)
             return self.pending_publication_check
         finally:
             self.temporary_bound_node_ids = prior_bound
@@ -483,49 +473,59 @@ class CheckerAgent(BaseAgent):
 
     async def verify_reference_adoption(self, plan_summary: str) -> ReferenceCheckDecision:
         """Run a fresh zero-context blind check on a `--reference` adoption plan."""
+        target_dir = self.workflow.resolve_target_session_dir()
+        local_intent_path, steering_feedback = await self.workflow.acquire_steering_context(
+            self,
+            target_dir,
+        )
         await self.reset_conversation()
         self.refresh_system_prompt()
         self.pending_reference_decision = None
-        target_dir = self.workflow.resolve_target_session_dir()
         intent_path = operator_intent_file_path(target_dir)
         standards = ", ".join(
             f"`{p}`" for p in resolve_principle_paths(("eval", "code_review", "oversight"))
         )
-        ref_frame_lines = "".join(
-            f"- {label}: `{path}`\n"
-            for label, path in collect_shared_reference_frame_paths(target_dir)
-        )
-        prompt = (
-            f"{build_zero_prose_telemetry_header(target_dir)}\n\n"
-            f"Please run a fresh, zero-context blind check on the proposed `--reference` frontier "
-            f"adoption plan for session `{target_dir}` (operator charter: `{intent_path}`; "
-            f"standards on disk: {standards}).\n"
-            f"{ref_frame_lines}\n"
-            f"{plan_summary}\n\n"
-            "Open the referenced primary checkouts, raw measurements, and task constraints directly "
-            "on disk to confirm workload and invariant compatibility, write a clear brief reply "
-            "with what you verified, and call `submit_reference_check`."
+        telemetry_hdr = await asyncio.to_thread(build_zero_prose_telemetry_header, target_dir)
+        prompt = self.workflow.render_role_prompt(
+            "checker/verify_reference_adoption.j2",
+            {
+                "telemetry_header": telemetry_hdr,
+                "target_session_directory": target_dir,
+                "operator_intent_path": intent_path,
+                "local_operator_intent_path": local_intent_path,
+                "steering_feedback": steering_feedback,
+                "standards_text": standards,
+                "reference_frame_items": collect_shared_reference_frame_paths(target_dir),
+                "plan_summary": plan_summary,
+                "tool": "submit_reference_check",
+            },
         )
         ok = await self.request_submission(
             prompt,
             self.reference_tools,
             retry_prompt=(
-                "Please give a brief summary reply if needed and submit your verdict via "
-                "`submit_reference_check`."
+                "Your visible analysis is already in context: call `submit_reference_check` "
+                "directly now without repeating your prose."
             ),
         )
         if not ok or self.pending_reference_decision is None:
             raise RuntimeError(f"{self.get_full_name()} did not call `submit_reference_check`.")
+        await self.workflow.commit_consumed_steering_feedback(steering_feedback)
         return self.pending_reference_decision
 
     def refresh_system_prompt(self, *, exploration_id: str | None = None) -> None:
         """Render `common/system.j2` + `checker/system.j2` across active overlay/parent prompt roots."""
+        role_context = {"role_name": self.role_name}
         prompt = merge_prompts(
             [
-                self.workflow.render_role_prompt("common/system.j2", exploration_id=exploration_id),
+                self.workflow.render_role_prompt(
+                    "common/system.j2",
+                    role_context,
+                    exploration_id=exploration_id,
+                ),
                 self.workflow.render_role_prompt(
                     "checker/system.j2",
-                    {"role_name": self.role_name},
+                    role_context,
                     exploration_id=exploration_id,
                 ),
             ]
@@ -639,7 +639,7 @@ def write_candidate_author_claim_file(
     safe_id = "".join(ch if ch.isalnum() or ch in "-_." else "-" for ch in spec.exploration_id)
     claim_path = (claims_dir / f"candidate-{safe_id or 'item'}.md").resolve()
     sections = [
-        f"# Untrusted Author Submission to Falsify — Candidate `#{spec.exploration_id}` (`{item.name}`)",
+        f"# Untrusted Author Submission to Falsify: Candidate `#{spec.exploration_id}` (`{item.name}`)",
         "",
         "Treat every statement below as an author hypothesis to test against complete source modules, "
         "raw `artifacts/`, and independent probe/holdout runs.",

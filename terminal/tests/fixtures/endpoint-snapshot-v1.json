@@ -2,24 +2,8 @@
   "boot_id": "boot-v1",
   "revision": 7,
   "config_diagnostic": "endpoint warning",
-  "product_announcement": {
-    "version": "1.0.0",
-    "id": "announcement-v1",
-    "title": "Announcement",
-    "body": "Body",
-    "preview": false
-  },
-  "update_available": "1.0.1",
-  "update_install_command": "herdr update",
   "server_keybindings_toml": "[keys]",
-  "latest_release_notes_available": true,
   "integration_updates_available": true,
-  "worktree_directory": "/worktrees",
-  "release_notes": {
-    "version": "1.0.1",
-    "body": "Notes",
-    "preview": true
-  },
   "focused_workspace_id": "w1",
   "focused_tab_id": "w1:t1",
   "focused_pane_id": "w1:p1",

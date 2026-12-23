@@ -1,4 +1,4 @@
-use crate::api::schema::{PaneInfo, ResponseResult, SessionSnapshot};
+use crate::api::types::{PaneInfo, ResponseResult, SessionSnapshot};
 use crate::app::App;
 
 use super::responses::encode_success;
@@ -80,7 +80,7 @@ impl App {
 
 #[cfg(test)]
 mod tests {
-    use crate::api::schema::{EmptyParams, Method, ResponseResult, SuccessResponse};
+    use crate::api::types::{EmptyParams, Method, ResponseResult, SuccessResponse};
     use crate::{config::Config, workspace::Workspace};
 
     fn app_with_two_tabs() -> crate::app::App {
@@ -103,7 +103,7 @@ mod tests {
     #[test]
     fn session_snapshot_bootstraps_runtime_resources() {
         let mut app = app_with_two_tabs();
-        let response = app.handle_api_request(crate::api::schema::Request {
+        let response = app.handle_api_request(crate::api::types::Request {
             id: "req_snapshot".into(),
             method: Method::SessionSnapshot(EmptyParams::default()),
         });

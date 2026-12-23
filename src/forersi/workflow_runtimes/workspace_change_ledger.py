@@ -11,9 +11,12 @@ empty cold-start baseline) without `HEAD`-vs-`HEAD` blind spots or arbitrary `mt
 
 from __future__ import annotations
 
+import ast
 import difflib
+import hashlib
+import re
 import subprocess
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from pathlib import Path
 
@@ -41,8 +44,11 @@ WORKSPACE_PATCH_FILENAME = "workspace.patch"
 __all__ = [
     "WORKSPACE_PATCH_FILENAME",
     "collect_session_shared_diff_lines",
+    "collect_subsystem_caller_graph",
     "collect_workspace_file_deltas",
     "collect_workspace_numstat_lines",
+    "compute_session_tree_review_digest",
+    "resolve_clean_parent_git_commit",
 ]
 
 
@@ -786,3 +792,187 @@ def resolve_reference_shared_baseline(session_dir: Path) -> tuple[str, Path] | N
             if ref_shared.is_dir():
                 return ref_session_dir.name, ref_shared
     return None
+
+
+_NON_PY_SYMBOL_DEF_RE = re.compile(
+    r"^\s*(?:pub\s+)?(?:export\s+)?(?:async\s+)?(?:fn|struct|enum|trait|class|interface|def)\s+([A-Za-z_][A-Za-z0-9_]{2,})\b",
+    re.MULTILINE,
+)
+
+
+def collect_subsystem_caller_graph(
+    workspace_path: Path | None,
+    touched_relative_paths: Sequence[str],
+    *,
+    max_symbols: int = 6,
+    max_callers_per_symbol: int = 5,
+) -> dict[str, object]:
+    """Map upstream local module imports and downstream workspace callers for modified symbols."""
+    if workspace_path is None or not workspace_path.is_dir() or not touched_relative_paths:
+        return {"upstream_dependencies": (), "downstream_callers": ()}
+
+    root = workspace_path.expanduser().resolve()
+    rel_list = list_non_ignored_workspace_files(
+        root,
+        skipped_dirs=FINGERPRINT_SKIPPED_DIRS,
+        ignored_suffixes=FINGERPRINT_IGNORED_SUFFIXES,
+        skip_egg_info=True,
+    )
+    if not rel_list:
+        return {"upstream_dependencies": (), "downstream_callers": ()}
+    all_files = {rel_posix: root / rel_posix for rel_posix in rel_list}
+
+    module_stem_to_rel: dict[str, str] = {}
+    dotted_to_rel: dict[str, str] = {}
+    for rel_posix in all_files:
+        rel_obj = Path(rel_posix)
+        if rel_obj.suffix.lower() == ".py":
+            no_ext = rel_posix.removesuffix(".py")
+            parts = [p for p in no_ext.split("/") if p and p != "__init__"]
+            if parts:
+                dotted_to_rel[".".join(parts)] = rel_posix
+                if parts[0] == "src" and len(parts) > 1:
+                    dotted_to_rel[".".join(parts[1:])] = rel_posix
+                module_stem_to_rel.setdefault(parts[-1], rel_posix)
+
+    touched_set = {str(p).replace("\\", "/").strip("/") for p in touched_relative_paths if p}
+    defined_symbols: list[tuple[str, str]] = []
+    seen_symbols: set[str] = set()
+    upstream_deps: list[str] = []
+
+    for rel_posix in sorted(touched_set):
+        file_path = all_files.get(rel_posix)
+        if file_path is None or not file_path.is_file():
+            continue
+        try:
+            if file_path.stat().st_size > MAX_DIFFABLE_TEXT_BYTES:
+                continue
+            source_text = file_path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+
+        if file_path.suffix.lower() == ".py":
+            with suppress(SyntaxError, ValueError):
+                tree = ast.parse(source_text, filename=rel_posix)
+                for node in tree.body:
+                    if (
+                        isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+                        and len(node.name) >= 3
+                        and node.name not in seen_symbols
+                    ):
+                        seen_symbols.add(node.name)
+                        defined_symbols.append((node.name, rel_posix))
+                for sub in ast.walk(tree):
+                    imported_mod: str | None = None
+                    if isinstance(sub, ast.ImportFrom) and sub.module:
+                        imported_mod = sub.module
+                    elif isinstance(sub, ast.Import):
+                        for alias in sub.names:
+                            if alias.name in dotted_to_rel:
+                                target_rel = dotted_to_rel[alias.name]
+                                if (
+                                    target_rel not in touched_set
+                                    and target_rel not in upstream_deps
+                                ):
+                                    upstream_deps.append(target_rel)
+                    if imported_mod:
+                        target_rel = dotted_to_rel.get(imported_mod) or module_stem_to_rel.get(
+                            imported_mod.rsplit(".", 1)[-1]
+                        )
+                        if (
+                            target_rel
+                            and target_rel not in touched_set
+                            and target_rel not in upstream_deps
+                        ):
+                            upstream_deps.append(target_rel)
+        else:
+            for match in _NON_PY_SYMBOL_DEF_RE.finditer(source_text):
+                sym = match.group(1)
+                if sym not in seen_symbols:
+                    seen_symbols.add(sym)
+                    defined_symbols.append((sym, rel_posix))
+
+    selected_symbols = defined_symbols[:max_symbols]
+    if not selected_symbols:
+        return {
+            "upstream_dependencies": tuple(upstream_deps[:6]),
+            "downstream_callers": (),
+        }
+
+    symbol_patterns = {sym: re.compile(rf"\b{re.escape(sym)}\b") for sym, _ in selected_symbols}
+    callers_by_symbol: dict[str, list[str]] = {sym: [] for sym, _ in selected_symbols}
+
+    scanned = 0
+    for rel_posix, candidate_file in sorted(all_files.items()):
+        if scanned >= 600:
+            break
+        if candidate_file.suffix.lower() in FINGERPRINT_IGNORED_SUFFIXES:
+            continue
+        try:
+            if candidate_file.stat().st_size > MAX_DIFFABLE_TEXT_BYTES:
+                continue
+            raw_bytes = candidate_file.read_bytes()
+        except OSError:
+            continue
+        if b"\x00" in raw_bytes[:4096]:
+            continue
+        scanned += 1
+        text = raw_bytes.decode("utf-8", errors="replace")
+        for sym, origin_rel in selected_symbols:
+            if rel_posix == origin_rel or len(callers_by_symbol[sym]) >= max_callers_per_symbol:
+                continue
+            if sym in text and symbol_patterns[sym].search(text):
+                callers_by_symbol[sym].append(rel_posix)
+
+    downstream = tuple(
+        (sym, origin_rel, tuple(callers_by_symbol[sym]))
+        for sym, origin_rel in selected_symbols
+        if callers_by_symbol[sym]
+    )
+    return {
+        "upstream_dependencies": tuple(upstream_deps[:6]),
+        "downstream_callers": downstream,
+    }
+
+
+def compute_session_tree_review_digest(
+    session_directory: Path,
+    *,
+    workspace_path: Path | None = None,
+) -> tuple[str, dict[str, str]]:
+    """Compute a deterministic SHA-256 content digest across the active workspace and `shared/`."""
+    resolved_session = session_directory.expanduser().resolve()
+    file_digests: dict[str, str] = {}
+
+    if workspace_path is not None and workspace_path.is_dir():
+        ws_root = workspace_path.expanduser().resolve()
+        ws_rels = list_non_ignored_workspace_files(
+            ws_root,
+            skipped_dirs=FINGERPRINT_SKIPPED_DIRS,
+            ignored_suffixes=FINGERPRINT_IGNORED_SUFFIXES,
+            skip_egg_info=True,
+        )
+        for rel_posix in sorted(ws_rels):
+            file_path = ws_root / rel_posix
+            with suppress(OSError):
+                st = file_path.stat()
+                if st.st_size <= MAX_DIFFABLE_TEXT_BYTES:
+                    digest = hashlib.sha256(file_path.read_bytes()).hexdigest()[:16]
+                else:
+                    digest = f"size:{st.st_size}:mtime:{st.st_mtime_ns}"
+                file_digests[f"ws:{rel_posix}"] = digest
+
+    shared_root = resolved_session / SHARED_DIR_NAME
+    for rel_posix, file_path in sorted(list_non_ephemeral_shared_files(shared_root).items()):
+        with suppress(OSError):
+            st = file_path.stat()
+            if st.st_size <= MAX_DIFFABLE_TEXT_BYTES:
+                digest = hashlib.sha256(file_path.read_bytes()).hexdigest()[:16]
+            else:
+                digest = f"size:{st.st_size}:mtime:{st.st_mtime_ns}"
+            file_digests[f"shared:{rel_posix}"] = digest
+
+    overall_hasher = hashlib.sha256()
+    for key, val in sorted(file_digests.items()):
+        overall_hasher.update(f"{key}={val}\n".encode())
+    return overall_hasher.hexdigest()[:16], file_digests

@@ -6,6 +6,10 @@
 from __future__ import annotations
 
 import re
+import subprocess
+import tempfile
+from collections.abc import Mapping
+from contextlib import suppress
 from pathlib import Path
 from subprocess import CalledProcessError
 from typing import TYPE_CHECKING
@@ -19,17 +23,39 @@ from forersi.agent_runtimes.account_profiles import (
     INVALID_API_KEY_RE,
     QUOTA_EXHAUSTED_RE,
     SESSION_AUTH_EXPIRED_RE,
+    classify_profile_quota_or_auth_fault,
+    is_burst_rate_limit_fault,
+    parse_burst_retry_delay_seconds,
 )
-from forersi.utils.paths import write_private_text
+from forersi.utils.paths import write_private_bytes
+from forersi.workflow_runtimes.git_lineage import (
+    MAX_SNAPSHOT_UNTRACKED_FILE_BYTES,
+    MAX_SNAPSHOT_UNTRACKED_TOTAL_BYTES,
+    is_safe_snapshot_symlink,
+)
 from forersi.workflow_runtimes.turn1_briefing import KickDirective
-from forersi.workflow_runtimes.workspace_provisioning import run_git
+from forersi.workflow_runtimes.workspace_patches import (
+    assemble_and_write_patch,
+    collect_directory_fallback_diff,
+)
+from forersi.workflow_runtimes.workspace_provisioning import (
+    clean_git_subprocess_env,
+    is_ignored_fingerprint_rel_path,
+    is_populated_checkout_directory,
+    resolve_git_head,
+    run_git,
+    safe_checkout_entry,
+)
 
 if TYPE_CHECKING:
     from forersi.workflow_runtimes.base_agent import BaseAgent
 
+EMPTY_GIT_TREE_SHA = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+
 __all__ = [
     "BURST_RATE_LIMIT_RE",
     "CONTEXT_OVERFLOW_RE",
+    "EMPTY_GIT_TREE_SHA",
     "GENERIC_QUOTA_EXCEEDED_RE",
     "INVALID_API_KEY_RE",
     "INVALID_MODEL_RE",
@@ -49,6 +75,7 @@ __all__ = [
     "classify_turn_error",
     "extract_quota_errors",
     "first_recoverable_fault",
+    "snapshot_git_workspace_patch",
 ]
 
 TURN_RUNTIME_EXCEPTIONS = (
@@ -89,7 +116,8 @@ CONTEXT_OVERFLOW_RE = re.compile(
     r"|request too large"
     r"|input(?: is)? too long"
     r"|context window[^\n]{0,60}(?:exceeded|full|limit)"
-    r"|turn ended: (?:MAX_TOKENS|MAX_TOKEN_BUDGET_EXCEEDED)\b",
+    r"|turn ended: (?:MAX_TOKENS|MAX_TOKEN_BUDGET_EXCEEDED)\b"
+    r"|\b400\b[^\n]{0,40}invalid input received",
     re.IGNORECASE,
 )
 
@@ -98,6 +126,10 @@ NON_RETRYABLE_TURN_RE = re.compile(
     r"|paused on an interactive tool confirmation"
     r"|\binput_required\b"
     r"|turn ended: (?:SAFETY|RECITATION|TERMINAL_CUSTOM_HOOK)\b"
+    r"|not available in your current location"
+    r"|user location is not supported"
+    r"|country, region, or territory not supported"
+    r"|\bunsupported_country_region_territory\b"
     r"|\b(?:thread|conversation|trajectory|session)\s+(?:id\s+)?['\"]?[0-9a-f-]{8,}['\"]?\s+not found\b"
     r"|no conversation found with session id",
     re.IGNORECASE,
@@ -168,10 +200,12 @@ def classify_turn_error(
       1. `AgentQuotaExhaustedError` (`0.0s`): billing/credits/plan capacity (`402`) or static
          invalid API key, excluding per-minute/per-second burst rate limits.
       2. `AgentContextOverflowError` (`0.0s`): prompt/context window overflow (`context_length_exceeded`,
-         `prompt is too long`, `turn ended: MAX_TOKENS`) eligible for automatic conversation rotation.
+         `prompt is too long`, `turn ended: MAX_TOKENS`) or poisoned-transcript `400 Invalid input
+         received` rejections eligible for bounded automatic conversation rotation.
       3. `AgentNonRetryableTurnError` (`0.0s`): operator cancellation, interactive prompt block,
-         safety/recitation stop, missing conversation/thread ID, or explicit invalid/unknown model
-         error before `model_verified` is established.
+         safety/recitation stop, unsupported region/location `400` blocks, missing
+         conversation/thread ID, or explicit invalid/unknown model error before `model_verified`
+         is established.
       4. `AgentTransientTurnError` (`5.0s` base): recoverable CLI session login expiry / account
          switch (`401` / `not logged in` / `auth timed out`), upstream `404 Requested entity was
          not found`, `408`/`429`/`500`/`502`/`503`/`504`/`529`, overload, or burst
@@ -187,10 +221,7 @@ def classify_turn_error(
     if isinstance(error, AgentNonRetryableTurnError):
         return error, 0.0
     detail = str(error).strip() or type(error).__name__
-    is_quota_phrase = bool(QUOTA_EXHAUSTED_RE.search(detail)) or (
-        bool(GENERIC_QUOTA_EXCEEDED_RE.search(detail))
-        and not bool(BURST_RATE_LIMIT_RE.search(detail))
-    )
+    is_quota_phrase, _ = classify_profile_quota_or_auth_fault(detail)
     if is_quota_phrase:
         return (
             AgentQuotaExhaustedError(
@@ -209,10 +240,17 @@ def classify_turn_error(
         not model_verified and INVALID_MODEL_RE.search(detail)
     ):
         return AgentNonRetryableTurnError(f"{agent_label} turn aborted: {detail}"), 0.0
+    burst_delay = (
+        parse_burst_retry_delay_seconds(detail) if is_burst_rate_limit_fault(detail) else None
+    )
     base_delay = (
-        5.0
-        if (UPSTREAM_TRANSIENT_RE.search(detail) or SESSION_AUTH_EXPIRED_RE.search(detail))
-        else 2.0
+        burst_delay
+        if burst_delay is not None
+        else (
+            5.0
+            if (UPSTREAM_TRANSIENT_RE.search(detail) or SESSION_AUTH_EXPIRED_RE.search(detail))
+            else 2.0
+        )
     )
     return AgentTransientTurnError(f"{agent_label} turn interrupted: {detail}"), base_delay
 
@@ -248,30 +286,218 @@ def extract_quota_errors(error: BaseException) -> list[AgentQuotaExhaustedError]
 # ------------------------------------------------------------------
 
 
+def _collect_bounded_patch_extra_paths(
+    resolved: Path,
+    *,
+    has_head: bool,
+    base_env: Mapping[str, str],
+    max_untracked_file_bytes: int,
+    max_untracked_total_bytes: int,
+) -> tuple[str, ...]:
+    """Collect non-ignored untracked and staged-new paths within byte caps, skipping oversized scratch artifacts."""
+    selected: list[str] = []
+    seen: set[str] = set()
+    total_extra_bytes = 0
+
+    def try_select(raw_entry: bytes, *, untracked: bool) -> None:
+        nonlocal total_extra_bytes
+        if not raw_entry:
+            return
+        decoded = raw_entry.decode("utf-8", errors="surrogateescape")
+        if decoded.endswith("/"):
+            return
+        rel_posix = Path(decoded).as_posix()
+        if rel_posix in seen or is_ignored_fingerprint_rel_path(rel_posix, untracked=untracked):
+            return
+        candidate = safe_checkout_entry(resolved, rel_posix)
+        if candidate is None:
+            return
+        if candidate.is_symlink():
+            if not is_safe_snapshot_symlink(resolved, candidate):
+                return
+            seen.add(rel_posix)
+            selected.append(rel_posix)
+            return
+        if not candidate.is_file():
+            return
+        try:
+            file_size = candidate.stat().st_size
+        except OSError:
+            return
+        if file_size > max_untracked_file_bytes:
+            return
+        if total_extra_bytes + file_size > max_untracked_total_bytes:
+            return
+        total_extra_bytes += file_size
+        seen.add(rel_posix)
+        selected.append(rel_posix)
+
+    untracked_proc = run_git(
+        resolved,
+        ["ls-files", "--others", "--exclude-standard", "-z"],
+        env=base_env,
+        timeout=30,
+        binary=True,
+    )
+    if untracked_proc.returncode == 0 and untracked_proc.stdout:
+        for raw_entry in untracked_proc.stdout.split(b"\x00"):
+            try_select(raw_entry, untracked=True)
+
+    staged_args = (
+        ["diff", "--cached", "--name-only", "--diff-filter=ACR", "-z"]
+        if has_head
+        else ["ls-files", "--cached", "-z"]
+    )
+    staged_proc = run_git(resolved, staged_args, env=base_env, timeout=30, binary=True)
+    if staged_proc.returncode == 0 and staged_proc.stdout:
+        for raw_entry in staged_proc.stdout.split(b"\x00"):
+            try_select(raw_entry, untracked=False)
+
+    selected.sort()
+    return tuple(selected)
+
+
+def snapshot_git_workspace_patch(
+    workspace_path: Path,
+    archive_patch_path: Path,
+    *,
+    base_checkout: Path | None = None,
+    base_git_commit: str | None = None,
+    base_parent_id: str | None = None,
+    max_untracked_file_bytes: int = MAX_SNAPSHOT_UNTRACKED_FILE_BYTES,
+    max_untracked_total_bytes: int = MAX_SNAPSHOT_UNTRACKED_TOTAL_BYTES,
+) -> bool:
+    """Export a lossless workspace diff to `archive_patch_path` with zero real Git index or `HEAD` mutation.
+
+    Compatible with linked `git worktree` checkouts (where `.git` is a regular file), standalone
+    Git repositories, and non-Git directories. Uses a fresh temporary `GIT_INDEX_FILE` populated via
+    `git read-tree` plus bounded untracked files so subsequent probe file deletions never leave `AD`
+    entries in the live workspace index.
+    """
+    resolved = workspace_path.expanduser().resolve()
+    if not resolved.is_dir():
+        return False
+    archive_target = archive_patch_path.expanduser().resolve()
+
+    if not (resolved / ".git").exists():
+        checkout_populated = is_populated_checkout_directory(resolved)
+        if base_checkout is not None and base_checkout.expanduser().is_dir():
+            status_hdr, diff_blocks, added_paths = collect_directory_fallback_diff(
+                resolved,
+                valid_base_checkout=base_checkout.expanduser().resolve(),
+                base_parent_id=base_parent_id,
+                checkout_is_populated=checkout_populated,
+            )
+        else:
+            with tempfile.TemporaryDirectory(prefix="forersi-empty-base-") as empty_dir:
+                status_hdr, diff_blocks, added_paths = collect_directory_fallback_diff(
+                    resolved,
+                    valid_base_checkout=Path(empty_dir).resolve(),
+                    base_parent_id=base_parent_id,
+                    checkout_is_populated=checkout_populated,
+                )
+        if not diff_blocks and not added_paths:
+            return False
+        archive_target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        assemble_and_write_patch(
+            resolved,
+            archive_target,
+            status_header=status_hdr,
+            diff_blocks=diff_blocks,
+            untracked_rel_paths=added_paths,
+        )
+        return archive_target.is_file()
+
+    base_env = clean_git_subprocess_env()
+    head_rev = resolve_git_head(resolved)
+    verified_base: str | None = None
+    if base_git_commit and base_git_commit.strip():
+        candidate_commit = base_git_commit.strip()
+        with suppress(OSError, subprocess.SubprocessError):
+            check_commit = run_git(
+                resolved,
+                ["cat-file", "-e", f"{candidate_commit}^{{commit}}"],
+                env=base_env,
+                timeout=5,
+            )
+            if check_commit.returncode == 0:
+                verified_base = candidate_commit
+
+    extra_paths = _collect_bounded_patch_extra_paths(
+        resolved,
+        has_head=(head_rev is not None),
+        base_env=base_env,
+        max_untracked_file_bytes=max_untracked_file_bytes,
+        max_untracked_total_bytes=max_untracked_total_bytes,
+    )
+    diff_target = verified_base or head_rev or EMPTY_GIT_TREE_SHA
+
+    try:
+        with tempfile.TemporaryDirectory(prefix="forersi-patch-index-") as temp_dir:
+            index_env = {**base_env, "GIT_INDEX_FILE": str(Path(temp_dir) / "index")}
+            if head_rev is not None:
+                run_git(resolved, ["read-tree", head_rev], env=index_env, timeout=30, check=True)
+                run_git(resolved, ["add", "-u"], env=index_env, timeout=60, check=True)
+            else:
+                run_git(resolved, ["read-tree", "--empty"], env=index_env, timeout=15, check=True)
+            if extra_paths:
+                encoded_paths = b"\x00".join(
+                    rel_path.encode("utf-8", errors="surrogateescape") for rel_path in extra_paths
+                )
+                run_git(
+                    resolved,
+                    ["add", "-f", "--pathspec-from-file=-", "--pathspec-file-nul"],
+                    git_flags=("--literal-pathspecs",),
+                    input_bytes=encoded_paths,
+                    env=index_env,
+                    timeout=60,
+                    check=True,
+                    binary=True,
+                )
+            diff_res = run_git(
+                resolved,
+                ["diff", "--binary", "--no-ext-diff", "--cached", diff_target],
+                git_flags=("-c", "core.quotepath=false", "-c", "core.autocrlf=false"),
+                env=index_env,
+                timeout=60,
+                binary=True,
+            )
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+    if diff_res.returncode != 0 or not diff_res.stdout:
+        return False
+    archive_target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    write_private_bytes(archive_target, diff_res.stdout)
+    return True
+
+
 def archive_and_reset_git_workspace(
     workspace_path: Path,
     archive_patch_path: Path | None = None,
+    *,
+    base_checkout: Path | None = None,
+    base_git_commit: str | None = None,
 ) -> bool:
     """Export any dirty diff from `workspace_path` to `archive_patch_path`, then reset to `HEAD`.
 
-    Called off the event loop by `BaseAgent.kick_and_respawn`. Stages intent-to-add (`git add -N .`)
-    before `git diff --binary HEAD` so newly created untracked files are preserved inside the
-    pathological `.patch` specimen before `git reset --hard HEAD` and `git clean -fdx` restore a
-    clean checkout.
+    Called off the event loop by `BaseAgent.kick_and_respawn`. Uses `snapshot_git_workspace_patch`
+    over a temporary `GIT_INDEX_FILE` before `git reset --hard HEAD` and `git clean -fdx` restore
+    a clean checkout.
     """
     resolved = workspace_path.expanduser().resolve()
-    if not resolved.is_dir() or not (resolved / ".git").exists():
+    if not resolved.is_dir():
         return False
     if archive_patch_path is not None:
-        run_git(resolved, ["add", "-N", "."])
-        diff_res = run_git(resolved, ["diff", "--binary", "HEAD"], binary=True)
-        if diff_res.returncode == 0 and diff_res.stdout:
-            archive_target = archive_patch_path.expanduser().resolve()
-            archive_target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            write_private_text(
-                archive_target,
-                diff_res.stdout.decode("utf-8", errors="replace"),
-            )
-    reset_res = run_git(resolved, ["reset", "--hard", "HEAD"])
-    clean_res = run_git(resolved, ["clean", "-fdx"])
+        snapshot_git_workspace_patch(
+            resolved,
+            archive_patch_path,
+            base_checkout=base_checkout,
+            base_git_commit=base_git_commit,
+        )
+    if not (resolved / ".git").exists():
+        return False
+    base_env = clean_git_subprocess_env()
+    reset_res = run_git(resolved, ["reset", "--hard", "HEAD"], env=base_env)
+    clean_res = run_git(resolved, ["clean", "-fdx"], env=base_env)
     return reset_res.returncode == 0 and clean_res.returncode == 0

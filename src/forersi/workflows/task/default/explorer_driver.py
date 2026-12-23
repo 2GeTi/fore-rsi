@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import subprocess
+from collections.abc import Sequence
 from contextlib import suppress
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -30,6 +31,7 @@ from forersi.workflow_runtimes.experiment_report import (
 from forersi.workflow_runtimes.exploration_pool import (
     ACTIVE_EXPLORATION_STATUSES,
     ExplorationItem,
+    ExplorationPool,
     compute_settled_since_primary_advance,
     is_zero_hardware_local_retirement,
     measure_self_retire_escalation,
@@ -55,6 +57,8 @@ from forersi.workflow_runtimes.turn1_briefing import (
     KickDirective,
     Turn1Briefing,
     VerifiedFact,
+    rebind_pending_turn1_briefing,
+    write_pending_turn1_briefing,
 )
 from forersi.workflow_runtimes.turn_errors import (
     AgentKickedTurnError,
@@ -65,6 +69,7 @@ from forersi.workflow_runtimes.working_register import (
     append_working_register_reminder,
     should_replenish_full_principles,
 )
+from forersi.workflow_runtimes.workspace_change_ledger import collect_workspace_numstat_lines
 from forersi.workflow_runtimes.workspace_patches import archive_retired_workspace
 from forersi.workflows.principles import resolve_principle_paths
 from forersi.workflows.sidecar.checker.checker import (
@@ -91,6 +96,13 @@ __all__ = [
 
 ARTIFACTS_DIR_NAME = "artifacts"
 IMPASSE_RESTUDY_STREAK = 3
+_FOUNDATION_STUDY_MODES: frozenset[str] = frozenset(
+    {
+        "cold_start",
+        "calibrate_baseline",
+        "refresh_reference_ceiling",
+    }
+)
 
 
 class ExplorerPoolDriver:
@@ -105,6 +117,7 @@ class ExplorerPoolDriver:
         self.baseline_claim_owner_slot: int | None = None
         self.last_all_parked_restudy_pool_count: int = -1
         self.has_published_blocker: bool = False
+        self._slot_tasks: dict[int, asyncio.Task[None]] = {}
 
     async def run_slot_loop(self, slot: ExplorerSlot, workspace_id: str) -> None:
         """Drive `slot` across `EXPLORER_STATE_GRAPH` with elastic zero-token sleep and clean kick resets.
@@ -147,6 +160,7 @@ class ExplorerPoolDriver:
 
             should_sleep = (
                 not can_proceed
+                or (self.workflow.has_pending_closeout_request() and slot.active_item_id is None)
                 or (
                     slot.active_item_id is None
                     and slot.slot_index >= desired
@@ -176,23 +190,45 @@ class ExplorerPoolDriver:
                 item = self.workflow.exploration_pool.get(slot.active_item_id)
                 if item.status == "retired":
                     slot.active_item_id = None
-                    next_step = slot.kick_reset_target or ExplorerStep.SELECT_DIRECTION
+                    slot.kick_preserve_node = False
+                    slot.preserve_existing_drafts_once = False
+                    default_origin = (
+                        ExplorerStep.SELECT_DIRECTION
+                        if self.workflow.has_baseline_item()
+                        else (
+                            ExplorerStep.ADOPT_REFERENCE
+                            if self.workflow.reference_sessions
+                            else ExplorerStep.PREPARE_BASELINE
+                        )
+                    )
+                    next_step = slot.kick_reset_target or default_origin
                     slot.kick_reset_target = None
+                    if (
+                        next_step == ExplorerStep.SELECT_DIRECTION
+                        and not self.workflow.has_baseline_item()
+                    ):
+                        next_step = default_origin
                     if next_step == ExplorerStep.STUDY_PRIMARY:
                         if self.primary_study_owner_slot in (None, slot.slot_index):
                             self.primary_study_owner_slot = slot.slot_index
                             slot.study_mode = "self_requested"
                         else:
-                            next_step = ExplorerStep.SELECT_DIRECTION
+                            next_step = default_origin
                 elif item.status == "exploring" and not item.experiment_result:
+                    slot.kick_reset_target = None
+                    slot.kick_preserve_node = False
                     slot.feedback = item.experiment_summary
                     next_step = ExplorerStep.IMPLEMENT_AND_PROBE
                 else:
+                    slot.kick_reset_target = None
+                    slot.kick_preserve_node = False
                     next_step = ExplorerStep.CONCLUDE_EXPLORATION
                 EXPLORER_STATE_GRAPH.validate_transition(
                     slot.state,
                     next_step,
-                    is_kick_reset=(next_step == ExplorerStep.STUDY_PRIMARY),
+                    is_kick_reset=(
+                        next_step in EXPLORER_STATE_GRAPH.reset_origins and item.status == "retired"
+                    ),
                 )
                 slot.state = next_step
                 self.workflow.save_checkpoint()
@@ -205,8 +241,11 @@ class ExplorerPoolDriver:
             agent.record_draft_path = record_draft
             agent.spec_draft_path = spec_draft
             agent.step_next_state = None
-            record_draft.unlink(missing_ok=True)
-            spec_draft.unlink(missing_ok=True)
+            if slot.preserve_existing_drafts_once:
+                slot.preserve_existing_drafts_once = False
+            else:
+                record_draft.unlink(missing_ok=True)
+                spec_draft.unlink(missing_ok=True)
 
             if slot.state == ExplorerStep.BLIND_CHECK:
                 await self.execute_blind_check_step(slot, agent)
@@ -217,7 +256,7 @@ class ExplorerPoolDriver:
             spec = EXPLORER_STATE_GRAPH.get(slot.state)
             assert spec.template is not None
             agent.refresh_system_prompt(exploration_id=slot.active_item_id)
-            prompt = self.render_slot_step_prompt(
+            prompt = await self.build_slot_step_prompt(
                 slot,
                 agent,
                 template=spec.template,
@@ -238,9 +277,9 @@ class ExplorerPoolDriver:
                         prompt,
                         spec.expected_tool_calls(),
                         retry_prompt=(
-                            f"Please give a brief clear summary reply if you have not already, "
-                            f"then complete the `{slot.state}` step by calling one of "
-                            f"{', '.join(f'`{t}`' for t in sorted(spec.exit_tools))}."
+                            f"Your visible analysis is already in context: call one of "
+                            f"{', '.join(f'`{t}`' for t in sorted(spec.exit_tools))} directly now "
+                            f"to complete `{slot.state}` without repeating your prose."
                         ),
                     )
                 finally:
@@ -263,51 +302,105 @@ class ExplorerPoolDriver:
                     self.primary_study_owner_slot = None
                     self.wake_all()
                 self.workflow.save_checkpoint()
+                if agent.post_submission_quota_error is not None:
+                    post_quota_err = agent.post_submission_quota_error
+                    agent.post_submission_quota_error = None
+                    await self.handle_explorer_quota_failover(
+                        slot,
+                        agent,
+                        post_quota_err,
+                        record_draft=record_draft,
+                        spec_draft=spec_draft,
+                    )
+                    continue
                 if next_state != ExplorerStep.BLIND_CHECK:
                     await agent.rotate_conversation_if_needed()
 
             except AgentKickedTurnError as kick:
-                if self.primary_study_owner_slot == slot.slot_index:
-                    self.primary_study_owner_slot = None
-                if self.baseline_claim_owner_slot == slot.slot_index:
-                    self.baseline_claim_owner_slot = None
                 self.apply_in_flight_kick_reset(slot, kick)
+                if slot.state == ExplorerStep.STUDY_PRIMARY:
+                    if self.primary_study_owner_slot in (None, slot.slot_index):
+                        self.primary_study_owner_slot = slot.slot_index
+                elif self.primary_study_owner_slot == slot.slot_index:
+                    self.primary_study_owner_slot = None
+                if slot.state in (ExplorerStep.PREPARE_BASELINE, ExplorerStep.ADOPT_REFERENCE):
+                    if self.baseline_claim_owner_slot in (None, slot.slot_index):
+                        self.baseline_claim_owner_slot = slot.slot_index
+                elif self.baseline_claim_owner_slot == slot.slot_index:
+                    self.baseline_claim_owner_slot = None
                 self.workflow.save_checkpoint()
             except AgentTransientTurnError:
                 await asyncio.sleep(1.0)
             except AgentQuotaExhaustedError as quota_err:
-                if self.primary_study_owner_slot == slot.slot_index:
-                    self.primary_study_owner_slot = None
-                if self.baseline_claim_owner_slot == slot.slot_index:
-                    self.baseline_claim_owner_slot = None
-                await self.handle_explorer_quota_failover(slot, agent, quota_err)
+                await self.handle_explorer_quota_failover(
+                    slot,
+                    agent,
+                    quota_err,
+                    record_draft=record_draft,
+                    spec_draft=spec_draft,
+                )
 
     # ------------------------------------------------------------------
     # Read-only slot scaling, focus snapshots, and step prompt assembly
     # ------------------------------------------------------------------
 
-    def desired_active_slots(self) -> int:
-        """Compute current dynamic active `Explorer` slot target (`1..authorized_max`)."""
-        max_slots = self.workflow.authorized_explorer_slots()
-        has_base = self.workflow.has_baseline_item()
-        has_profile = self.workflow.target_profile_path.is_file()
+    def is_foundation_ready(self) -> bool:
+        """Return `True` once `#0`, calibrated `target_profile.md`, and `experiment_runbook.md` are ready."""
+        self.workflow.refresh_baseline_profile_calibration()
+        has_settled_base = (
+            self.workflow.has_baseline_item() and self.workflow.checkpoint.baseline_settled
+        )
+        has_calibrated_profile = (
+            self.workflow.target_profile_path.is_file()
+            and self.workflow.checkpoint.target_profile_baseline_calibrated
+            and not (
+                self.workflow.reference_profile_needs_refresh
+                or self.workflow.checkpoint.reference_profile_needs_refresh
+            )
+        )
         runbook_ok = (
             not self.workflow.has_team_experimenter()
             or self.workflow.experiments.runbook_ready
             or self.workflow.runbook_path.is_file()
         )
-        foundation_ready = has_base and has_profile and runbook_ok
+        return has_settled_base and has_calibrated_profile and runbook_ok
+
+    def is_foundation_study_active(self) -> bool:
+        """Return `True` only when `primary_study_owner_slot` is executing a foundation study mode."""
+        owner_idx = self.primary_study_owner_slot
+        if owner_idx is None:
+            return False
+        if not self.is_foundation_ready():
+            return True
+        if 0 <= owner_idx < len(self.slots):
+            return (self.slots[owner_idx].study_mode or "cold_start") in _FOUNDATION_STUDY_MODES
+        return True
+
+    def desired_active_slots(self) -> int:
+        """Compute current dynamic active `Explorer` slot target (`1..authorized_max`)."""
+        max_slots = self.workflow.authorized_explorer_slots()
+        foundation_ready = self.is_foundation_ready()
+        foundation_study = self.is_foundation_study_active()
+        parallel_cold_start = (
+            max_slots >= 2
+            and not self.workflow.reference_sessions
+            and not self.workflow.checkpoint.baseline_settled
+        )
+        mid_run_study_slots = (
+            1 if (self.primary_study_owner_slot is not None and not foundation_study) else 0
+        )
         in_flight_bound = sum(1 for s in self.slots if s.active_item_id is not None)
         return compute_desired_active_explorers(
             authorized_max_slots=max_slots,
             foundation_ready=foundation_ready,
-            primary_study_in_progress=(self.primary_study_owner_slot is not None),
+            primary_study_in_progress=foundation_study,
             suggested_orthogonal_tracks=self.workflow.checkpoint.suggested_orthogonal_tracks,
             requested_directions_count=len(self.workflow.checkpoint.requested_directions),
             total_experiment_units=len(self.workflow.experiments.resource_units),
             queued_experiments_count=len(self.workflow.experiments.fifo_queue),
             in_flight_bound_slots=in_flight_bound,
-            remaining_budget_ratio=self.workflow.remaining_budget_ratio(),
+            parallel_cold_start_baseline=parallel_cold_start,
+            mid_run_study_slots=mid_run_study_slots,
         )
 
     def live_focuses(self) -> tuple[str, ...]:
@@ -335,7 +428,7 @@ class ExplorerPoolDriver:
             )
         return out
 
-    def render_slot_step_prompt(
+    def _render_slot_step_body(
         self,
         slot: ExplorerSlot,
         agent: ExplorerAgent,
@@ -343,8 +436,10 @@ class ExplorerPoolDriver:
         template: str,
         record_draft: Path,
         spec_draft: Path,
-    ) -> str:
-        """Render `common/user.j2` + the active small-step `.j2` template with exact disk paths."""
+        pool_items_all: list[ExplorationItem],
+        untested_leads: list[str] | None = None,
+    ) -> tuple[str, list[str], Path | None, bool]:
+        """Render `common/user.j2` + the active small-step `.j2` template body on the event loop."""
         rev = self.workflow.task.current_task
         assert rev is not None
         user_hdr = self.workflow.render_role_prompt(
@@ -365,10 +460,20 @@ class ExplorerPoolDriver:
             ),
             *resolve_principle_paths(("eval", "oversight", "code_style")),
         ]
-        pool_items_all = self.workflow.exploration_pool.list()
         stagnant_now = compute_settled_since_primary_advance(
             pool_items_all,
             landmarks=read_reference_landmarks(self.workflow.session_directory),
+        )
+        is_cycle_origin = slot.state == ExplorerStep.SELECT_DIRECTION
+        inflection_due = bool(slot.feedback) or (
+            slot.state == ExplorerStep.STUDY_PRIMARY
+            and slot.study_mode in ("refresh_reference_ceiling", "restudy_impasse")
+        )
+        replenish_due = should_replenish_full_principles(
+            turn_index=(len(pool_items_all) + 1) if is_cycle_origin else 1,
+            compacted=compaction_reanchor_due,
+            stage_inflection=inflection_due,
+            stagnant_streak=stagnant_now if is_cycle_origin else 0,
         )
         ctx: dict[str, Any] = {
             "task_file": rev.revision_file_path.resolve(),
@@ -377,18 +482,8 @@ class ExplorerPoolDriver:
             "feedback": slot.feedback,
             "comparison_catalog": self.workflow.comparison_catalog_summary(),
             "compaction_reanchor_due": compaction_reanchor_due,
-            "replenish_full_principles": should_replenish_full_principles(
-                turn_index=len(pool_items_all) + 1,
-                stride=2,
-                compacted=compaction_reanchor_due,
-                stage_inflection=bool(slot.feedback),
-                stagnant_streak=stagnant_now,
-            ),
-            "principle_reanchor_due": (
-                compaction_reanchor_due
-                or slot.state in (ExplorerStep.SELECT_DIRECTION, ExplorerStep.CONCLUDE_EXPLORATION)
-                or slot.study_mode in ("refresh_reference_ceiling", "restudy_impasse")
-            ),
+            "replenish_full_principles": replenish_due,
+            "principle_reanchor_due": replenish_due,
             "principle_reanchor_paths": reanchor_paths,
         }
 
@@ -413,6 +508,7 @@ class ExplorerPoolDriver:
                     "can_adopt_references": bool(
                         self.workflow.reference_sessions and not self.workflow.has_baseline_item()
                     ),
+                    "target_profile_exists": self.workflow.target_profile_path.is_file(),
                     "adoption_tool": "submit_reference_adoption",
                     "tool": "submit_exploration_item",
                 }
@@ -420,23 +516,15 @@ class ExplorerPoolDriver:
         elif slot.state == ExplorerStep.SELECT_DIRECTION:
             if slot.suggested_direction is None and self.workflow.checkpoint.requested_directions:
                 slot.suggested_direction = self.workflow.checkpoint.requested_directions.pop(0)
-            pool_items = self.workflow.exploration_pool.list()
-            ranked_mature = rank_mature_frontier_nodes(pool_items, include_baseline=True)
-            parent_item: ExplorationItem | None = ranked_mature[0] if ranked_mature else None
+            continuation_mature: ExplorationItem | None = None
             continuation_snapshot: ExplorationItem | None = None
             if slot.continuation_parent_id:
                 with suppress(FileNotFoundError):
                     cont_item = self.workflow.exploration_pool.get(slot.continuation_parent_id)
                     if cont_item.status == "mature":
-                        parent_item = cont_item
+                        continuation_mature = cont_item
                     else:
                         continuation_snapshot = cont_item
-            if parent_item is not None and parent_item.exploration_id:
-                pdir = self.workflow.exploration_pool.item_directory(
-                    parent_item.exploration_id, parent_item.name
-                )
-                ctx["exploration_item"] = parent_item
-                ctx["exploration_record_path"] = pdir / parent_item.exploration_record_path
             if continuation_snapshot is not None and continuation_snapshot.exploration_id:
                 cdir = self.workflow.exploration_pool.item_directory(
                     continuation_snapshot.exploration_id,
@@ -446,32 +534,62 @@ class ExplorerPoolDriver:
                 ctx["continuation_snapshot_record_path"] = (
                     cdir / continuation_snapshot.exploration_record_path
                 )
+            resolved_leads = (
+                untested_leads
+                if untested_leads is not None
+                else extract_session_untested_leads(
+                    self.workflow.research_corpus_path,
+                    pool_items_all,
+                )[:8]
+            )
             ctx.update(
                 {
+                    "starting_anchors": _select_starting_anchor_entries(
+                        self.workflow.exploration_pool,
+                        pool_items_all,
+                        continuation_mature=continuation_mature,
+                    ),
+                    "peer_slot_activities": _collect_peer_slot_activities(
+                        self.slots,
+                        pool_items_all,
+                        viewer_slot_index=slot.slot_index,
+                    ),
                     "suggested_direction": slot.suggested_direction,
                     "research_corpus_path": self.workflow.research_corpus_path,
-                    "untested_corpus_leads": extract_session_untested_leads(
-                        self.workflow.research_corpus_path,
-                        pool_items,
-                    )[:8],
-                    "settled_since_primary_advance": compute_settled_since_primary_advance(
-                        pool_items,
-                        landmarks=read_reference_landmarks(self.workflow.session_directory),
-                    ),
+                    "untested_corpus_leads": resolved_leads,
+                    "settled_since_primary_advance": stagnant_now,
                     "tool": "submit_exploration_item",
                     "study_tool": "request_primary_study",
                 }
             )
         elif slot.state in (ExplorerStep.IMPLEMENT_AND_PROBE, ExplorerStep.CONCLUDE_EXPLORATION):
             assert slot.active_item_id is not None
+            if (
+                slot.state == ExplorerStep.CONCLUDE_EXPLORATION
+                and slot.active_item_id == BASELINE_ID
+                and self.workflow.checkpoint.baseline_measured_profile_sha256 is None
+            ):
+                self.workflow.record_baseline_measured_profile_digest()
             item = self.workflow.exploration_pool.get(slot.active_item_id)
             item_dir = self.workflow.exploration_pool.item_directory(slot.active_item_id, item.name)
             parent_ws: list[tuple[str, str]] = []
             for pid in item.parent_exploration_ids:
                 with suppress(FileNotFoundError):
                     p_it = self.workflow.exploration_pool.get(pid)
-                    if p_it.code_workspace_path:
+                    if p_it.code_workspace_path and Path(p_it.code_workspace_path).is_dir():
                         parent_ws.append((pid, p_it.code_workspace_path))
+            reachability = (
+                self.workflow.checkpoint.network_reachability or probe_network_reachability()
+            )
+            self.workflow.checkpoint.network_reachability = reachability
+            primary_parent_id = (
+                item.parent_exploration_ids[0] if item.parent_exploration_ids else None
+            )
+            primary_parent_fallback = bool(
+                primary_parent_id
+                and item.provisioned_from_parent_id
+                and item.provisioned_from_parent_id != primary_parent_id
+            )
             ctx.update(
                 {
                     "exploration_item": item,
@@ -480,16 +598,16 @@ class ExplorerPoolDriver:
                     "experiment_report_markdown_path": item_dir
                     / EXPERIMENT_REPORT_MARKDOWN_FILENAME,
                     "research_corpus_path": self.workflow.research_corpus_path,
-                    "network_reachability": (
-                        self.workflow.checkpoint.network_reachability
-                        or probe_network_reachability()
-                    ),
+                    "network_reachability": reachability,
                     "parent_workspaces": parent_ws,
                     "parent_workspace_path": parent_ws[0][1] if parent_ws else None,
+                    "primary_parent_id": primary_parent_id,
+                    "primary_parent_fallback": primary_parent_fallback,
                     "provisioned_from_parent_id": item.provisioned_from_parent_id,
                     "calibrate_target_profile": (
                         slot.active_item_id == BASELINE_ID
                         and not self.workflow.checkpoint.target_profile_baseline_calibrated
+                        and self.primary_study_owner_slot in (None, slot.slot_index)
                     ),
                     "tool": (
                         "submit_exploration_update"
@@ -531,6 +649,27 @@ class ExplorerPoolDriver:
             )
         if slot.feedback:
             slot_rows.append(f"- Active step feedback: {slot.feedback}")
+        return merged, slot_rows, active_ws, compaction_reanchor_due
+
+    def render_slot_step_prompt(
+        self,
+        slot: ExplorerSlot,
+        agent: ExplorerAgent,
+        *,
+        template: str,
+        record_draft: Path,
+        spec_draft: Path,
+    ) -> str:
+        """Render `common/user.j2` + the active small-step `.j2` template with exact disk paths."""
+        pool_items_all = self.workflow.exploration_pool.list()
+        merged, slot_rows, active_ws, compaction_reanchor_due = self._render_slot_step_body(
+            slot,
+            agent,
+            template=template,
+            record_draft=record_draft,
+            spec_draft=spec_draft,
+            pool_items_all=pool_items_all,
+        )
         return append_working_register_reminder(
             merged,
             self.workflow.session_directory,
@@ -541,6 +680,59 @@ class ExplorerPoolDriver:
             dynamic_sections=(("Active Explorer Slot State & Invariants", slot_rows),),
             active_workspace=active_ws,
             default_topics=("eval", "oversight", "code_style"),
+            items=tuple(pool_items_all),
+        )
+
+    async def build_slot_step_prompt(
+        self,
+        slot: ExplorerSlot,
+        agent: ExplorerAgent,
+        *,
+        template: str,
+        record_draft: Path,
+        spec_draft: Path,
+    ) -> str:
+        """Assemble the active step prompt while offloading disk scans and network probes off the event loop."""
+        if not self.workflow.checkpoint.network_reachability and slot.state in (
+            ExplorerStep.STUDY_PRIMARY,
+            ExplorerStep.IMPLEMENT_AND_PROBE,
+            ExplorerStep.CONCLUDE_EXPLORATION,
+        ):
+            self.workflow.checkpoint.network_reachability = await asyncio.to_thread(
+                probe_network_reachability
+            )
+        pool_items_all = self.workflow.exploration_pool.list()
+        items_snapshot = tuple(pool_items_all)
+        untested_leads: list[str] | None = None
+        if slot.state == ExplorerStep.SELECT_DIRECTION:
+            untested_leads = (
+                await asyncio.to_thread(
+                    extract_session_untested_leads,
+                    self.workflow.research_corpus_path,
+                    items_snapshot,
+                )
+            )[:8]
+        merged, slot_rows, active_ws, compaction_reanchor_due = self._render_slot_step_body(
+            slot,
+            agent,
+            template=template,
+            record_draft=record_draft,
+            spec_draft=spec_draft,
+            pool_items_all=pool_items_all,
+            untested_leads=untested_leads,
+        )
+        return await asyncio.to_thread(
+            append_working_register_reminder,
+            merged,
+            self.workflow.session_directory,
+            active_step=str(slot.state),
+            active_member=agent.get_full_name(),
+            compaction_events=agent.observed_compaction_events,
+            compaction_reanchor_due=compaction_reanchor_due,
+            dynamic_sections=(("Active Explorer Slot State & Invariants", tuple(slot_rows)),),
+            active_workspace=active_ws,
+            default_topics=("eval", "oversight", "code_style"),
+            items=items_snapshot,
         )
 
     def build_slot_depoisoned_briefing(
@@ -696,15 +888,17 @@ class ExplorerPoolDriver:
             kind="kick",
             attribution_categories=("stochastic_worker_drift",),
             clarified_stage_goal=(
-                "Select and validate a distinct single-variable mechanism from a clean `mature` parent "
-                "after verifying primary upstream sources, bottleneck headroom in `target_profile.md`, "
-                "and a `<5-15s` discriminating local probe aligned with `#0`."
+                "Select and validate one causally attributable hypothesis (pushing a climbing route "
+                "further, keeping a parent's engineering foundation while swapping in a different "
+                "core solver approach, recombining complementary branches, or branching cleanly "
+                "from `#0`) after checking primary sources, bottleneck headroom in "
+                "`target_profile.md`, and a `<5-15s` capability probe aligned with `#0`."
             ),
             applicable_principles=(
                 "Proactively inspect firsthand raw content beyond `git diff` (`git diff` only locates changed files; read complete post-edit target source modules plus upstream callers and downstream consumers end to end, complete rendered prompts/docs, and raw `artifacts/` step-by-step or sample-by-sample behavior distributions and raw execution logs rather than diff hunks, summaries, or counters), re-read primary principle and code/doc style files in full without waiting for external reminders, and explicitly state the governing principles aloud in your output and `working_mode_reflection`.",
                 "Stand on the strongest permissible external floor (`cache/repos/`, solvers, or reference assets) by reading full core modules to reproduce, warm-start, or absorb at parity before layering original mechanisms; on open problems with no external floor, redesign the dominant bottleneck rather than micro-tuning weak baselines.",
                 "Separate wiring smoke checks from `<5-15s` bottleneck capability probes that test real headroom and intermediate physical observables on representative hard sub-problems; retire low-headroom or disproved premises immediately via `has_experiment=false, disproof_summary=...`.",
-                "Train and optimize thoroughly along the convergence trajectory to the expected target level (stopping early only when the asymptote plateaus far below target), open raw `artifacts/` directly after every run to dissect behavior distributions and loss breakdowns, and keep single-owner deep modules free of `_foo` helpers, wrapper glue, or newly added unit tests.",
+                "Train and optimize thoroughly along the convergence trajectory to the expected target level (stopping early only when the asymptote plateaus far below target), open raw `artifacts/` directly after every run to dissect behavior distributions and loss breakdowns, and keep single-owner deep modules free of shallow single-caller micro-helpers, wrapper glue, or newly added unit tests.",
             ),
             observed_defect_phenomena=(reason[:600],),
             verified_code_and_env_facts=tuple(facts),
@@ -724,6 +918,8 @@ class ExplorerPoolDriver:
         """Restore `ExplorerSlot` step positions and reconcile interrupted pool items."""
         saved_slots = list(self.workflow.checkpoint.explorer_pool_slots)
         self.slots = []
+        self.primary_study_owner_slot = None
+        self.baseline_claim_owner_slot = None
         claimed_items: set[str] = set()
         for idx, saved in enumerate(saved_slots):
             try:
@@ -753,11 +949,46 @@ class ExplorerPoolDriver:
                     step = ExplorerStep.SELECT_DIRECTION
             if item_id:
                 claimed_items.add(item_id)
+            restored_study_mode = None
+            if step == ExplorerStep.STUDY_PRIMARY and item_id is None:
+                if self.primary_study_owner_slot is None:
+                    self.primary_study_owner_slot = idx
+                    if (
+                        not self.workflow.target_profile_path.is_file()
+                        and not self.workflow.reference_sessions
+                    ):
+                        restored_study_mode = "cold_start"
+                    elif (
+                        self.workflow.reference_profile_needs_refresh
+                        or self.workflow.checkpoint.reference_profile_needs_refresh
+                    ):
+                        restored_study_mode = "refresh_reference_ceiling"
+                    elif (
+                        self.workflow.checkpoint.baseline_settled
+                        and not self.workflow.checkpoint.target_profile_baseline_calibrated
+                    ):
+                        restored_study_mode = "calibrate_baseline"
+                    elif self.workflow.checkpoint.impasse_restudy_pending:
+                        restored_study_mode = "restudy_impasse"
+                    else:
+                        restored_study_mode = "self_requested"
+                else:
+                    step = ExplorerStep.SELECT_DIRECTION
+            elif (
+                step in (ExplorerStep.PREPARE_BASELINE, ExplorerStep.ADOPT_REFERENCE)
+                and item_id is None
+                and not self.workflow.has_baseline_item()
+            ):
+                if self.baseline_claim_owner_slot is None:
+                    self.baseline_claim_owner_slot = idx
+                else:
+                    step = ExplorerStep.SELECT_DIRECTION
             self.slots.append(
                 ExplorerSlot(
                     slot_index=idx,
                     saved_agent_name=saved.explorer_name,
                     state=step,
+                    study_mode=restored_study_mode,  # type: ignore[arg-type]
                     active_item_id=item_id,
                     prose_fix_used=saved.prose_fix_used,
                     latest_working_mode_reflection=saved.latest_working_mode_reflection,
@@ -796,9 +1027,22 @@ class ExplorerPoolDriver:
                 claimed_items.add(eid)
 
     def ensure_slot_capacity(self, max_slots: int) -> None:
-        """Grow `self.slots` up to `max_slots` without dropping existing active slots."""
+        """Grow `self.slots` up to `max_slots` and spawn any missing active `run_slot_loop` coroutines."""
         while len(self.slots) < max(1, max_slots):
             self.slots.append(ExplorerSlot(slot_index=len(self.slots)))
+        workspace_id = self.workflow.active_pool_workspace_id
+        if workspace_id is None or self.workflow.should_stop_execution():
+            return
+        for slot in self.slots:
+            existing = self._slot_tasks.get(slot.slot_index)
+            if existing is None or existing.done():
+                self._slot_tasks[slot.slot_index] = self.workflow.spawn_pool_worker_task(
+                    self.run_slot_loop(slot, workspace_id)
+                )
+
+    def clear_slot_tasks(self) -> None:
+        """Clear tracked `run_slot_loop` handles when `run_workflow` tears down."""
+        self._slot_tasks.clear()
 
     def wake_all(self) -> None:
         """Wake parked or scaled-down `ExplorerSlot` coroutines and clear any all-parked blocker."""
@@ -843,11 +1087,27 @@ class ExplorerPoolDriver:
         trigger_slot: ExplorerSlot,
         *,
         reason: str,
+        member_name: str | None = None,
     ) -> ExplorerStep:
-        """Route one slot to `STUDY_PRIMARY` (`restudy_impasse`) or wake Watchdog & outer Supervisor."""
+        """Wake Watchdog when a slot parks, and route to `STUDY_PRIMARY` or escalate if all slots deadlock."""
         trigger_slot.no_viable_direction_parked = True
         trigger_slot.live_focus = None
+        summary_reason = " ".join(reason.split())[:180]
+        resolved_member = (
+            member_name
+            or (trigger_slot.agent.get_full_name() if trigger_slot.agent is not None else None)
+            or (
+                f"{EXPLORERS_WORKGROUP_NAME}/{trigger_slot.saved_agent_name}"
+                if trigger_slot.saved_agent_name
+                else f"{EXPLORERS_WORKGROUP_NAME}/slot-{trigger_slot.slot_index}"
+            )
+        )
         if not self.is_all_parked_deadlock():
+            self.workflow.request_watchdog_review(
+                f"explorer_reported_no_viable_direction("
+                f"member={resolved_member},slot={trigger_slot.slot_index},"
+                f"reason={summary_reason or 'unspecified'})"
+            )
             return ExplorerStep.SELECT_DIRECTION
 
         items = self.workflow.exploration_pool.list()
@@ -859,12 +1119,14 @@ class ExplorerPoolDriver:
             self.primary_study_owner_slot = trigger_slot.slot_index
             self.workflow.checkpoint.impasse_restudy_pending = True
             self.workflow.request_watchdog_review(
+                f"explorer_reported_no_viable_direction("
+                f"member={resolved_member},slot={trigger_slot.slot_index},"
+                f"reason={summary_reason or 'unspecified'}); "
                 f"all_explorer_slots_parked_restudy(pool_nodes={pool_count})"
             )
             return ExplorerStep.STUDY_PRIMARY
 
         desired = max(1, min(self.desired_active_slots(), len(self.slots)))
-        summary_reason = " ".join(reason.split())[:180]
         blocker = (
             f"All {desired} active Explorer slot(s) parked via report_no_viable_direction "
             f"after restudy_impasse ({summary_reason})"
@@ -873,29 +1135,68 @@ class ExplorerPoolDriver:
             self.workflow.exploration_pool.set_experiment_blocker(blocker)
             self.has_published_blocker = True
         self.workflow.request_watchdog_review(
+            f"explorer_reported_no_viable_direction("
+            f"member={resolved_member},slot={trigger_slot.slot_index},"
+            f"reason={summary_reason or 'unspecified'}); "
             f"all_explorer_slots_parked_impasse(pool_nodes={pool_count})",
             urgent=True,
         )
+        if self.workflow.is_resident_coordinator_enabled():
+            self.workflow.emit_coordinator_event(
+                kind="escalation_request",
+                source="explorer-impasse",
+                coalesce_key="all_slots_parked_impasse",
+                summary=(
+                    f"{blocker}. All active Explorer slots remain parked even after "
+                    "`restudy_impasse`; inspect `shared/decision_ledger.md`, "
+                    "`shared/experiment_runbook.md`, and recent raw `artifacts/` to verify "
+                    "whether evaluation budgets, hardware concurrency, baseline floor, or "
+                    "charter constraints are blocking further progress."
+                ),
+            )
         return ExplorerStep.SELECT_DIRECTION
 
     def claim_foundation_state_if_needed(self, slot: ExplorerSlot) -> bool:
-        """Assign cold-start `STUDY_PRIMARY`, `#0` setup, or baseline calibration to one elite slot."""
+        """Assign cold-start `STUDY_PRIMARY`, parallel `#0` setup, or baseline calibration cleanly."""
+        has_base = self.workflow.has_baseline_item()
+        if has_base:
+            self.baseline_claim_owner_slot = None
         if slot.active_item_id is not None:
             return True
-        if self.primary_study_owner_slot not in (None, slot.slot_index):
-            return False
-        if self.baseline_claim_owner_slot not in (None, slot.slot_index):
-            return False
 
-        # Stage 1: Cold-start `target_profile.md` before `#0` or Wave 1.
+        self.workflow.refresh_baseline_profile_calibration()
+        allow_parallel_cold_start_baseline = (
+            not self.workflow.reference_sessions and self.workflow.authorized_explorer_slots() >= 2
+        )
+
+        # Stage 1: Cold-start `target_profile.md` overlapped with `#0` bring-up when `slots >= 2`.
         if not self.workflow.target_profile_path.is_file() and not self.workflow.reference_sessions:
-            self.primary_study_owner_slot = slot.slot_index
-            slot.state = ExplorerStep.STUDY_PRIMARY
-            slot.study_mode = "cold_start"
-            return True
+            if (
+                self.primary_study_owner_slot in (None, slot.slot_index)
+                and self.baseline_claim_owner_slot != slot.slot_index
+            ):
+                self.primary_study_owner_slot = slot.slot_index
+                slot.state = ExplorerStep.STUDY_PRIMARY
+                slot.study_mode = "cold_start"
+                return True
+            if (
+                allow_parallel_cold_start_baseline
+                and not has_base
+                and self.baseline_claim_owner_slot in (None, slot.slot_index)
+            ):
+                self.baseline_claim_owner_slot = slot.slot_index
+                slot.state = ExplorerStep.PREPARE_BASELINE
+                return True
+            return False
 
-        # Stage 2: `#0` baseline or `--reference` adoption owned by a single slot while peers sleep.
-        if not self.workflow.has_baseline_item():
+        # Stage 2: `#0` baseline or `--reference` adoption owned by a single non-study slot.
+        if not has_base:
+            if self.primary_study_owner_slot == slot.slot_index:
+                return True
+            if self.baseline_claim_owner_slot not in (None, slot.slot_index):
+                return False
+            if self.primary_study_owner_slot is not None and not allow_parallel_cold_start_baseline:
+                return False
             self.baseline_claim_owner_slot = slot.slot_index
             if slot.state not in (
                 ExplorerStep.STUDY_PRIMARY,
@@ -909,17 +1210,23 @@ class ExplorerPoolDriver:
                 )
             return True
 
-        self.baseline_claim_owner_slot = None
         if slot.state in (ExplorerStep.PREPARE_BASELINE, ExplorerStep.ADOPT_REFERENCE):
             slot.state = ExplorerStep.SELECT_DIRECTION
-        if not self.workflow.checkpoint.baseline_settled:
+        if self.primary_study_owner_slot == slot.slot_index:
+            return True
+        if (
+            not self.workflow.checkpoint.baseline_settled
+            or not self.workflow.target_profile_path.is_file()
+        ):
             return False
 
-        # Stage 3: Reference ceiling refresh, `#0` calibration, or impasse restudy of `target_profile.md`.
+        # Stage 3: Single-slot `--reference` ceiling refresh or fallback `#0` baseline calibration.
         if (
             self.workflow.reference_profile_needs_refresh
             or self.workflow.checkpoint.reference_profile_needs_refresh
         ):
+            if self.primary_study_owner_slot not in (None, slot.slot_index):
+                return False
             if (
                 not self.workflow.checkpoint.inherited_target_profile_sha256
                 and self.workflow.target_profile_path.is_file()
@@ -932,11 +1239,19 @@ class ExplorerPoolDriver:
             slot.study_mode = "refresh_reference_ceiling"
             return True
         if not self.workflow.checkpoint.target_profile_baseline_calibrated:
+            if self.primary_study_owner_slot not in (None, slot.slot_index):
+                return False
             self.primary_study_owner_slot = slot.slot_index
             slot.state = ExplorerStep.STUDY_PRIMARY
             slot.study_mode = "calibrate_baseline"
             return True
-        if self.workflow.checkpoint.impasse_restudy_pending:
+
+        # Stage 4: Foundation is ready. Mid-run single-writer restudy (`restudy_impasse` /
+        # `self_requested`) claims `primary_study_owner_slot` without freezing healthy peer slots.
+        if self.workflow.checkpoint.impasse_restudy_pending and self.primary_study_owner_slot in (
+            None,
+            slot.slot_index,
+        ):
             self.primary_study_owner_slot = slot.slot_index
             slot.state = ExplorerStep.STUDY_PRIMARY
             slot.study_mode = "restudy_impasse"
@@ -984,14 +1299,16 @@ class ExplorerPoolDriver:
 
         if verdict.approved:
             prior_status = item.status
-            self.workflow.exploration_pool.update(
-                eid,
-                status="mature",
-                adopted_conditions=[] if is_base else list(verdict.adopted_conditions),
-                analysis_summary=pending.analysis_summary,
-                checker_name=checker_name,
-                checker_model=checker_model,
-            )
+            mature_updates: dict[str, Any] = {
+                "status": "mature",
+                "adopted_conditions": [] if is_base else list(verdict.adopted_conditions),
+                "analysis_summary": pending.analysis_summary,
+                "checker_name": checker_name,
+                "checker_model": checker_model,
+            }
+            if pending.reusable_contributions is not None:
+                mature_updates["reusable_contributions"] = list(pending.reusable_contributions)
+            self.workflow.exploration_pool.update(eid, mature_updates)
             append_decision_ledger_entry(
                 self.workflow.session_directory,
                 candidate_id=eid,
@@ -1005,7 +1322,11 @@ class ExplorerPoolDriver:
                 and isinstance(pending.knowledge_note, KnowledgeNoteProposal)
             ):
                 try:
-                    commit_approved_knowledge_note(self.workflow, pending.knowledge_note)
+                    await asyncio.to_thread(
+                        commit_approved_knowledge_note,
+                        self.workflow,
+                        pending.knowledge_note,
+                    )
                 except (OSError, ValueError) as error:
                     logger.warning(
                         "Skipping approved knowledge note on #{}: {}",
@@ -1015,32 +1336,102 @@ class ExplorerPoolDriver:
 
             if is_base:
                 self.workflow.checkpoint.baseline_settled = True
+                self.workflow.refresh_baseline_profile_calibration()
 
             promoted_item = self.workflow.exploration_pool.get(eid)
-            await self.workflow.promotion_hooks.schedule_or_await(
-                promoted_item,
-                prior_status=prior_status,
-                wait=(check.stop_confirmation is not None or is_finish),
+            is_closeout_candidate = bool(
+                check.stop_confirmation is not None or (is_finish and not is_base)
+            )
+            use_resident_closeout = bool(
+                is_closeout_candidate
+                and self.workflow.is_resident_coordinator_enabled()
+                and self.workflow.coordinator is not None
             )
 
-            if check.stop_confirmation is not None:
-                rev = self.workflow.task.current_task
-                self.workflow.task.record_stop(
-                    TaskStop(
-                        cause="condition",
-                        reason=check.stop_confirmation.stop_condition,
-                        revision_number=rev.revision_number if rev is not None else 1,
-                        evidence=check.stop_confirmation.reason,
-                    )
+            if use_resident_closeout:
+                stop_cond_txt = (
+                    check.stop_confirmation.stop_condition
+                    if check.stop_confirmation is not None
+                    else None
                 )
+                stop_ev_txt = (
+                    check.stop_confirmation.reason
+                    if check.stop_confirmation is not None
+                    else verdict.reason
+                )
+                self.workflow.checkpoint.pending_closeout_candidate_id = eid
+                self.workflow.checkpoint.pending_closeout_hook_due = True
+                self.workflow.checkpoint.pending_stop_condition = stop_cond_txt
+                self.workflow.checkpoint.pending_stop_evidence = stop_ev_txt
+                self.workflow.checkpoint.pending_closeout_is_finish = bool(is_finish)
+                self.workflow.save_checkpoint()
+                cond_clause = (
+                    f"confirmed stop_condition `{stop_cond_txt}`"
+                    if stop_cond_txt
+                    else "proposed `action='finish'` open-ended closeout"
+                )
+                self.workflow.emit_coordinator_event(
+                    kind="closeout_request",
+                    source="blind-checker",
+                    candidate_id=eid,
+                    coalesce_key="active_closeout",
+                    summary=(
+                        f"Blind Checker approved candidate `#{eid}` (`{item.name}`) and {cond_clause}: "
+                        f"{stop_ev_txt}"
+                    ),
+                )
+            else:
+                await self.workflow.promotion_hooks.schedule_or_await(
+                    promoted_item,
+                    prior_status=prior_status,
+                    wait=is_closeout_candidate,
+                )
+                if is_closeout_candidate:
+                    rev = self.workflow.task.current_task
+                    if check.stop_confirmation is not None:
+                        self.workflow.task.record_stop(
+                            TaskStop(
+                                cause="condition",
+                                reason=check.stop_confirmation.stop_condition,
+                                revision_number=rev.revision_number if rev is not None else 1,
+                                evidence=check.stop_confirmation.reason,
+                            )
+                        )
+                    else:
+                        self.workflow.task.record_stop(
+                            TaskStop(
+                                cause="condition",
+                                reason="Verified final candidate deliverable",
+                                revision_number=rev.revision_number if rev is not None else 1,
+                                evidence=verdict.reason,
+                            )
+                        )
+                elif self.workflow.is_resident_coordinator_enabled():
+                    milestone_kind = (
+                        f"Baseline `#0` (`{item.name}`) settled as `mature`"
+                        if is_base
+                        else f"Candidate `#{eid}` (`{item.name}`) promoted to `mature` (adopted: {list(verdict.adopted_conditions)})"
+                    )
+                    self.workflow.emit_coordinator_event(
+                        kind="checkpoint_review",
+                        source="blind-checker",
+                        candidate_id=eid,
+                        coalesce_key="stage_checkpoint",
+                        summary=f"{milestone_kind}: {verdict.reason}",
+                    )
 
             slot.active_item_id = None
             slot.pending_conclusion = None
             slot.prose_fix_used = False
             slot.feedback = None
+            needs_fallback_calibration = (
+                is_base
+                and not self.workflow.checkpoint.target_profile_baseline_calibrated
+                and self.primary_study_owner_slot in (None, slot.slot_index)
+            )
             next_step = (
                 ExplorerStep.STUDY_PRIMARY
-                if (is_base and not self.workflow.checkpoint.target_profile_baseline_calibrated)
+                if needs_fallback_calibration
                 else ExplorerStep.SELECT_DIRECTION
             )
             if next_step == ExplorerStep.STUDY_PRIMARY:
@@ -1076,7 +1467,11 @@ class ExplorerPoolDriver:
         )
         if item.code_workspace_path and Path(item.code_workspace_path).is_dir():
             with suppress(OSError, subprocess.SubprocessError, ValueError):
-                archive_retired_workspace(Path(item.code_workspace_path), patch_path)
+                await asyncio.to_thread(
+                    archive_retired_workspace,
+                    Path(item.code_workspace_path),
+                    patch_path,
+                )
 
         pool_updates: dict[str, Any] = {
             "status": "retired",
@@ -1085,6 +1480,8 @@ class ExplorerPoolDriver:
             "checker_name": checker_name,
             "checker_model": checker_model,
         }
+        if pending.reusable_contributions is not None:
+            pool_updates["reusable_contributions"] = list(pending.reusable_contributions)
         if verdict.invalidate_measurements:
             pool_updates["measurements"] = []
         self.workflow.exploration_pool.update(eid, pool_updates)
@@ -1128,13 +1525,14 @@ class ExplorerPoolDriver:
         slot.state = next_step
         self.wake_all()
 
-    def settle_retired_candidate(
+    async def settle_retired_candidate(
         self,
         slot: ExplorerSlot,
         item: ExplorationItem,
         *,
         reason: str,
         continue_as_parent: bool = False,
+        reusable_contributions: Sequence[str] | None = None,
     ) -> None:
         """Settle `item` as `retired`, archive its diff, and wake peer Explorer slots."""
         eid = item.exploration_id
@@ -1144,13 +1542,19 @@ class ExplorerPoolDriver:
         )
         if item.code_workspace_path and Path(item.code_workspace_path).is_dir():
             with suppress(OSError, subprocess.SubprocessError, ValueError):
-                archive_retired_workspace(Path(item.code_workspace_path), patch_path)
-        self.workflow.exploration_pool.update(
-            eid,
-            status="retired",
-            branch_stop_reason=reason,
-            analysis_summary=reason,
-        )
+                await asyncio.to_thread(
+                    archive_retired_workspace,
+                    Path(item.code_workspace_path),
+                    patch_path,
+                )
+        retired_updates: dict[str, Any] = {
+            "status": "retired",
+            "branch_stop_reason": reason,
+            "analysis_summary": reason,
+        }
+        if reusable_contributions is not None:
+            retired_updates["reusable_contributions"] = list(reusable_contributions)
+        self.workflow.exploration_pool.update(eid, retired_updates)
         append_decision_ledger_entry(
             self.workflow.session_directory,
             candidate_id=eid,
@@ -1167,6 +1571,11 @@ class ExplorerPoolDriver:
 
     def should_route_slot_to_impasse_study(self, slot: ExplorerSlot) -> bool:
         """Claim single-writer `STUDY_PRIMARY` (`restudy_impasse`) when frontier advances stalled."""
+        if (
+            self.workflow.checkpoint.impasse_restudy_pending
+            or self.primary_study_owner_slot not in (None, slot.slot_index)
+        ):
+            return False
         items = self.workflow.exploration_pool.list()
         settled = [
             it
@@ -1202,20 +1611,146 @@ class ExplorerPoolDriver:
             self.workflow.checkpoint.impasse_restudy_pending = True
             slot.study_mode = "restudy_impasse"
             self.primary_study_owner_slot = slot.slot_index
+            if self.workflow.is_resident_coordinator_enabled():
+                impasse_reasons: list[str] = []
+                if self_retire_escalation:
+                    impasse_reasons.append(f"local self-retire streak (`{self_retire_escalation}`)")
+                if stagnant_streak >= IMPASSE_RESTUDY_STREAK:
+                    impasse_reasons.append(
+                        f"`{stagnant_streak}` consecutive settled candidates without primary advance"
+                    )
+                if ref_lag >= IMPASSE_RESTUDY_STREAK:
+                    impasse_reasons.append(
+                        f"`{ref_lag}` settled candidates lagging external reference floors"
+                    )
+                if len(tail) == IMPASSE_RESTUDY_STREAK and all(
+                    it.status == "retired" for it in tail
+                ):
+                    tail_ids = ", ".join(f"`#{it.exploration_id}`" for it in tail)
+                    impasse_reasons.append(
+                        f"all `{IMPASSE_RESTUDY_STREAK}` recent settled candidates retired ({tail_ids})"
+                    )
+                slot_label = (
+                    slot.agent.get_full_name()
+                    if slot.agent is not None
+                    else (slot.saved_agent_name or f"slot-{slot.slot_index}")
+                )
+                self.workflow.emit_coordinator_event(
+                    kind="checkpoint_review",
+                    source="explorer-impasse",
+                    coalesce_key="impasse_checkpoint",
+                    summary=(
+                        f"Adverse impasse checkpoint triggered ({'; '.join(impasse_reasons)}); "
+                        f"`{slot_label}` routed to `restudy_impasse`. Audit whether shared "
+                        "evaluation budgets, hardware concurrency, proxy splits, starting "
+                        "baseline floor, or role allocations are blocking progress."
+                    ),
+                )
             return True
         return False
+
+    def default_reset_origin(self) -> ExplorerStep:
+        """Return the baseline-aware clean origin step for an unbound `ExplorerSlot`."""
+        if self.workflow.has_baseline_item():
+            return ExplorerStep.SELECT_DIRECTION
+        if self.workflow.reference_sessions:
+            return ExplorerStep.ADOPT_REFERENCE
+        return ExplorerStep.PREPARE_BASELINE
+
+    def build_quota_failover_briefing(
+        self,
+        slot: ExplorerSlot,
+        *,
+        prior_member: str,
+        reason: str,
+        record_draft: Path | None = None,
+        spec_draft: Path | None = None,
+    ) -> Turn1Briefing:
+        """Synthesize a `kind='boundary'` `Turn1Briefing` preserving in-flight work across 429 profile failover."""
+        base = self.build_slot_depoisoned_briefing(slot, reason=reason)
+        facts = list(base.verified_code_and_env_facts)
+        active_eid = slot.active_item_id
+        if active_eid:
+            with suppress(FileNotFoundError):
+                item = self.workflow.exploration_pool.get(active_eid)
+                item_dir = self.workflow.exploration_pool.item_directory(active_eid, item.name)
+                ws_summary = ""
+                if item.code_workspace_path and Path(item.code_workspace_path).is_dir():
+                    ws_lines = collect_workspace_numstat_lines(Path(item.code_workspace_path))
+                    if ws_lines:
+                        ws_summary = "\n" + "\n".join(ws_lines)
+                facts.append(
+                    VerifiedFact(
+                        source=str((item_dir / item.exploration_record_path).resolve()),
+                        fact=(
+                            f"Preserved in-flight node `#{active_eid}` (`{item.name}`) at step "
+                            f"`{slot.state}` (status=`{item.status}`, workspace=`{item.code_workspace_path}`). "
+                            f"Previous account profile on `{prior_member}` hit quota exhaustion; "
+                            f"continue directly from the existing workspace and drafts without re-starting.{ws_summary}"
+                        ),
+                    )
+                )
+        for label, draft_path in (
+            ("record_draft.md", record_draft),
+            ("spec_draft.md", spec_draft),
+        ):
+            if draft_path is not None and draft_path.is_file():
+                with suppress(OSError):
+                    if draft_path.stat().st_size > 0:
+                        facts.append(
+                            VerifiedFact(
+                                source=str(draft_path.resolve()),
+                                fact=f"Preserved slot draft `{label}` on disk (`{draft_path.resolve()}`): inspect and continue or refine before submitting.",
+                            )
+                        )
+        stage_goal = (
+            f"Resume candidate `#{active_eid}` in `{slot.state}` on the failover account profile, "
+            f"inspecting the preserved workspace and slot drafts first before completing the current step."
+            if active_eid
+            else f"Resume `{slot.state}` cleanly on the failover account profile."
+        )
+        return Turn1Briefing(
+            kind="boundary",
+            clarified_stage_goal=stage_goal,
+            applicable_principles=base.applicable_principles,
+            verified_code_and_env_facts=tuple(facts),
+            falsified_dead_ends=base.falsified_dead_ends,
+            invariants_and_acceptance=base.invariants_and_acceptance,
+        )
 
     def apply_in_flight_kick_reset(
         self,
         slot: ExplorerSlot,
         kick: AgentKickedTurnError,
     ) -> None:
-        """Retire any poisoned in-flight candidate node and reset `slot` cleanly to a `reset_origins` state."""
-        if slot.active_item_id and slot.active_item_id != BASELINE_ID:
+        """Apply `preserve_node` in-place continuation or retire a poisoned node back to a clean origin."""
+        preserve_in_place = False
+        if slot.active_item_id == BASELINE_ID:
+            preserve_in_place = slot.state in (
+                ExplorerStep.IMPLEMENT_AND_PROBE,
+                ExplorerStep.CONCLUDE_EXPLORATION,
+            )
+            if preserve_in_place:
+                target = slot.state
+                slot.preserve_existing_drafts_once = True
+            else:
+                target = self.default_reset_origin()
+        elif slot.active_item_id:
             eid = slot.active_item_id
+            item_alive = False
             with suppress(FileNotFoundError):
                 item = self.workflow.exploration_pool.get(eid)
-                if item.status in ("exploring", "pending_confirmation"):
+                item_alive = item.status in (
+                    "exploring",
+                    "pending_confirmation",
+                    "queued_for_experiment",
+                    "experimenting",
+                )
+                if slot.kick_preserve_node and item_alive:
+                    if item.status == "pending_confirmation":
+                        self.workflow.exploration_pool.update(eid, status="exploring")
+                    preserve_in_place = True
+                elif item.status in ("exploring", "pending_confirmation"):
                     self.workflow.exploration_pool.update(
                         eid,
                         status="retired",
@@ -1228,10 +1763,50 @@ class ExplorerPoolDriver:
                             archived_patch_path=kick.directive.archive_patch_path,
                         )
                     )
-            slot.active_item_id = None
+            if preserve_in_place:
+                target = (
+                    ExplorerStep.CONCLUDE_EXPLORATION
+                    if slot.state == ExplorerStep.CONCLUDE_EXPLORATION
+                    else ExplorerStep.IMPLEMENT_AND_PROBE
+                )
+                slot.preserve_existing_drafts_once = True
+            else:
+                slot.active_item_id = None
+                slot.preserve_existing_drafts_once = False
+                requested = slot.kick_reset_target
+                if requested == ExplorerStep.STUDY_PRIMARY and self.primary_study_owner_slot in (
+                    None,
+                    slot.slot_index,
+                ):
+                    target = ExplorerStep.STUDY_PRIMARY
+                elif not self.workflow.has_baseline_item():
+                    target = (
+                        requested
+                        if requested
+                        in (ExplorerStep.ADOPT_REFERENCE, ExplorerStep.PREPARE_BASELINE)
+                        else self.default_reset_origin()
+                    )
+                else:
+                    target = ExplorerStep.SELECT_DIRECTION
+        else:
+            slot.preserve_existing_drafts_once = False
+            requested = slot.kick_reset_target
+            if requested == ExplorerStep.STUDY_PRIMARY and self.primary_study_owner_slot in (
+                None,
+                slot.slot_index,
+            ):
+                target = ExplorerStep.STUDY_PRIMARY
+            elif not self.workflow.has_baseline_item():
+                target = (
+                    requested
+                    if requested in (ExplorerStep.ADOPT_REFERENCE, ExplorerStep.PREPARE_BASELINE)
+                    else self.default_reset_origin()
+                )
+            else:
+                target = ExplorerStep.SELECT_DIRECTION
 
-        target = slot.kick_reset_target or ExplorerStep.SELECT_DIRECTION
         slot.kick_reset_target = None
+        slot.kick_preserve_node = False
         if target == ExplorerStep.STUDY_PRIMARY:
             slot.study_mode = "self_requested"
         EXPLORER_STATE_GRAPH.validate_transition(
@@ -1239,12 +1814,14 @@ class ExplorerPoolDriver:
             target,
             trigger="kick_and_respawn",
             is_kick_reset=True,
+            preserve_in_place=preserve_in_place,
         )
         slot.state = target
-        slot.pending_conclusion = None
-        slot.prose_fix_used = False
-        slot.live_focus = None
-        slot.feedback = None
+        if not preserve_in_place:
+            slot.pending_conclusion = None
+            slot.prose_fix_used = False
+            slot.live_focus = None
+            slot.feedback = None
 
     async def ensure_slot_agent(
         self,
@@ -1267,6 +1844,13 @@ class ExplorerPoolDriver:
             is_entry_agent=False,
             saved_agent_name=slot.saved_agent_name,
         )
+        if slot.pending_failover_briefing_member:
+            rebind_pending_turn1_briefing(
+                self.workflow.workflow_runtime_directory,
+                slot.pending_failover_briefing_member,
+                created.get_full_name(),
+            )
+            slot.pending_failover_briefing_member = None
         slot.agent = created
         slot.saved_agent_name = created.agent_name
         created.bound_slot = slot
@@ -1278,13 +1862,42 @@ class ExplorerPoolDriver:
         slot: ExplorerSlot,
         agent: ExplorerAgent,
         error: AgentQuotaExhaustedError,
+        *,
+        record_draft: Path | None = None,
+        spec_draft: Path | None = None,
     ) -> None:
-        """Report quota depletion on `agent`, discard it from `explorers`, and fail over onto backup quota."""
+        """Report quota depletion on `agent`, preserve drafts/briefing, and fail over onto backup quota."""
+        prior_full_name = agent.get_full_name()
         await self.workflow.agent_scheduler.report_quota_exhausted(agent, reason=str(error))
+        if slot.active_item_id is not None:
+            slot.preserve_existing_drafts_once = True
+            failover_briefing = await asyncio.to_thread(
+                self.build_quota_failover_briefing,
+                slot,
+                prior_member=prior_full_name,
+                reason=str(error),
+                record_draft=record_draft,
+                spec_draft=spec_draft,
+            )
+            write_pending_turn1_briefing(
+                self.workflow.workflow_runtime_directory,
+                prior_full_name,
+                kind="boundary",
+                reason=f"Quota failover from {prior_full_name}: {error}",
+                role=agent.role_name,
+                slot_reserved=True,
+                briefing=failover_briefing,
+            )
+            slot.pending_failover_briefing_member = prior_full_name
         await agent.workgroup.discard_member(agent)
         slot.agent = None
         slot.saved_agent_name = None
+        self.workflow.save_checkpoint()
         if not self.workflow.agent_scheduler.has_healthy_quota((ExplorerAgent,)):
+            if self.primary_study_owner_slot == slot.slot_index:
+                self.primary_study_owner_slot = None
+            if self.baseline_claim_owner_slot == slot.slot_index:
+                self.baseline_claim_owner_slot = None
             raise error
 
 
@@ -1324,6 +1937,119 @@ def commit_approved_knowledge_note(
     validate_knowledge_tree(kb_root, source="session")
     workflow.request_report_refresh()
     return article_path
+
+
+def _select_starting_anchor_entries(
+    pool: ExplorationPool,
+    pool_items: list[ExplorationItem],
+    *,
+    continuation_mature: ExplorationItem | None = None,
+) -> list[dict[str, str]]:
+    """Build a diverse, non-prescriptive menu of verified starting checkouts (leader, distinct approaches, and `#0`)."""
+    ranked_mature = rank_mature_frontier_nodes(pool_items, include_baseline=True)
+    baseline_item = next(
+        (it for it in ranked_mature if it.exploration_id == BASELINE_ID),
+        None,
+    )
+    selected: list[tuple[ExplorationItem, str]] = []
+    seen_ids: set[str] = set()
+    seen_families: set[str] = set()
+
+    def add_anchor(item: ExplorationItem, role: str) -> None:
+        eid = item.exploration_id
+        if not eid or eid in seen_ids:
+            return
+        seen_ids.add(eid)
+        if item.mechanism_family:
+            seen_families.add(item.mechanism_family.lower())
+        selected.append((item, role))
+
+    if continuation_mature is not None:
+        add_anchor(continuation_mature, "direct continuation from your previous turn")
+
+    non_base_ranked = [it for it in ranked_mature if it.exploration_id != BASELINE_ID]
+    if non_base_ranked:
+        top = non_base_ranked[0]
+        top_role = (
+            "current score leader" if top.adopted_conditions else "verified mature stepping stone"
+        )
+        add_anchor(top, top_role)
+
+    for candidate in non_base_ranked[1:]:
+        if len(selected) >= 3:
+            break
+        fam_key = candidate.mechanism_family.lower() if candidate.mechanism_family else ""
+        if fam_key and fam_key not in seen_families:
+            role = (
+                "mature anchor from another approach"
+                if candidate.adopted_conditions
+                else "stepping stone from another approach"
+            )
+            add_anchor(candidate, role)
+    for candidate in non_base_ranked[1:]:
+        if len(selected) >= 3:
+            break
+        if not candidate.adopted_conditions:
+            add_anchor(candidate, "stepping-stone foundation")
+
+    if baseline_item is not None:
+        add_anchor(baseline_item, "clean baseline root")
+
+    entries: list[dict[str, str]] = []
+    for item, role in selected:
+        assert item.exploration_id is not None
+        pdir = pool.item_directory(item.exploration_id, item.name)
+        patch_file = pdir / "workspace.patch"
+        if item.code_workspace_path and Path(item.code_workspace_path).is_dir():
+            checkout_display = item.code_workspace_path
+        elif patch_file.is_file():
+            checkout_display = f"archived snapshot (diff at {patch_file}; auto-restored on branch)"
+        else:
+            checkout_display = "archived git snapshot (auto-restored on branch)"
+        entries.append(
+            {
+                "exploration_id": item.exploration_id,
+                "name": item.name,
+                "role": role,
+                "mechanism_family": item.mechanism_family,
+                "reusable_contributions": "; ".join(item.reusable_contributions),
+                "code_workspace_path": checkout_display,
+                "record_path": str(pdir / item.exploration_record_path),
+            }
+        )
+    return entries
+
+
+def _collect_peer_slot_activities(
+    slots: list[ExplorerSlot],
+    pool_items: list[ExplorationItem],
+    *,
+    viewer_slot_index: int,
+) -> list[str]:
+    """Summarize active peer Explorer slots' in-flight nodes, mechanism families, or live focuses."""
+    items_by_id = {it.exploration_id: it for it in pool_items if it.exploration_id is not None}
+    activities: list[str] = []
+    for peer in slots:
+        if peer.slot_index == viewer_slot_index:
+            continue
+        label = (
+            peer.agent.agent_name
+            if peer.agent is not None
+            else (peer.saved_agent_name or f"explorer-{peer.slot_index + 1}")
+        )
+        if peer.active_item_id and peer.active_item_id in items_by_id:
+            active_it = items_by_id[peer.active_item_id]
+            fam_txt = (
+                f", family `{active_it.mechanism_family}`" if active_it.mechanism_family else ""
+            )
+            parents_txt = ", ".join(f"#{pid}" for pid in active_it.parent_exploration_ids) or "root"
+            activities.append(
+                f"`{label}` on `#{peer.active_item_id}` ({active_it.name}{fam_txt}, "
+                f"parents: {parents_txt}, step `{peer.state}`)"
+            )
+        elif peer.live_focus:
+            activities.append(f"`{label}` selecting direction: {peer.live_focus}")
+    return activities
 
 
 def read_bounded_excerpt(path: Path, *, max_chars: int) -> str:

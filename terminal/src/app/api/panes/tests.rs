@@ -1,7 +1,7 @@
 use super::super::super::api_helpers::{METADATA_SOURCE_MAX_CHARS, METADATA_TTL_MAX_MS};
 use super::topology::PaneMoveRecoveryContext;
 use super::*;
-use crate::api::schema::{
+use crate::api::types::{
     PaneCopyMotion, PaneCopyMotionParams, PaneCopySearchDirection, PaneCopySearchParams,
     PaneDirection, PaneFocusDirectionReason, PaneMoveDestination, PaneMoveParams, PaneMoveReason,
     PaneReadParams, PaneReportMetadataParams, PaneScrollParams, PaneSelectionReadParams,
@@ -10,7 +10,7 @@ use crate::api::schema::{
 };
 use crate::app::Mode;
 use crate::{
-    api::schema::{ErrorResponse, SplitDirection, SuccessResponse},
+    api::types::{ErrorResponse, SplitDirection, SuccessResponse},
     config::Config,
     detect::{Agent, AgentState},
     workspace::Workspace,
@@ -42,7 +42,7 @@ fn pane_input_set_changes_only_the_target_pane() {
         "req".into(),
         PaneInputSetParams {
             pane_id: public_pane_id,
-            right_click: crate::api::schema::PaneRightClickTarget::Pane,
+            right_click: crate::api::types::PaneRightClickTarget::Pane,
         },
     );
 
@@ -112,9 +112,9 @@ fn metadata_error_code(response: &str) -> String {
 async fn api_pane_send_keys_accepts_control_navigation_chords() {
     let (mut app, pane_id, mut rx) = app_with_send_key_runtime(4);
 
-    let response = app.handle_api_request(crate::api::schema::Request {
+    let response = app.handle_api_request(crate::api::types::Request {
         id: "req".into(),
-        method: crate::api::schema::Method::PaneSendKeys(PaneSendKeysParams {
+        method: crate::api::types::Method::PaneSendKeys(PaneSendKeysParams {
             pane_id,
             keys: vec![
                 "ctrl+h".into(),
@@ -139,9 +139,9 @@ async fn api_pane_send_keys_accepts_control_navigation_chords() {
 async fn api_pane_send_keys_encodes_shift_tab_as_backtab() {
     let (mut app, pane_id, mut rx) = app_with_send_key_runtime(1);
 
-    let response = app.handle_api_request(crate::api::schema::Request {
+    let response = app.handle_api_request(crate::api::types::Request {
         id: "req".into(),
-        method: crate::api::schema::Method::PaneSendKeys(PaneSendKeysParams {
+        method: crate::api::types::Method::PaneSendKeys(PaneSendKeysParams {
             pane_id,
             keys: vec!["shift+tab".into()],
         }),
@@ -156,9 +156,9 @@ async fn api_pane_send_keys_encodes_shift_tab_as_backtab() {
 #[tokio::test]
 async fn api_clear_pane_mutates_endpoint_owned_history() {
     let (mut app, public_pane_id, pane_id) = app_with_scrollback_runtime();
-    let request = crate::api::schema::Request {
+    let request = crate::api::types::Request {
         id: "clear".into(),
-        method: crate::api::schema::Method::PaneClear(PaneTarget {
+        method: crate::api::types::Method::PaneClear(PaneTarget {
             pane_id: public_pane_id,
         }),
     };
@@ -247,8 +247,8 @@ async fn api_pane_selection_read_uses_endpoint_terminal_text() {
     assert_ne!(runtime.content_seq(), revision);
     let mut params = PaneSelectionReadParams {
         pane_id: public_pane_id.clone(),
-        anchor: crate::api::schema::PaneTextPoint { row: 0, col: 0 },
-        cursor: crate::api::schema::PaneTextPoint { row: 0, col: 4 },
+        anchor: crate::api::types::PaneTextPoint { row: 0, col: 0 },
+        cursor: crate::api::types::PaneTextPoint { row: 0, col: 4 },
         content_revision: Some(revision),
     };
     assert_eq!(
@@ -290,8 +290,8 @@ async fn api_dormant_pane_selection_motion_and_search_work_without_pty_runtime()
         "sel-1".into(),
         PaneSelectionReadParams {
             pane_id: public_pane_id.clone(),
-            anchor: crate::api::schema::PaneTextPoint { row: 2, col: 2 },
-            cursor: crate::api::schema::PaneTextPoint { row: 2, col: 19 },
+            anchor: crate::api::types::PaneTextPoint { row: 2, col: 2 },
+            cursor: crate::api::types::PaneTextPoint { row: 2, col: 19 },
             content_revision: Some(14),
         },
     );
@@ -308,7 +308,7 @@ async fn api_dormant_pane_selection_motion_and_search_work_without_pty_runtime()
         "mot-1".into(),
         PaneCopyMotionParams {
             pane_id: public_pane_id.clone(),
-            cursor: crate::api::schema::PaneTextPoint { row: 3, col: 0 },
+            cursor: crate::api::types::PaneTextPoint { row: 3, col: 0 },
             motion: PaneCopyMotion::LineEnd,
             content_revision: Some(14),
         },
@@ -318,7 +318,7 @@ async fn api_dormant_pane_selection_motion_and_search_work_without_pty_runtime()
         motion_ok.result,
         ResponseResult::PaneCopyMotion {
             pane_id: public_pane_id.clone(),
-            cursor: crate::api::schema::PaneTextPoint { row: 3, col: 24 },
+            cursor: crate::api::types::PaneTextPoint { row: 3, col: 24 },
             content_revision: 14,
         }
     );
@@ -329,7 +329,7 @@ async fn api_dormant_pane_selection_motion_and_search_work_without_pty_runtime()
             pane_id: public_pane_id.clone(),
             query: "模块验证".into(),
             direction: PaneCopySearchDirection::Forward,
-            cursor: crate::api::schema::PaneTextPoint { row: 0, col: 0 },
+            cursor: crate::api::types::PaneTextPoint { row: 0, col: 0 },
             previous: None,
             content_revision: 14,
         },
@@ -358,7 +358,7 @@ async fn api_copy_motion_uses_endpoint_terminal_word_semantics() {
         "req".into(),
         PaneCopyMotionParams {
             pane_id: public_pane_id.clone(),
-            cursor: crate::api::schema::PaneTextPoint { row: 0, col: 0 },
+            cursor: crate::api::types::PaneTextPoint { row: 0, col: 0 },
             motion: PaneCopyMotion::NextWordStart,
             content_revision: None,
         },
@@ -369,7 +369,7 @@ async fn api_copy_motion_uses_endpoint_terminal_word_semantics() {
         success.result,
         ResponseResult::PaneCopyMotion {
             pane_id: public_pane_id,
-            cursor: crate::api::schema::PaneTextPoint { row: 0, col: 6 },
+            cursor: crate::api::types::PaneTextPoint { row: 0, col: 6 },
             content_revision: 0,
         }
     );
@@ -545,11 +545,11 @@ async fn api_pane_read_reports_when_older_rows_are_omitted() {
         "req".into(),
         PaneReadParams {
             pane_id: public_pane_id,
-            source: crate::api::schema::ReadSource::Recent,
+            source: crate::api::types::ReadSource::Recent,
             lines: Some(2),
-            format: crate::api::schema::ReadFormat::Text,
+            format: crate::api::types::ReadFormat::Text,
             strip_ansi: true,
-            intent: crate::api::schema::ReadIntent::Interactive,
+            intent: crate::api::types::ReadIntent::Interactive,
         },
     );
     let success: SuccessResponse = serde_json::from_str(&response).unwrap();
@@ -564,9 +564,9 @@ async fn api_pane_read_reports_when_older_rows_are_omitted() {
 async fn api_pane_send_keys_preserves_legacy_control_c_aliases() {
     let (mut app, pane_id, mut rx) = app_with_send_key_runtime(3);
 
-    let response = app.handle_api_request(crate::api::schema::Request {
+    let response = app.handle_api_request(crate::api::types::Request {
         id: "req".into(),
-        method: crate::api::schema::Method::PaneSendKeys(PaneSendKeysParams {
+        method: crate::api::types::Method::PaneSendKeys(PaneSendKeysParams {
             pane_id,
             keys: vec!["C-c".into(), "c-c".into(), "ctrl+c".into()],
         }),
@@ -592,9 +592,9 @@ async fn api_pane_send_keys_does_not_type_super_chord_into_legacy_pane() {
         crate::input::KeyboardProtocol::Legacy
     );
 
-    let response = app.handle_api_request(crate::api::schema::Request {
+    let response = app.handle_api_request(crate::api::types::Request {
         id: "req".into(),
-        method: crate::api::schema::Method::PaneSendKeys(PaneSendKeysParams {
+        method: crate::api::types::Method::PaneSendKeys(PaneSendKeysParams {
             pane_id,
             keys: vec!["cmd+c".into()],
         }),
@@ -621,9 +621,9 @@ async fn api_pane_send_keys_reports_super_chord_to_kitty_pane() {
         );
     app.state.insert_test_runtime(internal_pane_id, runtime);
 
-    let response = app.handle_api_request(crate::api::schema::Request {
+    let response = app.handle_api_request(crate::api::types::Request {
         id: "req".into(),
-        method: crate::api::schema::Method::PaneSendKeys(PaneSendKeysParams {
+        method: crate::api::types::Method::PaneSendKeys(PaneSendKeysParams {
             pane_id,
             keys: vec!["cmd+c".into()],
         }),
@@ -641,9 +641,9 @@ async fn api_pane_send_keys_reports_super_chord_to_kitty_pane() {
 async fn api_pane_send_keys_accepts_literal_plus() {
     let (mut app, pane_id, mut rx) = app_with_send_key_runtime(1);
 
-    let response = app.handle_api_request(crate::api::schema::Request {
+    let response = app.handle_api_request(crate::api::types::Request {
         id: "req".into(),
-        method: crate::api::schema::Method::PaneSendKeys(PaneSendKeysParams {
+        method: crate::api::types::Method::PaneSendKeys(PaneSendKeysParams {
             pane_id,
             keys: vec!["+".into()],
         }),
@@ -670,9 +670,9 @@ async fn api_pane_send_keys_sends_shifted_punctuation_as_text_in_kitty_mode() {
         );
     app.state.insert_test_runtime(internal_pane_id, runtime);
 
-    let response = app.handle_api_request(crate::api::schema::Request {
+    let response = app.handle_api_request(crate::api::types::Request {
         id: "req".into(),
-        method: crate::api::schema::Method::PaneSendKeys(PaneSendKeysParams {
+        method: crate::api::types::Method::PaneSendKeys(PaneSendKeysParams {
             pane_id,
             keys: vec!["shift+?".into()],
         }),
@@ -693,9 +693,9 @@ async fn api_pane_send_input_brackets_text_and_enter_atomically() {
         .unwrap()
         .test_process_pty_bytes(b"\x1b[?2004h");
 
-    let response = app.handle_api_request(crate::api::schema::Request {
+    let response = app.handle_api_request(crate::api::types::Request {
         id: "req".into(),
-        method: crate::api::schema::Method::PaneSendInput(PaneSendInputParams {
+        method: crate::api::types::Method::PaneSendInput(PaneSendInputParams {
             pane_id,
             text: "A != B".into(),
             keys: vec!["Enter".into()],
@@ -715,9 +715,9 @@ async fn api_pane_send_input_brackets_text_and_enter_atomically() {
 async fn api_pane_send_input_keys_accept_key_combo_chords() {
     let (mut app, pane_id, mut rx) = app_with_send_key_runtime(1);
 
-    let response = app.handle_api_request(crate::api::schema::Request {
+    let response = app.handle_api_request(crate::api::types::Request {
         id: "req".into(),
-        method: crate::api::schema::Method::PaneSendInput(PaneSendInputParams {
+        method: crate::api::types::Method::PaneSendInput(PaneSendInputParams {
             pane_id,
             text: String::new(),
             keys: vec!["ctrl+j".into()],
@@ -735,9 +735,9 @@ async fn api_pane_send_input_keys_accept_key_combo_chords() {
 async fn api_pane_send_keys_rejects_invalid_keys_before_writing() {
     let (mut app, pane_id, mut rx) = app_with_send_key_runtime(2);
 
-    let response = app.handle_api_request(crate::api::schema::Request {
+    let response = app.handle_api_request(crate::api::types::Request {
         id: "req".into(),
-        method: crate::api::schema::Method::PaneSendKeys(PaneSendKeysParams {
+        method: crate::api::types::Method::PaneSendKeys(PaneSendKeysParams {
             pane_id,
             keys: vec!["ctrl+h".into(), "not-a-key".into()],
         }),
@@ -754,9 +754,9 @@ async fn api_pane_send_input_rejects_prefix_bindings_before_writing_text_or_keys
     let (mut app, pane_id, mut rx) = app_with_send_key_runtime(4);
     let raw_key = " prefix+h ".to_string();
 
-    let response = app.handle_api_request(crate::api::schema::Request {
+    let response = app.handle_api_request(crate::api::types::Request {
         id: "req".into(),
-        method: crate::api::schema::Method::PaneSendInput(PaneSendInputParams {
+        method: crate::api::types::Method::PaneSendInput(PaneSendInputParams {
             pane_id,
             text: "hello".into(),
             keys: vec!["ctrl+h".into(), raw_key.clone()],
@@ -840,7 +840,7 @@ fn api_pane_current_prefers_caller_pane_id() {
 
     let response = app.handle_pane_current(
         "req".into(),
-        crate::api::schema::PaneCurrentParams {
+        crate::api::types::PaneCurrentParams {
             caller_pane_id: Some(right_public.clone()),
         },
     );
@@ -866,7 +866,7 @@ fn api_pane_current_falls_back_to_focused_pane() {
 
     let response = app.handle_pane_current(
         "req".into(),
-        crate::api::schema::PaneCurrentParams::default(),
+        crate::api::types::PaneCurrentParams::default(),
     );
 
     let success: SuccessResponse = serde_json::from_str(&response).unwrap();
@@ -885,10 +885,10 @@ fn api_pane_current_dispatches_through_socket_request() {
     let root = app.state.workspaces[0].tabs[0].root_pane;
     let root_public = app.public_pane_id(0, root).unwrap();
 
-    let response = app.handle_api_request(crate::api::schema::Request {
+    let response = app.handle_api_request(crate::api::types::Request {
         id: "req".into(),
-        method: crate::api::schema::Method::PaneCurrent(
-            crate::api::schema::PaneCurrentParams::default(),
+        method: crate::api::types::Method::PaneCurrent(
+            crate::api::types::PaneCurrentParams::default(),
         ),
     });
 
@@ -905,7 +905,7 @@ fn api_pane_current_reports_invalid_caller_pane_id() {
 
     let response = app.handle_pane_current(
         "req".into(),
-        crate::api::schema::PaneCurrentParams {
+        crate::api::types::PaneCurrentParams {
             caller_pane_id: Some("missing".into()),
         },
     );
@@ -920,7 +920,7 @@ fn api_pane_current_reports_no_active_pane() {
 
     let response = app.handle_pane_current(
         "req".into(),
-        crate::api::schema::PaneCurrentParams::default(),
+        crate::api::types::PaneCurrentParams::default(),
     );
 
     assert_eq!(metadata_error_code(&response), "pane_not_found");
@@ -1512,7 +1512,7 @@ fn api_pane_move_rejects_target_pane_outside_target_tab() {
         },
     );
 
-    let error: crate::api::schema::ErrorResponse = serde_json::from_str(&response).unwrap();
+    let error: crate::api::types::ErrorResponse = serde_json::from_str(&response).unwrap();
     assert_eq!(error.error.code, "target_pane_not_found");
     assert_eq!(app.state.workspaces[0].tabs.len(), 3);
 }
@@ -1832,9 +1832,9 @@ fn api_pane_zoom_idempotent_mode_reports_focus_change() {
 
 #[test]
 fn api_pane_zoom_params_serialize_modes() {
-    let request = crate::api::schema::Request {
+    let request = crate::api::types::Request {
         id: "req".into(),
-        method: crate::api::schema::Method::PaneZoom(PaneZoomParams {
+        method: crate::api::types::Method::PaneZoom(PaneZoomParams {
             pane_id: Some("issue-1".into()),
             mode: PaneZoomMode::On,
         }),
@@ -1844,8 +1844,8 @@ fn api_pane_zoom_params_serialize_modes() {
     assert!(encoded.contains("\"method\":\"pane.zoom\""));
     assert!(encoded.contains("\"mode\":\"on\""));
 
-    let decoded: crate::api::schema::Request = serde_json::from_str(&encoded).unwrap();
-    let crate::api::schema::Method::PaneZoom(params) = decoded.method else {
+    let decoded: crate::api::types::Request = serde_json::from_str(&encoded).unwrap();
+    let crate::api::types::Method::PaneZoom(params) = decoded.method else {
         panic!("expected pane zoom request");
     };
     assert_eq!(params.pane_id, Some("issue-1".into()));
@@ -1868,7 +1868,7 @@ fn api_pane_layout_returns_public_ids_rects_and_splits() {
 
     let response = app.handle_pane_layout(
         "req".into(),
-        crate::api::schema::PaneLayoutParams {
+        crate::api::types::PaneLayoutParams {
             pane_id: Some(root_public.clone()),
         },
     );
@@ -1883,7 +1883,7 @@ fn api_pane_layout_returns_public_ids_rects_and_splits() {
     assert_eq!(layout.splits.len(), 1);
     assert_eq!(
         layout.splits[0].direction,
-        crate::api::schema::SplitDirection::Right
+        crate::api::types::SplitDirection::Right
     );
 }
 
@@ -1903,7 +1903,7 @@ fn api_pane_neighbor_returns_directional_neighbor_public_id() {
 
     let response = app.handle_pane_neighbor(
         "req".into(),
-        crate::api::schema::PaneNeighborParams {
+        crate::api::types::PaneNeighborParams {
             pane_id: Some(root_public.clone()),
             direction: PaneDirection::Right,
         },
@@ -1933,7 +1933,7 @@ fn api_pane_edges_reports_physical_layout_edges() {
 
     let response = app.handle_pane_edges(
         "req".into(),
-        crate::api::schema::PaneEdgesParams {
+        crate::api::types::PaneEdgesParams {
             pane_id: Some(right_public.clone()),
         },
     );
@@ -1965,7 +1965,7 @@ fn api_pane_resize_changes_target_ratio_without_changing_focus() {
 
     let response = app.handle_pane_resize(
         "req".into(),
-        crate::api::schema::PaneResizeParams {
+        crate::api::types::PaneResizeParams {
             pane_id: Some(root_public.clone()),
             direction: PaneDirection::Right,
             amount: Some(0.1),
@@ -2007,7 +2007,7 @@ fn api_pane_focus_direction_focuses_neighbor() {
 
     let response = app.handle_pane_focus_direction(
         "req".into(),
-        crate::api::schema::PaneFocusDirectionParams {
+        crate::api::types::PaneFocusDirectionParams {
             pane_id: Some(root_public.clone()),
             direction: PaneDirection::Right,
         },
@@ -2039,7 +2039,7 @@ fn api_pane_focus_focuses_direct_target_across_tabs_and_workspaces() {
 
     let response = app.handle_pane_focus(
         "req".into(),
-        crate::api::schema::PaneTarget {
+        crate::api::types::PaneTarget {
             pane_id: target_public.clone(),
         },
     );
@@ -2086,7 +2086,7 @@ fn api_pane_focus_marks_already_focused_done_pane_seen() {
     let ResponseResult::PaneInfo { pane } = success.result else {
         panic!("expected pane info response");
     };
-    assert_eq!(pane.agent_status, crate::api::schema::AgentStatus::Idle);
+    assert_eq!(pane.agent_status, crate::api::types::AgentStatus::Idle);
 }
 
 #[test]
@@ -2095,7 +2095,7 @@ fn api_pane_focus_rejects_invalid_pane_id() {
 
     let response = app.handle_pane_focus(
         "req".into(),
-        crate::api::schema::PaneTarget {
+        crate::api::types::PaneTarget {
             pane_id: "pane_missing".into(),
         },
     );
@@ -2118,7 +2118,7 @@ fn api_pane_focus_direction_no_neighbor_is_noop() {
 
     let response = app.handle_pane_focus_direction(
         "req".into(),
-        crate::api::schema::PaneFocusDirectionParams {
+        crate::api::types::PaneFocusDirectionParams {
             pane_id: Some(root_public.clone()),
             direction: PaneDirection::Left,
         },
@@ -2160,16 +2160,16 @@ fn pane_metadata_tokens_patch_and_clear_through_dispatcher() {
         let mut params = metadata_params(pane_id.clone());
         params.title = None;
         params.tokens = tokens;
-        let response = app.handle_api_request(crate::api::schema::Request {
+        let response = app.handle_api_request(crate::api::types::Request {
             id: "set".into(),
-            method: crate::api::schema::Method::PaneReportMetadata(params),
+            method: crate::api::types::Method::PaneReportMetadata(params),
         });
         let success: SuccessResponse = serde_json::from_str(&response).unwrap();
         assert_eq!(success.result, ResponseResult::Ok {});
 
-        let response = app.handle_api_request(crate::api::schema::Request {
+        let response = app.handle_api_request(crate::api::types::Request {
             id: "get".into(),
-            method: crate::api::schema::Method::PaneGet(PaneTarget {
+            method: crate::api::types::Method::PaneGet(PaneTarget {
                 pane_id: pane_id.clone(),
             }),
         });

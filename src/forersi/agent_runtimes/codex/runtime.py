@@ -35,6 +35,7 @@ from forersi.agent_runtimes.authentication import (
     run_isolated_or_default_sign_in,
 )
 from forersi.agent_runtimes.base_runtime import (
+    LOOPBACK_MCP_TIMEOUT_SECONDS,
     AgentRuntime,
     MessageDeliveryMode,
 )
@@ -126,6 +127,8 @@ class CodexAgentRuntime(AgentRuntime):
         tool_mcp_host: ToolMcpHost,
         tools: Sequence[AgentTool] = (),
         extra_directories: Sequence[Path] = (),
+        agent_working_directory: Path | None = None,
+        context_scope_root: Path | None = None,
     ) -> None:
         """Initialize empty `app_server` and `thread` handles for this workflow member."""
         super().__init__(
@@ -136,6 +139,8 @@ class CodexAgentRuntime(AgentRuntime):
             tool_mcp_host=tool_mcp_host,
             tools=tools,
             extra_directories=extra_directories,
+            agent_working_directory=agent_working_directory,
+            context_scope_root=context_scope_root,
         )
         self.app_server: CodexAppServer | None = None
         self.thread: CodexThread | None = None
@@ -338,7 +343,13 @@ class CodexAgentRuntime(AgentRuntime):
         self.launched_system_prompt = effective_prompt
         self.launched_directories = self.accessible_directories()
         self.acknowledge_profile_reload()
-        await server.start(await self.ensure_installed(), settings, codex_home=str(profile_home))
+        await server.start(
+            await self.ensure_installed(),
+            settings,
+            codex_home=str(profile_home),
+            cwd=self.agent_working_directory,
+            skill_roots=self.skill_directories,
+        )
         return server
 
     def permission_settings(self) -> list[str]:
@@ -565,6 +576,19 @@ class CodexAgentRuntime(AgentRuntime):
         """Return whether `CodexAppServer` currently has an in-flight tool or command item."""
         return self.app_server is not None and bool(self.app_server.in_flight_items)
 
+    def is_operator_turn_busy(self) -> bool:
+        """Return whether Codex is executing a workflow turn or an interactive manual operator turn."""
+        return super().is_operator_turn_busy() or (
+            self.app_server is not None and self.app_server.has_manual_active_turn()
+        )
+
+    async def wait_for_operator_turn(self) -> None:
+        """Wait for any running manual operator turn on `CodexAppServer` to settle."""
+        await super().wait_for_operator_turn()
+        if self.dormant or self.headless_active or self.app_server is None:
+            return
+        await self.app_server.wait_for_manual_turns()
+
     async def interrupt_completed_turn(self) -> None:
         """Interrupt an idle post-submission Codex turn in place via `turn/interrupt`."""
         if self.app_server is not None:
@@ -780,6 +804,7 @@ class CodexAgentRuntime(AgentRuntime):
             model=self.agent_config.model,
             effort=self.agent_config.effort,
             auto_compact_tokens=self.agent_config.auto_compact_tokens,
+            working_directory=self.agent_working_directory,
         )
         self.last_native_config = server.native_config
         self.last_codex_home = server.codex_home
@@ -812,6 +837,13 @@ class CodexAgentRuntime(AgentRuntime):
                 [
                     "-c",
                     f"mcp_servers.forersi.{key}={json.dumps(value, ensure_ascii=False)}",
+                ]
+            )
+        if self.tools:
+            options.extend(
+                [
+                    "-c",
+                    f"mcp_servers.forersi.tool_timeout_sec={LOOPBACK_MCP_TIMEOUT_SECONDS}",
                 ]
             )
         return options
@@ -877,19 +909,37 @@ class CodexAgentRuntime(AgentRuntime):
         effort: ReasoningEffort | None = None,
         timeout_seconds: float | None = DEFAULT_EPHEMERAL_TIMEOUT_SECONDS,
         extra_directories: Sequence[Path] = (),
+        skill_directories: Sequence[Path] = (),
         read_only: bool = False,
         auto_compact_tokens: int = AgentConfig.AUTO_COMPACT_TOKENS,
+        context_scope_root: Path | None = None,
     ) -> EphemeralSubagentResult:
         """Execute `codex exec --ephemeral --json` without persisting host threads."""
         resolved_cwd = cwd.resolve()
+        resolved_scope = (context_scope_root or resolved_cwd).expanduser().resolve()
+        effective_skills = (
+            ()
+            if read_only
+            else tuple(
+                dict.fromkeys(
+                    Path(d).expanduser().resolve()
+                    for d in skill_directories
+                    if Path(d).expanduser().is_dir()
+                )
+            )
+        )
         add_dir_args: list[str] = []
         for item in dict.fromkeys(
-            Path(d).expanduser().resolve() for d in extra_directories if Path(d).exists()
+            (
+                *(Path(d).expanduser().resolve() for d in extra_directories if Path(d).exists()),
+                *effective_skills,
+            )
         ):
             if item != resolved_cwd:
                 add_dir_args.extend(["--add-dir", str(item)])
         sandbox_mode = "read-only" if read_only else "danger-full-access"
         codex_home = resolve_profile_config_dir("codex")
+        default_home = default_harness_config_dir("codex")
         native = await read_codex_effective_config(
             executable,
             codex_home=codex_home,
@@ -904,8 +954,29 @@ class CodexAgentRuntime(AgentRuntime):
         context_args: list[str] = []
         for key, value in context_overrides.items():
             context_args.extend(["-c", f"{key}={value}"])
+        scoped_dirs = [
+            directory
+            for directory in (resolved_cwd, *resolved_cwd.parents)
+            if directory.is_relative_to(resolved_scope)
+        ]
+        if not any((directory / ".git").exists() for directory in scoped_dirs) and not any(
+            (directory / doc_name).is_file()
+            for directory in scoped_dirs
+            for doc_name in ("AGENTS.md", "AGENTS.override.md")
+        ):
+            context_args.extend(["-c", "project_doc_max_bytes=0"])
         with TemporaryDirectory(prefix="forersi-codex-sub-") as tmp:
-            last_msg_file = Path(tmp) / "last_message.txt"
+            tmp_path = Path(tmp)
+            last_msg_file = tmp_path / "last_message.txt"
+            env_overrides: dict[str, str] | None = None
+            if effective_skills:
+                from forersi.workflow_runtimes.skills import stage_merged_codex_home
+
+                merged_home = stage_merged_codex_home(codex_home, tmp_path, effective_skills)
+                env_overrides = {"CODEX_HOME": str(merged_home)}
+                context_args.extend(["-c", "allow_symlinked_codex_home=true"])
+                if "CODEX_SQLITE_HOME" not in os.environ and default_home.exists():
+                    context_args.extend(["-c", f"sqlite_home={json.dumps(str(default_home))}"])
             cmd = [
                 str(executable),
                 "exec",
@@ -935,7 +1006,7 @@ class CodexAgentRuntime(AgentRuntime):
                 cmd,
                 cwd=cwd,
                 stdin_text=prompt,
-                env=apply_harness_profile_environment("codex"),
+                env=apply_harness_profile_environment("codex", extra_overrides=env_overrides),
                 timeout_seconds=timeout_seconds,
             )
             last_msg = (

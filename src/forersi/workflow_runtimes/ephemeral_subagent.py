@@ -78,10 +78,16 @@ async def delegate_subagent(
     cwd = (
         Path(working_directory).expanduser().resolve()
         if working_directory
-        else Path.cwd().resolve()
+        else caller.base_workflow.agent_working_directory
     )
     if not cwd.is_dir():
         raise ToolError(f"working_directory does not exist or is not a directory: {cwd}")
+    session_root = caller.base_workflow.session_directory.resolve()
+    scope_root = (
+        cwd
+        if (working_directory and cwd.is_relative_to(session_root))
+        else caller.base_workflow.context_scope_root
+    )
 
     clean_model = model.strip() if model and model.strip() else None
     effective_effort = effort
@@ -114,7 +120,9 @@ async def delegate_subagent(
                 effort=effective_effort,
                 timeout_seconds=float(timeout_seconds),
                 extra_directories=caller.agent_runtime.accessible_directories(),
+                skill_directories=caller.mounted_skill_directories(),
                 auto_compact_tokens=caller.agent_runtime.agent_config.auto_compact_tokens,
+                context_scope_root=scope_root,
             )
     except ToolError as error:
         _, is_auth_fault = classify_profile_quota_or_auth_fault(str(error))

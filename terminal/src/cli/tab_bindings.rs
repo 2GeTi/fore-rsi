@@ -1,9 +1,9 @@
 use clap::Command;
 
-use crate::api::schema::tabs::{
+use crate::api::types::tabs::{
     tab_id, TabCreateProjection, TabListProjection, TabRenameProjection,
 };
-use crate::api::schema::{Method, Request, TabTarget};
+use crate::api::types::{Method, Request, TabTarget};
 
 use super::super::projection::{self, cli_projection, Field, Leaf, ParseError};
 

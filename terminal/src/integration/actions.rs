@@ -14,7 +14,7 @@ use super::version::{agent_version_requirement, enforce_agent_version};
 use super::{KIMI_MIN_VERSION, PI_EXTENSION_INSTALL_NAME};
 
 pub(crate) fn install_target(
-    target: crate::api::schema::IntegrationTarget,
+    target: crate::api::types::IntegrationTarget,
 ) -> io::Result<Vec<String>> {
     let result = install_target_inner(target);
     let outcome = if result.is_ok() { "ok" } else { "error" };
@@ -75,7 +75,7 @@ pub(crate) fn uninstall_experimental_letta() -> io::Result<Vec<String>> {
     result
 }
 
-fn install_target_inner(target: crate::api::schema::IntegrationTarget) -> io::Result<Vec<String>> {
+fn install_target_inner(target: crate::api::types::IntegrationTarget) -> io::Result<Vec<String>> {
     if !integration_target_supported(target) {
         return Err(io::Error::other(format!(
             "{} integration is not supported on Windows",
@@ -89,11 +89,11 @@ fn install_target_inner(target: crate::api::schema::IntegrationTarget) -> io::Re
     };
 
     let mut messages = match target {
-        crate::api::schema::IntegrationTarget::Pi => {
+        crate::api::types::IntegrationTarget::Pi => {
             let path = install_pi()?;
             vec![format!("installed pi integration to {}", path.display())]
         }
-        crate::api::schema::IntegrationTarget::Omp => {
+        crate::api::types::IntegrationTarget::Omp => {
             let installed = install_omp()?;
             let mut messages = Vec::new();
             if installed.removed_legacy_pi_extension {
@@ -111,7 +111,7 @@ fn install_target_inner(target: crate::api::schema::IntegrationTarget) -> io::Re
             ));
             messages
         }
-        crate::api::schema::IntegrationTarget::Claude => {
+        crate::api::types::IntegrationTarget::Claude => {
             let installed = install_claude()?;
             vec![
                 format!(
@@ -124,7 +124,7 @@ fn install_target_inner(target: crate::api::schema::IntegrationTarget) -> io::Re
                 ),
             ]
         }
-        crate::api::schema::IntegrationTarget::Codex => {
+        crate::api::types::IntegrationTarget::Codex => {
             let installed = install_codex()?;
             vec![
                 format!(
@@ -138,7 +138,7 @@ fn install_target_inner(target: crate::api::schema::IntegrationTarget) -> io::Re
                 ),
             ]
         }
-        crate::api::schema::IntegrationTarget::Copilot => {
+        crate::api::types::IntegrationTarget::Copilot => {
             let installed = install_copilot()?;
             vec![
                 format!(
@@ -151,7 +151,7 @@ fn install_target_inner(target: crate::api::schema::IntegrationTarget) -> io::Re
                 ),
             ]
         }
-        crate::api::schema::IntegrationTarget::Devin => {
+        crate::api::types::IntegrationTarget::Devin => {
             let installed = install_devin()?;
             vec![
                 format!(
@@ -164,7 +164,7 @@ fn install_target_inner(target: crate::api::schema::IntegrationTarget) -> io::Re
                 ),
             ]
         }
-        crate::api::schema::IntegrationTarget::Kimi => {
+        crate::api::types::IntegrationTarget::Kimi => {
             let installed = install_kimi()?;
             vec![
                 format!(
@@ -175,7 +175,7 @@ fn install_target_inner(target: crate::api::schema::IntegrationTarget) -> io::Re
                 format!("requires kimi code {KIMI_MIN_VERSION} or newer"),
             ]
         }
-        crate::api::schema::IntegrationTarget::Droid => {
+        crate::api::types::IntegrationTarget::Droid => {
             let installed = install_droid()?;
             let mut messages = vec![
                 format!(
@@ -195,7 +195,7 @@ fn install_target_inner(target: crate::api::schema::IntegrationTarget) -> io::Re
             }
             messages
         }
-        crate::api::schema::IntegrationTarget::Opencode => {
+        crate::api::types::IntegrationTarget::Opencode => {
             let installed = install_opencode()?;
             let mut messages = vec![
                 format!(
@@ -219,14 +219,14 @@ fn install_target_inner(target: crate::api::schema::IntegrationTarget) -> io::Re
             }
             messages
         }
-        crate::api::schema::IntegrationTarget::Kilo => {
+        crate::api::types::IntegrationTarget::Kilo => {
             let installed = install_kilo()?;
             vec![format!(
                 "installed kilo integration plugin to {}",
                 installed.plugin_path.display()
             )]
         }
-        crate::api::schema::IntegrationTarget::Hermes => {
+        crate::api::types::IntegrationTarget::Hermes => {
             let installed = install_hermes()?;
             vec![
                 format!(
@@ -239,7 +239,7 @@ fn install_target_inner(target: crate::api::schema::IntegrationTarget) -> io::Re
                 ),
             ]
         }
-        crate::api::schema::IntegrationTarget::Qodercli => {
+        crate::api::types::IntegrationTarget::Qodercli => {
             let installed = install_qodercli()?;
             vec![
                 format!(
@@ -252,7 +252,7 @@ fn install_target_inner(target: crate::api::schema::IntegrationTarget) -> io::Re
                 ),
             ]
         }
-        crate::api::schema::IntegrationTarget::Qwen => {
+        crate::api::types::IntegrationTarget::Qwen => {
             let installed = install_qwen()?;
             vec![
                 format!(
@@ -265,7 +265,7 @@ fn install_target_inner(target: crate::api::schema::IntegrationTarget) -> io::Re
                 ),
             ]
         }
-        crate::api::schema::IntegrationTarget::Cursor => {
+        crate::api::types::IntegrationTarget::Cursor => {
             let installed = install_cursor()?;
             vec![
                 format!(
@@ -275,7 +275,7 @@ fn install_target_inner(target: crate::api::schema::IntegrationTarget) -> io::Re
                 format!("updated cursor hooks at {}", installed.hooks_path.display()),
             ]
         }
-        crate::api::schema::IntegrationTarget::Mastracode => {
+        crate::api::types::IntegrationTarget::Mastracode => {
             let installed = install_mastracode()?;
             vec![
                 format!(
@@ -288,7 +288,7 @@ fn install_target_inner(target: crate::api::schema::IntegrationTarget) -> io::Re
                 ),
             ]
         }
-        crate::api::schema::IntegrationTarget::AntigravityCli => {
+        crate::api::types::IntegrationTarget::AntigravityCli => {
             let installed = install_antigravity_cli()?;
             vec![
                 format!(
@@ -301,7 +301,7 @@ fn install_target_inner(target: crate::api::schema::IntegrationTarget) -> io::Re
                 ),
             ]
         }
-        crate::api::schema::IntegrationTarget::Grok => {
+        crate::api::types::IntegrationTarget::Grok => {
             let installed = install_grok()?;
             vec![
                 format!(
@@ -324,10 +324,10 @@ fn install_target_inner(target: crate::api::schema::IntegrationTarget) -> io::Re
 }
 
 pub(crate) fn uninstall_target(
-    target: crate::api::schema::IntegrationTarget,
+    target: crate::api::types::IntegrationTarget,
 ) -> io::Result<Vec<String>> {
     let messages = match target {
-        crate::api::schema::IntegrationTarget::Pi => {
+        crate::api::types::IntegrationTarget::Pi => {
             let result = uninstall_pi()?;
             if result.removed_extension {
                 vec![format!(
@@ -341,7 +341,7 @@ pub(crate) fn uninstall_target(
                 )]
             }
         }
-        crate::api::schema::IntegrationTarget::Omp => {
+        crate::api::types::IntegrationTarget::Omp => {
             let result = uninstall_omp()?;
             if result.removed_extension {
                 vec![format!(
@@ -355,7 +355,7 @@ pub(crate) fn uninstall_target(
                 )]
             }
         }
-        crate::api::schema::IntegrationTarget::Claude => {
+        crate::api::types::IntegrationTarget::Claude => {
             let result = uninstall_claude()?;
             let mut messages = Vec::new();
             if result.removed_hook_file {
@@ -382,7 +382,7 @@ pub(crate) fn uninstall_target(
             }
             messages
         }
-        crate::api::schema::IntegrationTarget::Codex => {
+        crate::api::types::IntegrationTarget::Codex => {
             let result = uninstall_codex()?;
             let mut messages = Vec::new();
             if result.removed_hook_file {
@@ -413,7 +413,7 @@ pub(crate) fn uninstall_target(
             ));
             messages
         }
-        crate::api::schema::IntegrationTarget::Copilot => {
+        crate::api::types::IntegrationTarget::Copilot => {
             let result = uninstall_copilot()?;
             let mut messages = Vec::new();
             if result.removed_hook_file {
@@ -440,7 +440,7 @@ pub(crate) fn uninstall_target(
             }
             messages
         }
-        crate::api::schema::IntegrationTarget::Devin => {
+        crate::api::types::IntegrationTarget::Devin => {
             let result = uninstall_devin()?;
             let mut messages = Vec::new();
             if result.removed_hook_file {
@@ -467,7 +467,7 @@ pub(crate) fn uninstall_target(
             }
             messages
         }
-        crate::api::schema::IntegrationTarget::Kimi => {
+        crate::api::types::IntegrationTarget::Kimi => {
             let result = uninstall_kimi()?;
             let mut messages = Vec::new();
             if result.removed_hook_file {
@@ -494,7 +494,7 @@ pub(crate) fn uninstall_target(
             }
             messages
         }
-        crate::api::schema::IntegrationTarget::Droid => {
+        crate::api::types::IntegrationTarget::Droid => {
             let result = uninstall_droid()?;
             let mut messages = Vec::new();
             if result.removed_hook_file {
@@ -532,7 +532,7 @@ pub(crate) fn uninstall_target(
             }
             messages
         }
-        crate::api::schema::IntegrationTarget::Opencode => {
+        crate::api::types::IntegrationTarget::Opencode => {
             let result = uninstall_opencode()?;
             let mut messages = vec![if result.removed_plugin {
                 format!(
@@ -564,7 +564,7 @@ pub(crate) fn uninstall_target(
             }
             messages
         }
-        crate::api::schema::IntegrationTarget::Kilo => {
+        crate::api::types::IntegrationTarget::Kilo => {
             let result = uninstall_kilo()?;
             if result.removed_plugin {
                 vec![format!(
@@ -578,7 +578,7 @@ pub(crate) fn uninstall_target(
                 )]
             }
         }
-        crate::api::schema::IntegrationTarget::Hermes => {
+        crate::api::types::IntegrationTarget::Hermes => {
             let result = uninstall_hermes()?;
             let mut messages = Vec::new();
             if result.removed_plugin_dir {
@@ -605,7 +605,7 @@ pub(crate) fn uninstall_target(
             }
             messages
         }
-        crate::api::schema::IntegrationTarget::Qodercli => {
+        crate::api::types::IntegrationTarget::Qodercli => {
             let result = uninstall_qodercli()?;
             let mut messages = Vec::new();
             if result.removed_hook_file {
@@ -632,7 +632,7 @@ pub(crate) fn uninstall_target(
             }
             messages
         }
-        crate::api::schema::IntegrationTarget::Qwen => {
+        crate::api::types::IntegrationTarget::Qwen => {
             let result = uninstall_qwen()?;
             let mut messages = Vec::new();
             if result.removed_hook_file {
@@ -659,7 +659,7 @@ pub(crate) fn uninstall_target(
             }
             messages
         }
-        crate::api::schema::IntegrationTarget::Cursor => {
+        crate::api::types::IntegrationTarget::Cursor => {
             let result = uninstall_cursor()?;
             let mut messages = Vec::new();
             if result.removed_hook_file {
@@ -686,7 +686,7 @@ pub(crate) fn uninstall_target(
             }
             messages
         }
-        crate::api::schema::IntegrationTarget::Mastracode => {
+        crate::api::types::IntegrationTarget::Mastracode => {
             let result = uninstall_mastracode()?;
             let mut messages = Vec::new();
             if result.removed_hook_file {
@@ -713,7 +713,7 @@ pub(crate) fn uninstall_target(
             }
             messages
         }
-        crate::api::schema::IntegrationTarget::AntigravityCli => {
+        crate::api::types::IntegrationTarget::AntigravityCli => {
             let result = uninstall_antigravity_cli()?;
             let mut messages = Vec::new();
             if result.removed_hook_file {
@@ -740,7 +740,7 @@ pub(crate) fn uninstall_target(
             }
             messages
         }
-        crate::api::schema::IntegrationTarget::Grok => {
+        crate::api::types::IntegrationTarget::Grok => {
             let result = uninstall_grok()?;
             let mut messages = Vec::new();
             if result.removed_hook_file {

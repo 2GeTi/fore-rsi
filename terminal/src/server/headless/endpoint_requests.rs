@@ -5,7 +5,7 @@ impl HeadlessServer {
         &mut self,
         client_id: u64,
         boot_id: String,
-        mut request: Box<api::schema::Request>,
+        mut request: Box<api::types::Request>,
     ) -> bool {
         let Some(client) = self.clients.get(&client_id) else {
             return false;
@@ -36,7 +36,7 @@ impl HeadlessServer {
             return false;
         }
         let surface_active = client.shell_surface_active;
-        if let api::schema::Method::ClientShellSurfaceSet(params) = &request.method {
+        if let api::types::Method::ClientShellSurfaceSet(params) = &request.method {
             let Some((changed, projection_revision)) =
                 self.set_client_shell_surface_active(client_id, params.active)
             else {
@@ -47,7 +47,7 @@ impl HeadlessServer {
                 crate::server::client_commands::success_message_with_result(
                     boot_id,
                     request_id,
-                    api::schema::ResponseResult::ClientShellSurfaceSet {
+                    api::types::ResponseResult::ClientShellSurfaceSet {
                         active: params.active,
                         projection_revision,
                     },
@@ -100,24 +100,6 @@ impl HeadlessServer {
         }
         if let Some(client) = self.clients.get_mut(&client_id) {
             client.shell_endpoint_command_in_flight = true;
-            // A later source restore has a new projection revision. Keep this request's lease
-            // so a delayed worktree response cannot focus a pane after endpoint switching.
-            client.shell_endpoint_command_surface_revision = Some(client.shell_projection_revision);
-            let deferred_worktree = matches!(
-                &request.method,
-                api::schema::Method::WorktreeCreate(_)
-                    | api::schema::Method::WorktreeRemove(_)
-                    | api::schema::Method::WorktreeList(_)
-                    | api::schema::Method::WorktreeOpen(_)
-            );
-            let deferred_navigation = match &request.method {
-                api::schema::Method::WorktreeCreate(params) => params.focus,
-                api::schema::Method::WorktreeOpen(params) => params.focus,
-                _ => false,
-            };
-            client.shell_deferred_navigation_request_id =
-                deferred_worktree.then(|| api_request_id.clone());
-            client.shell_deferred_navigation_response = deferred_navigation.then(Vec::new);
         }
         let foreground_changed = self.promote_client_to_foreground(client_id);
         foreground_changed

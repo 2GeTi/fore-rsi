@@ -138,7 +138,6 @@ if TYPE_CHECKING:
         build_and_persist_working_register,
         format_working_register_reminder,
         match_sensitive_principle_paths,
-        read_working_register_text,
         working_register_path,
     )
     from forersi.workflow_runtimes.workspace_change_ledger import collect_workspace_numstat_lines
@@ -239,7 +238,6 @@ LAZY_EXPORTS = {
     "mirror_knowledge_tree": "forersi.workflow_runtimes.knowledge_trees:mirror_knowledge_tree",
     "provision_workspace_checkout": "forersi.workflow_runtimes.workspace_provisioning:provision_workspace_checkout",
     "prune_git_worktrees": "forersi.workflow_runtimes.workspace_provisioning:prune_git_worktrees",
-    "read_working_register_text": "forersi.workflow_runtimes.working_register:read_working_register_text",
     "remove_provisioned_workspace": "forersi.workflow_runtimes.workspace_provisioning:remove_provisioned_workspace",
     "resolve_monitored_session_target": "forersi.workflow_runtimes.session_monitor:resolve_monitored_session_target",
     "resolve_source_knowledge_dir": "forersi.workflow_runtimes.knowledge_trees:resolve_source_knowledge_dir",
@@ -341,7 +339,6 @@ __all__ = [
     "mirror_knowledge_tree",
     "provision_workspace_checkout",
     "prune_git_worktrees",
-    "read_working_register_text",
     "remove_provisioned_workspace",
     "resolve_monitored_session_target",
     "resolve_source_knowledge_dir",

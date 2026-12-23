@@ -1,34 +1,34 @@
 use regex::Regex;
 
 use crate::api::event_hub::EventHistoryError;
-use crate::api::schema::{
+use crate::api::server::{dispatch_to_app_with_timeout, APP_RESPONSE_TIMEOUT};
+use crate::api::types::{
     ErrorBody, ErrorResponse, EventKind, Method, PaneAgentStatusChangedEvent,
     PaneOutputMatchedEvent, PaneScrollChangedEvent, PaneScrollInfo, Request, Subscription,
     SubscriptionEventData, SubscriptionEventEnvelope, SubscriptionEventKind,
 };
-use crate::api::server::{dispatch_to_app_with_timeout, APP_RESPONSE_TIMEOUT};
 use crate::api::{ApiRequestSender, EventHub};
 
 pub(super) fn output_match_read_source(
-    source: &crate::api::schema::ReadSource,
-) -> crate::api::schema::ReadSource {
+    source: &crate::api::types::ReadSource,
+) -> crate::api::types::ReadSource {
     match source {
-        crate::api::schema::ReadSource::Recent => crate::api::schema::ReadSource::RecentUnwrapped,
+        crate::api::types::ReadSource::Recent => crate::api::types::ReadSource::RecentUnwrapped,
         other => *other,
     }
 }
 
 pub(super) fn match_output(
     text: &str,
-    matcher: &crate::api::schema::OutputMatch,
+    matcher: &crate::api::types::OutputMatch,
     regex: Option<&Regex>,
 ) -> Option<String> {
     match matcher {
-        crate::api::schema::OutputMatch::Substring { value } => text
+        crate::api::types::OutputMatch::Substring { value } => text
             .lines()
             .find(|line| line.contains(value))
             .map(|line| line.to_string()),
-        crate::api::schema::OutputMatch::Regex { .. } => regex.and_then(|re| {
+        crate::api::types::OutputMatch::Regex { .. } => regex.and_then(|re| {
             text.lines()
                 .find(|line| re.is_match(line))
                 .map(|line| line.to_string())
@@ -38,9 +38,9 @@ pub(super) fn match_output(
 
 pub(super) struct ActiveOutputMatchedSubscription {
     pane_id: String,
-    source: crate::api::schema::ReadSource,
+    source: crate::api::types::ReadSource,
     lines: Option<u32>,
-    matcher: crate::api::schema::OutputMatch,
+    matcher: crate::api::types::OutputMatch,
     regex: Option<Regex>,
     strip_ansi: bool,
     currently_matching: bool,
@@ -49,8 +49,8 @@ pub(super) struct ActiveOutputMatchedSubscription {
 
 pub(super) struct ActiveAgentStatusChangedSubscription {
     pane_id: String,
-    status_filter: Option<crate::api::schema::AgentStatus>,
-    last_status: Option<crate::api::schema::AgentStatus>,
+    status_filter: Option<crate::api::types::AgentStatus>,
+    last_status: Option<crate::api::types::AgentStatus>,
     last_presentation: Option<PanePresentationSnapshot>,
     last_sequence: u64,
     initial_event: Option<PaneAgentStatusChangedEvent>,
@@ -71,7 +71,7 @@ struct PanePresentationSnapshot {
 }
 
 impl PanePresentationSnapshot {
-    fn from(pane: &crate::api::schema::PaneInfo) -> Self {
+    fn from(pane: &crate::api::types::PaneInfo) -> Self {
         Self {
             title: pane.title.clone(),
             display_agent: pane.display_agent.clone(),
@@ -93,7 +93,7 @@ impl PanePresentationSnapshot {
 }
 
 pub(super) struct ActiveEventSubscription {
-    event_kind: crate::api::schema::EventKind,
+    event_kind: crate::api::types::EventKind,
     last_sequence: u64,
 }
 
@@ -141,9 +141,6 @@ impl ActiveSubscription {
             Subscription::WorkspaceFocused {} => {
                 Ok(event_subscription(EventKind::WorkspaceFocused))
             }
-            Subscription::WorktreeCreated {} => Ok(event_subscription(EventKind::WorktreeCreated)),
-            Subscription::WorktreeOpened {} => Ok(event_subscription(EventKind::WorktreeOpened)),
-            Subscription::WorktreeRemoved {} => Ok(event_subscription(EventKind::WorktreeRemoved)),
             Subscription::TabCreated {} => Ok(event_subscription(EventKind::TabCreated)),
             Subscription::TabClosed {} => Ok(event_subscription(EventKind::TabClosed)),
             Subscription::TabFocused {} => Ok(event_subscription(EventKind::TabFocused)),
@@ -167,7 +164,7 @@ impl ActiveSubscription {
                 strip_ansi,
             } => {
                 let regex = match &r#match {
-                    crate::api::schema::OutputMatch::Regex { value } => match Regex::new(value) {
+                    crate::api::types::OutputMatch::Regex { value } => match Regex::new(value) {
                         Ok(regex) => Some(regex),
                         Err(err) => {
                             return Err(ErrorResponse {
@@ -179,7 +176,7 @@ impl ActiveSubscription {
                             });
                         }
                     },
-                    crate::api::schema::OutputMatch::Substring { .. } => None,
+                    crate::api::types::OutputMatch::Substring { .. } => None,
                 };
 
                 let probe = pane_read(
@@ -326,7 +323,7 @@ impl ActiveSubscription {
 fn subscription_events_after(
     event_hub: &EventHub,
     sequence: u64,
-) -> Result<Vec<(u64, crate::api::schema::EventEnvelope)>, ErrorBody> {
+) -> Result<Vec<(u64, crate::api::types::EventEnvelope)>, ErrorBody> {
     event_hub.events_after_checked(sequence).map_err(|error| match error {
         EventHistoryError::Lost => ErrorBody {
             code: "events_lost".into(),
@@ -420,12 +417,12 @@ impl ActiveAgentStatusChangedSubscription {
 
     fn event_from_history(
         &mut self,
-        event: crate::api::schema::EventEnvelope,
+        event: crate::api::types::EventEnvelope,
     ) -> Option<SubscriptionEventEnvelope> {
         if event.event != EventKind::PaneAgentStatusChanged {
             return None;
         }
-        let crate::api::schema::EventData::PaneAgentStatusChanged {
+        let crate::api::types::EventData::PaneAgentStatusChanged {
             pane_id,
             workspace_id,
             agent_status,
@@ -503,7 +500,7 @@ impl ActiveAgentStatusChangedSubscription {
 
     fn event_from_snapshot(
         &mut self,
-        pane: crate::api::schema::PaneInfo,
+        pane: crate::api::types::PaneInfo,
     ) -> Option<SubscriptionEventEnvelope> {
         let current_status = pane.agent_status;
         let current_presentation = PanePresentationSnapshot::from(&pane);
@@ -551,7 +548,7 @@ impl ActiveScrollChangedSubscription {
 
     fn event_from_snapshot(
         &mut self,
-        pane: crate::api::schema::PaneInfo,
+        pane: crate::api::types::PaneInfo,
     ) -> Option<SubscriptionEventEnvelope> {
         let scroll = pane.scroll;
         if self.last_scroll == scroll {
@@ -574,21 +571,21 @@ impl ActiveScrollChangedSubscription {
 fn pane_read(
     request_id: String,
     pane_id: &str,
-    source: crate::api::schema::ReadSource,
+    source: crate::api::types::ReadSource,
     lines: Option<u32>,
     strip_ansi: bool,
     api_tx: &ApiRequestSender,
-) -> Result<crate::api::schema::PaneReadResult, ErrorResponse> {
+) -> Result<crate::api::types::PaneReadResult, ErrorResponse> {
     let response = dispatch_to_app_with_timeout(
         Request {
             id: request_id.clone(),
-            method: Method::PaneRead(crate::api::schema::PaneReadParams {
+            method: Method::PaneRead(crate::api::types::PaneReadParams {
                 pane_id: pane_id.to_string(),
                 source,
                 lines,
-                format: crate::api::schema::ReadFormat::Text,
+                format: crate::api::types::ReadFormat::Text,
                 strip_ansi,
-                intent: crate::api::schema::ReadIntent::Passive,
+                intent: crate::api::types::ReadIntent::Passive,
             }),
         },
         api_tx,
@@ -623,11 +620,11 @@ fn pane_get(
     request_id: String,
     pane_id: &str,
     api_tx: &ApiRequestSender,
-) -> Result<crate::api::schema::PaneInfo, ErrorResponse> {
+) -> Result<crate::api::types::PaneInfo, ErrorResponse> {
     let response = dispatch_to_app_with_timeout(
         Request {
             id: request_id.clone(),
-            method: Method::PaneGet(crate::api::schema::PaneTarget {
+            method: Method::PaneGet(crate::api::types::PaneTarget {
                 pane_id: pane_id.to_string(),
             }),
         },
@@ -666,7 +663,7 @@ mod tests {
     use std::collections::HashMap;
 
     use super::*;
-    use crate::api::schema::{AgentStatus, EventData, EventEnvelope, EventKind, PaneInfo};
+    use crate::api::types::{AgentStatus, EventData, EventEnvelope, EventKind, PaneInfo};
 
     fn presentation_event(title: Option<&str>) -> EventEnvelope {
         EventEnvelope {
@@ -716,6 +713,7 @@ mod tests {
             tokens: HashMap::new(),
             agent_session: None,
             scroll,
+            last_input_unix_ms: None,
             revision: 0,
         }
     }

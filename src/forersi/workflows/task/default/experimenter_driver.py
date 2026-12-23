@@ -9,6 +9,7 @@ import asyncio
 import json
 import time
 from collections import deque
+from collections.abc import Mapping
 from contextlib import suppress
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -46,6 +47,8 @@ from .state_machine import (
 from .tools import ExperimenterAgent
 
 if TYPE_CHECKING:
+    from forersi.workflow_runtimes.task import TaskRevision
+
     from .workflow import TaskDefaultWorkflow
 
 __all__ = [
@@ -71,6 +74,7 @@ class ExperimentLeaseTable:
         self.study_in_progress: bool = False
         self.reference_adoption_resolved: bool = False
         self.saved_agent_names: list[str] = []
+        self._worker_tasks: dict[int, asyncio.Task[None]] = {}
 
     async def run_experimenter_worker(
         self,
@@ -176,8 +180,9 @@ class ExperimentLeaseTable:
                         study_prompt,
                         spec.expected_tool_calls(),
                         retry_prompt=(
-                            f"Please make sure `{self.workflow.runbook_path}` is written on disk, "
-                            "give a brief clear summary reply, and call `complete_environment_study`."
+                            f"Your visible analysis is already in context: ensure "
+                            f"`{self.workflow.runbook_path}` is saved on disk and call "
+                            "`complete_environment_study` directly without repeating your prose."
                         ),
                         is_step_complete=self.workflow.runbook_path.is_file,
                     )
@@ -333,9 +338,8 @@ class ExperimentLeaseTable:
                             "experimenter/run_experiment.j2",
                             {
                                 **common_ctx,
-                                **self.build_item_prompt_entry(direct_id),
                                 "menu_mode": False,
-                                "batch_assignments": None,
+                                "assigned_entries": [self.build_item_prompt_entry(direct_id)],
                                 "node_spend": None,
                             },
                             exploration_id=direct_id,
@@ -350,7 +354,7 @@ class ExperimentLeaseTable:
                                 "menu_entries": [
                                     self.build_item_prompt_entry(eid) for eid in menu_ids
                                 ],
-                                "batch_assignments": None,
+                                "assigned_entries": [],
                             },
                         )
 
@@ -359,9 +363,10 @@ class ExperimentLeaseTable:
                         run_prompt,
                         spec.expected_tool_calls(),
                         retry_prompt=(
-                            "Please give a brief clear summary reply if needed, then settle or "
-                            "track your claimed/queued experiment via `submit_experiment_report`, "
-                            "`track_experiment`, `return_queued_experiment`, or `release_interrupted_lease`."
+                            "Your visible analysis is already in context: call "
+                            "`submit_experiment_report`, `track_experiment`, "
+                            "`return_queued_experiment`, or `release_interrupted_lease` directly "
+                            "now without repeating your prose."
                         ),
                     )
                 else:
@@ -453,9 +458,10 @@ class ExperimentLeaseTable:
                         check_prompt,
                         spec.expected_tool_calls(),
                         retry_prompt=(
-                            "Please give a brief clear summary reply if needed, then call "
+                            "Your visible analysis is already in context: call "
                             "`submit_experiment_report`, `track_experiment`, "
-                            "`return_queued_experiment`, or `release_interrupted_lease` for your due run(s)."
+                            "`return_queued_experiment`, or `release_interrupted_lease` for your "
+                            "due run(s) directly now without repeating your prose."
                         ),
                     )
 
@@ -716,31 +722,99 @@ class ExperimentLeaseTable:
     # Hardware unit leases, queue mutations, report commits, and failover
     # ------------------------------------------------------------------
 
-    def sync_units_from_revision(self) -> None:
-        """Load configured `experiment_resources.units` from the latest `TaskRevision`."""
-        rev = self.workflow.task.current_task
+    def sync_units_from_revision(
+        self,
+        *,
+        previous: TaskRevision | None = None,
+        current: TaskRevision | None = None,
+    ) -> None:
+        """Sync `resource_units` from `TaskRevision`, keeping dynamic units unless the revision explicitly edited `experiment_resources.units`."""
+        rev = current or self.workflow.task.current_task
         if rev is None:
             return
-        configured = dict(rev.task_submission.constraints.resources.experiment_resources.units)
-        self.resource_units = (
-            {str(k).strip(): str(v).strip() for k, v in configured.items() if str(k).strip()}
-            if configured
-            else {"default": "Shared execution slot"}
-        )
+        configured_now = self._configured_units_for_revision(rev)
+        saved_dynamic = {
+            str(k).strip(): str(v).strip()
+            for k, v in self.workflow.checkpoint.experiment_resource_units.items()
+            if str(k).strip()
+        }
+        explicitly_changed = False
+        if previous is not None:
+            explicitly_changed = self._configured_units_for_revision(previous) != configured_now
+        elif (
+            saved_dynamic
+            and self.workflow.checkpoint.experiment_resource_units_revision > 0
+            and rev.revision_number != self.workflow.checkpoint.experiment_resource_units_revision
+        ):
+            recorded_rev = next(
+                (
+                    r
+                    for r in self.workflow.task.task_revisions
+                    if r.revision_number
+                    == self.workflow.checkpoint.experiment_resource_units_revision
+                ),
+                None,
+            )
+            if recorded_rev is not None:
+                explicitly_changed = (
+                    self._configured_units_for_revision(recorded_rev) != configured_now
+                )
 
-    def update_resource_units(self, units: dict[str, str]) -> None:
-        """Update `self.resource_units` while preserving any unit IDs currently leased in flight."""
-        merged = dict(units)
-        for lease in self.active_leases.values():
-            for uid in lease.units:
-                merged.setdefault(uid, self.resource_units.get(uid, "Active leased unit"))
+        if explicitly_changed:
+            self.workflow.checkpoint.experiment_resource_units = {}
+            self.workflow.checkpoint.experiment_resource_units_revision = 0
+            self.resource_units = self._merge_active_leased_units(configured_now)
+            return
+
+        if saved_dynamic:
+            merged = self._merge_active_leased_units(saved_dynamic)
+            self.resource_units = merged
+            self.workflow.checkpoint.experiment_resource_units = dict(merged)
+            self.workflow.checkpoint.experiment_resource_units_revision = rev.revision_number
+            return
+
+        self.resource_units = self._merge_active_leased_units(configured_now)
+
+    def update_resource_units(self, units: Mapping[str, str]) -> None:
+        """Persist dynamically registered `resource_units`, grow authorized workers, and wake `Experimenter` + `Explorer` pools."""
+        cleaned = {
+            str(k).strip(): str(v).strip()
+            for k, v in units.items()
+            if str(k).strip() and str(v).strip()
+        }
+        if not cleaned:
+            return
+        merged = self._merge_active_leased_units(cleaned)
         self.resource_units = merged
+        rev = self.workflow.task.current_task
+        self.workflow.checkpoint.experiment_resource_units = dict(merged)
+        self.workflow.checkpoint.experiment_resource_units_revision = (
+            rev.revision_number if rev is not None else 1
+        )
         self.deferred_until_queue_change.clear()
+        self.workflow.ensure_worker_pool_capacity()
         self.notify_queue()
+        self.workflow.explorers.wake_all()
+        self.workflow.save_checkpoint()
+
+    def ensure_worker_capacity(self, max_workers: int) -> None:
+        """Spawn any missing `run_experimenter_worker` coroutines up to `max_workers` when the pool is running."""
+        workspace_id = self.workflow.active_pool_workspace_id
+        if workspace_id is None or self.workflow.should_stop_execution():
+            return
+        for worker_idx in range(max(0, int(max_workers))):
+            existing = self._worker_tasks.get(worker_idx)
+            if existing is None or existing.done():
+                self._worker_tasks[worker_idx] = self.workflow.spawn_pool_worker_task(
+                    self.run_experimenter_worker(worker_idx, workspace_id)
+                )
+
+    def clear_worker_tasks(self) -> None:
+        """Clear tracked `run_experimenter_worker` handles when `run_workflow` tears down."""
+        self._worker_tasks.clear()
 
     def restore_from_checkpoint(self) -> None:
-        """Reconstruct `fifo_queue`, `active_leases`, and `runbook_ready` on resume."""
-        self.sync_units_from_revision()
+        """Reconstruct `fifo_queue`, `active_leases`, `resource_units`, and `runbook_ready` on resume."""
         self.runbook_ready = self.workflow.runbook_path.is_file()
         self.reference_adoption_resolved = self.workflow.has_baseline_item()
         self.saved_agent_names = list(self.workflow.checkpoint.experimenter_pool_agents)
@@ -762,6 +836,7 @@ class ExperimentLeaseTable:
                         experiment_commands=tuple(saved.experiment_commands),
                         estimated_seconds=saved.estimated_seconds,
                     )
+        self.sync_units_from_revision()
         for item in self.workflow.exploration_pool.list():
             eid = item.exploration_id
             if not eid:
@@ -778,6 +853,23 @@ class ExperimentLeaseTable:
             elif item.status == "experimenting" and eid not in self.active_leases:
                 self.workflow.exploration_pool.update(eid, status="queued_for_experiment")
                 self.fifo_queue.appendleft(eid)
+
+    @staticmethod
+    def _configured_units_for_revision(revision: TaskRevision | None) -> dict[str, str]:
+        """Normalize `experiment_resources.units` declared on `revision`."""
+        if revision is None:
+            return {"default": "Shared execution slot"}
+        configured = dict(revision.task_submission.constraints.resources.experiment_resources.units)
+        cleaned = {str(k).strip(): str(v).strip() for k, v in configured.items() if str(k).strip()}
+        return cleaned or {"default": "Shared execution slot"}
+
+    def _merge_active_leased_units(self, base_units: Mapping[str, str]) -> dict[str, str]:
+        """Preserve any unit IDs currently held by in-flight `active_leases`."""
+        merged = dict(base_units)
+        for lease in self.active_leases.values():
+            for uid in lease.units:
+                merged.setdefault(uid, self.resource_units.get(uid, "Active leased unit"))
+        return merged
 
     def notify_queue(self) -> None:
         """Wake sleeping `Experimenter` workers immediately when queue, unit, or inbox state changes."""
@@ -936,6 +1028,7 @@ class ExperimentLeaseTable:
         *,
         experimenter_name: str,
         experimenter_model: str | None,
+        verified_workspace_fingerprint: str | None = None,
     ) -> ExperimentReportSubmission:
         """Validate `<item_dir>/experiment_report.json` + `.md`, update `ExplorationPool`, and free lease."""
         eid = exploration_id.strip()
@@ -966,11 +1059,12 @@ class ExperimentLeaseTable:
         )
         self.workflow.validate_experiment_report(item, report)
 
-        verified_fp = (
-            compute_workspace_fingerprint(Path(item.code_workspace_path))
-            if item.code_workspace_path and Path(item.code_workspace_path).is_dir()
-            else item.submitted_workspace_fingerprint
-        )
+        if verified_workspace_fingerprint is not None:
+            verified_fp: str | None = verified_workspace_fingerprint
+        elif item.code_workspace_path and Path(item.code_workspace_path).is_dir():
+            verified_fp = compute_workspace_fingerprint(Path(item.code_workspace_path))
+        else:
+            verified_fp = item.submitted_workspace_fingerprint
         self.active_leases.pop(eid, None)
         if eid in self.fifo_queue:
             self.fifo_queue.remove(eid)
@@ -991,10 +1085,36 @@ class ExperimentLeaseTable:
             },
             parent_entries=report.parent_record_entries(),
         )
+        if eid == BASELINE_ID and any(
+            m.status != "failed" and m.value is not None for m in submission.measurements
+        ):
+            self.workflow.record_baseline_measured_profile_digest()
         if ev := self.item_events.get(eid):
             ev.set()
         self.notify_queue()
         return submission
+
+    async def publish_report_from_disk_async(
+        self,
+        exploration_id: str,
+        *,
+        experimenter_name: str,
+        experimenter_model: str | None,
+    ) -> ExperimentReportSubmission:
+        """Compute workspace fingerprint off the event loop before committing `publish_report_from_disk`."""
+        eid = exploration_id.strip()
+        item = self.workflow.exploration_pool.get(eid)
+        verified_fp = (
+            await asyncio.to_thread(compute_workspace_fingerprint, Path(item.code_workspace_path))
+            if item.code_workspace_path and Path(item.code_workspace_path).is_dir()
+            else item.submitted_workspace_fingerprint
+        )
+        return self.publish_report_from_disk(
+            eid,
+            experimenter_name=experimenter_name,
+            experimenter_model=experimenter_model,
+            verified_workspace_fingerprint=verified_fp,
+        )
 
     async def wait_for_due_leases(
         self,

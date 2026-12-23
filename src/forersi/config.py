@@ -49,6 +49,8 @@ class AgentConfig:
     effort: ReasoningEffort | None = None
     max_subagents: int | None = DEFAULT_MAX_SUBAGENTS
     auto_compact_tokens: int = AUTO_COMPACT_TOKENS
+    specialty: str = ""
+    skills: tuple[str, ...] = ()
 
 
 @dataclass
@@ -80,6 +82,11 @@ class WorkflowConfig:
     references: Annotated[
         tuple[str, ...],
         arg(name="reference", prefix_name=False, help_behavior_hint=""),
+    ] = ()
+    # Optional Agent Skill name(s), category folder(s), or directory path(s) mounted into working roles.
+    skills: Annotated[
+        tuple[str, ...],
+        arg(name="skill", prefix_name=False, help_behavior_hint=""),
     ] = ()
     # Agent CLI backend: pi, codex, claude, or agy.
     harness: Annotated[str | None, arg(prefix_name=False, help_behavior_hint="(default: pi)")] = (
@@ -117,6 +124,18 @@ class WorkflowConfig:
                 if cleaned and cleaned not in normalized_refs:
                     normalized_refs.append(cleaned)
         self.references = tuple(normalized_refs)
+        normalized_skills: list[str] = []
+        for entry in self.skills:
+            parts = (
+                (entry,)
+                if "," not in entry or Path(entry).expanduser().exists()
+                else entry.split(",")
+            )
+            for part in parts:
+                cleaned = part.strip()
+                if cleaned and cleaned not in normalized_skills:
+                    normalized_skills.append(cleaned)
+        self.skills = tuple(normalized_skills)
 
     @property
     def harness_or_default(self) -> str:
@@ -173,6 +192,8 @@ class Config:
     detach: Annotated[bool, arg(prefix_name=False)] = False
     # Run 0-token deterministic workflow contract checks and exit without invoking an LLM (`forersi check` only).
     static_only: Annotated[bool, arg(name="static-only", prefix_name=False)] = False
+    # Exit with status 0 instead of 3 when Layer-2 walkthrough reports RISK without BLOCKED (`forersi check` only).
+    allow_risk: Annotated[bool, arg(name="allow-risk", prefix_name=False)] = False
     # Wall-clock timeout in seconds for the Layer-2 cognitive walkthrough (`forersi check` only).
     timeout: Annotated[
         float | None,

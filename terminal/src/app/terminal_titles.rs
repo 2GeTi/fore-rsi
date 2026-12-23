@@ -121,7 +121,7 @@ mod tests {
         assert_eq!(pane.terminal_title.as_deref(), Some("⠋ 修复🙂标题"));
         assert_eq!(pane.terminal_title_stripped.as_deref(), Some("修复🙂标题"));
         assert_eq!(pane.title, None);
-        assert_eq!(pane.agent_status, crate::api::schema::AgentStatus::Working);
+        assert_eq!(pane.agent_status, crate::api::types::AgentStatus::Working);
         assert_eq!(pane.revision, 1);
         let agent = app.collect_agent_infos().pop().unwrap();
         assert_eq!(agent.terminal_title.as_deref(), Some("⠋ 修复🙂标题"));
@@ -237,7 +237,7 @@ mod tests {
         event_hub
             .events_after(0)
             .iter()
-            .filter(|(_, event)| event.event == crate::api::schema::EventKind::PaneUpdated)
+            .filter(|(_, event)| event.event == crate::api::types::EventKind::PaneUpdated)
             .count()
     }
 }

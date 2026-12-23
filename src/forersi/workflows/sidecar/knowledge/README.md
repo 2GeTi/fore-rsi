@@ -40,4 +40,5 @@ When invoked via `run_subworkflow`, the parent session binds automatically as th
 ## Operating boundaries
 
 - Offline curation design: `sidecar-knowledge` runs offline or on demand rather than inside the critical exploration loop (breakthrough notes during live task runs are proposed by `Explorer` and co-verified by `Checker` on node promotion).
+- Blind-review and anti-bloat discipline: `Curator` sees live consecutive unsettled batch turns alongside net article and `+added / -removed` line deltas relative to the latest `mature` tree so consolidation stays subtractive, while `Checker` runs isolated from team-messaging channels with only neutral batch scope metadata and objective on-disk file diffs.
 - Primary-source grounding: Every article must be verified against unpacked full papers, cloned upstream code, or raw `--reference` `artifacts/` rather than derived `report.md` or `record.md` summaries, and negative findings must stay scoped strictly to tested representations and assumptions.

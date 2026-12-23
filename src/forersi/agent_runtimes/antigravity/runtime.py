@@ -30,6 +30,7 @@ from forersi.agent_runtimes.authentication import (
     run_interactive_login,
 )
 from forersi.agent_runtimes.base_runtime import (
+    LOOPBACK_MCP_TIMEOUT_SECONDS,
     AgentRuntime,
     MessageDeliveryMode,
 )
@@ -51,6 +52,7 @@ from forersi.agent_runtimes.tool_mcp import AgentTool, ToolMcpHost
 from forersi.config import AgentConfig, ReasoningEffort
 from forersi.utils.paths import append_unique_lines, write_private_text
 from forersi.utils.terminal import run_terminal
+from forersi.workflow_runtimes.session_location import is_isolated_session_cwd
 
 from .acp import check_auth_method
 from .auth_gate import is_agy_models_table_output, write_agy_auth_stamp
@@ -143,6 +145,8 @@ class AntigravityAgentRuntime(AgentRuntime):
         tool_mcp_host: ToolMcpHost,
         tools: Sequence[AgentTool] = (),
         extra_directories: Sequence[Path] = (),
+        agent_working_directory: Path | None = None,
+        context_scope_root: Path | None = None,
     ) -> None:
         """Mount `/status` and `/turn` routes on `self.tool_mcp` and initialize turn state."""
         super().__init__(
@@ -153,6 +157,8 @@ class AntigravityAgentRuntime(AgentRuntime):
             tool_mcp_host=tool_mcp_host,
             tools=tools,
             extra_directories=extra_directories,
+            agent_working_directory=agent_working_directory,
+            context_scope_root=context_scope_root,
         )
         self.tool_mcp.custom_route("/status", methods=["POST"])(self.on_status_event)
         self.tool_mcp.custom_route("/turn", methods=["POST"])(self.on_turn_event)
@@ -246,9 +252,11 @@ class AntigravityAgentRuntime(AgentRuntime):
     async def ensure_authenticated(cls, executable: Path, *, model: str | None = None) -> None:
         """Verify Antigravity credentials on the foreground terminal before starting a session.
 
-        Called by `sessions.host` before launching `forersi-terminal`. Folder trust prompts are
-        handled natively inside the focused `Coordinator` entry pane inside the ForeRSI workspace
-        rather than spawning a standalone pre-session `agy` TUI.
+        Called by `sessions.host` before launching `forersi-terminal`. Folder trust prompts for
+        repository-bound sessions are handled natively inside the focused `Coordinator` entry pane
+        rather than spawning a standalone pre-session `agy` TUI, while ForeRSI-managed empty
+        `session-cwds/` directories are pre-trusted via the member-private `--settings` file so
+        detached sessions never block.
         """
         if os.environ.get("AGY_ADC_AUTH", "").lower() == "true":
             if not await check_auth_method(executable, os.environ, method_id="agent-platform"):
@@ -764,6 +772,8 @@ class AntigravityAgentRuntime(AgentRuntime):
 
     def is_operator_turn_busy(self) -> bool:
         """Return whether Antigravity is currently executing a workflow or interactive operator turn."""
+        if not self.dormant and not self.headless_active:
+            self.sync_status_from_disk()
         return (
             super().is_operator_turn_busy()
             or self.active_turn
@@ -1743,13 +1753,25 @@ class AntigravityAgentRuntime(AgentRuntime):
             self.server_name = self.ensure_mcp_server_name()
         agents_root = self.member_workspace / ".agents"
         agents_root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        member_git_dir = self.member_workspace / ".git"
+        if not member_git_dir.exists():
+            (member_git_dir / "objects").mkdir(mode=0o700, parents=True, exist_ok=True)
+            (member_git_dir / "refs").mkdir(mode=0o700, parents=True, exist_ok=True)
+            write_private_text(member_git_dir / "HEAD", "ref: refs/heads/main\n")
 
         mcp_path = agents_root / "mcp_config.json"
         if self.tools:
             write_private_text(
                 mcp_path,
                 json.dumps(
-                    {"mcpServers": {self.server_name: self.tool_stdio_server()}},
+                    {
+                        "mcpServers": {
+                            self.server_name: {
+                                **self.tool_stdio_server(),
+                                "timeoutSeconds": LOOPBACK_MCP_TIMEOUT_SECONDS,
+                            }
+                        }
+                    },
                     ensure_ascii=False,
                     indent=2,
                 )
@@ -1757,6 +1779,8 @@ class AntigravityAgentRuntime(AgentRuntime):
             )
         else:
             mcp_path.unlink(missing_ok=True)
+
+        self._write_member_skills_manifest(agents_root)
 
         effective_prompt = self.effective_system_prompt(system_prompt)
         rules_dir = agents_root / "rules"
@@ -1800,6 +1824,8 @@ class AntigravityAgentRuntime(AgentRuntime):
             "queuedMessages": "send-immediately",
             "allowNonWorkspaceAccess": True,
         }
+        if is_isolated_session_cwd(self.agent_working_directory):
+            settings["trustedWorkspaces"] = [str(self.agent_working_directory)]
         if (
             os.environ.get("GEMINI_API_KEY")
             and os.environ.get("AGY_ADC_AUTH", "").lower() != "true"
@@ -1814,6 +1840,7 @@ class AntigravityAgentRuntime(AgentRuntime):
         agents_root = self.member_workspace / ".agents"
         if not agents_root.is_dir():
             return
+        self._write_member_skills_manifest(agents_root)
         rule_path = agents_root / "rules" / "forersi-role.md"
         if effective_prompt := self.effective_system_prompt():
             write_private_text(
@@ -1822,6 +1849,21 @@ class AntigravityAgentRuntime(AgentRuntime):
             )
         else:
             rule_path.unlink(missing_ok=True)
+
+    def _write_member_skills_manifest(self, agents_root: Path) -> None:
+        """Write or remove `.agents/skills.json` for `self.skill_directories`."""
+        skills_path = agents_root / "skills.json"
+        if self.skill_directories:
+            from forersi.workflow_runtimes.skills import build_antigravity_skills_manifest
+
+            manifest = build_antigravity_skills_manifest(self.skill_directories)
+            if manifest is not None:
+                write_private_text(
+                    skills_path,
+                    json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",
+                )
+                return
+        skills_path.unlink(missing_ok=True)
 
     def record_status_cost(self, total_usd: float) -> None:
         """Persist cumulative USD cost across active and rotated `agy` conversations to `<member>.cost.json`."""
@@ -1907,17 +1949,23 @@ class AntigravityAgentRuntime(AgentRuntime):
         effort: ReasoningEffort | None = None,
         timeout_seconds: float | None = DEFAULT_EPHEMERAL_TIMEOUT_SECONDS,
         extra_directories: Sequence[Path] = (),
+        skill_directories: Sequence[Path] = (),
         read_only: bool = False,
         auto_compact_tokens: int = AgentConfig.AUTO_COMPACT_TOKENS,
+        context_scope_root: Path | None = None,
     ) -> EphemeralSubagentResult:
         """Execute `agy --print --output-format json` and clean up transient host conversations."""
+        _ = context_scope_root
         model_args = resolve_agy_model_args(model, effort)
         resolved_model = (
             model_args[model_args.index("--model") + 1] if "--model" in model_args else model
         )
+        effective_prompt = (
+            sanitize_composer_prompt(prompt) if (not read_only and skill_directories) else prompt
+        )
         return await run_agy_ephemeral_subagent(
             executable,
-            prompt=prompt,
+            prompt=effective_prompt,
             cwd=cwd,
             model=resolved_model,
             model_args=model_args,
@@ -1927,6 +1975,7 @@ class AntigravityAgentRuntime(AgentRuntime):
             ),
             timeout_seconds=timeout_seconds,
             extra_directories=extra_directories,
+            skill_directories=() if read_only else skill_directories,
             read_only=read_only,
         )
 

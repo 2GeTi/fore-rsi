@@ -10,7 +10,7 @@ import secrets
 import shutil
 import signal
 import socket
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from dataclasses import replace
 from pathlib import Path
@@ -24,10 +24,12 @@ from starlette.responses import Response
 
 from forersi.agent_runtimes.account_profiles import (
     PI_AMBIENT_KEY_ENV_VARS,
+    adapt_pi_google_model_provider,
     apply_harness_profile_environment,
     default_harness_config_dir,
     harness_launch_environment_overrides,
     has_local_pi_credentials,
+    maybe_prefer_healthy_pi_oauth_profile,
     resolve_profile_config_dir,
 )
 from forersi.agent_runtimes.authentication import (
@@ -57,6 +59,7 @@ from forersi.agent_runtimes.tool_mcp import AgentTool, ToolMcpHost
 from forersi.config import AgentConfig, ReasoningEffort
 from forersi.utils.paths import replace_path, stage_runtime_asset, write_private_text
 from forersi.utils.terminal import terminal_executable
+from forersi.workflow_runtimes.session_location import CONTEXT_SCOPE_ROOT_ENV
 
 __all__ = [
     "PI_AMBIENT_KEY_ENV_VARS",
@@ -111,6 +114,8 @@ class PiAgentRuntime(AgentRuntime):
         tool_mcp_host: ToolMcpHost,
         tools: Sequence[AgentTool] = (),
         extra_directories: Sequence[Path] = (),
+        agent_working_directory: Path | None = None,
+        context_scope_root: Path | None = None,
     ) -> None:
         """Initialize member storage paths and IPC endpoint state."""
         super().__init__(
@@ -121,6 +126,8 @@ class PiAgentRuntime(AgentRuntime):
             tool_mcp_host=tool_mcp_host,
             tools=tools,
             extra_directories=extra_directories,
+            agent_working_directory=agent_working_directory,
+            context_scope_root=context_scope_root,
         )
         self.ipc_endpoint: IpcEndpoint | None = None
         self.pending_settled_seq: int | None = None
@@ -131,6 +138,10 @@ class PiAgentRuntime(AgentRuntime):
         self.headless_job = None
         self.preempt_restart_event: asyncio.Event | None = None
         self.kicked_in_flight = False
+        self.remote_compacting = False
+        self.remote_idle = True
+        self.remote_active_tools = 0
+        self.last_editor_change_unix_ms: int | None = None
         self.tool_mcp.custom_route("/model", methods=["POST"])(self.on_model_event)
         self.session_directory = self.get_agent_file_path("").resolve()
 
@@ -269,6 +280,7 @@ class PiAgentRuntime(AgentRuntime):
         )
         if executable is None:
             return False
+        maybe_prefer_healthy_pi_oauth_profile(model=model)
         environment = apply_harness_profile_environment("pi")
         try:
             ready, _ = await cls.check_credentials(executable, model=model, environment=environment)
@@ -331,9 +343,21 @@ class PiAgentRuntime(AgentRuntime):
         launch_arguments.extend(
             ["--session-dir", str(self.session_directory), "--session", str(self.record_file)]
         )
+        for skill_dir in dict.fromkeys(self.skill_directories):
+            if skill_dir.is_dir():
+                launch_arguments.extend(["--skill", str(skill_dir)])
 
-        if self.agent_config.model is not None:
-            launch_arguments.extend(["--model", self.agent_config.model])
+        maybe_prefer_healthy_pi_oauth_profile(model=self.agent_config.model)
+        effective_env = apply_harness_profile_environment(
+            "pi",
+            extra_overrides=self.launch_environment(),
+        )
+        effective_model = adapt_pi_google_model_provider(
+            self.agent_config.model,
+            environment=effective_env,
+        )
+        if effective_model is not None:
+            launch_arguments.extend(["--model", effective_model])
         if self.agent_config.effort is not None:
             launch_arguments.extend(["--thinking", self.agent_config.effort])
         instructions = self.get_agent_file_path(".instructions.md")
@@ -361,7 +385,7 @@ class PiAgentRuntime(AgentRuntime):
         )
         self.headless_process, self.headless_job = await spawn_headless_tree(
             command,
-            cwd=Path.cwd(),
+            cwd=self.agent_working_directory,
             env=environment,
             stdin_mode=asyncio.subprocess.PIPE,
             stdout_mode=asyncio.subprocess.DEVNULL,
@@ -508,11 +532,95 @@ class PiAgentRuntime(AgentRuntime):
             self.config_restart_pending = True
 
     def launch_environment(self) -> dict[str, str | None]:
-        """Expose `PI_CODING_AGENT_DIR`, unset ambient keys on isolated profiles, and set entry flag."""
+        """Expose `PI_CODING_AGENT_DIR`, context scope boundary, and interactive entry flag."""
         return {
             **harness_launch_environment_overrides("pi"),
+            CONTEXT_SCOPE_ROOT_ENV: str(self.context_scope_root),
             "FORERSI_PI_INTERACTIVE_ENTRY": "1" if self.is_entry_pane else "0",
         }
+
+    def _update_cached_ipc_state(self, state: Mapping[str, object]) -> None:
+        """Synchronize cached compaction, idle, tool, and editor-change state from `GET /state`."""
+        self.remote_compacting = bool(state.get("compacting"))
+        if isinstance(raw_idle := state.get("idle"), bool):
+            self.remote_idle = raw_idle
+        if isinstance(raw_tools := state.get("active_tools"), int) and not isinstance(
+            raw_tools, bool
+        ):
+            self.remote_active_tools = max(0, raw_tools)
+        raw_editor_ms = state.get("last_editor_change_unix_ms")
+        if (
+            isinstance(raw_editor_ms, int)
+            and not isinstance(raw_editor_ms, bool)
+            and raw_editor_ms > 0
+        ):
+            self.last_editor_change_unix_ms = raw_editor_ms
+
+    def has_active_foreground_work(self) -> bool:
+        """Return whether Pi is actively running a foreground tool or context compaction."""
+        return self.remote_compacting or self.remote_active_tools > 0
+
+    async def refresh_foreground_work_state(self) -> None:
+        """Re-poll `GET /state` while compaction or foreground tools keep `/complete-step` deferred."""
+        if (
+            not (self.remote_compacting or self.remote_active_tools > 0)
+            or self.ipc_endpoint is None
+            or self.closed
+        ):
+            return
+        with suppress(OSError, TimeoutError, httpx2.HTTPError, ValueError):
+            async with asyncio.timeout(2.0), self.ipc_client() as client:
+                response = await client.get("/state")
+                if response.status_code == 200 and isinstance(state := response.json(), dict):
+                    self._update_cached_ipc_state(state)
+
+    def is_operator_turn_busy(self) -> bool:
+        """Return whether Pi is running a workflow turn, manual operator turn, or compaction."""
+        return super().is_operator_turn_busy() or self.remote_compacting or not self.remote_idle
+
+    async def latest_operator_input_unix_ms(self) -> int | None:
+        """Return the latest human PTY keystroke or Pi TUI editor-text change epoch timestamp (`ms`)."""
+        pane_ms = await super().latest_operator_input_unix_ms()
+        if (
+            not self.closed
+            and not self.dormant
+            and not self.headless_active
+            and self.ipc_endpoint is not None
+        ):
+            with suppress(OSError, TimeoutError, httpx2.HTTPError, ValueError):
+                async with asyncio.timeout(2.0), self.ipc_client() as client:
+                    response = await client.get("/state")
+                    if response.status_code == 200 and isinstance(state := response.json(), dict):
+                        self._update_cached_ipc_state(state)
+        editor_ms = self.last_editor_change_unix_ms
+        if pane_ms is not None and editor_ms is not None:
+            return max(pane_ms, editor_ms)
+        return editor_ms if editor_ms is not None else pane_ms
+
+    async def wait_for_operator_turn(self) -> None:
+        """Wait for any running manual operator turn or compaction in the interactive Pi pane."""
+        await super().wait_for_operator_turn()
+        if (
+            self.dormant
+            or self.headless_active
+            or self.ipc_endpoint is None
+            or self.pending_settled_seq is not None
+        ):
+            return
+        while not self.closed and self.pending_settled_seq is None:
+            try:
+                async with asyncio.timeout(3.0), self.ipc_client() as client:
+                    response = await client.get("/state")
+                    if response.status_code != 200:
+                        return
+                    state = response.json()
+            except (OSError, TimeoutError, httpx2.HTTPError, ValueError):
+                return
+            if isinstance(state, dict):
+                self._update_cached_ipc_state(state)
+            if self.remote_idle and not self.remote_compacting:
+                return
+            await asyncio.sleep(0.25)
 
     async def wait_for_dispatch_ready(self, agent: dict[str, object]) -> None:
         """Wait for Pi's `ipc.ts` socket and `herdr-agent-state.ts` session report to agree.
@@ -638,6 +746,9 @@ class PiAgentRuntime(AgentRuntime):
                     raise RuntimeError("Pi workflow turn terminated by kick_and_respawn.")
                 if self.pending_settled_seq == after:
                     self.pending_settled_seq = None
+                    self.remote_compacting = False
+                    self.remote_active_tools = 0
+                    self.remote_idle = True
                     if problem := result.get("input_required"):
                         raise RuntimeError(problem)
                     if error := result.get("error"):
@@ -653,6 +764,14 @@ class PiAgentRuntime(AgentRuntime):
         async with self.ipc_client() as client:
             response = await client.post("/complete-step")
             response.raise_for_status()
+            payload = response.json()
+        if isinstance(payload, dict):
+            self.remote_compacting = bool(payload.get("compacting"))
+            raw_tools = payload.get("active_tools")
+            if isinstance(raw_tools, int) and not isinstance(raw_tools, bool):
+                self.remote_active_tools = max(0, raw_tools)
+            else:
+                self.remote_active_tools = 0
 
     async def stop_agent_runtime(self, *, fast: bool = False) -> None:
         """Stop the Pi pane or headless daemon and remove its private IPC socket and token file."""
@@ -760,7 +879,13 @@ class PiAgentRuntime(AgentRuntime):
             return False
         try:
             async with asyncio.timeout(5), self.ipc_client() as client:
-                return (await client.get("/state")).status_code == 200
+                response = await client.get("/state")
+                if response.status_code != 200:
+                    return False
+                with suppress(ValueError):
+                    if isinstance(state := response.json(), dict):
+                        self._update_cached_ipc_state(state)
+                return True
         except (OSError, TimeoutError, httpx2.HTTPError):
             return False
 
@@ -831,6 +956,8 @@ class PiAgentRuntime(AgentRuntime):
         raw_compact = state.get("auto_compact_tokens")
         if isinstance(raw_compact, int) and not isinstance(raw_compact, bool) and raw_compact > 0:
             self.live_auto_compact_tokens = raw_compact
+        if isinstance(state, dict):
+            self._update_cached_ipc_state(state)
 
     def create_ipc_endpoint(self) -> "IpcEndpoint":
         """Allocate a `0600` bearer-token file plus a short `0700` Unix socket or loopback port.
@@ -863,6 +990,9 @@ class PiAgentRuntime(AgentRuntime):
 
     def cleanup_ipc_endpoint(self) -> None:
         """Remove this member's temporary IPC socket directory and `.ipc-token` file."""
+        self.remote_compacting = False
+        self.remote_active_tools = 0
+        self.remote_idle = True
         endpoint, self.ipc_endpoint = self.ipc_endpoint, None
         self.get_agent_file_path(".ipc-token").unlink(missing_ok=True)
         if endpoint is None:
@@ -910,6 +1040,7 @@ class PiAgentRuntime(AgentRuntime):
         environment: dict[str, str],
     ) -> tuple[bool, str | None]:
         """Probe offline whether Pi has valid credentials, returning `(ready, required_provider)`."""
+        model = adapt_pi_google_model_provider(model, environment=environment)
         if model is not None:
             _, stdout, stderr = await run_auth_probe(
                 [str(executable), "auth", "check", "--model", model, "--no-refresh", "--json"],
@@ -1016,7 +1147,8 @@ class PiAgentRuntime(AgentRuntime):
         wildcards and `defaultProvider`/`defaultModel`), custom `models.json` catalogs, and
         fuzzy `--model` patterns with zero network calls and zero token spend.
         """
-        clean_model = model.strip() if model and model.strip() else None
+        environment = apply_harness_profile_environment("pi")
+        clean_model = adapt_pi_google_model_provider(model, environment=environment)
         probe_timeout = (
             min(15.0, max(0.1, timeout_seconds)) if timeout_seconds is not None else 15.0
         )
@@ -1039,7 +1171,7 @@ class PiAgentRuntime(AgentRuntime):
         process, job = await spawn_headless_tree(
             command,
             cwd=Path.cwd(),
-            env=apply_harness_profile_environment("pi"),
+            env=environment,
             stdin_mode=asyncio.subprocess.PIPE,
             stdout_mode=asyncio.subprocess.PIPE,
             stderr_mode=asyncio.subprocess.DEVNULL,
@@ -1104,9 +1236,11 @@ class PiAgentRuntime(AgentRuntime):
         effort: ReasoningEffort | None = None,
         timeout_seconds: float | None = DEFAULT_EPHEMERAL_TIMEOUT_SECONDS,
         extra_directories: Sequence[Path] = (),
+        skill_directories: Sequence[Path] = (),
         read_only: bool = False,
         max_cost_usd: float | None = None,
         auto_compact_tokens: int = AgentConfig.AUTO_COMPACT_TOKENS,
+        context_scope_root: Path | None = None,
     ) -> EphemeralSubagentResult:
         """Execute `pi -p --mode json --no-session --no-approve --no-mcp`."""
         excluded = [
@@ -1127,6 +1261,12 @@ class PiAgentRuntime(AgentRuntime):
             tool_flags = ["--tools", "read,grep,find,ls"] if has_extra_dirs else ["--no-tools"]
         else:
             tool_flags = ["--exclude-tools", ",".join(excluded)]
+            for skill_dir in dict.fromkeys(
+                Path(item).expanduser().resolve()
+                for item in skill_directories
+                if Path(item).expanduser().is_dir()
+            ):
+                isolation_flags.extend(["--skill", str(skill_dir)])
         context_extension = stage_runtime_asset(
             Path(__file__).resolve().with_name("context_window.ts"), "pi"
         )
@@ -1146,12 +1286,18 @@ class PiAgentRuntime(AgentRuntime):
             *isolation_flags,
             *tool_flags,
         ]
-        if model is not None:
-            cmd.extend(["--model", model])
+        scope_root = (context_scope_root or cwd).expanduser().resolve()
+        environment = apply_harness_profile_environment(
+            "pi",
+            extra_overrides={CONTEXT_SCOPE_ROOT_ENV: str(scope_root)},
+        )
+        effective_model = adapt_pi_google_model_provider(model, environment=environment)
+        if effective_model is not None:
+            cmd.extend(["--model", effective_model])
         if effort is not None:
             cmd.extend(["--thinking", effort])
         accumulator = PiEphemeralStreamAccumulator(
-            fallback_model=model,
+            fallback_model=effective_model,
             max_cost_usd=max_cost_usd,
             pricing_overrides=load_pricing_overrides(),
         )
@@ -1159,7 +1305,7 @@ class PiAgentRuntime(AgentRuntime):
             cmd,
             cwd=cwd,
             stdin_text=prompt,
-            env=apply_harness_profile_environment("pi"),
+            env=environment,
             timeout_seconds=timeout_seconds,
             stop_on_stdout_line=accumulator.observe_line,
         )

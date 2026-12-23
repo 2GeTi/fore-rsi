@@ -5,7 +5,11 @@
 
 from __future__ import annotations
 
+import asyncio
+import difflib
 import re
+from contextlib import suppress
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, ClassVar, Literal
 
@@ -55,6 +59,7 @@ from forersi.workflow_runtimes.working_register import (
     append_working_register_reminder,
     should_replenish_full_principles,
 )
+from forersi.workflow_runtimes.workspace_provisioning import compute_workspace_fingerprint
 from forersi.workflows.principles import resolve_principle_paths
 
 if TYPE_CHECKING:
@@ -67,10 +72,12 @@ __all__ = [
     "CurationTurnDecision",
     "CuratorAgent",
     "KnowledgeCheckDecision",
+    "KnowledgeFootprintSummary",
     "commit_curation_turn",
     "create_knowledge_batch",
     "effective_sync_target_dir",
     "require_batch_item",
+    "resolve_curator_kb_footprint",
     "resolve_parent_knowledge_dir",
     "resolve_parent_knowledge_dirs",
     "validate_knowledge_check",
@@ -79,6 +86,13 @@ __all__ = [
 SLUG_CLEAN_RE = re.compile(r"[^a-z0-9]+")
 BOLD_MARKDOWN_RE = re.compile(r"\*\*[^*\n]+\*\*")
 INLINE_CODE_SPAN_RE = re.compile(r"`[^`]*`")
+UNATTENDED_KNOWLEDGE_CHECK_TIMEOUT_SECONDS = 1800.0
+_INDEX_REL_PATHS: frozenset[str] = frozenset(
+    {
+        f"{KNOWLEDGE_KIND}/index.md",
+        f"{META_KNOWLEDGE_KIND}/index.md",
+    }
+)
 
 type CurationAction = Literal[
     "continue_curation",
@@ -86,6 +100,31 @@ type CurationAction = Literal[
     "retire_batch",
     "finish",
 ]
+
+
+@dataclass(frozen=True, slots=True)
+class KnowledgeFootprintSummary:
+    """Article count and `+added / -removed` line delta between two `knowledge_base/` trees."""
+
+    target_label: str
+    reference_label: str
+    article_count: int
+    net_article_delta: str
+    added_lines: int
+    removed_lines: int
+    net_line_delta: str
+
+
+@dataclass(frozen=True, slots=True)
+class _NeutralPoolBatch:
+    """Author-rationale-free batch summary exposed to blind `Checker` in `check_batch.j2`."""
+
+    exploration_id: str
+    name: str
+    status: str
+    parent_exploration_ids: tuple[str, ...]
+    scope_description: str
+    tree_diff_badge: str
 
 
 # ------------------------------------------------------------------
@@ -254,7 +293,7 @@ class CuratorAgent(BaseAgent):
         super().__init__(agent_name, workgroup, agent_config, workflow=workflow, tools=tools)
         self.system_prompt = merge_prompts(
             [
-                workflow.render_role_prompt("common/system.j2"),
+                workflow.render_role_prompt("common/system.j2", {"role_name": self.role_name}),
                 workflow.render_role_prompt(
                     "curator/system.j2",
                     {
@@ -287,6 +326,20 @@ class CuratorAgent(BaseAgent):
         await self.workflow.ensure_fresh_report()
         pool_items: list[ExplorationItem] = self.workflow.exploration_pool.list()
         latest_mature = self.workflow.latest_mature_item()
+        latest_mature_kb_dir = (
+            self.workflow.item_knowledge_dir(latest_mature) if latest_mature is not None else None
+        )
+        active_cid = self.workflow.checkpoint.active_candidate_id
+        continue_count = (
+            self.workflow.checkpoint.active_candidate_continue_turns if active_cid else 0
+        )
+        kb_footprint = await asyncio.to_thread(
+            resolve_curator_kb_footprint,
+            self.workflow,
+            active_candidate_id=active_cid,
+            latest_mature=latest_mature,
+            latest_mature_kb_dir=latest_mature_kb_dir,
+        )
         compacted_now = self.reanchor_due
         principle_paths = resolve_principle_paths(("doc_style", "ui_copy"))
         context = {
@@ -294,14 +347,12 @@ class CuratorAgent(BaseAgent):
             "task_file": revision.revision_file_path.resolve(),
             "wake_reasons": wake_reasons,
             "feedback": feedback,
-            "active_candidate_id": self.workflow.checkpoint.active_candidate_id,
+            "active_candidate_id": active_cid,
+            "active_batch_continue_count": continue_count,
+            "kb_footprint": kb_footprint,
             "sync_target_dir": self.workflow.checkpoint.sync_target_dir,
             "latest_mature": latest_mature,
-            "latest_mature_kb_dir": (
-                self.workflow.item_knowledge_dir(latest_mature)
-                if latest_mature is not None
-                else None
-            ),
+            "latest_mature_kb_dir": latest_mature_kb_dir,
             "pool_items": pool_items,
             "workspaces_directory": self.workflow.workspaces_directory,
             "session_knowledge_dir": (self.workflow.session_directory / "knowledge_base").resolve(),
@@ -318,19 +369,21 @@ class CuratorAgent(BaseAgent):
             "create_tool": create_knowledge_batch.__name__,
             "tool": CurationTurnDecision.tool_name,
         }
-        prompt = append_working_register_reminder(
-            merge_prompts(
-                [
-                    self.workflow.render_role_prompt(
-                        "common/user.j2",
-                        {
-                            "viewer_workgroup": self.workgroup.workgroup_name,
-                            "viewer_member": self.get_full_name(),
-                        },
-                    ),
-                    self.workflow.render_role_prompt("curator/curate.j2", context),
-                ]
-            ),
+        rendered_prompt = merge_prompts(
+            [
+                self.workflow.render_role_prompt(
+                    "common/user.j2",
+                    {
+                        "viewer_workgroup": self.workgroup.workgroup_name,
+                        "viewer_member": self.get_full_name(),
+                    },
+                ),
+                self.workflow.render_role_prompt("curator/curate.j2", context),
+            ]
+        )
+        prompt = await asyncio.to_thread(
+            append_working_register_reminder,
+            rendered_prompt,
             self.workflow.session_directory,
             active_step="curate_knowledge",
             active_member=self.get_full_name(),
@@ -341,7 +394,19 @@ class CuratorAgent(BaseAgent):
                 (
                     "Active Knowledge Curation State",
                     [
-                        f"- Active batch candidate: `{self.workflow.checkpoint.active_candidate_id or 'none'}`",
+                        (
+                            f"- Active batch candidate: `#{active_cid}` "
+                            f"(`{continue_count}` consecutive `continue_curation` turn(s) unsettled)"
+                            if active_cid
+                            else "- Active batch candidate: `none`"
+                        ),
+                        (
+                            f"- Knowledge tree footprint ({kb_footprint.target_label} vs "
+                            f"{kb_footprint.reference_label}): `{kb_footprint.article_count}` articles "
+                            f"(`{kb_footprint.net_article_delta}` net), lines "
+                            f"`+{kb_footprint.added_lines} / -{kb_footprint.removed_lines}` "
+                            f"(`{kb_footprint.net_line_delta}` net)"
+                        ),
                         f"- Sync target directory: `{self.workflow.checkpoint.sync_target_dir or 'session knowledge_base/'}`",
                     ],
                 ),
@@ -352,11 +417,11 @@ class CuratorAgent(BaseAgent):
             prompt,
             CurationTurnDecision,
             step="curate_knowledge",
-            validate=lambda item: commit_curation_turn(self, item),
+            validate=lambda item: asyncio.to_thread(commit_curation_turn, self, item),
             retry_prompt=(
-                "Without repeating file reads or searches you already finished, please address "
-                "any validation issue above, share a brief plain-text summary if anything "
-                f"changed, and submit your turn via `{CurationTurnDecision.tool_name}`."
+                "Your visible curation analysis is already in context: address any validation "
+                f"error above and call `{CurationTurnDecision.tool_name}` directly now without "
+                "repeating prior searches or prose."
             ),
         )
 
@@ -365,6 +430,11 @@ class CheckerAgent(BaseAgent):
     """Independent blind auditor verifying primary-source accuracy, signal-to-noise, and tree integrity."""
 
     role_name = "Checker"
+    mounts_session_skills = False
+    allows_team_messaging = False
+    turn_timeout_seconds = UNATTENDED_KNOWLEDGE_CHECK_TIMEOUT_SECONDS
+    turn_timeout_retry_limit = 0
+    activity_kind = "reviewing"
     step_models = (KnowledgeCheckDecision,)
 
     def __init__(
@@ -386,7 +456,7 @@ class CheckerAgent(BaseAgent):
         super().__init__(agent_name, workgroup, agent_config, workflow=workflow, tools=tools)
         self.system_prompt = merge_prompts(
             [
-                workflow.render_role_prompt("common/system.j2"),
+                workflow.render_role_prompt("common/system.j2", {"role_name": self.role_name}),
                 workflow.render_role_prompt(
                     "checker/system.j2",
                     {"role_name": self.role_name},
@@ -429,9 +499,15 @@ class CheckerAgent(BaseAgent):
                 else None
             )
             sync_target = effective_sync_target_dir(self.workflow, decision)
+            self.workflow.pending_review_sync_target_dir = sync_target
             stop_conditions = tuple(revision.task_submission.constraints.stop_conditions)
             is_finish = decision.action == "finish"
-            # Stage: omit Curator's persuasive `analysis_summary` so blind Checker audits raw files.
+            neutral_pool_batches = await asyncio.to_thread(
+                _build_neutral_pool_batches,
+                self.workflow,
+                self.workflow.exploration_pool.list(),
+            )
+            # Stage: omit Curator's persuasive `analysis_summary` and raw pool summaries so blind Checker audits primary files.
             context = {
                 "revision": revision.revision_number,
                 "task_file": revision.revision_file_path.resolve(),
@@ -446,7 +522,7 @@ class CheckerAgent(BaseAgent):
                 "stop_conditions": stop_conditions,
                 "confirmed_stop_condition": decision.confirmed_stop_condition,
                 "reference_sessions": self.workflow.reference_sessions,
-                "pool_items": self.workflow.exploration_pool.list(),
+                "neutral_pool_batches": neutral_pool_batches,
                 "tool": KnowledgeCheckDecision.tool_name,
             }
             prompt = merge_prompts(
@@ -466,20 +542,22 @@ class CheckerAgent(BaseAgent):
                 prompt,
                 KnowledgeCheckDecision,
                 step="check_knowledge_batch",
-                validate=lambda item: validate_knowledge_check(
+                validate=lambda item: asyncio.to_thread(
+                    validate_knowledge_check,
                     candidate_kb_dir=candidate_kb_dir,
                     allowed_stop_conditions=stop_conditions,
                     is_finish=is_finish,
                     decision=item,
                 ),
                 retry_prompt=(
-                    "Without repeating file reads or checks you already ran, please summarize your "
-                    "review findings briefly if you have not already (and address any validation "
-                    f"issue above), then submit your verdict via `{KnowledgeCheckDecision.tool_name}`."
+                    "Your visible review analysis is already in context: address any validation "
+                    f"error above and call `{KnowledgeCheckDecision.tool_name}` directly now "
+                    "without repeating prior reads or prose."
                 ),
             )
         finally:
             self.active_candidate_id = None
+            self.workflow.pending_review_sync_target_dir = None
 
 
 # ------------------------------------------------------------------
@@ -509,7 +587,8 @@ async def create_knowledge_batch(
         raise ToolError(str(error)) from error
 
     if workflow.exploration_pool.is_empty():
-        return initialize_baseline_knowledge_batch(
+        return await asyncio.to_thread(
+            initialize_baseline_knowledge_batch,
             curator,
             revision=revision,
             submission=validated_sub,
@@ -517,7 +596,8 @@ async def create_knowledge_batch(
             parent_ids=parent_ids,
             source_knowledge=source_knowledge,
         )
-    return branch_derived_knowledge_batch(
+    return await asyncio.to_thread(
+        branch_derived_knowledge_batch,
         curator,
         revision=revision,
         submission=validated_sub,
@@ -551,8 +631,8 @@ def commit_curation_turn(
                 decision = decision.model_copy(update={"sync_target_dir": str(resolved_sync)})
 
     if decision.action == "continue_curation":
-        if decision.sync_target_dir == "":
-            workflow.checkpoint.sync_target_dir = None
+        if decision.sync_target_dir is not None:
+            workflow.checkpoint.sync_target_dir = decision.sync_target_dir or None
         cid = (
             (
                 decision.candidate_id
@@ -566,6 +646,8 @@ def commit_curation_turn(
         if cid:
             cand = require_batch_item(workflow, cid)
             if cand.status == "exploring":
+                if workflow.checkpoint.active_candidate_id != cid:
+                    workflow.checkpoint.active_candidate_continue_turns = 0
                 workflow.checkpoint.active_candidate_id = cid
                 curator.active_candidate_id = cid
             return decision.model_copy(update={"candidate_id": cid})
@@ -621,6 +703,7 @@ def commit_curation_turn(
                 f"Batch #{cid} makes zero entry additions, updates, or removals relative to its parent; "
                 "edit `knowledge_base/` before promoting or use `action='retire_batch'`."
             )
+        validate_clean_knowledge_markdown(kb_dir)
         curator.active_candidate_id = cid
         curator.last_validated_diff = diff
         return decision.model_copy(update={"candidate_id": cid})
@@ -653,6 +736,16 @@ def commit_curation_turn(
             f"Multiple unmerged `mature` knowledge leaves exist ({leaf_labels}); "
             "branch and promote one unified synthesis batch merging them before `action='finish'`."
         )
+    final_kb = workflow.item_knowledge_dir(mature_leaves[0])
+    if final_kb is None or not final_kb.is_dir():
+        raise ToolError(
+            f"Final mature batch #{mature_leaves[0].exploration_id} has no `knowledge_base/` directory on disk."
+        )
+    try:
+        validate_knowledge_tree(final_kb, source="builtin")
+    except ValueError as error:
+        raise ToolError(f"Knowledge tree validation failed in `{final_kb}`: {error}") from error
+    validate_clean_knowledge_markdown(final_kb)
     revision = workflow.task.current_task
     if decision.confirmed_stop_condition and revision is not None:
         allowed = tuple(revision.task_submission.constraints.stop_conditions)
@@ -741,6 +834,7 @@ def initialize_baseline_knowledge_batch(
         else "Initialized clean empty baseline knowledge tree (0 entries)."
     )
     mirror_knowledge_tree(kb_dir, workflow.session_directory / KNOWLEDGE_BASE_DIR_NAME)
+    baseline_fp = compute_workspace_fingerprint(ws_dir)
     baseline_item = ExplorationItem(
         exploration_id=BASELINE_ID,
         name=submission.name,
@@ -748,6 +842,7 @@ def initialize_baseline_knowledge_batch(
         status="mature",
         parent_exploration_ids=[],
         code_workspace_path=str(ws_dir),
+        verified_workspace_fingerprint=baseline_fp,
         workflow_source=resolved_source_str,
         experiment_summary=f"{total_n} baseline entries ({domain_n} domain, {meta_n} meta)",
         analysis_summary=summary,
@@ -828,6 +923,7 @@ def branch_derived_knowledge_batch(
             description=submission.description,
             status="exploring",
             parent_exploration_ids=resolved_parents,
+            provisioned_from_parent_id=resolved_parents[0] if resolved_parents else BASELINE_ID,
             code_workspace_path=str(ws_dir),
             workgroup_name=curator.workgroup.workgroup_name,
             explorer_name=curator.agent_name,
@@ -837,6 +933,7 @@ def branch_derived_knowledge_batch(
     )
     curator.active_candidate_id = created_id
     workflow.checkpoint.active_candidate_id = created_id
+    workflow.checkpoint.active_candidate_continue_turns = 0
     workflow.save_checkpoint()
     workflow.request_report_refresh()
     return {
@@ -890,7 +987,7 @@ def effective_sync_target_dir(
     """Resolve the formal write-back `knowledge_base/` path for `decision` (`''` clears stored target)."""
     if decision.sync_target_dir is not None:
         return decision.sync_target_dir or None
-    if decision.action == "finish":
+    if decision.action in ("promote_batch", "finish"):
         return workflow.checkpoint.sync_target_dir
     return None
 
@@ -938,3 +1035,149 @@ def validate_clean_knowledge_markdown(knowledge_base_dir: Path) -> None:
                     f"Curated knowledge article `{rel}:{line_no}` uses `**bold**` emphasis; "
                     "keep entries plain-text and bold-free before approval."
                 )
+
+
+def _read_kb_article_lines_map(kb_dir: Path | None) -> dict[str, list[str]]:
+    """Read `{relative_posix_path: lines}` for all non-index Markdown articles under `kb_dir`."""
+    if kb_dir is None or not kb_dir.is_dir():
+        return {}
+    articles: dict[str, list[str]] = {}
+    for md_file in sorted(kb_dir.rglob("*.md")):
+        if not md_file.is_file():
+            continue
+        rel = md_file.relative_to(kb_dir).as_posix()
+        if rel in _INDEX_REL_PATHS:
+            continue
+        with suppress(OSError):
+            articles[rel] = md_file.read_text(encoding="utf-8", errors="replace").splitlines()
+    return articles
+
+
+def _compute_kb_tree_footprint(
+    target_kb_dir: Path | None,
+    *,
+    target_label: str,
+    reference_kb_dir: Path | None,
+    reference_label: str,
+) -> KnowledgeFootprintSummary:
+    """Compute article count and `+added / -removed` line delta between two `knowledge_base/` trees."""
+    target_articles = _read_kb_article_lines_map(target_kb_dir)
+    ref_articles = _read_kb_article_lines_map(reference_kb_dir)
+    added_lines = 0
+    removed_lines = 0
+    for rel_path in sorted(set(ref_articles) | set(target_articles)):
+        ref_lines = ref_articles.get(rel_path)
+        cur_lines = target_articles.get(rel_path)
+        if ref_lines is None and cur_lines is not None:
+            added_lines += len(cur_lines)
+        elif cur_lines is None and ref_lines is not None:
+            removed_lines += len(ref_lines)
+        elif ref_lines is not None and cur_lines is not None and ref_lines != cur_lines:
+            matcher = difflib.SequenceMatcher(None, ref_lines, cur_lines)
+            for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+                if tag == "insert":
+                    added_lines += j2 - j1
+                elif tag == "delete":
+                    removed_lines += i2 - i1
+                elif tag == "replace":
+                    removed_lines += i2 - i1
+                    added_lines += j2 - j1
+    article_delta = len(target_articles) - len(ref_articles)
+    line_delta = added_lines - removed_lines
+    return KnowledgeFootprintSummary(
+        target_label=target_label,
+        reference_label=reference_label,
+        article_count=len(target_articles),
+        net_article_delta=f"{article_delta:+d}",
+        added_lines=added_lines,
+        removed_lines=removed_lines,
+        net_line_delta=f"{line_delta:+d}",
+    )
+
+
+def resolve_curator_kb_footprint(
+    workflow: SidecarKnowledgeWorkflow,
+    *,
+    active_candidate_id: str | None,
+    latest_mature: ExplorationItem | None,
+    latest_mature_kb_dir: Path | None,
+) -> KnowledgeFootprintSummary:
+    """Resolve the active batch (or latest mature tree) footprint relative to `<latest_mature_kb_dir>` or `#0`."""
+    baseline = workflow.baseline_item()
+    baseline_kb_dir = workflow.item_knowledge_dir(baseline) if baseline is not None else None
+    if active_candidate_id:
+        active_item: ExplorationItem | None = None
+        with suppress(FileNotFoundError):
+            active_item = workflow.exploration_pool.get(active_candidate_id)
+        active_kb_dir = (
+            workflow.item_knowledge_dir(active_item) if active_item is not None else None
+        )
+        if latest_mature is not None and latest_mature_kb_dir is not None:
+            ref_dir: Path | None = latest_mature_kb_dir
+            ref_label = f"latest mature #{latest_mature.exploration_id}"
+        elif baseline_kb_dir is not None:
+            ref_dir = baseline_kb_dir
+            ref_label = "baseline #0"
+        else:
+            ref_dir = None
+            ref_label = "empty baseline"
+        return _compute_kb_tree_footprint(
+            active_kb_dir,
+            target_label=f"batch #{active_candidate_id}",
+            reference_kb_dir=ref_dir,
+            reference_label=ref_label,
+        )
+    if latest_mature is not None and latest_mature_kb_dir is not None:
+        return _compute_kb_tree_footprint(
+            latest_mature_kb_dir,
+            target_label=f"latest mature #{latest_mature.exploration_id}",
+            reference_kb_dir=baseline_kb_dir,
+            reference_label="baseline #0" if baseline_kb_dir is not None else "empty baseline",
+        )
+    return _compute_kb_tree_footprint(
+        None,
+        target_label="session knowledge_base/",
+        reference_kb_dir=None,
+        reference_label="empty baseline",
+    )
+
+
+def _build_neutral_pool_batches(
+    workflow: SidecarKnowledgeWorkflow,
+    pool_items: list[ExplorationItem],
+) -> tuple[_NeutralPoolBatch, ...]:
+    """Project `pool_items` to neutral batch scope and deterministic on-disk entry diff badges only."""
+    batches: list[_NeutralPoolBatch] = []
+    for item in pool_items:
+        eid = item.exploration_id
+        if not eid:
+            continue
+        scope_desc = " ".join((item.description or "").split())
+        kb_dir = workflow.item_knowledge_dir(item)
+        badge = ""
+        if eid == BASELINE_ID:
+            if kb_dir is not None and kb_dir.is_dir():
+                with suppress(ValueError, OSError):
+                    validated = validate_knowledge_tree(kb_dir, source="builtin")
+                    domain_n = len(validated.get(KNOWLEDGE_KIND, ()))
+                    meta_n = sum(len(v) for k, v in validated.items() if k != KNOWLEDGE_KIND)
+                    badge = (
+                        f"{domain_n + meta_n} baseline entries ({domain_n} domain, {meta_n} meta)"
+                    )
+        elif kb_dir is not None and kb_dir.is_dir():
+            with suppress(ValueError, OSError):
+                badge = diff_knowledge_trees(
+                    resolve_parent_knowledge_dir(workflow, item),
+                    kb_dir,
+                ).compact_badge()
+        batches.append(
+            _NeutralPoolBatch(
+                exploration_id=eid,
+                name=item.name,
+                status=item.status,
+                parent_exploration_ids=tuple(item.parent_exploration_ids),
+                scope_description=scope_desc,
+                tree_diff_badge=badge,
+            )
+        )
+    return tuple(batches)

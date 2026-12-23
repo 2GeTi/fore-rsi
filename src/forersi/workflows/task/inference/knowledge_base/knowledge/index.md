@@ -149,6 +149,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 ## Measurement, Profiling, and Simulation
 
+- [Attribute Stage Hotspots and Replay Captured Sublayers on a Single Accelerator](measurement-simulation/sublayer-capture-replay-and-stage-inventory.md): Reconstruct stage-split `EXTEND` and `DECODE` source hotspots and Roofline saveable bounds across CUDA and MetaX MACA traces, and capture real-traffic Rank-0 sublayer tensors and MoE/DSA routing snapshots for `<5 s` single-GPU replay.
 - [Bound Operator and Memory-Traffic Headroom with Roofline Analysis](measurement-simulation/roofline-hardware-bounds.md): Compare operator FLOPs, compulsory vs materialized HBM bytes, and launch floors against chip peak compute and bandwidth to separate implementation waste from hardware saturation across `C=1` and `C=N`.
 - [Diagnose Generation Divergence Through Fixed-Prefix and Task Comparisons](measurement-simulation/divergence-prefix-comparison.md): Separate teacher-forced fixed-prefix full-vocabulary KL and top-logit margin checks from paired task accuracy to distinguish benign tie flips from numerical kernel defects.
 - [Diagnose Latency Bottlenecks Through Causal Trace-Path Reconstruction](measurement-simulation/latency-critical-paths.md): Reconstruct exposed critical-path dependencies across async host launches, overlapped GPU streams, and last-arriving collective ranks instead of summing raw operator durations.

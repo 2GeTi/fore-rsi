@@ -20,7 +20,7 @@ forersi --version
 forersi --help
 ```
 
-When you omit the subcommand, `forersi` branches on the target session state: it creates and starts the session if absent, attaches live if already running, or opens `Work progress` in read-only standby viewer mode if a saved session is not currently running. Pass `resume` when you want a saved session to continue from its checkpoint immediately instead of opening in standby.
+When you omit the subcommand, `forersi` branches on the target session state: it creates and starts the session if absent, reconnects to the live TUI if already running (there is no `forersi attach` subcommand), or opens `Work progress` in read-only standby viewer mode if a saved session is not currently running. Pass `resume` when you want a saved session to continue from its checkpoint immediately instead of opening in standby.
 
 ## Session commands
 
@@ -91,9 +91,10 @@ Inside an attached workspace, click the detach button in the sidebar footer or p
 | `--output-dir PATH` | `./outputs` | Parent directory storing `<output-dir>/<session>/`; relative paths resolve against the enclosing Git root, or current directory outside Git |
 | `--cache-dir PATH` | `./cache` | Shared directory for reusable repositories, virtual environments, and build caches on local launch or resume (resolves relative paths like `--output-dir`) |
 | `--detach` | `False` | Start a new session or `resume` a saved one in the background; on `forersi check`, print reports directly to standard output without opening the TUI |
-| `--static-only` | `False` | Valid with `forersi check` only: run sub-second 0-token static contract checks and exit immediately |
-| `--timeout SECONDS` | None | Valid with `forersi check` only: wall-clock timeout in seconds before stopping the Layer 2 walkthrough (uses the built-in limit when omitted) |
-| `--budget USD` | None | Valid with `forersi check` on `pi` only: stop the Layer 2 walkthrough once cumulative per-message estimated spend exceeds `USD` (rejected up front on other backends or unpriced models) |
+| `--static-only` | `False` | Valid with `forersi check` only: run zero-token static contract and compiler checks and exit immediately |
+| `--allow-risk` | `False` | Valid with `forersi check` only: exit `0` instead of `3` when Layer 2 reports `RISK` findings with zero `BLOCKED` pillars |
+| `--timeout SECONDS` | None | Valid with `forersi check` only: wall-clock timeout in seconds for the Layer 2 read-only source walkthrough (uses the built-in limit when omitted) |
+| `--budget USD` | None | Valid with `forersi check` on `pi` only: stop Layer 2 once estimated spend exceeds `USD` (task session runtime, USD, and token budgets live in `--task` or the `b` Accounts & Budgets panel) |
 
 ## Workflow and agent options
 
@@ -104,6 +105,7 @@ The Scope column below shows whether each option applies on initial launch, `res
 | `--workflow TARGET` | `rsi-default` | Run / Resume / Check | Built-in workflow name, installed plugin, local directory, Python script path, or `module:ClassName` |
 | `--task PATH` / `NAME` | None | Run / Check | Markdown task file path or built-in starter name (`house-prices-cpu`, `house-prices-cpu_zh`) |
 | `--reference SESSION [...]` | None | Run / Check | Mount one or more prior session names or directories read-only; accepts space-separated, comma-separated, or repeated flags (see [User Guide](guide.md#continue-or-migrate-sessions)) |
+| `--skill TARGET [...]` | None | Run / Resume / Check | Mount one or more optional Agent Skills by bare name, category subpath, or local directory path (`local/skills/`, `<user_config_dir>/skills/`, or `skills/`; mentioning a skill in `--task` alone does not load it); expands parent category folders, snapshots into `<session>/runtime/skills/` (additive on `resume`), preserves user default CLI skills, and excludes blind `Checker` reviews and read-only `check` walkthroughs |
 | `--harness {pi,codex,claude,agy}` | `pi` | Run / Check | Default CLI backend for roles without a per-role assignment (`antigravity` accepted as alias) |
 | `--model STR` | Backend default | Run / Resume / Check | Model identifier for the entry role (or read-only walkthrough reviewer on `check`) |
 | `--effort {off,minimal,low,medium,high,xhigh,max}` | Backend default | Run / Resume / Check | Reasoning effort level for the entry role (or read-only walkthrough reviewer on `check`) |
@@ -141,9 +143,10 @@ Non-session management subcommands write diagnostic logs to standard error. Work
 
 | Code | Meaning |
 | --- | --- |
-| `0` | Clean command completion, `--help`, `--version`, or `forersi check` with zero violations and no `BROKEN` trajectory in the Layer 2 walkthrough |
-| `1` | Cancelled login, failed `forersi check` verification (a Layer 1 violation, a `BROKEN` trajectory, an unreadable Layer 2 verdict table, a walkthrough timeout, a reached `--budget` cap, or a backend/model that cannot enforce `--budget`), or runtime workflow error |
-| `2` | Invalid CLI syntax, rejected flag combination, or invalid session target |
+| `0` | Clean command completion, `--help`, `--version`, or `forersi check` with zero Layer 1 violations and all three pillars `READY` (or `RISK` acknowledged with `--allow-risk`) |
+| `1` | Cancelled login, failed `forersi check` verification (a Layer 1 contract or `shared/*.py` syntax violation, any `BLOCKED` pillar, an unverified source line citation, an incomplete three-pillar gate matrix, a check timeout, a reached `--budget` cap, or a backend/model that cannot enforce `--budget`), or runtime workflow error |
+| `2` | Invalid CLI syntax, rejected flag combination, missing or ambiguous `--skill` target, or invalid session target |
+| `3` | `forersi check` completed with zero `BLOCKED` pillars while one or more pillars reported `RISK` without `--allow-risk` |
 | `128 + signal` | Process terminated by OS signal: `129` (`SIGHUP`), `130` (`SIGINT` / `Ctrl+C`), or `143` (`SIGTERM`) |
 
 ## Session directory layout
@@ -169,6 +172,7 @@ Shared user-level files outside individual sessions live in standard OS director
 | --- | --- |
 | `<user_config_dir>/ui-language` | Saved `Work progress` interface language (`en` or `zh`) |
 | `<user_config_dir>/pricing.toml` | Custom per-1M-token USD pricing overrides checked before built-in tables |
+| `<user_config_dir>/skills/` | Optional user-level private Agent Skills searched by `--skill` |
 | `<user_state_dir>/sessions.sqlite3` | Local index mapping `--session` short names to canonical session directories |
 | `<user_state_dir>/account_profiles/` | Directory-isolated account profiles, active account markers, and quota state ledgers |
 | `<user_state_dir>/subscription_quota/` | 5-minute cached provider quota snapshots |

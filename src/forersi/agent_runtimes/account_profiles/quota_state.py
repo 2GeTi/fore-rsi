@@ -37,9 +37,11 @@ __all__ = [
     "extract_quota_reset_hint",
     "extract_quota_reset_timestamp",
     "format_compact_eta_seconds",
+    "is_burst_rate_limit_fault",
     "is_profile_model_exhausted",
     "merge_exhausted_models",
     "models_match_quota_key",
+    "parse_burst_retry_delay_seconds",
     "parse_reset_eta_seconds",
     "profile_exhausted_models",
     "record_profile_quota_exhausted",
@@ -61,12 +63,15 @@ PROVIDER_SHARED_POOL_MODELS: dict[str, frozenset[str]] = {
     GOOGLE_AI_ULTRA_POOL_KEY: GOOGLE_AI_ULTRA_MODELS,
 }
 THINKING_LEVEL_SUFFIX_RE = re.compile(r":(?:minimal|low|medium|high|xhigh|max|off)$")
+ETA_NUMBER = r"\d+(?:\.\d+)?"
 ETA_UNIT = r"(?:days?|hrs?|hours?|mins?|minutes?|secs?|seconds?|[dhms])"
 QUOTA_RESET_ETA_RE = re.compile(
-    rf"(?:resets?\s+in|try\s+again\s+in|retry\s+(?:after|in))\s+(\d+\s*{ETA_UNIT}(?:[\s,]*\d+\s*{ETA_UNIT})*)",
+    rf"(?:(?:resets?\s+in|try\s+again\s+in|retry\s+(?:after|in)|available(?:\s+again)?\s+in)\s+"
+    rf"({ETA_NUMBER}\s*{ETA_UNIT}(?:[\s,]*{ETA_NUMBER}\s*{ETA_UNIT})*)"
+    rf'|"retryDelay"\s*:\s*"({ETA_NUMBER}\s*s)")',
     flags=re.IGNORECASE,
 )
-ETA_CHUNK_RE = re.compile(rf"(\d+)\s*({ETA_UNIT})", flags=re.IGNORECASE)
+ETA_CHUNK_RE = re.compile(rf"({ETA_NUMBER})\s*({ETA_UNIT})", flags=re.IGNORECASE)
 QUOTA_RESET_ISO_RE = re.compile(
     r"resets?\s+(?:at|on)\s+(\d{4}-\d{2}-\d{2}[T\s]\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)",
     flags=re.IGNORECASE,
@@ -105,14 +110,29 @@ GENERIC_QUOTA_EXCEEDED_RE = re.compile(
     re.IGNORECASE,
 )
 BURST_RATE_LIMIT_RE = re.compile(
-    r"per[_ ](?:min(?:ute)?|sec(?:ond)?)\b"
+    r"per[\s_-]*(?:min(?:ute)?|sec(?:ond)?)\b"
+    r"|(?:permodel|tokens|requests)per(?:model)?per(?:minute|second)\b"
     r"|(?:requests?|reqs?|tokens?)\s*(?:per|/)\s*(?:min(?:ute)?|sec(?:ond)?|m|s)\b"
     r"|(?<![.\w/-])(?:rpm|tpm|rps|tps)\b",
     re.IGNORECASE,
 )
+HARD_QUOTA_OR_BILLING_RE = re.compile(
+    r"per[\s_-]*(?:day|week|month)\b"
+    r"|per(?:model)?perday\b"
+    r"|(?:daily|weekly|monthly)\s+(?:spend\s+|usage\s+)?(?:quota|limit|allowance)\b"
+    r"|billing_hard_limit"
+    r"|credit balance is too low"
+    r"|insufficient credits"
+    r"|out of credits"
+    r"|out of extra usage"
+    r"|payment required"
+    r"|\b(?:http|status)[_ =:]*402\b",
+    re.IGNORECASE,
+)
 INVALID_API_KEY_RE = re.compile(
     r"invalid[_ ]api[_ ]key"
-    r"|api[_ ]key[_ ](?:not[_ ]valid|invalid)",
+    r"|api[_ ]key[_ ](?:not[_ ]valid|invalid)"
+    r"|no\s+api\s+key\s+found\s+for\b",
     re.IGNORECASE,
 )
 SESSION_AUTH_EXPIRED_RE = re.compile(
@@ -129,23 +149,41 @@ SESSION_AUTH_EXPIRED_RE = re.compile(
 )
 
 
+def is_burst_rate_limit_fault(detail: str) -> bool:
+    """Return whether `detail` reflects a per-minute/per-second burst window rather than account quota."""
+    return bool(BURST_RATE_LIMIT_RE.search(detail)) and not bool(
+        HARD_QUOTA_OR_BILLING_RE.search(detail)
+    )
+
+
+def parse_burst_retry_delay_seconds(detail: str) -> float | None:
+    """Extract a bounded retry backoff (`[1.0, 90.0]` seconds) from a burst 429 error string."""
+    if not detail:
+        return None
+    if eta_match := QUOTA_RESET_ETA_RE.search(detail):
+        eta_text = eta_match.group(1) or eta_match.group(2) or ""
+        if (delta := parse_reset_eta_seconds(eta_text)) is not None:
+            return min(90.0, max(1.0, delta + 1.0))
+    return None
+
+
 def classify_profile_quota_or_auth_fault(detail: str) -> tuple[bool, bool]:
     """Return `(is_quota_fault, is_auth_fault)` for a raw CLI/provider failure string."""
     is_auth_fault = bool(
         SESSION_AUTH_EXPIRED_RE.search(detail) or INVALID_API_KEY_RE.search(detail)
     )
-    is_quota_fault = bool(
-        QUOTA_EXHAUSTED_RE.search(detail)
-        or (GENERIC_QUOTA_EXCEEDED_RE.search(detail) and not BURST_RATE_LIMIT_RE.search(detail))
+    is_burst = is_burst_rate_limit_fault(detail)
+    is_quota_fault = not is_burst and bool(
+        QUOTA_EXHAUSTED_RE.search(detail) or GENERIC_QUOTA_EXCEEDED_RE.search(detail)
     )
     return is_quota_fault, is_auth_fault
 
 
 def parse_reset_eta_seconds(raw_eta: str) -> float | None:
-    """Parse multi-day or sub-day duration strings (`2d 4h`, `1h47m39s`, `45m`, `30s`) into seconds."""
+    """Parse multi-day, sub-day, or fractional duration strings (`2d 4h`, `39.15s`) into seconds."""
     matches = ETA_CHUNK_RE.findall(raw_eta.lower())
-    total = sum(int(amount) * UNIT_SECONDS[unit[0]] for amount, unit in matches)
-    return total if matches and total > 0.0 else None
+    total = sum(float(amount) * UNIT_SECONDS[unit[0]] for amount, unit in matches)
+    return float(math.ceil(total)) if matches and total > 0.0 else None
 
 
 def compact_reset_eta(raw_eta: str) -> str:
@@ -172,7 +210,7 @@ def extract_quota_reset_timestamp(reason: str, *, now: float | None = None) -> f
         return None
     base_now = time.time() if now is None else now
     if (eta_match := QUOTA_RESET_ETA_RE.search(reason)) and (
-        delta := parse_reset_eta_seconds(eta_match.group(1))
+        delta := parse_reset_eta_seconds(eta_match.group(1) or eta_match.group(2) or "")
     ) is not None:
         return base_now + delta
     if iso_match := QUOTA_RESET_ISO_RE.search(reason):
@@ -231,6 +269,8 @@ def resolve_quota_exhaustion_key(
     configured_key = normalize_quota_model_key(model)
     live_key = normalize_quota_model_key(runtime_model) if runtime_model else ""
     if normalized == "pi":
+        if live_key.startswith("google/"):
+            return live_key
         lowered_reason = reason.lower()
         if (
             configured_key == GOOGLE_AI_ULTRA_POOL_KEY
@@ -245,6 +285,15 @@ def resolve_quota_exhaustion_key(
     return configured_key
 
 
+def _strip_google_provider_slug(normalized_key: str) -> str | None:
+    """Return bare Gemini model slug when `normalized_key` uses `google/` or `google-ai-ultra/`."""
+    for prefix in ("google-ai-ultra/", "google/"):
+        if normalized_key.startswith(prefix):
+            slug = normalized_key[len(prefix) :].strip()
+            return slug if slug and slug != "*" else None
+    return None
+
+
 def models_match_quota_key(configured_model: str | None, recorded_key: str) -> bool:
     """Return whether `recorded_key` blocks `configured_model` across wildcard, provider, and bare slugs."""
     recorded_normalized = normalize_quota_model_key(recorded_key)
@@ -257,6 +306,10 @@ def models_match_quota_key(configured_model: str | None, recorded_key: str) -> b
     if provider_pool_matches_model(recorded_normalized, configured_normalized) or (
         provider_pool_matches_model(configured_normalized, recorded_normalized)
     ):
+        return True
+    cfg_google_slug = _strip_google_provider_slug(configured_normalized)
+    rec_google_slug = _strip_google_provider_slug(recorded_normalized)
+    if cfg_google_slug and rec_google_slug and cfg_google_slug == rec_google_slug:
         return True
     return configured_normalized.endswith(
         f"/{recorded_normalized}"

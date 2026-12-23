@@ -27,32 +27,50 @@ from forersi.agent_runtimes.usage import (
     read_saved_session_usage,
 )
 from forersi.config import WorkflowConfig
+from forersi.utils.paths import write_private_text
 from forersi.workflow_runtimes.session_location import (
     is_foreign_os_path,
     read_session_workflow_record,
+)
+from forersi.workflow_runtimes.task_state import (
+    TASK_DIR_NAME,
+    TASK_ELAPSED_FILENAME,
+    TaskBudgets,
+    read_task_budgets,
 )
 
 if TYPE_CHECKING:
     from forersi.workflow_runtimes.exploration_pool import ExplorationItem
 
 OVERSIGHT_ROLE_NAMES: frozenset[str] = frozenset(
-    {"watchdog", "auditor", "checker", "verifier", "supervisor"}
+    {"coordinator", "watchdog", "auditor", "checker", "verifier", "supervisor"}
 )
+DEFAULT_COMBINED_COST_BUDGET_USD = 80.0
+PARENT_OUTER_SESSION_FILENAME = "parent_outer_session.json"
 MAX_SIBLING_OUTER_SESSION_SCAN = 128
 
 __all__ = [
+    "DEFAULT_COMBINED_COST_BUDGET_USD",
     "OVERSIGHT_ROLE_NAMES",
+    "PARENT_OUTER_SESSION_FILENAME",
+    "EffectiveSessionBudgetSnapshot",
     "OversightSpendBreakdown",
     "accumulate_role_spend_buckets",
     "canonicalize_oversight_role_label",
     "collect_richer_session_usage",
     "compute_oversight_spend_breakdown",
+    "find_managed_inner_directories",
     "find_managed_inner_usage",
+    "find_outer_supervisor_directory",
     "find_outer_supervisor_usage",
     "format_oversight_split_clause",
     "is_outer_supervising_session",
+    "parent_outer_session_path",
     "read_checkpoint_json",
+    "read_parent_outer_session_dir",
+    "resolve_effective_session_budget_and_usage",
     "resolve_session_reference_directory",
+    "write_parent_outer_session_pointer",
 ]
 
 
@@ -247,7 +265,7 @@ def is_outer_supervising_session(session_dir: Path, usage: SessionUsageSummary) 
 
 
 def canonicalize_oversight_role_label(role_name: str, *, layer_prefix: str = "") -> str:
-    """Normalize supervisory role names (`outer Supervisor`, `inner Watchdog`, `outer Checker`)."""
+    """Normalize supervisory role names (`outer Supervisor`, `inner Coordinator`, `inner Watchdog`)."""
     lower = role_name.strip().lower()
     if lower in ("watchdog", "auditor"):
         base_label = "Watchdog"
@@ -255,6 +273,8 @@ def canonicalize_oversight_role_label(role_name: str, *, layer_prefix: str = "")
         base_label = "Checker"
     elif lower == "supervisor":
         base_label = "Supervisor"
+    elif lower == "coordinator":
+        base_label = "Coordinator"
     else:
         base_label = role_name.strip()
     return f"{layer_prefix} {base_label}".strip()
@@ -300,12 +320,78 @@ def accumulate_role_spend_buckets(
     return worker_usage, oversight_usage
 
 
-def find_managed_inner_usage(
+@dataclass(frozen=True, slots=True)
+class EffectiveSessionBudgetSnapshot:
+    """Single-source-of-truth budget and merged real-time spend across coupled outer/inner RSI layers."""
+
+    session_directory: Path
+    authoritative_session_directory: Path
+    is_coupled: bool
+    is_outer_session: bool
+    budgets: TaskBudgets
+    own_usage: SessionUsageSummary
+    combined_usage: SessionUsageSummary
+    effective_elapsed_seconds: float
+    outer_session_directory: Path | None = None
+    managed_inner_directories: tuple[Path, ...] = ()
+
+
+def parent_outer_session_path(session_dir: Path) -> Path:
+    """Return `<session>/runtime/parent_outer_session.json` linking a managed inner session to its outer supervisor."""
+    return session_dir / WorkflowConfig.RUNTIME_DIR_NAME / PARENT_OUTER_SESSION_FILENAME
+
+
+def write_parent_outer_session_pointer(
+    inner_session_dir: Path,
+    outer_session_dir: Path,
+) -> Path:
+    """Persist a portable `parent_outer_session` pointer inside `inner_session_dir` without copying static budgets."""
+    resolved_inner = inner_session_dir.resolve()
+    resolved_outer = outer_session_dir.resolve()
+    if resolved_inner == resolved_outer:
+        raise ValueError("Managed inner session cannot point to itself as `parent_outer_session`.")
+    pointer_path = parent_outer_session_path(resolved_inner)
+    pointer_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    payload = {
+        "name": resolved_outer.name,
+        "directory": str(resolved_outer),
+    }
+    write_private_text(pointer_path, json.dumps(payload, indent=2, ensure_ascii=False) + "\n")
+    return pointer_path
+
+
+def read_parent_outer_session_dir(
+    inner_session_dir: Path,
+    *,
+    output_dir: Path | None = None,
+) -> Path | None:
+    """Read and relocate `<inner>/runtime/parent_outer_session.json` when present on disk."""
+    resolved_inner = inner_session_dir.resolve()
+    pointer_path = parent_outer_session_path(resolved_inner)
+    if not pointer_path.is_file():
+        return None
+    with suppress(OSError, json.JSONDecodeError):
+        payload = json.loads(pointer_path.read_text(encoding="utf-8"))
+        if not isinstance(payload, Mapping):
+            return None
+        default_out = (output_dir or resolved_inner.parent).resolve()
+        raw_dir = str(payload.get("directory") or "").strip()
+        raw_name = str(payload.get("name") or "").strip()
+        for candidate_ref in (raw_dir, raw_name):
+            if not candidate_ref:
+                continue
+            resolved_outer = resolve_session_reference_directory(default_out, candidate_ref)
+            if resolved_outer is not None and resolved_outer != resolved_inner:
+                return resolved_outer
+    return None
+
+
+def find_managed_inner_directories(
     outer_session_dir: Path,
     *,
     companion_inner_directory: Path | None = None,
-) -> tuple[str, SessionUsageSummary] | None:
-    """Resolve and aggregate usage across managed inner sessions recorded on an outer RSI session."""
+) -> tuple[Path, ...]:
+    """Return deduplicated on-disk managed inner session directories recorded on `outer_session_dir`."""
     raw_refs: list[str] = []
     if companion_inner_directory is not None and companion_inner_directory.is_dir():
         raw_refs.append(str(companion_inner_directory))
@@ -317,7 +403,7 @@ def find_managed_inner_usage(
     if isinstance(managed_refs, list):
         raw_refs.extend(ref.strip() for ref in managed_refs if isinstance(ref, str) and ref.strip())
     if not raw_refs:
-        return None
+        return ()
 
     parent_dir = outer_session_dir.parent
     outer_resolved = outer_session_dir.resolve()
@@ -329,38 +415,75 @@ def find_managed_inner_usage(
             continue
         seen_resolved.add(candidate)
         resolved_dirs.append(candidate)
+    return tuple(resolved_dirs)
+
+
+def _merge_usage_summaries(summaries: Sequence[SessionUsageSummary]) -> SessionUsageSummary:
+    """Sum `total`, `by_role`, and `by_harness` across coupled outer and managed inner sessions."""
+    merged_total = TokenUsage()
+    merged_by_role: dict[str, TokenUsage] = {}
+    merged_by_harness: dict[str, TokenUsage] = {}
+    max_active_seconds = 0.0
+    total_exp_seconds = 0
+    total_unit_seconds = 0
+    for item in summaries:
+        merged_total = merged_total.add(item.total)
+        for role_name, role_usage in item.by_role.items():
+            merged_by_role[role_name] = merged_by_role.get(role_name, TokenUsage()).add(role_usage)
+        for harness_name, harness_usage in item.by_harness.items():
+            merged_by_harness[harness_name] = merged_by_harness.get(
+                harness_name,
+                TokenUsage(),
+            ).add(harness_usage)
+        max_active_seconds = max(max_active_seconds, float(item.active_seconds or 0.0))
+        total_exp_seconds += int(item.experiment_seconds or 0)
+        total_unit_seconds += int(item.experiment_unit_seconds or 0)
+    return SessionUsageSummary(
+        total=merged_total,
+        by_role=merged_by_role,
+        by_harness=merged_by_harness,
+        active_seconds=max_active_seconds,
+        experiment_seconds=total_exp_seconds,
+        experiment_unit_seconds=total_unit_seconds,
+    )
+
+
+def find_managed_inner_usage(
+    outer_session_dir: Path,
+    *,
+    companion_inner_directory: Path | None = None,
+) -> tuple[str, SessionUsageSummary] | None:
+    """Resolve and aggregate usage across managed inner sessions recorded on an outer RSI session."""
+    resolved_dirs = find_managed_inner_directories(
+        outer_session_dir,
+        companion_inner_directory=companion_inner_directory,
+    )
     if not resolved_dirs:
         return None
-
-    aggregated_total = TokenUsage()
-    aggregated_by_role: dict[str, TokenUsage] = {}
-    for inner_dir in resolved_dirs:
-        inner_summary = collect_richer_session_usage(inner_dir)
-        aggregated_total = aggregated_total.add(inner_summary.total)
-        for role_name, role_usage in inner_summary.by_role.items():
-            aggregated_by_role[role_name] = aggregated_by_role.get(
-                role_name,
-                TokenUsage(),
-            ).add(role_usage)
+    summaries = [collect_richer_session_usage(inner_dir) for inner_dir in resolved_dirs]
     label = (
         resolved_dirs[0].name
         if len(resolved_dirs) == 1
         else f"{resolved_dirs[0].name} (+{len(resolved_dirs) - 1})"
     )
-    return label, SessionUsageSummary(total=aggregated_total, by_role=aggregated_by_role)
+    return label, _merge_usage_summaries(summaries)
 
 
-def find_outer_supervisor_usage(
+def find_outer_supervisor_directory(
     inner_session_dir: Path,
     *,
     companion_outer_directory: Path | None = None,
-) -> tuple[str, SessionUsageSummary] | None:
-    """Locate the outer `rsi-default` session managing `inner_session_dir`, if present."""
+) -> Path | None:
+    """Locate the outer `rsi-default` session directory managing `inner_session_dir`, preferring `parent_outer_session.json`."""
     inner_resolved = inner_session_dir.resolve()
     if companion_outer_directory is not None and companion_outer_directory.is_dir():
         outer_resolved = companion_outer_directory.resolve()
         if outer_resolved != inner_resolved:
-            return outer_resolved.name, collect_richer_session_usage(outer_resolved)
+            return outer_resolved
+
+    pointer_outer = read_parent_outer_session_dir(inner_resolved)
+    if pointer_outer is not None:
+        return pointer_outer
 
     search_roots: list[Path] = []
     if inner_resolved.parent.is_dir():
@@ -395,19 +518,135 @@ def find_outer_supervisor_usage(
                     )
                 if not refs:
                     continue
-                matched = False
                 for ref in refs:
                     if ref in (inner_name, inner_resolved_str) or Path(ref).name == inner_name:
-                        matched = True
-                        break
+                        return candidate.resolve()
                     target_dir = resolve_session_reference_directory(candidate.parent, ref)
                     if target_dir is not None and target_dir == inner_resolved:
-                        matched = True
-                        break
-                if matched:
-                    outer_usage = collect_richer_session_usage(candidate)
-                    return candidate.name, outer_usage
+                        return candidate.resolve()
     return None
+
+
+def find_outer_supervisor_usage(
+    inner_session_dir: Path,
+    *,
+    companion_outer_directory: Path | None = None,
+) -> tuple[str, SessionUsageSummary] | None:
+    """Locate the outer `rsi-default` session managing `inner_session_dir` and return its usage."""
+    outer_dir = find_outer_supervisor_directory(
+        inner_session_dir,
+        companion_outer_directory=companion_outer_directory,
+    )
+    if outer_dir is None:
+        return None
+    return outer_dir.name, collect_richer_session_usage(outer_dir)
+
+
+def _read_persisted_elapsed_seconds(session_dir: Path) -> float:
+    """Read `<session>/runtime/task/elapsed.json` without instantiating a mutable `Task` clock."""
+    elapsed_path = (
+        session_dir / WorkflowConfig.RUNTIME_DIR_NAME / TASK_DIR_NAME / TASK_ELAPSED_FILENAME
+    )
+    if not elapsed_path.is_file():
+        return 0.0
+    with suppress(OSError, json.JSONDecodeError, TypeError, ValueError):
+        payload = json.loads(elapsed_path.read_text(encoding="utf-8"))
+        if isinstance(payload, Mapping):
+            raw_val = payload.get("elapsed_seconds")
+            if isinstance(raw_val, int | float) and not isinstance(raw_val, bool):
+                return max(0.0, float(raw_val))
+    return 0.0
+
+
+def resolve_effective_session_budget_and_usage(
+    session_dir: Path,
+    *,
+    own_usage: SessionUsageSummary | None = None,
+    active_seconds: float | None = None,
+) -> EffectiveSessionBudgetSnapshot:
+    """Resolve authoritative `TaskBudgets` and merged real-time spend across coupled outer/inner RSI sessions.
+
+    When `session_dir` is an outer `rsi-default` session or a managed inner session linked via
+    `parent_outer_session.json` (or outer `checkpoint.json`), budget ceilings read directly from the
+    outer session's latest `TaskRevision` while usage sums the outer session plus every current and
+    historical managed inner session on disk.
+    """
+    resolved_session = session_dir.resolve()
+    local_usage = (
+        own_usage if own_usage is not None else collect_richer_session_usage(resolved_session)
+    )
+    is_outer = is_outer_supervising_session(resolved_session, local_usage)
+    outer_dir = resolved_session if is_outer else find_outer_supervisor_directory(resolved_session)
+
+    if outer_dir is None:
+        elapsed = (
+            float(active_seconds)
+            if active_seconds is not None
+            else float(
+                local_usage.active_seconds or _read_persisted_elapsed_seconds(resolved_session)
+            )
+        )
+        return EffectiveSessionBudgetSnapshot(
+            session_directory=resolved_session,
+            authoritative_session_directory=resolved_session,
+            is_coupled=False,
+            is_outer_session=False,
+            budgets=read_task_budgets(resolved_session),
+            own_usage=local_usage,
+            combined_usage=local_usage,
+            effective_elapsed_seconds=elapsed,
+            outer_session_directory=None,
+            managed_inner_directories=(),
+        )
+
+    inner_dirs = list(
+        find_managed_inner_directories(
+            outer_dir,
+            companion_inner_directory=None if is_outer else resolved_session,
+        )
+    )
+    if not is_outer and resolved_session not in inner_dirs:
+        inner_dirs.append(resolved_session)
+
+    outer_usage = local_usage if is_outer else collect_richer_session_usage(outer_dir)
+    component_summaries: list[SessionUsageSummary] = [outer_usage]
+    for inner_dir in inner_dirs:
+        if inner_dir == resolved_session and not is_outer:
+            component_summaries.append(local_usage)
+        else:
+            component_summaries.append(collect_richer_session_usage(inner_dir))
+    combined_usage = _merge_usage_summaries(component_summaries)
+
+    outer_budgets = read_task_budgets(outer_dir)
+    if (
+        outer_budgets.cost_budget is None
+        and outer_budgets.token_budget is None
+        and outer_budgets.time_budget is None
+        and not outer_budgets.harness_budgets
+        and not is_outer
+    ):
+        outer_budgets = read_task_budgets(resolved_session)
+
+    outer_elapsed = float(outer_usage.active_seconds or _read_persisted_elapsed_seconds(outer_dir))
+    local_elapsed = (
+        float(active_seconds)
+        if active_seconds is not None
+        else float(local_usage.active_seconds or _read_persisted_elapsed_seconds(resolved_session))
+    )
+    effective_elapsed = max(outer_elapsed, local_elapsed)
+
+    return EffectiveSessionBudgetSnapshot(
+        session_directory=resolved_session,
+        authoritative_session_directory=outer_dir,
+        is_coupled=True,
+        is_outer_session=is_outer,
+        budgets=outer_budgets,
+        own_usage=local_usage,
+        combined_usage=combined_usage,
+        effective_elapsed_seconds=effective_elapsed,
+        outer_session_directory=outer_dir,
+        managed_inner_directories=tuple(inner_dirs),
+    )
 
 
 def resolve_session_reference_directory(

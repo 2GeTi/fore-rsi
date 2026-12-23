@@ -6,7 +6,7 @@ use super::{
     terminal_targets::{TerminalTarget, TerminalTargetError},
     App,
 };
-use crate::api::schema::AgentStartParams;
+use crate::api::types::AgentStartParams;
 
 const DEFAULT_AGENT_START_TIMEOUT: Duration = Duration::from_secs(30);
 pub(crate) const MAX_AGENT_START_TIMEOUT: Duration = Duration::from_secs(300);
@@ -23,7 +23,7 @@ fn valid_agent_name(name: &str) -> bool {
 }
 
 impl App {
-    pub(super) fn collect_agent_infos(&self) -> Vec<crate::api::schema::AgentInfo> {
+    pub(super) fn collect_agent_infos(&self) -> Vec<crate::api::types::AgentInfo> {
         self.state
             .workspaces
             .iter()
@@ -85,7 +85,7 @@ impl App {
     pub(super) fn agent_info_for_target(
         &self,
         target: &str,
-    ) -> Result<crate::api::schema::AgentInfo, TerminalTargetError> {
+    ) -> Result<crate::api::types::AgentInfo, TerminalTargetError> {
         let resolved = self.resolve_agent_target(target)?;
         self.agent_info(resolved.ws_idx, resolved.pane_id)
             .ok_or_else(|| TerminalTargetError::NotFound {
@@ -96,7 +96,7 @@ impl App {
     pub(super) fn focus_agent_target(
         &mut self,
         target: &str,
-    ) -> Result<crate::api::schema::AgentInfo, TerminalTargetError> {
+    ) -> Result<crate::api::types::AgentInfo, TerminalTargetError> {
         let resolved = self.resolve_agent_target(target)?;
         self.state
             .focus_pane_in_workspace(resolved.ws_idx, resolved.pane_id);
@@ -112,7 +112,7 @@ impl App {
         &mut self,
         target: &str,
         name: Option<String>,
-    ) -> Result<crate::api::schema::AgentInfo, AgentRenameError> {
+    ) -> Result<crate::api::types::AgentInfo, AgentRenameError> {
         let resolved = self
             .resolve_agent_target(target)
             .map_err(AgentRenameError::Target)?;
@@ -166,7 +166,7 @@ impl App {
     pub(super) fn start_agent(
         &mut self,
         params: AgentStartParams,
-    ) -> Result<(crate::api::schema::AgentInfo, Vec<String>), AgentStartError> {
+    ) -> Result<(crate::api::types::AgentInfo, Vec<String>), AgentStartError> {
         let name = params.name;
         if !valid_agent_name(&name) {
             return Err(AgentStartError::InvalidName);
@@ -313,45 +313,45 @@ impl App {
     pub(super) fn agent_start_error_body(
         &self,
         err: AgentStartError,
-    ) -> crate::api::schema::ErrorBody {
+    ) -> crate::api::types::ErrorBody {
         match err {
-            AgentStartError::InvalidName => crate::api::schema::ErrorBody {
+            AgentStartError::InvalidName => crate::api::types::ErrorBody {
                 code: "invalid_agent_name".into(),
                 message: INVALID_AGENT_NAME_MESSAGE.into(),
             },
-            AgentStartError::UnsupportedKind(kind) => crate::api::schema::ErrorBody {
+            AgentStartError::UnsupportedKind(kind) => crate::api::types::ErrorBody {
                 code: "unsupported_agent_kind".into(),
                 message: format!("unsupported interactive agent kind {kind}"),
             },
-            AgentStartError::InvalidManagedExecutable => crate::api::schema::ErrorBody {
+            AgentStartError::InvalidManagedExecutable => crate::api::types::ErrorBody {
                 code: "invalid_managed_executable".into(),
                 message: "a managed executable requires an absolute launcher path and a keyed pane".into(),
             },
-            AgentStartError::InvalidArgument => crate::api::schema::ErrorBody {
+            AgentStartError::InvalidArgument => crate::api::types::ErrorBody {
                 code: "invalid_agent_argument".into(),
                 message: "agent arguments cannot be encoded safely for the target shell".into(),
             },
-            AgentStartError::InvalidTimeout => crate::api::schema::ErrorBody {
+            AgentStartError::InvalidTimeout => crate::api::types::ErrorBody {
                 code: "invalid_agent_timeout".into(),
                 message: INVALID_AGENT_TIMEOUT_MESSAGE.into(),
             },
-            AgentStartError::TargetNotFound(target) => crate::api::schema::ErrorBody {
+            AgentStartError::TargetNotFound(target) => crate::api::types::ErrorBody {
                 code: "agent_pane_not_found".into(),
                 message: format!("agent target pane {target} not found"),
             },
-            AgentStartError::TargetBusy(target) => crate::api::schema::ErrorBody {
+            AgentStartError::TargetBusy(target) => crate::api::types::ErrorBody {
                 code: "agent_pane_busy".into(),
                 message: format!("agent target pane {target} is not an available shell"),
             },
-            AgentStartError::TargetUnavailable(target) => crate::api::schema::ErrorBody {
+            AgentStartError::TargetUnavailable(target) => crate::api::types::ErrorBody {
                 code: "agent_pane_unavailable".into(),
                 message: format!("agent target pane {target} has no live terminal"),
             },
-            AgentStartError::InputFailed(message) => crate::api::schema::ErrorBody {
+            AgentStartError::InputFailed(message) => crate::api::types::ErrorBody {
                 code: "agent_start_input_failed".into(),
                 message,
             },
-            AgentStartError::DuplicateName { name, candidates } => crate::api::schema::ErrorBody {
+            AgentStartError::DuplicateName { name, candidates } => crate::api::types::ErrorBody {
                 code: "agent_name_taken".into(),
                 message: format!(
                     "agent name {name} is already used; candidates: {}",
@@ -376,14 +376,14 @@ impl App {
     pub(super) fn agent_target_error_body(
         &self,
         err: TerminalTargetError,
-    ) -> crate::api::schema::ErrorBody {
+    ) -> crate::api::types::ErrorBody {
         match err {
-            TerminalTargetError::NotFound { target } => crate::api::schema::ErrorBody {
+            TerminalTargetError::NotFound { target } => crate::api::types::ErrorBody {
                 code: "agent_not_found".into(),
                 message: format!("agent target {target} not found"),
             },
             TerminalTargetError::Ambiguous { target, candidates } => {
-                crate::api::schema::ErrorBody {
+                crate::api::types::ErrorBody {
                     code: "agent_target_ambiguous".into(),
                     message: format!(
                         "agent target {target} is ambiguous; candidates: {}",
@@ -409,22 +409,22 @@ impl App {
     pub(super) fn agent_rename_error_body(
         &self,
         err: AgentRenameError,
-    ) -> crate::api::schema::ErrorBody {
+    ) -> crate::api::types::ErrorBody {
         match err {
             AgentRenameError::Target(err) => self.agent_target_error_body(err),
-            AgentRenameError::InvalidName => crate::api::schema::ErrorBody {
+            AgentRenameError::InvalidName => crate::api::types::ErrorBody {
                 code: "invalid_agent_name".into(),
                 message: INVALID_AGENT_NAME_MESSAGE.into(),
             },
-            AgentRenameError::NotAgent => crate::api::schema::ErrorBody {
+            AgentRenameError::NotAgent => crate::api::types::ErrorBody {
                 code: "agent_not_found".into(),
                 message: "agent target does not currently host an agent".into(),
             },
-            AgentRenameError::PendingLaunch => crate::api::schema::ErrorBody {
+            AgentRenameError::PendingLaunch => crate::api::types::ErrorBody {
                 code: "agent_launch_pending".into(),
                 message: "agent name cannot change while startup is pending".into(),
             },
-            AgentRenameError::DuplicateName { name, candidates } => crate::api::schema::ErrorBody {
+            AgentRenameError::DuplicateName { name, candidates } => crate::api::types::ErrorBody {
                 code: "agent_name_taken".into(),
                 message: format!(
                     "agent name {name} is already used; candidates: {}",
@@ -450,7 +450,7 @@ impl App {
         &self,
         ws_idx: usize,
         pane_id: crate::layout::PaneId,
-    ) -> Option<crate::api::schema::AgentInfo> {
+    ) -> Option<crate::api::types::AgentInfo> {
         let ws = self.state.workspaces.get(ws_idx)?;
         let pane_state = ws.pane_state(pane_id)?;
         let terminal = self.state.terminals.get(&pane_state.attached_terminal_id)?;
@@ -458,7 +458,7 @@ impl App {
             return None;
         }
         let pane = self.pane_metadata(ws_idx, pane_id)?;
-        Some(crate::api::schema::AgentInfo {
+        Some(crate::api::types::AgentInfo {
             terminal_id: pane.terminal_id,
             name: terminal.agent_name.clone(),
             agent: pane.agent.or_else(|| {
@@ -493,7 +493,7 @@ impl App {
         &self,
         name: &str,
         except_terminal_id: &str,
-    ) -> Vec<crate::api::schema::AgentInfo> {
+    ) -> Vec<crate::api::types::AgentInfo> {
         self.collect_agent_infos()
             .into_iter()
             .filter(|agent| {
@@ -545,7 +545,7 @@ pub(super) enum AgentStartError {
     InputFailed(String),
     DuplicateName {
         name: String,
-        candidates: Vec<crate::api::schema::AgentInfo>,
+        candidates: Vec<crate::api::types::AgentInfo>,
     },
 }
 
@@ -556,7 +556,7 @@ pub(super) enum AgentRenameError {
     PendingLaunch,
     DuplicateName {
         name: String,
-        candidates: Vec<crate::api::schema::AgentInfo>,
+        candidates: Vec<crate::api::types::AgentInfo>,
     },
 }
 

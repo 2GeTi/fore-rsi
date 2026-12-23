@@ -16,7 +16,6 @@ fn notification_duration(kind: SemanticNotificationKind) -> std::time::Duration 
     std::time::Duration::from_secs(match kind {
         SemanticNotificationKind::NeedsAttention => 8,
         SemanticNotificationKind::Finished => 5,
-        SemanticNotificationKind::UpdateInstalled => 3,
         SemanticNotificationKind::Custom => 5,
     })
 }
@@ -85,7 +84,7 @@ impl ClientShellState {
         };
         if notification.endpoint_id == self.active_endpoint_id {
             self.push_endpoint_method(
-                crate::api::schema::Method::PaneFocus(crate::api::schema::PaneTarget { pane_id }),
+                crate::api::types::Method::PaneFocus(crate::api::types::PaneTarget { pane_id }),
                 outcome,
             );
         } else if self.endpoint_is_online(&notification.endpoint_id) {
@@ -346,23 +345,21 @@ impl ClientShellState {
         };
         match event.kind {
             SemanticNotificationKind::NeedsAttention
-                if agent.agent_status == crate::api::schema::AgentStatus::Blocked =>
+                if agent.agent_status == crate::api::types::AgentStatus::Blocked =>
             {
                 NotificationValidation::Current
             }
             SemanticNotificationKind::Finished
-                if agent.agent_status == crate::api::schema::AgentStatus::Done =>
+                if agent.agent_status == crate::api::types::AgentStatus::Done =>
             {
                 NotificationValidation::Current
             }
             SemanticNotificationKind::Finished
-                if agent.agent_status == crate::api::schema::AgentStatus::Working =>
+                if agent.agent_status == crate::api::types::AgentStatus::Working =>
             {
                 NotificationValidation::AwaitingSnapshot
             }
-            SemanticNotificationKind::UpdateInstalled | SemanticNotificationKind::Custom => {
-                NotificationValidation::Current
-            }
+            SemanticNotificationKind::Custom => NotificationValidation::Current,
             SemanticNotificationKind::NeedsAttention | SemanticNotificationKind::Finished => {
                 NotificationValidation::Stale
             }

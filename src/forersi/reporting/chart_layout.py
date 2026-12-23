@@ -16,6 +16,7 @@ import re
 from collections import defaultdict
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
 from forersi.utils.text import contains_cjk
@@ -25,6 +26,7 @@ from . import (
     MeasuredBaseline,
     Observation,
 )
+from .activity_lanes import SessionActivityTimeline, extract_session_activity_timeline
 
 if TYPE_CHECKING:
     from matplotlib.axes import Axes
@@ -51,6 +53,7 @@ __all__ = [
     "INK_SLATE",
     "PAPER_BG",
     "VALID_DOT",
+    "ChartPalette",
     "ChartScale",
     "ChartSessionMeta",
     "ChartXAxis",
@@ -58,8 +61,11 @@ __all__ = [
     "MilestoneStop",
     "NodeResourceEntry",
     "ResolvedXAxis",
+    "axis_chart_palette",
     "build_chart_scale",
     "build_chart_session_meta",
+    "chart_palette",
+    "choose_continuous_axis_scale",
     "clip_by_visual_units",
     "compute_search_frontier",
     "format_mathtext_scientific",
@@ -240,6 +246,74 @@ class NodeResourceEntry:
 
 
 @dataclass(frozen=True, slots=True)
+class ChartPalette:
+    """Cohesive light-paper (publication/light TUI) and soft-slate (dark TUI) chart palette."""
+
+    is_dark: bool = False
+    canvas_bg: str = "#ffffff"
+    ink_dark: str = "#0f172a"
+    ink_slate: str = "#1e293b"
+    ink_body: str = "#334155"
+    ink_secondary: str = "#475569"
+    ink_muted: str = "#64748b"
+    ink_faint: str = "#94a3b8"
+    spine: str = "#64748b"
+    divider_spine: str = "#cbd5e1"
+    grid: str = "#eaecf0"
+    curve_blue: str = "#1668dc"
+    curve_glow: str = "#38bdf8"
+    ref_indigo: str = "#6366f1"
+    ref_text: str = "#4f46e5"
+    rail_bg: str = "#f1f5f9"
+    rail_alt_bg: str = "#e9eff6"
+    pause_pill_bg: str = "#f8fafc"
+    lease_pill_bg: str = "#f0fdfa"
+    lease_pill_text: str = "#0f766e"
+    coordinating: str = "#334155"
+    intervention_text: str = "#c2410c"
+
+
+_LIGHT_CHART_PALETTE = ChartPalette()
+_DARK_CHART_PALETTE = ChartPalette(
+    is_dark=True,
+    canvas_bg="#131922",
+    ink_dark="#f1f5f9",
+    ink_slate="#e2e8f0",
+    ink_body="#cbd5e1",
+    ink_secondary="#94a3b8",
+    ink_muted="#94a3b8",
+    ink_faint="#64748b",
+    spine="#475569",
+    divider_spine="#334155",
+    grid="#222d3d",
+    curve_blue="#38bdf8",
+    curve_glow="#0ea5e9",
+    ref_indigo="#818cf8",
+    ref_text="#a5b4fc",
+    rail_bg="#1a2230",
+    rail_alt_bg="#202a3a",
+    pause_pill_bg="#1e293b",
+    lease_pill_bg="#132f33",
+    lease_pill_text="#5eead4",
+    coordinating="#64748b",
+    intervention_text="#fb923c",
+)
+
+
+def chart_palette(dark_theme: bool = False) -> ChartPalette:
+    """Return the soft dark TUI palette when `dark_theme` is `True`, else light publication palette."""
+    return _DARK_CHART_PALETTE if dark_theme else _LIGHT_CHART_PALETTE
+
+
+def axis_chart_palette(axis: Axes) -> ChartPalette:
+    """Infer active `ChartPalette` directly from `axis`'s configured canvas background."""
+    from matplotlib import colors as mcolors
+
+    r, g, b = mcolors.to_rgb(axis.get_facecolor())
+    return _DARK_CHART_PALETTE if (0.2126 * r + 0.7152 * g + 0.0722 * b) < 0.5 else _LIGHT_CHART_PALETTE
+
+
+@dataclass(frozen=True, slots=True)
 class ChartSessionMeta:
     """Session-level metadata enriching chart titles, cumulative axes, and reference lines."""
 
@@ -247,6 +321,7 @@ class ChartSessionMeta:
     metric: str = ""
     unit: str = ""
     is_zh: bool = False
+    dark_theme: bool = False
     total_explorations: int = 0
     total_turns: int = 0
     total_cost_usd: float = 0.0
@@ -256,6 +331,7 @@ class ChartSessionMeta:
     baseline_name: str = ""
     reference_lines: tuple[tuple[str, float], ...] = ()
     resource_ledger: tuple[NodeResourceEntry, ...] = ()
+    activity_timeline: SessionActivityTimeline | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -335,8 +411,11 @@ def build_chart_session_meta(
     baseline_name: str = "",
     reference_lines: Sequence[tuple[str, float]] = (),
     include_stage_history: bool = True,
+    session_directory: Path | None = None,
+    outer_session_directory: Path | None = None,
+    dark_theme: bool = False,
 ) -> ChartSessionMeta:
-    """Construct `ChartSessionMeta` populated with session-wide telemetry and resource ledger.
+    """Construct `ChartSessionMeta` populated with session-wide telemetry, ledger, and activity lanes.
 
     Called by `reporting.task_report.render_comparisons` and `ProgressChartsView` to build an
     immutable session metadata snapshot before rendering Matplotlib series.
@@ -348,17 +427,36 @@ def build_chart_session_meta(
             it.total_experiment_unit_seconds() for it in items if it.total_experiment_seconds() > 0
         )
     )
+    active_sec = usage.active_seconds if usage is not None else None
+    timeline = (
+        extract_session_activity_timeline(
+            session_directory,
+            items=items,
+            usage=usage,
+            active_seconds=active_sec,
+            outer_session_directory=outer_session_directory,
+            is_zh=is_zh,
+        )
+        if session_directory is not None
+        else None
+    )
+    resolved_active = (
+        max(active_sec or 0.0, timeline.end_seconds)
+        if (timeline is not None and timeline.end_seconds > 0.0)
+        else active_sec
+    )
     return ChartSessionMeta(
         condition=condition,
         metric=metric,
         unit=unit,
         is_zh=is_zh,
+        dark_theme=dark_theme,
         total_explorations=len(items),
         total_turns=usage.total.turns if usage is not None else 0,
         total_cost_usd=usage.total.cost_usd if usage is not None else 0.0,
         total_tokens=usage.total.total_tokens if usage is not None else 0,
         experiment_unit_seconds=exp_units,
-        active_seconds=usage.active_seconds if usage is not None else None,
+        active_seconds=resolved_active,
         baseline_name=baseline_name,
         reference_lines=tuple((str(lbl), float(val)) for lbl, val in reference_lines),
         resource_ledger=build_resource_ledger(
@@ -366,6 +464,7 @@ def build_chart_session_meta(
             usage,
             include_stage_history=include_stage_history,
         ),
+        activity_timeline=timeline if (timeline is not None and timeline.has_lanes) else None,
     )
 
 
@@ -415,18 +514,18 @@ def has_meaningful_time_axis(
     baseline: MeasuredBaseline | None,
     meta: ChartSessionMeta,
 ) -> bool:
-    """Return True when non-baseline observations carry positive session elapsed timestamps."""
+    """Return True when the session carries positive active runtime, activity lanes, or node timestamps."""
     _ = baseline
+    if meta.activity_timeline is not None and meta.activity_timeline.has_lanes:
+        return True
+    if (meta.active_seconds or 0.0) > 0.0:
+        return True
     candidate_times = [
         row.measured_at_seconds
         for row in observations
         if row.exploration_id != BASELINE_ID and row.measured_at_seconds is not None
     ]
-    if not candidate_times:
-        return False
-    if max(candidate_times) > 0.0:
-        return True
-    return (meta.active_seconds or 0.0) > 0.0 and len(set(candidate_times)) > 1
+    return bool(candidate_times) and max(candidate_times) > 0.0
 
 
 def select_milestone_chain(
@@ -1116,9 +1215,7 @@ def build_resource_ledger(
         if include_stage_history and item.prior_stage_evaluations:
             for stage_rec in item.prior_stage_evaluations:
                 comp_u = (
-                    stage_rec.duration_seconds * unit_scale
-                    if stage_rec.duration_seconds > 0
-                    else 0
+                    stage_rec.duration_seconds * unit_scale if stage_rec.duration_seconds > 0 else 0
                 )
                 specs.append(
                     (
@@ -1276,7 +1373,12 @@ def resolve_continuous_event_ledger(
             sec = running_sec
         sec_by_key[key] = sec
 
-    max_sec = max([*sec_by_key.values(), meta.active_seconds or 0.0, 0.0])
+    timeline_end = (
+        meta.activity_timeline.end_seconds
+        if meta.activity_timeline is not None and meta.activity_timeline.has_lanes
+        else 0.0
+    )
+    max_sec = max([*sec_by_key.values(), meta.active_seconds or 0.0, timeline_end, 0.0])
 
     if x_axis == "time":
         raw_by_key = sec_by_key
@@ -1286,7 +1388,7 @@ def resolve_continuous_event_ledger(
                 (BASELINE_ID, baseline.source.stage),
                 baseline.source.measured_at_seconds or 0.0,
             )
-        end_raw = max([*raw_by_key.values(), base_raw, meta.active_seconds or 0.0])
+        end_raw = max([*raw_by_key.values(), base_raw, meta.active_seconds or 0.0, timeline_end])
     else:
 
         def direct_value(item: NodeResourceEntry) -> float:
@@ -1414,7 +1516,11 @@ def place_series_callouts(
     import matplotlib.patheffects as pe
     from matplotlib.offsetbox import AnnotationBbox
 
-    text_halo = [pe.withStroke(linewidth=halo_linewidth, foreground=PAPER_BG, alpha=halo_alpha)]
+    pal = axis_chart_palette(axis)
+    eff_accent = pal.curve_blue if pal.is_dark else accent_color
+    text_halo = [
+        pe.withStroke(linewidth=halo_linewidth, foreground=pal.canvas_bg, alpha=halo_alpha)
+    ]
     placed_boxes: list[Bbox] = list(reserved_boxes)
     placed_leaders: list[Segment2D] = []
 
@@ -1430,7 +1536,9 @@ def place_series_callouts(
             align_x=align_x,
             is_peak=spec.is_peak,
             is_baseline=spec.is_baseline,
-            accent_color=accent_color,
+            accent_color=eff_accent,
+            ink_primary=pal.ink_dark,
+            ink_muted=pal.ink_muted,
             text_halo=text_halo,
         )
         needs_leader = math.hypot(dx * 0.8, dy) > 32.0
@@ -1438,7 +1546,7 @@ def place_series_callouts(
         arrow_cfg = (
             {
                 "arrowstyle": "-",
-                "color": LEADER_GRAY,
+                "color": pal.ink_faint,
                 "lw": 0.7,
                 "shrinkA": 2,
                 "shrinkB": 6,
@@ -1609,13 +1717,15 @@ def build_callout_offset_box(
     is_peak: bool,
     is_baseline: bool,
     accent_color: str,
+    ink_primary: str = INK_DARK,
+    ink_muted: str = INK_MUTED,
     text_halo: Sequence[AbstractPathEffect],
 ) -> OffsetBox:
     """Pack a bold numeric score with an optional quiet 1-line mechanism shorthand below it."""
     from matplotlib.offsetbox import TextArea, VPacker
 
     align = "left" if align_x < 0.3 else ("right" if align_x > 0.7 else "center")
-    badge_color = INK_MUTED if is_baseline else (accent_color if is_peak else INK_DARK)
+    badge_color = ink_muted if is_baseline else (accent_color if is_peak else ink_primary)
     score_area = TextArea(
         badge,
         textprops={
@@ -1633,7 +1743,7 @@ def build_callout_offset_box(
         textprops={
             "fontsize": 8.0 if is_peak else 7.7,
             "fontweight": 500 if is_peak else 400,
-            "color": accent_color if is_peak else INK_MUTED,
+            "color": accent_color if is_peak else ink_muted,
             "ha": align,
             "path_effects": list(text_halo),
         },

@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 
-use crate::api::schema::{AgentStartParams, Method, PaneSendInputParams, Request};
+use crate::api::types::{AgentStartParams, Method, PaneSendInputParams, Request};
 use crate::app::{App, AppPolicy, AppState};
 use crate::pty::actor::{PtyIoActor, PtyIoActorConfig, PtyReadResult};
 use crate::terminal::{TerminalId, TerminalRuntime};

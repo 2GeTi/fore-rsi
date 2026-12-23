@@ -175,10 +175,10 @@
     const C = CURVES[curveId] || CURVES.sglang;
     if (!C) return svgDefs(p);
     const zh = lang === "zh";
-    const padL = 136;
-    const padR = 44;
+    const padL = 132;
+    const padR = 206;
     const topY = 42;
-    const botY = 186;
+    const botY = 178;
     const plotW = 1000 - padL - padR;
     const plotH = botY - topY;
 
@@ -272,7 +272,7 @@
       const anchor = idx === valid.length - 1 ? "end" : (idx === 0 ? "start" : "middle");
       const tx = idx === valid.length - 1 ? vx + 10 : (idx === 0 ? vx - 2 : vx);
       out +=
-        '<line x1="' + vx + '" y1="' + vy + '" x2="' + vx + '" y2="' + botY + '" stroke="#94a3b8" stroke-opacity="0.24" stroke-width="1" stroke-dasharray="2 2"/>' +
+        '<line x1="' + vx + '" y1="' + vy + '" x2="' + vx + '" y2="304" stroke="#1668dc" stroke-opacity="0.18" stroke-width="1" stroke-dasharray="2.5 2.5"/>' +
         '<g class="g-node" data-nid="' + esc(vp.id) + '" tabindex="0" role="button" aria-label="' + esc(loc(vp.label)) + '" style="cursor:pointer">';
       if (isSel || isWin) {
         out += '<circle cx="' + vx + '" cy="' + vy + '" r="9.5" fill="' + (isWin ? "#0d9468" : "#1668dc") + '" opacity="0.15"/>';
@@ -288,31 +288,91 @@
         "</text></g>";
     });
 
-    // Profiler-grade Multi-Role Trace Barcode Lanes
-    const lanePalette = ["#1668dc", "#0d9468", "#334155", "#64748b"];
-    out += '<line x1="24" y1="206" x2="' + (1000 - padR) + '" y2="206" stroke="#eaedf3" stroke-width="1"/>';
-    C.lanes.forEach(function (lane, lIdx) {
-      const ly = 225 + lIdx * 24;
-      const col = lanePalette[lIdx % lanePalette.length];
+    // Time-aligned Member & Role Activity Lanes (shared visual language with report.md & TUI)
+    const kindColor = {
+      working: "#0284c7",
+      measuring: "#0f766e",
+      reviewing: "#16a34a",
+      oversight: "#7c3aed",
+      supervising: "#4f46e5",
+    };
+    const hasSup = C.lanes.some(function (l) { return l[4] === "supervising"; });
+    const hasLease = C.lanes.some(function (l) { return l[1].some(function (s) { return s[3] === "lease"; }); });
+    const legendItems = [];
+    if (hasSup) legendItems.push(["#4f46e5", "0.88", zh ? "外层调度" : "Supervisor", false]);
+    legendItems.push(["#1d4ed8", "0.92", zh ? "已采纳" : "Adopted", false]);
+    legendItems.push(["#64748b", "0.72", zh ? "未采纳" : "Not adopted", false]);
+    if (hasLease) legendItems.push(["#14b8a6", "0.26", zh ? "评测占用" : "Eval window", true]);
+    legendItems.push(["#16a34a", "0.88", zh ? "独立审查" : "Review", false]);
+    legendItems.push(["#7c3aed", "0.72", zh ? "定期巡检" : "Routine check", false]);
+    legendItems.push(["#ea580c", "0.95", zh ? "巡检干预" : "Intervention", false]);
+
+    out += '<line x1="24" y1="192" x2="982" y2="192" stroke="#eaedf3" stroke-width="1"/>';
+    let lxCursor = padL;
+    legendItems.forEach(function (it) {
+      const lbl = it[2];
       out +=
-        '<text x="' + (padL - 12) + '" y="' + (ly + 3.5) + '" text-anchor="end" font-family="JetBrains Mono, monospace" font-size="10" font-weight="500" fill="#64748b">' + esc(lane[0]) + "</text>" +
-        '<rect x="' + padL + '" y="' + (ly - 4.5) + '" width="' + plotW + '" height="9" rx="2" fill="#f6f7fa" stroke="#eaedf3" stroke-width="0.8"/>';
+        '<rect x="' + lxCursor + '" y="199.5" width="9" height="6.5" rx="1.3" fill="' + it[0] + '" fill-opacity="' + it[1] + '"' +
+        (it[3] ? ' stroke="#0f766e" stroke-opacity="0.65" stroke-width="0.8"' : "") + "/>" +
+        '<text x="' + (lxCursor + 12.5) + '" y="206" font-size="9.3" fill="#475569">' + esc(lbl) + "</text>";
+      lxCursor += 18 + (zh ? lbl.length * 10.2 : lbl.length * 5.6);
+    });
+
+    C.lanes.forEach(function (lane, lIdx) {
+      const ly = 224 + lIdx * 23;
+      const lKind = lane[4] || (["working", "measuring", "reviewing", "oversight"][lIdx % 4]);
+      const hasIntv = lane[1].some(function (s) { return s[3] === "intv"; });
+      const dotCol = hasIntv ? "#ea580c" : (lKind === "working" ? "#1d4ed8" : (kindColor[lKind] || "#1d4ed8"));
+      const actSummary = lane[2] ? loc(lane[2]) : "";
+      const costSummary = lane[3] ? loc(lane[3]) : "";
+      const railFill = lIdx % 2 === 0 ? "#f1f5f9" : "#e9eff6";
+      out +=
+        '<text x="' + (padL - 18) + '" y="' + (ly + 3.5) + '" text-anchor="end" font-family="JetBrains Mono, monospace" font-size="10" font-weight="500" fill="#1e293b">' + esc(lane[0]) + "</text>" +
+        '<circle cx="' + (padL - 9) + '" cy="' + ly + '" r="3.2" fill="' + dotCol + '"/>' +
+        '<rect x="' + padL + '" y="' + (ly - 5.5) + '" width="' + plotW + '" height="11" rx="2" fill="' + railFill + '"/>';
       lane[1].forEach(function (seg) {
         const s0 = seg[0];
         const s1 = Math.min(seg[1], prog);
         if (s1 > s0) {
           const sx = xOf(s0);
           const ex = xOf(s1);
-          const sw = Math.max(3, ex - sx);
-          out += '<rect x="' + sx + '" y="' + (ly - 4) + '" width="' + sw + '" height="8" rx="1.6" fill="' + col + '" fill-opacity="0.14"/>';
-          for (let tx = sx + 1; tx < ex - 1.5; tx += 4.6) {
-            const tw = Math.min(2.6, ex - tx - 0.5);
-            if (tw > 0.8) {
-              out += '<rect x="' + tx.toFixed(1) + '" y="' + (ly - 3.2) + '" width="' + tw.toFixed(1) + '" height="6.4" rx="0.7" fill="' + col + '" fill-opacity="0.82"/>';
+          const sw = Math.max(4, ex - sx);
+          const nodeTag = seg[2] || "";
+          const styleTag = seg[3] || "";
+          if (styleTag === "lease") {
+            out +=
+              '<rect x="' + sx + '" y="' + (ly - 5.2) + '" width="' + sw + '" height="10.4" rx="1.8" fill="#14b8a6" fill-opacity="0.22" stroke="#0f766e" stroke-opacity="0.48" stroke-width="0.8"/>' +
+              '<rect x="' + sx + '" y="' + (ly - 5.2) + '" width="' + Math.min(5, sw) + '" height="10.4" rx="1.2" fill="#0f766e" fill-opacity="0.9"/>' +
+              (sw > 14 ? '<rect x="' + (ex - 4.5) + '" y="' + (ly - 5.2) + '" width="4.5" height="10.4" rx="1.2" fill="#0f766e" fill-opacity="0.92"/>' : "");
+            if (nodeTag && sw >= 28) {
+              out += '<text x="' + (sx + sw * 0.5).toFixed(1) + '" y="' + (ly + 3.2) + '" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="8.8" font-weight="600" fill="#0f766e">' + esc(nodeTag) + "</text>";
+            }
+          } else {
+            const isIntv = styleTag === "intv";
+            const barCol = isIntv
+              ? "#ea580c"
+              : (styleTag === "retired" ? "#64748b" : (styleTag === "mature" ? "#1d4ed8" : (kindColor[lKind] || "#0284c7")));
+            const barOp = isIntv ? "0.95" : (styleTag === "retired" ? "0.72" : (lKind === "oversight" ? "0.72" : "0.90"));
+            const barH = isIntv ? 13 : 10.6;
+            out += '<rect x="' + sx + '" y="' + (ly - barH / 2).toFixed(1) + '" width="' + sw + '" height="' + barH + '" rx="1.8" fill="' + barCol + '" fill-opacity="' + barOp + '"/>';
+            if (nodeTag && sw >= 26) {
+              out += '<text x="' + (sx + sw * 0.5).toFixed(1) + '" y="' + (ly + 3.2) + '" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="8.8" font-weight="600" fill="#ffffff">' + esc(nodeTag) + "</text>";
             }
           }
         }
       });
+      if (actSummary) {
+        out +=
+          '<text x="' + (padL + plotW + 12) + '" y="' + (ly + 3.5) + '" text-anchor="start" font-size="9.4" font-weight="' + (hasIntv ? "600" : "450") + '" fill="' + (hasIntv ? "#c2410c" : "#475569") + '">' +
+            esc(actSummary) +
+          "</text>";
+      }
+      if (costSummary) {
+        out +=
+          '<text x="982" y="' + (ly + 3.5) + '" text-anchor="end" font-family="JetBrains Mono, monospace" font-size="9.4" font-weight="500" fill="#334155">' +
+            esc(costSummary) +
+          "</text>";
+      }
     });
 
     if (prog < 0.985) {

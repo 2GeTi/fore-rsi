@@ -19,13 +19,13 @@ forersi --session consolidate-runtime \
   --reference rsi-inference
 ```
 
-Depending on the task goal, `forersi-maintain` supports isolated worktree evolution (`evolve`), read-only architecture and session audits (`audit`), and independent pull-request reviews (`review_pr`). Optional `Watchdog` oversight can be allocated in the team specification for large structural refactors.
+Depending on the task goal, `forersi-maintain` supports isolated worktree evolution (`evolve`), read-only architecture and session audits (`audit`), and independent pull-request reviews (`review_pr`). `Watchdog` oversight can be allocated in the team specification at startup, and activates automatically with `quota: 1` whenever `Maintainer` freezes a `major_structural` plan in `evolve` mode while `Watchdog` is `0`.
 
 ## Inputs and outputs
 
-- Inputs: Maintenance or review goal (`--task` or Coordinator chat), target repository root, optional `--reference` sessions (`shared/upstream_graduation.md`, decision ledgers, raw transcripts), and an explicit `allow_remote_pr_actions` flag (defaults to `false`).
-- Candidate worktrees and slice plans: Isolated Git worktrees under `workspaces/<id>-<slug>/` tracked in `explorations/lineage.sqlite3`, paired with cycle design plans and slice checklists under `runtime/workflow/`.
-- Blind review and verification outputs: Two-pass `Checker` audit reports saved under `watchdog/`, clean-boundary relay briefings across slices when context usage grows, and `report.md`.
+- Inputs: Maintenance or review goal from `--task` or Coordinator chat, target repository root, optional `--reference` sessions, and an explicit remote-PR authorization flag that defaults to off.
+- Candidate worktrees and slice plans: Isolated Git worktrees under `workspaces/` tracked in `explorations/lineage.sqlite3`, paired with per-cycle slice plans saved under the workflow runtime directory.
+- Blind review and verification outputs: Maintainer audit reports and Watchdog oversight reviews tracked separately under `watchdog/`, two-pass Checker blind verdicts recorded in `shared/decision_ledger.md`, pre-closeout verification by the resident Coordinator, clean-boundary slice relay briefings, and `report.md`.
 
 ## Operating boundaries
 

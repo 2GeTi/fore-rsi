@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import inspect
 import json
 import sqlite3
 import time
@@ -40,10 +41,22 @@ from forersi.utils.paths import (
     resolve_project_path,
     write_private_text,
 )
+from forersi.workflow_runtimes.activity_log import ActivityRecord, append_activity_record
 from forersi.workflow_runtimes.run_state import WorkflowState
+from forersi.workflow_runtimes.session_location import (
+    read_session_workflow_record,
+    resolve_session_agent_working_directory,
+)
 from forersi.workflow_runtimes.shared_docs import SharedDocs, SharedVisibilityScope
+from forersi.workflow_runtimes.skills import (
+    SnapshottedSkill,
+    load_snapshotted_session_skills,
+    resolve_skill_specs,
+    session_skills_root,
+    snapshot_session_skills,
+)
 from forersi.workflow_runtimes.turn1_briefing import HandoffSection, should_rotate_conversation
-from forersi.workflow_runtimes.types import BASELINE_ID
+from forersi.workflow_runtimes.types import BASELINE_ID, RoleActivityKind
 from forersi.workflow_runtimes.workspace_provisioning import (
     prune_git_common_dir,
     prune_git_worktrees,
@@ -120,7 +133,6 @@ class SharedCache:
     Directory namespaces (created lazily by their consumers):
         `<root>/repos/`              — shared base Git clones/mirrors backing candidate worktrees & external baselines
         `<root>/literature/`         — shared unpacked full-text papers (LaTeX/HTML/PDF) and primary specs
-        `<root>/build/`              — compiler, kernel, JIT, and package caches
         `<root>/envs/`               — reusable native virtual environments and toolchains
         `<root>/workflows/<name>/`   — isolated cross-session cache owned by workflow `<name>`
     """
@@ -136,11 +148,6 @@ class SharedCache:
     def literature_dir(self) -> Path:
         """Return `<cache-dir>/literature` for reusable unpacked full-text papers and specs."""
         return self.root / "literature"
-
-    @property
-    def build_dir(self) -> Path:
-        """Return `<cache-dir>/build` for persistent compiler, JIT, and package caches."""
-        return self.root / "build"
 
     @property
     def envs_dir(self) -> Path:
@@ -197,6 +204,7 @@ class BaseWorkflow(ABC):
     workflow_name: ClassVar[str]
     agent_roles: ClassVar[Mapping[str, type[BaseAgent]]] = {}
     companion_role_names: ClassVar[frozenset[str]] = frozenset()
+    companion_role_activity_kinds: ClassVar[Mapping[str, RoleActivityKind]] = {}
     # Role names eligible for inbound `sidecar-watchdog` `preempt_and_steer` and
     # `kick_and_respawn` actions. Read by `execute_watchdog_steers`, `execute_watchdog_kick`,
     # `sidecar-watchdog` target validation, and `forersi check` orchestration IR extraction.
@@ -204,10 +212,16 @@ class BaseWorkflow(ABC):
     workflow_package_dir: ClassVar[Path | None] = None
     prompts_dirs: ClassVar[tuple[Path, ...]] = ()
     knowledge_base_dirs: ClassVar[tuple[Path, ...]] = ()
+    skills: ClassVar[tuple[str | Path, ...]] = ()
     # Opening a saved session runs `run_workflow` in standby only when the workflow keeps its
     # team idle until `self.standby` clears; other workflows open the read-only viewer instead.
     supports_standby: ClassVar[bool] = False
     supports_progress_charts: ClassVar[bool] = False
+    uses_resident_coordinator: ClassVar[bool] = False
+    # Only workflows that operate directly on the launch repository checkout (such as
+    # `ForersiMaintainWorkflow`) bind `agent_working_directory` to that checkout root; all other
+    # workflows isolate CLI agents under `<user_state_dir>/session-cwds/<session_uuid>/`.
+    binds_launch_repository_cwd: ClassVar[bool] = False
     PORTABLE_SNAPSHOT_MIN_INTERVAL_SECONDS: ClassVar[float] = 180.0
     COORDINATOR_ROTATE_REQUEST_NAME: ClassVar[str] = "coordinator_rotate.request"
 
@@ -226,6 +240,16 @@ class BaseWorkflow(ABC):
         self.workflow_runtime_directory = (
             self.runtime_directory / WorkflowConfig.WORKFLOW_RUNTIME_DIR_NAME
         )
+        (
+            self.session_uuid,
+            self.agent_working_directory,
+            self.context_scope_root,
+        ) = resolve_session_agent_working_directory(
+            self.session_directory,
+            binds_launch_repository_cwd=self.binds_launch_repository_cwd,
+            launch_working_directory=Path.cwd().resolve(),
+            record=read_session_workflow_record(self.session_directory),
+        )
         self.cache_directory = (
             cache_directory.resolve()
             if cache_directory is not None
@@ -235,6 +259,8 @@ class BaseWorkflow(ABC):
         self.shared_docs = SharedDocs(self.session_directory)
         self.shared_directory = self.shared_docs.directory.resolve()
         self.reference_sessions: tuple[ReferenceSession, ...] = ()
+        self.session_skills_root: Path = session_skills_root(self.session_directory)
+        self.session_skills: tuple[SnapshottedSkill, ...] = ()
         from forersi.agent_runtimes.tool_mcp import ToolMcpHost
         from forersi.workflow_runtimes.agent_scheduler import AgentScheduler
         from forersi.workflow_runtimes.workgroup import Workgroups
@@ -247,6 +273,7 @@ class BaseWorkflow(ABC):
             companion_role_names=self.companion_role_names,
             default_elastic_slots=config.elastic_slots,
         )
+        self._initialize_session_skills()
         self.workgroups: Workgroups = Workgroups(self)
         self.terminal_session_name: str = self.session_directory.name
         self.subworkflow_pane_prefix: str | None = None
@@ -272,6 +299,7 @@ class BaseWorkflow(ABC):
         self.portable_snapshot_task: asyncio.Task[None] | None = None
         self.last_published_states_entry: tuple[tuple[int, int] | None, str] | None = None
         self.standby_started_at: float = time.monotonic()
+        self.workflow_started_monotonic: float = self.standby_started_at
         self.standby_last_client_check: float = 0.0
         self.standby_saw_terminal_server: bool = False
         self.standby_saw_attached_client: bool = False
@@ -281,6 +309,67 @@ class BaseWorkflow(ABC):
         self.parent_active_work_target: tuple[BaseWorkflow, str] | None = None
         self.auth_required_harnesses: set[str] = set()
         self.auth_badge_sync_tasks: set[asyncio.Task[None]] = set()
+
+    def _workflow_skill_base_dir(self) -> Path:
+        """Return the base directory used to resolve relative paths in `cls.skills`."""
+        if self.workflow_package_dir is not None:
+            return Path(self.workflow_package_dir).expanduser().resolve()
+        with suppress(OSError, TypeError):
+            return Path(inspect.getfile(type(self))).resolve().parent
+        return Path.cwd().resolve()
+
+    def _initialize_session_skills(self) -> None:
+        """Resolve `cls.skills` + `config.skills` and materialize `<session>/runtime/skills/`."""
+        has_existing = (self.session_skills_root / "skills").is_dir()
+        resolved_list = []
+        if self.skills:
+            resolved_list.extend(
+                resolve_skill_specs(self.skills, working_directory=self._workflow_skill_base_dir())
+            )
+        if self.config.skills:
+            resolved_list.extend(
+                resolve_skill_specs(self.config.skills, working_directory=Path.cwd().resolve())
+            )
+        if resolved_list:
+            self.session_skills = snapshot_session_skills(
+                self.session_directory,
+                resolved_list,
+                additive=has_existing,
+            )
+        elif has_existing:
+            self.session_skills = load_snapshotted_session_skills(self.session_directory)
+        else:
+            self.session_skills = ()
+        self._sync_scheduler_available_skills()
+
+    def refresh_session_skills(
+        self,
+        extra_specs: Sequence[str | Path] = (),
+        *,
+        working_directory: Path | None = None,
+    ) -> tuple[SnapshottedSkill, ...]:
+        """Additively snapshot `extra_specs` into `<session>/runtime/skills/` (used by hot-switch overlays)."""
+        if extra_specs:
+            resolved_extra = resolve_skill_specs(
+                extra_specs,
+                working_directory=working_directory or self._workflow_skill_base_dir(),
+            )
+            self.session_skills = snapshot_session_skills(
+                self.session_directory,
+                resolved_extra,
+                additive=True,
+            )
+            self._sync_scheduler_available_skills()
+        return self.session_skills
+
+    def _sync_scheduler_available_skills(self) -> None:
+        """Publish active session skill slugs and names to `self.agent_scheduler` for allocation checks."""
+        self.agent_scheduler.available_session_skill_names = frozenset(
+            {
+                *(skill.slug for skill in self.session_skills),
+                *(skill.name for skill in self.session_skills),
+            }
+        )
 
     @abstractmethod
     async def run_workflow(self, workspace_id: str) -> Literal[WorkflowState.STOPPED] | None:
@@ -455,6 +544,27 @@ class BaseWorkflow(ABC):
         for reference in self.reference_sessions:
             candidates.extend(collect_target_accessible_directories(reference.directory))
         return prune_covered_directories(candidates)
+
+    @classmethod
+    def declared_role_activity_kinds(cls) -> dict[str, RoleActivityKind]:
+        """Return `{role_name: RoleActivityKind}` declared by `agent_roles` and companion sidecars."""
+        kinds: dict[str, RoleActivityKind] = {
+            role_name: role_cls.activity_kind for role_name, role_cls in cls.agent_roles.items()
+        }
+        for comp_name in sorted(cls.companion_role_names):
+            if comp_name in kinds:
+                continue
+            if comp_name in cls.companion_role_activity_kinds:
+                kinds[comp_name] = cls.companion_role_activity_kinds[comp_name]
+                continue
+            with suppress(Exception):
+                from forersi.workflow_runtimes.loader import load_workflow_class
+
+                sidecar_cls = load_workflow_class(f"sidecar-{comp_name.lower()}")
+                comp_role_cls = sidecar_cls.agent_roles.get(comp_name)
+                if comp_role_cls is not None:
+                    kinds[comp_name] = comp_role_cls.activity_kind
+        return kinds
 
     def team_graph_metadata(self) -> dict[str, object]:
         """Return optional workflow-neutral pool queues and cross-pool links for `AgentTeamGraph`.
@@ -707,21 +817,23 @@ class BaseWorkflow(ABC):
             return None
         attached_parent = getattr(self, "attached_parent", None)
         if isinstance(attached_parent, BaseWorkflow) and attached_parent is not self:
-            if attached_parent.storage_abandoned:
-                return None
-            parent_pool = attached_parent.active_work_pool()
-            if parent_pool is not None:
-                return parent_pool
+            return None if attached_parent.storage_abandoned else attached_parent.active_work_pool()
+        if not getattr(self, "owns_exploration_pool", True):
+            return None
         return getattr(self, "exploration_pool", None)
 
     def sample_active_work_clock(self) -> float:
-        """Return session elapsed seconds when an active-work pool exists, else monotonic seconds."""
+        """Return pause-excluded active session seconds, delegating attached sidecars to their parent."""
+        attached_parent = getattr(self, "attached_parent", None)
+        if isinstance(attached_parent, BaseWorkflow) and attached_parent is not self:
+            return attached_parent.sample_active_work_clock()
+        task_elapsed = getattr(getattr(self, "task", None), "elapsed_seconds", None)
+        if isinstance(task_elapsed, int | float) and not isinstance(task_elapsed, bool):
+            return max(0.0, float(task_elapsed))
         pool = self.active_work_pool()
-        if pool is not None:
-            elapsed = pool.sample_elapsed_seconds()
-            if elapsed is not None:
-                return elapsed
-        return time.monotonic()
+        if pool is not None and (elapsed := pool.sample_elapsed_seconds()) is not None:
+            return elapsed
+        return max(0.0, time.monotonic() - self.workflow_started_monotonic)
 
     def begin_member_active_work(
         self,
@@ -804,6 +916,46 @@ class BaseWorkflow(ABC):
             if claimed > 0.0:
                 credited[node_id] = claimed
         return credited
+
+    def activity_log_runtime_directory(self) -> Path | None:
+        """Return the runtime directory owning `activity.jsonl` (delegating attached sidecars to parent)."""
+        attached_parent = getattr(self, "attached_parent", None)
+        if isinstance(attached_parent, BaseWorkflow) and attached_parent is not self:
+            if attached_parent.storage_abandoned:
+                return None
+            return attached_parent.activity_log_runtime_directory()
+        if self.storage_abandoned:
+            return None
+        return self.runtime_directory
+
+    def record_member_activity_span(
+        self,
+        agent: BaseAgent,
+        *,
+        step: str,
+        node_ids: Sequence[str],
+        started_clock: float,
+        ended_clock: float,
+        is_intervention: bool = False,
+    ) -> None:
+        """Persist one completed `[started_clock, ended_clock]` turn/segment interval to `activity.jsonl`."""
+        target_runtime = self.activity_log_runtime_directory()
+        if target_runtime is None or ended_clock <= started_clock:
+            return
+        append_activity_record(
+            target_runtime,
+            ActivityRecord(
+                workgroup=agent.workgroup.workgroup_name,
+                agent=agent.agent_name,
+                role=agent.role_name,
+                kind=agent.activity_kind,
+                step=step,
+                node_ids=tuple(dict.fromkeys(nid for nid in node_ids if nid)),
+                start_seconds=started_clock,
+                end_seconds=ended_clock,
+                is_intervention=is_intervention,
+            ),
+        )
 
     def on_member_turn_attempt_started(self, agent: BaseAgent | None = None) -> None:
         """Run workflow-level pre-attempt accounting hooks when an agent turn attempt begins."""
@@ -1481,14 +1633,27 @@ class BaseWorkflow(ABC):
                     )
                     is not None
                 )
+                tracker = agent.active_turn_work
+                turn_started = (
+                    round(float(tracker.activity_slice_start), 3)
+                    if (
+                        not paused_all
+                        and state_val == "running"
+                        and tracker is not None
+                        and tracker.attempt_active
+                    )
+                    else None
+                )
                 members.append(
                     {
                         "workgroup": group.workgroup_name,
                         "agent": agent.agent_name,
                         "role": agent.role_name,
+                        "activity_kind": agent.activity_kind,
                         "harness": runtime.harness_name,
                         "state": state_val,
                         "step": None if paused_all else agent.active_step_name,
+                        "turn_started_at_seconds": turn_started,
                         "item_ids": list(active_nodes),
                         "model": model,
                         "effort": effort,
@@ -1513,6 +1678,8 @@ class BaseWorkflow(ABC):
                         ):
                             if paused_all and entry.get("state") != "failed":
                                 entry["state"] = "paused"
+                            if paused_all:
+                                entry["turn_started_at_seconds"] = None
                             members.append(entry)
         if paused_all and not members:
             if not states_file.is_file():
@@ -1526,9 +1693,19 @@ class BaseWorkflow(ABC):
                             if entry.get("state") != "failed":
                                 entry["state"] = "paused"
                             entry["step"] = None
+                            entry["turn_started_at_seconds"] = None
                             entry["item_ids"] = []
                             entry["active_subagents"] = 0
-                    paused_payload = json.dumps({"members": raw_members}, ensure_ascii=False) + "\n"
+                    paused_payload = (
+                        json.dumps(
+                            {
+                                "members": raw_members,
+                                "role_activity_kinds": self.declared_role_activity_kinds(),
+                            },
+                            ensure_ascii=False,
+                        )
+                        + "\n"
+                    )
                     write_private_text(states_file, paused_payload)
                     st = states_file.stat()
                     self.last_published_states_entry = (
@@ -1537,7 +1714,10 @@ class BaseWorkflow(ABC):
                     )
             return
 
-        payload_obj: dict[str, object] = {"members": members}
+        payload_obj: dict[str, object] = {
+            "members": members,
+            "role_activity_kinds": self.declared_role_activity_kinds(),
+        }
         if not paused_all:
             if self.auth_required_harnesses:
                 payload_obj["auth_required_harnesses"] = sorted(self.auth_required_harnesses)

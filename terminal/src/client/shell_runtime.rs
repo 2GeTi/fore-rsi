@@ -25,7 +25,7 @@ pub(super) fn dispatch_client_shell_actions(
                             || (connection.surface_active
                                 && matches!(
                                     request.method,
-                                    crate::api::schema::Method::WorkspaceFocus(_)
+                                    crate::api::types::Method::WorkspaceFocus(_)
                                 )))
                 }) {
                     endpoint_commands.enqueue(endpoint_id, connection.generation, boot_id, request);

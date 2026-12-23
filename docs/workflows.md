@@ -82,6 +82,7 @@ class AuthorAgent(BaseAgent):
 
 class ReviewerAgent(BaseAgent):
     role_name = "Reviewer"
+    activity_kind = "reviewing"
     step_models = (VerdictDecision,)
 
     def __init__(
@@ -146,6 +147,17 @@ forersi --session review-1 --workflow review_workflow:ReviewWorkflow --task task
 
 ForeRSI opens the terminal workspace focused on Author, runs the implementation turn, and wakes Reviewer in the background with the draft summary. Once Reviewer approves, `run_workflow` returns `None` and the session finishes as completed. Returning `WorkflowState.STOPPED` instead saves the checkpoint so you can continue later with `forersi resume`.
 
+Each `BaseAgent` subclass can also set `activity_kind` (default `"working"`) so active-runtime progress charts order and color member activity lanes without hardcoding role names:
+
+| `activity_kind` | Typical role responsibility |
+| --- | --- |
+| `coordinating` | Task intake, team setup, and final wrap-up |
+| `supervising` | Outer workflow diagnosis and live overlay evolution |
+| `working` | Implementation, exploration, and drafting (default) |
+| `measuring` | Benchmark execution and evaluation windows |
+| `reviewing` | Blind verification and promotion checks |
+| `oversight` | Anomaly-triggered health checks and circuit-breaker interventions |
+
 ## Add custom MCP tools
 
 Agents already have native shell and file tools for editing code and running tests. Add MCP tools only when an agent needs to submit structured decisions or update shared workflow state during a turn.
@@ -183,7 +195,9 @@ Keyword-only parameters bound in `register_agent_tool` (`author=self`) stay in P
 
 - `self.session_directory`: User-facing deliverables and reports under `<output-dir>/<session>/`.
 - `self.workflow_runtime_directory`: Internal workflow checkpoints under `<session>/runtime/workflow/`.
-- `self.shared_cache`: Cloned repositories (`SharedCache.repos_dir`), unpacked full-text papers (`SharedCache.literature_dir`), weights, and build caches shared across sessions. Running `forersi delete` removes the session directory while keeping `self.shared_cache`.
+- `self.shared_cache`: Cloned repositories (`SharedCache.repos_dir`), unpacked full-text papers (`SharedCache.literature_dir`), weights, and build caches shared across sessions. Running `forersi delete` removes the session directory and isolated session working directory while keeping `self.shared_cache`.
+
+By default, agent panes start in an isolated `self.agent_working_directory` inside the ForeRSI state directory so parent repositories' `AGENTS.md` or `CLAUDE.md` instructions do not leak into task runs, while `self.working_directory` points to the host launch directory for relative path resolution and workspace provisioning. Set `binds_launch_repository_cwd = True` on a `BaseWorkflow` subclass only when agents are meant to work directly inside the launch repository and inherit its instructions, as `forersi-maintain` does.
 
 When passing large artifacts or evaluations between workgroups, write them to files on disk and pass the file path in the next prompt rather than pasting long transcripts into chat history. Once a unit of work settles, call `await author.rotate_conversation_if_needed()` to hand off cleanly before context compactions accumulate.
 
@@ -194,7 +208,8 @@ If your domain fits parallel exploration, benchmark evaluation, and blind promot
 ```python
 from pathlib import Path
 from typing import ClassVar
-from forersi import TaskDefaultWorkflow
+from forersi import TaskDefaultWorkflow, WorkflowValidationError
+from forersi.workflow_runtimes import ExperimentReport, ExplorationItem
 
 PACKAGE_DIR = Path(__file__).resolve().parent
 
@@ -209,17 +224,29 @@ class KernelTaskWorkflow(TaskDefaultWorkflow):
         PACKAGE_DIR / "knowledge_base",
         *TaskDefaultWorkflow.knowledge_base_dirs,
     )
+    skills: ClassVar[tuple[str | Path, ...]] = ()
 
     def extra_prompt_context(self) -> dict[str, object]:
         return {
             **super().extra_prompt_context(),
             "kernel_cache_dir": str(self.shared_cache.root),
         }
+
+    def validate_experiment_report(
+        self,
+        item: ExplorationItem,
+        report: ExperimentReport,
+    ) -> None:
+        super().validate_experiment_report(item, report)
+        if any(m.status == "valid" for m in report.measurements) and not report.summary:
+            raise WorkflowValidationError("Include a concise measured outcome summary.")
 ```
 
-Templates in `PACKAGE_DIR / "prompts"` can override named blocks from `task-default` via `{% extends "task-default/explorer/exploration.j2" %}`. Built-in situational briefings also summarize cumulative workspace and `shared/` code footprint so metric-neutral subtractive consolidation branches (`adopted_conditions=[]`) keep multi-generation trees lean. When overriding submission checks such as `validate_direction_submission` or `validate_experiment_report`, raise `WorkflowValidationError` (`from forersi import WorkflowValidationError`) to reject invalid agent arguments without rolling back a live-switched workflow overlay; unexpected runtime exceptions, including accidental `ValueError` or `json.JSONDecodeError` parse errors, roll back to the previous verified workflow in under 1 ms.
+Templates in `PACKAGE_DIR / "prompts"` can override named blocks from `task-default` via `{% extends "task-default/explorer/exploration.j2" %}`. Built-in situational briefings summarize cumulative frontier line-count changes against `#0`, largest modified module growth, and live active-slot `+added/-removed` line deltas so metric-neutral subtractive consolidation branches (`adopted_conditions=[]`) keep multi-generation trees lean. Each exploration item also records approach diversity, external primary citations, and reusable assets from both promoted and retired branches (such as low-level C/CUDA/Rust rewrites, alternative formulations, clean modules, pipelines, or diagnostic scripts) in `reusable_contributions` so `explorations/frontier_brief.md` surfaces them across the full session history. Base submission hooks verify parent anchors, released hardware resources, non-empty `artifacts/` directories on `"valid"` measurements, and `"valid"`-backed adopted conditions before calling your subclass overrides. Call `super()` first and raise `WorkflowValidationError` to reject invalid agent arguments without rolling back a live-switched workflow overlay; unexpected runtime exceptions, including accidental `ValueError` or `json.JSONDecodeError` parse errors, roll back to the previous verified workflow in under 1 ms.
 
-To publish global deliverables only after blind review approves a candidate, place a script at `<session>/shared/on_mature_promoted.py` or override `async def on_mature_promoted(self, item: ExplorationItem) -> Path | None` on your `TaskDefaultWorkflow` subclass. Once `Checker` approves promotion and `status="mature"` is committed to `lineage.sqlite3`, the default hook runs `python <session>/shared/on_mature_promoted.py --session-dir <session_dir> --exploration-id <id> --workspace <workspace>` with `FRSI_SESSION_DIR`, `FRSI_EXPLORATION_ID`, and `FRSI_WORKSPACE` set, writing combined output to `<session>/runtime/hooks/on_mature_promoted-<id>.log`. Mid-run promotions run this hook serialized in the background so `Explorer` slots keep moving without stalling on long clean-room rebuilds, whereas final `finish` promotions wait for it to finish before recording session completion. Non-zero exits keep the `mature` promotion intact while alerting `Watchdog` and `Experimenter`. See `TaskDefaultWorkflow` in `src/forersi/workflows/task/default/workflow.py` for the full set of overridable hooks.
+To bundle or require optional Agent Skills on any `BaseWorkflow` subclass, list skill names, category paths, or relative directories in `skills: ClassVar[tuple[str | Path, ...]] = (...)`, or mount them per run from the CLI with `--skill`. ForeRSI resolves skill targets across explicit paths, project-private `local/skills/`, user-private `~/.config/forersi/skills/`, and packaged `skills/`, snapshots them into `<session>/runtime/skills/`, and mounts them natively across Pi, Claude Code, Codex, Antigravity, and `delegate_subagent` while preserving user default CLI skills. Inside `agent_team.roles`, `AgentAllocation` also accepts optional `specialty` and `skills` fields so a Coordinator can mount focused skill subsets onto specialized bottleneck `Explorer` slots while leaving general slots unsharded; blind `Checker` roles (`mounts_session_skills = False`) and read-only `forersi check` walkthroughs never mount optional task skills.
+
+To publish global deliverables only after blind review approves a candidate, place a script at `<session>/shared/on_mature_promoted.py` or override `async def on_mature_promoted(self, item: ExplorationItem) -> Path | None` on your `TaskDefaultWorkflow` subclass. Once `Checker` approves promotion and `status="mature"` is committed to `lineage.sqlite3`, the default hook runs `python <session>/shared/on_mature_promoted.py --session-dir <session_dir> --exploration-id <id> --workspace <workspace>` with `FRSI_SESSION_DIR`, `FRSI_EXPLORATION_ID`, `FRSI_WORKSPACE`, and `FRSI_ADOPTED_CONDITIONS` set, writing combined output to `<session>/runtime/hooks/on_mature_promoted-<id>.log`. Mid-run promotions run this hook serialized in the background so `Explorer` slots keep moving without stalling on long clean-room rebuilds, whereas final `finish` promotions wait for it to finish before recording session completion. Pure stepping-stone promotions (`adopted_conditions=[]`) skip this global deliverable export once the pool already has a condition-adopting `mature` leader, while open-ended tasks without scalar conditions run the hook on every promotion. Non-zero exits keep the `mature` promotion intact while alerting `Watchdog` and `Experimenter`. See `TaskDefaultWorkflow` in `src/forersi/workflows/task/default/workflow.py` for the full set of overridable hooks.
 
 ## Run a subworkflow
 
@@ -237,22 +264,23 @@ Token usage and cost roll up into the parent session automatically, and the chil
 
 ## Check workflow contracts
 
-Before starting a multi-hour session, verify your workflow package and task setup with `forersi check`. Layer 1 runs in under half a second with zero LLM tokens, checking package hygiene, Jinja2 template inheritance and conditional branches, `StateGraph` reachability and liveness, companion supervisory sidecars (`Checker` and `Watchdog`), and FastMCP tool parameter parity. Layer 2 extracts Python orchestration control-loop IR and Def-Use edges (pairing `rsi-default` automatically with its coupled inner task workflow) and runs a single-turn physically read-only cognitive walkthrough against the full untruncated rendered prompts and any `--reference` shared evaluation scripts without writing to `outputs/` or modifying referenced directories.
+Before starting a multi-hour session, verify your workflow package, task file, and any `--reference` sessions with `forersi check`. Layer 1 runs in about a second with zero LLM tokens: it checks package structure, `StateGraph` reachability and liveness, companion supervisory sidecars (`Checker` and `Watchdog`), FastMCP tool and parameter parity, Python call-site to Jinja2 variable bindings, multi-turn prompt growth, checkpoint flag closure, slot-capacity functions, and blocking I/O calls inside `async def` paths. When `--reference` is passed, Layer 1 also checks Python syntax across `shared/*.py` and inspects sandbox copies of the exploration databases without modifying a single byte or timestamp in the referenced directories. Layer 2 mounts a read-only (`0o400`) snapshot of the workflow Python and Jinja2 source, inherited base workflows, imported runtime helpers, unfolded prompt cross-sections, `prompt_growth.md`, and `--reference` context files alongside a compact `INDEX.md` source map (pairing `rsi-default` automatically with its inner task workflow) so a read-only reviewer can inspect real implementation lines with `read`, `grep`, `find`, and `ls`.
 
-Open the interactive TUI inspector to browse the walkthrough report, `StateGraph` and MCP signatures, and full rendered prompts while Layer 2 runs in the background:
+Open the interactive TUI inspector to browse the gate report, `StateGraph` steps, static check tables, MCP signatures, `INDEX.md`, and full unfolded prompts while Layer 2 runs in the background:
 
 ```bash
 forersi check --workflow ./my_workflow --task task.md
 ```
 
-Use `--static-only` in CI hooks or `--detach` for headless plain-text output with token and USD cost estimates. Add `--timeout` to cap wall-clock seconds, or `--budget` on `pi` to stop the walkthrough once completed assistant messages exceed a USD cap:
+Use `--static-only` in CI hooks or `--detach` for headless plain-text output with token and USD cost estimates. Add `--timeout` to cap wall-clock seconds, `--budget` on `pi` to cap estimated USD spend, or `--allow-risk` after reviewing conditional `RISK` findings:
 
 ```bash
 forersi check --workflow ./my_workflow --static-only
 forersi check --workflow ./my_workflow --task task.md --detach --timeout 600 --budget 0.50
+forersi check --workflow ./my_workflow --task task.md --detach --allow-risk
 ```
 
-The Layer 2 report opens with a table that gives each of the four trajectories a verdict of `PASS`, `AT-RISK`, or `BROKEN`. A single `BROKEN` row means the walkthrough found a real closed-loop failure, such as a deadlock, a review bypass, or a deliverable overwritten before blind review, so the command prints `Workflow cognitive pre-mortem FAILED` above and below the report and exits with code `1` even though Layer 1 passed. The same happens when the report has no readable verdict table, because a pass nobody can read is not a pass. `AT-RISK` rows still exit `0` but are listed by name. Every full report is also saved under `check-reports/` in the ForeRSI state directory (`$XDG_STATE_HOME/forersi`, `~/.local/state/forersi`, or `%LOCALAPPDATA%\forersi`), and the saved path is printed so you or an agent can reread it later.
+The Layer 2 report opens with a three-pillar gate table rating `Pillar 1`, `Pillar 2`, and `Pillar 3` as `READY`, `RISK`, or `BLOCKED`, with every `RISK` and `BLOCKED` finding verified against exact `path.py:line` ranges in the read-only mount. All three pillars `READY` exits with code `0`. Conditional throughput bubbles, cold-start serialization, or herding risks that do not corrupt deliverables mark the affected pillar `RISK` and exit with code `3` (or `0` when `--allow-risk` is passed). Any `BLOCKED` pillar, fabricated or out-of-range source citation, or missing three-pillar table prints `Workflow pre-flight check BLOCKED` above and below the report and exits with code `1`. Every full report is saved under `check-reports/` in the ForeRSI state directory (`$XDG_STATE_HOME/forersi`, `~/.local/state/forersi`, or `%LOCALAPPDATA%\forersi`), leaving `--output-dir` and `--reference` untouched.
 
 ## Package as a plugin
 

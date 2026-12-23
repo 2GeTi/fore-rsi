@@ -3,7 +3,7 @@ use std::io;
 use std::time::{Duration, Instant};
 
 use crate::api::client::ApiClientError;
-use crate::api::schema::{Request, ResponseResult};
+use crate::api::types::{Request, ResponseResult};
 use crate::protocol::ClientMessage;
 
 use super::endpoint::{ClientEndpointId, EndpointRegistry, EndpointSendOutcome};
@@ -299,7 +299,7 @@ pub(super) fn parse_response(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::api::schema::{ResponseResult, SuccessResponse};
+    use crate::api::types::{ResponseResult, SuccessResponse};
 
     fn endpoint() -> ClientEndpointId {
         ClientEndpointId::Local
@@ -492,8 +492,8 @@ mod tests {
                 boot_id: "boot-a".into(),
                 request: Box::new(Request {
                     id: "queued-source".into(),
-                    method: crate::api::schema::Method::WorkspaceList(
-                        crate::api::schema::EmptyParams::default(),
+                    method: crate::api::types::Method::WorkspaceList(
+                        crate::api::types::EmptyParams::default(),
                     ),
                 }),
             });
@@ -505,8 +505,8 @@ mod tests {
                     boot_id: "boot-b".into(),
                     request: Box::new(Request {
                         id: "request-b".into(),
-                        method: crate::api::schema::Method::WorkspaceList(
-                            crate::api::schema::EmptyParams::default(),
+                        method: crate::api::types::Method::WorkspaceList(
+                            crate::api::types::EmptyParams::default(),
                         ),
                     }),
                 }]),
@@ -552,8 +552,8 @@ mod tests {
                 boot_id: "boot-a".into(),
                 request: Box::new(Request {
                     id: "queued-a".into(),
-                    method: crate::api::schema::Method::WorkspaceList(
-                        crate::api::schema::EmptyParams::default(),
+                    method: crate::api::types::Method::WorkspaceList(
+                        crate::api::types::EmptyParams::default(),
                     ),
                 }),
             });

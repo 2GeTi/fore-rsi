@@ -83,16 +83,17 @@ class MaturePromotionHookRunner:
         Serializes executions across `self.execution_lock` in exact `BLIND_CHECK` approval order so
         an earlier slow clean-room rebuild never overwrites a newer promoted node's global
         deliverable, while `wait=True` drains queued and active promotion hooks before
-        `Task.record_stop` latches session completion.
+        `Task.record_stop` latches session completion. Pure `adopted_conditions=[]` stepping stones
+        skip global deliverable export whenever the pool already contains a condition-adopting
+        `mature` leader.
         """
-        from .workflow import TaskDefaultWorkflow
-
         eid = (item.exploration_id or "").strip()
         eligible = (
             bool(eid)
             and prior_status != "mature"
             and item.status == "mature"
             and item.reused_from is None
+            and not self._is_suppressed_stepping_stone(item)
         )
         if not eligible:
             if wait:
@@ -102,20 +103,7 @@ class MaturePromotionHookRunner:
         if existing := self.in_flight_tasks.get(eid):
             return await existing if wait else None
 
-        script_path = self.script_path()
-        overlay = self.workflow.dispatch_overlay(self.workflow.overlay_for_node(eid))
-        has_custom_override = type(
-            self.workflow
-        ).on_mature_promoted is not TaskDefaultWorkflow.on_mature_promoted or (
-            overlay is not None
-            and getattr(overlay.workflow_cls, "on_mature_promoted", None)
-            not in (
-                None,
-                TaskDefaultWorkflow.on_mature_promoted,
-                type(self.workflow).on_mature_promoted,
-            )
-        )
-        if not has_custom_override and not script_path.is_file():
+        if not self._has_configured_hook(eid):
             if wait:
                 await self.drain()
             return None
@@ -135,6 +123,32 @@ class MaturePromotionHookRunner:
         if wait:
             return await hook_task
         return None
+
+    async def execute_confirmed_closeout_hook(
+        self,
+        item: ExplorationItem,
+    ) -> Path | None:
+        """Execute `on_mature_promoted` synchronously after `VERIFY_CLOSEOUT` approval (safe across `forersi resume`)."""
+        eid = (item.exploration_id or "").strip()
+        if (
+            not eid
+            or item.status != "mature"
+            or item.reused_from is not None
+            or self._is_suppressed_stepping_stone(item)
+        ):
+            await self.drain()
+            return None
+
+        if existing := self.in_flight_tasks.get(eid):
+            return await existing
+
+        if not self._has_configured_hook(eid):
+            await self.drain()
+            return None
+
+        await self.drain()
+        async with self.execution_lock:
+            return await self.invoke_overlay_or_workflow_hook(item)
 
     async def drain(self, *, force_cancel: bool = False) -> None:
         """Wait for background `on_mature_promoted` hooks on session exit, or reap subprocess trees on abort."""
@@ -175,6 +189,33 @@ class MaturePromotionHookRunner:
             MATURE_PROMOTION_HOOK_FILENAME,
         )
         return (self.workflow.shared_directory / filename).resolve()
+
+    def _is_suppressed_stepping_stone(self, item: ExplorationItem) -> bool:
+        """Return True when `item` adopts zero conditions in a pool that already has a condition-adopting `mature` leader."""
+        if item.adopted_conditions:
+            return False
+        return any(
+            other.status == "mature" and bool(other.adopted_conditions)
+            for other in self.workflow.exploration_pool.list()
+        )
+
+    def _has_configured_hook(self, exploration_id: str) -> bool:
+        """Return True when `<session>/shared/on_mature_promoted.py` or a custom subclass/overlay hook exists."""
+        from .workflow import TaskDefaultWorkflow
+
+        overlay = self.workflow.dispatch_overlay(self.workflow.overlay_for_node(exploration_id))
+        has_custom_override = type(
+            self.workflow
+        ).on_mature_promoted is not TaskDefaultWorkflow.on_mature_promoted or (
+            overlay is not None
+            and getattr(overlay.workflow_cls, "on_mature_promoted", None)
+            not in (
+                None,
+                TaskDefaultWorkflow.on_mature_promoted,
+                type(self.workflow).on_mature_promoted,
+            )
+        )
+        return has_custom_override or self.script_path().is_file()
 
     def log_path(self, exploration_id: str) -> Path:
         """Return `<session>/runtime/hooks/on_mature_promoted-<id>.log`."""
@@ -291,6 +332,7 @@ async def execute_default_mature_promotion_hook(
         "FRSI_SESSION_DIR": session_dir_str,
         "FRSI_EXPLORATION_ID": eid,
         "FRSI_WORKSPACE": workspace_str,
+        "FRSI_ADOPTED_CONDITIONS": ",".join(item.adopted_conditions),
     }
 
     timed_out = False

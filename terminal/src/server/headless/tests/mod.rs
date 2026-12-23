@@ -182,7 +182,6 @@ fn completed_handoff_disables_only_old_server_session_persistence() {
 
     assert!(!server.app.policy.persist_session);
     assert!(server.app.policy.restore_session);
-    assert!(server.app.policy.persist_plugin_registry);
     assert!(server.app.policy.background_updates);
 }
 
@@ -248,19 +247,19 @@ async fn headless_api_reads_latest_title_without_spinner_event_flooding() {
     assert_eq!(pane_updated_events(&event_hub), 1);
 }
 
-fn headless_pane_list(server: &mut HeadlessServer) -> Vec<api::schema::PaneInfo> {
+fn headless_pane_list(server: &mut HeadlessServer) -> Vec<api::types::PaneInfo> {
     let (respond_to, response_rx) = std::sync::mpsc::channel();
     server.handle_api_request_with_shutdown_check(api::ApiRequestMessage {
-        request: api::schema::Request {
+        request: api::types::Request {
             id: "list-titles".into(),
-            method: api::schema::Method::PaneList(api::schema::PaneListParams::default()),
+            method: api::types::Method::PaneList(api::types::PaneListParams::default()),
         },
         respond_to,
         response_write_complete: None,
     });
-    let response: api::schema::SuccessResponse =
+    let response: api::types::SuccessResponse =
         serde_json::from_str(&response_rx.recv().unwrap()).unwrap();
-    let api::schema::ResponseResult::PaneList { panes } = response.result else {
+    let api::types::ResponseResult::PaneList { panes } = response.result else {
         panic!("expected pane list");
     };
     panes
@@ -270,7 +269,7 @@ fn pane_updated_events(event_hub: &api::EventHub) -> usize {
     event_hub
         .events_after(0)
         .iter()
-        .filter(|(_, event)| event.event == api::schema::EventKind::PaneUpdated)
+        .filter(|(_, event)| event.event == api::types::EventKind::PaneUpdated)
         .count()
 }
 
@@ -298,9 +297,13 @@ fn headless_api_request_drains_all_pending_internal_events_before_reading_state(
         server
             .app
             .event_tx
-            .try_send(AppEvent::UpdateReady {
-                version: format!("4.0.{i}"),
-                install_command: "herdr install".into(),
+            .try_send(AppEvent::AgentDetectionManifestsUpdated {
+                updated: Vec::new(),
+                activated: Vec::new(),
+                status: crate::detect::manifest_update::ManifestUpdateStatus {
+                    last_result: Some(format!("checked-{i}")),
+                    ..Default::default()
+                },
             })
             .unwrap();
     }
@@ -308,9 +311,9 @@ fn headless_api_request_drains_all_pending_internal_events_before_reading_state(
     let (respond_to, response_rx) = std::sync::mpsc::channel();
     assert!(
         server.handle_api_request_with_shutdown_check(api::ApiRequestMessage {
-            request: api::schema::Request {
+            request: api::types::Request {
                 id: "headless_stop_after_events".into(),
-                method: api::schema::Method::ServerStop(api::schema::EmptyParams::default()),
+                method: api::types::Method::ServerStop(api::types::EmptyParams::default()),
             },
             respond_to,
             response_write_complete: None,
@@ -322,10 +325,15 @@ fn headless_api_request_drains_all_pending_internal_events_before_reading_state(
     let response: serde_json::Value = serde_json::from_str(&response).unwrap();
 
     assert_eq!(response["result"]["type"], "ok");
-    let expected_version = format!("4.0.{}", crate::app::APP_EVENT_DRAIN_LIMIT);
+    let expected_result = format!("checked-{}", crate::app::APP_EVENT_DRAIN_LIMIT);
     assert_eq!(
-        server.app.state.update_available.as_deref(),
-        Some(expected_version.as_str())
+        server
+            .app
+            .state
+            .agent_manifest_update_status
+            .last_result
+            .as_deref(),
+        Some(expected_result.as_str())
     );
     assert!(server.app.event_rx.try_recv().is_err());
 }
@@ -841,9 +849,9 @@ async fn client_shell_endpoint_request_uses_the_selected_connection() {
         !server.handle_server_event(ServerEvent::ClientShellEndpointRequest {
             client_id,
             boot_id: boot_id.clone(),
-            request: Box::new(api::schema::Request {
+            request: Box::new(api::types::Request {
                 id: "client-shell:1".into(),
-                method: api::schema::Method::IntegrationList(api::schema::EmptyParams::default(),),
+                method: api::types::Method::IntegrationList(api::types::EmptyParams::default(),),
             }),
         })
     );
@@ -853,9 +861,9 @@ async fn client_shell_endpoint_request_uses_the_selected_connection() {
         !server.handle_server_event(ServerEvent::ClientShellEndpointRequest {
             client_id,
             boot_id: boot_id.clone(),
-            request: Box::new(api::schema::Request {
+            request: Box::new(api::types::Request {
                 id: "client-shell:busy".into(),
-                method: api::schema::Method::IntegrationList(api::schema::EmptyParams::default()),
+                method: api::types::Method::IntegrationList(api::types::EmptyParams::default()),
             }),
         })
     );
@@ -866,7 +874,7 @@ async fn client_shell_endpoint_request_uses_the_selected_connection() {
         panic!("expected busy endpoint response");
     };
     let response =
-        serde_json::from_slice::<api::schema::ErrorResponse>(&data).expect("typed busy response");
+        serde_json::from_slice::<api::types::ErrorResponse>(&data).expect("typed busy response");
     assert_eq!(response.error.code, "endpoint_busy");
 
     let response_ready = server
@@ -887,12 +895,12 @@ async fn client_shell_endpoint_request_uses_the_selected_connection() {
             assert_eq!(response_boot_id, boot_id);
             assert_eq!(request_id, "client-shell:1");
             assert!(final_chunk);
-            let response = serde_json::from_slice::<api::schema::SuccessResponse>(&data)
+            let response = serde_json::from_slice::<api::types::SuccessResponse>(&data)
                 .expect("success response");
             assert_eq!(response.id, "client-shell:1");
             assert!(matches!(
                 response.result,
-                api::schema::ResponseResult::IntegrationList { .. }
+                api::types::ResponseResult::IntegrationList { .. }
             ));
         }
         other => panic!("expected client shell endpoint response, got {other:?}"),
@@ -929,7 +937,7 @@ fn terminal_client_endpoint_request_error_removes_client() {
 
 #[tokio::test]
 async fn client_shell_pairs_agent_view_set_replacement_and_clear_with_snapshots() {
-    use crate::api::schema::{
+    use crate::api::types::{
         AgentViewBuiltinField, AgentViewField, AgentViewFilter, AgentViewSetParams, AgentViewValue,
     };
 
@@ -1027,14 +1035,6 @@ async fn client_shell_receives_metadata_then_shell_free_pane_surface() {
     server.app.state.active = Some(0);
     server.app.state.selected = 0;
     server.app.state.mode = crate::app::Mode::Terminal;
-    server.app.state.product_announcement = Some(crate::app::state::ProductAnnouncementState {
-        version: "0.8.2".into(),
-        id: "client-shell".into(),
-        title: "Client shell".into(),
-        body: "announcement".into(),
-        scroll: 0,
-        preview: true,
-    });
     server.server_config_diagnostic_without_keybindings = Some("endpoint config warning".into());
 
     let (writer, control_rx, render_rx) = test_client_writer();
@@ -1062,14 +1062,6 @@ async fn client_shell_receives_metadata_then_shell_free_pane_surface() {
     assert_eq!(
         snapshot.config_diagnostic.as_deref(),
         Some("endpoint config warning")
-    );
-    assert_eq!(
-        snapshot.product_announcement.as_ref().map(|announcement| (
-            announcement.version.as_str(),
-            announcement.id.as_str(),
-            announcement.preview,
-        )),
-        Some(("0.8.2", "client-shell", true))
     );
 
     server.render_and_stream();
@@ -1900,9 +1892,9 @@ async fn client_shell_tab_focus_changes_only_the_source_connection() {
         server.handle_server_event(ServerEvent::ClientShellEndpointRequest {
             client_id: 8,
             boot_id: server.client_shell_boot_id.clone(),
-            request: Box::new(api::schema::Request {
+            request: Box::new(api::types::Request {
                 id: "focus-second".into(),
-                method: api::schema::Method::TabFocus(api::schema::TabTarget {
+                method: api::types::Method::TabFocus(api::types::TabTarget {
                     tab_id: second_tab_id.clone(),
                 }),
             }),
@@ -1926,143 +1918,6 @@ async fn client_shell_tab_focus_changes_only_the_source_connection() {
     assert_eq!(
         second_replacement.focused_tab_id.as_deref(),
         Some(second_tab_id.as_str())
-    );
-    shutdown_test_runtimes(&mut server);
-}
-
-#[tokio::test]
-async fn deferred_worktree_response_moves_only_its_source_client() {
-    let mut server = test_headless_server();
-    let mut workspace = crate::workspace::Workspace::test_new("deferred-worktree");
-    let created_tab = workspace.test_add_tab(Some("created"));
-    server.app.state.workspaces = vec![workspace];
-    server.app.state.ensure_test_terminals();
-    server.app.state.active = Some(0);
-    server.app.state.selected = 0;
-    server.app.state.mode = crate::app::Mode::Terminal;
-    let created_tab_id = server.app.public_tab_id(0, created_tab).unwrap();
-
-    let (source_control, _) = connect_matching_test_shell(&mut server, 51);
-    let (other_control, _) = connect_matching_test_shell(&mut server, 52);
-    let _ = source_control.recv().expect("source snapshot");
-    let _ = other_control.recv().expect("other snapshot");
-    let original_tab_id = server.shell_tab_id_for_client(51).unwrap();
-    server
-        .clients
-        .get_mut(&51)
-        .unwrap()
-        .shell_endpoint_command_in_flight = true;
-    let source_surface_revision = server.clients[&51].shell_projection_revision;
-    server
-        .clients
-        .get_mut(&51)
-        .unwrap()
-        .shell_endpoint_command_surface_revision = Some(source_surface_revision);
-    server
-        .clients
-        .get_mut(&51)
-        .unwrap()
-        .shell_deferred_navigation_response = Some(Vec::new());
-    let mut response = serde_json::json!({
-        "id": "create-worktree",
-        "result": {
-            "type": "worktree_created",
-            "tab": { "tab_id": created_tab_id }
-        }
-    });
-
-    assert!(
-        server.handle_server_event(ServerEvent::ClientShellEndpointResponseChunkReady {
-            client_id: 51,
-            boot_id: server.client_shell_boot_id.clone(),
-            request_id: "create-worktree".into(),
-            final_chunk: true,
-            data: serde_json::to_vec(&response).unwrap(),
-        })
-    );
-    assert_eq!(
-        server.shell_tab_id_for_client(51).as_deref(),
-        response
-            .pointer("/result/tab/tab_id")
-            .and_then(serde_json::Value::as_str)
-    );
-    assert_eq!(
-        server.shell_tab_id_for_client(52).as_deref(),
-        Some(original_tab_id.as_str())
-    );
-
-    assert!(server.focus_shell_client_on_tab(51, &original_tab_id));
-    response["result"]["type"] = serde_json::json!("worktree_opened");
-    server
-        .clients
-        .get_mut(&51)
-        .unwrap()
-        .shell_endpoint_command_surface_revision = Some(source_surface_revision);
-    server
-        .clients
-        .get_mut(&51)
-        .unwrap()
-        .shell_endpoint_command_in_flight = true;
-    server
-        .clients
-        .get_mut(&51)
-        .unwrap()
-        .shell_deferred_navigation_response = Some(Vec::new());
-    assert!(
-        server.handle_server_event(ServerEvent::ClientShellEndpointResponseChunkReady {
-            client_id: 51,
-            boot_id: server.client_shell_boot_id.clone(),
-            request_id: "open-worktree".into(),
-            final_chunk: true,
-            data: serde_json::to_vec(&response).unwrap(),
-        })
-    );
-    assert_eq!(
-        server.shell_tab_id_for_client(51).as_deref(),
-        Some(created_tab_id.as_str())
-    );
-    assert_eq!(
-        server.shell_tab_id_for_client(52).as_deref(),
-        Some(original_tab_id.as_str())
-    );
-    assert!(server.focus_shell_client_on_tab(51, &original_tab_id));
-    // A source command begun in the old presentation epoch may finish after source-off and
-    // source-on rollback. Its response remains endpoint-local, but it must not apply deferred
-    // client navigation to the restored source.
-    assert!(server.set_client_shell_surface_active(51, false).is_some());
-    assert!(server.set_client_shell_surface_active(51, true).is_some());
-    server
-        .clients
-        .get_mut(&51)
-        .unwrap()
-        .shell_endpoint_command_in_flight = true;
-    server
-        .clients
-        .get_mut(&51)
-        .unwrap()
-        .shell_endpoint_command_surface_revision = Some(source_surface_revision);
-    server
-        .clients
-        .get_mut(&51)
-        .unwrap()
-        .shell_deferred_navigation_request_id = Some("background-worktree".into());
-    server
-        .clients
-        .get_mut(&51)
-        .unwrap()
-        .shell_deferred_navigation_response = Some(Vec::new());
-    assert!(
-        !server.handle_server_event(ServerEvent::ClientShellEndpointResponseChunkReady {
-            client_id: 51,
-            boot_id: server.client_shell_boot_id.clone(),
-            request_id: "background-worktree".into(),
-            final_chunk: true,
-            data: serde_json::to_vec(&response).unwrap(),
-        })
-    );
-    assert_eq!(
-        server.shell_tab_id_for_client(51).as_deref(),
-        Some(original_tab_id.as_str())
     );
     shutdown_test_runtimes(&mut server);
 }
@@ -2110,9 +1965,9 @@ async fn client_local_navigation_does_not_emit_global_focus_transitions() {
     server.handle_client_shell_api_request(
         62,
         crate::api::ApiRequestMessage {
-            request: crate::api::schema::Request {
+            request: crate::api::types::Request {
                 id: "focus-own-tab".into(),
-                method: crate::api::schema::Method::TabFocus(crate::api::schema::TabTarget {
+                method: crate::api::types::Method::TabFocus(crate::api::types::TabTarget {
                     tab_id: second_tab_id,
                 }),
             },
@@ -2128,7 +1983,7 @@ async fn client_local_navigation_does_not_emit_global_focus_transitions() {
 
 #[tokio::test]
 async fn client_local_navigation_emits_pane_focused_only_when_that_client_moves() {
-    use api::schema::{EventData, Method, PaneTarget, TabTarget};
+    use api::types::{EventData, Method, PaneTarget, TabTarget};
 
     let event_hub = api::EventHub::default();
     let mut server = test_headless_server_with_event_hub(event_hub.clone());
@@ -2202,7 +2057,7 @@ async fn client_local_navigation_emits_pane_focused_only_when_that_client_moves(
         server.handle_client_shell_api_request(
             client_id,
             api::ApiRequestMessage {
-                request: api::schema::Request {
+                request: api::types::Request {
                     id: "navigate".into(),
                     method,
                 },
@@ -2212,7 +2067,7 @@ async fn client_local_navigation_emits_pane_focused_only_when_that_client_moves(
         );
         let response = response_rx.recv().expect("navigation response");
         assert!(
-            serde_json::from_str::<api::schema::SuccessResponse>(&response).is_ok(),
+            serde_json::from_str::<api::types::SuccessResponse>(&response).is_ok(),
             "{response}"
         );
         server.app.sync_focus_events();
@@ -2326,10 +2181,10 @@ async fn repeated_layout_action_reapplies_controller_geometry() {
     assert!(server.handle_client_shell_api_request(
         65,
         crate::api::ApiRequestMessage {
-            request: crate::api::schema::Request {
+            request: crate::api::types::Request {
                 id: "resize-layout".into(),
-                method: crate::api::schema::Method::LayoutSetSplitRatio(
-                    crate::api::schema::LayoutSetSplitRatioParams {
+                method: crate::api::types::Method::LayoutSetSplitRatio(
+                    crate::api::types::LayoutSetSplitRatioParams {
                         tab_id: Some(tab_id),
                         pane_id: None,
                         path: Vec::new(),
@@ -2375,9 +2230,9 @@ async fn public_close_reapplies_controller_geometry() {
     let (respond_to, _response_rx) = std::sync::mpsc::channel();
     assert!(
         server.handle_api_request_with_shutdown_check(crate::api::ApiRequestMessage {
-            request: crate::api::schema::Request {
+            request: crate::api::types::Request {
                 id: "public-close-geometry".into(),
-                method: crate::api::schema::Method::PaneClose(crate::api::schema::PaneTarget {
+                method: crate::api::types::Method::PaneClose(crate::api::types::PaneTarget {
                     pane_id: second_pane_id,
                 }),
             },
@@ -2574,9 +2429,9 @@ async fn public_background_tab_create_preserves_client_locations() {
 
     let (respond_to, _response_rx) = std::sync::mpsc::channel();
     server.handle_api_request_with_shutdown_check(crate::api::ApiRequestMessage {
-        request: crate::api::schema::Request {
+        request: crate::api::types::Request {
             id: "create-background-tab".into(),
-            method: crate::api::schema::Method::TabCreate(crate::api::schema::TabCreateParams {
+            method: crate::api::types::Method::TabCreate(crate::api::types::TabCreateParams {
                 workspace_id: Some(workspace_id),
                 cwd: None,
                 focus: false,
@@ -2623,13 +2478,11 @@ async fn public_workspace_focus_preserves_each_clients_remembered_tabs() {
 
     let (respond_to, _response_rx) = std::sync::mpsc::channel();
     server.handle_api_request_with_shutdown_check(crate::api::ApiRequestMessage {
-        request: crate::api::schema::Request {
+        request: crate::api::types::Request {
             id: "focus-second-workspace".into(),
-            method: crate::api::schema::Method::WorkspaceFocus(
-                crate::api::schema::WorkspaceTarget {
-                    workspace_id: second_workspace_id.clone(),
-                },
-            ),
+            method: crate::api::types::Method::WorkspaceFocus(crate::api::types::WorkspaceTarget {
+                workspace_id: second_workspace_id.clone(),
+            }),
         },
         respond_to,
         response_write_complete: None,
@@ -2705,18 +2558,18 @@ async fn public_agent_focus_replaces_a_diverged_client_shell_projection() {
         .unwrap();
     let (respond_to, response_rx) = std::sync::mpsc::channel();
     server.handle_api_request_with_shutdown_check(crate::api::ApiRequestMessage {
-        request: crate::api::schema::Request {
+        request: crate::api::types::Request {
             id: "focus-first-agent".into(),
-            method: crate::api::schema::Method::AgentFocus(crate::api::schema::AgentTarget {
+            method: crate::api::types::Method::AgentFocus(crate::api::types::AgentTarget {
                 target: first_pane_id.clone(),
             }),
         },
         respond_to,
         response_write_complete: None,
     });
-    let response: crate::api::schema::SuccessResponse =
+    let response: crate::api::types::SuccessResponse =
         serde_json::from_str(&response_rx.recv().expect("agent focus response")).unwrap();
-    let crate::api::schema::ResponseResult::AgentInfo { agent } = response.result else {
+    let crate::api::types::ResponseResult::AgentInfo { agent } = response.result else {
         panic!("expected agent info");
     };
     assert_eq!(agent.pane_id, first_pane_id);
@@ -2778,13 +2631,11 @@ async fn public_api_focus_replaces_every_client_shell_projection() {
 
     let (respond_to, _response_rx) = std::sync::mpsc::channel();
     server.handle_api_request_with_shutdown_check(crate::api::ApiRequestMessage {
-        request: crate::api::schema::Request {
+        request: crate::api::types::Request {
             id: "test.client.shell.workspace.focus".into(),
-            method: crate::api::schema::Method::WorkspaceFocus(
-                crate::api::schema::WorkspaceTarget {
-                    workspace_id: second_id.clone(),
-                },
-            ),
+            method: crate::api::types::Method::WorkspaceFocus(crate::api::types::WorkspaceTarget {
+                workspace_id: second_id.clone(),
+            }),
         },
         respond_to,
         response_write_complete: None,
@@ -3327,218 +3178,6 @@ async fn client_shell_release_under_popup_renders_when_it_resets_scrollback() {
     assert_eq!(render_impact, RenderImpact::Full);
     assert!(!input_rx.recv().await.expect("encoded release").is_empty());
     shutdown_test_runtimes(&mut server);
-}
-
-#[tokio::test]
-async fn worktree_discovery_does_not_block_client_typing() {
-    use api::schema::{Method, WorktreeListParams, WorktreeOpenParams};
-
-    let mut server = test_headless_server();
-    let mut workspace = crate::workspace::Workspace::test_new("worktree-input");
-    let pane_id = workspace.tabs[0].root_pane;
-    let (runtime, mut input_rx) =
-        crate::terminal::TerminalRuntime::test_with_channel_and_scrollback_bytes(80, 24, 0, b"", 4);
-    workspace.insert_test_runtime(pane_id, runtime);
-    let repo = std::env::temp_dir().join(format!("herdr-blocked-git-{}", workspace.id));
-    workspace.identity_cwd = repo.clone();
-    workspace.cached_git_space = Some(crate::workspace::GitSpaceMetadata {
-        key: repo.display().to_string(),
-        checkout_key: repo.display().to_string(),
-        repo_name: "blocked-git".into(),
-        repo_root: repo.clone(),
-        is_linked_worktree: false,
-    });
-    let workspace_id = workspace.id.clone();
-    server.app.state.workspaces = vec![workspace];
-    server.app.state.active = Some(0);
-    server.app.state.selected = 0;
-    let public_pane_id = server.app.public_pane_id(0, pane_id).unwrap();
-    server.clients.insert(
-        11,
-        ClientConnection::new_with_mode(
-            ClientConnectionMode::ClientShell,
-            (80, 24),
-            crate::kitty_graphics::HostCellSize::default(),
-            1,
-            RenderEncoding::SemanticFrame,
-            None,
-        ),
-    );
-    server.foreground_client_id = Some(11);
-
-    for (linked, method) in [
-        (
-            false,
-            Method::WorktreeList(WorktreeListParams {
-                workspace_id: Some(workspace_id.clone()),
-                ..Default::default()
-            }),
-        ),
-        (
-            true,
-            Method::WorktreeList(WorktreeListParams {
-                workspace_id: Some(workspace_id.clone()),
-                ..Default::default()
-            }),
-        ),
-        (
-            false,
-            Method::WorktreeOpen(WorktreeOpenParams {
-                workspace_id: Some(workspace_id),
-                path: Some(repo.display().to_string()),
-                focus: true,
-                ..Default::default()
-            }),
-        ),
-    ] {
-        server.app.state.workspaces[0]
-            .cached_git_space
-            .as_mut()
-            .unwrap()
-            .is_linked_worktree = linked;
-        let (entered, release) = crate::worktree::test_list_gate::block(&repo);
-        let (respond_to, response_rx) = std::sync::mpsc::channel();
-        server.handle_api_request_with_shutdown_check(api::ApiRequestMessage {
-            request: api::schema::Request {
-                id: "blocked-read".into(),
-                method,
-            },
-            respond_to,
-            response_write_complete: None,
-        });
-        entered
-            .recv_timeout(Duration::from_secs(5))
-            .expect("Git discovery started");
-        assert!(response_rx.try_recv().is_err(), "Git must still be blocked");
-        server.handle_server_event(ServerEvent::ClientShellPaneInput {
-            client_id: 11,
-            pane_id: public_pane_id.clone(),
-            events: vec![protocol::ClientPaneInputEvent::TextCommit("x".into())],
-        });
-        assert_eq!(
-            input_rx
-                .try_recv()
-                .expect("typing reaches PTY while Git is blocked"),
-            Bytes::from_static(b"x")
-        );
-        release.send(()).unwrap();
-        let event = tokio::time::timeout(Duration::from_secs(5), server.app.event_rx.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        server.handle_internal_event_with_forwarding(event);
-        let response: api::schema::ErrorResponse =
-            serde_json::from_str(&response_rx.recv_timeout(Duration::from_secs(5)).unwrap())
-                .unwrap();
-        assert_eq!(response.error.code, "worktree_list_failed");
-    }
-    shutdown_test_runtimes(&mut server);
-}
-
-#[tokio::test]
-async fn deferred_worktree_open_disconnect_keeps_other_clients_focus() {
-    let mut server = test_headless_server();
-    let mut source = crate::workspace::Workspace::test_new("pending-open-source");
-    let repo = std::env::temp_dir().join(format!("herdr-disconnected-open-{}", source.id));
-    let checkout = repo.with_extension("checkout");
-    let git = |args: &[&str]| {
-        let output = std::process::Command::new("git")
-            .args(args)
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-    };
-    git(&["init", "--quiet", repo.to_str().unwrap()]);
-    git(&[
-        "-C",
-        repo.to_str().unwrap(),
-        "-c",
-        "user.name=Herdr Test",
-        "-c",
-        "user.email=herdr@example.invalid",
-        "commit",
-        "--quiet",
-        "--allow-empty",
-        "-m",
-        "initial",
-    ]);
-    git(&[
-        "-C",
-        repo.to_str().unwrap(),
-        "worktree",
-        "add",
-        "--quiet",
-        "-b",
-        "pending-open",
-        checkout.to_str().unwrap(),
-    ]);
-    source.identity_cwd = repo.clone();
-    let source_id = source.id.clone();
-    let mut target = crate::workspace::Workspace::test_new("pending-open-target");
-    target.identity_cwd = checkout.clone();
-    server.app.state.workspaces = vec![source, target];
-    server.app.state.ensure_test_terminals();
-    server.app.state.active = Some(0);
-    server.app.state.selected = 0;
-    let (source_control, _) = connect_matching_test_shell(&mut server, 51);
-    let (other_control, _) = connect_matching_test_shell(&mut server, 52);
-    let _ = source_control.recv().unwrap();
-    let _ = other_control.recv().unwrap();
-    let original_tab = server.shell_tab_id_for_client(52);
-
-    let (entered, release) = crate::worktree::test_list_gate::block(&repo);
-    server.handle_server_event(ServerEvent::ClientShellEndpointRequest {
-        client_id: 51,
-        boot_id: server.client_shell_boot_id.clone(),
-        request: Box::new(api::schema::Request {
-            id: "open-before-disconnect".into(),
-            method: api::schema::Method::WorktreeOpen(api::schema::WorktreeOpenParams {
-                workspace_id: Some(source_id),
-                branch: Some("pending-open".into()),
-                focus: true,
-                ..Default::default()
-            }),
-        }),
-    });
-    entered
-        .recv_timeout(Duration::from_secs(5))
-        .expect("Git started");
-    server.handle_server_event(ServerEvent::ClientDisconnected { client_id: 51 });
-    release.send(()).unwrap();
-    tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            let event = server.app.event_rx.recv().await.unwrap();
-            let completed = matches!(&event, AppEvent::WorktreeReadFinished(_));
-            server.handle_internal_event_with_forwarding(event);
-            if completed {
-                break;
-            }
-        }
-    })
-    .await
-    .unwrap();
-    assert!(
-        server.app.state.workspaces[1].worktree_space().is_some(),
-        "open completed successfully"
-    );
-    assert_eq!(
-        server.shell_tab_id_for_client(52),
-        original_tab,
-        "disconnected endpoint must not turn into public navigation"
-    );
-    shutdown_test_runtimes(&mut server);
-    git(&[
-        "-C",
-        repo.to_str().unwrap(),
-        "worktree",
-        "remove",
-        checkout.to_str().unwrap(),
-    ]);
-    let _ = std::fs::remove_dir_all(repo);
 }
 
 #[tokio::test]
@@ -4315,20 +3954,20 @@ fn explicit_agent_history_read_requires_idle_on_alternate_screen() {
                     b"\x1b[?1049hworking",
                 ),
             );
-            let request = api::schema::Request {
+            let request = api::types::Request {
                 id: "read".into(),
-                method: api::schema::Method::AgentRead(api::schema::AgentReadParams {
+                method: api::types::Method::AgentRead(api::types::AgentReadParams {
                     target: public_pane_id.clone(),
-                    source: api::schema::ReadSource::Recent,
+                    source: api::types::ReadSource::Recent,
                     lines: Some(200),
-                    format: api::schema::ReadFormat::Text,
+                    format: api::types::ReadFormat::Text,
                     strip_ansi: true,
                 }),
             };
 
             assert_eq!(
                     server.agent_read_not_idle_error(&request),
-                    Some(api::schema::ErrorBody {
+                    Some(api::types::ErrorBody {
                         code: "agent_not_idle".into(),
                         message: format!(
                             "cannot read 200 lines while {public_pane_id} is working: its alternate-screen history can only be captured by scrolling while idle. Wait and retry, or use --source visible"
@@ -4337,17 +3976,17 @@ fn explicit_agent_history_read_requires_idle_on_alternate_screen() {
                 );
 
             let mut default_request = request.clone();
-            let api::schema::Method::AgentRead(params) = &mut default_request.method else {
+            let api::types::Method::AgentRead(params) = &mut default_request.method else {
                 unreachable!();
             };
             params.lines = None;
             assert_eq!(server.agent_read_not_idle_error(&default_request), None);
 
             let mut visible_request = request;
-            let api::schema::Method::AgentRead(params) = &mut visible_request.method else {
+            let api::types::Method::AgentRead(params) = &mut visible_request.method else {
                 unreachable!();
             };
-            params.source = api::schema::ReadSource::Visible;
+            params.source = api::types::ReadSource::Visible;
             assert_eq!(server.agent_read_not_idle_error(&visible_request), None);
         },
     );
@@ -4641,12 +4280,12 @@ fn terminal_control_rejects_attach_during_alt_screen_read() {
                 "read".into(),
                 respond_to,
                 "fallback".into(),
-                api::schema::PaneReadResult {
+                api::types::PaneReadResult {
                     pane_id: "w1:p1".into(),
                     workspace_id: "w1".into(),
                     tab_id: "w1:t1".into(),
-                    source: api::schema::ReadSource::Recent,
-                    format: api::schema::ReadFormat::Text,
+                    source: api::types::ReadSource::Recent,
+                    format: api::types::ReadFormat::Text,
                     text: String::new(),
                     revision: 0,
                     truncated: false,
@@ -5109,10 +4748,10 @@ fn windows_shutdown_probe_preserves_panes_and_agent_sessions() {
                 server.app.event_tx.try_send(death()).unwrap();
                 let (respond_to, response_rx) = std::sync::mpsc::channel();
                 server.handle_api_request_with_shutdown_check(api::ApiRequestMessage {
-                    request: api::schema::Request {
+                    request: api::types::Request {
                         id: "shutdown-race".into(),
-                        method: api::schema::Method::WorkspaceRename(
-                            api::schema::WorkspaceRenameParams {
+                        method: api::types::Method::WorkspaceRename(
+                            api::types::WorkspaceRenameParams {
                                 workspace_id: server.app.public_workspace_id(0),
                                 label: "must-not-be-saved".into(),
                             },
@@ -5121,7 +4760,7 @@ fn windows_shutdown_probe_preserves_panes_and_agent_sessions() {
                     respond_to,
                     response_write_complete: None,
                 });
-                let response: api::schema::ErrorResponse =
+                let response: api::types::ErrorResponse =
                     serde_json::from_str(&response_rx.recv().unwrap()).unwrap();
                 assert_eq!(response.error.code, "server_unavailable");
             }
@@ -5319,153 +4958,9 @@ async fn pane_death_reapplies_controller_geometry() {
 }
 
 #[test]
-fn terminal_attach_client_exits_when_worktree_runtime_restore_fails() {
+fn expected_runtime_exit_does_not_release_agent() {
     let mut server = test_headless_server();
-    let workspace = crate::workspace::Workspace::test_new("attached");
-    let pane_id = workspace.tabs[0].root_pane;
-    server.app.state.workspaces = vec![workspace];
-    server.app.state.ensure_test_terminals();
-    let terminal_id = server.app.state.workspaces[0]
-        .pane_state(pane_id)
-        .expect("pane")
-        .attached_terminal_id
-        .clone();
-    server
-        .app
-        .state
-        .terminals
-        .get_mut(&terminal_id)
-        .unwrap()
-        .set_detected_state(
-            Some(crate::detect::Agent::Codex),
-            crate::detect::AgentState::Working,
-        );
-    let terminal_id = terminal_id.to_string();
-    let (writer, control_rx, _render_rx) = test_client_writer();
-
-    assert!(!server.handle_server_event(ServerEvent::ClientConnected {
-        client_id: 7,
-        cols: 80,
-        rows: 24,
-        cell_width_px: 0,
-        cell_height_px: 0,
-        pixel_mouse: false,
-        writer,
-    }));
-    assert!(
-        server.handle_server_event(ServerEvent::ClientAttachTerminal {
-            client_id: 7,
-            terminal_id: terminal_id.clone(),
-            takeover: false,
-        })
-    );
-    assert_eq!(server.terminal_attach_owners.get(&terminal_id), Some(&7));
-    server
-        .app
-        .pending_worktree_remove_runtime_exits
-        .insert(pane_id, 1);
-    server
-        .app
-        .pending_worktree_remove_runtime_restores
-        .insert(pane_id, 7);
-
-    assert!(
-        server.handle_internal_event_with_forwarding(AppEvent::WorktreeRuntimeRestoreFailed {
-            pane_id,
-            operation_id: 7,
-        })
-    );
-
-    assert!(!server.clients.contains_key(&7));
-    assert!(!server.terminal_attach_owners.contains_key(&terminal_id));
-    let reason = read_server_shutdown_reason(control_rx.recv().expect("shutdown message"));
-    assert_eq!(reason, Some(format!("terminal {terminal_id} exited")));
-}
-
-#[test]
-fn terminal_attach_client_exits_when_worktree_remove_succeeds() {
-    let mut server = test_headless_server();
-    let checkout = PathBuf::from("/repo/herdr-issue");
-    let parent = crate::workspace::Workspace::test_new("parent");
-    let mut workspace = crate::workspace::Workspace::test_new("worktree");
-    workspace.worktree_space = Some(crate::workspace::WorktreeSpaceMembership {
-        key: "repo-key".into(),
-        label: "herdr".into(),
-        repo_root: "/repo/herdr".into(),
-        checkout_path: checkout.clone(),
-        is_linked_worktree: true,
-    });
-    let workspace_id = workspace.id.clone();
-    let pane_id = workspace.tabs[0].root_pane;
-    let terminal_id = workspace.terminal_id(pane_id).cloned().unwrap();
-    server.app.state.workspaces = vec![parent, workspace];
-    server.app.state.ensure_test_terminals();
-    server.app.state.active = Some(1);
-    server.app.state.selected = 1;
-    let checkout_key = crate::worktree::canonical_or_original(&checkout);
-    server
-        .app
-        .pending_api_worktree_removes
-        .insert(workspace_id.clone(), 7);
-    server
-        .app
-        .pending_api_worktree_remove_paths
-        .insert(checkout_key.clone(), 7);
-    server
-        .app
-        .pending_worktree_remove_runtime_exits
-        .insert(pane_id, 1);
-    let terminal_id = terminal_id.to_string();
-    let (writer, control_rx, _render_rx) = test_client_writer();
-
-    assert!(!server.handle_server_event(ServerEvent::ClientConnected {
-        client_id: 7,
-        cols: 80,
-        rows: 24,
-        cell_width_px: 0,
-        cell_height_px: 0,
-        pixel_mouse: false,
-        writer,
-    }));
-    assert!(
-        server.handle_server_event(ServerEvent::ClientAttachTerminal {
-            client_id: 7,
-            terminal_id: terminal_id.clone(),
-            takeover: false,
-        })
-    );
-    let (respond_to, _response_rx) = std::sync::mpsc::channel();
-
-    assert!(
-        server.handle_internal_event_with_forwarding(AppEvent::WorktreeRemoveFinished(Box::new(
-            crate::events::WorktreeRemoveResult {
-                workspace_id,
-                path: checkout,
-                workspace: None,
-                worktree: None,
-                forced: true,
-                api_request: Some(crate::events::ApiWorktreeRemoveRequest {
-                    id: "req".into(),
-                    operation_id: 7,
-                    checkout_key,
-                    shutdown_panes: vec![pane_id],
-                    respond_to,
-                }),
-                result: Ok(()),
-            }
-        )))
-    );
-
-    assert!(!server.clients.contains_key(&7));
-    assert!(!server.terminal_attach_owners.contains_key(&terminal_id));
-    let reason = read_server_shutdown_reason(control_rx.recv().expect("shutdown message"));
-    assert_eq!(reason, Some(format!("terminal {terminal_id} exited")));
-}
-
-#[test]
-fn expected_worktree_runtime_exit_does_not_release_agent() {
-    let mut server = test_headless_server();
-    let workspace = crate::workspace::Workspace::test_new("worktree");
+    let workspace = crate::workspace::Workspace::test_new("managed");
     let pane_id = workspace.tabs[0].root_pane;
     let terminal_id = workspace.terminal_id(pane_id).cloned().unwrap();
     server.app.state.workspaces = vec![workspace];
@@ -5480,10 +4975,7 @@ fn expected_worktree_runtime_exit_does_not_release_agent() {
             Some(crate::detect::Agent::Codex),
             crate::detect::AgentState::Working,
         );
-    server
-        .app
-        .pending_worktree_remove_runtime_exits
-        .insert(pane_id, 1);
+    server.app.pending_expected_runtime_exits.insert(pane_id, 1);
 
     assert!(
         server.handle_internal_event_with_forwarding(AppEvent::PaneDied {
@@ -6248,10 +5740,10 @@ fn headless_scheduled_tasks_expire_agent_metadata() {
         .events_after(0)
         .iter()
         .any(|(_, event)| {
-            event.event == crate::api::schema::EventKind::PaneAgentStatusChanged
+            event.event == crate::api::types::EventKind::PaneAgentStatusChanged
                 && matches!(
                     &event.data,
-                    crate::api::schema::EventData::PaneAgentStatusChanged {
+                    crate::api::types::EventData::PaneAgentStatusChanged {
                         title,
                         ..
                     } if title.is_none()
@@ -7345,17 +6837,17 @@ fn notification_show_uses_client_shell_policy_independent_of_server_delivery() {
     );
     let response = server.handle_notification_show_api(
         "notify-shell".into(),
-        api::schema::NotificationShowParams {
+        api::types::NotificationShowParams {
             title: "plugin title".into(),
             body: Some("plugin body".into()),
             position: Some(crate::config::ToastHerdrPosition::TopLeft),
-            sound: api::schema::NotificationShowSound::Done,
+            sound: api::types::NotificationShowSound::Done,
         },
     );
-    let response: api::schema::SuccessResponse = serde_json::from_str(&response).unwrap();
+    let response: api::types::SuccessResponse = serde_json::from_str(&response).unwrap();
     assert!(matches!(
         response.result,
-        api::schema::ResponseResult::NotificationShow { shown: true, .. }
+        api::types::ResponseResult::NotificationShow { shown: true, .. }
     ));
     assert_eq!(
         read_server_message(
@@ -7526,87 +7018,6 @@ fn oversized_paste_rejection_notifies_only_the_sending_client() {
 }
 
 #[test]
-fn update_notification_reaches_client_shell_independent_of_delivery() {
-    let mut server = test_headless_server();
-    let (client_tx, client_control_rx, _client_rx) = test_client_writer();
-
-    server.clients.insert(
-        1,
-        ClientConnection::new(
-            (80, 24),
-            crate::kitty_graphics::HostCellSize::default(),
-            1,
-            RenderEncoding::SemanticFrame,
-            Some(client_tx),
-        ),
-    );
-    server.foreground_client_id = Some(1);
-    server.app.state.toast_config.delivery = crate::config::ToastDelivery::Herdr;
-
-    let changed = server.handle_internal_event_with_forwarding(AppEvent::UpdateReady {
-        version: "9.9.9".to_string(),
-        install_command: "herdr update".into(),
-    });
-
-    assert!(changed);
-    assert!(matches!(
-        read_server_message(
-            client_control_rx
-                .recv_timeout(Duration::from_millis(100))
-                .expect("semantic update notification")
-        ),
-        ServerMessage::SemanticNotification(protocol::SemanticNotification {
-            kind: protocol::SemanticNotificationKind::UpdateInstalled,
-            ..
-        })
-    ));
-}
-
-#[test]
-fn update_notification_is_semantic_for_system_delivery() {
-    let mut server = test_headless_server();
-    let (client_tx, client_control_rx, _client_rx) = test_client_writer();
-
-    server.clients.insert(
-        1,
-        ClientConnection::new(
-            (80, 24),
-            crate::kitty_graphics::HostCellSize::default(),
-            1,
-            RenderEncoding::SemanticFrame,
-            Some(client_tx),
-        ),
-    );
-    server.foreground_client_id = Some(1);
-    server.app.state.toast_config.delivery = crate::config::ToastDelivery::System;
-
-    let changed = server.handle_internal_event_with_forwarding(AppEvent::UpdateReady {
-        version: "9.9.9".to_string(),
-        install_command: "herdr update".into(),
-    });
-
-    assert!(changed);
-    match read_server_message(
-        client_control_rx
-            .recv_timeout(Duration::from_millis(100))
-            .expect("semantic update notification"),
-    ) {
-        ServerMessage::SemanticNotification(notification) => {
-            assert_eq!(
-                notification.kind,
-                protocol::SemanticNotificationKind::UpdateInstalled
-            );
-            assert_eq!(notification.title, "Herdr v9.9.9 available");
-            assert_eq!(
-                notification.body.as_deref(),
-                Some("detach, run `herdr update`, then run Herdr again to reconnect")
-            );
-        }
-        other => panic!("expected semantic update notification, got {other:?}"),
-    }
-}
-
-#[test]
 fn notification_show_api_forwards_one_semantic_client_notification() {
     let mut server = test_headless_server();
     let (client_tx, client_control_rx, _client_rx) = test_client_writer();
@@ -7626,13 +7037,13 @@ fn notification_show_api_forwards_one_semantic_client_notification() {
 
     let (respond_to, response_rx) = std::sync::mpsc::channel();
     let changed = server.handle_api_request_with_shutdown_check(api::ApiRequestMessage {
-        request: api::schema::Request {
+        request: api::types::Request {
             id: "notify".into(),
-            method: api::schema::Method::NotificationShow(api::schema::NotificationShowParams {
+            method: api::types::Method::NotificationShow(api::types::NotificationShowParams {
                 title: "build failed".into(),
                 body: Some("api workspace".into()),
                 position: Some(crate::config::ToastHerdrPosition::TopLeft),
-                sound: api::schema::NotificationShowSound::Request,
+                sound: api::types::NotificationShowSound::Request,
             }),
         },
         respond_to,
@@ -7643,12 +7054,12 @@ fn notification_show_api_forwards_one_semantic_client_notification() {
     let response = response_rx
         .recv_timeout(Duration::from_millis(100))
         .unwrap();
-    let parsed: api::schema::SuccessResponse = serde_json::from_str(&response).unwrap();
+    let parsed: api::types::SuccessResponse = serde_json::from_str(&response).unwrap();
     assert_eq!(
         parsed.result,
-        api::schema::ResponseResult::NotificationShow {
+        api::types::ResponseResult::NotificationShow {
             shown: true,
-            reason: api::schema::NotificationShowReason::Shown,
+            reason: api::types::NotificationShowReason::Shown,
         }
     );
     match read_server_message(
@@ -7688,13 +7099,13 @@ fn notification_show_api_preserves_colon_in_forwarded_title() {
 
     let (respond_to, response_rx) = std::sync::mpsc::channel();
     let changed = server.handle_api_request_with_shutdown_check(api::ApiRequestMessage {
-        request: api::schema::Request {
+        request: api::types::Request {
             id: "notify".into(),
-            method: api::schema::Method::NotificationShow(api::schema::NotificationShowParams {
+            method: api::types::Method::NotificationShow(api::types::NotificationShowParams {
                 title: "build: failed".into(),
                 body: Some("api workspace".into()),
                 position: None,
-                sound: api::schema::NotificationShowSound::None,
+                sound: api::types::NotificationShowSound::None,
             }),
         },
         respond_to,
@@ -7705,12 +7116,12 @@ fn notification_show_api_preserves_colon_in_forwarded_title() {
     let response = response_rx
         .recv_timeout(Duration::from_millis(100))
         .unwrap();
-    let parsed: api::schema::SuccessResponse = serde_json::from_str(&response).unwrap();
+    let parsed: api::types::SuccessResponse = serde_json::from_str(&response).unwrap();
     assert_eq!(
         parsed.result,
-        api::schema::ResponseResult::NotificationShow {
+        api::types::ResponseResult::NotificationShow {
             shown: true,
-            reason: api::schema::NotificationShowReason::Shown,
+            reason: api::types::NotificationShowReason::Shown,
         }
     );
     match read_server_message(
@@ -7733,13 +7144,13 @@ fn notification_show_api_validates_empty_title_before_disabled_delivery() {
 
     let (respond_to, response_rx) = std::sync::mpsc::channel();
     let changed = server.handle_api_request_with_shutdown_check(api::ApiRequestMessage {
-        request: api::schema::Request {
+        request: api::types::Request {
             id: "notify".into(),
-            method: api::schema::Method::NotificationShow(api::schema::NotificationShowParams {
+            method: api::types::Method::NotificationShow(api::types::NotificationShowParams {
                 title: "\n\t".into(),
                 body: None,
                 position: None,
-                sound: api::schema::NotificationShowSound::None,
+                sound: api::types::NotificationShowSound::None,
             }),
         },
         respond_to,
@@ -7750,7 +7161,7 @@ fn notification_show_api_validates_empty_title_before_disabled_delivery() {
     let response = response_rx
         .recv_timeout(Duration::from_millis(100))
         .unwrap();
-    let parsed: api::schema::ErrorResponse = serde_json::from_str(&response).unwrap();
+    let parsed: api::types::ErrorResponse = serde_json::from_str(&response).unwrap();
     assert_eq!(parsed.error.code, "invalid_params");
     assert_eq!(parsed.error.message, "notification title is empty");
 }
@@ -7763,13 +7174,13 @@ fn notification_show_api_reports_no_foreground_client() {
 
     let (respond_to, response_rx) = std::sync::mpsc::channel();
     let changed = server.handle_api_request_with_shutdown_check(api::ApiRequestMessage {
-        request: api::schema::Request {
+        request: api::types::Request {
             id: "notify".into(),
-            method: api::schema::Method::NotificationShow(api::schema::NotificationShowParams {
+            method: api::types::Method::NotificationShow(api::types::NotificationShowParams {
                 title: "build failed".into(),
                 body: None,
                 position: None,
-                sound: api::schema::NotificationShowSound::Request,
+                sound: api::types::NotificationShowSound::Request,
             }),
         },
         respond_to,
@@ -7780,12 +7191,12 @@ fn notification_show_api_reports_no_foreground_client() {
     let response = response_rx
         .recv_timeout(Duration::from_millis(100))
         .unwrap();
-    let parsed: api::schema::SuccessResponse = serde_json::from_str(&response).unwrap();
+    let parsed: api::types::SuccessResponse = serde_json::from_str(&response).unwrap();
     assert_eq!(
         parsed.result,
-        api::schema::ResponseResult::NotificationShow {
+        api::types::ResponseResult::NotificationShow {
             shown: false,
-            reason: api::schema::NotificationShowReason::NoForegroundClient,
+            reason: api::types::NotificationShowReason::NoForegroundClient,
         }
     );
 }
@@ -7811,16 +7222,14 @@ fn notification_show_api_includes_sound_in_semantic_event() {
     let (respond_to, response_rx) = std::sync::mpsc::channel();
     assert!(
         server.handle_api_request_with_shutdown_check(api::ApiRequestMessage {
-            request: api::schema::Request {
+            request: api::types::Request {
                 id: "notify".into(),
-                method: api::schema::Method::NotificationShow(
-                    api::schema::NotificationShowParams {
-                        title: "build failed".into(),
-                        body: None,
-                        position: None,
-                        sound: api::schema::NotificationShowSound::Done,
-                    },
-                ),
+                method: api::types::Method::NotificationShow(api::types::NotificationShowParams {
+                    title: "build failed".into(),
+                    body: None,
+                    position: None,
+                    sound: api::types::NotificationShowSound::Done,
+                },),
             },
             respond_to,
             response_write_complete: None,
@@ -7830,12 +7239,12 @@ fn notification_show_api_includes_sound_in_semantic_event() {
     let response = response_rx
         .recv_timeout(Duration::from_millis(100))
         .unwrap();
-    let parsed: api::schema::SuccessResponse = serde_json::from_str(&response).unwrap();
+    let parsed: api::types::SuccessResponse = serde_json::from_str(&response).unwrap();
     assert_eq!(
         parsed.result,
-        api::schema::ResponseResult::NotificationShow {
+        api::types::ResponseResult::NotificationShow {
             shown: true,
-            reason: api::schema::NotificationShowReason::Shown,
+            reason: api::types::NotificationShowReason::Shown,
         }
     );
     match read_server_message(
@@ -7876,10 +7285,10 @@ fn completion_guard_server(writer: ClientWriter) -> (HeadlessServer, crate::layo
     (server, pane_id)
 }
 
-fn completion_guard_api_report(server: &mut HeadlessServer, method: api::schema::Method) {
+fn completion_guard_api_report(server: &mut HeadlessServer, method: api::types::Method) {
     let (respond_to, response_rx) = std::sync::mpsc::channel();
     server.handle_api_request_with_shutdown_check(api::ApiRequestMessage {
-        request: api::schema::Request {
+        request: api::types::Request {
             id: "completion-probe".into(),
             method,
         },
@@ -7889,7 +7298,7 @@ fn completion_guard_api_report(server: &mut HeadlessServer, method: api::schema:
     let response = response_rx
         .recv_timeout(Duration::from_millis(100))
         .unwrap();
-    serde_json::from_str::<api::schema::SuccessResponse>(&response).expect("successful report");
+    serde_json::from_str::<api::types::SuccessResponse>(&response).expect("successful report");
 }
 
 #[test]
@@ -7901,11 +7310,11 @@ fn api_report_agent_stores_valid_resume_argv_and_rejects_invalid() {
         .attached_terminal_id
         .clone();
     let report = |resume_argv: Vec<&str>| {
-        api::schema::Method::PaneReportAgent(api::schema::PaneReportAgentParams {
+        api::types::Method::PaneReportAgent(api::types::PaneReportAgentParams {
             pane_id: public_pane_id.clone(),
             source: "prime-agent".into(),
             agent: "prime-agent".into(),
-            state: api::schema::PaneAgentState::Idle,
+            state: api::types::PaneAgentState::Idle,
             message: None,
             seq: Some(1),
             agent_session_id: Some("01a0".into()),
@@ -7938,7 +7347,7 @@ fn api_report_agent_stores_valid_resume_argv_and_rejects_invalid() {
 
     let (respond_to, response_rx) = std::sync::mpsc::channel();
     server.handle_api_request_with_shutdown_check(api::ApiRequestMessage {
-        request: api::schema::Request {
+        request: api::types::Request {
             id: "invalid-resume".into(),
             method: report(vec!["/opt/prime/prime-agent", "--resume", "01a0"]),
         },
@@ -7959,10 +7368,10 @@ fn api_report_agent_stores_valid_resume_argv_and_rejects_invalid() {
 
     let (respond_to, response_rx) = std::sync::mpsc::channel();
     server.handle_api_request_with_shutdown_check(api::ApiRequestMessage {
-        request: api::schema::Request {
+        request: api::types::Request {
             id: "not-owner".into(),
-            method: api::schema::Method::PaneReportAgentSession(
-                api::schema::PaneReportAgentSessionParams {
+            method: api::types::Method::PaneReportAgentSession(
+                api::types::PaneReportAgentSessionParams {
                     pane_id: public_pane_id.clone(),
                     source: "custom:intruder".into(),
                     agent: "intruder".into(),
@@ -8004,7 +7413,7 @@ fn api_resume_argv_is_ignored_when_its_session_report_is_refused() {
         observed_at: Instant::now(),
     });
     let report = |session: &str| {
-        api::schema::Method::PaneReportAgentSession(api::schema::PaneReportAgentSessionParams {
+        api::types::Method::PaneReportAgentSession(api::types::PaneReportAgentSessionParams {
             pane_id: public_pane_id.clone(),
             source: "herdr:claude".into(),
             agent: "claude".into(),
@@ -8069,15 +7478,15 @@ fn completion_guard_api_startup_blocker_respects_suppression() {
     });
     let public_pane_id = server.app.public_pane_id(0, pane_id).unwrap();
     for (seq, state) in [
-        api::schema::PaneAgentState::Blocked,
-        api::schema::PaneAgentState::Idle,
+        api::types::PaneAgentState::Blocked,
+        api::types::PaneAgentState::Idle,
     ]
     .into_iter()
     .enumerate()
     {
         completion_guard_api_report(
             &mut server,
-            api::schema::Method::PaneReportAgent(api::schema::PaneReportAgentParams {
+            api::types::Method::PaneReportAgent(api::types::PaneReportAgentParams {
                 pane_id: public_pane_id.clone(),
                 source: "custom:pi".into(),
                 agent: "pi".into(),
@@ -8102,9 +7511,7 @@ fn completion_guard_api_startup_blocker_respects_suppression() {
 fn completion_guard_api_session_replacement_does_not_notify_finished() {
     use crate::agent_resume::{AgentSessionRef, PersistedAgentSession};
     use crate::detect::{Agent, AgentState};
-    use api::schema::{
-        Method, PaneAgentState, PaneReportAgentParams, PaneReportAgentSessionParams,
-    };
+    use api::types::{Method, PaneAgentState, PaneReportAgentParams, PaneReportAgentSessionParams};
     use protocol::SemanticNotificationKind::Finished;
 
     for fallback_state in [
@@ -8343,13 +7750,13 @@ fn stale_api_agent_report_does_not_forward_done_sound() {
 
     let (respond_to, response_rx) = std::sync::mpsc::channel();
     let changed = server.handle_api_request_with_shutdown_check(api::ApiRequestMessage {
-        request: api::schema::Request {
+        request: api::types::Request {
             id: "stale".into(),
-            method: api::schema::Method::PaneReportAgent(api::schema::PaneReportAgentParams {
+            method: api::types::Method::PaneReportAgent(api::types::PaneReportAgentParams {
                 pane_id: public_pane_id,
                 source: "herdr:pi".into(),
                 agent: "pi".into(),
-                state: api::schema::PaneAgentState::Idle,
+                state: api::types::PaneAgentState::Idle,
                 message: None,
                 seq: Some(19),
                 agent_session_id: None,

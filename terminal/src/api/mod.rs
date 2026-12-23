@@ -1,9 +1,9 @@
 pub mod client;
 mod event_hub;
-pub mod schema;
 mod server;
 mod status;
 mod subscriptions;
+pub mod types;
 mod wait;
 
 pub use event_hub::EventHub;
@@ -15,7 +15,7 @@ use std::path::PathBuf;
 
 use tokio::sync::mpsc;
 
-use crate::api::schema::Request;
+use crate::api::types::Request;
 
 pub const SOCKET_PATH_ENV_VAR: &str = "HERDR_SOCKET_PATH";
 

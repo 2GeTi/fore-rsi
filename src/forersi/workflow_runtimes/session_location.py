@@ -17,22 +17,31 @@ import sqlite3
 from collections.abc import Collection, Mapping
 from contextlib import closing, suppress
 from pathlib import Path
+from uuid import uuid4
 
-from forersi.config import WorkflowConfig
+from forersi.config import WorkflowConfig, user_state_dir
+from forersi.utils.paths import remove_directory_tree, write_private_text
 
 __all__ = [
+    "CONTEXT_SCOPE_ROOT_ENV",
     "HOST_LOCATION_MARKER_NAME",
     "PORTABLE_ACTIVE_WORKFLOW_DIR_NAME",
     "PORTABLE_BASELINE_META_NAME",
     "PORTABLE_BASELINE_WORKSPACE_NAME",
     "PORTABLE_TASK_FILENAME",
     "PORTABLE_WORKFLOW_DIR_NAME",
+    "SESSION_CWDS_DIR_NAME",
     "STARTER_CWD_DIR_NAME",
+    "cleanup_session_agent_working_directories",
     "current_host_name",
     "detect_unmarked_session_relocation",
+    "discover_managed_inner_session_dirs",
+    "ensure_isolated_session_cwd",
+    "ensure_saved_session_agent_working_directory",
     "is_directory_usable_for_cache",
     "is_foreign_os_path",
     "is_inside",
+    "is_isolated_session_cwd",
     "is_relocated_session_directory",
     "is_remote_ssh_mirror_directory",
     "is_valid_terminal_session_name",
@@ -45,18 +54,26 @@ __all__ = [
     "rebase_workflow_spec",
     "rebase_workspace_path_string",
     "resolve_archived_workflow_source",
+    "resolve_enclosing_git_root",
     "resolve_local_workflow_spec_dir",
+    "resolve_remote_ssh_mirror",
+    "resolve_session_agent_working_directory",
     "resolve_session_workspace_subpath",
+    "resolve_sibling_or_subworkflow_session_dir",
+    "session_logical_name",
     "split_workflow_spec_class_suffix",
 ]
 
+CONTEXT_SCOPE_ROOT_ENV = "FORERSI_CONTEXT_SCOPE_ROOT"
 HOST_LOCATION_MARKER_NAME = ".host-location.json"
 PORTABLE_TASK_FILENAME = "source_task.md"
 PORTABLE_WORKFLOW_DIR_NAME = "portable_workflow"
 PORTABLE_ACTIVE_WORKFLOW_DIR_NAME = "portable_active_workflow"
 PORTABLE_BASELINE_WORKSPACE_NAME = "0-portable"
 PORTABLE_BASELINE_META_NAME = ".portable-baseline.json"
+SESSION_CWDS_DIR_NAME = "session-cwds"
 STARTER_CWD_DIR_NAME = "starter_cwd"
+SAFE_SESSION_UUID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 WORKSPACES_SEGMENT_RE = re.compile(r"(?:^|[/\\])workspaces[/\\]([^/\\]+)$")
 
 
@@ -257,6 +274,10 @@ def rebase_session_internal_path(
             f"/{WorkflowConfig.RUNTIME_DIR_NAME}/task/",
             Path(WorkflowConfig.RUNTIME_DIR_NAME) / "task",
         ),
+        (
+            f"/{WorkflowConfig.RUNTIME_DIR_NAME}/skills/",
+            Path(WorkflowConfig.RUNTIME_DIR_NAME) / "skills",
+        ),
     ]
     if include_watchdog_reports:
         markers.append(("/watchdog/", Path("watchdog")))
@@ -269,6 +290,7 @@ def rebase_session_internal_path(
         PORTABLE_ACTIVE_WORKFLOW_DIR_NAME,
         PORTABLE_WORKFLOW_DIR_NAME,
         STARTER_CWD_DIR_NAME,
+        "skills",
     ):
         exact_marker = f"/{WorkflowConfig.RUNTIME_DIR_NAME}/{portable_dir}"
         if normalized.endswith(exact_marker):
@@ -679,6 +701,13 @@ def detect_unmarked_session_relocation(
             saved_working_dir, session_root
         ) != saved_working_dir and not is_inside(working_dir_candidate, session_root):
             return True
+    saved_agent_cwd = record.get("agent_working_directory")
+    if (
+        isinstance(saved_agent_cwd, str)
+        and saved_agent_cwd.strip()
+        and not Path(saved_agent_cwd).expanduser().is_dir()
+    ):
+        return True
     saved_cache = record.get("cache_dir")
     if (
         isinstance(saved_cache, str)
@@ -757,23 +786,33 @@ def read_session_workflow_record(session_root: Path) -> dict[str, object] | None
     return None
 
 
+def resolve_remote_ssh_mirror(
+    session_directory: Path,
+    record: Mapping[str, object] | None = None,
+) -> tuple[str | None, Path]:
+    """Return `(remote_ssh_target, mirror_root)` for a local `--ssh` mirror, else `(None, resolved)`."""
+    resolved = session_directory.expanduser().resolve()
+    if resolved.parent.name == WorkflowConfig.SUBWORKFLOWS_DIR_NAME:
+        parent_root = resolved.parent.parent
+        parent_record = read_session_workflow_record(parent_root) or {}
+        parent_target = parent_record.get("remote_ssh_target")
+        if isinstance(parent_target, str) and parent_target.strip():
+            return parent_target.strip(), parent_root
+    effective_record = (
+        record if record is not None else (read_session_workflow_record(resolved) or {})
+    )
+    raw_target = effective_record.get("remote_ssh_target")
+    if isinstance(raw_target, str) and raw_target.strip():
+        return raw_target.strip(), resolved
+    return None, resolved
+
+
 def is_remote_ssh_mirror_directory(
     session_directory: Path,
     record: Mapping[str, object] | None = None,
 ) -> bool:
     """Return whether `session_directory` is a local `--ssh` mirror record (`remote_ssh_target` set)."""
-    resolved = session_directory.expanduser().resolve()
-    effective_record = (
-        record if record is not None else (read_session_workflow_record(resolved) or {})
-    )
-    raw_target = effective_record.get("remote_ssh_target")
-    if isinstance(raw_target, str) and bool(raw_target.strip()):
-        return True
-    if resolved.parent.name == WorkflowConfig.SUBWORKFLOWS_DIR_NAME:
-        parent_record = read_session_workflow_record(resolved.parent.parent) or {}
-        parent_target = parent_record.get("remote_ssh_target")
-        return isinstance(parent_target, str) and bool(parent_target.strip())
-    return False
+    return resolve_remote_ssh_mirror(session_directory, record)[0] is not None
 
 
 def detect_unmarked_subworkflows_relocation(runtime_dir: Path, session_root: Path) -> bool:
@@ -891,3 +930,285 @@ def detect_unmarked_harness_relocation(runtime_dir: Path, session_root: Path) ->
                         if expected_prefix not in normalized_settings:
                             return True
     return False
+
+
+def resolve_enclosing_git_root(directory: Path) -> Path:
+    """Return the innermost ancestor of `directory` containing `.git`, or `directory.resolve()`."""
+    resolved = directory.expanduser().resolve()
+    return next(
+        (candidate for candidate in (resolved, *resolved.parents) if (candidate / ".git").exists()),
+        resolved,
+    )
+
+
+def _extract_session_uuid_from_record(record: Mapping[str, object] | None) -> str:
+    """Extract a validated `session_uuid` from `record`, generating a fresh hex UUID when absent."""
+    if record is not None:
+        raw_uuid = record.get("session_uuid")
+        if isinstance(raw_uuid, str) and SAFE_SESSION_UUID_RE.fullmatch(raw_uuid.strip()):
+            return raw_uuid.strip()
+        raw_agent_cwd = record.get("agent_working_directory")
+        if isinstance(raw_agent_cwd, str) and raw_agent_cwd.strip():
+            normalized = raw_agent_cwd.strip().replace("\\", "/").rstrip("/")
+            marker = f"/{SESSION_CWDS_DIR_NAME}/"
+            if marker in normalized:
+                tail = normalized.rsplit(marker, 1)[-1]
+                if SAFE_SESSION_UUID_RE.fullmatch(tail):
+                    return tail
+    return uuid4().hex
+
+
+def ensure_isolated_session_cwd(session_uuid: str) -> Path:
+    """Idempotently create `<user_state_dir>/session-cwds/<session_uuid>/` with an empty `.git` boundary."""
+    clean_uuid = (
+        session_uuid.strip()
+        if SAFE_SESSION_UUID_RE.fullmatch(session_uuid.strip())
+        else uuid4().hex
+    )
+    cwd_dir = (user_state_dir() / SESSION_CWDS_DIR_NAME / clean_uuid).resolve()
+    cwd_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    git_dir = cwd_dir / ".git"
+    if not git_dir.exists():
+        (git_dir / "objects").mkdir(mode=0o700, parents=True, exist_ok=True)
+        (git_dir / "refs").mkdir(mode=0o700, parents=True, exist_ok=True)
+        write_private_text(git_dir / "HEAD", "ref: refs/heads/main\n")
+    return cwd_dir
+
+
+def is_isolated_session_cwd(directory: Path) -> bool:
+    """Return whether `directory` is a ForeRSI-managed `<user_state_dir>/session-cwds/<uuid>` folder."""
+    try:
+        cwds_root = (user_state_dir() / SESSION_CWDS_DIR_NAME).resolve()
+        resolved = directory.expanduser().resolve()
+    except OSError:
+        return False
+    return resolved != cwds_root and resolved.is_relative_to(cwds_root)
+
+
+def resolve_session_agent_working_directory(
+    session_directory: Path,
+    *,
+    binds_launch_repository_cwd: bool,
+    launch_working_directory: Path,
+    record: Mapping[str, object] | None = None,
+) -> tuple[str, Path, Path]:
+    """Resolve constant `(session_uuid, agent_working_directory, context_scope_root)` for `session_directory`."""
+    _ = session_directory
+    session_uuid = _extract_session_uuid_from_record(record)
+    if not binds_launch_repository_cwd:
+        isolated = ensure_isolated_session_cwd(session_uuid)
+        return session_uuid, isolated, isolated
+
+    if record is not None:
+        raw_saved = record.get("agent_working_directory")
+        if isinstance(raw_saved, str) and raw_saved.strip():
+            saved_candidate = Path(raw_saved.strip()).expanduser()
+            if saved_candidate.is_dir():
+                resolved_saved = saved_candidate.resolve()
+                raw_scope = record.get("context_scope_root")
+                scope_root = (
+                    Path(raw_scope.strip()).expanduser().resolve()
+                    if isinstance(raw_scope, str)
+                    and raw_scope.strip()
+                    and Path(raw_scope.strip()).expanduser().is_dir()
+                    else resolved_saved
+                )
+                return session_uuid, resolved_saved, scope_root
+
+    repo_root = resolve_enclosing_git_root(launch_working_directory)
+    return session_uuid, repo_root, repo_root
+
+
+def ensure_saved_session_agent_working_directory(
+    session_directory: Path,
+    *,
+    fallback_working_directory: Path | None = None,
+) -> Path | None:
+    """Idempotently materialize `agent_working_directory` from `runtime/workflow.json` before backend launch."""
+    record_path = (
+        session_directory.expanduser().resolve()
+        / WorkflowConfig.RUNTIME_DIR_NAME
+        / WorkflowConfig.SESSION_RECORD_NAME
+    )
+    if not record_path.is_file():
+        return None
+    try:
+        record = json.loads(record_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        return None
+    if not isinstance(record, dict):
+        return None
+
+    binds_repo = bool(record.get("binds_launch_repository_cwd"))
+    raw_wd = record.get("working_directory")
+    launch_wd = (
+        Path(raw_wd).expanduser().resolve()
+        if isinstance(raw_wd, str) and raw_wd.strip() and Path(raw_wd).expanduser().is_dir()
+        else (fallback_working_directory or Path.cwd()).expanduser().resolve()
+    )
+    session_uuid, agent_cwd, scope_root = resolve_session_agent_working_directory(
+        session_directory,
+        binds_launch_repository_cwd=binds_repo,
+        launch_working_directory=launch_wd,
+        record=record,
+    )
+    changed = False
+    if record.get("session_uuid") != session_uuid:
+        record["session_uuid"] = session_uuid
+        changed = True
+    if record.get("agent_working_directory") != str(agent_cwd):
+        record["agent_working_directory"] = str(agent_cwd)
+        changed = True
+    if record.get("context_scope_root") != str(scope_root):
+        record["context_scope_root"] = str(scope_root)
+        changed = True
+    if changed:
+        with suppress(OSError):
+            write_private_text(record_path, json.dumps(record, indent=2) + "\n")
+    return agent_cwd
+
+
+def cleanup_session_agent_working_directories(session_directory: Path) -> None:
+    """Remove `<user_state_dir>/session-cwds/<uuid>` owned by `session_directory` and nested subworkflows."""
+    cwds_root = (user_state_dir() / SESSION_CWDS_DIR_NAME).resolve()
+    if not cwds_root.is_dir():
+        return
+    pending = [session_directory.expanduser()]
+    seen: set[Path] = set()
+    while pending:
+        current = pending.pop(0)
+        resolved = current.resolve() if current.exists() else current
+        if resolved in seen:
+            continue
+        seen.add(resolved)
+        record = read_session_workflow_record(current)
+        if record is not None:
+            candidates: list[Path] = []
+            raw_uuid = record.get("session_uuid")
+            if isinstance(raw_uuid, str) and SAFE_SESSION_UUID_RE.fullmatch(raw_uuid.strip()):
+                candidates.append((cwds_root / raw_uuid.strip()).resolve())
+            raw_agent_cwd = record.get("agent_working_directory")
+            if isinstance(raw_agent_cwd, str) and raw_agent_cwd.strip():
+                with suppress(OSError):
+                    candidates.append(Path(raw_agent_cwd.strip()).expanduser().resolve())
+            for target in dict.fromkeys(candidates):
+                if is_isolated_session_cwd(target) and target.exists():
+                    remove_directory_tree(target, ignore_errors=True)
+        sub_root = current / WorkflowConfig.SUBWORKFLOWS_DIR_NAME
+        if sub_root.is_dir():
+            with suppress(OSError):
+                pending.extend(
+                    entry
+                    for entry in sorted(sub_root.iterdir())
+                    if entry.is_dir() and not entry.is_symlink()
+                )
+
+
+def discover_managed_inner_session_dirs(session_directory: Path) -> list[Path]:
+    """Return existing managed inner session directories referenced by `runtime/workflow/checkpoint.json`."""
+    ckpt_path = (
+        session_directory.expanduser().resolve()
+        / WorkflowConfig.RUNTIME_DIR_NAME
+        / "workflow"
+        / "checkpoint.json"
+    )
+    if not ckpt_path.is_file():
+        return []
+    raw_ckpt: object = None
+    with suppress(OSError, UnicodeError, json.JSONDecodeError):
+        raw_ckpt = json.loads(ckpt_path.read_text(encoding="utf-8"))
+    if not isinstance(raw_ckpt, Mapping):
+        return []
+    refs: list[str] = []
+    if isinstance(managed := raw_ckpt.get("managed_inner_sessions"), list):
+        refs.extend(item.strip() for item in managed if isinstance(item, str) and item.strip())
+    if (
+        isinstance(active := raw_ckpt.get("active_inner_session"), str)
+        and active.strip()
+        and active.strip() not in refs
+    ):
+        refs.append(active.strip())
+    if not refs:
+        return []
+
+    sub_root = session_directory / WorkflowConfig.SUBWORKFLOWS_DIR_NAME
+    found: list[Path] = []
+    seen: set[Path] = set()
+    for ref in refs:
+        resolved = resolve_sibling_or_subworkflow_session_dir(
+            ref,
+            session_root=session_directory,
+            output_root=session_directory.parent,
+            sub_root=sub_root,
+        )
+        if (
+            resolved is not None
+            and resolved != session_directory
+            and resolved not in seen
+            and (
+                (resolved / WorkflowConfig.RUNTIME_DIR_NAME / "workflow.json").is_file()
+                or (resolved / "explorations" / "lineage.sqlite3").is_file()
+            )
+        ):
+            seen.add(resolved)
+            found.append(resolved)
+    return found
+
+
+def session_logical_name(session_directory: Path) -> str:
+    """Return `remote_session_name` for `--ssh` mirror directories, else `session_directory.name`."""
+    record = read_session_workflow_record(session_directory)
+    if record is not None and record.get("remote_ssh_target"):
+        remote_name = str(record.get("remote_session_name") or "").strip()
+        if remote_name:
+            return remote_name
+    return session_directory.name
+
+
+def resolve_sibling_or_subworkflow_session_dir(
+    raw_ref: str | None,
+    *,
+    session_root: Path,
+    output_root: Path | None = None,
+    sub_root: Path | None = None,
+) -> Path | None:
+    """Resolve `raw_ref` across `<session>/subworkflows/`, `<output_root>/`, and `--ssh` mirror siblings."""
+    if not raw_ref or not raw_ref.strip():
+        return None
+    cleaned = raw_ref.strip()
+    normalized = cleaned.replace("\\", "/").rstrip("/")
+    leaf_name = normalized.rsplit("/", 1)[-1]
+    eff_output = (output_root if output_root is not None else session_root.parent).resolve()
+
+    raw_outer = read_session_workflow_record(session_root) or {}
+    remote_name = str(raw_outer.get("remote_session_name") or "").strip()
+    has_mirror_prefix = bool(remote_name) and session_root.name.endswith(f"-{remote_name}")
+    is_ssh_mirror = bool(raw_outer.get("remote_ssh_target")) and has_mirror_prefix
+
+    if is_ssh_mirror and leaf_name:
+        if sub_root is not None and (sub_cand := (sub_root / leaf_name).resolve()).is_dir():
+            return sub_cand
+        mirror_prefix = session_root.name[: -len(remote_name)]
+        mirror_sibling = (eff_output / f"{mirror_prefix}{leaf_name}").resolve()
+        if mirror_sibling.is_dir():
+            return mirror_sibling
+
+    if not is_foreign_os_path(cleaned):
+        candidate = Path(cleaned).expanduser()
+        if candidate.is_absolute() or len(candidate.parts) > 1 or "/" in normalized:
+            with suppress(OSError):
+                resolved_candidate = candidate.resolve()
+                if resolved_candidate.is_dir():
+                    return resolved_candidate
+
+    if leaf_name:
+        if sub_root is not None and (sub_cand := (sub_root / leaf_name).resolve()).is_dir():
+            return sub_cand
+        if (sibling_cand := (eff_output / leaf_name).resolve()).is_dir():
+            return sibling_cand
+        if has_mirror_prefix:
+            mirror_prefix = session_root.name[: -len(remote_name)]
+            mirror_sibling = (eff_output / f"{mirror_prefix}{leaf_name}").resolve()
+            if mirror_sibling.is_dir():
+                return mirror_sibling
+    return None

@@ -6,27 +6,12 @@ impl ClientContextMenuOverlay {
 
         let item = |label, action| ClientContextMenuItem { label, action };
         let mut items = match &self.target {
-            ClientContextMenuTarget::Workspace { is_git: false, .. } => {
-                vec![item("Rename", Action::Rename), item("Close", Action::Close)]
-            }
             ClientContextMenuTarget::Workspace {
-                is_linked_worktree: false,
                 has_worktree_children: false,
                 ..
-            } => vec![
-                item("Rename", Action::Rename),
-                item("Close", Action::Close),
-                item("New worktree", Action::NewWorktree),
-                item("Open worktree...", Action::OpenWorktree),
-            ],
-            ClientContextMenuTarget::Workspace {
-                is_linked_worktree: true,
-                ..
-            } => vec![
-                item("Rename", Action::Rename),
-                item("Close", Action::Close),
-                item("Delete worktree checkout...", Action::RemoveWorktree),
-            ],
+            } => {
+                vec![item("Rename", Action::Rename), item("Close", Action::Close)]
+            }
             ClientContextMenuTarget::Workspace {
                 has_worktree_children: true,
                 close_group,
@@ -38,8 +23,6 @@ impl ClientContextMenuOverlay {
                     if *close_group { "Close group" } else { "Close" },
                     Action::Close,
                 ),
-                item("New worktree", Action::NewWorktree),
-                item("Open worktree...", Action::OpenWorktree),
                 item(
                     if *collapsed { "Expand" } else { "Collapse" },
                     Action::ToggleGroup,
@@ -122,12 +105,7 @@ impl ClientContextMenuOverlay {
                 _ => false,
             });
         } else if self.close_protected {
-            items.retain(|item| {
-                !matches!(
-                    item.action,
-                    Action::Close | Action::ClosePane | Action::RemoveWorktree
-                )
-            });
+            items.retain(|item| !matches!(item.action, Action::Close | Action::ClosePane));
         }
         items
     }
@@ -170,8 +148,6 @@ impl ClientShellState {
             fore_rsi: self.config.fore_rsi,
             target: ClientContextMenuTarget::Workspace {
                 workspace_id,
-                is_git: worktree.is_some() || workspace.branch.is_some(),
-                is_linked_worktree: worktree.is_some_and(|worktree| worktree.is_linked_worktree),
                 has_worktree_children,
                 close_group,
                 collapsed,
@@ -289,8 +265,6 @@ impl ClientShellState {
         action: ClientContextMenuAction,
         outcome: &mut ClientShellInput,
     ) {
-        use crate::input::KeybindAction;
-
         match action {
             ClientContextMenuAction::Rename => {
                 let label = self
@@ -313,15 +287,6 @@ impl ClientShellState {
             }
             ClientContextMenuAction::Close => {
                 self.request_workspace_close(workspace_id, Some(close_group), outcome);
-            }
-            ClientContextMenuAction::NewWorktree => {
-                self.begin_worktree_action_for(KeybindAction::NewWorktree, workspace_id, outcome)
-            }
-            ClientContextMenuAction::OpenWorktree => {
-                self.begin_worktree_action_for(KeybindAction::OpenWorktree, workspace_id, outcome)
-            }
-            ClientContextMenuAction::RemoveWorktree => {
-                self.begin_worktree_action_for(KeybindAction::RemoveWorktree, workspace_id, outcome)
             }
             ClientContextMenuAction::ToggleGroup => {
                 let key = self.snapshot.as_deref().and_then(|snapshot| {
@@ -349,7 +314,7 @@ impl ClientShellState {
         action: ClientContextMenuAction,
         outcome: &mut ClientShellInput,
     ) {
-        use crate::api::schema::{Method, TabTarget};
+        use crate::api::types::{Method, TabTarget};
 
         self.push_endpoint_method(
             Method::TabFocus(TabTarget {
@@ -383,7 +348,7 @@ impl ClientShellState {
                     }));
                 } else {
                     self.push_endpoint_method(
-                        Method::TabCreate(crate::api::schema::TabCreateParams {
+                        Method::TabCreate(crate::api::types::TabCreateParams {
                             workspace_id: Some(workspace_id),
                             cwd: None,
                             focus: true,
@@ -427,7 +392,7 @@ impl ClientShellState {
         action: ClientContextMenuAction,
         outcome: &mut ClientShellInput,
     ) {
-        use crate::api::schema::{
+        use crate::api::types::{
             Method, PaneInputSetParams, PaneRenameParams, PaneRightClickTarget, PaneSplitParams,
             PaneSwapParams, PaneTarget, PaneZoomMode, PaneZoomParams, SplitDirection,
         };

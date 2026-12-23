@@ -222,9 +222,7 @@ impl ChildExitReason {
 }
 
 #[cfg(unix)]
-pub(crate) use unix_common::{
-    classify_child_exit, poll_fd_readable, read_fd, shared_ssh_control_path,
-};
+pub(crate) use unix_common::{classify_child_exit, poll_fd_readable, read_fd};
 
 // Tests inject their own probe because the recorded hangup is process-global.
 #[cfg_attr(test, allow(dead_code))]
@@ -267,21 +265,12 @@ pub(crate) fn prepare_paste_text_for_pty(text: String) -> String {
     prepare_paste_text_for_pty_platform(text)
 }
 
-pub(crate) fn plugin_runtime_path(path: &std::path::Path) -> std::path::PathBuf {
-    plugin_runtime_path_platform(path)
-}
-
 pub(crate) fn normalize_cwd_for_launch(path: &std::path::Path) -> std::path::PathBuf {
     normalize_cwd_for_launch_platform(path)
 }
 
 #[cfg(not(windows))]
 fn normalize_cwd_for_launch_platform(path: &std::path::Path) -> std::path::PathBuf {
-    path.to_path_buf()
-}
-
-#[cfg(not(windows))]
-fn plugin_runtime_path_platform(path: &std::path::Path) -> std::path::PathBuf {
     path.to_path_buf()
 }
 
@@ -529,20 +518,6 @@ pub(crate) fn read_limited_reader(
     }
 }
 
-#[derive(Debug, Clone)]
-pub(crate) struct RemoteSshConfigPaths {
-    pub(crate) user_config: Option<std::path::PathBuf>,
-    pub(crate) system_config: Option<std::path::PathBuf>,
-    pub(crate) multiplexing: bool,
-}
-
-pub(crate) const REMOTE_BRIDGE_IDLE_TIMEOUT_SUPPORTED: bool =
-    cfg!(any(target_os = "linux", target_os = "macos"));
-
-#[cfg(unix)]
-mod remote_bridge;
-#[cfg(all(test, unix))]
-mod remote_bridge_tests;
 #[cfg(unix)]
 mod unix_common;
 /// Other Unix platforms keep their existing input admission policy.
@@ -565,8 +540,8 @@ impl PtyInputGuard {
 pub(crate) mod unix_image_files;
 #[cfg(unix)]
 pub(crate) use unix_common::{
-    begin_cli_output, end_cli_output, forward_remote_bridge_stdio, ignore_server_hangup,
-    local_stream_peer_description, spawn_server_signal_monitor, ChildPipe, RemoteBridgeWake,
+    begin_cli_output, ignore_server_hangup, local_stream_peer_description,
+    spawn_server_signal_monitor,
 };
 
 mod client_state;
@@ -574,9 +549,6 @@ pub(crate) use client_state::{create_private_state_file, replace_file, sync_pare
 
 #[cfg(not(unix))]
 pub(crate) fn begin_cli_output() {}
-
-#[cfg(not(unix))]
-pub(crate) fn end_cli_output() {}
 
 #[cfg(target_os = "linux")]
 mod linux;
@@ -665,6 +637,7 @@ pub(crate) fn quote_powershell_arg(value: &str) -> String {
     format!("'{}'", value.replace('\'', "''"))
 }
 
+#[cfg(target_os = "windows")]
 pub(crate) fn quote_windows_command_line_arg(value: &str) -> String {
     if !value.is_empty()
         && !value
@@ -1111,15 +1084,4 @@ mod tests {
             LimitedRead::Complete(b"image".to_vec())
         );
     }
-}
-
-#[cfg(not(unix))]
-pub(crate) fn shared_ssh_control_path(
-    _namespace: &std::path::Path,
-    _target: &str,
-) -> std::io::Result<std::path::PathBuf> {
-    Err(std::io::Error::new(
-        std::io::ErrorKind::Unsupported,
-        "interactive SSH recovery requires Unix OpenSSH multiplexing",
-    ))
 }

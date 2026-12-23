@@ -3,8 +3,8 @@ pub(crate) mod bindings;
 use clap::ArgMatches;
 
 use super::projection::ParseError;
-use crate::api::schema::panes::{PaneMetadataProjection, PaneMoveProjection, PaneSwapProjection};
-use crate::api::schema::{Method, PaneDirection, PaneMoveDestination};
+use crate::api::types::panes::{PaneMetadataProjection, PaneMoveProjection, PaneSwapProjection};
+use crate::api::types::{Method, PaneDirection, PaneMoveDestination};
 
 pub(crate) fn command() -> clap::Command {
     bindings::command()
@@ -201,7 +201,7 @@ fn metadata(matches: &ArgMatches) -> Result<Method, ParseError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::api::schema::{
+    use crate::api::types::{
         OutputMatch, PaneRightClickTarget, PaneZoomMode, ReadFormat, ReadSource, SplitDirection,
     };
 
@@ -209,7 +209,7 @@ mod tests {
         values.iter().map(|value| (*value).to_owned()).collect()
     }
 
-    fn request(name: &str, values: &[&str]) -> Result<crate::api::schema::Request, ParseError> {
+    fn request(name: &str, values: &[&str]) -> Result<crate::api::types::Request, ParseError> {
         bindings::LEAVES
             .iter()
             .find(|leaf| leaf.name == name)
@@ -220,7 +220,7 @@ mod tests {
     fn parse_pane_split_args(
         values: &[&str],
         caller: Option<&str>,
-    ) -> crate::api::schema::PaneSplitParams {
+    ) -> crate::api::types::PaneSplitParams {
         let leaf = bindings::LEAVES
             .iter()
             .find(|leaf| leaf.name == "split")
@@ -231,7 +231,7 @@ mod tests {
             .try_get_matches_from(values)
             .unwrap();
         let mut params =
-            crate::api::schema::panes::PaneSplitProjection::from_matches(&matches).unwrap();
+            crate::api::types::panes::PaneSplitProjection::from_matches(&matches).unwrap();
         params.target_pane_id =
             caller_target(&matches, params.target_pane_id, caller, true, true).unwrap();
         params
@@ -642,7 +642,7 @@ mod tests {
             .try_get_matches_from(["--current", "--right-click", "pane"])
             .unwrap();
         let mut params =
-            crate::api::schema::panes::PaneInputProjection::from_matches(&matches).unwrap();
+            crate::api::types::panes::PaneInputProjection::from_matches(&matches).unwrap();
         params.pane_id = caller_target(&matches, None, Some("issue-1:p1"), false, true)
             .unwrap()
             .unwrap();
@@ -868,7 +868,7 @@ mod tests {
             assert_eq!(params.lines, lines);
             assert_eq!(params.format, format);
             assert_eq!(params.strip_ansi, strip);
-            assert_eq!(params.intent, crate::api::schema::ReadIntent::Interactive);
+            assert_eq!(params.intent, crate::api::types::ReadIntent::Interactive);
         }
     }
 

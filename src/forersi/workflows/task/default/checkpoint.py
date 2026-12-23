@@ -97,6 +97,7 @@ class TaskDefaultWorkflowCheckpoint(BaseModel):
     coordinator_name: str | None = None
     baseline_settled: bool = False
     target_profile_baseline_calibrated: bool = False
+    baseline_measured_profile_sha256: str | None = None
     reference_profile_needs_refresh: bool = False
     inherited_target_profile_sha256: str = ""
     impasse_restudy_pending: bool = False
@@ -106,10 +107,19 @@ class TaskDefaultWorkflowCheckpoint(BaseModel):
     suggested_orthogonal_tracks: int = 0
     requested_directions: list[str] = Field(default_factory=list)
     experimenter_pool_agents: list[str] = Field(default_factory=list)
+    experiment_resource_units: dict[str, str] = Field(default_factory=dict)
+    experiment_resource_units_revision: int = 0
     explorer_pool_slots: list[ExplorerSlotCheckpoint] = Field(default_factory=list)
     interrupted_runs: dict[str, InterruptedRunCheckpoint] = Field(default_factory=dict)
     pending_agent_inboxes: dict[str, list[InboxNoticeCheckpoint]] = Field(default_factory=dict)
     retired_records: dict[str, list[str]] = Field(default_factory=dict)
+    pending_closeout_candidate_id: str | None = None
+    pending_closeout_hook_due: bool = False
+    pending_stop_condition: str | None = None
+    pending_stop_evidence: str | None = None
+    pending_closeout_is_finish: bool = False
+    coordinator_decision_log: list[str] = Field(default_factory=list)
+    coordinator_open_watchpoints: list[str] = Field(default_factory=list)
 
 
 def checkpoint_file_path(session_directory: Path) -> Path:

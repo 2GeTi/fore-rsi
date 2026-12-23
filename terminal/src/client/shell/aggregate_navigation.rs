@@ -282,10 +282,10 @@ pub(super) fn navigator_rows(
 ) -> Vec<ClientNavigatorRow> {
     let query = navigator.query.trim().to_lowercase();
     let filter = |status| match navigator.filter {
-        Some(ClientNavigatorFilter::Blocked) => status == crate::api::schema::AgentStatus::Blocked,
-        Some(ClientNavigatorFilter::Working) => status == crate::api::schema::AgentStatus::Working,
-        Some(ClientNavigatorFilter::Idle) => status == crate::api::schema::AgentStatus::Idle,
-        Some(ClientNavigatorFilter::Done) => status == crate::api::schema::AgentStatus::Done,
+        Some(ClientNavigatorFilter::Blocked) => status == crate::api::types::AgentStatus::Blocked,
+        Some(ClientNavigatorFilter::Working) => status == crate::api::types::AgentStatus::Working,
+        Some(ClientNavigatorFilter::Idle) => status == crate::api::types::AgentStatus::Idle,
+        Some(ClientNavigatorFilter::Done) => status == crate::api::types::AgentStatus::Done,
         None => true,
     };
     let words = query.split_whitespace().collect::<Vec<_>>();
@@ -347,7 +347,7 @@ pub(super) fn navigator_rows(
                     for (index, pane) in tab_panes.iter().enumerate() {
                         let agent = agents.get(pane.pane_id.as_str()).copied();
                         let status = agent
-                            .map_or(crate::api::schema::AgentStatus::Unknown, |agent| {
+                            .map_or(crate::api::types::AgentStatus::Unknown, |agent| {
                                 agent.agent_status
                             });
                         let agent_kind = agent.and_then(|agent| {

@@ -5,7 +5,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import re
 import sqlite3
 import subprocess
 from contextlib import suppress
@@ -15,6 +17,7 @@ from typing import TYPE_CHECKING, Literal
 from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
+from forersi.agent_runtimes import canonical_harness_name
 from forersi.agent_runtimes.tool_mcp import register_agent_tool
 from forersi.config import AgentConfig, WorkflowConfig
 from forersi.reporting import BASELINE_ID
@@ -43,15 +46,23 @@ from forersi.workflow_runtimes.loader import (
     load_workflow_class,
     load_workflow_class_from_directory,
 )
+from forersi.workflow_runtimes.oversight_spend import write_parent_outer_session_pointer
 from forersi.workflow_runtimes.session_monitor import (
     derive_session_checkin_horizon_seconds,
     filter_non_report_primary_paths,
     resolve_monitored_session_target,
 )
+from forersi.workflow_runtimes.task import (
+    AgentAllocation,
+    AgentTeam,
+    Task,
+    write_discovered_landmarks,
+)
 from forersi.workflow_runtimes.task_pool_workflow import (
     BaseCoordinatorAgent,
     SubmissionFileInput,
     TaskSubmissionInput,
+    resolve_coordinator_task_submission,
     resume_pool_workflow,
     stop_pool_workflow,
 )
@@ -139,14 +150,10 @@ class EvidenceAndDynamicsReview(BaseModel):
     reanchored_principles_and_raw_evidence: str = ""
     corruption_self_and_inner_audit: RequiredText = Field(
         description=(
-            "Explicit self-check and inner-team anti-corruption audit: (1) self-check whether you read complete "
-            "inner candidate source modules, `shared/` primary files, and raw `artifacts/` rather than "
-            "`checkpoint.json`/`record.md`/`watchdog/*.md` or diff snippets alone, and whether your prior "
-            "`.workflow-switch` candidate actually narrowed external-floor/target gaps without inflating oversight "
-            "spend or sneaking in magic constants/counters (retire cleanly if falsified); (2) cross-audit inner "
-            "workers, inner `Watchdog`, and inner `Checker` against raw artifacts and invoke "
-            "`replace_inner_watchdog` if inner `Watchdog` rubber-stamped weak floors, premature under-trained "
-            "handoffs, hollow smoke probes, or nitpicking."
+            "Honest self-and-inner check: whether you read complete inner business modules, "
+            "`shared/` primary files, and raw `artifacts/` directly, whether any active "
+            "`.workflow-switch` candidate genuinely reduced external-floor/target gaps in budget, "
+            "and how inner workers, `Watchdog`, and `Checker` performed."
         ),
     )
     evaluation_complete_and_accurate: bool = True
@@ -191,10 +198,8 @@ class SupervisionTurnDecision(BaseModel):
     analysis_summary: str | None = Field(
         default=None,
         description=(
-            "Explicit plain-language summary preserving and stating aloud: (1) complete original user intent and "
-            "unmet acceptance targets from `shared/operator_intent.md`; (2) confirmed inner discoveries alongside "
-            "remaining unresolved workflow/inner bottlenecks; and (3) governing principles re-read and applied, "
-            "firsthand full inner/workflow source and `artifacts/` evidence beyond `git diff`, and self/inner anti-corruption findings."
+            "Concise summary of unmet user targets from `shared/operator_intent.md`, verified "
+            "inner/workflow findings versus open gaps, applied principles, and anti-corruption check."
         ),
     )
     experiment_summary: str | None = None
@@ -316,6 +321,7 @@ class SupervisorAgent(BaseAgent):
     """Workflow-layer `Supervisor` diagnosing inner runs and staging live `.workflow-switch` overlays."""
 
     role_name = "Supervisor"
+    activity_kind = "supervising"
 
     def __init__(
         self,
@@ -331,6 +337,7 @@ class SupervisorAgent(BaseAgent):
         self.active_candidate_id: str | None = None
 
         tools = [
+            register_agent_tool(self.prepare_managed_inner_session),
             register_agent_tool(self.attach_inner_session),
             register_agent_tool(self.submit_evidence_and_dynamics_review),
             register_agent_tool(self.create_workflow_candidate),
@@ -341,7 +348,7 @@ class SupervisorAgent(BaseAgent):
         super().__init__(agent_name, workgroup, agent_config, workflow=workflow, tools=tools)
         self.system_prompt = merge_prompts(
             [
-                workflow.render_role_prompt("common/system.j2"),
+                workflow.render_role_prompt("common/system.j2", {"role_name": self.role_name}),
                 workflow.render_role_prompt(
                     "supervisor/system.j2",
                     {
@@ -355,6 +362,193 @@ class SupervisorAgent(BaseAgent):
     def active_usage_node_ids(self) -> tuple[str, ...]:
         """Expose the active candidate workflow ID for `agent_states.json` and per-node usage."""
         return (self.active_candidate_id,) if self.active_candidate_id else ()
+
+    async def prepare_managed_inner_session(
+        self,
+        target_inner_session: str,
+        *,
+        candidate_id: str | None = None,
+        inner_task_file: str | None = None,
+        inner_task_submission: TaskSubmissionInput = None,
+        submission_file: SubmissionFileInput = None,
+    ) -> dict[str, object]:
+        """Pre-stage a managed inner Task-layer session (`parent_outer_session.json`, optional `revision_1.json`, `operator_intent.md`).
+
+        Writes a relocatable `parent_outer_session` pointer without duplicating static budget
+        constants into inner `TaskConstraints`, keeping the outer `TaskRevision` as the single
+        budget source of truth. When `inner_task_submission` or `submission_file` is supplied,
+        publishes that complete inner `TaskSubmission` into `revision_1.json` so the inner
+        `Coordinator` skips `PARSE_TASK` at zero LLM tokens. When a distinct inner `--task`
+        Markdown file is used (`inner_task_file` or declared in the outer charter) without
+        `inner_task_submission`, links `parent_outer_session.json` without pre-seeding
+        `revision_1.json` so `forersi run --detach --task <inner_task.md>` parses its own task
+        charter cleanly instead of being shadowed by outer meta-supervision defaults.
+        """
+        outer_rev = self.workflow.task.current_task
+        if outer_rev is None:
+            raise ToolError("No active outer `TaskRevision` exists yet.")
+        inner_dir, _ = await validate_non_recursive_inner_session(
+            self.workflow,
+            target_inner_session,
+            require_existing_record=False,
+        )
+        if inner_dir.resolve() in self.workflow.reference_session_directories():
+            raise ToolError(
+                f"`{target_inner_session}` is a read-only `--reference` session; choose a fresh managed inner session name."
+            )
+        record_file = (
+            WorkflowRunner.runtime_directory(inner_dir) / WorkflowConfig.SESSION_RECORD_NAME
+        )
+        if record_file.is_file():
+            raise ToolError(
+                f"Inner session `{inner_dir.name}` already has `runtime/workflow.json`; use `attach_inner_session` for an already-launched session or choose a new session name."
+            )
+
+        explicit_inner_file: Path | None = None
+        if inner_task_file and inner_task_file.strip():
+            raw_inner_task = Path(inner_task_file.strip()).expanduser()
+            resolved_inner_task = (
+                raw_inner_task.resolve()
+                if raw_inner_task.is_absolute()
+                else (self.workflow.session_directory / raw_inner_task).resolve()
+            )
+            if not resolved_inner_task.is_file():
+                alt_cwd = (Path.cwd() / raw_inner_task).resolve()
+                if alt_cwd.is_file():
+                    resolved_inner_task = alt_cwd
+                else:
+                    raise ToolError(
+                        f"`inner_task_file` does not exist on disk: {resolved_inner_task}"
+                    )
+            explicit_inner_file = resolved_inner_task
+
+        has_explicit_submission = inner_task_submission is not None or bool(
+            submission_file and submission_file.strip()
+        )
+        detected_inner_file = (
+            explicit_inner_file
+            if explicit_inner_file is not None
+            else (
+                None if has_explicit_submission else _detect_distinct_inner_task_file(self.workflow)
+            )
+        )
+
+        inner_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        pointer_path = write_parent_outer_session_pointer(
+            inner_dir,
+            self.workflow.session_directory,
+        )
+
+        inner_rev_path: str | None = None
+        if has_explicit_submission:
+            base_sub = resolve_coordinator_task_submission(
+                inner_task_submission,
+                submission_file,
+                session_directory=self.workflow.session_directory,
+            )
+            delegated_constraints = base_sub.constraints.model_copy(
+                update={
+                    "cost_budget": None,
+                    "token_budget": None,
+                    "time_budget": None,
+                    "harness_budgets": {},
+                }
+            )
+            prepared_sub = base_sub.model_copy(update={"constraints": delegated_constraints})
+            inner_task = Task(inner_dir, auto_start_clock=False)
+            inner_rev = inner_task.publish_task(prepared_sub)
+            inner_rev_path = str(inner_rev.revision_file_path)
+            if prepared_sub.reference_benchmarks:
+                with suppress(OSError):
+                    write_discovered_landmarks(inner_dir, prepared_sub.reference_benchmarks)
+        elif detected_inner_file is None:
+            outer_sub = outer_rev.task_submission
+            outer_roles = outer_sub.agent_team.roles
+            fallback_alloc = next(
+                (list(allocs) for allocs in outer_roles.values() if allocs),
+                [
+                    AgentAllocation(
+                        harness=canonical_harness_name(self.agent_runtime.agent_config.harness),
+                        model=self.agent_runtime.agent_config.model or "gpt-5.4",
+                        effort=self.agent_runtime.agent_config.effort or "high",
+                        quota=1,
+                    )
+                ],
+            )
+            inner_roles: dict[str, list[AgentAllocation]] = {
+                role_name: list(outer_roles[role_name])
+                for role_name in ("Explorer", "Experimenter", "Checker", "Watchdog")
+                if outer_roles.get(role_name)
+            }
+            if "Explorer" not in inner_roles:
+                inner_roles["Explorer"] = [alloc.model_copy() for alloc in fallback_alloc]
+            if "Checker" not in inner_roles:
+                inner_roles["Checker"] = [
+                    alloc.model_copy(update={"quota": 1}) for alloc in fallback_alloc[:1]
+                ]
+            if (
+                "Experimenter" not in inner_roles
+                and outer_sub.constraints.resources.experiment_resources.units
+            ):
+                unit_n = max(1, len(outer_sub.constraints.resources.experiment_resources.units))
+                inner_roles["Experimenter"] = [
+                    alloc.model_copy(update={"quota": unit_n}) for alloc in fallback_alloc[:1]
+                ]
+            if "Watchdog" not in inner_roles:
+                inner_roles["Watchdog"] = [
+                    alloc.model_copy(update={"quota": 1}) for alloc in fallback_alloc[:1]
+                ]
+            base_sub = outer_sub.model_copy(
+                update={
+                    "agent_team": AgentTeam(
+                        roles=inner_roles,
+                        team_comments=list(outer_sub.agent_team.team_comments),
+                        auto_compact_tokens=outer_sub.agent_team.auto_compact_tokens,
+                        elastic_slots=outer_sub.agent_team.elastic_slots,
+                    ),
+                }
+            )
+            delegated_constraints = base_sub.constraints.model_copy(
+                update={
+                    "cost_budget": None,
+                    "token_budget": None,
+                    "time_budget": None,
+                    "harness_budgets": {},
+                }
+            )
+            prepared_sub = base_sub.model_copy(update={"constraints": delegated_constraints})
+            inner_task = Task(inner_dir, auto_start_clock=False)
+            inner_rev = inner_task.publish_task(prepared_sub)
+            inner_rev_path = str(inner_rev.revision_file_path)
+            if prepared_sub.reference_benchmarks:
+                with suppress(OSError):
+                    write_discovered_landmarks(inner_dir, prepared_sub.reference_benchmarks)
+
+        cleaned_ref = target_inner_session.strip()
+        self.workflow.register_managed_inner_session(cleaned_ref, make_active=True)
+        effective_cid = (candidate_id or self.active_candidate_id or "").strip().lstrip("#")
+        if effective_cid:
+            self.workflow.record_candidate_inner_session(
+                effective_cid,
+                cleaned_ref,
+                register_managed=True,
+            )
+        self.workflow.sync_outer_operator_intent_to_inner(inner_dir)
+        self.workflow.save_checkpoint()
+        return {
+            "prepared_inner_session": inner_dir.name,
+            "session_directory": str(inner_dir),
+            "parent_outer_session_file": str(pointer_path),
+            "task_intake_mode": (
+                "preseeded_revision" if inner_rev_path is not None else "inner_parse_task"
+            ),
+            "inner_task_file": str(detected_inner_file)
+            if detected_inner_file is not None
+            else None,
+            "revision_file": inner_rev_path,
+            "operator_intent_file": str(inner_dir / "shared" / "operator_intent.md"),
+            "budget_owner": str(self.workflow.session_directory),
+        }
 
     async def attach_inner_session(
         self,
@@ -467,10 +661,12 @@ class SupervisorAgent(BaseAgent):
             )
         if review.upstream_host_gaps:
             self.workflow.record_upstream_host_gaps(
-                [g.model_dump(mode="json") for g in review.upstream_host_gaps]
+                [g.model_dump(mode="json") for g in review.upstream_host_gaps],
+                flush_handoff=False,
             )
+            await asyncio.to_thread(self.workflow.write_upstream_graduation_handoff)
         self.current_review = review.model_copy(update={"inspected_files": verified})
-        write_latest_rsi_review_ledger(self.workflow, self.current_review)
+        await asyncio.to_thread(write_latest_rsi_review_ledger, self.workflow, self.current_review)
         return {
             "recorded": True,
             "requires_workflow_change": review.requires_workflow_change,
@@ -497,7 +693,7 @@ class SupervisorAgent(BaseAgent):
             source_workflow.strip() if source_workflow and source_workflow.strip() else None
         )
         is_empty = self.workflow.exploration_pool.is_empty()
-        builtins = discover_builtin_workflows()
+        builtins = await asyncio.to_thread(discover_builtin_workflows)
         chosen_parent: str | None = None
 
         try:
@@ -569,7 +765,8 @@ class SupervisorAgent(BaseAgent):
         if is_empty and clean_source is not None:
             if clean_source in builtins:
                 decl = builtins[clean_source]
-                scaffold_overlay_workflow_directory(
+                await asyncio.to_thread(
+                    scaffold_overlay_workflow_directory,
                     ws_dir,
                     builtin_name=clean_source,
                     builtin_target=decl.target,
@@ -578,11 +775,15 @@ class SupervisorAgent(BaseAgent):
                 src_path = Path(clean_source).expanduser().resolve()
                 if not src_path.is_dir():
                     raise ToolError(f"`source_workflow` directory not found: {src_path}")
-                copy_workflow_tree(src_path, ws_dir)
+                await asyncio.to_thread(copy_workflow_tree, src_path, ws_dir)
         elif chosen_parent is not None:
             parent_item = self.workflow.exploration_pool.get(chosen_parent)
             if parent_item.code_workspace_path and Path(parent_item.code_workspace_path).is_dir():
-                copy_workflow_tree(Path(parent_item.code_workspace_path).resolve(), ws_dir)
+                await asyncio.to_thread(
+                    copy_workflow_tree,
+                    Path(parent_item.code_workspace_path).resolve(),
+                    ws_dir,
+                )
             else:
                 ws_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         else:
@@ -630,7 +831,8 @@ class SupervisorAgent(BaseAgent):
         if not item.code_workspace_path or not Path(item.code_workspace_path).is_dir():
             raise ToolError(f"Candidate `#{cid}` has no workflow directory on disk.")
         cand_dir = Path(item.code_workspace_path).resolve()
-        validate_candidate_workflow_directory(
+        await asyncio.to_thread(
+            validate_candidate_workflow_directory,
             cand_dir,
             label=f"Candidate `#{cid}`",
             require_hot_switch_compatible=True,
@@ -653,7 +855,8 @@ class SupervisorAgent(BaseAgent):
         self.workflow.record_candidate_inner_session(cid, inner_ref, register_managed=True)
         self.workflow.checkpoint.observing_candidate_id = cid
 
-        raw_elapsed = collect_session_telemetry_metrics(inner_dir).get("elapsed_seconds")
+        telemetry = await asyncio.to_thread(collect_session_telemetry_metrics, inner_dir)
+        raw_elapsed = telemetry.get("elapsed_seconds")
         elapsed_at_switch = float(raw_elapsed) if isinstance(raw_elapsed, (int, float)) else 0.0
         resolved_horizon = (
             max(1, int(verification_horizon_sec))
@@ -772,7 +975,8 @@ class SupervisorAgent(BaseAgent):
             cand_item = self.workflow.exploration_pool.get(cid)
             if cand_item.code_workspace_path and Path(cand_item.code_workspace_path).is_dir():
                 cand_dir = Path(cand_item.code_workspace_path).resolve()
-                validate_candidate_workflow_directory(
+                await asyncio.to_thread(
+                    validate_candidate_workflow_directory,
                     cand_dir,
                     label=f"Candidate `#{cid}`",
                     require_hot_switch_compatible=(decision.deployment_mode == "hot_switch"),
@@ -795,7 +999,7 @@ class SupervisorAgent(BaseAgent):
                                 "verify post-switch inner execution before `promote_candidate`."
                             )
                     if (
-                        decision.deployment_mode == "hot_switch"
+                        decision.deployment_mode not in ("resume_reload", "clean_relaunch")
                         and (runtime_dir / WorkflowConfig.SESSION_RECORD_NAME).is_file()
                     ):
                         active_wf_path = runtime_dir / "active_workflow.json"
@@ -815,8 +1019,10 @@ class SupervisorAgent(BaseAgent):
                         if adopted_dir != str(cand_dir):
                             raise ToolError(
                                 f"Candidate `#{cid}` has not been adopted as active in `{active_wf_path}` "
-                                "yet; deploy via `switch_inner_workflow` and `action='observe'` so "
-                                "post-switch inner nodes execute before `promote_candidate`."
+                                "yet (or was rolled back on fault); deploy via `switch_inner_workflow` "
+                                "and `action='observe'` so post-switch inner nodes execute cleanly before "
+                                "`promote_candidate` (or set `deployment_mode='resume_reload'` / "
+                                "`'clean_relaunch'` only when relaunching offline)."
                             )
             decision = decision.model_copy(update={"candidate_id": cid})
 
@@ -828,6 +1034,9 @@ class CheckerAgent(BaseAgent):
     """Fresh-context 2-pass blind `Checker` verifying evolved workflow packages and inner evidence."""
 
     role_name = "Checker"
+    mounts_session_skills = False
+    allows_team_messaging = False
+    activity_kind = "reviewing"
     pass1_tools = ExpectedToolCalls(
         step="rsi_checker_pass1",
         tools=frozenset({"submit_workflow_code_and_craft_audit"}),
@@ -857,7 +1066,7 @@ class CheckerAgent(BaseAgent):
         super().__init__(agent_name, workgroup, agent_config, workflow=workflow, tools=tools)
         self.system_prompt = merge_prompts(
             [
-                workflow.render_role_prompt("common/system.j2"),
+                workflow.render_role_prompt("common/system.j2", {"role_name": self.role_name}),
                 workflow.render_role_prompt(
                     "checker/system.j2",
                     {"role_name": self.role_name},
@@ -897,7 +1106,8 @@ class CheckerAgent(BaseAgent):
             and self.audit_candidate_dir.is_dir()
             and not audit.code_and_prompt_defects
         ):
-            validate_candidate_workflow_directory(
+            await asyncio.to_thread(
+                validate_candidate_workflow_directory,
                 self.audit_candidate_dir,
                 label="Audited workflow candidate",
             )
@@ -960,6 +1170,50 @@ class CheckerAgent(BaseAgent):
 # ------------------------------------------------------------------
 # Principle resolution, review ledger, anti-recursion guard, and overlay skeleton
 # ------------------------------------------------------------------
+
+
+_INNER_TASK_FLAG_RE = re.compile(
+    r"--task(?:\s+|=)[\"'`]?([^\s\"'`,;\\)]+)",
+)
+
+
+def _detect_distinct_inner_task_file(workflow: RsiDefaultWorkflow) -> Path | None:
+    """Return a distinct `--task <path>` declared inside the outer RSI charter, if any."""
+    outer_task = workflow.config.task.resolve() if workflow.config.task is not None else None
+    texts: list[str] = []
+    if outer_task is not None and outer_task.is_file():
+        with suppress(OSError):
+            texts.append(outer_task.read_text(encoding="utf-8", errors="replace"))
+    intent_file = workflow.session_directory / "shared" / "operator_intent.md"
+    if intent_file.is_file():
+        with suppress(OSError):
+            texts.append(intent_file.read_text(encoding="utf-8", errors="replace"))
+    outer_rev = workflow.task.current_task
+    if outer_rev is not None:
+        texts.append(outer_rev.task_submission.goal)
+        texts.extend(outer_rev.task_submission.task_comments)
+
+    for text in texts:
+        for match in _INNER_TASK_FLAG_RE.finditer(text):
+            token = match.group(1).strip().strip("\"'`")
+            if not token or token.startswith("$"):
+                continue
+            raw_cand = Path(token).expanduser()
+            if raw_cand.is_absolute():
+                search_candidates: list[Path] = [raw_cand.resolve()]
+            else:
+                search_candidates = [
+                    (workflow.session_directory / raw_cand).resolve(),
+                    (Path.cwd() / raw_cand).resolve(),
+                ]
+                if outer_task is not None:
+                    search_candidates.extend(
+                        (ancestor / raw_cand).resolve() for ancestor in outer_task.parents
+                    )
+            for resolved_cand in search_candidates:
+                if resolved_cand.is_file() and resolved_cand != outer_task:
+                    return resolved_cand
+    return None
 
 
 def read_inner_full_evaluation_summary(inner_dir: Path | None) -> tuple[float | None, str]:
@@ -1118,7 +1372,7 @@ async def validate_non_recursive_inner_session(
     is_recursive_rsi = inferred_name == workflow.workflow_name or raw_spec == workflow.workflow_name
     if not is_recursive_rsi and raw_spec:
         with suppress(Exception):
-            loaded_cls = load_workflow_class(raw_spec)
+            loaded_cls = await asyncio.to_thread(load_workflow_class, raw_spec)
             is_recursive_rsi = loaded_cls.workflow_name == workflow.workflow_name
 
     if is_recursive_rsi:

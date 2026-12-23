@@ -21,6 +21,7 @@ NEW_SESSION_ONLY_OPTIONS = frozenset(
 RESUME_OVERRIDE_OPTIONS = frozenset(
     {
         "--workflow",
+        "--skill",
         "--cache-dir",
         "--model",
         "--effort",
@@ -67,6 +68,11 @@ def validate_config(config: Config, arguments: Sequence[str]) -> None:
     # Stage 1: check subcommand vs flag compatibility and session name syntax.
     if "--static-only" in supplied_options and config.session_action != "check":
         print("forersi: --static-only is only valid with 'forersi check'.", file=sys.stderr)
+        raise SystemExit(2)
+    if (
+        "--allow-risk" in supplied_options or config.allow_risk
+    ) and config.session_action != "check":
+        print("forersi: --allow-risk is only valid with 'forersi check'.", file=sys.stderr)
         raise SystemExit(2)
     if (
         "--timeout" in supplied_options or config.timeout is not None
@@ -286,6 +292,20 @@ def validate_config(config: Config, arguments: Sequence[str]) -> None:
             )
             validate_workflow_spec(config.workflow.workflow_name)
         except ValueError as error:
+            print(f"forersi: {error}", file=sys.stderr)
+            raise SystemExit(2) from None
+
+    if config.workflow.skills:
+        # Lazy import to keep `--help`/`--version` CLI startup lightweight when `--skill` is omitted.
+        from forersi.workflow_runtimes.skills import resolve_skill_specs
+
+        try:
+            resolved_skills = resolve_skill_specs(
+                config.workflow.skills,
+                working_directory=Path.cwd(),
+            )
+            config.workflow.skills = tuple(str(skill.source_directory) for skill in resolved_skills)
+        except (OSError, ValueError) as error:
             print(f"forersi: {error}", file=sys.stderr)
             raise SystemExit(2) from None
 

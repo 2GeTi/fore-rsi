@@ -29,12 +29,10 @@ type ComparisonKey = tuple[str, str, str, str]
 type AnchorVerdict = Literal["BEAT", "MATCHED", "BEHIND", "GAP"]
 
 FRONTIER_BRIEF_FILENAME = "frontier_brief.md"
-MATURE_ARCHIVE_FILENAME = "mature_archive.md"
 
 __all__ = [
     "BASELINE_ID",
     "FRONTIER_BRIEF_FILENAME",
-    "MATURE_ARCHIVE_FILENAME",
     "AnchorDelta",
     "AnchorGapSummary",
     "AnchorVerdict",
@@ -184,11 +182,6 @@ class AnchorGapSummary:
     vs_floor: AnchorDelta | None = None
     vs_target: AnchorDelta | None = None
     all_deltas: tuple[AnchorDelta, ...] = ()
-
-    @property
-    def has_landmarks(self) -> bool:
-        """Return True when at least one external landmark matches `key`."""
-        return bool(self.matched_landmarks)
 
 
 WILDCARD_LANDMARK_CONDITIONS: frozenset[str] = frozenset({"", "default", "*"})

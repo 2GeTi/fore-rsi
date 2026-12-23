@@ -6,7 +6,7 @@ use super::super::super::api_helpers::{
 };
 use super::super::responses::{encode_error, encode_success};
 use super::pane_not_found;
-use crate::api::schema::{
+use crate::api::types::{
     PaneClearAgentAuthorityParams, PaneReleaseAgentParams, PaneReportAgentParams,
     PaneReportAgentSessionParams, PaneReportMetadataParams, ResponseResult,
 };

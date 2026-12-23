@@ -17,7 +17,7 @@ ForeRSI 是一个多 Agent 协作命令行与内置终端工作区。它直接�
 
 ## 快速开始
 
-按下面三步安装 ForeRSI、启动首个任务，并在运行过程中查看进展或启停会话。
+按下面四步安装 ForeRSI、试跑内置示例、运行自有任务与技能，并在运行过程中查看进展或启停会话。
 
 ### 安装
 
@@ -113,25 +113,42 @@ export NO_PROXY=localhost,127.0.0.1,::1
 forersi --session house-prices --task house-prices-cpu_zh
 ```
 
-ForeRSI 默认选用 `rsi-default` 工作流与 `pi` 后端，自动启动内层解题会话并由外层监督团队在遇到共性瓶颈时在线演进工作流逻辑。如果只需要单层直接运行任务，可在启动时传入 `--workflow task-default`（大模型推理优化任务可传 `--workflow task-inference`）。若本机尚未安装对应 CLI，启动时会自动下载并在终端内引导登录，随后打开各成员窗格与 `Work progress` 进展界面；点击左下角语言按钮可切换中英文。
-
-想改用 Claude Code、Codex 或 Antigravity 时，在命令行传入 `--harness` 与 `--model` 即可：
+若本机尚未安装对应 CLI，启动时会自动下载并在终端内引导登录，随后打开各成员窗格与 `Work progress` 进展界面（点击左下角语言按钮可切换中英文）。传入 `--harness` 与 `--model` 可改用 Claude Code、Codex 或 Antigravity 替代默认的 `pi` 后端：
 
 ```bash
 forersi --session house-prices --task house-prices-cpu_zh --harness codex --model gpt-5.4
 ```
 
-要在自己的项目里直接对话布置任务，进入项目目录后省略 `--task`：
+要在自己的仓库里先通过对话布置任务，进入项目目录后省略 `--task`，直接在 Coordinator 窗格输入优化目标与评测命令：
 
 ```bash
 forersi --session my-task --harness claude
 ```
 
-省略任务文件会直接打开 Coordinator 对话窗格，由你输入优化目标、约束条件与评测命令。若有 GPU 环境，可继续尝试 [SGLang 吞吐优化任务](tasks/inference/sglang-throughput_zh.md)或浏览[示例任务](tasks/README_zh.md)。编写任务文件、按角色混搭模型与运行期调控团队的方法见[用户指南](docs/guide_zh.md)。
+### 运行自己的任务与私有技能
+
+拿着自有评测脚本、集群和私有诊断 Skill 跑无人值守任务时，可直接按下面的命令后台启动：
+
+```bash
+forersi --session my-serving \
+  --workflow task-inference \
+  --task my-task.md \
+  --skill ./my-skills \
+  --harness codex \
+  --elastic-slots \
+  --detach
+```
+
+启动自有任务时重点确认以下四项：
+
+- 选对 `--workflow`：代码工程、算法竞赛与表格建模单层直跑传 `--workflow task-default`；大模型推理优化单层直跑传 `--workflow task-inference`（自动挂载内置五项推理加速技能）；省略 `--workflow` 则运行双层 `rsi-default`，由外层监督团队在遇到共性流程瓶颈时在线改进工作流提示词与钩子。
+- 写好 `my-task.md`：写清目标指标与不可退让的公平边界、结果写入 `$ARTIFACTS_DIR` 的评测命令、本地显卡配额或通过免密 `ssh` 与 `rsync` 驱动远端常驻容器的方式，以及角色并发和时长或费用预算（见[编写任务说明](docs/guide_zh.md#编写任务说明)与[示例任务](tasks/README_zh.md)）。
+- 用 `--skill` 挂载技能：只在 `my-task.md` 正文里提技能名字不会加载技能。在命令行传入 `--skill` 指定目录路径，或指定放在 Git 忽略目录 `local/skills/` 及用户技能目录里的技能名，ForeRSI 会把技能快照进会话 `runtime/skills/`。挂载后即可在任务书中按角色或 `Explorer` 分组分配不同技能子集（见[挂载自定义与私有技能](docs/guide_zh.md#挂载自定义与私有技能)）。
+- 单队列多方向开 `--elastic-slots`：多条 `Explorer` 探索分支共用单台实验机或单个远端容器排队评测时，加上 `--elastic-slots` 允许角色在前序分支等待评测期间扩展至最高 2 倍槽位继续写新方案，防止实验排队堵住探索。
 
 ### 查看进展与控制会话
 
-在运行中的工作区内，点击左下角后台运行按钮，或先按 `Ctrl+B` 松开再按 `q`，即可退回当前 Shell 并让团队继续在后台执行。需要停止运行中的会话并保存断点时，连按两次 `Ctrl+C`；浏览已暂停或已结束的会话时，按一次 `Ctrl+C` 即可退出。
+在运行中的工作区内，点击左下角后台运行按钮，或先按 `Ctrl+B` 松开再按 `q`，即可退回当前 Shell 并保持团队在后台继续运行。停止运行中的会话并保存断点需连按两次 `Ctrl+C`；浏览已暂停或已结束的会话时，按一次 `Ctrl+C` 即可退出。
 
 在 Shell 中查看本地所有会话与状态：
 
@@ -146,7 +163,7 @@ SESSION       WORKFLOW     WORKFLOW_STATE  TERMINAL_SERVER
 house-prices  rsi-default  running         running
 ```
 
-随时重新打开运行中或已暂停的会话界面：
+随时重新连回后台运行中或已保存的会话面板（注意没有 `forersi attach` 子命令；`forersi --session` 在会话运行中时直接接入实时 TUI，已暂停或结束时打开 `Work progress` 视图）：
 
 ```bash
 forersi --session house-prices
@@ -160,11 +177,13 @@ forersi --session house-prices
 forersi stop --session house-prices
 ```
 
-从保存的断点恢复继续运行：
+从保存的断点恢复继续运行（加上 `--detach` 可直接在后台续跑）：
 
 ```bash
 forersi resume --session house-prices
 ```
+
+当会话因触达时长、美元（默认 `$80`）或 Token 预算上限暂停时，执行 `forersi --session house-prices` 打开面板点击顶部提示栏的 `[+2h 并恢复]` 或 `[+$80 并恢复]`（或按 `b` 修改预算上限），也可以先 `forersi resume` 再在聊天窗通知 Coordinator 上调预算。想开启新一轮会话并只读继承上一轮的最优代码与知识库时，传入 `--reference house-prices`。
 
 删除会话目录与对话日志，同时保留跨会话共享缓存：
 
@@ -172,13 +191,11 @@ forersi resume --session house-prices
 forersi delete --session house-prices
 ```
 
-正式启动长任务前，可先用 `forersi check` 预检工作流状态图、工具签名与完整渲染提示词。默认会一并校验 `rsi-default` 与其联动的底层任务工作流及伴随角色，并在交互式界面后台运行单轮只读走查。如果只想在半秒内做零 Token 静态校验、按秒设置超时上限或加上美元预算上限直接输出纯文本报告，或单独检查单层任务工作流，可按下面几种常用组合执行：
+正式启动长任务前，可用 `forersi check` 做半秒级零 Token 静态校验或打开交互式只读走查，核对工作流状态图、工具签名与完整渲染提示词（无头 `--timeout` 与 `--budget` 参数见 [CLI 参考](docs/cli_zh.md)）：
 
 ```bash
-forersi check --task house-prices-cpu_zh
-forersi check --static-only
-forersi check --task house-prices-cpu_zh --detach --timeout 600 --budget 0.50
-forersi check --workflow task-default --static-only
+forersi check --task house-prices-cpu_zh --static-only
+forersi check --workflow task-default --task house-prices-cpu_zh
 ```
 
 ## 工作原理
@@ -234,10 +251,11 @@ ForeRSI 把自主改进拆成三个衔接的层次，并从效果（目标指标
 
 | 文档 | 内容说明 |
 | --- | --- |
-| [用户指南](docs/guide_zh.md) | 选择工作流、编写任务文件、配置四大后端凭据、运行中调控团队及查看报告 |
+| [用户指南](docs/guide_zh.md) | 选型工作流、编写任务书、挂载私有技能、配置四大后端凭据、管理后台与弹性并发会话及阅读报告 |
 | [CLI 参考](docs/cli_zh.md) | 命令语法、`list` 状态表、启动与日志参数、退出码与目录结构 |
 | [自定义工作流](docs/workflows_zh.md) | 内置工作流包导航，以及使用 Python 编写、预检、运行与打包自定义工作流的完整教程 |
 | [示例任务](tasks/README_zh.md) | 可直接通过 `--task` 运行的 CPU 房价预测、SGLang 推理优化与工作流演进示例 |
+| [可选技能目录](skills/README_zh.md) | 公共 `skills/` 与私有 `local/skills/` 目录结构及 `--skill` 按需挂载说明 |
 | [贡献指南](CONTRIBUTING_zh.md) | 源码编译环境、本地检查脚本、发行包构建与 Pull Request 流程 |
 
 ## 社区与参与贡献

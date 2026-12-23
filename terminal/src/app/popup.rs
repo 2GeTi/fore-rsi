@@ -64,38 +64,6 @@ impl App {
         )
     }
 
-    pub(crate) fn spawn_popup_argv_command(
-        &mut self,
-        argv: &[String],
-        cwd: Option<PathBuf>,
-        extra_env: Vec<(String, String)>,
-        geometry: PopupGeometry,
-    ) -> std::io::Result<()> {
-        self.spawn_popup_command(
-            cwd,
-            extra_env,
-            geometry,
-            |pane_id, rows, cols, cwd, launch_env, app| {
-                TerminalRuntime::spawn_argv_command(
-                    pane_id,
-                    rows,
-                    cols,
-                    cwd,
-                    argv,
-                    launch_env,
-                    crate::pane::AgentDetection::Disabled,
-                    app.state.pane_scrollback_limit_bytes,
-                    app.state.host_terminal_theme,
-                    app.pane_host_terminal_appearance(),
-                    app.event_tx.clone(),
-                    app.render_notify.clone(),
-                    app.render_dirty.clone(),
-                )
-                .map(|runtime| (runtime, Some(argv.to_vec())))
-            },
-        )
-    }
-
     fn spawn_popup_command<F>(
         &mut self,
         cwd: Option<PathBuf>,
@@ -272,20 +240,17 @@ mod tests {
     #[test]
     fn popup_close_api_closes_only_active_popup() {
         let mut app = app_with_popup();
-        let close = || crate::api::schema::Request {
+        let close = || crate::api::types::Request {
             id: "close-popup".into(),
-            method: crate::api::schema::Method::PopupClose(
-                crate::api::schema::EmptyParams::default(),
-            ),
+            method: crate::api::types::Method::PopupClose(crate::api::types::EmptyParams::default()),
         };
 
         let response = app.handle_api_request(close());
-        let response: crate::api::schema::SuccessResponse =
-            serde_json::from_str(&response).unwrap();
-        assert_eq!(response.result, crate::api::schema::ResponseResult::Ok {});
+        let response: crate::api::types::SuccessResponse = serde_json::from_str(&response).unwrap();
+        assert_eq!(response.result, crate::api::types::ResponseResult::Ok {});
 
         let response = app.handle_api_request(close());
-        let response: crate::api::schema::ErrorResponse = serde_json::from_str(&response).unwrap();
+        let response: crate::api::types::ErrorResponse = serde_json::from_str(&response).unwrap();
         assert_eq!(response.error.code, "popup_not_open");
     }
 }

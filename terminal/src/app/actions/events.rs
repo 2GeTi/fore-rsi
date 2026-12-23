@@ -31,7 +31,7 @@ pub struct PaneStateUpdate {
     pub presentation: crate::terminal::EffectivePresentation,
     pub agent_name_changed: bool,
     pub agent_released: bool,
-    pub agent_release_status: Option<crate::api::schema::AgentStatus>,
+    pub agent_release_status: Option<crate::api::types::AgentStatus>,
     pub suppress_completion: bool,
 }
 
@@ -168,29 +168,6 @@ impl AppState {
                 self.handle_pane_died(pane_id);
                 Vec::new()
             }
-            AppEvent::WorktreeRuntimeRestoreFailed { .. } => Vec::new(),
-            AppEvent::UpdateReady {
-                version,
-                install_command,
-            } => {
-                self.update_available = Some(version.clone());
-                self.update_install_command = install_command.clone();
-                self.latest_release_notes_available = true;
-                self.update_dismissed = true;
-                if matches!(
-                    self.toast_config.delivery,
-                    crate::config::ToastDelivery::Herdr
-                ) {
-                    self.toast = Some(ToastNotification {
-                        kind: ToastKind::UpdateInstalled,
-                        title: format!("v{version} available"),
-                        context: crate::update::update_install_instruction(&install_command),
-                        position: None,
-                        target: None,
-                    });
-                }
-                Vec::new()
-            }
             AppEvent::AgentDetectionManifestsUpdated {
                 updated, status, ..
             } => {
@@ -214,7 +191,7 @@ impl AppState {
                         .collect::<Vec<_>>()
                         .join(", ");
                     self.toast = Some(ToastNotification {
-                        kind: ToastKind::UpdateInstalled,
+                        kind: ToastKind::Info,
                         title: "Agent detection rules updated".to_string(),
                         context: agent_list,
                         position: None,
@@ -439,11 +416,7 @@ impl AppState {
                 }
                 Vec::new()
             }
-            AppEvent::WorktreeAddFinished(_) => Vec::new(),
-            AppEvent::WorktreeRemoveFinished(_) => Vec::new(),
-            AppEvent::WorktreeReadFinished(_) => Vec::new(),
             AppEvent::TabBarCommandFinished { .. } => Vec::new(),
-            AppEvent::PluginCommandFinished { .. } => Vec::new(),
         }
     }
 
@@ -663,7 +636,7 @@ impl AppState {
 
     pub(super) fn handle_pane_died(&mut self, pane_id: PaneId) {
         self.pending_agent_notifications.remove(&pane_id);
-        self.remove_plugin_pane_records([pane_id]);
+        self.clear_previous_focus_for_panes([pane_id]);
         let ws_idx = self
             .workspaces
             .iter()
@@ -1067,7 +1040,7 @@ fn toast_event_text(kind: ToastKind) -> &'static str {
     match kind {
         ToastKind::NeedsAttention => "needs attention",
         ToastKind::Finished => "finished",
-        ToastKind::UpdateInstalled => "updated",
+        ToastKind::Info => "updated",
     }
 }
 
@@ -1080,6 +1053,6 @@ fn sound_for_toast_kind(
         ToastKind::Finished if !suppress_active_tab_notifications => {
             Some(crate::sound::Sound::Done)
         }
-        ToastKind::Finished | ToastKind::UpdateInstalled => None,
+        ToastKind::Finished | ToastKind::Info => None,
     }
 }

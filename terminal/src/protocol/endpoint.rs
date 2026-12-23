@@ -126,7 +126,7 @@ pub fn agent_completions_message(
 pub fn agent_view_projection_message(
     boot_id: &str,
     revision: u64,
-    view: Option<&crate::api::schema::AgentViewSetParams>,
+    view: Option<&crate::api::types::AgentViewSetParams>,
 ) -> serde_json::Result<ServerMessage> {
     let projection = EndpointAgentViewProjection {
         boot_id: boot_id.to_owned(),
@@ -229,14 +229,8 @@ mod tests {
             boot_id: "boot".into(),
             revision: 1,
             config_diagnostic: None,
-            product_announcement: None,
-            update_available: None,
-            update_install_command: "herdr update".into(),
             server_keybindings_toml: None,
-            latest_release_notes_available: false,
             integration_updates_available: false,
-            worktree_directory: String::new(),
-            release_notes: None,
             focused_workspace_id: None,
             focused_tab_id: None,
             focused_pane_id: None,
@@ -292,7 +286,7 @@ mod tests {
         assert_eq!(snapshot.boot_id, "boot-v1");
         assert_eq!(
             snapshot.workspaces[0].agent_status,
-            crate::api::schema::AgentStatus::Unknown
+            crate::api::types::AgentStatus::Unknown
         );
     }
 
@@ -310,7 +304,7 @@ mod tests {
 
     #[test]
     fn agent_view_projection_is_an_optional_revision_bound_control() {
-        let view = crate::api::schema::AgentViewSetParams {
+        let view = crate::api::types::AgentViewSetParams {
             source: "example.views".into(),
             label: Some("focus".into()),
             filter: None,

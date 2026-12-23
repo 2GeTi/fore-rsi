@@ -62,7 +62,7 @@ def render_cost_view(details: ProgressDetails, summary: SessionUsageSummary) -> 
         summary.is_empty
         and not budgets.has_any
         and resources.configured_count == 0
-        and resources.host.disk_total_gib <= 0.0
+        and not resources.host.has_telemetry
     ):
         return Text(app.tr("No token or experiment usage recorded yet"), style="dim")
 
@@ -155,27 +155,40 @@ def render_cost_view(details: ProgressDetails, summary: SessionUsageSummary) -> 
         kpi_pills.append(slot_pill)
 
     host = resources.host
-    if host.disk_total_gib > 0.0:
+    if host.has_telemetry:
         host_pill = Text(no_wrap=True)
-        host_pill.append(f"{app.tr('Local host')}  ", style="dim")
-        disk_style = (
-            f"bold {COLOR_ROSE}"
-            if host.disk_free_gib < 6.0
-            else (COLOR_AMBER if host.disk_free_gib < 12.0 else "")
+        host_pill_label = (
+            app.tr("Remote host ({host})").format(host=host.remote_ssh_target)
+            if host.remote_ssh_target
+            else app.tr("Local host")
         )
+        host_pill.append(f"{host_pill_label}  ", style="dim")
         ram_bit = (
             f" · {host.ram_total_gib:.0f} GiB"
             if host.ram_total_gib is not None and host.ram_total_gib >= 1.0
             else ""
         )
-        host_pill.append(
-            app.tr("{cores} cores{ram} · {free:.1f} GiB free").format(
-                cores=host.cpu_cores,
-                ram=ram_bit,
-                free=host.disk_free_gib,
-            ),
-            style=disk_style,
-        )
+        if host.disk_total_gib > 0.0:
+            disk_style = (
+                f"bold {COLOR_ROSE}"
+                if host.disk_free_gib < 6.0
+                else (COLOR_AMBER if host.disk_free_gib < 12.0 else "")
+            )
+            host_pill.append(
+                app.tr("{cores} cores{ram} · {free:.1f} GiB free").format(
+                    cores=host.cpu_cores,
+                    ram=ram_bit,
+                    free=host.disk_free_gib,
+                ),
+                style=disk_style,
+            )
+        else:
+            host_pill.append(
+                app.tr("{cores} cores{ram}").format(
+                    cores=host.cpu_cores,
+                    ram=ram_bit,
+                ),
+            )
         kpi_pills.append(host_pill)
 
     if kpi_pills:
@@ -187,8 +200,8 @@ def render_cost_view(details: ProgressDetails, summary: SessionUsageSummary) -> 
         max_kpi_width = min(TABLE_MAX_WIDTH, details.available_content_width())
         parts.extend(layout_kpi_pills(kpi_pills, max_width=max_kpi_width))
 
-    # Section 1a: Live experiment compute slots and local workstation resources.
-    if resources.configured_count > 0 or host.disk_total_gib > 0.0:
+    # Section 1a: Live experiment compute slots and local or remote host resources.
+    if resources.configured_count > 0 or host.has_telemetry:
         if parts:
             parts.append(Text(""))
         res_sub = (
@@ -196,8 +209,13 @@ def render_cost_view(details: ProgressDetails, summary: SessionUsageSummary) -> 
             if resources.is_delegated_inner
             else (str(resources.configured_count) if resources.configured_count > 0 else "")
         )
+        res_title = (
+            app.tr("Compute & remote resources")
+            if host.remote_ssh_target
+            else app.tr("Compute & local resources")
+        )
         res_heading, res_expanded = details.collapsible_section_heading(
-            app.tr("Compute & local resources"),
+            res_title,
             section_key="cost:resources",
             subtitle=res_sub,
         )
@@ -355,33 +373,42 @@ def render_compute_and_host_section(
     details: ProgressDetails,
     resources: ResourceTelemetrySnapshot,
 ) -> list[RenderableType]:
-    """Render local workstation CPU/RAM/SSD headroom and per-slot experiment lease table."""
+    """Render local or remote host CPU/RAM/SSD headroom and per-slot experiment lease table."""
     app = details.app
     blocks: list[RenderableType] = []
     host = resources.host
-    if host.disk_total_gib > 0.0:
+    if host.has_telemetry:
         host_line = Text()
-        host_line.append(f"{app.tr('Local machine')}  ", style="dim")
-        host_bits = [host.os_arch, app.tr("{cores} CPU cores").format(cores=host.cpu_cores)]
+        host_label = (
+            app.tr("Remote host ({host})").format(host=host.remote_ssh_target)
+            if host.remote_ssh_target
+            else app.tr("Local machine")
+        )
+        host_line.append(f"{host_label}  ", style="dim")
+        host_bits = [part for part in (host.os_arch,) if part]
+        if host.cpu_cores > 0:
+            host_bits.append(app.tr("{cores} CPU cores").format(cores=host.cpu_cores))
         if host.ram_total_gib is not None and host.ram_total_gib >= 1.0:
             host_bits.append(app.tr("{ram:.0f} GiB RAM").format(ram=host.ram_total_gib))
         if host.load_1m is not None:
             host_bits.append(app.tr("load {load:.1f}").format(load=host.load_1m))
         host_line.append(" · ".join(host_bits))
-        host_line.append(" · ", style="dim")
-        disk_style = (
-            f"bold {COLOR_ROSE}"
-            if host.disk_free_gib < 6.0
-            else (COLOR_AMBER if host.disk_free_gib < 12.0 else COLOR_GREEN)
-        )
-        host_line.append(
-            app.tr("Disk {free:.1f} / {total:.1f} GiB free ({used:.0f}% used)").format(
-                free=host.disk_free_gib,
-                total=host.disk_total_gib,
-                used=host.disk_used_pct,
-            ),
-            style=disk_style,
-        )
+        if host.disk_total_gib > 0.0:
+            if host_bits:
+                host_line.append(" · ", style="dim")
+            disk_style = (
+                f"bold {COLOR_ROSE}"
+                if host.disk_free_gib < 6.0
+                else (COLOR_AMBER if host.disk_free_gib < 12.0 else COLOR_GREEN)
+            )
+            host_line.append(
+                app.tr("Disk {free:.1f} / {total:.1f} GiB free ({used:.0f}% used)").format(
+                    free=host.disk_free_gib,
+                    total=host.disk_total_gib,
+                    used=host.disk_used_pct,
+                ),
+                style=disk_style,
+            )
         blocks.append(MaxWidthBlock(host_line, max_width=TABLE_MAX_WIDTH, indent="  "))
 
     if resources.deployment_summary:

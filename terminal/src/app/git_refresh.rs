@@ -645,7 +645,7 @@ mod tests {
         assert_eq!(events.len(), 1);
         assert_eq!(
             events[0].1.event,
-            crate::api::schema::EventKind::WorkspaceUpdated
+            crate::api::types::EventKind::WorkspaceUpdated
         );
         assert!(app.state.workspaces[0].worktree_space.is_none());
         app.state.assert_invariants_for_test();

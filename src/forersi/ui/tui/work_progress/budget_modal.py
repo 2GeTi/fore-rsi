@@ -49,7 +49,7 @@ from forersi.workflow_runtimes.quota_recovery import (
     stop_detached_recovery_helpers,
 )
 from forersi.workflow_runtimes.run_state import WorkflowState
-from forersi.workflow_runtimes.session_location import is_remote_ssh_mirror_directory
+from forersi.workflow_runtimes.session_location import resolve_remote_ssh_mirror
 from forersi.workflow_runtimes.task import HarnessBudget, Task, TaskRevision, TaskSubmission
 from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 
@@ -517,14 +517,9 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
     def read_remote_ssh_target(self) -> str | None:
         """Return the `--ssh` host label when viewing a remote SSH mirror session, else `None`."""
         for directory in (self.session_directory, self.root_session_directory):
-            record = read_json_dict(
-                WorkflowRunner.runtime_directory(directory) / WorkflowConfig.SESSION_RECORD_NAME
-            )
-            target = str(record.get("remote_ssh_target") or "").strip()
-            if target:
+            target, _ = resolve_remote_ssh_mirror(directory)
+            if target is not None:
                 return target
-            if is_remote_ssh_mirror_directory(directory, record):
-                return "SSH"
         return None
 
     def alternate_session_target(self) -> Path | None:

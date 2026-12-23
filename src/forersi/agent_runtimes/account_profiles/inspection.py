@@ -28,6 +28,8 @@ __all__ = [
     "PI_AMBIENT_KEY_ENV_VARS",
     "SIGNED_OUT_PROFILE_ID",
     "LocalHarnessAccountSnapshot",
+    "adapt_pi_google_model_provider",
+    "configured_pi_providers",
     "default_harness_config_dir",
     "find_claude_cli",
     "find_pi_cli",
@@ -67,6 +69,18 @@ PI_PROVIDER_PREFIXES = (
     "MOONSHOT",
 )
 PI_AMBIENT_KEY_ENV_VARS: tuple[str, ...] = tuple(f"{name}_API_KEY" for name in PI_PROVIDER_PREFIXES)
+PI_ENV_KEY_TO_PROVIDER: dict[str, str] = {
+    "OPENAI_API_KEY": "openai",
+    "ANTHROPIC_API_KEY": "anthropic",
+    "GEMINI_API_KEY": "google",
+    "GOOGLE_API_KEY": "google",
+    "OPENROUTER_API_KEY": "openrouter",
+    "XAI_API_KEY": "xai",
+    "MISTRAL_API_KEY": "mistral",
+    "GROQ_API_KEY": "groq",
+    "DEEPSEEK_API_KEY": "deepseek",
+    "MOONSHOT_API_KEY": "moonshot",
+}
 VOLATILE_PI_OAUTH_KEYS: frozenset[str] = frozenset(
     {
         "access",
@@ -579,6 +593,114 @@ def inspect_pi_auth_credentials(
         digest,
         "",
     )
+
+
+def configured_pi_providers(
+    config_dir: Path,
+    *,
+    environment: Mapping[str, str] | None = None,
+    include_ambient: bool = False,
+) -> frozenset[str]:
+    """Return lowercase Pi provider IDs with configured credentials in `config_dir` / `environment`."""
+    found: set[str] = set()
+    parsed = read_json_dict(config_dir / "auth.json")
+    for raw_provider, raw_cred in parsed.items():
+        provider = str(raw_provider).strip().lower()
+        if not provider or not raw_cred:
+            continue
+        if isinstance(raw_cred, str):
+            if raw_cred.strip():
+                found.add(provider)
+            continue
+        if not isinstance(raw_cred, Mapping):
+            continue
+        cred_type = str(raw_cred.get("type") or "").strip().lower()
+        if cred_type == "oauth":
+            if (
+                str(raw_cred.get("access") or "").strip()
+                or str(raw_cred.get("refresh") or "").strip()
+            ):
+                found.add(provider)
+        elif cred_type == "api_key":
+            if str(raw_cred.get("key") or "").strip():
+                found.add(provider)
+        elif any(bool(value) for key, value in raw_cred.items() if str(key) != "type"):
+            found.add(provider)
+
+    env_source = environment if environment is not None else (os.environ if include_ambient else {})
+    for env_key, provider_name in PI_ENV_KEY_TO_PROVIDER.items():
+        if str(env_source.get(env_key) or "").strip():
+            found.add(provider_name)
+    return frozenset(found)
+
+
+def adapt_pi_google_model_provider(
+    model: str | None,
+    *,
+    config_dir: Path | None = None,
+    environment: Mapping[str, str] | None = None,
+    home: Path | None = None,
+) -> str | None:
+    """Adapt Pi Google Gemini provider prefix strictly between `google-ai-ultra/<slug>` and `google/<slug>`.
+
+    Preserves the exact same Gemini model slug (never switching model families or model tiers):
+    - When `google-ai-ultra` OAuth is configured in the effective Pi directory, `google-ai-ultra/<slug>`
+      is preserved (and `google/<slug>` adapts to `google-ai-ultra/<slug>` if `google` API key is absent).
+    - When falling back to an isolated `google` Gemini API Key profile lacking `google-ai-ultra` OAuth,
+      `google-ai-ultra/<slug>` (or `model=None` whose `settings.json` defaults to
+      `google-ai-ultra` + `<defaultModel>`) adapts to `google/<slug>` so Pi runs the exact same Gemini
+      model instead of failing `credentials_not_configured` or degrading to Pi's fallback model.
+    """
+    if config_dir is not None:
+        effective_dir = config_dir.expanduser()
+    elif environment is not None and (
+        raw_env_dir := str(environment.get("PI_CODING_AGENT_DIR") or "").strip()
+    ):
+        effective_dir = Path(raw_env_dir).expanduser()
+    else:
+        effective_dir = default_harness_config_dir("pi", home=home)
+
+    providers = configured_pi_providers(
+        effective_dir,
+        environment=environment,
+        include_ambient=(environment is None),
+    )
+    cleaned = model.strip() if model and model.strip() else None
+    if cleaned is None:
+        settings = read_json_dict(effective_dir / "settings.json")
+        default_provider = str(settings.get("defaultProvider") or "").strip().lower()
+        default_model = str(settings.get("defaultModel") or "").strip()
+        if default_model:
+            if (
+                default_provider == "google-ai-ultra"
+                and "google-ai-ultra" not in providers
+                and "google" in providers
+            ):
+                return f"google/{default_model}"
+            if (
+                default_provider == "google"
+                and "google" not in providers
+                and "google-ai-ultra" in providers
+            ):
+                return f"google-ai-ultra/{default_model}"
+        return None
+
+    if "/" not in cleaned:
+        return cleaned
+    provider_prefix, slug = cleaned.split("/", 1)
+    provider_lower = provider_prefix.strip().lower()
+    clean_slug = slug.strip()
+    if not clean_slug:
+        return cleaned
+    if (
+        provider_lower == "google-ai-ultra"
+        and "google-ai-ultra" not in providers
+        and "google" in providers
+    ):
+        return f"google/{clean_slug}"
+    if provider_lower == "google" and "google" not in providers and "google-ai-ultra" in providers:
+        return f"google-ai-ultra/{clean_slug}"
+    return cleaned
 
 
 def read_jwt_email_claim(raw_token: object) -> str:

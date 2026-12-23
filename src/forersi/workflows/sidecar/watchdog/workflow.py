@@ -49,7 +49,12 @@ from .checkpoint import (
     CHECKPOINT_FILENAME,
     SidecarWatchdogCheckpoint,
 )
-from .watchdog_loop import AuditorAgent, CoordinatorAgent, run_watchdog_loop
+from .watchdog_loop import (
+    AuditorAgent,
+    CoordinatorAgent,
+    resolve_target_task_declaration_path,
+    run_watchdog_loop,
+)
 
 if TYPE_CHECKING:
     from forersi.workflow_runtimes.task_pool_workflow import TaskPoolWorkflow
@@ -100,19 +105,41 @@ class SidecarWatchdogWorkflow(
         self.cached_target_reset_origins: tuple[Path, frozenset[str]] | None = None
 
     def after_checkpoint_restored(self) -> None:
-        """Align cold-start and settled-node watermarks when resuming a pre-existing Watchdog checkpoint."""
+        """Restore Coordinator state and align cold-start + hardware-settled watermarks on resume."""
+        super().after_checkpoint_restored()
         if not self.checkpoint.initial_checkin_done or self.checkpoint.review_number <= 0:
             return
         target_dir = self.resolve_target_session_dir()
-        if target_dir is not None and target_dir.is_dir():
-            snap = self.target_monitor.snapshot(str(target_dir))
-            if snap is not None:
-                if snap.target_profile_ready:
-                    self.checkpoint.seen_target_profile_ready = True
-                if snap.experiment_runbook_ready:
-                    self.checkpoint.seen_experiment_runbook_ready = True
-                if snap.baseline_settled:
-                    self.checkpoint.seen_baseline_settled = True
+        snap = (
+            self.target_monitor.snapshot(str(target_dir))
+            if target_dir is not None and target_dir.is_dir()
+            else None
+        )
+        inner_dir = (
+            self.resolve_managed_inner_session_dir(target_dir)
+            if target_dir is not None and target_dir.is_dir()
+            else None
+        )
+        if snap is not None:
+            if snap.target_profile_ready:
+                self.checkpoint.seen_target_profile_ready = True
+            if snap.experiment_runbook_ready:
+                self.checkpoint.seen_experiment_runbook_ready = True
+            if snap.baseline_settled:
+                self.checkpoint.seen_baseline_settled = True
+        if snap is not None and inner_dir is None:
+            raw_hw = self.checkpoint.last_checkin_metrics.get("hardware_settled_nodes")
+            if isinstance(raw_hw, int | float) and not isinstance(raw_hw, bool):
+                self.checkpoint.seen_settled_candidate_count = min(
+                    snap.hardware_settled_items,
+                    max(self.checkpoint.seen_settled_candidate_count, int(raw_hw)),
+                )
+            elif (
+                self.checkpoint.seen_settled_candidate_count == 0
+                or self.checkpoint.seen_settled_candidate_count > snap.hardware_settled_items
+            ):
+                self.checkpoint.seen_settled_candidate_count = snap.hardware_settled_items
+            return
         raw_settled = self.checkpoint.last_checkin_metrics.get("settled_nodes")
         if isinstance(raw_settled, int | float) and not isinstance(raw_settled, bool):
             self.checkpoint.seen_settled_candidate_count = max(
@@ -275,12 +302,27 @@ class SidecarWatchdogWorkflow(
                 inherited.update(raw)
         target_root = (self.resolve_target_session_dir() or self.session_directory).resolve()
         inner_dir = self.resolve_managed_inner_session_dir(target_root)
+        intent_path = operator_intent_file_path(target_root)
+        local_intent = operator_intent_file_path(self.session_directory)
+        local_intent_path = (
+            local_intent
+            if (self.session_directory.resolve() != target_root and local_intent.is_file())
+            else None
+        )
+        raw_decl_path = resolve_target_task_declaration_path(target_root) or (
+            target_root / WorkflowConfig.RUNTIME_DIR_NAME / "task" / "revision_1.json"
+        )
         return {
             **inherited,
             "session_directory": self.session_directory,
             "workspaces_directory": self.workspaces_directory,
             "target_session_directory": target_root,
             "managed_inner_session_directory": inner_dir,
+            "standalone_readonly_mode": self.attached_parent is None,
+            "operator_intent_path": intent_path,
+            "operator_intent_exists": intent_path.is_file(),
+            "local_operator_intent_path": local_intent_path,
+            "raw_task_declaration_path": raw_decl_path,
             "shared_directory": (target_root / "shared").resolve(),
             "shared_docs": self.target_shared_docs(),
             "knowledge_base": self.target_knowledge_base(),

@@ -82,6 +82,7 @@ def test_cli_console_entrypoints_and_version(isolated_forersi_sandbox: ForersiSa
         ["run", "--reference", "--reference", "s2"],
         ["run", "--reference=s1", "--reference", " , "],
         ["run", "--static-only"],
+        ["run", "--allow-risk"],
         ["check", "--session", "s1"],
         ["check", "--ssh", "remote-box"],
         ["check", "--max-attempts", "2"],
@@ -139,9 +140,10 @@ def test_cli_check_parsing_and_boundary_validation(
     assert parsed.workflow.workflow_name == "forersi-maintain"
     assert parsed.static_only is True
 
-    parsed_detach = parse_args(["check", "--detach", "--workflow", "task-default"])
+    parsed_detach = parse_args(["check", "--detach", "--allow-risk", "--workflow", "task-default"])
     assert parsed_detach.session_action == "check"
     assert parsed_detach.detach is True
+    assert parsed_detach.allow_risk is True
     assert parsed_detach.workflow.workflow_name == "task-default"
 
     cli_res = isolated_forersi_sandbox.run_cli(

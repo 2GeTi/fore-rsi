@@ -4,6 +4,7 @@
 .venv/
 /cache/
 /outputs/
+/local/
 /tasks/local/
 *.local.md
 __pycache__/

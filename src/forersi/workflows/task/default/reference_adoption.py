@@ -137,11 +137,11 @@ REFERENCE_RUNBOOK_NOTE_RE = re.compile(
     flags=re.MULTILINE,
 )
 ADOPTION_HEADER_RE = re.compile(
-    r"^\*\*Adopted from reference session `[^`]+`[^\n]*\n(?:.*?\n)?---\s*\n+",
+    r"^(?:\*\*|###\s+)Adopted from reference session `[^`]+`[^\n]*\n(?:.*?\n)?---\s*\n+",
     flags=re.DOTALL,
 )
 ADOPTION_FOOTER_RE = re.compile(
-    r"\n+---\s*\n+\*\*Adopted from reference session `[^`]+`.*$",
+    r"\n+---\s*\n+(?:\*\*|###\s+)Adopted from reference session `[^`]+`.*$",
     flags=re.DOTALL,
 )
 
@@ -545,7 +545,7 @@ def format_adoption_plan_for_review(plan: ReferenceAdoptionPlan) -> str:
         else:
             source_desc = f"checkout: `{node.source_workspace}`{patch_note}"
         lines.append(
-            f"- `{ref.name}` `#{node.source_id}` (`{item.status}`) -> `#{node.new_id}` **{item.name}** "
+            f"- `{ref.name}` `#{node.source_id}` (`{item.status}`) -> `#{node.new_id}` `{item.name}` "
             f"(projected parents: {parents_str}; adopted_conditions: [{adopted_str}]; "
             f"measurements: {valid_count} valid, {ref_count} reference; "
             f"record: `{node.source_item_dir / 'record.md'}`; {source_desc})"
@@ -722,8 +722,8 @@ def commit_reference_adoption(
                 else ""
             )
             provenance = (
-                f"**Adopted from reference session `{node.reference.name}` "
-                f"(exploration `#{node.source_id}` -> `#{node.new_id}`):**\n\n"
+                f"### Adopted from reference session `{node.reference.name}` "
+                f"(exploration `#{node.source_id}` -> `#{node.new_id}`)\n\n"
                 f"{status_note}"
                 f"- Explorer rationale: {plan.rationale}\n"
                 f"- Checker review: {checker_reason}\n"
@@ -745,6 +745,18 @@ def commit_reference_adoption(
                 if node.new_id == BASELINE_ID
                 else list(src_item.target_metrics)
             )
+            adopted_reusable = [
+                rewrite_reference_local_paths(
+                    entry,
+                    source_session_dir=node.reference.directory,
+                    source_item_dir=node.source_item_dir,
+                    source_workspace=node.original_workspace or node.source_workspace,
+                    dest_session_dir=workflow.session_directory,
+                    dest_item_dir=target_dir,
+                    dest_workspace=dest_ws,
+                )
+                for entry in src_item.reusable_contributions
+            ]
             adopted_item = ExplorationItem(
                 exploration_id=node.new_id,
                 name=src_item.name,
@@ -762,6 +774,9 @@ def commit_reference_adoption(
                 active_work_started_at_seconds=None,
                 required_units=src_item.required_units,
                 target_metrics=adopted_targets,
+                mechanism_family=src_item.mechanism_family,
+                external_refs=list(src_item.external_refs),
+                reusable_contributions=adopted_reusable,
                 experiment_result=adopted_exp_result,
                 experiment_summary=adopted_exp_summary,
                 measurements=adopted_measurements,

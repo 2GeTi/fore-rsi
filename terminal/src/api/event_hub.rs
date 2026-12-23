@@ -6,7 +6,7 @@ pub struct EventHub {
 #[derive(Default)]
 struct EventHubState {
     next_sequence: u64,
-    events: Vec<(u64, crate::api::schema::EventEnvelope)>,
+    events: Vec<(u64, crate::api::types::EventEnvelope)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -18,7 +18,7 @@ pub(super) enum EventHistoryError {
 impl EventHub {
     const MAX_EVENTS: usize = 512;
 
-    pub fn push(&self, event: crate::api::schema::EventEnvelope) {
+    pub fn push(&self, event: crate::api::types::EventEnvelope) {
         let (lock, condvar) = &*self.inner;
         let Ok(mut state) = lock.lock() else {
             return;
@@ -34,7 +34,7 @@ impl EventHub {
         condvar.notify_all();
     }
 
-    pub fn events_after(&self, sequence: u64) -> Vec<(u64, crate::api::schema::EventEnvelope)> {
+    pub fn events_after(&self, sequence: u64) -> Vec<(u64, crate::api::types::EventEnvelope)> {
         let Ok(state) = self.inner.0.lock() else {
             return Vec::new();
         };
@@ -49,7 +49,7 @@ impl EventHub {
     pub(super) fn events_after_checked(
         &self,
         sequence: u64,
-    ) -> Result<Vec<(u64, crate::api::schema::EventEnvelope)>, EventHistoryError> {
+    ) -> Result<Vec<(u64, crate::api::types::EventEnvelope)>, EventHistoryError> {
         let state = self
             .inner
             .0
@@ -93,7 +93,7 @@ impl EventHub {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::api::schema::{EventData, EventEnvelope, EventKind};
+    use crate::api::types::{EventData, EventEnvelope, EventKind};
 
     fn event() -> EventEnvelope {
         EventEnvelope {

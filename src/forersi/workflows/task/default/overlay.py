@@ -37,6 +37,7 @@ from forersi.workflow_runtimes.agent_scheduler import AgentAllocation
 from forersi.workflow_runtimes.base_workflow import BaseWorkflow
 from forersi.workflow_runtimes.loader import load_workflow_class_from_directory
 from forersi.workflow_runtimes.session_snapshots import snapshot_active_workflow_overlay
+from forersi.workflow_runtimes.skills import resolve_skill_specs
 from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 from forersi.workflows.sidecar.checker import PROMPTS_DIR as SIDECAR_CHECKER_PROMPTS_DIR
 from forersi.workflows.sidecar.watchdog import PROMPTS_DIR as SIDECAR_WATCHDOG_PROMPTS_DIR
@@ -130,6 +131,9 @@ def compile_workflow_overlay(
     delegate = object.__new__(workflow_type)
     delegate.__dict__ = host_workflow.__dict__
     resolved_dir = candidate_dir.expanduser().resolve()
+    declared_skills = getattr(workflow_type, "skills", ())
+    if declared_skills:
+        resolve_skill_specs(declared_skills, working_directory=resolved_dir)
 
     extra_prompts = tuple(
         Path(p).resolve()
@@ -223,6 +227,7 @@ def write_active_workflow_state(
     previous_dir: Path | None = None,
     error: str | None = None,
     switched_at_elapsed_seconds: float = 0.0,
+    snapshot_portable: bool = True,
 ) -> None:
     """Atomically write `<session>/runtime/active_workflow.json` and snapshot active overlay files."""
     state_path = WorkflowRunner.runtime_directory(session_directory) / ACTIVE_WORKFLOW_STATE_NAME
@@ -238,7 +243,8 @@ def write_active_workflow_state(
     }
     with suppress(OSError):
         write_private_text(state_path, json.dumps(payload, indent=2) + "\n")
-        snapshot_active_workflow_overlay(session_directory)
+        if snapshot_portable:
+            snapshot_active_workflow_overlay(session_directory)
 
 
 def find_hot_switch_incompatible_overrides(workflow_class: type[BaseWorkflow]) -> list[str]:

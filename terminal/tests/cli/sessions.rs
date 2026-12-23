@@ -406,14 +406,6 @@ fn status_commands_report_client_and_server_versions() {
         "stdout: {full_stdout}"
     );
     assert!(
-        full_stdout.contains("  restart_needed: no"),
-        "stdout: {full_stdout}"
-    );
-    assert!(
-        full_stdout.contains("  server_binary_stale: no"),
-        "stdout: {full_stdout}"
-    );
-    assert!(
         full_stdout.contains(&socket_path.display().to_string()),
         "stdout: {full_stdout}"
     );
@@ -458,7 +450,6 @@ fn status_commands_report_client_and_server_versions() {
     assert_eq!(full_json["client"]["version"], env!("CARGO_PKG_VERSION"));
     assert_eq!(full_json["client"]["protocol"], 22);
     assert_eq!(full_json["client"]["endpoint_protocol_generation"], 1);
-    assert_eq!(full_json["client"]["remote_host_bridge"], true);
     assert_eq!(full_json["server"]["status"], "running");
     assert_eq!(full_json["server"]["running"], true);
     assert_eq!(full_json["server"]["compatible"], true);
@@ -469,8 +460,6 @@ fn status_commands_report_client_and_server_versions() {
     );
     assert_eq!(full_json["server"]["restart_needed"], false);
     assert_eq!(full_json["server"]["server_binary_stale"], false);
-    assert_eq!(full_json["update"]["restart_needed"], false);
-    assert_eq!(full_json["update"]["server_binary_stale"], false);
 
     let server_json = run_cli_json(&socket_path, &["status", "server", "--json"]);
     assert_eq!(server_json["status"], "running");
@@ -483,7 +472,6 @@ fn status_commands_report_client_and_server_versions() {
     assert_eq!(client_json["version"], env!("CARGO_PKG_VERSION"));
     assert_eq!(client_json["protocol"], 22);
     assert_eq!(client_json["endpoint_protocol_generation"], 1);
-    assert_eq!(client_json["remote_host_bridge"], true);
     assert!(client_json["binary"]
         .as_str()
         .is_some_and(|path| !path.is_empty()));
@@ -503,11 +491,6 @@ fn status_reports_not_running_when_server_socket_is_missing() {
     assert!(status.status.success());
     let stdout = String::from_utf8_lossy(&status.stdout);
     assert!(stdout.contains("  status: not running"), "stdout: {stdout}");
-    assert!(stdout.contains("  restart_needed: no"), "stdout: {stdout}");
-    assert!(
-        stdout.contains("  server_binary_stale: no"),
-        "stdout: {stdout}"
-    );
     assert!(
         stdout.contains(&socket_path.display().to_string()),
         "stdout: {stdout}"
@@ -522,8 +505,6 @@ fn status_reports_not_running_when_server_socket_is_missing() {
     );
     assert_eq!(status_json["server"]["restart_needed"], false);
     assert_eq!(status_json["server"]["server_binary_stale"], false);
-    assert_eq!(status_json["update"]["restart_needed"], false);
-    assert_eq!(status_json["update"]["server_binary_stale"], false);
 
     cleanup_test_base(&base);
 }

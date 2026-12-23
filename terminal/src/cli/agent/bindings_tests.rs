@@ -1,5 +1,5 @@
 use super::bindings::{self, Operation};
-use crate::api::schema::{Method, Request};
+use crate::api::types::{Method, Request};
 use crate::cli::projection::{self, ParseError};
 
 fn parse(args: &[&str]) -> Result<Operation, ParseError> {

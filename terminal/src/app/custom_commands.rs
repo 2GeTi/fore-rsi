@@ -80,7 +80,7 @@ impl App {
     pub(crate) fn handle_command_invoke(
         &mut self,
         id: String,
-        params: crate::api::schema::CommandInvokeParams,
+        params: crate::api::types::CommandInvokeParams,
     ) -> String {
         let Some(binding) = self.resolve_client_shell_command(&params.command_id) else {
             return crate::app::api::responses::encode_error(
@@ -92,39 +92,18 @@ impl App {
         if let Err((code, message)) = self.focus_client_shell_command_target(&params) {
             return crate::app::api::responses::encode_error(id, code, message);
         }
-        let selected_text = if binding.action == crate::config::CustomCommandAction::PluginAction {
-            let Some(selection) = params.selection.as_ref() else {
-                return self.execute_custom_command_response(id, &binding, None);
-            };
-            if params.pane_id.as_deref() != Some(selection.pane_id.as_str()) {
-                return crate::app::api::responses::encode_error(
-                    id,
-                    "command_target_mismatch",
-                    "command selection does not belong to the requested pane",
-                );
-            }
-            match self.pane_selection_text(selection) {
-                Ok(text) => Some(text),
-                Err((code, message)) => {
-                    return crate::app::api::responses::encode_error(id, code, message);
-                }
-            }
-        } else {
-            None
-        };
-        self.execute_custom_command_response(id, &binding, selected_text)
+        self.execute_custom_command_response(id, &binding)
     }
 
     fn execute_custom_command_response(
         &mut self,
         id: String,
         binding: &crate::config::CustomCommandKeybind,
-        selected_text: Option<String>,
     ) -> String {
-        match self.execute_custom_command_binding(binding, selected_text) {
+        match self.execute_custom_command_binding(binding) {
             Ok(()) => crate::app::api::responses::encode_success(
                 id,
-                crate::api::schema::ResponseResult::Ok {},
+                crate::api::types::ResponseResult::Ok {},
             ),
             Err(error) => {
                 crate::app::api::responses::encode_error(id, "command_failed", error.to_string())
@@ -134,7 +113,7 @@ impl App {
 
     fn focus_client_shell_command_target(
         &mut self,
-        params: &crate::api::schema::CommandInvokeParams,
+        params: &crate::api::types::CommandInvokeParams,
     ) -> Result<(), (&'static str, String)> {
         if let Some(pane_id) = params.pane_id.as_deref() {
             let Some((workspace_index, pane)) = self.parse_pane_id(pane_id) else {
@@ -173,7 +152,7 @@ impl App {
 
     fn validate_client_shell_command_parent_ids(
         &self,
-        params: &crate::api::schema::CommandInvokeParams,
+        params: &crate::api::types::CommandInvokeParams,
         workspace_index: usize,
         tab_index: usize,
     ) -> Result<(), (&'static str, String)> {
@@ -194,7 +173,7 @@ impl App {
 
     fn validate_client_shell_command_workspace_id(
         &self,
-        params: &crate::api::schema::CommandInvokeParams,
+        params: &crate::api::types::CommandInvokeParams,
         workspace_index: usize,
     ) -> Result<(), (&'static str, String)> {
         if params
@@ -212,7 +191,6 @@ impl App {
     pub(crate) fn execute_custom_command_binding(
         &mut self,
         binding: &crate::config::CustomCommandKeybind,
-        selected_text: Option<String>,
     ) -> io::Result<()> {
         match binding.action {
             crate::config::CustomCommandAction::Shell => self.spawn_custom_command(binding),
@@ -220,9 +198,6 @@ impl App {
                 self.spawn_pane_command(&binding.command, Vec::new())
             }
             crate::config::CustomCommandAction::Popup => self.spawn_custom_popup_command(binding),
-            crate::config::CustomCommandAction::PluginAction => self
-                .invoke_plugin_action_from_keybind(binding.command.clone(), selected_text)
-                .map_err(io::Error::other),
         }
     }
 
@@ -505,7 +480,7 @@ impl App {
             };
             ws.tabs
                 .get_mut(tab_idx)
-                .ok_or_else(|| std::io::Error::other("plugin overlay tab disappeared"))?
+                .ok_or_else(|| std::io::Error::other("overlay tab disappeared"))?
                 .zoomed = true;
             self.overlay_panes.insert(
                 new_pane.pane_id,
@@ -633,7 +608,7 @@ mod tests {
 
         let response = app.handle_command_invoke(
             "request-1".into(),
-            crate::api::schema::CommandInvokeParams {
+            crate::api::types::CommandInvokeParams {
                 command_id: old_id,
                 workspace_id: None,
                 tab_id: None,
@@ -641,7 +616,7 @@ mod tests {
                 selection: None,
             },
         );
-        let error: crate::api::schema::ErrorResponse = serde_json::from_str(&response).unwrap();
+        let error: crate::api::types::ErrorResponse = serde_json::from_str(&response).unwrap();
         assert_eq!(error.error.code, "command_not_found");
     }
 
@@ -682,7 +657,7 @@ mod tests {
         );
         let response = replacement_app.handle_command_invoke(
             "request-1".into(),
-            crate::api::schema::CommandInvokeParams {
+            crate::api::types::CommandInvokeParams {
                 command_id: old_id,
                 workspace_id: None,
                 tab_id: None,
@@ -690,50 +665,8 @@ mod tests {
                 selection: None,
             },
         );
-        let error: crate::api::schema::ErrorResponse = serde_json::from_str(&response).unwrap();
+        let error: crate::api::types::ErrorResponse = serde_json::from_str(&response).unwrap();
         assert_eq!(error.error.code, "command_not_found");
-    }
-
-    #[tokio::test]
-    async fn plugin_command_rejects_stale_client_selection_before_invocation() {
-        let mut app = test_app();
-        let workspace = crate::workspace::Workspace::test_new("plugin-selection");
-        let pane_id = workspace.tabs[0].root_pane;
-        let terminal_id = workspace.terminal_id(pane_id).cloned().unwrap();
-        app.state.workspaces = vec![workspace];
-        app.state.ensure_test_terminals();
-        app.state.active = Some(0);
-        app.state.selected = 0;
-        app.terminal_runtimes.insert(
-            terminal_id,
-            crate::terminal::TerminalRuntime::test_with_screen_bytes(80, 24, b"selected text\n"),
-        );
-        let mut plugin = binding(crate::config::CustomCommandAction::PluginAction);
-        plugin.command = "missing.plugin-action".into();
-        install(&mut app, plugin);
-        let command_id = app.client_shell_command_manifest()[0].command_id.clone();
-        let workspace_id = app.public_workspace_id(0);
-        let tab_id = app.public_tab_id(0, 0).unwrap();
-        let pane_id = app.public_pane_id(0, pane_id).unwrap();
-
-        let response = app.handle_command_invoke(
-            "request-selection".into(),
-            crate::api::schema::CommandInvokeParams {
-                command_id,
-                workspace_id: Some(workspace_id),
-                tab_id: Some(tab_id),
-                pane_id: Some(pane_id.clone()),
-                selection: Some(crate::api::schema::PaneSelectionReadParams {
-                    pane_id,
-                    anchor: crate::api::schema::PaneTextPoint { row: 0, col: 0 },
-                    cursor: crate::api::schema::PaneTextPoint { row: 0, col: 7 },
-                    content_revision: Some(u64::MAX),
-                }),
-            },
-        );
-
-        let error: crate::api::schema::ErrorResponse = serde_json::from_str(&response).unwrap();
-        assert_eq!(error.error.code, "stale_content");
     }
 
     #[cfg(unix)]
@@ -756,7 +689,7 @@ mod tests {
 
         let response = app.handle_command_invoke(
             "request-1".into(),
-            crate::api::schema::CommandInvokeParams {
+            crate::api::types::CommandInvokeParams {
                 command_id,
                 workspace_id: None,
                 tab_id: None,
@@ -764,8 +697,8 @@ mod tests {
                 selection: None,
             },
         );
-        let success: crate::api::schema::SuccessResponse = serde_json::from_str(&response).unwrap();
-        assert_eq!(success.result, crate::api::schema::ResponseResult::Ok {});
+        let success: crate::api::types::SuccessResponse = serde_json::from_str(&response).unwrap();
+        assert_eq!(success.result, crate::api::types::ResponseResult::Ok {});
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
         while !path.exists() && std::time::Instant::now() < deadline {
             std::thread::sleep(std::time::Duration::from_millis(10));

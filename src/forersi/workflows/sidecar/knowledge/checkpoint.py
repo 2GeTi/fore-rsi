@@ -26,4 +26,5 @@ class KnowledgeCheckpoint(LeadCheckerCheckpoint):
 
     curator_name: str | None = None
     active_candidate_id: str | None = None
+    active_candidate_continue_turns: int = 0
     sync_target_dir: str | None = None

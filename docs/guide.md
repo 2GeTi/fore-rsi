@@ -7,7 +7,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 English | [简体中文](guide_zh.md)
 
-Use this guide to choose a workflow, author task files, sign in to all four CLI backends, manage multi-account quota and cross-machine migration, steer live teams, and inspect results in `Work progress` and `report.md`.
+Use this guide to choose the right workflow, write practical task files, mount custom or private skills, sign in to all four CLI backends, manage detached or elastic runs, and inspect results in `Work progress` and `report.md`.
 
 - First install and starter demo: see [Quick start](../README.md#quick-start)
 - Commands, flags, exit codes, and files: see the [CLI Reference](cli.md)
@@ -15,19 +15,17 @@ Use this guide to choose a workflow, author task files, sign in to all four CLI 
 
 ## Choose a workflow
 
-Omitting `--workflow` starts `rsi-default`, which launches an inner task session (`task-default` by default, or `task-inference` when chosen for LLM serving) paired with an outer supervisor that monitors raw trajectories and updates workflow code and prompts when recurring bottlenecks appear. Pass `--workflow task-default` or `--workflow task-inference` explicitly whenever you want a direct single-layer task run with no outer workflow evolution.
+Pick between the three primary task and evolution workflows based on what you are optimizing and whether you want outer workflow evolution:
 
-| Goal | Built-in workflow | Typical use |
+| `--workflow` | When to choose it | What it sets up |
 | --- | --- | --- |
-| Solve a task with live workflow evolution (default) | `rsi-default` (omitting `--workflow`) | Run multi-hour coding, research, or serving optimization while evolving the inner workflow live |
-| Solve a task directly in one layer | `task-default`, `task-inference` | Run short tasks, tight token budgets, or already-tuned workflows without outer workflow evolution |
-| Evolve a workflow package from saved runs | `rsi-default` with `--reference` | Inspect prior sessions and deliver a standalone `--workflow <dir>` package |
-| Maintain ForeRSI itself | `forersi-maintain` | Evolve ForeRSI runtimes, CLI, TUI, terminal, built-in workflows, or docs in Git worktrees |
-| Review, repair, or curate | `sidecar-checker`, `sidecar-watchdog`, `sidecar-knowledge` | Blind-check candidate nodes, diagnose and repair a session, or curate knowledge |
+| `task-default` | Direct single-layer run for software engineering, algorithm competitions, tabular ML, or general research | Dedicated exploration, experiment, blind `Checker`, and `Watchdog` loop spending 100% of budget on the task |
+| `task-inference` | Direct single-layer run for LLM or deep-learning serving on a fixed model, accelerator chip, and workload | Stage and Roofline profiling first (`shared/target_profile.md` and `shared/experiment_runbook.md`), persistent compiler cache under `<cache-dir>/workflows/task-inference/`, and auto-mounted `skills/inference/` tools |
+| `rsi-default` (default when omitted) | Long unattended run where workflow rules may become a bottleneck, or evolving a reusable `--workflow` folder from `--reference` runs | Launches and supervises an inner `task-default` or `task-inference` session (sharing one combined budget) and updates workflow prompts and hooks live when recurring process bottlenecks appear |
 
-Choose `task-default` when running software engineering, tabular modeling, algorithm competitions, or general research directly in one layer. Choose `task-inference` when optimizing LLM serving latency, concurrency, or GPU memory where model and hardware roofline profiling comes first.
+ForeRSI also ships `forersi-maintain` for repository maintenance and standalone `sidecar-checker`, `sidecar-watchdog`, and `sidecar-knowledge` workflows for offline verification, pool repair, and knowledge curation.
 
-Launch the built-in inference workflow directly in a single layer:
+Launch `task-inference` directly in a single layer when you want every token focused on your serving cluster:
 
 ```bash
 forersi --session vllm-opt \
@@ -35,9 +33,9 @@ forersi --session vllm-opt \
   --task tasks/inference/sglang-throughput.md
 ```
 
-This creates a session named `vllm-opt`, profiles the target model and cluster topology first, and writes deliverables to `outputs/vllm-opt/`.
+This creates `outputs/vllm-opt/`, profiles the target model and accelerator topology first, and iterates across parallel branches.
 
-Run `rsi-default` against prior sessions or a workflow-evolution task to produce a standalone workflow directory:
+Run `rsi-default` against saved sessions to diagnose workflow bottlenecks and produce a standalone workflow directory:
 
 ```bash
 forersi --session refine-task-flow \
@@ -46,11 +44,20 @@ forersi --session refine-task-flow \
   --task tasks/rsi-default/rsi-inference.md
 ```
 
-ForeRSI validates candidate workflow changes on real inner task runs and saves blind-verified workflow directories under `outputs/refine-task-flow/workspaces/`.
+ForeRSI tests candidate workflow edits on real inner runs and saves blind-verified workflow packages under `outputs/refine-task-flow/workspaces/`.
 
 ## Write a task
 
-Omit `--task` when you want to describe your objective directly in the Coordinator chat pane. For repeatable multi-hour runs, put your goal, fixed constraints, budgets, and evaluation command in a Markdown file and pass `--task`:
+Omit `--task` when you want to describe your goal directly in the Coordinator chat pane. A 3-5 sentence prompt with the default `$80` session budget works out of the box: the Coordinator expands your objective into positive expectations, early `screen` checkpoints, and fairness boundaries in `shared/operator_intent.md`.
+
+For repeatable multi-hour runs, put four concrete facts in a Markdown file and pass `--task my-task.md`:
+
+1. Goal and fairness boundaries: State the baseline and target or stretch metrics alongside non-negotiable invariants and what they protect, such as BF16 precision, context length, read-only holdout labels, or generation quality parity.
+2. Evaluation command and metric priority: Provide reproducible commands that write outputs into `$ARTIFACTS_DIR`, separate fast 10-to-30-second screening checks from full promotion runs, and state which metric breaks ties across concurrencies or splits.
+3. Hardware and remote cluster access: List local CPU or GPU limits, or specify how local ForeRSI drives a remote cluster. A practical setup runs `forersi` on your local machine while agents sync candidate edits with `rsync` and execute benchmarks over passwordless `ssh` inside a resident container on the remote GPU node (list the SSH host alias, container name, pre-mounted weight and compiler cache paths, and assignable GPU IDs and ports).
+4. Team concurrency and budgets: Assign role counts and models (typically 2 to 4 `Explorer` slots, 1 `Experimenter` per independent benchmark queue, 1 cross-family `Checker`, and 1 `Watchdog`), enable `--elastic-slots` when multiple `Explorer` tracks share a single benchmark queue, and keep metric stop conditions separate from time, token, and USD budgets (default `$80`) so raising a budget later never changes the goal.
+
+Local CPU modeling task example:
 
 ```markdown
 # Minimize RMSE on tabular validation split
@@ -58,12 +65,14 @@ Omit `--task` when you want to describe your objective directly in the Coordinat
 ## Goal
 Reduce 5-fold cross-validation RMSE on data/train.csv using feature
 engineering and gradient-boosted trees without touching data/test.csv labels.
+Reaching CV RMSE <= 0.120 is a solid baseline win; push toward <= 0.112.
 
 ## Constraints
 - CPU only, up to 8 threads, under 120 seconds per evaluation run
-- Stop condition: reach CV RMSE <= 0.115 verified on held-out folds
-- Global budgets: 2 hours active runtime or $30 estimated API spend
-- Harness caps: limit claude to $15, failing over to codex if reached
+- Keep data/test.csv read-only so held-out evaluation stays leak-free
+- Stop condition: reach CV RMSE <= 0.112 verified on held-out folds
+- Global budgets: 2 hours active runtime or $80 estimated API spend
+- Harness caps: limit claude to $40, failing over to codex if reached
 
 ## Agent team
 - Explorer: 1 on claude (claude-opus-4-6, medium), 1 on codex (gpt-5.3-codex, medium)
@@ -77,18 +86,107 @@ Run evaluation with ARTIFACTS_DIR set to the node's artifacts folder:
 python eval.py --output-dir "$ARTIFACTS_DIR"
 ```
 
-Four habits keep long runs focused and easy to verify:
+<details>
+<summary>Remote GPU container task template (local ForeRSI with passwordless SSH and rsync)</summary>
 
-- Right-size team concurrency: Two to four Explorers explore orthogonal branches cleanly, while one Experimenter schedules shared hardware and one Checker verifies candidates. Set the entry Coordinator's backend and model with `--harness` and `--model`, and list the remaining roles under your team section.
-- Use a cross-family Checker: Assign Checker to a different model family than Explorers so subtle leakage and evaluation bugs get caught in a fresh context.
-- Separate stop conditions from budgets: Put scientific or engineering target scores in stop conditions, and keep time, token, USD, and per-backend caps in budgets so extending a budget later never alters the goal.
-- Isolate evaluation outputs: Write predictions, logs, and temporary build artifacts into `$ARTIFACTS_DIR` so candidate Git checkouts under `workspaces/` stay clean.
+```markdown
+# Optimize SGLang TP2 throughput and TPOT on remote GPU node
 
-Before starting a full run, inspect the rendered prompts, state graphs, and single-turn read-only walkthrough for the default `rsi-default` pair with `forersi check` (or add `--static-only` for a sub-second 0-token check, or `--workflow task-default` to check or run a single layer directly):
+## Goal
+Increase c=16 output throughput (tok/s) and reduce c=1 mean TPOT (ms/token)
+for BF16 Qwen3.5-35B-A3B on SGLang at 262144 context length. Promote branches
+that improve c=16 throughput without regressing c=1 TPOT or GSM8K accuracy.
+
+## Remote cluster and fairness boundaries
+- Run ForeRSI locally and drive remote host `gpu-box` over passwordless SSH
+  inside resident container `sglang-dev`
+- Sync candidate edits via `rsync -az --delete` before running inside
+  `sglang-dev` at `/workspace/candidates/$EXPLORATION_ID/`
+- Devices: GPUs 0,1 on port 30000 (1 benchmark queue); read-only weights at
+  `/models/Qwen3.5-35B-A3B`, compiler cache at `/cache/forersi-jit`
+- Keep BF16 weights, 262144 context window, and sampling parity intact
+- Stop condition: c=16 output throughput >= 2200 tok/s with GSM8K parity
+- Budgets: 12 hours active runtime or $120 estimated API spend
+
+## Agent team
+- Explorer (4 total, elastic slots enabled):
+    - 1 general slot on codex (gpt-5.4, high): mount all session skills
+    - 1 first-principles slot on claude (claude-opus-4-6, high): mount only
+      `profile-stage-bottlenecks` and `replay-layer-in-seconds`
+    - 2 specialized slots on codex (gpt-5.4, high) for `kernel-and-attention`
+      and `scheduler-and-ipc`, mounting matching subsystem skills
+- Experimenter: 1 on codex (gpt-5.4-mini, medium), mounting only
+  `cache-compile-and-warm-load`, `hot-reload-live-server`, and `cluster-eval`
+- Checker: 1 on claude (claude-opus-4-6, high)
+- Watchdog: 1 on codex (gpt-5.4-mini, low)
+
+## Evaluation
+Sync candidate checkout, run 15s screen or full c=1/c=16 benchmark inside
+`sglang-dev`, and copy JSON results back into local `"$ARTIFACTS_DIR"`:
+
+./scripts/run_remote_eval.sh --host gpu-box --output-dir "$ARTIFACTS_DIR"
+```
+
+</details>
+
+Before starting a full run, verify your task file and mounted skills with a sub-second 0-token static check or an interactive read-only walkthrough:
 
 ```bash
-forersi check --task house-prices-cpu
-forersi --session house-prices --task house-prices-cpu
+forersi check --workflow task-inference --task my-task.md --skill ./my-skills --static-only
+forersi check --workflow task-inference --task my-task.md --skill ./my-skills
+```
+
+## Mount custom and private skills
+
+Writing a skill name inside `my-task.md` does not load or expose that skill on its own. Pass `--skill` on the command line so ForeRSI locates each folder containing `SKILL.md` and snapshots it into `<session>/runtime/skills/`, while keeping each CLI backend's default global skills intact. Custom Python workflows can also pre-mount skills through `BaseWorkflow.skills`, which is how `task-inference` bundles the built-in inference toolkit automatically.
+
+ForeRSI resolves `--skill` targets in priority order across four common locations (see [Optional Skills](../skills/README.md) for `SKILL.md` frontmatter and the five packaged inference tools):
+
+| Location | Git tracking | Typical use |
+| --- | --- | --- |
+| Explicit path (`./my-skill` or `/abs/path/to/skills`) | Caller-managed | Mount a local skill directory or expand a parent folder to all leaf `SKILL.md` directories inside it |
+| `local/skills/` | Ignored by `.gitignore` | Keep proprietary cluster runbooks, SSH endpoints, and private hardware profilers inside a checkout without committing them |
+| `~/.config/forersi/skills/` (`%APPDATA%\forersi\skills` on Windows) | Outside repo | Share personal or team private skills across projects on the same machine |
+| `skills/` | Tracked / packaged | Public project skills and ForeRSI's packaged `skills/inference/` acceleration skills |
+
+Mount multiple skills by name (from `local/skills/` or `~/.config/forersi/skills/`) or folder path at launch, or add a new skill onto an existing session during `forersi resume`:
+
+```bash
+forersi --session serving-opt \
+  --workflow task-inference \
+  --task my-task.md \
+  --skill cluster-ops \
+  --skill ./team-kernel-playbooks \
+  --elastic-slots \
+  --detach
+```
+
+```bash
+forersi resume --session serving-opt --skill ./new-trace-skill --detach
+```
+
+### Differentiate skills across roles and Explorer groups
+
+Once skills are snapshotted into `<session>/runtime/skills/`, the Coordinator translates the team instructions in `my-task.md` into per-slot skill allocations (`Checker` blind reviews and `forersi check` walkthroughs never mount optional task skills):
+
+- Unfiltered slots mount every session skill: Leaving a role or `Explorer` group without an explicit skill filter mounts all snapshotted session skills onto those slots.
+- Filtered slots mount only listed skills: Naming specific skill slugs on a role or `Explorer` group restricts those slots to only that subset. When private heuristic presets are mounted alongside neutral profiling or execution tools, assign a first-principles `Explorer` group only the neutral tools rather than leaving its skill list empty (an empty filter mounts all session skills, whereas an explicit neutral list keeps private presets off that track).
+
+Describe per-group focus areas and skill assignments plainly under `## Agent team` in `my-task.md`:
+
+```markdown
+## Agent team
+- Explorer (4 slots):
+    - 1 full-toolkit slot: mount all session skills
+    - 1 first-principles slot: mount only `profile-stage-bottlenecks` and
+      `replay-layer-in-seconds` (omit private preset skills)
+    - 1 `attention-kernels` slot: mount `replay-layer-in-seconds` and
+      `priv-kernel-diag`
+    - 1 `scheduler-batching` slot: mount `profile-stage-bottlenecks` and
+      `priv-sched-trace`
+- Experimenter (1 slot): mount only `cache-compile-and-warm-load`,
+  `hot-reload-live-server`, and `priv-cluster-runner`
+- Checker (1 slot, cross-family model) and Watchdog (1 slot)
 ```
 
 ## Configure agent backends
@@ -161,7 +259,31 @@ In a running or resumable local session, focus `Work progress` and press `b` to 
 - Subscription windows and API balances: Displays rolling remaining percentages and reset timestamps for Codex, Claude Code, and Antigravity, plus live API balances for Pi when standard DeepSeek, OpenRouter, or Moonshot keys are active.
 - Cached queries: Readings cache locally for 5 minutes with zero background polling while closed; click the refresh button inside the panel to re-query immediately.
 
-### Pause, recover, and resume
+### Run detached, reattach, and use elastic slots
+
+Start an unattended run in the background with `--detach`, and add `--elastic-slots` whenever multiple `Explorer` tracks share a single `Experimenter` rig or remote container:
+
+```bash
+forersi --session nightly-run \
+  --workflow task-inference \
+  --task path/to/task.md \
+  --skill ./my-skills \
+  --elastic-slots \
+  --detach
+```
+
+ForeRSI prints the session name and output directory and returns to your shell immediately. Check status or reconnect to the live TUI anytime (there is no `forersi attach` subcommand; `forersi --session` reconnects directly when running, or opens `Work progress` in standby when paused or finished):
+
+```bash
+forersi list
+forersi --session nightly-run
+```
+
+Inside an attached workspace, press `Ctrl+B` then `q` (or click `[detach]` in the bottom-left footer) to close the viewer while keeping the workflow running in the background. Pressing `Ctrl+C` twice inside a running session stops all agents and saves checkpoints (matching `forersi stop --session nightly-run` from your shell); pressing `Ctrl+C` once exits a paused, standby, or finished view.
+
+Without `--elastic-slots`, an `Explorer` branch waiting in the `Experimenter` benchmark queue occupies its slot until measurement finishes. Enabling `--elastic-slots` at launch or on `forersi resume` (or asking the Coordinator in chat to turn it on) lets roles open up to 2x concurrent slots while earlier branches wait passively on queued or running downstream work, preventing a single hardware queue from stalling new code exploration.
+
+### Pause, extend budgets, and resume
 
 While attached to a workspace, the left sidebar footer provides session lifecycle controls, and the top alert bar surfaces one-click actions whenever a budget cap, quota limit, or expired login pauses execution:
 
@@ -170,26 +292,15 @@ While attached to a workspace, the left sidebar footer provides session lifecycl
 | `[|| Pause]` / `[▶ Resume]` | Pause all active members at a clean checkpoint, or resume execution |
 | `[■ Terminate]` | Finalize the session and write the closing report |
 | `[detach]` | Close the terminal viewer while keeping the workflow running in the background |
-| `[+2h & Resume]`, `[+$200 & Resume]`, `[+500M & Resume]` | Extend a reached runtime, USD, or token budget cap and resume in one click |
+| `[+2h & Resume]`, `[+$80 & Resume]`, `[+500M & Resume]` | Extend a reached runtime, USD, or token budget cap and resume in one click |
 | `[Sign in / Switch]` | Re-authenticate or switch to another saved account when sign-in expires or hits a cap |
 | `[○ Auto-resume]` | Wait for a provider-reported quota reset timestamp and resume automatically (matches `--auto-resume-on-quota-reset`) |
+
+When a session pauses after reaching its active runtime, USD (default `$80`), or token budget cap, reopen `forersi --session nightly-run` and click one of the `+Resume` buttons in the top bar (or press `b` to set custom limits in Accounts & Budgets and resume); alternatively, run `forersi resume --session nightly-run` and ask the Coordinator in chat to raise the budget (note that CLI `--budget` applies only to `forersi check`).
 
 When Codex, Claude Code, or Pi hits a quota allowance or an expired OAuth grant on an isolated profile, ForeRSI rotates to the next healthy saved account on that backend before shifting slots to fallback models. Auto-resume defaults to off; when enabled via `--auto-resume-on-quota-reset` or the panel toggle, ForeRSI also recovers active members automatically after unexpected host process kills, while respecting manual pauses and `forersi stop`.
 
 When launched interactively on a desktop terminal without inline Kitty PNG support, ForeRSI hands off automatically to Ghostty, Kitty, or WezTerm if installed (WezTerm on Windows) for smooth mouse support and inline charts. Export `FORERSI_HOST_TERMINAL=current` to stay in your current terminal.
-
-Start a long run unattended in the background:
-
-```bash
-forersi --session nightly-run --task path/to/task.md --detach
-```
-
-ForeRSI prints the session name and output directory and returns immediately. Check status or attach anytime:
-
-```bash
-forersi list
-forersi --session nightly-run
-```
 
 ### Continue or migrate sessions
 
@@ -291,7 +402,7 @@ Keyboard shortcuts when `Work progress` is focused:
 | `Esc` or `Backspace` | Return from an inner session view to its parent session |
 | `Ctrl+B` then `q` | Detach back to your shell while keeping active agents running |
 
-Inside Progress charts, switch the X-axis across active runtime, evaluation step, USD cost, LLM calls, total tokens, or experiment compute time, and click the PNG button to open a high-resolution chart in your OS viewer. On terminals without Kitty graphics (such as macOS Terminal.app or iTerm2), click any metric column header in the Overview benchmark table to open its PNG chart directly.
+Inside Progress charts, the default active-runtime view pairs the score curve with time-aligned member activity lanes underneath, showing which member worked on each node, benchmark compute windows, configured roles that stayed idle, Watchdog checks and interventions, offline pause boundaries, and outer-plus-inner lanes on two-layer workflow runs. You can also switch the X-axis across evaluation step, USD cost, LLM calls, total tokens, or experiment compute time, and click the PNG button to open a high-resolution chart in your OS viewer. On terminals without Kitty graphics (such as macOS Terminal.app or iTerm2), click any metric column header in the Overview benchmark table to open its PNG chart directly.
 
 ### Live report.md and charts
 
@@ -300,4 +411,4 @@ ForeRSI refreshes `<output-dir>/<session>/report.md` and `report_assets/` automa
 - Overview and metric progress: Summarizes the task goal, latest Watchdog report link, and baseline versus strongest verified score per condition.
 - Efficiency and cost: Breaks down active runtime, experiment compute time, deduplicated token usage across branch forks, call counts, and estimated USD spend by role, model, and node.
 - Explorations, knowledge, and measurements: Lists baseline, active, leading, mature, and recent nodes (full unpruned history lives in `explorations/lineage.sqlite3`), promoted knowledge articles, condition-grouped benchmark tables, and any pending resource cleanup notices.
-- Milestone and trajectory charts: Renders adopted milestone progression alongside the full search trajectory in animated SVG and high-DPI PNG formats, with collapsible alternate views plotted against active runtime and evaluation steps.
+- Milestone and trajectory charts: Renders adopted milestone progression alongside the full search trajectory in animated SVG and high-DPI PNG formats, pairing active-runtime curves with synchronized per-member activity and spend lanes underneath and providing collapsible alternate views across active runtime and evaluation steps.

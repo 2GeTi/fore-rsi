@@ -1,6 +1,6 @@
 use std::time::{Duration, Instant};
 
-use crate::api::schema::{
+use crate::api::types::{
     AgentPromptParams, AgentReadParams, AgentRenameParams, AgentSendKeysParams, AgentStartParams,
     AgentTarget, AgentWaitParams, EmptyParams, ErrorBody, ErrorResponse, Method,
     PaneProcessInfoParams, PaneTarget, Request,

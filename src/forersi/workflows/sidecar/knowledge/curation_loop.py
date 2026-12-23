@@ -22,6 +22,7 @@ from forersi.workflow_runtimes.turn_errors import (
     AgentTransientTurnError,
 )
 from forersi.workflow_runtimes.workspace_patches import archive_retired_workspace
+from forersi.workflow_runtimes.workspace_provisioning import compute_workspace_fingerprint
 from forersi.workflow_runtimes.workspace_reclamation import reclaim_retired_workspaces
 
 from .tools import (
@@ -150,9 +151,14 @@ async def execute_curation_decision(
 ) -> tuple[bool, tuple[str, ...]]:
     """Dispatch `decision` across batch continuation, retirement, promotion, or final completion."""
     if decision.action == "continue_curation":
+        if workflow.checkpoint.active_candidate_id:
+            workflow.checkpoint.active_candidate_continue_turns += 1
+        else:
+            workflow.checkpoint.active_candidate_continue_turns = 0
         return False, ("continue_curation",)
+    workflow.checkpoint.active_candidate_continue_turns = 0
     if decision.action == "retire_batch":
-        return retire_curation_batch(workflow, decision, curator=curator)
+        return await asyncio.to_thread(retire_curation_batch, workflow, decision, curator=curator)
     if decision.action == "promote_batch":
         return await promote_curation_batch(
             workflow,
@@ -180,8 +186,10 @@ async def promote_curation_batch(
     cand = pool.get(decision.candidate_id)
     kb_dir = workflow.item_knowledge_dir(cand)
     assert kb_dir is not None
-    resolved_diff = tree_diff or diff_knowledge_trees(
-        resolve_parent_knowledge_dir(workflow, cand), kb_dir
+    resolved_diff = tree_diff or await asyncio.to_thread(
+        diff_knowledge_trees,
+        resolve_parent_knowledge_dir(workflow, cand),
+        kb_dir,
     )
     badge = resolved_diff.compact_badge()
     pool.update(
@@ -216,24 +224,38 @@ async def promote_curation_batch(
             decision.candidate_id,
             f"## Checker Rework Requested (`{checker_name}`)\n\n{verdict.summary}",
         )
-        pool.update(decision.candidate_id, status="exploring")
+        pool.update(
+            decision.candidate_id,
+            status="exploring",
+            experiment_summary=badge,
+        )
         workflow.checkpoint.active_candidate_id = decision.candidate_id
         workflow.checkpoint.pending_feedback = (
             f"Checker rejected batch #{decision.candidate_id} promotion:\n{verdict.summary}"
         )
         return False, (f"checker_rework_batch_{decision.candidate_id}",)
 
-    mirror_knowledge_tree(kb_dir, workflow.session_directory / KNOWLEDGE_BASE_DIR_NAME)
+    await asyncio.to_thread(
+        mirror_knowledge_tree,
+        kb_dir,
+        workflow.session_directory / KNOWLEDGE_BASE_DIR_NAME,
+    )
     workflow.request_report_refresh()
 
     sync_note = ""
+    sync_target = effective_sync_target_dir(workflow, decision)
     if decision.sync_target_dir is not None:
-        workflow.checkpoint.sync_target_dir = decision.sync_target_dir or None
-    if decision.sync_target_dir:
-        target_path = Path(decision.sync_target_dir).resolve()
-        mirror_knowledge_tree(kb_dir, target_path)
+        workflow.checkpoint.sync_target_dir = sync_target
+    if sync_target:
+        target_path = Path(sync_target).resolve()
+        await asyncio.to_thread(mirror_knowledge_tree, kb_dir, target_path)
         sync_note = f"\n\nSynced verified knowledge tree to `{target_path}`."
 
+    verified_fp = (
+        await asyncio.to_thread(compute_workspace_fingerprint, Path(cand.code_workspace_path))
+        if cand.code_workspace_path and Path(cand.code_workspace_path).is_dir()
+        else cand.verified_workspace_fingerprint
+    )
     pool.append_record(
         decision.candidate_id,
         f"## Checker Approved (`{checker_name}`)\n\n{verdict.summary}{sync_note}",
@@ -241,6 +263,7 @@ async def promote_curation_batch(
     pool.update(
         decision.candidate_id,
         status="mature",
+        verified_workspace_fingerprint=verified_fp,
         experiment_summary=badge,
         analysis_summary=decision.analysis_summary,
         checker_name=checker_name,
@@ -267,7 +290,7 @@ async def finish_curation_session(
     baseline = workflow.baseline_item()
     base_kb = workflow.item_knowledge_dir(baseline) if baseline is not None else None
     overall_diff = (
-        diff_knowledge_trees(base_kb, latest_kb)
+        await asyncio.to_thread(diff_knowledge_trees, base_kb, latest_kb)
         if latest_kb is not None and latest_kb.is_dir()
         else None
     )
@@ -297,14 +320,15 @@ async def finish_curation_session(
     if decision.sync_target_dir is not None:
         workflow.checkpoint.sync_target_dir = sync_target
     if latest_kb is not None and latest_kb.is_dir():
-        mirror_knowledge_tree(
+        await asyncio.to_thread(
+            mirror_knowledge_tree,
             latest_kb,
             workflow.session_directory / KNOWLEDGE_BASE_DIR_NAME,
         )
         workflow.request_report_refresh()
         if sync_target:
             target_path = Path(sync_target).resolve()
-            mirror_knowledge_tree(latest_kb, target_path)
+            await asyncio.to_thread(mirror_knowledge_tree, latest_kb, target_path)
             if latest_mature is not None and latest_mature.exploration_id is not None:
                 pool.append_record(
                     latest_mature.exploration_id,
@@ -335,10 +359,13 @@ def retire_curation_batch(
     cand = pool.get(decision.candidate_id)
     parent_kb = resolve_parent_knowledge_dir(workflow, cand)
     parent_ws = parent_kb.parent if parent_kb is not None else None
+    retired_fp: str | None = None
     if cand.code_workspace_path and Path(cand.code_workspace_path).is_dir():
+        ws_path = Path(cand.code_workspace_path)
+        retired_fp = compute_workspace_fingerprint(ws_path)
         cand_dir = pool.item_directory(decision.candidate_id, cand.name)
         archive_retired_workspace(
-            Path(cand.code_workspace_path),
+            ws_path,
             cand_dir / "workspace.patch",
             base_checkout=parent_ws,
         )
@@ -349,6 +376,7 @@ def retire_curation_batch(
     pool.update(
         decision.candidate_id,
         status="retired",
+        verified_workspace_fingerprint=retired_fp or cand.verified_workspace_fingerprint,
         analysis_summary=decision.analysis_summary,
         branch_stop_reason=decision.analysis_summary,
     )

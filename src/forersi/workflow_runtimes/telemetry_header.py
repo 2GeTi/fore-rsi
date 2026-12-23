@@ -1,21 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Natural-language situational check-in briefing and read-only global Stigmergy snapshot builders.
+"""Workflow-neutral situational briefing and read-only global Stigmergy snapshot builders.
 
-Eliminates sycophancy bias, single-baseline reference illusions, and robotic JSON/tag-wall
-numbness with zero LLM token overhead:
-  1. `build_zero_prose_telemetry_header(...)` feeds `Checker`, `Watchdog`, and `RsiDefaultWorkflow`
-     a clear, conversational human-lead situational briefing grounded 100% in raw on-disk facts
-     (zero author self-praise): worker vs oversight LLM spend share (`Watchdog` + `Checker` +
-     outer `Supervisor`), `#0` vs frontier vs external floor/target gaps (calling out any untouched
-     stronger external floor or cloned repo), workspace and `shared/` code footprint, per-node
-     duration/token/USD and multi-anchor measurements (`vs #0`, `vs parent`, `vs Floor`,
-     `vs Target`), raw `git diff --numstat` + untracked files, and live `InFlightPulseMonitor`
-     context-compaction, unprobed-write, and tool-error streaks.
-  2. `build_global_situation_snapshot(...)` projects the shared on-disk Stigmergy state onto a
-     readable live team status note for `Coordinator` whenever the human operator interacts or
-     tasks are revised, without placing `Coordinator` in the critical path of worker slots.
+Projects raw on-disk session state into plain conversational check-in briefings with zero LLM
+token overhead and zero workflow-specific checkpoint schema leaks:
+  1. `build_zero_prose_telemetry_header(...)` gives `Checker`, `Watchdog`, and `RsiDefaultWorkflow`
+     first-screen structural footprint facts (`#0 -> frontier` and active-slot `Base -> Current`
+     line deltas, touched subsystem sibling density, and symbol call chains), worker vs oversight
+     spend split, evaluation or workflow-authored progress ledgers, per-node diffs, and live
+     `InFlightPulseMonitor` activity.
+  2. `build_global_situation_snapshot(...)` projects live team, budget, and frontier state for
+     `Coordinator` turns without placing `Coordinator` on the critical path of worker slots.
 """
 
 from __future__ import annotations
@@ -23,95 +19,106 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
-from collections.abc import Mapping, Sequence
+import threading
+from collections import OrderedDict
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
+from dataclasses import dataclass
 from pathlib import Path
 from statistics import median
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
-from forersi.agent_runtimes.usage import (
-    SessionUsageSummary,
-    format_token_count,
-    format_usd,
-)
+from forersi.agent_runtimes.usage import SessionUsageSummary, format_token_count, format_usd
 from forersi.config import WorkflowConfig
+from forersi.utils.paths import write_private_text
 from forersi.utils.prompt_renderer import format_human_wake_reasons
 from forersi.utils.research_fetch import (
     NETWORK_REACHABILITY_ENV_VAR,
     count_cached_corpus_entries,
     extract_session_untested_leads,
 )
+from forersi.workflow_runtimes import exploration_pool as pool_mod
+from forersi.workflow_runtimes import (
+    loader,
+    task_state,
+)
+from forersi.workflow_runtimes import metric_comparisons as mc
+from forersi.workflow_runtimes import oversight_spend as spend_mod
+from forersi.workflow_runtimes import workspace_change_ledger as ledger_mod
 from forersi.workflow_runtimes.experiment_report import (
     EXPERIMENT_REPORT_FILENAME,
     ExperimentMetricResult,
 )
-from forersi.workflow_runtimes.exploration_pool import (
-    ACTIVE_EXPLORATION_STATUSES,
-    EXPLORATION_DB_FILENAME,
-    EXPLORATIONS_DIR_NAME,
-    ExplorationItem,
-    ExplorationPool,
-    collect_workspace_code_footprint,
-    compute_settled_since_primary_advance,
-    count_trailing_local_self_retirements,
-    count_trailing_zero_hardware_retirements,
-    is_zero_hardware_local_retirement,
-)
+from forersi.workflow_runtimes.exploration_pool import ExplorationItem, ExplorationPool
 from forersi.workflow_runtimes.inflight_pulse import MemberInFlightPulse
 from forersi.workflow_runtimes.knowledge_base import KnowledgeBase
 from forersi.workflow_runtimes.metric_comparisons import (
     BASELINE_ID,
+    AnchorDelta,
     ComparisonKey,
     MeasuredBaseline,
-    build_reference_match_tokens,
-    comparable_groups,
-    comparison_baseline,
-    comparison_key,
-    count_nodes_referencing_token,
     evaluate_landmark_gaps,
-    format_improvement_percent,
-    format_landmark_number,
-    group_measurements,
-    improvement_percent,
-    relative_improvement_percent,
 )
-from forersi.workflow_runtimes.oversight_spend import (
-    OversightSpendBreakdown,
-    collect_richer_session_usage,
-    compute_oversight_spend_breakdown,
-    format_oversight_split_clause,
-    read_checkpoint_json,
-)
+from forersi.workflow_runtimes.oversight_spend import compute_oversight_spend_breakdown
+from forersi.workflow_runtimes.session_location import read_session_workflow_record
 from forersi.workflow_runtimes.shared_docs import SHARED_DIR_NAME
-from forersi.workflow_runtimes.task_state import (
-    REFERENCE_LANDMARKS_FILENAME,
-    ReferenceLandmark,
-    read_latest_task_revision,
-    read_reference_landmarks,
-    read_task_budgets,
-    read_task_stop,
-)
+from forersi.workflow_runtimes.task_state import REFERENCE_LANDMARKS_FILENAME, ReferenceLandmark
 from forersi.workflow_runtimes.watchdog_reports import WatchdogReports
-from forersi.workflow_runtimes.workspace_change_ledger import (
-    WORKSPACE_PATCH_FILENAME,
-    collect_session_shared_diff_lines,
-    collect_workspace_file_deltas,
-    collect_workspace_numstat_lines,
-)
 
 if TYPE_CHECKING:
     from forersi.workflow_runtimes.task_pool_workflow import TaskPoolWorkflow
 
+WORKFLOW_TELEMETRY_SUMMARY_FILENAME = "telemetry_summary.json"
+_UNSET_PARENT = object()
+
 __all__ = [
+    "WORKFLOW_TELEMETRY_SUMMARY_FILENAME",
     "build_global_situation_snapshot",
     "build_zero_prose_telemetry_header",
     "collect_session_telemetry_metrics",
+    "resolve_cache_subdirs",
     "summarize_full_evaluation_durations",
+    "write_workflow_telemetry_summary",
 ]
+
+_SETTLED_CACHE_MAXSIZE = 512
+_SETTLED_CACHE_LOCK = threading.Lock()
+_SETTLED_DIFF_CACHE: OrderedDict[tuple[object, ...], object] = OrderedDict()
+_EXPERIMENTER_CACHE: dict[str, bool] = {}
+
+
+@dataclass(frozen=True, slots=True)
+class _SessionTelemetryContext:
+    """Unified read-only on-disk snapshot shared across briefing, snapshot, and metric builders."""
+
+    session_dir: Path
+    pool: ExplorationPool | None
+    items: tuple[ExplorationItem, ...]
+    items_by_id: dict[str, ExplorationItem]
+    settled_candidates: tuple[ExplorationItem, ...]
+    mature_candidates: tuple[ExplorationItem, ...]
+    usage: SessionUsageSummary
+    eff_budget: spend_mod.EffectiveSessionBudgetSnapshot
+    spend_split: spend_mod.OversightSpendBreakdown
+    landmarks: tuple[ReferenceLandmark, ...]
+    checkpoint_data: Mapping[str, object]
+    uses_experimenter: bool
+    workflow_summary_lines: tuple[str, ...]
+    agent_states: dict[str, Mapping[str, object]]
+
+
+@dataclass(frozen=True, slots=True)
+class _FrontierSummary:
+    """Single-pass `#0` vs frontier vs external floor/target projection and milestone status."""
+
+    rows: list[str]
+    best_gain_by_item: dict[str, float]
+    baselines_by_key: dict[ComparisonKey, MeasuredBaseline]
+    has_unmet_milestone: bool
 
 
 # ------------------------------------------------------------------
-# Primary first-screen situational briefing and global Stigmergy builders
+# Primary first-screen situational briefing, Stigmergy snapshot, and metrics
 # ------------------------------------------------------------------
 
 
@@ -126,481 +133,384 @@ def build_zero_prose_telemetry_header(
     network_reachability: str | None = None,
     principle_reanchor_paths: Sequence[str] = (),
     companion_session_directory: Path | None = None,
+    review_tree_delta: Mapping[str, object] | None = None,
 ) -> str:
     """Render an objective, conversational on-disk situational briefing free of author self-praise."""
-    resolved = session_directory.expanduser().resolve()
-    db_path = resolved / EXPLORATIONS_DIR_NAME / EXPLORATION_DB_FILENAME
-    items: list[ExplorationItem] = []
-    pool: ExplorationPool | None = None
-    if db_path.is_file():
-        with suppress(OSError, sqlite3.Error, ValueError):
-            pool = ExplorationPool(resolved, read_only=True)
-            items = pool.list()
-    usage = collect_richer_session_usage(resolved, items=items)
-    spend_split = compute_oversight_spend_breakdown(
-        resolved,
-        usage,
-        companion_session_directory=companion_session_directory,
+    ctx = _load_session_telemetry_context(
+        session_directory, companion_session_directory=companion_session_directory
     )
-    landmarks = read_reference_landmarks(resolved)
+    full_p50, full_eval_clause = summarize_full_evaluation_durations(
+        ctx.items, active_seconds=ctx.usage.active_seconds
+    )
     metrics = collect_session_telemetry_metrics(
-        resolved,
+        ctx.session_dir,
         pulses=pulses,
         network_reachability=network_reachability,
-        items=items,
-        usage=usage,
-        spend_split=spend_split,
+        _ctx=ctx,
+        _full_eval_p50=full_p50,
     )
-    frontier_rows, gain_by_item, baselines_by_key = summarize_frontier_ledger(
-        items,
-        landmarks=landmarks,
-        session_directory=resolved,
+    show_eval = ctx.uses_experimenter or any(
+        it.measurements or it.prior_stage_evaluations for it in ctx.items
     )
-
-    settled_candidates = [
-        it
-        for it in items
-        if it.exploration_id != BASELINE_ID and it.status in ("mature", "retired")
-    ]
-    mature_candidates = [it for it in settled_candidates if it.status == "mature"]
-    promo_rate = (
-        f"{len(mature_candidates)}/{len(settled_candidates)}" if settled_candidates else "0/0"
-    )
-
-    companion_note = ""
-    if spend_split.companion_session_name is not None and spend_split.companion_layer_label:
-        combined_usd = usage.total.cost_usd + spend_split.companion_total_usage.cost_usd
-        combined_tok = usage.total.total_tokens + spend_split.companion_total_usage.total_tokens
-        companion_note = (
-            f", plus {spend_split.companion_layer_label} session "
-            f"`{spend_split.companion_session_name}` at "
-            f"{format_usd(spend_split.companion_total_usage.cost_usd)} for "
-            f"{format_token_count(combined_tok)} tokens / {format_usd(combined_usd)} combined"
+    frontier = _FrontierSummary([], {}, {}, False)
+    if show_eval:
+        frontier = summarize_frontier_ledger(
+            ctx.items, landmarks=ctx.landmarks, session_directory=ctx.session_dir
         )
-    split_clause = format_oversight_split_clause(spend_split)
 
-    wake_clause = (
-        f" Why I am checking in with you now: {format_human_wake_reasons(wake_reasons)}."
-        if wake_reasons
-        else ""
-    )
+    wake_txt = ""
+    if wake_reasons:
+        wake_txt = f" Why I am checking in with you now: {format_human_wake_reasons(wake_reasons)}."
+    hint = "raw code and `artifacts/`" if show_eval else "candidate modules and verification logs"
+    settled_n, mature_n = len(ctx.settled_candidates), len(ctx.mature_candidates)
+    promo = f"{mature_n}/{settled_n}" if settled_n else "0/0"
     lines = [
-        f"Here is the live on-disk picture for session `{resolved.name}` (please open the raw "
-        f"code and `artifacts/` directly before reading any author narrative).{wake_clause}",
-        f"- Runtime and spend so far: {int(usage.active_seconds or 0)}s active elapsed, "
-        f"{format_token_count(usage.total.total_tokens)} tokens "
-        f"({format_usd(usage.total.cost_usd)}{companion_note}). {split_clause}. "
-        f"Settled candidate promotions: {promo_rate}.",
+        f"Here is the live on-disk picture for session `{ctx.session_dir.name}` (please open the {hint} directly before reading any author narrative).{wake_txt}",
+        *_build_screen1_footprint_lines(ctx, pulses=pulses, review_tree_delta=review_tree_delta),
+        f"- Runtime and spend so far: {_format_budget_and_spend_summary(ctx, own_first=True)}. Settled candidate promotions: {promo}.",
     ]
+
+    cur_elapsed = float(ctx.eff_budget.effective_elapsed_seconds or ctx.usage.active_seconds or 0.0)
+    if show_eval:
+        scored = [
+            it
+            for it in ctx.items
+            if it.prior_stage_evaluations or any(m.value is not None for m in it.measurements)
+        ]
+        if not scored:
+            comb_usd = format_usd(ctx.eff_budget.combined_usage.total.cost_usd)
+            lines.append(
+                f"- Cumulative evaluation ledger (unmasked since session start): 0 formal `Experimenter` "
+                f"evaluations recorded ({int(cur_elapsed)}s elapsed, {comb_usd} combined spent, zero scored nodes)."
+            )
+        else:
+            non_base = sum(1 for it in scored if it.exploration_id != BASELINE_ID)
+            ev_ts = [
+                float(it.measured_at_seconds) for it in scored if it.measured_at_seconds is not None
+            ]
+            since_ev = max(0, int(cur_elapsed - max(ev_ts, default=0.0)))
+            mat_ts = [
+                float(t)
+                for it in ctx.mature_candidates
+                if (t := it.completed_at_seconds or it.measured_at_seconds) is not None
+            ]
+            since_mat = f"0 non-baseline `mature` promotions across {int(cur_elapsed)}s runtime"
+            if mat_ts:
+                since_mat = f"{max(0, int(cur_elapsed - max(mat_ts)))}s since last promoted `mature` candidate"
+            lines.append(
+                f"- Cumulative evaluation ledger (unmasked since session start): {len(scored)} scored "
+                f"node(s) ({non_base} non-baseline), {since_ev}s since last evaluation, {since_mat}."
+            )
+
+    if ctx.workflow_summary_lines:
+        lines.extend(ctx.workflow_summary_lines)
+    elif not show_eval:
+        active_st = pool_mod.ACTIVE_EXPLORATION_STATUSES
+        active_n = sum(
+            1 for it in ctx.items if it.exploration_id != BASELINE_ID and it.status in active_st
+        )
+        lines.append(
+            f"- Candidate progress ledger (unmasked since session start): {settled_n} settled "
+            f"candidate(s) ({mature_n} promoted `mature`), {active_n} active checkout(s) in flight."
+        )
 
     if prior_expectation:
-        lines.extend(format_checkin_reconciliation_lines(metrics, prior_expectation))
+        exp_txt = (
+            str(prior_expectation.get("expected_delta_evidence") or "").strip() or "none recorded"
+        )
+        reason_txt = format_human_wake_reasons(
+            str(prior_expectation.get("prior_due_reason") or "").strip() or "initial"
+        )
+        prev = prior_expectation.get("last_checkin_metrics")
+        pmap = prev if isinstance(prev, Mapping) else {}
+        specs = (
+            ("elapsed_seconds", "elapsed", "s"),
+            ("nodes_total", "total nodes", ""),
+            ("settled_nodes", "settled", ""),
+            ("mature_non_baseline", "promoted mature", ""),
+            ("cached_fulltext_papers", "unpacked papers", ""),
+            ("cached_external_repos", "cloned repos", ""),
+            ("compactions", "compactions", ""),
+        )
+        d_parts = [
+            f"{lbl} {_coerce_int(metrics.get(k)) - _coerce_int(pmap.get(k)):+d}{s} (now {_coerce_int(metrics.get(k))}{s})"
+            for k, lbl, s in specs
+        ]
+        lines.append(
+            f"- What changed since our last check-in (triggered earlier by {reason_txt}): "
+            f"last time you expected `{exp_txt}`. Since then on disk: {', '.join(d_parts)}."
+        )
 
-    budget_left = coerce_int(metrics["budget_remaining_seconds"])
-    budget_left_txt = f"{budget_left}s remaining" if budget_left >= 0 else "unbounded time budget"
+    def step_age_seconds(entry: Mapping[str, object] | None) -> int | None:
+        raw = (entry or {}).get("turn_started_at_seconds")
+        if isinstance(raw, int | float) and not isinstance(raw, bool):
+            return max(0, int(cur_elapsed - float(raw)))
+        return None
+
+    b_left = _coerce_int(metrics["budget_remaining_seconds"])
+    b_txt = f"{b_left}s remaining" if b_left >= 0 else "unbounded time budget"
     slot_comp = (
         ", ".join(f"{p.member} ({p.compaction_events}x)" for p in pulses if p.compaction_events > 0)
         or "none"
     )
-    _, full_eval_durations_clause = summarize_full_evaluation_durations(
-        items,
-        active_seconds=usage.active_seconds,
+    pulsed = {p.member for p in pulses}
+    unpulsed: list[str] = []
+    for m, e in ctx.agent_states.items():
+        if m not in pulsed and e.get("role") != "Coordinator" and e.get("state") == "running":
+            age_s = step_age_seconds(e)
+            age_lbl = f"{age_s}s in step" if age_s is not None else "running"
+            unpulsed.append(f"`{m}` on `{e.get('step') or 'active_turn'}` ({age_lbl})")
+    unsettled_txt = f"; active unsettled steps: {'; '.join(unpulsed)}" if unpulsed else ""
+    eval_dur_txt = f" ({full_eval_clause})" if show_eval else ""
+    lines.append(
+        f"- Pacing and context health: {metrics['elapsed_seconds']}s elapsed ({b_txt}), "
+        f"settling {metrics['pace_settled_per_min']} node(s)/min with median node duration "
+        f"{metrics['node_duration_p50_sec']}s{eval_dur_txt}; in-flight context compactions: {slot_comp}{unsettled_txt}."
     )
-    items_by_id = {it.exploration_id: it for it in items if it.exploration_id is not None}
-    distinct_touched_files, recent_file_touches_txt = summarize_settled_file_touches(
-        pool,
-        settled_candidates,
-        items_by_id=items_by_id,
+
+    sh_root = ctx.session_dir / SHARED_DIR_NAME
+    intent_txt = _format_shared_doc(
+        sh_root / "operator_intent.md", "shared/operator_intent.md", "missing"
     )
-    recent_promotions_txt = summarize_recent_promotion_gains(
-        mature_candidates,
-        items_by_id=items_by_id,
-        baselines_by_key=baselines_by_key,
+    cache_txt = (
+        f"{metrics['cached_fulltext_papers']} unpacked full-text paper(s) in `cache/literature/`, "
+        f"{metrics['cached_external_repos']} cloned external repo(s) in `cache/repos/`"
     )
-    profile_path = resolved / SHARED_DIR_NAME / "target_profile.md"
-    profile_summary = (
-        format_shared_file_footprint(profile_path, "shared/target_profile.md")
-        if profile_path.is_file()
-        else "`shared/target_profile.md` not written yet"
-    )
-    intent_path = resolved / SHARED_DIR_NAME / "operator_intent.md"
-    intent_summary = (
-        format_shared_file_footprint(intent_path, "shared/operator_intent.md")
-        if intent_path.is_file()
-        else "`shared/operator_intent.md` missing"
-    )
-    corpus_path = resolved / SHARED_DIR_NAME / "research_corpus.md"
-    corpus_summary = (
-        f", {format_shared_file_footprint(corpus_path, 'shared/research_corpus.md')}"
-        if corpus_path.is_file()
-        else ""
-    )
-    runbook_path = resolved / SHARED_DIR_NAME / "experiment_runbook.md"
-    runbook_summary = (
-        f", {format_shared_file_footprint(runbook_path, 'shared/experiment_runbook.md')}"
-        if runbook_path.is_file()
-        else ""
-    )
-    shared_landmarks_path = resolved / SHARED_DIR_NAME / REFERENCE_LANDMARKS_FILENAME
-    if landmarks:
-        source_tag = (
-            "from task charter + `shared/reference_landmarks.json`"
-            if shared_landmarks_path.is_file()
-            else "from task charter"
+    distinct_files: set[str] = set()
+    recent_list: list[str] = []
+    if ctx.pool is not None and ctx.settled_candidates:
+        recent_ids = {it.exploration_id for it in ctx.settled_candidates[-5:] if it.exploration_id}
+        for item in ctx.settled_candidates:
+            if not (eid := item.exploration_id):
+                continue
+            deltas = _item_deltas(ctx, item)
+            distinct_files.update(rel for rel, _, _ in deltas)
+            if eid in recent_ids:
+                shown = (
+                    ", ".join(f"`{rel}` (+{a}/-{r})" for rel, a, r in deltas[:3])
+                    if deltas
+                    else "0 files (+0/-0)"
+                )
+                more = f" (+{len(deltas) - 3} more)" if len(deltas) > 3 else ""
+                recent_list.append(f"#{eid} [{item.status}]: {shown}{more}")
+    recent_touches = "; ".join(recent_list) if recent_list else "none yet"
+    net_tag = metrics["network_reachability"]
+
+    if show_eval:
+        prof_txt = _format_shared_doc(
+            sh_root / "target_profile.md", "shared/target_profile.md", "not written yet"
         )
-        landmarks_summary = f"{len(landmarks)} external reference anchor(s) ({source_tag})"
+        opt_docs = "".join(
+            f", {_format_shared_doc(sh_root / n, f'shared/{n}')}"
+            for n in ("research_corpus.md", "experiment_runbook.md")
+            if (sh_root / n).is_file()
+        )
+        lm_txt = "no external anchors declared yet (open frontier anchored on #0 and target_profile invariants)"
+        if ctx.landmarks:
+            has_lm_json = (sh_root / REFERENCE_LANDMARKS_FILENAME).is_file()
+            lm_src = (
+                "from task charter + `shared/reference_landmarks.json`"
+                if has_lm_json
+                else "from task charter"
+            )
+            lm_txt = f"{len(ctx.landmarks)} external reference anchor(s) ({lm_src})"
+        promo_entries: list[str] = []
+        for it in ctx.mature_candidates[-5:]:
+            ieid, ad = it.exploration_id or "?", set(it.adopted_conditions)
+            if not ad:
+                promo_entries.append(f"#{ieid} stepping-stone")
+                continue
+            prim = next(
+                (
+                    m
+                    for m in it.measurements
+                    if m.condition in ad and m.status == "valid" and m.value is not None
+                ),
+                None,
+            )
+            if prim is None or prim.value is None:
+                promo_entries.append(f"#{ieid} (unmeasured)")
+                continue
+            usuf = f" {prim.unit}" if prim.unit else ""
+            rid = it.provisioned_from_parent_id or (
+                it.parent_exploration_ids[0] if it.parent_exploration_ids else BASELINE_ID
+            )
+            rval = _ancestor_metric_val(rid, prim, ctx.items_by_id, frontier.baselines_by_key)
+            if (
+                rval is None
+                and (fb := frontier.baselines_by_key.get(mc.comparison_key(prim))) is not None
+            ):
+                rid, rval = fb.source.exploration_id, fb.value
+            v_txt = f"{mc.format_landmark_number(prim.value)}{usuf}"
+            if rval is None:
+                promo_entries.append(f"#{ieid} {v_txt}")
+            else:
+                pct = mc.relative_improvement_percent(prim, rval)
+                p_txt = f" / {mc.format_improvement_percent(pct)}" if pct is not None else ""
+                promo_entries.append(
+                    f"#{ieid} {v_txt} ({mc.format_landmark_number(prim.value - rval, signed=True)}{usuf}{p_txt} vs #{rid})"
+                )
+        promos = ", ".join(promo_entries) or "none yet"
+        streak_parts: list[str] = []
+        if (sr := _coerce_int(metrics["local_self_retire_streak"])) > 0:
+            streak_parts.append(
+                f"{sr} consecutive unilateral self-retirement(s) without Checker review"
+            )
+        if (zhw := _coerce_int(metrics["zero_hardware_retire_streak"])) > 0:
+            streak_parts.append(
+                f"{zhw} trailing zero-hardware local self-retirement(s) (`has_experiment=False`)"
+            )
+        streaks = "".join(f"{s}, " for s in streak_parts)
+        adv_lbl = (
+            "settled node(s) without crossing an unbeaten floor/leaderboard target"
+            if frontier.has_unmet_milestone
+            else "settled node(s) since last primary frontier advance"
+        )
+        lines.append(
+            f"- Primary research and shared anchors (network is `{net_tag}`): {metrics['study_rounds']} study round(s) "
+            f"completed, {cache_txt}, {intent_txt}, {prof_txt}{opt_docs}, and {lm_txt}."
+        )
+        lines.append(
+            f"- Exploration file-touch diversity and promotion momentum: {len(distinct_files)} distinct workspace file(s) "
+            f"modified across {settled_n} settled candidate(s), {mature_n} promoted non-baseline node(s) ({promos}), "
+            f"{metrics['settled_since_primary_advance']} {adv_lbl}, {streaks}{metrics['untested_corpus_leads']} "
+            f"untested lead(s) waiting in `shared/research_corpus.md`; recent settled touches: {recent_touches}."
+        )
     else:
-        landmarks_summary = "no external anchors declared yet (open frontier anchored on #0 and target_profile invariants)"
-
-    self_retire_streak = coerce_int(metrics.get("local_self_retire_streak"))
-    self_retire_clause = (
-        f"{self_retire_streak} consecutive unilateral self-retirement(s) without Checker review, "
-        if self_retire_streak > 0
-        else ""
-    )
-    zero_hw_streak = coerce_int(metrics.get("zero_hardware_retire_streak"))
-    zero_hw_clause = (
-        f"{zero_hw_streak} trailing zero-hardware local self-retirement(s) (`has_experiment=False`), "
-        if zero_hw_streak > 0
-        else ""
-    )
-    has_unbeaten_milestone = has_unmet_floor_or_leaderboard_target(items, landmarks)
-    advance_label = (
-        "settled node(s) without crossing an unbeaten floor/leaderboard target"
-        if has_unbeaten_milestone
-        else "settled node(s) since last primary frontier advance"
-    )
-    lines.extend(
-        [
-            f"- Pacing and context health: {metrics['elapsed_seconds']}s elapsed ({budget_left_txt}), "
-            f"settling {metrics['pace_settled_per_min']} node(s)/min with median node duration "
-            f"{metrics['node_duration_p50_sec']}s ({full_eval_durations_clause}); "
-            f"in-flight context compactions: {slot_comp}.",
-            f"- Primary research and shared anchors (network is `{metrics['network_reachability']}`): "
-            f"{metrics['study_rounds']} study round(s) completed, {metrics['cached_fulltext_papers']} "
-            f"unpacked full-text paper(s) in `cache/literature/`, {metrics['cached_external_repos']} "
-            f"cloned external repo(s) in `cache/repos/`, {intent_summary}, {profile_summary}"
-            f"{corpus_summary}{runbook_summary}, and {landmarks_summary}.",
-            f"- Exploration file-touch diversity and promotion momentum: {distinct_touched_files} "
-            f"distinct workspace file(s) modified across {len(settled_candidates)} settled candidate(s), "
-            f"{metrics['mature_non_baseline']} promoted non-baseline node(s) ({recent_promotions_txt}), "
-            f"{metrics['settled_since_primary_advance']} {advance_label}, "
-            f"{self_retire_clause}{zero_hw_clause}{metrics['untested_corpus_leads']} untested "
-            f"lead(s) still waiting in `shared/research_corpus.md`; "
-            f"recent settled file touches: {recent_file_touches_txt}.",
-        ]
-    )
-
-    baseline_item = next((it for it in items if it.exploration_id == BASELINE_ID), None)
-    base_ws_lines: int | None = None
-    if baseline_item and baseline_item.code_workspace_path:
-        base_fp = collect_workspace_code_footprint(Path(baseline_item.code_workspace_path))
-        if coerce_int(base_fp["source_files"]) > 0:
-            base_ws_lines = coerce_int(base_fp["total_lines"])
-    lead_item = next(
-        (
-            it
-            for it in reversed(items)
-            if it.exploration_id != BASELINE_ID
-            and it.status in ("mature", "exploring", "queued_for_experiment")
-            and it.code_workspace_path
-            and Path(it.code_workspace_path).is_dir()
-        ),
-        baseline_item,
-    )
-    shared_dir = resolved / SHARED_DIR_NAME
-    recent_shared = list_recent_shared_files(shared_dir)
-    recent_shared_txt = (
-        f"; recently touched in `shared/`: {', '.join(f'`{name}`' for name in recent_shared)}"
-        if recent_shared
-        else ""
-    )
-    if lead_item is not None and lead_item.code_workspace_path:
-        fp = collect_workspace_code_footprint(
-            Path(lead_item.code_workspace_path),
-            shared_directory=shared_dir,
-            baseline_total_lines=base_ws_lines,
-        )
-        raw_top = fp["top_largest_files"]
-        top_txt = (
-            ", ".join(f"`{name}` ({cnt}L)" for name, cnt in raw_top)
-            if isinstance(raw_top, list) and raw_top
-            else "none"
-        )
-        delta_val = fp["delta_vs_baseline_lines"]
-        delta_txt = (
-            f" ({'+' if int(delta_val) >= 0 else ''}{delta_val} lines vs `#0`)"
-            if isinstance(delta_val, int)
-            else ""
+        lines.append(
+            f"- Charter and primary cache anchors (network is `{net_tag}`): {intent_txt}, {cache_txt}."
         )
         lines.append(
-            f"- Codebase footprint on lead checkout `#{lead_item.exploration_id}`: "
-            f"{fp['source_files']} source file(s) totaling {fp['total_lines']} lines{delta_txt}, "
-            f"largest files: {top_txt}; `shared/` holds {fp['shared_files']} file(s) "
-            f"({fp['shared_total_lines']} lines){recent_shared_txt}."
-        )
-    elif shared_dir.is_dir():
-        fp = collect_workspace_code_footprint(None, shared_directory=shared_dir)
-        lines.append(
-            f"- Shared directory footprint: {fp['shared_files']} file(s) "
-            f"({fp['shared_total_lines']} lines){recent_shared_txt}."
+            f"- Candidate file-touch diversity and promotion momentum: {len(distinct_files)} distinct file(s) modified "
+            f"across {settled_n} settled candidate(s), {mature_n} promoted non-baseline `mature` candidate(s); "
+            f"recent settled touches: {recent_touches}."
         )
 
-    reanchor_members = [p.member for p in pulses if p.compactions_since_principle_read >= 1]
-    if reanchor_members:
-        paths_txt = (
-            ", ".join(f"`{p}`" for p in principle_reanchor_paths)
-            or "the primary principle guides and `shared/operator_intent.md`"
-        )
-        joined_members = ", ".join(f"`{m}`" for m in reanchor_members)
+    if reanchor := [p.member for p in pulses if p.compactions_since_principle_read >= 1]:
+        p_txt = "the primary principle guides and `shared/operator_intent.md`"
+        if principle_reanchor_paths:
+            p_txt = ", ".join(f"`{p}`" for p in principle_reanchor_paths)
         lines.append(
-            f"- Compaction drift watch: {joined_members} compacted context without yet re-reading "
-            f"{paths_txt}."
+            f"- Compaction drift watch: {', '.join(f'`{m}`' for m in reanchor)} compacted context without yet re-reading {p_txt}."
         )
     if first_lap_summary:
-        raw_horizon = first_lap_summary.get("verification_horizon_sec")
-        horizon_clause = (
-            f"within {int(raw_horizon)}s"
-            if isinstance(raw_horizon, int | float)
-            and not isinstance(raw_horizon, bool)
-            and int(raw_horizon) > 0
-            else "on the next settled post-switch wave"
-        )
+        rh = first_lap_summary.get("verification_horizon_sec")
+        h_txt = "on the next settled post-switch wave"
+        if isinstance(rh, int | float) and not isinstance(rh, bool) and int(rh) > 0:
+            h_txt = f"within {int(rh)}s"
         lines.append(
-            "- Active workflow-switch first-lap hypothesis: "
-            f"mounted `{first_lap_summary.get('switched_workflow_dir', '')}` targeting "
-            f"{first_lap_summary.get('target_mechanism', '')}; we expect "
-            f"{first_lap_summary.get('expected_observable_delta', '')} {horizon_clause} (falsified if "
-            f"{first_lap_summary.get('falsification_signal', '')}); "
-            f"{first_lap_summary.get('slots_on_active_workflow', 0)} slot(s) currently run the new "
-            f"workflow and {first_lap_summary.get('slots_pinned_to_legacy_workflow', 0)} legacy "
-            "slot(s) are still draining."
+            f"- Active workflow-switch first-lap hypothesis: mounted `{first_lap_summary.get('switched_workflow_dir', '')}` "
+            f"targeting {first_lap_summary.get('target_mechanism', '')}; we expect {first_lap_summary.get('expected_observable_delta', '')} "
+            f"{h_txt} (falsified if {first_lap_summary.get('falsification_signal', '')}); "
+            f"{first_lap_summary.get('slots_on_active_workflow', 0)} slot(s) currently run the new workflow and "
+            f"{first_lap_summary.get('slots_pinned_to_legacy_workflow', 0)} legacy slot(s) are still draining."
         )
 
-    lines.append(
-        "\nWhere the numbers stand against `#0` and external floors/targets:"
-        if landmarks
-        else "\nWhere the numbers stand against `#0` baseline:"
-    )
-    lines.extend(frontier_rows)
+    if show_eval:
+        hdr = "\nWhere the numbers stand against `#0` baseline:"
+        if ctx.landmarks:
+            hdr = "\nWhere the numbers stand against `#0` and external floors/targets:"
+        lines.extend([hdr, *frontier.rows])
 
-    target_set = {str(cid) for cid in candidate_ids if str(cid).strip()}
-    inspected_items = (
-        [it for it in items if it.exploration_id in target_set]
-        if target_set
-        else [it for it in items if it.status in ACTIVE_EXPLORATION_STATUSES or it in items[-4:]]
-    )
-    if inspected_items and pool is not None:
-        lines.append(
-            "\nNodes to inspect directly on disk (spend, measurements, and raw file changes):"
+    lines.extend(
+        _build_inspected_nodes_lines(
+            ctx, candidate_ids=candidate_ids, frontier=frontier, show_eval_pool=show_eval
         )
-        for item in inspected_items:
-            eid = item.exploration_id or "?"
-            node_usage = usage.by_node.get(eid)
-            tok_txt = format_token_count(node_usage.total_tokens) if node_usage else "0"
-            usd_val = node_usage.cost_usd if node_usage else 0.0
-            gain = gain_by_item.get(eid)
-            cost_per_pct = (
-                f", {format_usd(usd_val / gain)} per 1% gain"
-                if (gain is not None and gain > 0.01 and usd_val > 0)
-                else ""
-            )
-            dur_s = item.node_duration_seconds(usage.active_seconds)
-            dur_txt = f"{dur_s:.1f}s" if dur_s is not None else "0.0s"
-            parents_txt = ", ".join(f"`#{pid}`" for pid in item.parent_exploration_ids) or "none"
-            adopted_txt = (
-                ", ".join(f"`{c}`" for c in item.adopted_conditions)
-                if item.adopted_conditions
-                else "none (stepping-stone / unpromoted)"
-            )
-            lines.append(
-                f"- Node `#{eid}` ({item.name}, status `{item.status}`, parents: {parents_txt}, "
-                f"adopted conditions: {adopted_txt}): {dur_txt} active work, {tok_txt} tokens, "
-                f"{format_usd(usd_val)}{cost_per_pct}."
-            )
-            lines.extend(
-                format_candidate_evaluation_lines(
-                    pool,
-                    item,
-                    items_by_id=items_by_id,
-                    baselines_by_key=baselines_by_key,
-                    landmarks=landmarks,
-                )
-            )
-            if item.code_workspace_path:
-                parent_id = item.provisioned_from_parent_id or (
-                    item.parent_exploration_ids[0] if item.parent_exploration_ids else None
-                )
-                parent_item = (
-                    items_by_id.get(parent_id)
-                    if parent_id
-                    else (items_by_id.get(BASELINE_ID) if eid != BASELINE_ID else None)
-                )
-                baseline_workspace = (
-                    Path(parent_item.code_workspace_path)
-                    if parent_item is not None and parent_item.code_workspace_path
-                    else None
-                )
-                baseline_fingerprint = (
-                    parent_item.verified_workspace_fingerprint if parent_item is not None else None
-                )
-                baseline_tag = (
-                    f"#{parent_item.exploration_id}"
-                    if parent_item is not None and parent_item.exploration_id
-                    else "HEAD"
-                )
-                archived_patch = pool.item_file(
-                    eid,
-                    WORKSPACE_PATCH_FILENAME,
-                    name=item.name,
-                )
-                for diff_line in collect_workspace_numstat_lines(
-                    Path(item.code_workspace_path),
-                    baseline_workspace_path=baseline_workspace,
-                    baseline_fingerprint=baseline_fingerprint,
-                    archived_patch_path=archived_patch if archived_patch.is_file() else None,
-                    baseline_label=baseline_tag,
-                ):
-                    lines.append("  " + diff_line)
-                root_baseline = items_by_id.get(BASELINE_ID)
-                if (
-                    eid != BASELINE_ID
-                    and root_baseline is not None
-                    and (parent_item is None or parent_item.exploration_id != BASELINE_ID)
-                    and Path(item.code_workspace_path).is_dir()
-                ):
-                    root_ws = (
-                        Path(root_baseline.code_workspace_path)
-                        if root_baseline.code_workspace_path
-                        else None
-                    )
-                    root_fp = (
-                        root_baseline.verified_workspace_fingerprint
-                        or root_baseline.submitted_workspace_fingerprint
-                    )
-                    if (root_ws is not None and root_ws.is_dir()) or root_fp:
-                        for cum_line in collect_workspace_numstat_lines(
-                            Path(item.code_workspace_path),
-                            baseline_workspace_path=root_ws,
-                            baseline_fingerprint=root_fp,
-                            baseline_label="baseline #0 (cumulative)",
-                        ):
-                            lines.append("  " + cum_line)
-    shared_diff_lines = collect_session_shared_diff_lines(resolved)
-    if shared_diff_lines:
-        lines.append("\nShared directory changes since baseline:")
-        lines.extend(shared_diff_lines)
+    )
+    if shared_diffs := ledger_mod.collect_session_shared_diff_lines(ctx.session_dir):
+        lines.extend(["\nShared directory changes since baseline:", *shared_diffs])
 
     if pulses:
         lines.append("\nLive in-flight worker activity right now:")
-        for pulse in pulses:
-            degraded_tag = (
-                " (heads-up: 3+ context compactions accumulated)"
-                if pulse.compaction_events >= 3
+        for p in pulses:
+            deg = " (heads-up: 3+ context compactions)" if p.compaction_events >= 3 else ""
+            its = ", ".join(f"`#{i}`" for i in p.item_ids) if p.item_ids else "none"
+            tx = (
+                f"; live transcript (`session.jsonl`): `{p.transcript_path}`"
+                if p.transcript_path
                 else ""
             )
-            active_items = (
-                ", ".join(f"`#{iid}`" for iid in pulse.item_ids) if pulse.item_ids else "none"
-            )
+            age_s = step_age_seconds(ctx.agent_states.get(p.member))
+            age_txt = f"{age_s}s in current step, " if age_s is not None else ""
             lines.append(
-                f"- `{pulse.member}` is `{pulse.state}` on step `{pulse.step}` (items: {active_items})"
-                f"{degraded_tag}: {format_token_count(pulse.active_tokens)} active tokens across "
-                f"{pulse.call_count} calls, {pulse.compaction_events} compaction(s), "
-                f"{pulse.writes_since_last_exec} file write(s) since last shell execution, "
-                f"tool error streak {pulse.consecutive_tool_error_streak}, workspace diff "
-                f"+{pulse.workspace_added_lines}/-{pulse.workspace_deleted_lines} across "
-                f"{pulse.workspace_files_changed} file(s) (+{pulse.workspace_untracked_files} untracked)."
+                f"- `{p.member}` is `{p.state}` on step `{p.step}` (items: {its}){deg}: "
+                f"{age_txt}{format_token_count(p.active_tokens)} active tokens ({format_usd(p.active_cost_usd)}) "
+                f"across {p.tool_calls_total} tool call(s) / {p.call_count} LLM call(s) "
+                f"(reads={p.read_calls}, writes={p.write_calls}, execs={p.exec_calls}), {p.compaction_events} compaction(s), "
+                f"{p.writes_since_last_exec} write(s) since last exec, error streak {p.consecutive_tool_error_streak}, "
+                f"workspace diff +{p.workspace_added_lines}/-{p.workspace_deleted_lines} across "
+                f"{p.workspace_files_changed} file(s) (+{p.workspace_untracked_files} untracked){tx}."
             )
     return "\n".join(lines)
 
 
 def build_global_situation_snapshot(workflow: TaskPoolWorkflow) -> str:
     """Build a zero-LLM read-only live team and frontier status summary for `Coordinator` turns."""
-    session_dir = workflow.session_directory
+    sdir = workflow.session_directory
+    has_db = (sdir / pool_mod.EXPLORATIONS_DIR_NAME / pool_mod.EXPLORATION_DB_FILENAME).is_file()
     items = (
         workflow.exploration_pool.list()
-        if not workflow.exploration_pool.read_only
-        or (session_dir / EXPLORATIONS_DIR_NAME / EXPLORATION_DB_FILENAME).is_file()
+        if not workflow.exploration_pool.read_only or has_db
         else []
     )
-    usage = workflow.cached_usage_summary or collect_richer_session_usage(session_dir, items=items)
-    spend_split = compute_oversight_spend_breakdown(session_dir, usage)
-    budgets = read_task_budgets(session_dir)
-    stop = read_task_stop(session_dir)
-    landmarks = read_reference_landmarks(session_dir)
-    frontier_rows, _, _ = summarize_frontier_ledger(
-        items,
-        landmarks=landmarks,
-        session_directory=session_dir,
+    ctx = _load_session_telemetry_context(
+        sdir,
+        items=items,
+        usage=workflow.cached_usage_summary,
+        active_seconds=workflow.task.elapsed_seconds,
     )
+    counts: dict[str, int] = {}
+    retired: list[str] = []
+    for it in ctx.items:
+        counts[it.status] = counts.get(it.status, 0) + 1
+        if it.status == "retired" and it.exploration_id != BASELINE_ID:
+            reason = " ".join((it.branch_stop_reason or "falsified or retired").split())[:140]
+            retired.append(f"- `#{it.exploration_id}` ({it.name}): {reason}")
 
-    status_counts: dict[str, int] = {}
-    recent_retired: list[str] = []
-    for item in items:
-        status_counts[item.status] = status_counts.get(item.status, 0) + 1
-        if item.status == "retired" and item.exploration_id != BASELINE_ID:
-            reason = " ".join((item.branch_stop_reason or "falsified or retired").split())[:140]
-            recent_retired.append(f"- `#{item.exploration_id}` ({item.name}): {reason}")
-
-    time_part = f"{workflow.task.elapsed_seconds:.0f}s elapsed" + (
-        f" / {budgets.time_budget:.0f}s budget" if budgets.time_budget else ""
-    )
-    tok_part = f"{format_token_count(usage.total.total_tokens)} tokens" + (
-        f" / {format_token_count(budgets.token_budget)}" if budgets.token_budget else ""
-    )
-    cost_part = f"{format_usd(usage.total.cost_usd)} spent" + (
-        f" / {format_usd(budgets.cost_budget)}" if budgets.cost_budget else ""
-    )
-
-    agent_lines: list[str] = []
-    states_file = session_dir / WorkflowConfig.RUNTIME_DIR_NAME / "agent_states.json"
-    if states_file.is_file():
-        with suppress(OSError, json.JSONDecodeError):
-            payload = json.loads(states_file.read_text(encoding="utf-8"))
-            raw_agents = payload.get("members") if isinstance(payload, Mapping) else None
-            if isinstance(raw_agents, list):
-                for entry in raw_agents:
-                    if isinstance(entry, Mapping) and entry.get("role") != "Coordinator":
-                        raw_items = entry.get("item_ids")
-                        items_txt = (
-                            ", ".join(f"`#{i}`" for i in raw_items)
-                            if isinstance(raw_items, list) and raw_items
-                            else "none"
-                        )
-                        agent_lines.append(
-                            f"- `{entry.get('workgroup')}/{entry.get('agent')}` "
-                            f"({entry.get('role')}): `{entry.get('state')}` at step "
-                            f"`{entry.get('step') or 'idle'}` (items: {items_txt})"
-                        )
-
-    kb = KnowledgeBase(session_dir, builtin_roots=workflow.knowledge_base_dirs)
-    session_kb_entries = len(kb.list_session("knowledge")) + len(kb.list_session("meta-knowledge"))
-    wd_count = len(WatchdogReports(session_dir).list())
+    kb = KnowledgeBase(sdir, builtin_roots=workflow.knowledge_base_dirs)
+    kb_n = len(kb.list_session("knowledge")) + len(kb.list_session("meta-knowledge"))
     counts_txt = (
-        ", ".join(f"{v} {k}" for k, v in sorted(status_counts.items())) or "no nodes registered yet"
+        ", ".join(f"{v} {k}" for k, v in sorted(counts.items())) or "no nodes registered yet"
     )
-
     lines = [
         "Current session snapshot on disk:",
-        f"- Runtime and budgets: {time_part}, {tok_part}, {cost_part}. "
-        f"{format_oversight_split_clause(spend_split)}.",
-        f"- Exploration tree: {counts_txt}; {session_kb_entries} session knowledge article(s); "
-        f"{wd_count} Watchdog review(s) logged.",
+        f"- Runtime and budgets: {_format_budget_and_spend_summary(ctx, own_first=False)}.",
+        f"- Exploration tree: {counts_txt}; {kb_n} session knowledge article(s); {len(WatchdogReports(sdir).list())} Watchdog review(s) logged.",
     ]
-    if stop is not None:
+    if (stop := task_state.read_task_stop(sdir)) is not None:
         lines.append(f"- Recorded stop state: `{stop.cause}` ({stop.reason}).")
-    lines.append(
-        "\nCurrent scores against `#0` and external reference anchors:"
-        if landmarks
-        else "\nCurrent scores against `#0` baseline:"
-    )
-    lines.extend(frontier_rows)
+
+    if ctx.uses_experimenter or any(
+        it.measurements or it.prior_stage_evaluations for it in ctx.items
+    ):
+        frontier = summarize_frontier_ledger(
+            ctx.items, landmarks=ctx.landmarks, session_directory=sdir
+        )
+        hdr = (
+            "\nCurrent scores against `#0` and external reference anchors:"
+            if ctx.landmarks
+            else "\nCurrent scores against `#0` baseline:"
+        )
+        lines.extend([hdr, *frontier.rows])
+    elif ctx.workflow_summary_lines:
+        lines.extend(ctx.workflow_summary_lines)
+
+    agent_lines: list[str] = []
+    for m, e in ctx.agent_states.items():
+        if e.get("role") != "Coordinator":
+            raw_ids = e.get("item_ids")
+            its = (
+                ", ".join(f"`#{i}`" for i in raw_ids)
+                if isinstance(raw_ids, list) and raw_ids
+                else "none"
+            )
+            agent_lines.append(
+                f"- `{m}` ({e.get('role')}): `{e.get('state')}` at step `{e.get('step') or 'idle'}` (items: {its})"
+            )
     if agent_lines:
-        lines.append("\nLive team members and what each slot is doing:")
-        lines.extend(agent_lines)
-    if recent_retired:
-        lines.append("\nRecently falsified or retired branches:")
-        lines.extend(recent_retired[-4:])
+        lines.extend(["\nLive team members and what each slot is doing:", *agent_lines])
+    if retired:
+        lines.extend(["\nRecently falsified or retired branches:", *retired[-4:]])
     return "\n".join(lines)
 
 
@@ -611,449 +521,69 @@ def collect_session_telemetry_metrics(
     network_reachability: str | None = None,
     items: Sequence[ExplorationItem] | None = None,
     usage: SessionUsageSummary | None = None,
-    spend_split: OversightSpendBreakdown | None = None,
+    spend_split: spend_mod.OversightSpendBreakdown | None = None,
+    _ctx: _SessionTelemetryContext | None = None,
+    _full_eval_p50: float | None = None,
 ) -> dict[str, int | float | str]:
     """Collect deterministic physical pacing, corpus cache, and spend-split telemetry metrics."""
-    resolved = session_directory.expanduser().resolve()
-    resolved_items: list[ExplorationItem]
-    if items is not None:
-        resolved_items = list(items)
-    else:
-        resolved_items = []
-        db_path = resolved / EXPLORATIONS_DIR_NAME / EXPLORATION_DB_FILENAME
-        if db_path.is_file():
-            with suppress(OSError, sqlite3.Error, ValueError):
-                resolved_items = ExplorationPool(resolved, read_only=True).list()
-
-    resolved_usage = (
-        usage if usage is not None else collect_richer_session_usage(resolved, items=resolved_items)
+    ctx = _ctx or _load_session_telemetry_context(
+        session_directory, items=items, usage=usage, spend_split=spend_split
     )
-    resolved_split = (
-        spend_split
-        if spend_split is not None
-        else compute_oversight_spend_breakdown(resolved, resolved_usage)
-    )
-    budgets = read_task_budgets(resolved)
-    checkpoint_data = read_checkpoint_json(resolved)
-
-    elapsed = int(resolved_usage.active_seconds or 0)
-    settled = [
-        it
-        for it in resolved_items
-        if it.exploration_id != BASELINE_ID and it.status in ("mature", "retired")
-    ]
-    mature_non_baseline = sum(1 for it in settled if it.status == "mature")
-    landmarks = read_reference_landmarks(resolved)
-    stagnant = compute_settled_since_primary_advance(resolved_items, landmarks=landmarks)
-    self_retire_streak = count_trailing_local_self_retirements(resolved_items)
-    zero_hw_retire_streak = count_trailing_zero_hardware_retirements(resolved_items)
-    full_eval_p50, _ = summarize_full_evaluation_durations(
-        resolved_items,
-        active_seconds=resolved_usage.active_seconds,
-    )
-
-    corpus_path = resolved / SHARED_DIR_NAME / "research_corpus.md"
-    untested_leads = len(extract_session_untested_leads(corpus_path, resolved_items))
-
-    literature_dir, repos_dir = resolve_cache_subdirs(resolved)
-    cached_papers, cached_repos = count_cached_corpus_entries(
-        literature_dir=literature_dir,
-        repos_dir=repos_dir,
-    )
-
-    compactions = sum(p.compaction_events for p in pulses)
-    durations = [
+    full_p50 = _full_eval_p50
+    if _ctx is None:
+        full_p50, _ = summarize_full_evaluation_durations(
+            ctx.items, active_seconds=ctx.usage.active_seconds
+        )
+    elapsed = int(ctx.eff_budget.effective_elapsed_seconds or ctx.usage.active_seconds or 0)
+    t_budget = ctx.eff_budget.budgets.time_budget
+    lit_dir, repos_dir = resolve_cache_subdirs(ctx.session_dir)
+    papers_n, repos_n = count_cached_corpus_entries(literature_dir=lit_dir, repos_dir=repos_dir)
+    act_s = ctx.usage.active_seconds
+    durs = [
         d
-        for it in settled
-        if (d := it.node_duration_seconds(resolved_usage.active_seconds)) is not None and d >= 0
+        for it in ctx.settled_candidates
+        if (d := it.node_duration_seconds(act_s)) is not None and d >= 0
     ]
-    node_p50 = round(float(median(durations)), 1) if durations else 0.0
-    pace_per_min = round(len(settled) / max(elapsed / 60.0, 1.0), 3) if elapsed > 0 else 0.0
-
     env_net = os.environ.get(NETWORK_REACHABILITY_ENV_VAR, "").strip().lower()
-    net_state = (
-        network_reachability
-        or env_net
-        or str(checkpoint_data.get("network_reachability") or "").strip()
-        or "unknown"
+    ckpt_net = str(ctx.checkpoint_data.get("network_reachability") or "").strip()
+    net_state = network_reachability or env_net or ckpt_net or "unknown"
+    corpus_file = ctx.session_dir / SHARED_DIR_NAME / "research_corpus.md"
+    sp = ctx.spend_split
+    settled_n = len(ctx.settled_candidates)
+    hardware_settled_n = sum(
+        1 for it in ctx.settled_candidates if not pool_mod.is_zero_hardware_local_retirement(it)
     )
-    time_left = (
-        max(0, int(budgets.time_budget - elapsed)) if budgets.time_budget is not None else -1
-    )
-
     return {
         "elapsed_seconds": elapsed,
-        "budget_remaining_seconds": time_left,
-        "nodes_total": len(resolved_items),
-        "settled_nodes": len(settled),
-        "mature_non_baseline": mature_non_baseline,
-        "settled_since_primary_advance": stagnant,
-        "local_self_retire_streak": self_retire_streak,
-        "zero_hardware_retire_streak": zero_hw_retire_streak,
-        "untested_corpus_leads": untested_leads,
-        "study_rounds": coerce_int(checkpoint_data.get("study_rounds")),
+        "budget_remaining_seconds": max(0, int(t_budget - elapsed)) if t_budget is not None else -1,
+        "nodes_total": len(ctx.items),
+        "settled_nodes": settled_n,
+        "hardware_settled_nodes": hardware_settled_n,
+        "mature_non_baseline": len(ctx.mature_candidates),
+        "settled_since_primary_advance": pool_mod.compute_settled_since_primary_advance(
+            ctx.items, landmarks=ctx.landmarks
+        ),
+        "local_self_retire_streak": pool_mod.count_trailing_local_self_retirements(ctx.items),
+        "zero_hardware_retire_streak": pool_mod.count_trailing_zero_hardware_retirements(ctx.items),
+        "untested_corpus_leads": len(extract_session_untested_leads(corpus_file, ctx.items)),
+        "study_rounds": _coerce_int(ctx.checkpoint_data.get("study_rounds")),
         "network_reachability": net_state,
-        "cached_fulltext_papers": cached_papers,
-        "cached_external_repos": cached_repos,
-        "compactions": compactions,
-        "node_duration_p50_sec": node_p50,
-        "full_eval_node_duration_p50_sec": full_eval_p50 if full_eval_p50 is not None else 0.0,
-        "pace_settled_per_min": pace_per_min,
-        "total_tokens": resolved_usage.total.total_tokens,
-        "total_cost_usd": round(resolved_usage.total.cost_usd, 4),
-        "worker_tokens": resolved_split.worker_usage.total_tokens,
-        "worker_cost_usd": round(resolved_split.worker_usage.cost_usd, 4),
-        "oversight_tokens": resolved_split.oversight_usage.total_tokens,
-        "oversight_cost_usd": round(resolved_split.oversight_usage.cost_usd, 4),
-        "oversight_share_pct": round(resolved_split.oversight_share_pct, 2),
+        "cached_fulltext_papers": papers_n,
+        "cached_external_repos": repos_n,
+        "compactions": sum(p.compaction_events for p in pulses),
+        "node_duration_p50_sec": round(float(median(durs)), 1) if durs else 0.0,
+        "full_eval_node_duration_p50_sec": full_p50 if full_p50 is not None else 0.0,
+        "pace_settled_per_min": round(settled_n / max(elapsed / 60.0, 1.0), 3)
+        if elapsed > 0
+        else 0.0,
+        "total_tokens": ctx.usage.total.total_tokens,
+        "total_cost_usd": round(ctx.usage.total.cost_usd, 4),
+        "worker_tokens": sp.worker_usage.total_tokens,
+        "worker_cost_usd": round(sp.worker_usage.cost_usd, 4),
+        "oversight_tokens": sp.oversight_usage.total_tokens,
+        "oversight_cost_usd": round(sp.oversight_usage.cost_usd, 4),
+        "oversight_share_pct": round(sp.oversight_share_pct, 2),
     }
-
-
-# ------------------------------------------------------------------
-# Multi-anchor frontier and node evaluation ledgers
-# ------------------------------------------------------------------
-
-
-def summarize_frontier_ledger(
-    items: Sequence[ExplorationItem],
-    *,
-    landmarks: Sequence[ReferenceLandmark] = (),
-    session_directory: Path | None = None,
-) -> tuple[list[str], dict[str, float], dict[ComparisonKey, MeasuredBaseline]]:
-    """Build `#0` vs best vs external floor/target rows, `item_id -> best_gain_pct`, and baselines."""
-    item_list = list(items)
-    if not item_list:
-        return ["- No exploration nodes have been registered in the pool yet."], {}, {}
-
-    baseline_index, groups = group_measurements(item_list, include_stage_history=False)
-    groups = comparable_groups(item_list, groups)
-    settled_non_base = [
-        it
-        for it in item_list
-        if it.exploration_id != BASELINE_ID and it.status in ("mature", "retired")
-    ]
-    rows: list[str] = []
-    untested_floor_rows: list[str] = []
-    best_gain_by_item: dict[str, float] = {}
-    baselines_by_key: dict[ComparisonKey, MeasuredBaseline] = {}
-
-    for key, observations in groups.items():
-        valid_only = [
-            o
-            for o in observations
-            if o.measurement.status == "valid" and o.measurement.value is not None
-        ]
-        candidate_obs = valid_only or [o for o in observations if o.measurement.value is not None]
-        if not candidate_obs:
-            continue
-        condition, metric, unit, direction = key
-        base = comparison_baseline(observations, baseline_index)
-        if base is not None:
-            baselines_by_key[key] = base
-        higher = direction == "higher"
-        best_obs = max(
-            candidate_obs,
-            key=lambda o: (
-                float(o.measurement.value or 0.0) if higher else -float(o.measurement.value or 0.0)
-            ),
-        )
-        best_val = float(best_obs.measurement.value or 0.0)
-        gain = (
-            improvement_percent(best_obs.measurement, base)
-            if (base is not None and best_obs.exploration_id != BASELINE_ID)
-            else None
-        )
-        ref_tag = " (reference stage)" if best_obs.measurement.status == "reference" else ""
-        gain_str = (
-            f" ({format_improvement_percent(gain)} vs #{base.source.exploration_id})"
-            if (gain is not None and base is not None)
-            else ""
-        )
-        unit_suffix = f" {unit}" if unit else ""
-        base_str = (
-            f"{format_landmark_number(base.value)}{unit_suffix} on #{base.source.exploration_id}"
-            if base is not None
-            else "not measured yet"
-        )
-        best_str = (
-            f"{format_landmark_number(best_val)}{unit_suffix} on #{best_obs.exploration_id}"
-            f"{ref_tag}{gain_str}"
-        )
-
-        clauses = [f"#0 baseline is {base_str}", f"current best is {best_str}"]
-        gaps = evaluate_landmark_gaps(key, best_val, landmarks)
-        for delta in gaps.all_deltas:
-            role_prefix = (
-                "vs external floor "
-                if delta.role == "floor"
-                else (
-                    "vs theoretical bound "
-                    if delta.anchor.kind == "theoretical_bound"
-                    else "vs leaderboard target "
-                )
-            )
-            clauses.append(
-                role_prefix
-                + delta.format_clause(
-                    include_label=True,
-                    include_source=(delta.role == "floor"),
-                    is_zh=False,
-                )
-            )
-        if gaps.vs_floor is not None and gaps.vs_floor.is_behind:
-            floor_lm = gaps.vs_floor.anchor
-            src_note = ""
-            if floor_lm.source_ref:
-                cited_cnt = count_nodes_referencing_token(
-                    settled_non_base,
-                    floor_lm.source_ref,
-                )
-                if cited_cnt > 0:
-                    src_note = (
-                        f", `{floor_lm.source_ref}` cited by "
-                        f"{cited_cnt}/{len(settled_non_base)} settled nodes without parity or "
-                        "Checker-confirmed physical disproof; stall protection stays active"
-                    )
-                else:
-                    src_note = (
-                        f", and `{floor_lm.source_ref}` has been cited by "
-                        f"0/{len(settled_non_base)} settled nodes"
-                    )
-            untested_floor_rows.append(
-                f"  - Heads-up (untested_stronger_floor on `{condition} / {metric}`): "
-                f"external floor `{floor_lm.label}` ({format_landmark_number(floor_lm.value)}"
-                f"{unit_suffix}) is still ahead of our best node #{best_obs.exploration_id} "
-                f"({gaps.vs_floor.format_delta_only()}; 0/{len(settled_non_base)} settled "
-                f"nodes have reached parity with this floor{src_note})."
-            )
-        else:
-            unmet_targets = [
-                delta
-                for delta in gaps.all_deltas
-                if delta.anchor.kind == "leaderboard_target" and delta.is_behind
-            ]
-            if unmet_targets:
-                target_clauses = ", ".join(
-                    delta.format_clause(include_label=True, include_source=False, is_zh=False)
-                    for delta in unmet_targets
-                )
-                untested_floor_rows.append(
-                    f"  - Heads-up (unmet_leaderboard_target on `{condition} / {metric}`): "
-                    f"best node #{best_obs.exploration_id} ({format_landmark_number(best_val)}"
-                    f"{unit_suffix}) still trails {len(unmet_targets)} declared leaderboard "
-                    f"target(s): {target_clauses}."
-                )
-
-        rows.append(
-            f"- `{condition}` / `{metric}` ({direction} is better): " + "; ".join(clauses) + "."
-        )
-        if base is not None:
-            for obs in valid_only:
-                obs_gain = improvement_percent(obs.measurement, base)
-                if obs_gain is not None:
-                    prev = best_gain_by_item.get(obs.exploration_id)
-                    if prev is None or obs_gain > prev:
-                        best_gain_by_item[obs.exploration_id] = obs_gain
-
-    rows.extend(untested_floor_rows)
-    if session_directory is not None:
-        untested_repos = detect_untested_session_repos(session_directory, item_list, landmarks)
-        if untested_repos:
-            repo_list = ", ".join(f"`{repo_name}`" for repo_name in untested_repos[:6])
-            rows.append(
-                f"- Heads-up (untested_stronger_floor in `cache/repos/`): cloned external repo(s) "
-                f"{repo_list} are sitting on disk with 0/{len(settled_non_base)} settled nodes "
-                "testing or adapting them yet."
-            )
-
-    if not rows:
-        return ["- No valid comparable measurements have been recorded yet."], best_gain_by_item, {}
-    return rows, best_gain_by_item, baselines_by_key
-
-
-def detect_untested_session_repos(
-    session_directory: Path,
-    items: Sequence[ExplorationItem],
-    landmarks: Sequence[ReferenceLandmark],
-) -> tuple[str, ...]:
-    """Return session-relevant `cache/repos/<dir>` names never cited or tested by any settled node."""
-    _, repos_dir = resolve_cache_subdirs(session_directory)
-    if not repos_dir.is_dir():
-        return ()
-
-    is_session_local_cache = repos_dir.resolve().is_relative_to(session_directory.resolve())
-    session_text_parts: list[str] = [
-        landmark.source_ref for landmark in landmarks if landmark.source_ref
-    ]
-    for doc_name in ("target_profile.md", "research_corpus.md"):
-        doc_path = session_directory / SHARED_DIR_NAME / doc_name
-        if doc_path.is_file():
-            with suppress(OSError, UnicodeError):
-                session_text_parts.append(doc_path.read_text(encoding="utf-8", errors="ignore"))
-    session_corpus_lower = "\n".join(session_text_parts).lower()
-    if not is_session_local_cache and not session_corpus_lower.strip():
-        return ()
-
-    readonly_env_paths: set[str] = set()
-    latest_revision = read_latest_task_revision(session_directory)
-    if isinstance(latest_revision, Mapping):
-        env_vars = latest_revision.get("environment_variables")
-        if isinstance(env_vars, Mapping):
-            for env_val in env_vars.values():
-                if isinstance(env_val, str) and env_val.strip():
-                    readonly_env_paths.add(Path(env_val.strip()).name.lower())
-
-    settled_all = [
-        item
-        for item in items
-        if item.status in ("mature", "retired") and not is_zero_hardware_local_retirement(item)
-    ]
-    untested: list[str] = []
-    with suppress(OSError):
-        for entry in sorted(repos_dir.iterdir(), key=lambda path: path.name):
-            if not entry.is_dir() or entry.name.startswith("."):
-                continue
-            entry_lower = entry.name.lower()
-            if entry_lower in readonly_env_paths:
-                continue
-            if "__" not in entry_lower and session_directory.name.lower().startswith(
-                f"{entry_lower}-"
-            ):
-                continue
-            tokens = build_reference_match_tokens(entry.name)
-            if not tokens:
-                continue
-            belongs_to_session = (
-                is_session_local_cache
-                or f"cache/repos/{entry_lower}" in session_corpus_lower
-                or ("__" in entry.name and any(tok in session_corpus_lower for tok in tokens))
-            )
-            if not belongs_to_session:
-                continue
-            if count_nodes_referencing_token(settled_all, entry.name) == 0:
-                untested.append(entry.name)
-    return tuple(untested)
-
-
-def format_candidate_evaluation_lines(
-    pool: ExplorationPool,
-    item: ExplorationItem,
-    *,
-    items_by_id: Mapping[str, ExplorationItem],
-    baselines_by_key: Mapping[ComparisonKey, MeasuredBaseline],
-    landmarks: Sequence[ReferenceLandmark],
-) -> list[str]:
-    """Render raw commands and multi-anchor (`vs #0`, `vs parent`, `vs Floor`, `vs Target`) eval lines."""
-    eid = item.exploration_id
-    if not eid:
-        return ["  - evaluation log: missing exploration_id"]
-    report_json = pool.item_file(eid, EXPERIMENT_REPORT_FILENAME, name=item.name)
-    cmd_count = 0
-    if report_json.is_file():
-        with suppress(OSError, json.JSONDecodeError):
-            payload = json.loads(report_json.read_text(encoding="utf-8"))
-            if isinstance(payload, Mapping):
-                cmds = payload.get("experiment_commands")
-                if isinstance(cmds, list):
-                    cmd_count = len(cmds)
-    if not item.measurements:
-        return [f"  - evaluation log: no measurements recorded yet ({cmd_count} command(s) logged)"]
-
-    out = [f"  - evaluation log ({cmd_count} command(s) logged):"]
-    for m in item.measurements[:6]:
-        m_key = comparison_key(m)
-        unit_suffix = f" {m.unit}" if m.unit else ""
-        val_txt = (
-            f"{format_landmark_number(m.value)}{unit_suffix}" if m.value is not None else "null"
-        )
-        comparisons: list[str] = []
-        if eid != BASELINE_ID and m.value is not None:
-            base = baselines_by_key.get(m_key)
-            if base is not None and m.status == "valid":
-                gain0 = improvement_percent(m, base)
-                if gain0 is not None:
-                    comparisons.append(
-                        f"{format_improvement_percent(gain0)} vs #{base.source.exploration_id} "
-                        f"({format_landmark_number(base.value)}{unit_suffix})"
-                    )
-            for parent_clause in resolve_parent_delta_clauses(
-                item,
-                m,
-                items_by_id=items_by_id,
-                baselines_by_key=baselines_by_key,
-            ):
-                comparisons.append(parent_clause)
-
-            m_gaps = evaluate_landmark_gaps(m_key, m.value, landmarks)
-            for delta in m_gaps.all_deltas:
-                prefix = (
-                    "vs external floor "
-                    if delta.role == "floor"
-                    else (
-                        "vs theoretical bound "
-                        if delta.anchor.kind == "theoretical_bound"
-                        else "vs leaderboard target "
-                    )
-                )
-                comparisons.append(prefix + delta.format_clause(include_label=True, is_zh=False))
-
-        comp_txt = f" ({'; '.join(comparisons)})" if comparisons else ""
-        out.append(
-            f"    * `{m.condition} / {m.metric}` ({m.status}): `{val_txt}`{comp_txt} "
-            f"(raw evidence: {m.evidence})"
-        )
-    return out
-
-
-def resolve_parent_delta_clauses(
-    item: ExplorationItem,
-    measurement: ExperimentMetricResult,
-    *,
-    items_by_id: Mapping[str, ExplorationItem],
-    baselines_by_key: Mapping[ComparisonKey, MeasuredBaseline],
-) -> list[str]:
-    """Format `vs parent #<pid>` percentage deltas across direct parents (exposing multi-parent merges)."""
-    if measurement.status != "valid" or measurement.value is None:
-        return []
-    m_key = comparison_key(measurement)
-    unit_suffix = f" {measurement.unit}" if measurement.unit else ""
-    explicit_controls = {ctrl.exploration_id: ctrl.value for ctrl in measurement.parents}
-    unique_parents = list(dict.fromkeys(item.parent_exploration_ids))
-    has_non_baseline_parent = any(pid != BASELINE_ID for pid in unique_parents)
-
-    clauses: list[str] = []
-    for pid in unique_parents:
-        if pid == BASELINE_ID and has_non_baseline_parent:
-            continue
-        parent_val: float | None = explicit_controls.get(pid)
-        if parent_val is None:
-            if pid == BASELINE_ID:
-                base = baselines_by_key.get(m_key)
-                if base is not None:
-                    parent_val = base.value
-            elif (parent_item := items_by_id.get(pid)) is not None:
-                matched_m = next(
-                    (
-                        pm
-                        for pm in parent_item.measurements
-                        if comparison_key(pm) == m_key
-                        and pm.status == "valid"
-                        and pm.value is not None
-                    ),
-                    None,
-                )
-                if matched_m is not None:
-                    parent_val = matched_m.value
-        if parent_val is not None:
-            pct = relative_improvement_percent(measurement, parent_val)
-            if pct is not None:
-                clauses.append(
-                    f"{format_improvement_percent(pct)} vs parent #{pid} "
-                    f"({format_landmark_number(parent_val)}{unit_suffix})"
-                )
-        if len(clauses) >= 3:
-            break
-    return clauses
 
 
 def summarize_full_evaluation_durations(
@@ -1064,309 +594,961 @@ def summarize_full_evaluation_durations(
 ) -> tuple[float | None, str]:
     """Return `(median_full_node_seconds, prose_summary)` for settled nodes with valid full evaluations."""
     full_nodes = [
-        item
-        for item in items
-        if item.exploration_id != BASELINE_ID
-        and item.reused_from is None
-        and item.status in ("mature", "retired")
-        and any(m.status == "valid" and m.value is not None for m in item.measurements)
+        it
+        for it in items
+        if it.exploration_id != BASELINE_ID
+        and it.reused_from is None
+        and it.status in ("mature", "retired")
+        and any(m.status == "valid" and m.value is not None for m in it.measurements)
     ]
     if not full_nodes:
         return None, "no settled full evaluations yet"
 
-    node_durations: list[float] = []
-    eval_durations: list[float] = []
-    recent_clauses: list[str] = []
-    for item in full_nodes:
-        total_dur = item.node_duration_seconds(active_seconds)
-        exp_dur = float(item.total_experiment_seconds())
-        effective_node_dur = (
-            float(total_dur) if total_dur is not None and total_dur > 0 else exp_dur
-        )
-        if effective_node_dur > 0:
-            node_durations.append(effective_node_dur)
-        if exp_dur > 0:
-            eval_durations.append(exp_dur)
-    for item in full_nodes[-limit:]:
-        eid = item.exploration_id or "?"
-        total_dur = item.node_duration_seconds(active_seconds)
-        exp_dur = item.total_experiment_seconds()
-        if total_dur is not None and total_dur > 0 and exp_dur > 0:
-            recent_clauses.append(f"#{eid} {round(total_dur)}s total ({int(exp_dur)}s eval)")
-        elif total_dur is not None and total_dur > 0:
-            recent_clauses.append(f"#{eid} {round(total_dur)}s total")
-        elif exp_dur > 0:
-            recent_clauses.append(f"#{eid} {int(exp_dur)}s eval")
+    node_durs, eval_durs, recent = [], [], []
+    tail_start = max(0, len(full_nodes) - limit)
+    for idx, item in enumerate(full_nodes):
+        tot, exp = item.node_duration_seconds(active_seconds), item.total_experiment_seconds()
+        if (eff := float(tot) if tot is not None and tot > 0 else float(exp)) > 0:
+            node_durs.append(eff)
+        if exp > 0:
+            eval_durs.append(float(exp))
+        if idx >= tail_start:
+            eid = item.exploration_id or "?"
+            if tot and tot > 0 and exp > 0:
+                recent.append(f"#{eid} {round(tot)}s total ({exp}s eval)")
+            elif tot and tot > 0:
+                recent.append(f"#{eid} {round(tot)}s total")
+            elif exp > 0:
+                recent.append(f"#{eid} {exp}s eval")
 
-    p50_node = round(float(median(node_durations)), 1) if node_durations else None
-    p50_eval = round(float(median(eval_durations)), 1) if eval_durations else None
-    if p50_node is None:
+    if not node_durs:
         return None, "no measured full-evaluation durations yet"
-    eval_p50_txt = f", eval p50 {p50_eval}s" if p50_eval is not None else ""
-    recent_txt = f": {', '.join(recent_clauses)}" if recent_clauses else ""
-    return (
-        p50_node,
-        f"full-eval node p50 {p50_node}s{eval_p50_txt}; recent full evaluations{recent_txt}",
+    p50 = round(float(median(node_durs)), 1)
+    ev_txt = f", eval p50 {round(float(median(eval_durs)), 1)}s" if eval_durs else ""
+    rec_txt = f": {', '.join(recent)}" if recent else ""
+    return p50, f"full-eval node p50 {p50}s{ev_txt}; recent full evaluations{rec_txt}"
+
+
+def write_workflow_telemetry_summary(
+    session_dir: Path, lines: Sequence[str], *, uses_experimenter: bool | None = None
+) -> Path:
+    """Persist workflow-authored objective progress bullets to `runtime/workflow/telemetry_summary.json`."""
+    rt, wf = WorkflowConfig.RUNTIME_DIR_NAME, WorkflowConfig.WORKFLOW_RUNTIME_DIR_NAME
+    target = session_dir.expanduser().resolve() / rt / wf / WORKFLOW_TELEMETRY_SUMMARY_FILENAME
+    payload: dict[str, object] = {
+        "lines": [ln.strip() for ln in lines if isinstance(ln, str) and ln.strip()]
+    }
+    if uses_experimenter is not None:
+        payload["uses_experimenter"] = bool(uses_experimenter)
+    target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    write_private_text(target, json.dumps(payload, indent=2, ensure_ascii=False) + "\n")
+    return target
+
+
+def resolve_cache_subdirs(session_dir: Path) -> tuple[Path, Path]:
+    """Resolve `cache/literature` and `cache/repos` from `workflow.json` or standard project layout."""
+    roots = [session_dir]
+    if session_dir.parent.name == "subworkflows":
+        roots.append(session_dir.parent.parent)
+    for root_dir in roots:
+        rec_file = root_dir / WorkflowConfig.RUNTIME_DIR_NAME / WorkflowConfig.SESSION_RECORD_NAME
+        if rec_file.is_file():
+            with suppress(OSError, json.JSONDecodeError):
+                rec = json.loads(rec_file.read_text(encoding="utf-8"))
+                if (
+                    isinstance(rec, Mapping)
+                    and isinstance(saved := rec.get("cache_dir"), str)
+                    and saved.strip()
+                ):
+                    croot = Path(saved.strip()).expanduser().resolve()
+                    return croot / "literature", croot / "repos"
+
+    sibling = session_dir.parent.parent / "cache"
+    for cand in (sibling, session_dir.parent / "cache", session_dir / "cache"):
+        if cand.is_dir():
+            return cand / "literature", cand / "repos"
+    return sibling / "literature", sibling / "repos"
+
+
+# ------------------------------------------------------------------
+# Unified session context loader & budget summary formatter
+# ------------------------------------------------------------------
+
+
+def _load_session_telemetry_context(
+    session_directory: Path,
+    *,
+    items: Sequence[ExplorationItem] | None = None,
+    usage: SessionUsageSummary | None = None,
+    spend_split: spend_mod.OversightSpendBreakdown | None = None,
+    active_seconds: float | None = None,
+    companion_session_directory: Path | None = None,
+) -> _SessionTelemetryContext:
+    """Load `ExplorationPool`, usage, merged budget, landmarks, and workflow capabilities once."""
+    resolved = session_directory.expanduser().resolve()
+    pool: ExplorationPool | None = None
+    if (resolved / pool_mod.EXPLORATIONS_DIR_NAME / pool_mod.EXPLORATION_DB_FILENAME).is_file():
+        with suppress(OSError, sqlite3.Error, ValueError):
+            pool = ExplorationPool(resolved, read_only=True)
+    res_items = tuple(items) if items is not None else (tuple(pool.list()) if pool else ())
+    by_id = {it.exploration_id: it for it in res_items if it.exploration_id is not None}
+    settled = tuple(
+        it
+        for it in res_items
+        if it.exploration_id != BASELINE_ID and it.status in ("mature", "retired")
+    )
+    res_usage = usage or spend_mod.collect_richer_session_usage(resolved, items=res_items)
+    eff_budget = spend_mod.resolve_effective_session_budget_and_usage(
+        resolved, own_usage=res_usage, active_seconds=active_seconds
+    )
+    res_split = spend_split or compute_oversight_spend_breakdown(
+        resolved, res_usage, companion_session_directory=companion_session_directory
+    )
+    rt_dir = resolved / WorkflowConfig.RUNTIME_DIR_NAME
+    agent_states: dict[str, Mapping[str, object]] = {}
+    if (states_file := rt_dir / "agent_states.json").is_file():
+        with suppress(OSError, json.JSONDecodeError):
+            payload = json.loads(states_file.read_text(encoding="utf-8"))
+            for e in (
+                payload.get("members")
+                if isinstance(payload, Mapping) and isinstance(payload.get("members"), list)
+                else ()
+            ):
+                if (
+                    isinstance(e, Mapping)
+                    and (wg := str(e.get("workgroup") or "").strip())
+                    and (ag := str(e.get("agent") or "").strip())
+                ):
+                    agent_states[f"{wg}/{ag}"] = e
+
+    wf_lines: tuple[str, ...] = ()
+    exp_flag: bool | None = None
+    sum_file = (
+        rt_dir / WorkflowConfig.WORKFLOW_RUNTIME_DIR_NAME / WORKFLOW_TELEMETRY_SUMMARY_FILENAME
+    )
+    if sum_file.is_file():
+        with suppress(OSError, json.JSONDecodeError):
+            if isinstance(sobj := json.loads(sum_file.read_text(encoding="utf-8")), Mapping):
+                if isinstance(rl := sobj.get("lines"), list):
+                    wf_lines = tuple(ln.strip() for ln in rl if isinstance(ln, str) and ln.strip())
+                if isinstance(ue := sobj.get("uses_experimenter"), bool):
+                    exp_flag = ue
+    uses_exp = any(it.measurements or it.prior_stage_evaluations for it in res_items)
+    if not uses_exp:
+        if exp_flag is None:
+            rec = read_session_workflow_record(resolved)
+            spec = (
+                str(rec.get("workflow_spec") or rec.get("workflow_name") or "").strip()
+                if isinstance(rec, Mapping)
+                else ""
+            )
+            if not spec and resolved.name.startswith("check-"):
+                spec = resolved.name.removeprefix("check-").strip()
+            if spec and spec != "generic":
+                exp_flag = _EXPERIMENTER_CACHE.get(spec)
+                if exp_flag is None:
+                    with suppress(Exception):
+                        wf_cls = loader.load_workflow_class(loader.canonicalize_workflow_spec(spec))
+                        if isinstance(roles := getattr(wf_cls, "agent_roles", None), Mapping):
+                            exp_flag = _EXPERIMENTER_CACHE[spec] = "Experimenter" in roles
+        if exp_flag is None:
+            rev = task_state.read_latest_task_revision(resolved)
+            team = rev.get("agent_team") if isinstance(rev, Mapping) else None
+            roles = team.get("roles") if isinstance(team, Mapping) else None
+            if isinstance(roles, Mapping) and roles:
+                exp_flag = "Experimenter" in roles
+            else:
+                obs = {
+                    str(e.get("role") or "")
+                    for e in agent_states.values()
+                    if e.get("role") and e.get("role") != "Coordinator"
+                }
+                exp_flag = ("Experimenter" in obs) if obs else True
+        uses_exp = exp_flag
+
+    mature = tuple(it for it in settled if it.status == "mature")
+    lms = tuple(task_state.read_reference_landmarks(resolved))
+    ckpt = spend_mod.read_checkpoint_json(resolved)
+    return _SessionTelemetryContext(
+        resolved,
+        pool,
+        res_items,
+        by_id,
+        settled,
+        mature,
+        res_usage,
+        eff_budget,
+        res_split,
+        lms,
+        ckpt,
+        uses_exp,
+        wf_lines,
+        agent_states,
     )
 
 
-def has_unmet_floor_or_leaderboard_target(
-    items: Sequence[ExplorationItem],
-    landmarks: Sequence[ReferenceLandmark],
-) -> bool:
-    """Return `True` when any comparable axis still trails an unfalsified floor or `leaderboard_target`."""
-    if not landmarks or not items:
-        return False
-    item_list = list(items)
-    _, groups = group_measurements(item_list, include_stage_history=False)
-    for key, observations in comparable_groups(item_list, groups).items():
-        valid_vals = [
-            float(obs.measurement.value)
-            for obs in observations
-            if obs.measurement.status == "valid" and obs.measurement.value is not None
-        ]
-        cand_vals = valid_vals or [
-            float(obs.measurement.value)
-            for obs in observations
-            if obs.measurement.value is not None
-        ]
-        best_val = (max(cand_vals) if key[3] == "higher" else min(cand_vals)) if cand_vals else None
-        gap_summary = evaluate_landmark_gaps(key, best_val, landmarks)
-        if best_val is None:
-            if gap_summary.strongest_floor is not None or any(
-                lm.kind == "leaderboard_target" for lm in gap_summary.matched_landmarks
-            ):
-                return True
-            continue
-        if any(
-            delta.is_behind
-            and delta.anchor.kind in ("oss_floor", "official_reference", "leaderboard_target")
-            for delta in gap_summary.all_deltas
-        ):
-            return True
-    return False
+def _format_budget_and_spend_summary(ctx: _SessionTelemetryContext, *, own_first: bool) -> str:
+    """Format elapsed runtime, merged outer/inner token & USD spend, and worker/oversight split."""
+    eb, usage, split = ctx.eff_budget, ctx.usage, ctx.spend_split
+    b, cu = eb.budgets, eb.combined_usage.total
+    split_txt = spend_mod.format_oversight_split_clause(split)
+    if own_first:
+        note = ""
+        if eb.is_coupled:
+            cap = (
+                f" / {format_usd(b.cost_budget)} shared outer budget"
+                if b.cost_budget is not None
+                else ""
+            )
+            note = f", merged outer+inner ledger: {format_token_count(cu.total_tokens)} tokens / {format_usd(cu.cost_usd)}{cap}"
+        elif b.cost_budget is not None:
+            note = f" / {format_usd(b.cost_budget)} budget"
+        elif split.companion_session_name and split.companion_layer_label:
+            ctok = usage.total.total_tokens + split.companion_total_usage.total_tokens
+            cusd = usage.total.cost_usd + split.companion_total_usage.cost_usd
+            c_usd_only = format_usd(split.companion_total_usage.cost_usd)
+            note = f", plus {split.companion_layer_label} session `{split.companion_session_name}` at {c_usd_only} for {format_token_count(ctok)} tokens / {format_usd(cusd)} combined"
+        return f"{int(usage.active_seconds or 0)}s active elapsed, {format_token_count(usage.total.total_tokens)} tokens ({format_usd(usage.total.cost_usd)}{note}). {split_txt}"
+    t_cap = f" / {b.time_budget:.0f}s budget" if b.time_budget else ""
+    tok_cap = f" / {format_token_count(b.token_budget)}" if b.token_budget else ""
+    c_cap = f" / {format_usd(b.cost_budget)}" if b.cost_budget else ""
+    lbl = "combined spent" if eb.is_coupled else "spent"
+    return f"{eb.effective_elapsed_seconds:.0f}s elapsed{t_cap}, {format_token_count(cu.total_tokens)} tokens{tok_cap}, {format_usd(cu.cost_usd)} {lbl}{c_cap}. {split_txt}"
 
 
-def summarize_recent_promotion_gains(
-    mature_candidates: Sequence[ExplorationItem],
+# ------------------------------------------------------------------
+# Settled-node diff LRU cache & Screen-1 structural footprint projection
+# ------------------------------------------------------------------
+
+
+def _immutable_fp(item: ExplorationItem | None) -> str | None:
+    """Return a stable content fingerprint strictly for settled `mature` or `retired` nodes."""
+    if item is None or item.status not in ("mature", "retired"):
+        return None
+    raw = item.verified_workspace_fingerprint or item.submitted_workspace_fingerprint or ""
+    return raw.strip() or None
+
+
+def _parent_item(
+    item: ExplorationItem, items_by_id: Mapping[str, ExplorationItem]
+) -> ExplorationItem | None:
+    """Resolve `item`'s physical provisioned or primary parent item from `items_by_id`."""
+    if (item.exploration_id or "").strip() == BASELINE_ID:
+        return None
+    pid = item.provisioned_from_parent_id or (
+        item.parent_exploration_ids[0] if item.parent_exploration_ids else None
+    )
+    return items_by_id.get(pid) if pid else items_by_id.get(BASELINE_ID)
+
+
+def _cached_item_diff[ValT](
+    ctx: _SessionTelemetryContext,
+    item: ExplorationItem,
+    tag_key: str,
+    fn: Callable[[Path | None, Path | None, str | None, str, Path | None], ValT],
     *,
+    parent: object = _UNSET_PARENT,
+    use_patch: bool = True,
+) -> ValT:
+    """Resolve `item` vs parent paths/fingerprints and memoize settled-node diffs in O(1)."""
+    ws_p = Path(item.code_workspace_path) if item.code_workspace_path else None
+    p_it = (
+        _parent_item(item, ctx.items_by_id)
+        if parent is _UNSET_PARENT
+        else (parent if isinstance(parent, ExplorationItem) else None)
+    )
+    b_ws = Path(p_it.code_workspace_path) if p_it and p_it.code_workspace_path else None
+    b_fp = (
+        (p_it.verified_workspace_fingerprint or p_it.submitted_workspace_fingerprint or None)
+        if p_it
+        else None
+    )
+    b_lbl = f"#{p_it.exploration_id}" if p_it and p_it.exploration_id else "HEAD"
+    pf: Path | None = None
+    if use_patch and ctx.pool and item.exploration_id:
+        cand = ctx.pool.item_file(
+            item.exploration_id, ledger_mod.WORKSPACE_PATCH_FILENAME, name=item.name
+        )
+        if cand.is_file():
+            pf = cand
+    n_fp, p_fp, ws_ok = _immutable_fp(item), _immutable_fp(p_it), bool(ws_p and ws_p.is_dir())
+    key: tuple[object, ...] | None = None
+    if n_fp and (p_it is None or p_fp) and (ws_ok or pf is not None):
+        pm = pf.stat().st_mtime_ns if (not ws_ok and pf is not None and pf.exists()) else 0
+        key = (
+            tag_key,
+            f"{ws_p}|{ws_ok}|{n_fp}",
+            f"{b_ws}|{bool(b_ws and b_ws.is_dir())}|{p_fp or b_fp}",
+            f"{pf}|{pm}",
+        )
+        with _SETTLED_CACHE_LOCK:
+            if (hit := _SETTLED_DIFF_CACHE.get(key)) is not None:
+                _SETTLED_DIFF_CACHE.move_to_end(key)
+                return cast(ValT, hit)
+    val = fn(ws_p, b_ws, b_fp, b_lbl, pf)
+    if key is not None:
+        with _SETTLED_CACHE_LOCK:
+            _SETTLED_DIFF_CACHE[key] = val
+            _SETTLED_DIFF_CACHE.move_to_end(key)
+            while len(_SETTLED_DIFF_CACHE) > _SETTLED_CACHE_MAXSIZE:
+                _SETTLED_DIFF_CACHE.popitem(last=False)
+    return val
+
+
+def _item_deltas(
+    ctx: _SessionTelemetryContext,
+    item: ExplorationItem,
+    *,
+    parent: object = _UNSET_PARENT,
+    use_patch: bool = True,
+) -> tuple[tuple[str, int, int], ...]:
+    """Compute `(relative_path, added_lines, deleted_lines)` for `item` with settled-node memoization."""
+    return _cached_item_diff(
+        ctx,
+        item,
+        "deltas",
+        lambda ws, bws, bfp, _, pf: ledger_mod.collect_workspace_file_deltas(
+            ws, baseline_workspace_path=bws, baseline_fingerprint=bfp, archived_patch_path=pf
+        ),
+        parent=parent,
+        use_patch=use_patch,
+    )
+
+
+def _build_screen1_footprint_lines(
+    ctx: _SessionTelemetryContext,
+    *,
+    pulses: Sequence[MemberInFlightPulse],
+    review_tree_delta: Mapping[str, object] | None,
+) -> list[str]:
+    """Render Screen-1 lead footprint, sibling density, symbol callers, frontier delta, and slot deltas."""
+    out: list[str] = []
+    line_memo: dict[str, tuple[int, int | None]] = {}
+
+    def item_totals(target: ExplorationItem | None) -> tuple[int, int | None]:
+        if target is None or not target.code_workspace_path:
+            return 0, None
+        mkey = target.exploration_id or target.code_workspace_path
+        if mkey not in line_memo:
+            ws = Path(target.code_workspace_path)
+            if not ws.is_dir():
+                line_memo[mkey] = (0, None)
+            else:
+                fp = pool_mod.collect_workspace_code_footprint(
+                    ws, workspace_fingerprint=_immutable_fp(target)
+                )
+                fn = _coerce_int(fp["source_files"])
+                line_memo[mkey] = (fn, _coerce_int(fp["total_lines"]) if fn > 0 else None)
+        return line_memo[mkey]
+
+    base_item = ctx.items_by_id.get(BASELINE_ID)
+    base_files, base_lines = item_totals(base_item)
+    lead_statuses = ("mature", "exploring", "queued_for_experiment", "experimenting")
+    lead_item = base_item
+    for cand in reversed(ctx.items):
+        c_ws = cand.code_workspace_path
+        if (
+            cand.exploration_id != BASELINE_ID
+            and cand.status in lead_statuses
+            and c_ws
+            and Path(c_ws).is_dir()
+        ):
+            lead_item = cand
+            break
+    shared_dir = ctx.session_dir / SHARED_DIR_NAME
+
+    if lead_item and lead_item.code_workspace_path and Path(lead_item.code_workspace_path).is_dir():
+        lead_ws = Path(lead_item.code_workspace_path)
+        lead_parent = _parent_item(lead_item, ctx.items_by_id)
+        _, p_lines = item_totals(lead_parent)
+        lead_deltas: tuple[tuple[str, int, int], ...] = ()
+        if lead_item.exploration_id != BASELINE_ID:
+            lead_deltas = _item_deltas(ctx, lead_item, use_patch=False)
+        touched_rels = tuple(rel for rel, _, _ in lead_deltas)
+        fp = pool_mod.collect_workspace_code_footprint(
+            lead_ws,
+            shared_directory=shared_dir,
+            baseline_total_lines=base_lines,
+            parent_total_lines=p_lines,
+            touched_relative_paths=touched_rels,
+            workspace_fingerprint=_immutable_fp(lead_item),
+        )
+        raw_top, sh_top = fp["top_largest_files"], fp.get("shared_top_files")
+        top_txt = "none"
+        if isinstance(raw_top, list) and raw_top:
+            top_txt = ", ".join(f"`{n}` ({c}L)" for n, c in raw_top)
+        sh_txt = ""
+        if isinstance(sh_top, list) and sh_top:
+            sh_txt = f"; top in `shared/`: {', '.join(f'`{n}` ({c}L)' for n, c in sh_top)}"
+        d_clauses: list[str] = []
+        if lead_deltas:
+            add_n, rem_n = sum(a for _, a, _ in lead_deltas), sum(r for _, _, r in lead_deltas)
+            d_clauses.append(f"Base -> Current +{add_n}/-{rem_n} lines (net {add_n - rem_n:+d}L)")
+        pd = fp.get("delta_vs_parent_lines")
+        if isinstance(pd, int) and lead_parent and lead_parent.exploration_id != BASELINE_ID:
+            d_clauses.append(f"{pd:+d} total lines vs parent `#{lead_parent.exploration_id}`")
+        if isinstance(bd := fp.get("delta_vs_baseline_lines"), int):
+            d_clauses.append(f"{bd:+d} total lines vs `#0`")
+        d_txt = f" ({', '.join(d_clauses)})" if d_clauses else ""
+        out.append(
+            f"- Codebase footprint on lead checkout `#{lead_item.exploration_id}`: {fp['source_files']} source file(s) "
+            f"totaling {fp['total_lines']} lines{d_txt}, largest files: {top_txt}; `shared/` holds {fp['shared_files']} "
+            f"file(s) ({fp['shared_total_lines']} lines){sh_txt}."
+        )
+        if isinstance(t_dirs := fp.get("touched_directories"), list) and t_dirs:
+            dir_parts = []
+            for e in (x for x in t_dirs if isinstance(x, Mapping)):
+                lf = e.get("largest_files")
+                ts = (
+                    ", ".join(f"`{fn}` {lc}L" for fn, lc in lf)
+                    if isinstance(lf, list) and lf
+                    else "none"
+                )
+                sib, tot_l = _coerce_int(e.get("sibling_files")), _coerce_int(e.get("total_lines"))
+                dir_parts.append(
+                    f"`{e.get('directory') or '.'}` ({sib} sibling file(s), {tot_l}L; top: {ts})"
+                )
+            if dir_parts:
+                out.append(f"- Touched subsystem directory structure: {'; '.join(dir_parts)}.")
+        if touched_rels:
+            cg = ledger_mod.collect_subsystem_caller_graph(lead_ws, touched_rels)
+            gp: list[str] = []
+            if isinstance(up := cg.get("upstream_dependencies"), Sequence) and up:
+                gp.append("upstream local dependencies: " + ", ".join(f"`{d}`" for d in up))
+            if isinstance(down := cg.get("downstream_callers"), Sequence) and down:
+                c_map = "; ".join(
+                    f"`{s}` (`{o}`) -> {', '.join(f'`{c}`' for c in cs)}" for s, o, cs in down
+                )
+                gp.append(f"downstream callers/consumers: {c_map}")
+            if gp:
+                out.append(f"- Modified symbol call-chain map on lead checkout: {' | '.join(gp)}.")
+    elif shared_dir.is_dir():
+        fp = pool_mod.collect_workspace_code_footprint(None, shared_directory=shared_dir)
+        out.append(
+            f"- Shared directory footprint: {fp['shared_files']} file(s) ({fp['shared_total_lines']} lines)."
+        )
+
+    if base_item is not None:
+        f_item = ctx.mature_candidates[-1] if ctx.mature_candidates else None
+        for cand in reversed(ctx.mature_candidates):
+            if cand.adopted_conditions:
+                f_item = cand
+                break
+        if f_item is None or not f_item.exploration_id:
+            if base_lines is not None:
+                out.append(
+                    f"- Cumulative frontier footprint vs `#0`: baseline `#0` holds {base_lines} lines "
+                    f"across {base_files} source file(s) (0 promoted non-baseline `mature` nodes yet)."
+                )
+        else:
+            cum_deltas = _item_deltas(ctx, f_item, parent=base_item)
+            c_add, c_rem = sum(a for _, a, _ in cum_deltas), sum(r for _, _, r in cum_deltas)
+            _, f_lines = item_totals(f_item)
+            loc_txt = f"net {c_add - c_rem:+d}L (+{c_add}/-{c_rem} lines across {len(cum_deltas)} file(s))"
+            if base_lines is not None and f_lines is not None:
+                loc_txt = f"{base_lines}L -> {f_lines}L ({f_lines - base_lines:+d}L total LOC; +{c_add}/-{c_rem} diff lines across {len(cum_deltas)} file(s))"
+
+            def calc_largest(
+                ws: Path | None, bws: Path | None, _bfp: str | None, _t: str, _pf: Path | None
+            ) -> str:
+                def nl(root: Path | None, rel: str) -> int | None:
+                    if root is not None and (f := root / rel).is_file():
+                        with suppress(OSError):
+                            if f.stat().st_size <= 2 * 1024 * 1024:
+                                return f.read_bytes().count(b"\n")
+                    return None
+
+                best_k, best_row = (-1, -1), ("", None, None, 0, 0)
+                for rel, add, rem in cum_deltas:
+                    cur_l, orig_l = nl(ws, rel), nl(bws, rel)
+                    if orig_l is None and cur_l is not None:
+                        orig_l = max(0, cur_l - (add - rem))
+                    rk = (cur_l if cur_l is not None else max(0, add - rem), add + rem)
+                    if rk > best_k:
+                        best_k, best_row = rk, (rel, orig_l, cur_l, add, rem)
+                rel_p, orig_l, cur_l, add_n, rem_n = best_row
+                sp = f"{orig_l}L -> {cur_l}L, " if orig_l is not None and cur_l is not None else ""
+                return f"largest modified module: `{rel_p}` ({sp}net {add_n - rem_n:+d}L, +{add_n}/-{rem_n})"
+
+            mod_txt = "largest modified module: none (0 file diffs vs `#0`)"
+            if cum_deltas:
+                mod_txt = _cached_item_diff(
+                    ctx, f_item, "largest_mod", calc_largest, parent=base_item, use_patch=False
+                )
+            out.append(
+                f"- Cumulative frontier footprint vs `#0` (frontier `mature` `#{f_item.exploration_id}`): {loc_txt}; {mod_txt}."
+            )
+
+    pulse_by_item = {iid: p for p in reversed(pulses) for iid in p.item_ids}
+    slot_entries: list[str] = []
+    covered: set[str] = set()
+
+    def fmt_slot(hdr: str, add_n: int, rem_n: int, fn: int, untr: int, top_c: str = "") -> str:
+        net = add_n - rem_n
+        pos = "net_subtraction" if net < 0 else ("net_addition" if net > 0 else "net_zero")
+        return f"{hdr}: +{add_n}/-{rem_n} lines (net {net:+d}L, `{pos}`, {fn} file(s), +{untr} untracked{top_c})"
+
+    for item in ctx.items:
+        eid = item.exploration_id
+        if not eid or eid == BASELINE_ID or item.status not in pool_mod.ACTIVE_EXPLORATION_STATUSES:
+            continue
+        if not item.code_workspace_path or not Path(item.code_workspace_path).is_dir():
+            continue
+        bp = pulse_by_item.get(eid)
+        if bp is not None:
+            covered.add(bp.member)
+        p_item = _parent_item(item, ctx.items_by_id)
+        b_tag = f"#{p_item.exploration_id}" if p_item and p_item.exploration_id else "HEAD"
+        deltas = _item_deltas(ctx, item, use_patch=False)
+        add_n, rem_n = sum(a for _, a, _ in deltas), sum(r for _, _, r in deltas)
+        owner = (
+            f"`{bp.member}` on `#{eid}` (`{item.status}`)" if bp else f"`#{eid}` (`{item.status}`)"
+        )
+        top_d = max(deltas, key=lambda r: (r[1] + r[2], r[0]), default=None)
+        top_c = f", top file `{top_d[0]}` (+{top_d[1]}/-{top_d[2]})" if top_d else ""
+        untr_n = int(bp.workspace_untracked_files) if bp else 0
+        slot_entries.append(
+            fmt_slot(f"{owner} vs `{b_tag}`", add_n, rem_n, len(deltas), untr_n, top_c)
+        )
+    for p in pulses:
+        p_counts = (
+            p.workspace_files_changed,
+            p.workspace_added_lines,
+            p.workspace_deleted_lines,
+            p.workspace_untracked_files,
+        )
+        if p.member not in covered and any(p_counts):
+            itag = f" on {', '.join(f'`#{i}`' for i in p.item_ids)}" if p.item_ids else ""
+            hdr = f"`{p.member}`{itag} (`{p.step or p.state}`)"
+            slot_entries.append(fmt_slot(hdr, p_counts[1], p_counts[2], p_counts[0], p_counts[3]))
+    if slot_entries:
+        out.append(f"- Active slot `Base -> Current` code deltas: {'; '.join(slot_entries)}.")
+
+    if review_tree_delta and (prev_d := str(review_tree_delta.get("prior_tree_digest") or "")):
+        cur_d = str(review_tree_delta.get("tree_digest") or "")
+        unchanged = _coerce_int(review_tree_delta.get("unchanged_count"))
+        if cur_d == prev_d:
+            out.append(
+                f"- Tree digest since your last review (`{cur_d}`): 0 files changed "
+                f"({unchanged} tracked workspace/`shared/` file(s) unchanged; skip re-reading untouched files)."
+            )
+        elif isinstance(changed := review_tree_delta.get("changed_files"), Sequence):
+            shown = ", ".join(f"`{p}`" for p in list(changed)[:10]) or "none"
+            more = f" (+{len(changed) - 10} more)" if len(changed) > 10 else ""
+            out.append(
+                f"- Tree digest delta since your last review (`{prev_d}` -> `{cur_d}`): "
+                f"{len(changed)} file(s) modified or added ({shown}{more}); {unchanged} file(s) unchanged."
+            )
+    return out
+
+
+# ------------------------------------------------------------------
+# Multi-anchor frontier and per-node evaluation ledgers
+# ------------------------------------------------------------------
+
+
+def summarize_frontier_ledger(
+    items: Sequence[ExplorationItem],
+    *,
+    landmarks: Sequence[ReferenceLandmark] = (),
+    session_directory: Path | None = None,
+) -> _FrontierSummary:
+    """Build `#0` vs best vs external floor/target rows, best gains, baselines, and unmet-milestone flag."""
+    item_list = list(items)
+    if not item_list:
+        return _FrontierSummary(
+            ["- No exploration nodes have been registered in the pool yet."], {}, {}, False
+        )
+
+    baseline_index, raw_groups = mc.group_measurements(item_list, include_stage_history=False)
+    groups = mc.comparable_groups(item_list, raw_groups)
+    settled_non_base = [
+        it
+        for it in item_list
+        if it.exploration_id != BASELINE_ID and it.status in ("mature", "retired")
+    ]
+    n_set = len(settled_non_base)
+    rows, heads_up = [], []
+    best_gains: dict[str, float] = {}
+    baselines: dict[ComparisonKey, MeasuredBaseline] = {}
+    has_unmet = False
+
+    for key, observations in groups.items():
+        valid_only = [
+            o
+            for o in observations
+            if o.measurement.status == "valid" and o.measurement.value is not None
+        ]
+        cand_obs = valid_only or [o for o in observations if o.measurement.value is not None]
+        if not cand_obs:
+            g0 = evaluate_landmark_gaps(key, None, landmarks)
+            if g0.strongest_floor is not None or any(
+                lm.kind == "leaderboard_target" for lm in g0.matched_landmarks
+            ):
+                has_unmet = True
+            continue
+
+        cond, metric, unit, direction = key
+        base = mc.comparison_baseline(observations, baseline_index)
+        if base is not None:
+            baselines[key] = base
+        sign = 1.0 if direction == "higher" else -1.0
+        best_obs = max(cand_obs, key=lambda o: sign * float(o.measurement.value or 0.0))
+        best_val = float(best_obs.measurement.value or 0.0)
+        usuf = f" {unit}" if unit else ""
+        ref_tag = " (reference stage)" if best_obs.measurement.status == "reference" else ""
+        gain_txt, base_txt = "", "not measured yet"
+        if base is not None:
+            base_txt = (
+                f"{mc.format_landmark_number(base.value)}{usuf} on #{base.source.exploration_id}"
+            )
+            if (
+                best_obs.exploration_id != BASELINE_ID
+                and (gain := mc.improvement_percent(best_obs.measurement, base)) is not None
+            ):
+                gain_txt = (
+                    f" ({mc.format_improvement_percent(gain)} vs #{base.source.exploration_id})"
+                )
+
+        gaps = evaluate_landmark_gaps(key, best_val, landmarks)
+        if any(
+            d.is_behind
+            and d.anchor.kind in ("oss_floor", "official_reference", "leaderboard_target")
+            for d in gaps.all_deltas
+        ):
+            has_unmet = True
+        clauses = [
+            f"#0 baseline is {base_txt}",
+            f"current best is {mc.format_landmark_number(best_val)}{usuf} on #{best_obs.exploration_id}{ref_tag}{gain_txt}",
+            *(_format_anchor_delta(d, floor_source=True) for d in gaps.all_deltas),
+        ]
+        rows.append(f"- `{cond}` / `{metric}` ({direction} is better): {'; '.join(clauses)}.")
+
+        if gaps.vs_floor is not None and gaps.vs_floor.is_behind:
+            flm = gaps.vs_floor.anchor
+            src_note = ""
+            if flm.source_ref:
+                cited = mc.count_nodes_referencing_token(settled_non_base, flm.source_ref)
+                src_note = f", and `{flm.source_ref}` cited by 0/{n_set} settled nodes"
+                if cited > 0:
+                    src_note = f", `{flm.source_ref}` cited by {cited}/{n_set} settled nodes without parity or Checker disproof; stall protection active"
+            heads_up.append(
+                f"  - Heads-up (untested_stronger_floor on `{cond} / {metric}`): external floor `{flm.label}` "
+                f"({mc.format_landmark_number(flm.value)}{usuf}) leads best node #{best_obs.exploration_id} "
+                f"({gaps.vs_floor.format_delta_only()}; 0/{n_set} settled nodes reached parity{src_note})."
+            )
+        elif unmet_t := [
+            d for d in gaps.all_deltas if d.anchor.kind == "leaderboard_target" and d.is_behind
+        ]:
+            t_txt = ", ".join(
+                d.format_clause(include_label=True, include_source=False, is_zh=False)
+                for d in unmet_t
+            )
+            heads_up.append(
+                f"  - Heads-up (unmet_leaderboard_target on `{cond} / {metric}`): best node #{best_obs.exploration_id} "
+                f"({mc.format_landmark_number(best_val)}{usuf}) trails {len(unmet_t)} leaderboard target(s): {t_txt}."
+            )
+
+        if base is not None:
+            for obs in valid_only:
+                og = mc.improvement_percent(obs.measurement, base)
+                if og is not None and og > best_gains.get(obs.exploration_id, float("-inf")):
+                    best_gains[obs.exploration_id] = og
+
+    rows.extend(heads_up)
+    if session_directory is not None:
+        _, repos_dir = resolve_cache_subdirs(session_directory)
+        if repos_dir.is_dir():
+            local_cache = repos_dir.resolve().is_relative_to(session_directory.resolve())
+            c_parts = [lm.source_ref for lm in landmarks if lm.source_ref]
+            for doc in ("target_profile.md", "research_corpus.md"):
+                if (p := session_directory / SHARED_DIR_NAME / doc).is_file():
+                    with suppress(OSError, UnicodeError):
+                        c_parts.append(p.read_text(encoding="utf-8", errors="ignore"))
+            corpus_low = "\n".join(c_parts).lower()
+            if local_cache or corpus_low.strip():
+                rev = task_state.read_latest_task_revision(session_directory)
+                env_m = rev.get("environment_variables") if isinstance(rev, Mapping) else None
+                ro_envs = {
+                    Path(v.strip()).name.lower()
+                    for v in (env_m.values() if isinstance(env_m, Mapping) else ())
+                    if isinstance(v, str) and v.strip()
+                }
+                settled_hw = [
+                    it
+                    for it in item_list
+                    if it.status in ("mature", "retired")
+                    and not pool_mod.is_zero_hardware_local_retirement(it)
+                ]
+                repos: list[str] = []
+                with suppress(OSError):
+                    for entry in sorted(repos_dir.iterdir(), key=lambda p: p.name):
+                        low = entry.name.lower()
+                        if not entry.is_dir() or low.startswith(".") or low in ro_envs:
+                            continue
+                        if (
+                            "__" not in low and session_directory.name.lower().startswith(f"{low}-")
+                        ) or not (toks := mc.build_reference_match_tokens(entry.name)):
+                            continue
+                        in_corpus = f"cache/repos/{low}" in corpus_low or (
+                            "__" in entry.name and any(t in corpus_low for t in toks)
+                        )
+                        if (local_cache or in_corpus) and mc.count_nodes_referencing_token(
+                            settled_hw, entry.name
+                        ) == 0:
+                            repos.append(entry.name)
+                if repos:
+                    rows.append(
+                        f"- Heads-up (untested_stronger_floor in `cache/repos/`): cloned external repo(s) "
+                        f"{', '.join(f'`{r}`' for r in repos[:6])} sit on disk with 0/{n_set} settled nodes testing them yet."
+                    )
+    return _FrontierSummary(
+        rows=rows or ["- No valid comparable measurements have been recorded yet."],
+        best_gain_by_item=best_gains,
+        baselines_by_key=baselines if rows else {},
+        has_unmet_milestone=has_unmet,
+    )
+
+
+def _build_inspected_nodes_lines(
+    ctx: _SessionTelemetryContext,
+    *,
+    candidate_ids: Sequence[str],
+    frontier: _FrontierSummary,
+    show_eval_pool: bool,
+) -> list[str]:
+    """Render per-node spend, multi-anchor measurements, parent diffs, and cumulative `#0` diffs."""
+    if ctx.pool is None:
+        return []
+    targets = {str(cid).strip() for cid in candidate_ids if str(cid).strip()}
+    tail_ids, active_st = {id(it) for it in ctx.items[-4:]}, pool_mod.ACTIVE_EXPLORATION_STATUSES
+    inspected = (
+        [it for it in ctx.items if it.exploration_id in targets]
+        if targets
+        else [it for it in ctx.items if it.status in active_st or id(it) in tail_ids]
+    )
+    if not inspected:
+        return []
+
+    hdr = "\nCandidates to inspect directly on disk (spend and raw file changes):"
+    if show_eval_pool:
+        hdr = "\nNodes to inspect directly on disk (spend, measurements, and raw file changes):"
+    out = [hdr]
+    root_base = ctx.items_by_id.get(BASELINE_ID)
+    for item in inspected:
+        eid = item.exploration_id or "?"
+        nu = ctx.usage.by_node.get(eid)
+        tok_txt, usd_val = (format_token_count(nu.total_tokens), nu.cost_usd) if nu else ("0", 0.0)
+        gain = frontier.best_gain_by_item.get(eid)
+        eff_txt = (
+            f", {format_usd(usd_val / gain)} per 1% gain"
+            if gain and gain > 0.01 and usd_val > 0
+            else ""
+        )
+        dur_s = item.node_duration_seconds(ctx.usage.active_seconds)
+        parents_txt = ", ".join(f"`#{pid}`" for pid in item.parent_exploration_ids) or "none"
+        adopted_txt = ""
+        if show_eval_pool or item.adopted_conditions:
+            ac_list = (
+                ", ".join(f"`{c}`" for c in item.adopted_conditions)
+                if item.adopted_conditions
+                else "none (stepping-stone / unpromoted)"
+            )
+            adopted_txt = f", adopted conditions: {ac_list}"
+        out.append(
+            f"- Node `#{eid}` ({item.name}, status `{item.status}`, parents: {parents_txt}{adopted_txt}): "
+            f"{f'{dur_s:.1f}s' if dur_s is not None else '0.0s'} active work, {tok_txt} tokens, {format_usd(usd_val)}{eff_txt}."
+        )
+        if show_eval_pool or item.measurements or item.prior_stage_evaluations:
+            if not item.exploration_id:
+                out.append("  - evaluation log: missing exploration_id")
+            else:
+                cmd_cnt = len(item.experiment_commands)
+                if (
+                    not cmd_cnt
+                    and (
+                        rep := ctx.pool.item_file(
+                            item.exploration_id, EXPERIMENT_REPORT_FILENAME, name=item.name
+                        )
+                    ).is_file()
+                ):
+                    with suppress(OSError, json.JSONDecodeError):
+                        obj = json.loads(rep.read_text(encoding="utf-8"))
+                        if isinstance(obj, Mapping) and isinstance(
+                            cmds := obj.get("experiment_commands"), list
+                        ):
+                            cmd_cnt = len(cmds)
+                if not item.measurements and not item.prior_stage_evaluations:
+                    out.append(
+                        f"  - evaluation log: no measurements recorded yet ({cmd_cnt} command(s) logged)"
+                    )
+                else:
+                    out.append(f"  - evaluation log ({cmd_cnt} command(s) logged):")
+                    for st in item.prior_stage_evaluations:
+                        s_parts = [
+                            f"`{sm.condition} / {sm.metric}`={mc.format_landmark_number(sm.value)}{f' {sm.unit}' if sm.unit else ''} ({sm.status})"
+                            for sm in st.measurements[:4]
+                            if sm.value is not None
+                        ]
+                        if s_parts:
+                            at_txt = (
+                                f", measured_at={st.measured_at_seconds:.0f}s"
+                                if st.measured_at_seconds is not None
+                                else ""
+                            )
+                            out.append(
+                                f"    * prior stage {st.stage} ({st.duration_seconds}s{at_txt}): {', '.join(s_parts)}"
+                            )
+                    u_parents = list(dict.fromkeys(item.parent_exploration_ids))
+                    non_base_p = any(pid != BASELINE_ID for pid in u_parents)
+                    for m in item.measurements[:6]:
+                        m_key, usuf = mc.comparison_key(m), (f" {m.unit}" if m.unit else "")
+                        val_txt = (
+                            f"{mc.format_landmark_number(m.value)}{usuf}"
+                            if m.value is not None
+                            else "null"
+                        )
+                        comps: list[str] = []
+                        if eid != BASELINE_ID and m.value is not None:
+                            base = frontier.baselines_by_key.get(m_key)
+                            base_eid = base.source.exploration_id if base is not None else ""
+                            if (
+                                base is not None
+                                and m.status == "valid"
+                                and (g0 := mc.improvement_percent(m, base)) is not None
+                            ):
+                                comps.append(
+                                    f"{mc.format_improvement_percent(g0)} vs #{base_eid} ({mc.format_landmark_number(base.value)}{usuf})"
+                                )
+                            if m.status == "valid":
+                                for pid in (
+                                    p
+                                    for p in u_parents
+                                    if p != base_eid and (p != BASELINE_ID or not non_base_p)
+                                ):
+                                    pval = _ancestor_metric_val(
+                                        pid, m, ctx.items_by_id, frontier.baselines_by_key
+                                    )
+                                    if (
+                                        pval is not None
+                                        and (pct := mc.relative_improvement_percent(m, pval))
+                                        is not None
+                                    ):
+                                        comps.append(
+                                            f"{mc.format_improvement_percent(pct)} vs parent #{pid} ({mc.format_landmark_number(pval)}{usuf})"
+                                        )
+                                    if len(comps) >= 4:
+                                        break
+                            comps.extend(
+                                _format_anchor_delta(d)
+                                for d in evaluate_landmark_gaps(
+                                    m_key, m.value, ctx.landmarks
+                                ).all_deltas
+                            )
+                        comp_txt = f" ({'; '.join(comps)})" if comps else ""
+                        out.append(
+                            f"    * `{m.condition} / {m.metric}` ({m.status}): `{val_txt}`{comp_txt} (raw evidence: {m.evidence})"
+                        )
+        if not item.code_workspace_path:
+            continue
+
+        def render_ns(
+            it: ExplorationItem, *, p: object = _UNSET_PARENT, lbl: str = "", patch: bool = True
+        ) -> tuple[str, ...]:
+            return _cached_item_diff(
+                ctx,
+                it,
+                f"ns:{lbl}",
+                lambda ws, bws, bfp, tag, pf: (
+                    tuple(
+                        ledger_mod.collect_workspace_numstat_lines(
+                            ws,
+                            baseline_workspace_path=bws,
+                            baseline_fingerprint=bfp,
+                            archived_patch_path=pf,
+                            baseline_label=lbl or tag,
+                        )
+                    )
+                    if ws
+                    else ()
+                ),
+                parent=p,
+                use_patch=patch,
+            )
+
+        out.extend("  " + ln for ln in render_ns(item))
+        p_item = _parent_item(item, ctx.items_by_id)
+        if (
+            eid == BASELINE_ID
+            or root_base is None
+            or (p_item and p_item.exploration_id == BASELINE_ID)
+        ):
+            continue
+        if not Path(item.code_workspace_path).is_dir():
+            continue
+        r_ws = Path(root_base.code_workspace_path) if root_base.code_workspace_path else None
+        if (
+            (r_ws and r_ws.is_dir())
+            or root_base.verified_workspace_fingerprint
+            or root_base.submitted_workspace_fingerprint
+        ):
+            out.extend(
+                "  " + ln
+                for ln in render_ns(item, p=root_base, lbl="baseline #0 (cumulative)", patch=False)
+            )
+    return out
+
+
+def _ancestor_metric_val(
+    ref_id: str,
+    measurement: ExperimentMetricResult,
     items_by_id: Mapping[str, ExplorationItem],
     baselines_by_key: Mapping[ComparisonKey, MeasuredBaseline],
-    limit: int = 5,
-) -> str:
-    """Summarize each recent `mature` candidate's signed physical gain and percentage delta vs its parent."""
-    if not mature_candidates:
-        return "none yet"
-    entries: list[str] = []
-    for item in mature_candidates[-limit:]:
-        eid = item.exploration_id or "?"
-        adopted_set = set(item.adopted_conditions)
-        if not adopted_set:
-            entries.append(f"#{eid} stepping-stone")
-            continue
-        valid_adopted = [
-            m
-            for m in item.measurements
-            if m.status == "valid" and m.value is not None and m.condition in adopted_set
-        ]
-        if not valid_adopted:
-            entries.append(f"#{eid} (unmeasured)")
-            continue
-        primary = valid_adopted[0]
-        assert primary.value is not None
-        m_key = comparison_key(primary)
-        unit_suffix = f" {primary.unit}" if primary.unit else ""
-        ref_id = item.provisioned_from_parent_id or (
-            item.parent_exploration_ids[0] if item.parent_exploration_ids else BASELINE_ID
-        )
-        ref_val: float | None = next(
-            (ctrl.value for ctrl in primary.parents if ctrl.exploration_id == ref_id),
-            None,
-        )
-        if ref_val is None:
-            if ref_id == BASELINE_ID and (base := baselines_by_key.get(m_key)) is not None:
-                ref_val = base.value
-            elif (parent_item := items_by_id.get(ref_id)) is not None:
-                ref_val = next(
-                    (
-                        pm.value
-                        for pm in parent_item.measurements
-                        if comparison_key(pm) == m_key
-                        and pm.status == "valid"
-                        and pm.value is not None
-                    ),
-                    None,
-                )
-        if ref_val is None and (base := baselines_by_key.get(m_key)) is not None:
-            ref_id = base.source.exploration_id
-            ref_val = base.value
-        val_txt = f"{format_landmark_number(primary.value)}{unit_suffix}"
-        if ref_val is not None:
-            signed_delta = primary.value - ref_val
-            pct = relative_improvement_percent(primary, ref_val)
-            pct_txt = f" / {format_improvement_percent(pct)}" if pct is not None else ""
-            entries.append(
-                f"#{eid} {val_txt} ({format_landmark_number(signed_delta, signed=True)}"
-                f"{unit_suffix}{pct_txt} vs #{ref_id})"
-            )
-        else:
-            entries.append(f"#{eid} {val_txt}")
-    return ", ".join(entries)
+) -> float | None:
+    """Resolve `ref_id`'s valid measured value for `measurement` from controls, `#0`, or pool items."""
+    for ctrl in measurement.parents:
+        if ctrl.exploration_id == ref_id:
+            return ctrl.value
+    m_key = mc.comparison_key(measurement)
+    if ref_id == BASELINE_ID:
+        base = baselines_by_key.get(m_key)
+        return base.value if base is not None else None
+    parent = items_by_id.get(ref_id)
+    for pm in parent.measurements if parent is not None else ():
+        if mc.comparison_key(pm) == m_key and pm.status == "valid" and pm.value is not None:
+            return pm.value
+    return None
 
 
-def summarize_settled_file_touches(
-    pool: ExplorationPool | None,
-    settled_candidates: Sequence[ExplorationItem],
-    *,
-    items_by_id: Mapping[str, ExplorationItem],
-    limit: int = 5,
-) -> tuple[int, str]:
-    """Return `(distinct_touched_file_count, recent_settled_touches_summary)` from raw workspace diffs."""
-    if pool is None or not settled_candidates:
-        return 0, "none yet"
-    distinct_files: set[str] = set()
-    recent_summaries: list[str] = []
-    recent_ids = {
-        it.exploration_id for it in settled_candidates[-limit:] if it.exploration_id is not None
-    }
-    for item in settled_candidates:
-        eid = item.exploration_id
-        if not eid:
-            continue
-        parent_id = item.provisioned_from_parent_id or (
-            item.parent_exploration_ids[0] if item.parent_exploration_ids else BASELINE_ID
-        )
-        parent_item = items_by_id.get(parent_id) or items_by_id.get(BASELINE_ID)
-        base_ws = (
-            Path(parent_item.code_workspace_path)
-            if parent_item is not None and parent_item.code_workspace_path
-            else None
-        )
-        base_fp = parent_item.verified_workspace_fingerprint if parent_item is not None else None
-        patch_path = pool.item_file(eid, WORKSPACE_PATCH_FILENAME, name=item.name)
-        ws_path = Path(item.code_workspace_path) if item.code_workspace_path else None
-        deltas = collect_workspace_file_deltas(
-            ws_path,
-            baseline_workspace_path=base_ws,
-            baseline_fingerprint=base_fp,
-            archived_patch_path=patch_path if patch_path.is_file() else None,
-        )
-        for rel_file, _, _ in deltas:
-            distinct_files.add(rel_file)
-        if eid in recent_ids:
-            if deltas:
-                shown = ", ".join(f"`{rel}` (+{add}/-{rem})" for rel, add, rem in deltas[:3])
-                extra = f" (+{len(deltas) - 3} more)" if len(deltas) > 3 else ""
-                recent_summaries.append(f"#{eid} [{item.status}]: {shown}{extra}")
-            else:
-                recent_summaries.append(f"#{eid} [{item.status}]: 0 files (+0/-0)")
-    return len(distinct_files), ("; ".join(recent_summaries) if recent_summaries else "none yet")
+def _format_anchor_delta(delta: AnchorDelta, *, floor_source: bool = False) -> str:
+    """Format an external floor, theoretical bound, or leaderboard target comparison clause."""
+    is_tb, is_fl = delta.anchor.kind == "theoretical_bound", delta.role == "floor"
+    prefix = (
+        "vs external floor "
+        if is_fl
+        else ("vs theoretical bound " if is_tb else "vs leaderboard target ")
+    )
+    return prefix + delta.format_clause(
+        include_label=True, include_source=floor_source and is_fl, is_zh=False
+    )
 
 
-def format_shared_file_footprint(file_path: Path, display_label: str) -> str:
+def _format_shared_doc(file_path: Path, display_label: str, missing_note: str = "missing") -> str:
     """Format exact line count and KB size for a shared reference document on disk."""
+    if not file_path.is_file():
+        return f"`{display_label}` {missing_note}"
     try:
         raw_bytes = file_path.read_bytes()
     except OSError:
         return f"`{display_label}` unreadable"
     line_count = len(raw_bytes.decode("utf-8", errors="replace").splitlines())
-    kb_size = len(raw_bytes) / 1024.0
-    return f"`{display_label}` ({line_count} lines, {kb_size:.1f} KB on disk)"
+    return f"`{display_label}` ({line_count} lines, {len(raw_bytes) / 1024.0:.1f} KB on disk)"
 
 
-def format_checkin_reconciliation_lines(
-    metrics: Mapping[str, int | float | str],
-    prior_expectation: Mapping[str, object],
-) -> list[str]:
-    """Render side-by-side prior check-in expectation vs actual elapsed physical deltas in plain prose."""
-    expected_text = (
-        str(prior_expectation.get("expected_delta_evidence") or "").strip() or "none recorded"
-    )
-    prior_reason_raw = str(prior_expectation.get("prior_due_reason") or "").strip() or "initial"
-    prior_reason = format_human_wake_reasons(prior_reason_raw)
-    prev_raw = prior_expectation.get("last_checkin_metrics")
-    prev = prev_raw if isinstance(prev_raw, Mapping) else {}
-
-    def int_delta(key: str, label: str, suffix: str = "") -> str:
-        cur = coerce_int(metrics.get(key))
-        old = coerce_int(prev.get(key))
-        diff = cur - old
-        sign = "+" if diff >= 0 else ""
-        return f"{label} {sign}{diff}{suffix} (now {cur}{suffix})"
-
-    deltas = ", ".join(
-        [
-            int_delta("elapsed_seconds", "elapsed", "s"),
-            int_delta("nodes_total", "total nodes"),
-            int_delta("settled_nodes", "settled"),
-            int_delta("mature_non_baseline", "promoted mature"),
-            int_delta("cached_fulltext_papers", "unpacked papers"),
-            int_delta("cached_external_repos", "cloned repos"),
-            int_delta("compactions", "compactions"),
-        ]
-    )
-    return [
-        f"- What changed since our last check-in (triggered earlier by {prior_reason}): "
-        f"last time you expected `{expected_text}`. Since then on disk: {deltas}.",
-    ]
-
-
-def list_recent_shared_files(shared_directory: Path, *, limit: int = 5) -> list[str]:
-    """Return relative POSIX names of the most recently modified regular files under `shared/`."""
-    if not shared_directory.is_dir():
-        return []
-    entries: list[tuple[int, str]] = []
-    with suppress(OSError):
-        for path in shared_directory.rglob("*"):
-            if not path.is_file() or path.is_symlink():
-                continue
-            rel_parts = path.relative_to(shared_directory).parts
-            if any(part.startswith(".") or part == "__pycache__" for part in rel_parts):
-                continue
-            entries.append((path.stat().st_mtime_ns, path.relative_to(shared_directory).as_posix()))
-    entries.sort(key=lambda item: (-item[0], item[1]))
-    return [name for _, name in entries[:limit]]
-
-
-def resolve_cache_subdirs(session_dir: Path) -> tuple[Path, Path]:
-    """Resolve `cache/literature` and `cache/repos` from `workflow.json` or standard project layout."""
-    record_candidates = [
-        session_dir / WorkflowConfig.RUNTIME_DIR_NAME / WorkflowConfig.SESSION_RECORD_NAME,
-    ]
-    if session_dir.parent.name == "subworkflows":
-        record_candidates.append(
-            session_dir.parent.parent
-            / WorkflowConfig.RUNTIME_DIR_NAME
-            / WorkflowConfig.SESSION_RECORD_NAME
-        )
-    for rec_file in record_candidates:
-        if not rec_file.is_file():
-            continue
-        with suppress(OSError, json.JSONDecodeError):
-            record = json.loads(rec_file.read_text(encoding="utf-8"))
-            if isinstance(record, dict):
-                saved_cache = record.get("cache_dir")
-                if isinstance(saved_cache, str) and saved_cache.strip():
-                    cache_root = Path(saved_cache.strip()).expanduser().resolve()
-                    return cache_root / "literature", cache_root / "repos"
-
-    project_sibling_cache = session_dir.parent.parent / "cache"
-    parent_cache = session_dir.parent / "cache"
-    local_cache = session_dir / "cache"
-    for candidate in (project_sibling_cache, parent_cache, local_cache):
-        if candidate.is_dir():
-            return candidate / "literature", candidate / "repos"
-    return project_sibling_cache / "literature", project_sibling_cache / "repos"
-
-
-def coerce_int(raw: object) -> int:
+def _coerce_int(raw: object) -> int:
     """Convert numeric JSON values safely to integers."""
     if isinstance(raw, bool):
         return 0
-    if isinstance(raw, int):
-        return raw
-    if isinstance(raw, float):
+    if isinstance(raw, int | float):
         return int(raw)
-    if isinstance(raw, str) and raw.strip().lstrip("-").isdigit():
-        return int(raw.strip())
-    return 0
+    return int(raw.strip()) if isinstance(raw, str) and raw.strip().lstrip("-").isdigit() else 0

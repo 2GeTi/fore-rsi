@@ -108,10 +108,14 @@ def build_prompt_environment(search_dirs: Sequence[str | Path]):
         if builtin_prompts.is_dir():
             prefixed[declaration.workflow_name] = FileSystemLoader(builtin_prompts)
     principles_dir = Path(__file__).resolve().parent.parent / "workflows" / "principles"
+    fallback_paths = list(paths)
     if principles_dir.is_dir():
         prefixed["principles"] = FileSystemLoader(principles_dir)
+        shared_prompts_dir = (principles_dir / "prompts").resolve()
+        if shared_prompts_dir.is_dir() and shared_prompts_dir not in fallback_paths:
+            fallback_paths.append(shared_prompts_dir)
     environment = Environment(
-        loader=ChoiceLoader([FileSystemLoader(paths), PrefixLoader(prefixed)]),
+        loader=ChoiceLoader([FileSystemLoader(fallback_paths), PrefixLoader(prefixed)]),
         undefined=StrictUndefined,
         autoescape=False,
         keep_trailing_newline=True,
@@ -268,11 +272,30 @@ def format_single_wake_reason(raw_reason: str) -> str:
             return f"candidate node(s) {format_human_list(items_txt)} just settled"
         if head == "inflight_zero_probe_high_spend":
             return f"an in-flight worker piled up edits/tokens without running a probe ({detail})"
-        if head == "inflight_tool_error_loop":
+        if head in ("inflight_tool_error_loop", "inflight_tool_error_streak"):
             return f"an in-flight worker hit repeated tool errors ({detail})"
-        if head == "inflight_multi_compaction_drift":
+        if head in ("inflight_multi_compaction_drift", "inflight_multi_compaction_degradation"):
             return f"an in-flight worker went through multiple context compactions ({detail})"
-        if head == "stagnant_frontier":
+        if head == "inflight_unprobed_edits":
+            return f"an in-flight worker accumulated unprobed edits ({detail})"
+        if head == "inflight_step_churn_checkpoint":
+            return (
+                "an in-flight worker reached a high tool-call workload within the same step "
+                f"without settling ({detail})"
+            )
+        if head == "inflight_workspace_growth_review":
+            return (
+                "an active workspace grew in added lines or untracked files and is due for a "
+                f"mid-turn code craft check ({detail})"
+            )
+        if head == "explorer_reported_no_viable_direction":
+            return f"an Explorer slot parked via report_no_viable_direction ({detail})"
+        if head == "zero_hardware_local_self_retire_streak":
+            return (
+                "Explorers retired consecutive candidates locally without running a single "
+                f"hardware evaluation ({detail})"
+            )
+        if head in ("stagnant_frontier", "frontier_stall_streak"):
             return f"the primary metric has not advanced ({detail})"
         if head == "local_self_retire_without_promotion_streak":
             return (

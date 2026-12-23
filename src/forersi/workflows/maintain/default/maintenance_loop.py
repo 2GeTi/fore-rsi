@@ -37,7 +37,10 @@ from forersi.workflow_runtimes.working_register import (
     should_replenish_full_principles,
 )
 from forersi.workflow_runtimes.workspace_patches import archive_retired_workspace
-from forersi.workflow_runtimes.workspace_provisioning import remove_provisioned_workspace
+from forersi.workflow_runtimes.workspace_provisioning import (
+    compute_workspace_fingerprint,
+    remove_provisioned_workspace,
+)
 
 from .state_machine import (
     MAINTAIN_STATE_GRAPH,
@@ -112,6 +115,17 @@ async def run_maintenance_subflow(
     """
     wake_reasons: tuple[str, ...] = ("session_resumed",) if workflow.resume else ("initial_intake",)
     transient_failures = 0
+    if workflow.checkpoint.pending_closeout_due:
+        approved_resumed, _ = await workflow.await_coordinator_closeout_verdict(
+            candidate_id=workflow.checkpoint.pending_closeout_candidate_id,
+            stop_condition=workflow.checkpoint.pending_closeout_stop_condition,
+            evidence=workflow.checkpoint.pending_closeout_evidence
+            or "Resumed maintenance closeout audit.",
+            summary=workflow.describe_pending_closeout_request(),
+        )
+        if approved_resumed:
+            return
+        wake_reasons = ("coordinator_closeout_rejected",)
     while not workflow.shutting_down and not workflow.task.should_stop:
         revision = workflow.task.current_task
         if revision is None:
@@ -133,10 +147,9 @@ async def run_maintenance_subflow(
                 feedback=feedback,
             )
             transient_failures = 0
-            workflow.checkpoint.review_number = maintainer.review_number
-            workflow.save_checkpoint()
-            workflow.request_report_refresh()
             if relay_exec is not None:
+                workflow.save_checkpoint()
+                workflow.request_report_refresh()
                 briefing = build_slice_relay_turn1_briefing(
                     workflow,
                     candidate_id=relay_exec.candidate_id,
@@ -160,6 +173,12 @@ async def run_maintenance_subflow(
                 completed_turn = True
                 wake_reasons = ("slice_checkpoint_relay",)
                 continue
+            workflow.checkpoint.review_number = max(
+                workflow.checkpoint.review_number,
+                maintainer.review_number,
+            )
+            workflow.save_checkpoint()
+            workflow.request_report_refresh()
             finished, next_reasons = await execute_maintenance_decision(
                 workflow,
                 workflow.task.current_task or revision,
@@ -266,7 +285,10 @@ async def run_maintainer_graph_cycle(
             operator_intent_digest(intent_path),
             started_steering_rev,
         ],
-        next_review_number=len(maintainer.reports.published_names()) + 1,
+        next_review_number=maintainer.reports.next_available_review_number(
+            maintainer.agent_name,
+            workflow.checkpoint.review_number + 1,
+        ),
     )
     maintainer.review_number = cycle.review_number
     maintainer.review_path = cycle.review_path
@@ -298,7 +320,6 @@ async def run_maintainer_graph_cycle(
         "compaction_reanchor_due": compacted_stage1,
         "replenish_full_principles": should_replenish_full_principles(
             turn_index=maintainer.review_number,
-            stride=2,
             compacted=compacted_stage1,
             stage_inflection=bool(feedback),
         ),
@@ -318,9 +339,18 @@ async def run_maintainer_graph_cycle(
                 template=s1_spec.template,
                 context=stage1_ctx,
                 step=MaintainStep.SCOPE_AND_DESIGN.value,
-                validate=lambda item: validate_scope_and_design_plan(maintainer, item),
-                on_restored=lambda item: validate_scope_and_design_plan(maintainer, item),
-                prompt_tail_builder=lambda raw_prompt: attach_maintain_register_tail(
+                validate=lambda item: asyncio.to_thread(
+                    validate_scope_and_design_plan,
+                    maintainer,
+                    item,
+                ),
+                on_restored=lambda item: validate_scope_and_design_plan(
+                    maintainer,
+                    item,
+                    is_restored=True,
+                ),
+                prompt_tail_builder=lambda raw_prompt: asyncio.to_thread(
+                    attach_maintain_register_tail,
                     maintainer,
                     raw_prompt,
                     repo_root=repo_root,
@@ -330,12 +360,12 @@ async def run_maintainer_graph_cycle(
                     completed=workflow.checkpoint.completed_slice_ids,
                 ),
                 retry_prompt=(
-                    "Please give a brief clear summary reply if needed, then submit your "
-                    "blank-slate causal audit, primary references, route tradeoffs, and frozen "
-                    f"slices via `{ScopeAndDesignPlan.tool_name}`."
+                    "Your visible design analysis is already in context: call "
+                    f"`{ScopeAndDesignPlan.tool_name}` directly now without repeating your prose."
                 ),
             )
             maintainer.current_plan = plan
+            await workflow.ensure_watchdog_for_major_evolve(plan)
             plan_path = (
                 workflow.workflow_runtime_directory / f"plan_cycle_{maintainer.review_number}.json"
             )
@@ -417,10 +447,15 @@ async def run_maintainer_graph_cycle(
                             "create_tool": create_maintenance_candidate.__name__,
                             "step_tool": SliceExecutionReport.tool_name,
                         },
-                        validate=lambda item: validate_slice_execution(maintainer, item),
+                        validate=lambda item: asyncio.to_thread(
+                            validate_slice_execution,
+                            maintainer,
+                            item,
+                        ),
                         on_restored=sync_restored_execution,
                         prompt_tail_builder=lambda raw_prompt, ps=planned_slices, ci=completed_ids, pd=prior_defects, pt=prior_touched: (
-                            attach_maintain_register_tail(
+                            asyncio.to_thread(
+                                attach_maintain_register_tail,
                                 maintainer,
                                 raw_prompt,
                                 repo_root=repo_root,
@@ -433,9 +468,9 @@ async def run_maintainer_graph_cycle(
                             )
                         ),
                         retry_prompt=(
-                            "Please give a brief clear summary reply if needed, finish your slice "
-                            "verification, and submit via "
-                            f"`{SliceExecutionReport.tool_name}`."
+                            "Your visible slice analysis is already in context: finish any pending "
+                            f"check and call `{SliceExecutionReport.tool_name}` directly now "
+                            "without repeating your prose."
                         ),
                     )
                     maintainer.current_execution = execution
@@ -473,7 +508,8 @@ async def run_maintainer_graph_cycle(
                             and still_remaining
                             and not execution.unresolved_defects
                         ):
-                            attach_maintain_register_tail(
+                            await asyncio.to_thread(
+                                attach_maintain_register_tail,
                                 maintainer,
                                 "",
                                 repo_root=repo_root,
@@ -551,8 +587,13 @@ async def run_maintainer_graph_cycle(
                     ),
                     "tool": MaintenanceTurnDecision.tool_name,
                 },
-                validate=lambda item: commit_maintenance_turn(maintainer, item),
-                prompt_tail_builder=lambda raw_prompt: attach_maintain_register_tail(
+                validate=lambda item: asyncio.to_thread(
+                    commit_maintenance_turn,
+                    maintainer,
+                    item,
+                ),
+                prompt_tail_builder=lambda raw_prompt: asyncio.to_thread(
+                    attach_maintain_register_tail,
                     maintainer,
                     raw_prompt,
                     repo_root=repo_root,
@@ -564,8 +605,9 @@ async def run_maintainer_graph_cycle(
                     touched=final_touched,
                 ),
                 retry_prompt=(
-                    "Please give a brief clear summary reply if needed and finalize this cycle "
-                    f"via `{MaintenanceTurnDecision.tool_name}`."
+                    "Your visible settlement analysis is already in context: call "
+                    f"`{MaintenanceTurnDecision.tool_name}` directly now without repeating your "
+                    "prose."
                 ),
             )
             workflow.checkpoint.pending_cycle_state.clear()
@@ -603,24 +645,29 @@ async def execute_maintenance_decision(
     if decision.action == "retire_candidate":
         assert decision.candidate_id is not None
         cand = workflow.exploration_pool.get(decision.candidate_id)
+        retired_fp: str | None = None
         if cand.code_workspace_path and Path(cand.code_workspace_path).is_dir():
             worktree_path = Path(cand.code_workspace_path)
+            retired_fp = await asyncio.to_thread(compute_workspace_fingerprint, worktree_path)
             patch_target = (
                 workflow.exploration_pool.item_directory(decision.candidate_id, cand.name)
                 / "workspace.patch"
             )
             parent_checkout = (
-                resolve_parent_worktree_path(workflow, worktree_path, cand) or base_repo
+                await asyncio.to_thread(resolve_parent_worktree_path, workflow, worktree_path, cand)
+                or base_repo
             )
-            archive_retired_workspace(
+            await asyncio.to_thread(
+                archive_retired_workspace,
                 worktree_path,
                 patch_target,
                 base_checkout=parent_checkout,
             )
-            remove_provisioned_workspace(worktree_path, base_repo)
+            await asyncio.to_thread(remove_provisioned_workspace, worktree_path, base_repo)
         workflow.exploration_pool.update(
             decision.candidate_id,
             status="retired",
+            verified_workspace_fingerprint=retired_fp or cand.verified_workspace_fingerprint,
             checker_name=maintainer_name,
             checker_model=maintainer_model,
             experiment_result="failed",
@@ -650,14 +697,20 @@ async def execute_maintenance_decision(
             if cand.code_workspace_path
             else (base_repo or workflow.session_directory)
         )
-        parent_wt = resolve_parent_worktree_path(workflow, worktree_path, cand)
+        parent_wt = await asyncio.to_thread(
+            resolve_parent_worktree_path,
+            workflow,
+            worktree_path,
+            cand,
+        )
         patch_path: Path | None = None
         if cand.code_workspace_path and worktree_path.is_dir():
             patch_path = (
                 workflow.exploration_pool.item_directory(decision.candidate_id, cand.name)
                 / "workspace.patch"
             )
-            archive_retired_workspace(
+            await asyncio.to_thread(
+                archive_retired_workspace,
                 worktree_path,
                 patch_path,
                 base_checkout=parent_wt or base_repo,
@@ -688,12 +741,23 @@ async def execute_maintenance_decision(
         if not verdict.approved:
             workflow.checkpoint.zero_code_disproofs.pop(decision.candidate_id, None)
             if verdict.rejection_kind == "premise_or_bloat":
+                workflow.record_checker_directional_rejection(
+                    decision.candidate_id,
+                    verdict.reason,
+                )
                 if cand.code_workspace_path and worktree_path.is_dir():
                     resolved_wt = worktree_path.resolve()
-                    reset_maintenance_worktree_to_base(
+                    base_rev = await asyncio.to_thread(
+                        resolve_worktree_base_revision,
+                        workflow,
+                        resolved_wt,
+                        cand,
+                    )
+                    await asyncio.to_thread(
+                        reset_maintenance_worktree_to_base,
                         resolved_wt,
                         parent_base=parent_wt,
-                        git_base=resolve_worktree_base_revision(workflow, resolved_wt, cand),
+                        git_base=base_rev,
                     )
                 workflow.checkpoint.pending_cycle_state.clear()
                 workflow.checkpoint.completed_slice_ids.clear()
@@ -746,9 +810,15 @@ async def execute_maintenance_decision(
             if verdict.followup_notes
             else ""
         )
+        verified_fp = (
+            await asyncio.to_thread(compute_workspace_fingerprint, worktree_path)
+            if cand.code_workspace_path and worktree_path.is_dir()
+            else cand.verified_workspace_fingerprint
+        )
         workflow.exploration_pool.update(
             decision.candidate_id,
             status="mature",
+            verified_workspace_fingerprint=verified_fp,
             experimenter_name=maintainer_name,
             experimenter_model=maintainer_model,
             checker_name=checker_name,
@@ -774,11 +844,31 @@ async def execute_maintenance_decision(
         if maintainer is not None and maintainer.active_candidate_id == decision.candidate_id:
             maintainer.active_candidate_id = None
         stop_cond = verdict.confirmed_stop_condition or decision.confirmed_stop_condition
-        if stop_cond:
-            workflow.task.confirm_stop_condition(revision, stop_cond, verdict.reason)
-            return True, ()
-        if decision.finalize_session:
-            return True, ()
+        if stop_cond or decision.finalize_session:
+            approved_closeout, _ = await workflow.await_coordinator_closeout_verdict(
+                candidate_id=decision.candidate_id,
+                stop_condition=stop_cond,
+                evidence=verdict.reason,
+                summary=(
+                    f"Blind maintenance Checker approved closeout on candidate `#{decision.candidate_id}`"
+                    + (f" (`{stop_cond}`)" if stop_cond else "")
+                    + f": {verdict.reason}"
+                ),
+            )
+            if approved_closeout:
+                return True, ()
+            return False, ("coordinator_closeout_rejected",)
+        if workflow.is_resident_coordinator_enabled():
+            workflow.emit_coordinator_event(
+                kind="checkpoint_review",
+                source="maintain-blind-checker",
+                candidate_id=decision.candidate_id,
+                coalesce_key="stage_checkpoint",
+                summary=(
+                    f"Promoted maintenance candidate `#{decision.candidate_id}` to `mature`: "
+                    f"{verdict.reason}"
+                ),
+            )
         return False, ("candidate_promoted_continue",)
 
     target_candidate = resolve_finish_target_candidate(workflow, decision.candidate_id)
@@ -802,9 +892,23 @@ async def execute_maintenance_decision(
         )
         return False, ("checker_finish_rejected",)
     stop_cond = verdict.confirmed_stop_condition or decision.confirmed_stop_condition
-    if stop_cond:
-        workflow.task.confirm_stop_condition(revision, stop_cond, verdict.reason)
-    return True, ()
+    finish_cid = (
+        target_candidate.exploration_id if target_candidate is not None else decision.candidate_id
+    )
+    approved_closeout, _ = await workflow.await_coordinator_closeout_verdict(
+        candidate_id=finish_cid,
+        stop_condition=stop_cond,
+        evidence=verdict.reason,
+        summary=(
+            "Blind maintenance Checker approved final session closeout"
+            + (f" on `#{finish_cid}`" if finish_cid else "")
+            + (f" (`{stop_cond}`)" if stop_cond else "")
+            + f": {verdict.reason}"
+        ),
+    )
+    if approved_closeout:
+        return True, ()
+    return False, ("coordinator_closeout_rejected",)
 
 
 async def run_blind_check_passes(
@@ -835,9 +939,16 @@ async def run_blind_check_passes(
             workflow,
             audit_base,
         )
-        base_rev, _, ledger = compute_candidate_change_ledger(workflow, audit_base, candidate)
+        base_rev, _, ledger = await asyncio.to_thread(
+            compute_candidate_change_ledger,
+            workflow,
+            audit_base,
+            candidate,
+        )
         orphans = (
-            scan_orphan_new_files(audit_base, git_base=base_rev) if active_mode == "evolve" else []
+            await asyncio.to_thread(scan_orphan_new_files, audit_base, git_base=base_rev)
+            if active_mode == "evolve"
+            else []
         )
         zero_code = bool(active_mode == "evolve" and not ledger.has_code_or_doc_changes)
         disproof = (
@@ -845,7 +956,8 @@ async def run_blind_check_passes(
             if candidate is not None and candidate.exploration_id
             else None
         )
-        blind_header = build_maintain_blind_check_header(
+        blind_header = await asyncio.to_thread(
+            build_maintain_blind_check_header,
             workflow,
             change_ledger_headline=ledger.format_headline(),
             candidate=candidate,
@@ -862,6 +974,11 @@ async def run_blind_check_passes(
             "confirmed_stop_condition": decision.confirmed_stop_condition,
             "stop_conditions": tuple(revision.task_submission.constraints.stop_conditions),
         }
+        effective_report_path: str | None = decision.report_path
+        if effective_report_path is None and active_mode in ("audit", "review_pr"):
+            maintainer_reports = await asyncio.to_thread(workflow.published_maintainer_reports)
+            if maintainer_reports:
+                effective_report_path = str(maintainer_reports[-1].resolve())
         pass1_ctx: dict[str, object] = {
             **common_ctx,
             "revision": revision.revision_number,
@@ -874,7 +991,7 @@ async def run_blind_check_passes(
             "principle_paths": principle_paths,
             "is_finish": decision.action == "finish",
             "report_path": (
-                decision.report_path if active_mode in ("audit", "review_pr") else None
+                effective_report_path if active_mode in ("audit", "review_pr") else None
             ),
             "orphan_new_files": orphans,
             "planned_slices": workflow.checkpoint.planned_slices,
@@ -902,28 +1019,30 @@ async def run_blind_check_passes(
             pass1_prompt,
             BlindTechnicalReview,
             step="pass1_blind_technical_review",
-            validate=lambda item: validate_blind_technical_review(
+            validate=lambda item: asyncio.to_thread(
+                validate_blind_technical_review,
                 workflow,
                 item,
                 base_directory=audit_base,
             ),
             retry_prompt=(
-                "Without repeating module reads or checks you already finished, please address "
-                "any missing inspection or validation item above, summarize your Pass-1 findings "
-                f"briefly if you have not already, and submit them via `{BlindTechnicalReview.tool_name}`."
+                "Your visible Pass-1 analysis is already in context: address any validation item "
+                f"above and call `{BlindTechnicalReview.tool_name}` directly now without "
+                "repeating prior reads or prose."
             ),
         )
         pass2_ctx: dict[str, object] = {
             **common_ctx,
             "pass1_blocking_defects": pass1.blocking_defects,
             "pass1_followup_notes": pass1.followup_notes,
-            "tool": MaintenanceCheckDecision.tool_name,
+            "step_tool": MaintenanceCheckDecision.tool_name,
         }
         return await checker.ask(
             workflow.render_role_prompt("checker/pass2_verdict.j2", pass2_ctx),
             MaintenanceCheckDecision,
             step="pass2_craft_and_verdict",
-            validate=lambda item: validate_maintenance_check(
+            validate=lambda item: asyncio.to_thread(
+                validate_maintenance_check,
                 workflow,
                 item,
                 pass1=pass1,
@@ -932,9 +1051,9 @@ async def run_blind_check_passes(
                 is_zero_code_closure=zero_code,
             ),
             retry_prompt=(
-                "Without repeating file reads or local checks you already ran, please address "
-                "any remaining Pass-2 validation item above, summarize your verdict briefly if "
-                f"you have not already, and submit it via `{MaintenanceCheckDecision.tool_name}`."
+                "Your visible Pass-2 analysis is already in context: address any validation item "
+                f"above and call `{MaintenanceCheckDecision.tool_name}` directly now without "
+                "repeating prior checks or prose."
             ),
         )
     finally:

@@ -3,7 +3,7 @@ SPDX-License-Identifier: Apache-2.0
 SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 #}
 
-Open only the task charter and primary files you actually need for this step in parallel, write out a clear conversational reply explaining what you verified and decided, and submit through the active MCP tool.
+Open only the task charter and primary files you need for this step in parallel. In this same assistant response, speak your full reasoning and spend-versus-gap judgment openly in visible prose (no sentence caps or rigid heading templates) and invoke the active step exit MCP tool at the end of the turn; never stop after prose to wait for a reminder turn or paste your full visible reply verbatim into tool fields.
 {% if shared_docs is defined %}{% set shared_entries, shared_omitted = shared_docs.prompt_entries(viewer_workgroup=viewer_workgroup | default(none), viewer_member=viewer_member | default(none), include_messages=include_shared_messages | default(true)) %}{% if shared_entries %}Shared session files on disk (filtered to your visibility scope; reuse or extend shared modules rather than duplicating per-node scripts):
 {% for entry in shared_entries %}- [{{ entry.scope_label }}] `{{ entry.path }}` ({{ entry.title }}){% if entry.summary %}: {{ entry.summary }}{% endif %}
 {% endfor %}{% if shared_omitted > 0 %}- ... (+{{ shared_omitted }} more files in `{{ shared_docs.directory }}`; check subdirectories directly before creating new helpers)

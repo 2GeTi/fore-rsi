@@ -40,10 +40,10 @@ pub(super) fn forward_proxied_api_response(
         std::sync::mpsc::Sender<String>,
         std::sync::mpsc::Receiver<String>,
     )>,
-) -> Option<api::schema::ResponseResult> {
+) -> Option<api::types::ResponseResult> {
     let (respond_to, response_rx) = proxy?;
     let response = response_rx.recv().ok()?;
-    let result = serde_json::from_str::<api::schema::SuccessResponse>(&response)
+    let result = serde_json::from_str::<api::types::SuccessResponse>(&response)
         .ok()
         .map(|response| response.result);
     let _ = respond_to.send(response);
@@ -222,8 +222,8 @@ impl HeadlessServer {
         self.focus_shell_client_on_tab(client_id, &tab_id)
     }
 
-    fn shell_locations_may_need_reconcile(method: &api::schema::Method) -> bool {
-        use api::schema::Method;
+    fn shell_locations_may_need_reconcile(method: &api::types::Method) -> bool {
+        use api::types::Method;
 
         matches!(
             method,
@@ -237,14 +237,11 @@ impl HeadlessServer {
                 | Method::TabCreate(_)
                 | Method::WorkspaceClose(_)
                 | Method::WorkspaceCreate(_)
-                | Method::WorktreeCreate(_)
-                | Method::WorktreeOpen(_)
-                | Method::WorktreeRemove(_)
         )
     }
 
-    fn shell_endpoint_claims_geometry(method: &api::schema::Method) -> bool {
-        use api::schema::Method;
+    fn shell_endpoint_claims_geometry(method: &api::types::Method) -> bool {
+        use api::types::Method;
 
         matches!(
             method,
@@ -279,14 +276,11 @@ impl HeadlessServer {
                 | Method::WorkspaceMove(_)
                 | Method::WorkspaceMoveBlock(_)
                 | Method::WorkspaceRename(_)
-                | Method::WorktreeCreate(_)
-                | Method::WorktreeOpen(_)
-                | Method::WorktreeRemove(_)
         )
     }
 
-    fn public_request_may_change_geometry(method: &api::schema::Method) -> bool {
-        use api::schema::Method;
+    fn public_request_may_change_geometry(method: &api::types::Method) -> bool {
+        use api::types::Method;
 
         matches!(
             method,
@@ -308,33 +302,16 @@ impl HeadlessServer {
                 | Method::WorkspaceClose(_)
                 | Method::WorkspaceCreate(_)
                 | Method::WorkspaceFocus(_)
-                | Method::WorktreeCreate(_)
-                | Method::WorktreeOpen(_)
-                | Method::WorktreeRemove(_)
         )
-    }
-
-    pub(super) fn deferred_endpoint_navigation_tab_id(response: &[u8]) -> Option<String> {
-        let response = serde_json::from_slice::<serde_json::Value>(response).ok()?;
-        if !matches!(
-            response.pointer("/result/type")?.as_str()?,
-            "worktree_created" | "worktree_opened"
-        ) {
-            return None;
-        }
-        response
-            .pointer("/result/tab/tab_id")?
-            .as_str()
-            .map(str::to_owned)
     }
 
     fn apply_shell_navigation_request(
         &mut self,
         client_id: u64,
-        method: &api::schema::Method,
+        method: &api::types::Method,
     ) -> bool {
         match method {
-            api::schema::Method::WorkspaceFocus(target) => {
+            api::types::Method::WorkspaceFocus(target) => {
                 let Some(workspace_index) = self.app.parse_workspace_id(&target.workspace_id)
                 else {
                     return false;
@@ -349,10 +326,10 @@ impl HeadlessServer {
                 location.focus_workspace(workspace_id);
                 true
             }
-            api::schema::Method::TabFocus(target) => {
+            api::types::Method::TabFocus(target) => {
                 self.focus_shell_client_on_tab(client_id, &target.tab_id)
             }
-            api::schema::Method::PaneFocus(target) => self
+            api::types::Method::PaneFocus(target) => self
                 .app
                 .parse_pane_id(&target.pane_id)
                 .and_then(|(workspace_index, pane_id)| {
@@ -361,7 +338,7 @@ impl HeadlessServer {
                     self.app.public_tab_id(workspace_index, tab_index)
                 })
                 .is_some_and(|tab_id| self.focus_shell_client_on_tab(client_id, &tab_id)),
-            api::schema::Method::CommandInvoke(params) => params
+            api::types::Method::CommandInvoke(params) => params
                 .tab_id
                 .as_deref()
                 .is_some_and(|tab_id| self.focus_shell_client_on_tab(client_id, tab_id)),
@@ -890,7 +867,7 @@ impl HeadlessServer {
         let popup_before = self.app.state.popup_pane.is_some();
         let method_claims_geometry = Self::public_request_may_change_geometry(&msg.request.method);
         let explicit_public_focus_target = match &msg.request.method {
-            api::schema::Method::WorkspaceFocus(params) => self
+            api::types::Method::WorkspaceFocus(params) => self
                 .app
                 .parse_workspace_id(&params.workspace_id)
                 .and_then(|workspace_index| {
@@ -900,7 +877,7 @@ impl HeadlessServer {
                         tab_index: workspace.active_tab_index(),
                     })
                 }),
-            api::schema::Method::TabFocus(params) => {
+            api::types::Method::TabFocus(params) => {
                 self.app
                     .parse_tab_id(&params.tab_id)
                     .map(|(workspace_index, tab_index)| crate::ui::TabSurfaceTarget {
@@ -908,7 +885,7 @@ impl HeadlessServer {
                         tab_index,
                     })
             }
-            api::schema::Method::PaneFocus(params) => self
+            api::types::Method::PaneFocus(params) => self
                 .app
                 .parse_pane_id(&params.pane_id)
                 .and_then(|(workspace_index, pane_id)| {
@@ -921,17 +898,17 @@ impl HeadlessServer {
             _ => None,
         };
         let agent_focus_target = match &msg.request.method {
-            api::schema::Method::AgentFocus(params) => Some(params.target.clone()),
+            api::types::Method::AgentFocus(params) => Some(params.target.clone()),
             _ => None,
         };
         let create_focus_requested = match &msg.request.method {
-            api::schema::Method::WorkspaceCreate(params) => params.focus,
-            api::schema::Method::TabCreate(params) => params.focus,
+            api::types::Method::WorkspaceCreate(params) => params.focus,
+            api::types::Method::TabCreate(params) => params.focus,
             _ => false,
         };
         let inspect_pane_move = matches!(
             &msg.request.method,
-            api::schema::Method::PaneMove(params) if params.focus
+            api::types::Method::PaneMove(params) if params.focus
         );
         let response_proxy = (agent_focus_target.is_some() || inspect_pane_move).then(|| {
             let (proxy_tx, proxy_rx) = std::sync::mpsc::channel();
@@ -946,7 +923,7 @@ impl HeadlessServer {
         let pane_move_focus_succeeded = inspect_pane_move
             && matches!(
                 &proxied_result,
-                Some(api::schema::ResponseResult::PaneMove { move_result }) if move_result.changed
+                Some(api::types::ResponseResult::PaneMove { move_result }) if move_result.changed
             );
         let successful_agent_focus_target = proxied_request_succeeded
             .then(|| {

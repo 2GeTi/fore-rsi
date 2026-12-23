@@ -44,7 +44,6 @@ if TYPE_CHECKING:
 
 MAX_TURN1_BRIEFING_BYTES = 32_768
 BRIEFINGS_DIR_NAME = "briefings"
-ROTATION_CALL_COUNT_LIMIT = 250
 ROTATION_PROMPT_BUDGET_RATIO = 0.85
 UNCOMPACTED_ROTATION_RATIO = 1.15
 SAFE_BRIEFING_TOKEN_RE = re.compile(r"[^A-Za-z0-9._-]+")
@@ -54,37 +53,34 @@ TURN1_DISK_VERIFICATION_CONTRACT = (
     "summaries, or dispatching actions, run one parallel read-only batch checking live `git status`, "
     "`git diff --stat` (strictly to locate touched paths, never inspecting diff hunks alone), "
     "`git log -n 5`, complete `shared/operator_intent.md`, complete post-edit target source modules "
-    "plus upstream callers and downstream consumers, complete rendered prompts and full doc sections, "
-    "raw `artifacts/` outputs/logs, and primary principle/style files on disk; overwrite the working "
-    "register if disk truth diverges, and explicitly state aloud: (1) complete original user intent "
-    "and unmet acceptance targets, (2) confirmed technical facts plus remaining unresolved gaps, and "
-    "(3) re-read governing principles alongside your firsthand raw-evidence check."
+    "plus upstream callers and downstream consumers (and surrounding subsystem structure), complete "
+    "rendered prompts and full doc sections, raw `artifacts/` outputs/logs, and primary principle/style "
+    "files on disk; overwrite the working register if disk truth diverges, speak your full reasoning "
+    "and spend-versus-gap pacing openly in visible prose (zero sentence caps or rigid templates), and "
+    "invoke the step exit tool at the end of that same assistant turn."
 )
 
 CORE_HANDOFF_PRINCIPLES: tuple[str, ...] = (
-    "Never lose original user intent or valid technical discoveries across turns or handoffs, and "
-    "proactively inspect firsthand raw content beyond `git diff`: never rely on diff hunks, summaries, "
-    "or assumed shortcuts (`git diff` only locates changed files). Read `shared/operator_intent.md`, "
-    "complete post-edit target source modules (`<= 800` lines in parallel) plus upstream callers and "
-    "downstream consumers end to end, complete rendered prompts and full document chapters outside the "
-    "diff, raw `artifacts/` step-by-step or sample-by-sample outputs and execution logs, and full "
-    "primary principle and code/doc style files; then state aloud in every turn output, structured "
-    "submission, and handoff: (1) verbatim user requirements, deeper motivation, and unmet acceptance "
-    "standards; (2) verified technical facts, already-solved pieces, and still-unresolved bottlenecks "
-    "or dead ends; and (3) the specific governing principles applied alongside firsthand raw evidence.",
-    "Stand on the highest permissible floor and train thoroughly to the expected target level: "
-    "compare `#0`, permissible external open-source implementations/solvers/demonstration data, "
-    "and target ceilings side by side; read complete upstream modules to reproduce, warm-start, or "
-    "absorb stronger permissible floors before inventing from scratch; test bottleneck capability "
-    "ceilings with fast probes beyond wiring smoke checks; track convergence trajectories all the "
-    "way to the expected target level; and dissect raw `artifacts/` behavior distributions and "
-    "loss breakdowns after every run.",
-    "Maintain single-owner deep modules, zero leading-single-underscore helper names, and zero new "
-    "unit tests: solve root causes at one natural state owner without `_foo` helpers, compatibility "
-    "shims, fallback stacks, magic thresholds, or code-golf compression, delete superseded code "
-    "and trial remnants in one cut, and verify via ephemeral real-data probes (deleted before "
-    "commit), full-module causal logic checks, and existing E2E flows without adding isolated unit "
-    "tests or mocks.",
+    "Answer solely to the real end user and long-term subsystem simplicity, keeping original user "
+    "intent and verified discoveries intact across turns and handoffs: inspect firsthand raw content "
+    "beyond `git diff` (`git diff` only locates changed files): read `shared/operator_intent.md`, "
+    "complete post-edit target modules (`<= 800` lines in parallel) plus upstream callers and "
+    "downstream consumers end to end, full rendered prompts and doc chapters outside the diff, raw "
+    "`artifacts/` behavior distributions and logs, and primary principle/style files; speak openly "
+    "in natural prose (covering user intent and unmet targets, verified facts and remaining bottlenecks, "
+    "applied principles and firsthand evidence, and budget-versus-gap pacing against the session budget, "
+    "default `$80`) and invoke the step exit tool in that same assistant turn.",
+    "Study official framework tutorials first, stand on the highest permissible floor, and train "
+    "thoroughly to the expected target level: before coding or reviewing, study the target language, "
+    "framework, or solver's official tutorial and flagship ecosystem primitives rather than inventing "
+    "private dialects; compare `#0`, permissible external open-source codebases/solvers, and target "
+    "ceilings side by side; test capability headroom with `~10-15s` probes and early `Experimenter` "
+    "`screen` checks; drive converging runs to target level; and dissect raw `artifacts/`.",
+    "Maintain single-owner deep modules with net subtraction, PEP 8 `_name` private internals paired "
+    "with explicit `__all__` public contracts, synchronized reader-facing docs, and zero new isolated "
+    "unit tests: clean up inherited wrapper bloat in one cut while cherishing hard-won `git log` "
+    "physical invariants, and verify via ephemeral real-data probes (deleted before commit), "
+    "full-module causal logic checks, and existing E2E flows.",
 )
 
 type HandoffSection = tuple[str, tuple[str, ...]]
@@ -99,7 +95,6 @@ type AttributionCategory = Literal[
 __all__ = [
     "CORE_HANDOFF_PRINCIPLES",
     "MAX_TURN1_BRIEFING_BYTES",
-    "ROTATION_CALL_COUNT_LIMIT",
     "TURN1_DISK_VERIFICATION_CONTRACT",
     "AttributionCategory",
     "BriefingKind",
@@ -115,6 +110,7 @@ __all__ = [
     "observe_agent_prompt_tokens",
     "read_kick_respawn_counts",
     "read_planned_rotation_counts",
+    "rebind_pending_turn1_briefing",
     "render_turn1_briefing_markdown",
     "rotate_agent_conversation",
     "should_rotate_conversation",
@@ -240,7 +236,10 @@ class KickDirective(BaseModel):
     sender: str = "workflow"
     briefing: Turn1Briefing = Field(default_factory=Turn1Briefing)
     reset_workspace_path: str | None = None
+    snapshot_workspace_path: str | None = None
     archive_patch_path: str | None = None
+    base_workspace_path: str | None = None
+    base_git_commit: str | None = None
 
     @field_validator("reason")
     @classmethod
@@ -259,24 +258,22 @@ def should_rotate_conversation(
     auto_compact_tokens: int,
     call_count: int = 0,
 ) -> str | None:
-    """Return a concise trigger label when physical context degradation or long-horizon step rot warrants rotation."""
-    if compaction_events >= 3:
-        return f"compactions={compaction_events}"
-    if call_count >= ROTATION_CALL_COUNT_LIMIT:
-        return f"calls={call_count}"
-    if auto_compact_tokens > 0:
-        ceiling = max(1, int(auto_compact_tokens * ROTATION_PROMPT_BUDGET_RATIO))
-        if compaction_events >= 2 and latest_prompt_tokens >= ceiling:
-            return (
-                f"compactions={compaction_events},"
-                f"prompt_tokens={latest_prompt_tokens}/{auto_compact_tokens}"
-            )
-        uncompacted_ceiling = max(
-            auto_compact_tokens + 1,
-            int(auto_compact_tokens * UNCOMPACTED_ROTATION_RATIO),
+    """Return a concise trigger label when post-compaction high-water refill or uncompacted overflow warrants rotation."""
+    _ = call_count
+    if auto_compact_tokens <= 0:
+        return None
+    ceiling = max(1, int(auto_compact_tokens * ROTATION_PROMPT_BUDGET_RATIO))
+    if compaction_events >= 3 and latest_prompt_tokens >= ceiling:
+        return (
+            f"compactions={compaction_events},"
+            f"prompt_tokens={latest_prompt_tokens}/{auto_compact_tokens}"
         )
-        if compaction_events == 0 and latest_prompt_tokens >= uncompacted_ceiling:
-            return f"prompt_tokens={latest_prompt_tokens}/{auto_compact_tokens}"
+    uncompacted_ceiling = max(
+        auto_compact_tokens + 1,
+        int(auto_compact_tokens * UNCOMPACTED_ROTATION_RATIO),
+    )
+    if compaction_events == 0 and latest_prompt_tokens >= uncompacted_ceiling:
+        return f"prompt_tokens={latest_prompt_tokens}/{auto_compact_tokens}"
     return None
 
 
@@ -542,6 +539,7 @@ def write_pending_turn1_briefing(
     reason: str = "",
     role: str = "",
     planned: bool = False,
+    slot_reserved: bool = False,
     briefing: Turn1Briefing | None = None,
 ) -> Path:
     """Persist a crash-safe pending Turn-1 briefing marker on disk and record rotations/kicks."""
@@ -556,6 +554,8 @@ def write_pending_turn1_briefing(
         "member": clean_member,
         "role": role,
     }
+    if slot_reserved:
+        payload["slot_reserved"] = True
     if briefing is not None:
         payload["briefing"] = briefing.model_dump(mode="json")
     write_private_text(marker, json.dumps(payload, ensure_ascii=False) + "\n")
@@ -598,7 +598,7 @@ def has_pending_turn1_briefing(agent: BaseAgent) -> bool:
     for cand in sorted(briefings_dir.glob("*.pending.json")):
         with suppress(OSError, json.JSONDecodeError, TypeError):
             raw = json.loads(cand.read_text(encoding="utf-8"))
-            if not isinstance(raw, dict):
+            if not isinstance(raw, dict) or raw.get("slot_reserved"):
                 continue
             old_member = str(raw.get("member") or "").strip("/")
             if "/" in old_member:
@@ -662,7 +662,7 @@ def consume_pending_turn1_briefing(
         for cand in sorted(briefings_dir.glob("*.pending.json")):
             with suppress(OSError, json.JSONDecodeError, TypeError):
                 raw = json.loads(cand.read_text(encoding="utf-8"))
-                if not isinstance(raw, dict):
+                if not isinstance(raw, dict) or raw.get("slot_reserved"):
                     continue
                 old_member = str(raw.get("member") or "").strip("/")
                 if "/" in old_member:
@@ -737,6 +737,34 @@ def clear_pending_turn1_briefing(runtime_dir: Path, member: str) -> None:
     stem = SAFE_BRIEFING_TOKEN_RE.sub("--", member.strip().strip("/")) or "member"
     with suppress(OSError):
         (runtime_dir / BRIEFINGS_DIR_NAME / f"{stem}.pending.json").unlink(missing_ok=True)
+
+
+def rebind_pending_turn1_briefing(
+    runtime_dir: Path,
+    from_member: str,
+    to_member: str,
+) -> bool:
+    """Atomically transfer a slot's `.pending.json` marker from `from_member` to `to_member`."""
+    clean_from = from_member.strip().strip("/")
+    clean_to = to_member.strip().strip("/")
+    if not clean_from or not clean_to or clean_from == clean_to:
+        return False
+    briefings_dir = runtime_dir / BRIEFINGS_DIR_NAME
+    src_stem = SAFE_BRIEFING_TOKEN_RE.sub("--", clean_from) or "member"
+    dst_stem = SAFE_BRIEFING_TOKEN_RE.sub("--", clean_to) or "member"
+    src_marker = briefings_dir / f"{src_stem}.pending.json"
+    dst_marker = briefings_dir / f"{dst_stem}.pending.json"
+    if not src_marker.is_file():
+        return False
+    with suppress(OSError, json.JSONDecodeError, TypeError):
+        raw = json.loads(src_marker.read_text(encoding="utf-8"))
+        if isinstance(raw, dict):
+            raw["member"] = clean_to
+            raw.pop("slot_reserved", None)
+            write_private_text(src_marker, json.dumps(raw, ensure_ascii=False) + "\n")
+        replace_path(src_marker, dst_marker)
+        return True
+    return False
 
 
 def read_planned_rotation_counts(runtime_dir: Path) -> dict[str, int]:
@@ -839,7 +867,7 @@ def ensure_turn1_verification_contract(
     ):
         principles.append(CORE_HANDOFF_PRINCIPLES[1])
     if (
-        "zero leading-single-underscore" not in existing_lower
+        "single-owner deep modules" not in existing_lower
         and "zero new unit tests" not in existing_lower
     ):
         principles.append(CORE_HANDOFF_PRINCIPLES[2])
@@ -884,9 +912,7 @@ def build_default_boundary_briefing(
     if bound_nodes:
         goal_parts.append("on active candidate(s) " + ", ".join(f"`#{nid}`" for nid in bound_nodes))
     shared_dir = getattr(base, "shared_directory", None)
-    intent_exists = (
-        isinstance(shared_dir, Path) and (shared_dir / "operator_intent.md").is_file()
-    )
+    intent_exists = isinstance(shared_dir, Path) and (shared_dir / "operator_intent.md").is_file()
     if current_rev is not None:
         if intent_exists:
             goal_parts.append(

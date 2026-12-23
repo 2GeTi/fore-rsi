@@ -38,7 +38,10 @@ from forersi.workflow_runtimes.loader import (
     discover_builtin_workflows,
     load_workflow_class,
 )
-from forersi.workflow_runtimes.oversight_spend import OVERSIGHT_ROLE_NAMES
+from forersi.workflow_runtimes.oversight_spend import (
+    OVERSIGHT_ROLE_NAMES,
+    write_parent_outer_session_pointer,
+)
 from forersi.workflow_runtimes.quota_recovery import (
     effective_quota_auto_resume_enabled,
     quota_auto_resume_due_signature,
@@ -52,11 +55,11 @@ from forersi.workflow_runtimes.session_monitor import (
     resolve_monitored_session_target,
 )
 from forersi.workflow_runtimes.subworkflows import discover_session_subworkflows
-from forersi.workflow_runtimes.task import AgentAllocation, TaskRevision
+from forersi.workflow_runtimes.task import AgentAllocation, Task, TaskRevision
 from forersi.workflow_runtimes.task_pool_workflow import (
     bump_operator_intent_revision,
     decision_ledger_file_path,
-    enqueue_coordinator_inbox_notice,
+    enqueue_coordinator_event,
     operator_intent_file_path,
     split_operator_intent_document,
 )
@@ -91,6 +94,7 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
     workflow_name = "rsi-default"
     prompts_dirs: ClassVar[tuple[Path, ...]] = (PROMPTS_DIR,)
     knowledge_base_dirs: ClassVar[tuple[Path, ...]] = (KNOWLEDGE_BASE_DIR,)
+    uses_resident_coordinator: ClassVar[bool] = True
     agent_roles: ClassVar[Mapping[str, type[BaseAgent]]] = {
         CoordinatorAgent.role_name: CoordinatorAgent,
         SupervisorAgent.role_name: SupervisorAgent,
@@ -156,7 +160,7 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
         if self.lead_subflow_concluded or self.task.should_stop or self.stop_requested.is_set():
             await self.stop_managed_inner_sessions()
         if not self.storage_abandoned and not self.exploration_pool.is_empty():
-            self.write_upstream_graduation_handoff()
+            await asyncio.to_thread(self.write_upstream_graduation_handoff)
 
     @classmethod
     def finalize_paused_session_stop(cls, session_directory: Path, reason: str) -> None:
@@ -515,7 +519,8 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
     # ------------------------------------------------------------------
 
     def after_checkpoint_restored(self) -> None:
-        """Refresh combined outer + inner budget accounting after checkpoint restore."""
+        """Restore resident Coordinator state and refresh combined outer + inner budget accounting."""
+        super().after_checkpoint_restored()
         self.refresh_combined_budget_usage()
 
     def extra_retire_cleanup(self) -> None:
@@ -608,10 +613,11 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
                         latest_preview = (
                             outer_parsed[-1][0][:600] if outer_parsed else outer_text[:600]
                         )
-                        enqueue_coordinator_inbox_notice(
+                        enqueue_coordinator_event(
                             target_inner,
-                            sender="outer-rsi/coordinator",
-                            message=(
+                            kind="intent_notice",
+                            source="outer-rsi/coordinator",
+                            summary=(
                                 f"Outer operator charter synced into `{inner_intent_path.resolve()}`. "
                                 f"Re-read `{inner_intent_path.resolve()}` in full and align running work:\n"
                                 f"{latest_preview}"
@@ -644,16 +650,19 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
                     preamble = inner_preamble or outer_preamble
                     merged_blocks = [blk for blk, _, _ in inner_parsed] + missing_blocks
                     merged = (
-                        "\n\n".join([preamble, *merged_blocks] if preamble else merged_blocks).rstrip()
+                        "\n\n".join(
+                            [preamble, *merged_blocks] if preamble else merged_blocks
+                        ).rstrip()
                         + "\n"
                     )
                     write_private_text(inner_intent_path, merged)
                     bump_operator_intent_revision(target_inner)
                     latest_preview = "\n\n".join(missing_blocks)[-900:]
-                    enqueue_coordinator_inbox_notice(
+                    enqueue_coordinator_event(
                         target_inner,
-                        sender="outer-rsi/coordinator",
-                        message=(
+                        kind="intent_notice",
+                        source="outer-rsi/coordinator",
+                        summary=(
                             f"Outer operator intent updated in `{inner_intent_path.resolve()}`. "
                             f"Re-read `{inner_intent_path.resolve()}` in full and align running work "
                             f"and active verification checks:\n{latest_preview}"
@@ -685,6 +694,16 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
     def bind_active_inner_session(self, session_ref: str) -> None:
         """Set `checkpoint.active_inner_session` and sync outer `operator_intent.md` if the inner session exists."""
         if (canonical := self.canonical_inner_session_key(session_ref)) is not None:
+            readonly_refs = self.reference_session_directories()
+            with suppress(OSError, ValueError):
+                _, _, candidate_dir = resolve_monitored_session_target(
+                    self.session_directory.parent.resolve(),
+                    canonical,
+                )
+                if candidate_dir.resolve() in readonly_refs:
+                    raise ValueError(
+                        f"Refusing to bind read-only `--reference` session `{session_ref}` as `active_inner_session`."
+                    )
             self.checkpoint.active_inner_session = canonical
             with suppress(OSError, ValueError):
                 _, _, inner_dir = resolve_monitored_session_target(
@@ -692,12 +711,23 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
                     canonical,
                 )
                 if inner_dir.is_dir():
+                    write_parent_outer_session_pointer(inner_dir, self.session_directory)
                     self.sync_outer_operator_intent_to_inner(inner_dir)
 
     def register_managed_inner_session(self, session_ref: str, *, make_active: bool = True) -> None:
-        """Register `session_ref` in `managed_inner_sessions` and sync outer `operator_intent.md`."""
+        """Register `session_ref` in `managed_inner_sessions`, write `parent_outer_session.json`, and sync intent."""
         if (canonical := self.canonical_inner_session_key(session_ref)) is None:
             return
+        readonly_refs = self.reference_session_directories()
+        with suppress(OSError, ValueError):
+            _, _, candidate_dir = resolve_monitored_session_target(
+                self.session_directory.parent.resolve(),
+                canonical,
+            )
+            if candidate_dir.resolve() in readonly_refs:
+                raise ValueError(
+                    f"Refusing to register read-only `--reference` session `{session_ref}` as a managed inner session."
+                )
         if canonical not in self.checkpoint.managed_inner_sessions:
             self.checkpoint.managed_inner_sessions.append(canonical)
         if make_active:
@@ -708,6 +738,7 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
                 canonical,
             )
             if inner_dir.is_dir():
+                write_parent_outer_session_pointer(inner_dir, self.session_directory)
                 self.sync_outer_operator_intent_to_inner(inner_dir)
 
     def record_candidate_inner_session(
@@ -728,7 +759,12 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
         if canonical not in existing:
             existing.append(canonical)
 
-    def record_upstream_host_gaps(self, gaps: Sequence[Mapping[str, str]]) -> None:
+    def record_upstream_host_gaps(
+        self,
+        gaps: Sequence[Mapping[str, str]],
+        *,
+        flush_handoff: bool = True,
+    ) -> None:
         """Persist verified host read-only layer `file:line` gaps and update `upstream_graduation.md`."""
         existing = {
             str(e.get("host_file_line") or "").strip() for e in self.checkpoint.upstream_host_gaps
@@ -746,7 +782,8 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
                 )
                 existing.add(loc)
         self.save_checkpoint()
-        self.write_upstream_graduation_handoff()
+        if flush_handoff:
+            self.write_upstream_graduation_handoff()
 
     def write_upstream_graduation_handoff(self) -> Path:
         """Publish `<session>/shared/upstream_graduation.md` for Infrastructure-layer graduation."""
@@ -922,6 +959,34 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
                 existing_stop = read_task_stop(resolved_inner)
                 if existing_stop is not None and not existing_stop.is_budget_limit:
                     continue
+                write_parent_outer_session_pointer(resolved_inner, self.session_directory)
+                self.sync_outer_operator_intent_to_inner(resolved_inner)
+                inner_task = Task(resolved_inner, auto_start_clock=False)
+                outer_rev = self.task.current_task
+                inner_rev = inner_task.current_task
+                if outer_rev is not None and inner_rev is not None:
+                    outer_c = outer_rev.task_submission.constraints
+                    inner_c = inner_rev.task_submission.constraints
+                    budget_updates: dict[str, object] = {}
+                    if inner_c.cost_budget is not None:
+                        budget_updates["cost_budget"] = outer_c.cost_budget
+                    if inner_c.token_budget is not None:
+                        budget_updates["token_budget"] = outer_c.token_budget
+                    if inner_c.time_budget is not None:
+                        budget_updates["time_budget"] = outer_c.time_budget
+                    if inner_c.harness_budgets:
+                        budget_updates["harness_budgets"] = outer_c.harness_budgets
+                    if budget_updates:
+                        inner_task.publish_task(
+                            inner_rev.task_submission.model_copy(
+                                update={"constraints": inner_c.model_copy(update=budget_updates)}
+                            ),
+                            allow_clear_stop=True,
+                        )
+                    elif existing_stop is not None and existing_stop.is_budget_limit:
+                        inner_task.clear_stop()
+                elif existing_stop is not None and existing_stop.is_budget_limit:
+                    inner_task.clear_stop()
                 if bool(inner_record.get("standby_live")) or bool(
                     inner_record.get("remote_ssh_target")
                 ):
@@ -1029,10 +1094,11 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
         briefing: Turn1Briefing,
         reason: str,
         requires_restudy: bool,
+        preserve_node: bool = False,
         sender: str,
     ) -> bool:
         """Execute `<1s` `kick_and_respawn` on `Supervisor` and reset the outer loop to `DIAGNOSE_INNER`."""
-        _ = requires_restudy
+        _ = requires_restudy, preserve_node
         target = target_member.strip().strip("\"'`").strip()
         group = self.workgroups.workgroups_by_name.get(self.lead_workgroup_name)
         if group is None:
@@ -1056,10 +1122,11 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
             )
         )
         if kicked:
-            self.checkpoint.current_stage = "diagnose_inner"
             self.checkpoint.pending_feedback = (
                 f"Outer Watchdog (`{sender}`) triggered an anti-corruption reset: {reason}"
             )
+            if "watchdog_kick_respawn" not in self.checkpoint.pending_wake_reasons:
+                self.checkpoint.pending_wake_reasons.append("watchdog_kick_respawn")
             self.save_checkpoint()
             self.operator_interrupt.set()
         return kicked
@@ -1119,7 +1186,31 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
                         *existing[1:],
                     ]
                 else:
-                    roles_map[role_name] = [AgentAllocation.model_validate({"quota": norm_quota})]
+                    donor = next(
+                        (
+                            alloc
+                            for allocs in roles_map.values()
+                            for alloc in allocs
+                            if alloc.quota != 0
+                        ),
+                        None,
+                    )
+                    if donor is not None:
+                        roles_map[role_name] = [
+                            donor.model_copy(
+                                update={"quota": norm_quota, "specialty": "", "skills": ()}
+                            )
+                        ]
+                    else:
+                        roles_map[role_name] = [
+                            AgentAllocation.model_validate(
+                                {
+                                    "model": self.config.entry_model or "gpt-5.4",
+                                    "effort": self.config.entry_effort or "high",
+                                    "quota": norm_quota,
+                                }
+                            )
+                        ]
                 updated_quotas[role_name] = norm_quota
             if updated_quotas:
                 team = rev.task_submission.agent_team

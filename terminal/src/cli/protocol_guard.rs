@@ -1,6 +1,6 @@
 use std::fmt;
 
-use crate::api::schema::{ErrorBody, ErrorResponse};
+use crate::api::types::{ErrorBody, ErrorResponse};
 
 #[derive(Debug)]
 pub(super) struct ProtocolMismatchReported;

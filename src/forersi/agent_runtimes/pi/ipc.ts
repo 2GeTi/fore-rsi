@@ -35,11 +35,15 @@ export default function serveIpc(pi: ExtensionAPI): void {
   configureContextWindow(pi);
 
   let server: Server | undefined;
+  let editorWatchTimer: ReturnType<typeof setInterval> | undefined;
   let socketPath: string | undefined;
   let settledSequence = 0;
   let aborted = false;
+  let compacting = false;
   let completedStepAbort = false;
   let preemptSteerAbort = false;
+  let lastEditorText = "";
+  let lastEditorChangeUnixMs: number | null = null;
   const pendingPreemptMessages: string[] = [];
   let lastRunError: string | undefined;
   let settledError: string | undefined;
@@ -102,7 +106,17 @@ export default function serveIpc(pi: ExtensionAPI): void {
         : undefined;
     }
   });
+  pi.on("session_before_compact", () => {
+    compacting = true;
+  });
+  pi.on("session_compact", () => {
+    compacting = false;
+  });
+  pi.on("session_compact_failed", () => {
+    compacting = false;
+  });
   pi.on("agent_settled", (event) => {
+    compacting = false;
     const wasCompletedStep = completedStepAbort;
     const wasPreemptSteer = preemptSteerAbort;
     completedStepAbort = false;
@@ -127,6 +141,7 @@ export default function serveIpc(pi: ExtensionAPI): void {
   pi.on("ui_prompt_end", () => { inputRequired = undefined; });
 
   pi.on("session_start", async (_event, context) => {
+    compacting = false;
     if (context.mode !== "tui" && context.mode !== "rpc") return;
     const configuredSocket = pi.getFlag(socketFlag);
     const configuredPort = pi.getFlag(portFlag);
@@ -140,6 +155,10 @@ export default function serveIpc(pi: ExtensionAPI): void {
     if (!configuredToken) return;
     if (typeof configuredSocket === "string" && !existsSync(dirname(configuredSocket))) return;
 
+    if (editorWatchTimer) {
+      clearInterval(editorWatchTimer);
+      editorWatchTimer = undefined;
+    }
     if (server) {
       const prior = server;
       server = undefined;
@@ -149,18 +168,37 @@ export default function serveIpc(pi: ExtensionAPI): void {
       rmSync(configuredSocket, { force: true });
       socketPath = configuredSocket;
     }
+    const readEditorText = (): string =>
+      typeof context.ui?.getEditorText === "function" ? context.ui.getEditorText() : "";
+    lastEditorText = readEditorText();
+    const syncEditorChange = (): void => {
+      const currentText = readEditorText();
+      if (currentText !== lastEditorText) {
+        lastEditorText = currentText;
+        lastEditorChangeUnixMs = Date.now();
+      }
+    };
+    if (process.env.FORERSI_PI_INTERACTIVE_ENTRY === "1") {
+      editorWatchTimer = setInterval(syncEditorChange, 250);
+      editorWatchTimer.unref();
+    }
     const handleRequest = async (request: IncomingMessage, response: ServerResponse): Promise<void> => {
       if (request.headers.authorization !== `Bearer ${configuredToken}`) {
         response.writeHead(403).end();
         return;
       }
       if (request.method === "GET" && request.url === "/state") {
+        syncEditorChange();
         sendJson(response, 200, {
           record_file: context.sessionManager.getSessionFile(),
           session_id: context.sessionManager.getSessionId(),
           auto_compact_tokens: context.model
             ? resolveEffectiveAutoCompactTokens(pi, context.model)
             : null,
+          idle: context.isIdle(),
+          compacting,
+          active_tools: inFlightTools.size,
+          last_editor_change_unix_ms: lastEditorChangeUnixMs,
         });
         return;
       }
@@ -188,12 +226,18 @@ export default function serveIpc(pi: ExtensionAPI): void {
         return;
       }
       if (request.method === "POST" && request.url === "/complete-step") {
-        if (!context.isIdle() && inFlightTools.size === 0) {
+        if (compacting) {
+          sendJson(response, 200, { aborted_in_place: false, compacting: true });
+        } else if (!context.isIdle() && inFlightTools.size === 0) {
           completedStepAbort = true;
           context.abort();
-          sendJson(response, 200, { aborted_in_place: true });
+          sendJson(response, 200, { aborted_in_place: true, compacting: false });
         } else {
-          sendJson(response, 200, { aborted_in_place: false, active_tools: inFlightTools.size });
+          sendJson(response, 200, {
+            aborted_in_place: false,
+            compacting: false,
+            active_tools: inFlightTools.size,
+          });
         }
         return;
       }

@@ -16,7 +16,10 @@ impl MachineDiagnostics {
     pub(super) fn required_for(&self, endpoint: &ClientShellEndpoint) -> bool {
         self.errors
             .get(&endpoint.endpoint_id)
-            .is_some_and(|message| crate::remote::ssh_error_requires_authentication(message))
+            .is_some_and(|message| {
+                let lower = message.to_ascii_lowercase();
+                lower.contains("permission denied") || lower.contains("authentication")
+            })
     }
 
     pub(super) fn badge_style(
@@ -178,11 +181,6 @@ impl ClientShellState {
             return;
         };
         let code = machine_diagnostic_code(profile_id);
-        let command = if crate::remote::ssh_error_requires_authentication(error) {
-            format!("herdr machine reconnect {profile_id}")
-        } else {
-            format!("herdr machine status {profile_id}")
-        };
         // A requested retry can report its diagnostic, but must not replace another notice.
         if self
             .visible_endpoint_notice
@@ -197,7 +195,7 @@ impl ClientShellState {
                 kind: ClientEndpointNoticeKind::Unavailable,
                 code,
             },
-            title: format!("{}: {command}", self.endpoint_label(id)),
+            title: self.endpoint_label(id).to_owned(),
             body: error.clone(),
             deadline: std::time::Instant::now() + std::time::Duration::from_secs(15),
         });

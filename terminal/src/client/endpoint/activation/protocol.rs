@@ -3,12 +3,12 @@ use super::model::{ActivationEvidence, EndpointLease};
 
 pub(super) fn focus_result_matches(
     focus: Option<&crate::client::shell::ClientEndpointFocusTarget>,
-    result: &crate::api::schema::ResponseResult,
+    result: &crate::api::types::ResponseResult,
 ) -> bool {
     match (focus, result) {
         (
             Some(crate::client::shell::ClientEndpointFocusTarget::Pane(expected)),
-            crate::api::schema::ResponseResult::PaneInfo { pane },
+            crate::api::types::ResponseResult::PaneInfo { pane },
         ) => pane.focused && &pane.pane_id == expected,
         #[cfg(windows)]
         (
@@ -16,15 +16,15 @@ pub(super) fn focus_result_matches(
                 pane_id: expected,
                 ..
             }),
-            crate::api::schema::ResponseResult::PaneInfo { pane },
+            crate::api::types::ResponseResult::PaneInfo { pane },
         ) => pane.focused && &pane.pane_id == expected,
         (
             Some(crate::client::shell::ClientEndpointFocusTarget::Workspace(expected)),
-            crate::api::schema::ResponseResult::WorkspaceInfo { workspace },
+            crate::api::types::ResponseResult::WorkspaceInfo { workspace },
         ) => workspace.focused && &workspace.workspace_id == expected,
         (
             Some(crate::client::shell::ClientEndpointFocusTarget::Tab(expected)),
-            crate::api::schema::ResponseResult::TabInfo { tab },
+            crate::api::types::ResponseResult::TabInfo { tab },
         ) => tab.focused && &tab.tab_id == expected,
         _ => false,
     }
@@ -151,16 +151,16 @@ pub(super) fn send_surface_activation(
 pub(super) fn decode_endpoint_response(
     request_id: &str,
     data: &[u8],
-) -> Result<crate::api::schema::ResponseResult, crate::client::shell::ClientShellEndpointError> {
+) -> Result<crate::api::types::ResponseResult, crate::client::shell::ClientShellEndpointError> {
     crate::client::endpoint_commands::parse_response(request_id, data)
 }
 
 pub(super) fn surface_set_revision(
-    result: &crate::api::schema::ResponseResult,
+    result: &crate::api::types::ResponseResult,
     expected_active: bool,
 ) -> Result<u64, String> {
     match result {
-        crate::api::schema::ResponseResult::ClientShellSurfaceSet {
+        crate::api::types::ResponseResult::ClientShellSurfaceSet {
             active,
             projection_revision,
         } if *active == expected_active => Ok(*projection_revision),
@@ -185,29 +185,29 @@ pub(super) fn focus_request(
                     "notification target restarted",
                 ));
             }
-            crate::api::schema::Method::PaneFocus(crate::api::schema::PaneTarget {
+            crate::api::types::Method::PaneFocus(crate::api::types::PaneTarget {
                 pane_id: pane_id.clone(),
             })
         }
         crate::client::shell::ClientEndpointFocusTarget::Workspace(workspace_id) => {
-            crate::api::schema::Method::WorkspaceFocus(crate::api::schema::WorkspaceTarget {
+            crate::api::types::Method::WorkspaceFocus(crate::api::types::WorkspaceTarget {
                 workspace_id: workspace_id.clone(),
             })
         }
         crate::client::shell::ClientEndpointFocusTarget::Pane(pane_id) => {
-            crate::api::schema::Method::PaneFocus(crate::api::schema::PaneTarget {
+            crate::api::types::Method::PaneFocus(crate::api::types::PaneTarget {
                 pane_id: pane_id.clone(),
             })
         }
         crate::client::shell::ClientEndpointFocusTarget::Tab(tab_id) => {
-            crate::api::schema::Method::TabFocus(crate::api::schema::TabTarget {
+            crate::api::types::Method::TabFocus(crate::api::types::TabTarget {
                 tab_id: tab_id.clone(),
             })
         }
     };
     endpoint_request(
         boot_id,
-        crate::api::schema::Request {
+        crate::api::types::Request {
             id: request_id,
             method,
         },
@@ -221,10 +221,10 @@ pub(super) fn surface_interest_request(
 ) -> std::io::Result<crate::protocol::ClientMessage> {
     endpoint_request(
         boot_id,
-        crate::api::schema::Request {
+        crate::api::types::Request {
             id: request_id,
-            method: crate::api::schema::Method::ClientShellSurfaceSet(
-                crate::api::schema::ClientShellSurfaceSetParams { active },
+            method: crate::api::types::Method::ClientShellSurfaceSet(
+                crate::api::types::ClientShellSurfaceSetParams { active },
             ),
         },
     )
@@ -232,7 +232,7 @@ pub(super) fn surface_interest_request(
 
 fn endpoint_request(
     boot_id: &str,
-    request: crate::api::schema::Request,
+    request: crate::api::types::Request,
 ) -> std::io::Result<crate::protocol::ClientMessage> {
     Ok(crate::protocol::ClientMessage::ClientShellEndpointRequest {
         boot_id: boot_id.to_owned(),

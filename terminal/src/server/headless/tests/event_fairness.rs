@@ -7,9 +7,9 @@ fn queue_requests(server: &mut HeadlessServer, count: usize) -> std::sync::mpsc:
     for index in 0..count {
         sender
             .send(api::ApiRequestMessage {
-                request: api::schema::Request {
+                request: api::types::Request {
                     id: index.to_string(),
-                    method: api::schema::Method::WorkspaceList(api::schema::EmptyParams::default()),
+                    method: api::types::Method::WorkspaceList(api::types::EmptyParams::default()),
                 },
                 respond_to: respond_to.clone(),
                 response_write_complete: None,
@@ -107,13 +107,13 @@ async fn server_loop_drains_api_backlog_and_runs_scheduled_work() {
         // A queued stop terminates the real loop without a concurrent producer
         // or a timing assertion. Earlier requests must all receive responses.
         let method = if index == count {
-            api::schema::Method::ServerStop(api::schema::EmptyParams::default())
+            api::types::Method::ServerStop(api::types::EmptyParams::default())
         } else {
-            api::schema::Method::WorkspaceList(api::schema::EmptyParams::default())
+            api::types::Method::WorkspaceList(api::types::EmptyParams::default())
         };
         sender
             .send(api::ApiRequestMessage {
-                request: api::schema::Request {
+                request: api::types::Request {
                     id: index.to_string(),
                     method,
                 },

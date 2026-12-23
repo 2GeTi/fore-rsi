@@ -35,6 +35,17 @@ class TurnActiveWorkTracker:
     span_started_clock: float = 0.0
     bound_ids: tuple[str, ...] = ()
     step_unsynced_credited_by_node: dict[str, float] = field(default_factory=dict)
+    activity_slice_start: float = 0.0
+    activity_slice_ids: tuple[str, ...] = ()
+    completed_activity_slices: list[tuple[tuple[str, ...], float, float]] = field(
+        default_factory=list
+    )
+
+    def drain_activity_slices(self) -> tuple[tuple[tuple[str, ...], float, float], ...]:
+        """Return and clear `(node_ids, start_clock, end_clock)` slices recorded in the latest attempt."""
+        drained = tuple(self.completed_activity_slices)
+        self.completed_activity_slices.clear()
+        return drained
 
     def drain_unsynced_credits(self) -> dict[str, float]:
         """Return and clear accumulated unsynced per-node credits when the outermost scope exits."""
@@ -92,25 +103,28 @@ class TurnActiveWorkTracker:
     ) -> None:
         """Open live active-work tracking at the start of one LLM turn attempt."""
         now = workflow.sample_active_work_clock()
+        clean_initial = tuple(dict.fromkeys(node_id for node_id in initial_raw_ids if node_id))
         self.attempt_active = True
         self.attempt_started_clock = now
         self.segment_started_clock = now
         self.span_started_clock = now
+        self.activity_slice_start = now
+        self.activity_slice_ids = clean_initial
+        self.completed_activity_slices.clear()
         self.parent_span_opened = workflow.begin_parent_subworkflow_active_work()
         if not track_node_work:
             self.bound_ids = ()
             return
-        initial_ids = tuple(dict.fromkeys(node_id for node_id in initial_raw_ids if node_id))
-        self.bound_ids = initial_ids
-        if not initial_ids and self.first_unbound_started_clock is None:
+        self.bound_ids = clean_initial
+        if not clean_initial and self.first_unbound_started_clock is None:
             self.first_unbound_started_clock = now
-        if initial_ids:
+        if clean_initial:
             self.last_unbound_target_id = None
-            self.flush_unbound_segments(workflow, initial_ids)
+            self.flush_unbound_segments(workflow, clean_initial)
             self.first_unbound_started_clock = None
-            if len(initial_ids) == 1:
+            if len(clean_initial) == 1:
                 self.span_started_clock = now
-                workflow.begin_member_active_work(initial_ids, started_at_elapsed=now)
+                workflow.begin_member_active_work(clean_initial, started_at_elapsed=now)
 
     def sync_bindings(
         self,
@@ -120,12 +134,25 @@ class TurnActiveWorkTracker:
         track_node_work: bool = True,
     ) -> None:
         """Transition 1D pool active-work spans immediately when node bindings change mid-turn."""
-        if not self.attempt_active or not track_node_work:
+        if not self.attempt_active:
             return
         new_ids = tuple(dict.fromkeys(node_id for node_id in new_raw_ids if node_id))
-        if new_ids == self.bound_ids:
+        now: float | None = None
+        if new_ids != self.activity_slice_ids:
+            now = workflow.sample_active_work_clock()
+            if not self.activity_slice_ids and new_ids:
+                self.activity_slice_ids = new_ids
+            else:
+                if now > self.activity_slice_start:
+                    self.completed_activity_slices.append(
+                        (self.activity_slice_ids, self.activity_slice_start, now)
+                    )
+                self.activity_slice_start = now
+                self.activity_slice_ids = new_ids
+        if not track_node_work or new_ids == self.bound_ids:
             return
-        now = workflow.sample_active_work_clock()
+        if now is None:
+            now = workflow.sample_active_work_clock()
         old_ids = self.bound_ids
         segment_start = self.segment_started_clock
         if not old_ids:
@@ -162,6 +189,8 @@ class TurnActiveWorkTracker:
         clean_id = exploration_id.strip().lstrip("#")
         if not clean_id or not self.attempt_active or self.bound_ids:
             return
+        if not self.activity_slice_ids:
+            self.activity_slice_ids = (clean_id,)
         now = workflow.sample_active_work_clock()
         segment_start = self.segment_started_clock
         earliest_unbound = self.first_unbound_started_clock
@@ -213,6 +242,10 @@ class TurnActiveWorkTracker:
         """Close the active turn attempt and return `(reported_credits, started_clock, ended_clock)`."""
         self.sync_bindings(workflow, current_raw_ids, track_node_work=track_node_work)
         now = workflow.sample_active_work_clock()
+        if now > self.activity_slice_start:
+            self.completed_activity_slices.append(
+                (self.activity_slice_ids, self.activity_slice_start, now)
+            )
         started_clock = self.attempt_started_clock
         if track_node_work:
             old_ids = self.bound_ids

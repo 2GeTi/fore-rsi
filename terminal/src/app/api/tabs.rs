@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use crate::api::schema::{
+use crate::api::types::{
     EventData, EventEnvelope, EventKind, ResponseResult, TabCreateParams, TabListParams,
     TabMoveParams, TabRenameParams, TabTarget,
 };
@@ -252,7 +252,7 @@ impl App {
             let workspace = self.workspace_info(ws_idx);
             self.state.selected = ws_idx;
             self.state.close_selected_workspace();
-            self.state.remove_plugin_pane_records(pane_ids);
+            self.state.clear_previous_focus_for_panes(pane_ids);
             self.shutdown_detached_terminal_runtimes();
             self.emit_event(EventEnvelope {
                 event: EventKind::TabClosed,
@@ -281,7 +281,7 @@ impl App {
                 format!("tab {} could not be closed", target.tab_id),
             );
         }
-        self.state.remove_plugin_pane_records(pane_ids);
+        self.state.clear_previous_focus_for_panes(pane_ids);
         self.state.remove_unattached_terminal_ids(terminal_ids);
         self.shutdown_detached_terminal_runtimes();
         self.schedule_session_save();
@@ -296,7 +296,7 @@ impl App {
         encode_success(id, ResponseResult::Ok {})
     }
 
-    fn tab_list_info(&self, ws_idx: usize) -> Vec<crate::api::schema::TabInfo> {
+    fn tab_list_info(&self, ws_idx: usize) -> Vec<crate::api::types::TabInfo> {
         self.state
             .workspaces
             .get(ws_idx)
@@ -326,7 +326,7 @@ mod tests {
     use super::super::test_support::{exiting_test_command, shutdown_test_runtimes};
     use super::*;
     use crate::{
-        api::schema::SuccessResponse,
+        api::types::SuccessResponse,
         config::{Config, ShellModeConfig},
         workspace::Workspace,
     };
@@ -477,8 +477,8 @@ mod tests {
         let created_terminal_id = created.terminal_id(created.root_pane).unwrap();
         let created_cwd = &app.state.terminals.get(created_terminal_id).unwrap().cwd;
         assert_eq!(
-            crate::worktree::canonical_or_original(created_cwd),
-            crate::worktree::canonical_or_original(&cached_cwd)
+            std::fs::canonicalize(created_cwd).unwrap_or_else(|_| created_cwd.clone()),
+            std::fs::canonicalize(&cached_cwd).unwrap_or_else(|_| cached_cwd.clone())
         );
         shutdown_test_runtimes(&mut app);
     }

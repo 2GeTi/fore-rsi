@@ -42,12 +42,13 @@ from forersi.workflow_runtimes.knowledge_base import (
     KnowledgeBase,
     KnowledgeEntry,
 )
+from forersi.workflow_runtimes.oversight_spend import resolve_effective_session_budget_and_usage
 from forersi.workflow_runtimes.quota_recovery import (
     AUTH_STOP_KEYWORDS,
     ROLLING_QUOTA_KEYWORDS,
     parse_quota_stop_actor_and_model,
 )
-from forersi.workflow_runtimes.task import TaskBudgets, read_task_budgets
+from forersi.workflow_runtimes.task import TaskBudgets
 from forersi.workflow_runtimes.task_state import ReferenceLandmark, read_reference_landmarks
 from forersi.workflow_runtimes.watchdog_reports import WatchdogReports
 
@@ -190,6 +191,7 @@ def write_task_report(
                 baseline_name=baseline_name,
                 reference_landmarks=read_reference_landmarks(directory),
                 cache_directory=assets_directory,
+                session_directory=directory,
             )
             if staging is not None and groups
             else []
@@ -209,11 +211,13 @@ def write_task_report(
         )
         metric_progress = build_metric_progress_rows(catalog_entries, is_zh=is_zh)
         has_external_landmarks = any(bool(row.get("external")) for row in metric_progress)
+        eff_budget = resolve_effective_session_budget_and_usage(directory, own_usage=usage)
         efficiency_cost = build_efficiency_cost_context(
             usage,
             is_zh=is_zh,
             explorations=explorations,
-            budgets=read_task_budgets(directory),
+            budgets=eff_budget.budgets,
+            combined_usage=eff_budget.combined_usage if eff_budget.is_coupled else None,
         )
         knowledge_entries = format_knowledge_report_entries(
             directory, resolved_kb.list_session(KNOWLEDGE_KIND)
@@ -407,6 +411,7 @@ def render_comparisons(
     baseline_name: str = "",
     reference_landmarks: Sequence[ReferenceLandmark] = (),
     cache_directory: Path | None = None,
+    session_directory: Path | None = None,
 ) -> list[dict[str, object]]:
     """Generate milestone and search PNG/SVG charts and template context dicts into `staging`.
 
@@ -423,6 +428,7 @@ def render_comparisons(
         usage=usage,
         baseline_name=baseline_name,
         include_stage_history=True,
+        session_directory=session_directory,
     )
     if total_explorations > base_meta.total_explorations:
         base_meta = replace(base_meta, total_explorations=total_explorations)
@@ -444,8 +450,7 @@ def render_comparisons(
         baseline_source = baseline.source.exploration_id if baseline is not None else None
         baseline_value = baseline.value if baseline is not None else None
         matched_refs = tuple(
-            (lm.label, lm.value)
-            for lm in match_active_landmarks_for_key(key, reference_landmarks)
+            (lm.label, lm.value) for lm in match_active_landmarks_for_key(key, reference_landmarks)
         )
         chart_meta = replace(
             base_meta,
@@ -735,9 +740,10 @@ def build_efficiency_cost_context(
     is_zh: bool,
     explorations: Sequence[dict[str, object]] = (),
     budgets: TaskBudgets | None = None,
+    combined_usage: SessionUsageSummary | None = None,
 ) -> dict[str, object] | None:
     """Format localized runtime, experiment compute, and LLM token/cost rows for `report.md`."""
-    if usage.is_empty:
+    if usage.is_empty and (combined_usage is None or combined_usage.is_empty):
         return None
     resolved_budgets = budgets or TaskBudgets()
     bullets: list[str] = []
@@ -795,7 +801,21 @@ def build_efficiency_cost_context(
                 else ("未配置单价" if is_zh else "unpriced")
             )
             if tot.has_cost and resolved_budgets.cost_budget is not None:
-                cost_str = f"{cost_str} / {format_usd(resolved_budgets.cost_budget)}"
+                if (
+                    combined_usage is not None
+                    and combined_usage.total.cost_usd > tot.cost_usd + 1e-4
+                ):
+                    merged_str = format_usd(
+                        combined_usage.total.cost_usd,
+                        partial=bool(usage.unpriced_models or combined_usage.unpriced_models),
+                    )
+                    cost_str = (
+                        f"{cost_str}（双层合并 {merged_str} / {format_usd(resolved_budgets.cost_budget)}）"
+                        if is_zh
+                        else f"{cost_str} (coupled outer+inner {merged_str} / {format_usd(resolved_budgets.cost_budget)})"
+                    )
+                else:
+                    cost_str = f"{cost_str} / {format_usd(resolved_budgets.cost_budget)}"
             if usage.unpriced_models:
                 models_note = ", ".join(usage.unpriced_models)
                 bullets.append(

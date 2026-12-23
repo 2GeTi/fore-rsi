@@ -20,7 +20,19 @@ Keep `src/forersi/` and `terminal/` structured so every piece of mutable state h
 - Cohesive built-in workflow packages: give each built-in workflow package under `src/forersi/workflows/` its own `workflow_name` and sibling `README.md`; keep its entry module, declarative state/driver modules, tool definitions, `prompts/`, and `knowledge_base/` cohesive inside that package.
 - Loopback MCP scope: register loopback MCP tools strictly for transactional workflow state transitions, cross-workgroup wakeups, and shared store writes. Leave shell commands and file edits to each agent's native CLI tools.
 
-Before refactoring or deleting code, inspect `git log -S/-L`, related GitHub Issues and PRs, and packaged `knowledge_base/` notes to preserve cross-platform, four-harness, quota-failover, CoW isolation, and `< 1 ms` `.workflow-switch` rollback protections. Judge every module, hook, and field by whether it improves output quality, speed, or cost on the real execution path. When replacing an implementation, trace every reference with repo-wide `rg` and `ty check`, deleting superseded paths and shims in the same change. Prune unused `__all__` exports and empty `__pycache__` directories before closing out.
+Before refactoring or deleting code, inspect `git log -S/-L`, related GitHub Issues and PRs, and packaged `knowledge_base/` notes so ForeRSI's hard-won architectural strengths and physical safeguards (cross-platform process cleanup, four-harness protocols and compaction billing, quota failover, CoW isolation, and `< 1 ms` `.workflow-switch` rollback) are cherished and preserved intact. Polish code and reader-facing bilingual documentation together in the same cut, walking updated pages from a newcomer's perspective so every command runs and every concept reads clearly in 10 seconds. When replacing an implementation, trace every reference with repo-wide `rg` and `ty check`, deleting superseded paths and shims in one net subtraction while pruning unused `__all__` exports and empty `__pycache__` directories.
+
+## Official framework tutorials and native idioms
+
+Before writing, refactoring, or reviewing code, study the current major version's official tutorial and architecture guide for the language and frameworks touched, and verify external model, CLI, or API behavior with minimal-cost firsthand probes rather than trusting vague memory or stale comments. Prefer native declarative mechanisms over hand-rolled imperative glue or monkey-patching private framework methods:
+
+| Stack | Idiomatic pattern in ForeRSI | Anti-pattern to reject or refactor |
+| --- | --- | --- |
+| Python 3.13 | `dataclass(frozen=True, slots=True)`, structural `typing.Protocol`, explicit `__all__` paired with PEP 8 `_name` private internals | Deep single-consumer ABC trees, parallel mutable dicts across modules, or shallow single-caller wrappers |
+| Textual 8 | Standalone `.tcss` stylesheets, `reactive` attributes with `watch_*`, typed `ModalScreen[T]` returning results via `dismiss`, and `@work` background workers for disk or SQLite reads | Monkey-patching private Textual methods, synchronous main-loop SQLite polling that rebuilds widget trees, or prefix-parsed string button IDs |
+| Pydantic v2 and SQLite | `BaseModel` and `TypeAdapter` validation at boundaries and JSON columns over WAL-mode SQLite transactions | Repeated hand-written dictionary coercion loops and duplicate connection wrappers |
+| Jinja2 and visuals | Template inheritance (`extends`, `include`) and macros for prompts and structured prose, plus firsthand inspection of rendered `1440px` and `375px` images | Multi-hundred-line Python string-concatenation prompt builders or unverified blind UI/chart edits |
+| Rust (`terminal/`) | Tokio cancellation-safe persistent stream buffers and Serde derived schemas | Holding a synchronous `MutexGuard` across `.await` or placing ForeRSI logic inside `terminal/vendor/` |
 
 ## Core logic at the top and orthogonal cohesion
 
@@ -33,9 +45,9 @@ Order every file from primary orchestration down to supporting helpers so reader
 
 Follow orthogonal cohesion rather than arbitrary line-count caps inside classes and across files:
 
-- Public entry points first: place `__init__` and primary public methods above stage helpers, callbacks, and formatters.
-- Clear unabbreviated names: write complete English domain names without leading single underscores (`rollback_failed_launch`, not `_rollback_failed_launch`). Express public boundaries through explicit `__all__`, subpackage layout, and top-down ordering, reserving leading underscores for Python dunder methods or third-party framework hooks. Replace positional boolean flags and multi-boolean state flags with keyword-only parameters or orthogonal lifecycle enums.
-- Split along orthogonal responsibilities: keep state machines and lifecycle steps that change together in one single-owner module. Split files only along orthogonal responsibilities (such as worker scheduling versus declarative `StateGraph` drivers, or SQLite persistence versus read-only UI views). Never slice sequential steps by arbitrary line or parameter counts into single-caller fragments, leave one-line forwarding wrappers on host classes, pass parallel mutable dicts across modules, or add reverse host callbacks.
+- Public entry points first: place `__init__` and primary public methods above internal stage helpers, callbacks, and formatters.
+- Clear unabbreviated names and PEP 8 private boundaries: write complete English domain names, and follow Python PEP 8 single-leading-underscore `_name` for genuinely module-private helpers, constants, and internal class state attributes (such as `self._lock`) so public SDK symbols exported in `__all__` stay clearly distinct from internal implementation details. Replace positional boolean flags and multi-boolean state flags with keyword-only parameters or orthogonal lifecycle enums.
+- Split along orthogonal responsibilities: keep state machines and lifecycle steps that change together in one single-owner module. Split files only along orthogonal responsibilities (such as worker scheduling versus declarative `StateGraph` drivers, or SQLite persistence versus read-only UI views). Never slice sequential steps by arbitrary line or parameter counts into shallow single-caller micro-helpers (with or without leading underscores), leave one-line forwarding wrappers on host classes, pass parallel mutable dicts across modules, or add reverse host callbacks.
 - Conciseness is not compression: cut redundant wrapper layers, dead branches, and obsolete shims, never readability. Do not code-golf multiple unrelated assignments onto one line, cram deeply nested comprehensions into 180-character one-liners, or strip invariant comments and docstrings.
 
 ## Concurrency, SQLite transactions, and Rust terminal boundaries
@@ -83,7 +95,8 @@ Place brief `# Stage:` or invariant comments before phase transitions, lock-scop
 
 Workflow `.j2` templates and packaged `knowledge_base/` articles are executable workflow source code:
 
-- Prompt caching vs turn context: keep prompt-cached `system.j2` templates focused on durable role responsibilities, directory contracts, and state invariants. Keep per-turn `<step>.j2` templates focused on live turn paths, submission schemas, and two or three plain causal principles.
+- Prompt caching vs turn context: keep prompt-cached `system.j2` templates focused on durable role responsibilities, directory contracts, and state invariants. Keep per-turn `<step>.j2` templates focused on live turn paths, submission schemas, and clear causal principles.
+- Positive expectations over negative ban walls: write charters, stage prompts, and handoff briefings around positive goals (whose problem is solved, what genuine victory looks like, which low-resistance shortcuts only fake compliance, and healthy pacing against target and budget, inviting brief intent-and-shortcut restatements at drift-prone starts) instead of piling on negative keyword ban walls. Whenever hard guards protect irreversible external actions, locks, billing, or read-only isolation, state the protected physical invariant plainly.
 - Single source of truth: maintain cross-layer mechanistic principles once under `workflows/principles/`, domain references and diagnostic scripts in `knowledge_base/`, and deterministic state guards in Python workflow code. Never hard-code single-incident patches, arbitrary magic numbers, or backend-specific filenames into general prompts.
 
 ## Verification: simple practical end-to-end closed loop and full-module causal logic check (zero new unit tests)

@@ -24,7 +24,7 @@ impl HeadlessServer {
     #[cfg(unix)]
     pub(super) fn perform_live_handoff(
         &mut self,
-        params: crate::api::schema::ServerLiveHandoffParams,
+        params: crate::api::types::ServerLiveHandoffParams,
     ) -> io::Result<()> {
         info!("starting live handoff");
         let import_exe = params.import_exe.as_deref().map(std::path::PathBuf::from);
@@ -234,7 +234,7 @@ impl HeadlessServer {
     #[cfg(not(unix))]
     pub(super) fn perform_live_handoff(
         &mut self,
-        _params: crate::api::schema::ServerLiveHandoffParams,
+        _params: crate::api::types::ServerLiveHandoffParams,
     ) -> io::Result<()> {
         Err(io::Error::other("live handoff is only supported on Unix"))
     }

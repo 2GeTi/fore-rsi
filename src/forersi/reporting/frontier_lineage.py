@@ -303,7 +303,15 @@ def summarize_item_code_footprint(
     if not is_populated_checkout_directory(item.code_workspace_path):
         return None
     assert item.code_workspace_path is not None
-    fp = collect_workspace_code_footprint(Path(item.code_workspace_path))
+    static_fp = (
+        (item.verified_workspace_fingerprint or item.submitted_workspace_fingerprint)
+        if item.status in ("mature", "retired")
+        else None
+    )
+    fp = collect_workspace_code_footprint(
+        Path(item.code_workspace_path),
+        workspace_fingerprint=static_fp,
+    )
     raw_files = fp.get("source_files")
     raw_total = fp.get("total_lines")
     if not isinstance(raw_files, int) or raw_files <= 0 or not isinstance(raw_total, int):

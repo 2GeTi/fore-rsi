@@ -45,6 +45,7 @@ class TaskInferenceWorkflow(TaskDefaultWorkflow):
     """
 
     workflow_name = "task-inference"
+    skills: ClassVar[tuple[str | Path, ...]] = ("inference",)
     prompts_dirs: ClassVar[tuple[Path, ...]] = (PROMPTS_DIR, DEFAULT_PROMPTS_DIR)
     knowledge_base_dirs: ClassVar[tuple[Path, ...]] = (
         KNOWLEDGE_BASE_DIR,

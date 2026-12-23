@@ -45,6 +45,7 @@ from forersi.workflows.principles import PrincipleTopic, resolve_principle_paths
 __all__ = [
     "OPERATOR_INTENT_CONTEXT_HEADING",
     "PERIODIC_PRINCIPLE_REPLENISH_STRIDE",
+    "STAGNATION_PRINCIPLE_REPLENISH_STEP",
     "WORKING_REGISTER_FILENAME",
     "WORKING_REGISTER_HEADING",
     "WORKING_REGISTER_NOTE_FILENAME",
@@ -56,13 +57,13 @@ __all__ = [
     "match_sensitive_principle_paths",
     "read_active_operator_intent_lines",
     "read_operator_intent_snapshot",
-    "read_working_register_text",
     "should_replenish_full_principles",
     "working_register_path",
 ]
 
 OPERATOR_INTENT_CONTEXT_HEADING = "## Authoritative Operator Intent (`shared/operator_intent.md`)"
-PERIODIC_PRINCIPLE_REPLENISH_STRIDE = 3
+PERIODIC_PRINCIPLE_REPLENISH_STRIDE = 6
+STAGNATION_PRINCIPLE_REPLENISH_STEP = 4
 WORKING_REGISTER_FILENAME = "working_register.md"
 WORKING_REGISTER_NOTE_FILENAME = "working_register_notes.md"
 WORKING_REGISTER_HEADING = "# Live Working Register"
@@ -79,16 +80,6 @@ def working_register_path(session_directory: Path) -> Path:
         / WorkflowConfig.RUNTIME_DIR_NAME
         / WORKING_REGISTER_FILENAME
     )
-
-
-def read_working_register_text(session_directory: Path) -> str:
-    """Read `<session>/runtime/working_register.md` if present on disk."""
-    target = working_register_path(session_directory)
-    if not target.is_file():
-        return ""
-    with suppress(OSError, UnicodeDecodeError):
-        return target.read_text(encoding="utf-8", errors="replace").strip()
-    return ""
 
 
 def match_sensitive_principle_paths(
@@ -208,7 +199,9 @@ def read_task_goal_and_constraints(session_dir: Path) -> tuple[str, list[str]]:
 
 def read_operator_intent_snapshot(session_dir: Path) -> tuple[Path, str, int, str]:
     """Return `(resolved_path, sha256_prefix, revision, full_text)` for `shared/operator_intent.md`."""
-    intent_path = (session_dir.expanduser().resolve() / SHARED_DIR_NAME / "operator_intent.md").resolve()
+    intent_path = (
+        session_dir.expanduser().resolve() / SHARED_DIR_NAME / "operator_intent.md"
+    ).resolve()
     if not intent_path.is_file():
         return intent_path, "", 0, ""
     raw_bytes = b""
@@ -348,7 +341,18 @@ def collect_pool_register_state(
     baseline_item = next((it for it in items if it.exploration_id == BASELINE_ID), None)
     baseline_lines: int | None = None
     if baseline_item and baseline_item.code_workspace_path:
-        base_fp = collect_workspace_code_footprint(Path(baseline_item.code_workspace_path))
+        base_static_fp = (
+            (
+                baseline_item.verified_workspace_fingerprint
+                or baseline_item.submitted_workspace_fingerprint
+            )
+            if baseline_item.status in ("mature", "retired")
+            else None
+        )
+        base_fp = collect_workspace_code_footprint(
+            Path(baseline_item.code_workspace_path),
+            workspace_fingerprint=base_static_fp,
+        )
         raw_files = base_fp.get("source_files")
         raw_total = base_fp.get("total_lines")
         if isinstance(raw_files, int) and raw_files > 0 and isinstance(raw_total, int):
@@ -356,6 +360,7 @@ def collect_pool_register_state(
 
     target_ws = active_workspace_override
     target_label = "worktree"
+    target_static_fp: str | None = None
     if target_ws is None:
         lead_item = next(
             (
@@ -371,6 +376,11 @@ def collect_pool_register_state(
         if lead_item is not None and lead_item.code_workspace_path:
             target_ws = Path(lead_item.code_workspace_path)
             target_label = f"#{lead_item.exploration_id}"
+            if lead_item.status in ("mature", "retired"):
+                target_static_fp = (
+                    lead_item.verified_workspace_fingerprint
+                    or lead_item.submitted_workspace_fingerprint
+                )
 
     shared_dir = session_dir / SHARED_DIR_NAME
     footprint_lines: list[str] = []
@@ -379,6 +389,7 @@ def collect_pool_register_state(
             target_ws,
             shared_directory=shared_dir,
             baseline_total_lines=baseline_lines,
+            workspace_fingerprint=target_static_fp,
         )
         raw_top = fp.get("top_largest_files")
         top_desc = (
@@ -429,6 +440,7 @@ def build_and_persist_working_register(
     active_workspace: Path | None = None,
     repository_root: Path | None = None,
     default_topics: Sequence[PrincipleTopic] = (),
+    items: Sequence[ExplorationItem] | None = None,
 ) -> tuple[str, tuple[Path, ...]]:
     """Overwrite `<session>/runtime/working_register.md` in place with live non-compressed truths.
 
@@ -440,22 +452,26 @@ def build_and_persist_working_register(
     resolved_session = session_directory.expanduser().resolve()
     shared_dir = resolved_session / SHARED_DIR_NAME
     db_path = resolved_session / EXPLORATIONS_DIR_NAME / EXPLORATION_DB_FILENAME
-    items: list[ExplorationItem] = []
-    if db_path.is_file():
-        with suppress(OSError, sqlite3.Error, ValueError):
-            items = ExplorationPool(resolved_session, read_only=True).list()
+    resolved_items: list[ExplorationItem]
+    if items is not None:
+        resolved_items = list(items)
+    else:
+        resolved_items = []
+        if db_path.is_file():
+            with suppress(OSError, sqlite3.Error, ValueError):
+                resolved_items = ExplorationPool(resolved_session, read_only=True).list()
 
     goal, task_constraint_lines = read_task_goal_and_constraints(resolved_session)
     intent_pointer_lines = build_operator_intent_pointer_lines(resolved_session)
     probe_cmds = extract_live_probe_commands(shared_dir)
     dead_ends, footprint_lines, resolved_ws = collect_pool_register_state(
         resolved_session,
-        items,
+        resolved_items,
         active_workspace_override=active_workspace,
     )
 
     corpus_path = shared_dir / "research_corpus.md"
-    untested_leads = extract_session_untested_leads(corpus_path, items)
+    untested_leads = extract_session_untested_leads(corpus_path, resolved_items)
     literature_dir, repos_dir = resolve_cache_subdirs(resolved_session)
     cached_papers, cached_repos = count_cached_corpus_entries(
         literature_dir=literature_dir,
@@ -571,10 +587,16 @@ def should_replenish_full_principles(
     """Return `True` when a multi-turn conversation should receive a full 5-principle refresh.
 
     Fires on periodic cadence (`turn_index > 1` and divisible by `stride`), immediately after any
-    context compaction or reconnect, on major stage inflections, or when frontier progress stalls
-    for `>= 2` settled nodes, preventing gradual principle erosion over long unattended runs.
+    context compaction or reconnect, on genuine stage inflections (such as bounce feedback or
+    ceiling/impasse restudy), or at stepped frontier-stall boundaries (`stagnant_streak > 0` and
+    divisible by `STAGNATION_PRINCIPLE_REPLENISH_STEP`), avoiding per-step prompt bloat while
+    preventing principle erosion over long unattended runs.
     """
-    if compacted or stage_inflection or stagnant_streak >= 2:
+    if (
+        compacted
+        or stage_inflection
+        or (stagnant_streak > 0 and stagnant_streak % STAGNATION_PRINCIPLE_REPLENISH_STEP == 0)
+    ):
         return True
     effective_stride = max(2, stride)
     return turn_index > 1 and (turn_index % effective_stride == 0)
@@ -596,25 +618,26 @@ def format_working_register_reminder(
         "open slices, invariants, fast probes, known dead ends, and pointer to "
         "`shared/operator_intent.md` stay current (with the complete verbatim charter delivered "
         "into context on Turn 1 and after any compaction, rotation, kick respawn, or charter "
-        "revision). Keep every decision grounded in the user's full goal and constraints, and "
-        "speak the full user intent, confirmed facts, open bottlenecks, and applied principles "
-        "aloud in your reply."
+        "revision). Keep every decision grounded in the user's real goal and long-term subsystem "
+        "simplicity, speak your full reasoning and budget-versus-gap judgment openly in visible "
+        "prose, and invoke the active step exit tool at the end of this same assistant turn."
     )
     self_check_line = ""
     if require_self_read and reanchor_paths:
         joined = ", ".join(f"`{p}`" for p in reanchor_paths)
         self_check_line = (
             "\n\nBefore you settle this step: because context compacted or you are touching "
-            "core code/prompt/doc surfaces, please do not judge from `git diff` hunks alone (`git "
-            f"diff` is only for locating touched paths). Open and read {joined} in full alongside "
+            "core code/prompt/doc surfaces, use `git diff` strictly to locate touched paths rather "
+            f"than judging from diff hunks alone. Open and read {joined} in full alongside "
             "`shared/operator_intent.md`, the complete post-edit target modules, their upstream "
-            "callers and downstream consumers (checking single-owner state, ordering, and dead "
-            "code), complete rendered prompts and full document chapters outside the diff, and "
-            "raw runtime outputs in `artifacts/`. Then write a normal, clear reply (and matching "
-            "submission reflection) stating aloud in full: (1) the user's complete original "
-            "requirements, deeper motivation, and unmet acceptance targets; (2) all verified "
-            "technical discoveries plus remaining deep bottlenecks or open subtasks; and (3) the "
-            "exact governing principles you re-read and firsthand full-file/raw-output evidence."
+            "callers and downstream consumers (checking subsystem simplicity, official framework "
+            "idioms, single-owner state, and dead code), complete rendered prompts and full "
+            "document chapters outside the diff, and raw runtime outputs in `artifacts/`. Speak "
+            "your full reasoning openly in visible prose (covering original user intent and unmet "
+            "targets, verified findings and remaining deep bottlenecks, re-read principles and "
+            "firsthand full-file/raw-output evidence, and spend-versus-gap pacing) and invoke the "
+            "step exit tool at the end of this same assistant response without re-pasting the "
+            "full visible reply into tool fields."
         )
     return f"{intro}\n\n{cleaned}{self_check_line}"
 
@@ -634,6 +657,7 @@ def append_working_register_reminder(
     active_workspace: Path | None = None,
     repository_root: Path | None = None,
     default_topics: Sequence[PrincipleTopic] = (),
+    items: Sequence[ExplorationItem] | None = None,
 ) -> str:
     """Build/persist the session working register and append it to the tail of `prompt`."""
     if WORKING_REGISTER_HEADING in prompt:
@@ -651,6 +675,7 @@ def append_working_register_reminder(
         active_workspace=active_workspace,
         repository_root=repository_root,
         default_topics=default_topics,
+        items=items,
     )
     require_read = bool(compaction_reanchor_due or touched_paths or planned_paths)
     reminder = format_working_register_reminder(

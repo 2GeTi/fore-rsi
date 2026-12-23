@@ -1,5 +1,3 @@
-use std::borrow::Cow;
-
 use ratatui::layout::Rect;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
@@ -142,30 +140,6 @@ impl<'de> Deserialize<'de> for PopupSize {
         }
 
         deserializer.deserialize_any(PopupSizeVisitor)
-    }
-}
-
-impl schemars::JsonSchema for PopupSize {
-    fn schema_name() -> Cow<'static, str> {
-        "PopupSize".into()
-    }
-
-    fn json_schema(_generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
-        schemars::json_schema!({
-            "oneOf": [
-                {
-                    "type": "integer",
-                    "minimum": 0,
-                    "maximum": 65535,
-                    "description": "Outer popup size in terminal cells, including the border."
-                },
-                {
-                    "type": "string",
-                    "pattern": "^(100|[1-9][0-9]?)%$",
-                    "description": "Outer popup size as a percentage of the terminal area, for example 80%."
-                }
-            ]
-        })
     }
 }
 

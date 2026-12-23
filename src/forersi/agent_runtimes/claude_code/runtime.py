@@ -36,11 +36,13 @@ from forersi.agent_runtimes.authentication import (
     run_isolated_or_default_sign_in,
 )
 from forersi.agent_runtimes.base_runtime import (
+    LOOPBACK_MCP_TIMEOUT_SECONDS,
     AgentRuntime,
     MessageDeliveryMode,
     PromptStartTimeout,
 )
 from forersi.agent_runtimes.claude_code.context_window import (
+    build_claude_ancestor_exclude_patterns,
     resolve_claude_effective_compact_tokens,
     resolve_claude_launch_context,
     same_claude_model_family,
@@ -120,6 +122,8 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         tool_mcp_host: ToolMcpHost,
         tools: Sequence[AgentTool] = (),
         extra_directories: Sequence[Path] = (),
+        agent_working_directory: Path | None = None,
+        context_scope_root: Path | None = None,
     ) -> None:
         """Mount `/inputs` and `/turn` routes on `self.tool_mcp` and initialize turn queues."""
         super().__init__(
@@ -130,6 +134,8 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
             tool_mcp_host=tool_mcp_host,
             tools=tools,
             extra_directories=extra_directories,
+            agent_working_directory=agent_working_directory,
+            context_scope_root=context_scope_root,
         )
         self.tool_mcp.custom_route("/inputs", methods=["GET"])(self.open_inputs)
         self.tool_mcp.custom_route("/turn", methods=["POST"])(self.on_turn_event)
@@ -246,7 +252,7 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         )
         selected_model, auto_compact_window, context_env = resolve_claude_launch_context(
             profile,
-            Path.cwd(),
+            self.agent_working_directory,
             requested_model=self.agent_config.model,
             resuming_in_place="--resume" in session_arguments,
             auto_compact_tokens=self.agent_config.auto_compact_tokens,
@@ -269,12 +275,33 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
             "--name",
             self.session_display_name,
         ]
+        if excludes := build_claude_ancestor_exclude_patterns(
+            self.context_scope_root,
+            profile=profile,
+        ):
+            options.extend(
+                [
+                    "--settings",
+                    json.dumps({"claudeMdExcludes": excludes}, ensure_ascii=False),
+                ]
+            )
         if selected_model is not None:
             options.extend(["--model", selected_model])
         if auto_compact_window is not None:
             options.extend(["--autocompact", str(auto_compact_window)])
         if self.agent_config.effort is not None:
             options.extend(["--effort", self.agent_config.effort])
+        if self.skill_directories:
+            from forersi.workflow_runtimes.skills import ensure_claude_skill_plugin_dir
+
+            skill_plugin_dir = ensure_claude_skill_plugin_dir(self.skill_directories)
+            if skill_plugin_dir is not None:
+                options.extend(["--plugin-dir", str(skill_plugin_dir)])
+                if not any(
+                    skill_plugin_dir.is_relative_to(accessible)
+                    for accessible in self.launched_directories
+                ):
+                    options.extend(["--add-dir", str(skill_plugin_dir)])
         instructions = self.get_agent_file_path(".instructions.md")
         if system_prompt is not None:
             write_private_text(instructions, system_prompt)
@@ -365,7 +392,7 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                 )
                 process, job = await spawn_headless_tree(
                     command,
-                    cwd=Path.cwd(),
+                    cwd=self.agent_working_directory,
                     env=environment,
                     stdin_mode=asyncio.subprocess.PIPE,
                     stdout_mode=asyncio.subprocess.PIPE,
@@ -731,11 +758,12 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         return args
 
     def launch_environment(self) -> dict[str, str | None]:
-        """Return pane environment variables configuring MCP routing, profile dir, and key isolation."""
+        """Return pane environment variables configuring MCP routing, timeout, and key isolation."""
         environment: dict[str, str | None] = {
             **harness_launch_environment_overrides("claude"),
             "FORERSI_MCP_ADDRESS_FILE": str(self.get_agent_file_path(".mcp-url")),
             "FORERSI_PYTHON": sys.executable,
+            "MCP_TOOL_TIMEOUT": str(LOOPBACK_MCP_TIMEOUT_SECONDS * 1000),
         }
         return environment | self.profile_environment
 
@@ -841,6 +869,19 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         super().reset_step_completion()
         self.complete_step_requested = False
 
+    def is_operator_turn_busy(self) -> bool:
+        """Return whether Claude Code is executing a workflow turn or manual operator turn."""
+        return super().is_operator_turn_busy() or self.active_turn is not None
+
+    async def wait_for_operator_turn(self) -> None:
+        """Wait for any running manual operator turn in the interactive Claude Code pane to settle."""
+        await super().wait_for_operator_turn()
+        if self.dormant or self.headless_active:
+            return
+        async with self.changed:
+            while not self.closed and self.workflow_turn is None and self.active_turn is not None:
+                await self.changed.wait()
+
     def has_active_foreground_work(self) -> bool:
         """Return whether a foreground tool invocation is active inside headless Claude Code."""
         return self.headless_active and bool(self.headless_in_flight_tool_ids)
@@ -918,7 +959,7 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         )
         return resolve_claude_effective_compact_tokens(
             profile,
-            Path.cwd(),
+            self.agent_working_directory,
             requested_model=self.agent_config.model,
             live_model=self.live_model_selection[0] if self.live_model_selection else None,
             auto_compact_tokens=self.agent_config.auto_compact_tokens,
@@ -1140,7 +1181,14 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         ]
         args: list[str] = []
         if self.tools:
-            config = {"mcpServers": {"forersi": self.tool_stdio_server()}}
+            config = {
+                "mcpServers": {
+                    "forersi": {
+                        **self.tool_stdio_server(),
+                        "timeout": LOOPBACK_MCP_TIMEOUT_SECONDS * 1000,
+                    }
+                }
+            }
             args.append(f"--mcp-config={json.dumps(config, ensure_ascii=False)}")
         args.append(f"--allowedTools={','.join(allowed_entries)}")
         return args
@@ -1207,14 +1255,18 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         effort: ReasoningEffort | None = None,
         timeout_seconds: float | None = DEFAULT_EPHEMERAL_TIMEOUT_SECONDS,
         extra_directories: Sequence[Path] = (),
+        skill_directories: Sequence[Path] = (),
         read_only: bool = False,
         auto_compact_tokens: int = AgentConfig.AUTO_COMPACT_TOKENS,
+        context_scope_root: Path | None = None,
     ) -> EphemeralSubagentResult:
         """Execute `claude -p --output-format json --no-session-persistence`."""
         profile = resolve_profile_config_dir("claude").resolve()
+        resolved_cwd = cwd.resolve()
+        scope_root = (context_scope_root or resolved_cwd).expanduser().resolve()
         selected_model, auto_compact_window, context_env = resolve_claude_launch_context(
             profile,
-            cwd.resolve(),
+            resolved_cwd,
             requested_model=model,
             resuming_in_place=False,
             auto_compact_tokens=auto_compact_tokens,
@@ -1222,12 +1274,24 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         disallowed = ["EnterPlanMode", "ExitPlanMode", "AskUserQuestion", "Task", "Agent"]
         if read_only:
             disallowed.extend(["Bash", "Write", "Edit", "MultiEdit", "NotebookEdit"])
+        skill_plugin_dir: Path | None = None
+        if not read_only and skill_directories:
+            from forersi.workflow_runtimes.skills import ensure_claude_skill_plugin_dir
+
+            skill_plugin_dir = ensure_claude_skill_plugin_dir(skill_directories)
+        extra_candidates = (
+            (*extra_directories, skill_plugin_dir)
+            if skill_plugin_dir is not None
+            else tuple(extra_directories)
+        )
         resolved_extra_dirs = tuple(
-            Path(item).expanduser().resolve() for item in extra_directories if Path(item).exists()
+            Path(item).expanduser().resolve() for item in extra_candidates if Path(item).exists()
         )
         add_dir_args: list[str] = []
         for directory in dict.fromkeys(resolved_extra_dirs):
             add_dir_args.extend(["--add-dir", str(directory)])
+        if skill_plugin_dir is not None:
+            add_dir_args.extend(["--plugin-dir", str(skill_plugin_dir)])
         if read_only and not resolved_extra_dirs:
             tool_args = ["--tools", ""]
         elif read_only:
@@ -1253,6 +1317,13 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
             "dontAsk",
             *tool_args,
         ]
+        if excludes := build_claude_ancestor_exclude_patterns(scope_root, profile=profile):
+            cmd.extend(
+                [
+                    "--settings",
+                    json.dumps({"claudeMdExcludes": excludes}, ensure_ascii=False),
+                ]
+            )
         if selected_model is not None:
             cmd.extend(["--model", selected_model])
         if auto_compact_window is not None:

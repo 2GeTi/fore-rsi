@@ -1,0 +1,71 @@
+<!--
+SPDX-License-Identifier: Apache-2.0
+SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
+-->
+
+# Optional Skills
+
+English | [简体中文](README_zh.md)
+
+ForeRSI mounts optional Agent Skills into working roles on demand while keeping your own CLI default skills untouched. Any folder containing a `SKILL.md` file counts as a leaf skill, and you can organize skills under nested category directories of any depth.
+
+## Public and private skill directories
+
+ForeRSI searches five locations in priority order when resolving `--skill` or `BaseWorkflow.skills`:
+
+1. Explicit local directory or `SKILL.md` file path (`./my-skill` or `/abs/path/to/my-skill`)
+2. Workspace or repository private skills under `local/skills/` (ignored by Git)
+3. Workspace or repository public skills under `skills/`
+4. User-level private skills under `~/.config/forersi/skills/` (or `%APPDATA%\forersi\skills` on Windows)
+5. Public packaged skills bundled with ForeRSI under `skills/` (installed into `share/forersi/skills/`)
+
+## Skill layout
+
+Place `SKILL.md` with YAML frontmatter (`name` and `description`) at the root of each leaf skill directory alongside any helper scripts or reference notes:
+
+```text
+local/skills/
+└── inference/
+    └── profiling/
+        └── torch-profiler/
+            ├── SKILL.md
+            └── scripts/
+                └── trace_summary.py
+```
+
+Minimal `SKILL.md` example:
+
+```markdown
+---
+name: torch-profiler
+description: Capture matched-load PyTorch execution traces and reconcile GPU kernel time against host launch stalls.
+---
+
+# PyTorch profiler guide
+
+Run `scripts/trace_summary.py` against a warmed steady-state window and compare before and after traces under identical concurrency.
+```
+
+## Mount skills from the CLI or Python SDK
+
+Mentioning a skill name inside a `--task` Markdown file alone does not discover or load that skill. Pass `--skill` on the command line (or declare `BaseWorkflow.skills` in Python) by bare name, relative category path, or filesystem path, or target a parent category folder to mount every leaf skill inside it:
+
+```bash
+forersi --session sglang-opt --task tasks/inference/sglang-throughput.md --skill torch-profiler
+forersi --session sglang-opt --task tasks/inference/sglang-throughput.md --skill inference/profiling
+forersi resume --session sglang-opt --skill ./custom-kernel-skill
+```
+
+Each session snapshots mounted skills into `<session>/runtime/skills/` so detached runs, `forersi resume`, relocated session folders, and managed `rsi-default` inner runs stay self-contained. Inside your `--task` file, roles or `Explorer` groups with no skill filter mount all session skills, whereas listing specific skill slugs on an `Explorer` group or `Experimenter` restricts those slots to only that subset (see [Differentiate skills across roles and Explorer groups](../docs/guide.md#differentiate-skills-across-roles-and-explorer-groups)). Blind `Checker` reviews and read-only `forersi check` walkthroughs never mount optional task skills.
+
+## Packaged inference acceleration skills
+
+ForeRSI ships five zero-dependency inference experiment-acceleration skills under `skills/inference/`, mounted automatically by `--workflow task-inference` (and available on demand in any workflow via `--skill inference` or by individual skill name):
+
+| Skill | Purpose and Bundled Assets |
+| --- | --- |
+| `inference/cache-compile-and-warm-load` | Bind persistent compiler/JIT caches across restarts and containers, verify `safetensors` shard indices, pre-warm Host-RAM PageCache, and manage GPU IPC weight daemons (`scripts/warm_weights.py`). |
+| `inference/profile-stage-bottlenecks` | Capture and parse stage-separated prefill/decode PyTorch traces across CUDA, ROCm, MetaX MACA, and Ascend NPU, run three-table fusion/overlap triage against upstream catalogs, scan real env gates, and compute GEMM Roofline saveable bounds (`scripts/stage_trace_inventory.py`, `scripts/analyze_llm_torch_profile.py`, `scripts/diff_inventory.py`, `scripts/scan_env_gates.py`, `references/`). |
+| `inference/replay-layer-in-seconds` | Capture Rank-0 target and speculative draft sublayer activations, physical strides, and MoE/sparse routing skew, apply universal kernel correctness rules, and replay candidate kernels on 1 accelerator in `<5 s` (`scripts/layer_capture_replay.py`). |
+| `inference/hot-reload-live-server` | Hot-rebind modified Python, Triton, TileLang, and precompiled C++ callables across all SGLang (engine + external plugins + speculative multi-graphs) and vLLM/vLLM-Ascend worker ranks in `2-8 s` with `ProcessStateGuard` and atomic rollback (`scripts/sglang_hot_hook.py`, `scripts/vllm_hot_extension.py`, `scripts/ast_hot_rebind.py`). |
+| `inference/fast-screen-and-kl-verify` | Run 2-second greedy, teacher-forced probability, and `k3` KL parity gates across flushed and prefix-cached states, and abort trailing benchmarks early via Ville's inequality confidence sequences (`scripts/fast_eval_gates.py`). |

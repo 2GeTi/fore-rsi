@@ -1,7 +1,7 @@
 use clap::Command;
 
-use crate::api::schema::common::NotificationShowProjection;
-use crate::api::schema::{Method, Request};
+use crate::api::types::common::NotificationShowProjection;
+use crate::api::types::{Method, Request};
 
 use super::super::projection::{self, ParseError};
 

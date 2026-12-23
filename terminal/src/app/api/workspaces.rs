@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use crate::api::schema::{
+use crate::api::types::{
     EventData, EventEnvelope, EventKind, ResponseResult, WorkspaceCloseParams,
     WorkspaceCreateParams, WorkspaceMoveBlockParams, WorkspaceMoveParams, WorkspaceRenameParams,
     WorkspaceReportMetadataParams, WorkspaceTarget,
@@ -366,7 +366,47 @@ impl App {
         encode_success(id, ResponseResult::Ok {})
     }
 
-    fn workspace_list_info(&self) -> Vec<crate::api::schema::WorkspaceInfo> {
+    pub(in crate::app::api) fn require_restored_group_close_ready(
+        &self,
+        id: &str,
+        close_indices: &[usize],
+    ) -> Result<(), String> {
+        let Some(root_idx) = close_indices.first().copied() else {
+            return Ok(());
+        };
+        let Some(root_space) = self
+            .state
+            .workspaces
+            .get(root_idx)
+            .and_then(|workspace| workspace.worktree_space.as_ref())
+        else {
+            return Ok(());
+        };
+        if root_space.is_linked_worktree {
+            return Ok(());
+        }
+        let pending =
+            self.pending_restored_worktree_spaces
+                .iter()
+                .any(|(workspace_id, expected)| {
+                    expected.key == root_space.key
+                        && self
+                            .state
+                            .workspaces
+                            .iter()
+                            .any(|ws| &ws.id == workspace_id)
+                });
+        if pending {
+            return Err(encode_error(
+                id.to_owned(),
+                "worktree_operation_in_progress",
+                "restored worktree group membership validation is still in progress",
+            ));
+        }
+        Ok(())
+    }
+
+    fn workspace_list_info(&self) -> Vec<crate::api::types::WorkspaceInfo> {
         self.state
             .workspaces
             .iter()
@@ -388,7 +428,7 @@ fn workspace_not_found(id: String, workspace_id: &str) -> String {
 mod tests {
     use super::*;
     use crate::{
-        api::schema::{ErrorResponse, SuccessResponse},
+        api::types::{ErrorResponse, SuccessResponse},
         config::Config,
         workspace::Workspace,
     };
@@ -419,7 +459,7 @@ mod tests {
         // Second tab becomes the focused pane, away from tab 1's root pane.
         let response = app.handle_tab_create(
             "tab".into(),
-            crate::api::schema::TabCreateParams {
+            crate::api::types::TabCreateParams {
                 workspace_id: None,
                 cwd: None,
                 focus: true,
@@ -465,12 +505,12 @@ mod tests {
         ));
         let created_cwd = &app.state.workspaces[1].identity_cwd;
         assert_eq!(
-            crate::worktree::canonical_or_original(created_cwd),
-            crate::worktree::canonical_or_original(&focused_cwd)
+            std::fs::canonicalize(created_cwd).unwrap_or_else(|_| created_cwd.clone()),
+            std::fs::canonicalize(&focused_cwd).unwrap_or_else(|_| focused_cwd.clone())
         );
         assert_ne!(
-            crate::worktree::canonical_or_original(created_cwd),
-            crate::worktree::canonical_or_original(&root_cwd)
+            std::fs::canonicalize(created_cwd).unwrap_or_else(|_| created_cwd.clone()),
+            std::fs::canonicalize(&root_cwd).unwrap_or_else(|_| root_cwd.clone())
         );
         shutdown_test_runtimes(&mut app);
         let _ = std::fs::remove_dir_all(&focused_cwd);
@@ -524,8 +564,12 @@ mod tests {
             ResponseResult::WorkspaceCreated { .. }
         ));
         assert_eq!(
-            crate::worktree::canonical_or_original(&app.state.workspaces[2].identity_cwd),
-            crate::worktree::canonical_or_original(&source_cwd)
+            std::fs::canonicalize(&app.state.workspaces[2].identity_cwd).unwrap_or_else(|_| app
+                .state
+                .workspaces[2]
+                .identity_cwd
+                .clone()),
+            std::fs::canonicalize(&source_cwd).unwrap_or_else(|_| source_cwd.clone())
         );
 
         let invalid = app.handle_workspace_create(
@@ -557,8 +601,12 @@ mod tests {
             ResponseResult::WorkspaceCreated { .. }
         ));
         assert_eq!(
-            crate::worktree::canonical_or_original(&app.state.workspaces[3].identity_cwd),
-            crate::worktree::canonical_or_original(&source_cwd)
+            std::fs::canonicalize(&app.state.workspaces[3].identity_cwd).unwrap_or_else(|_| app
+                .state
+                .workspaces[3]
+                .identity_cwd
+                .clone()),
+            std::fs::canonicalize(&source_cwd).unwrap_or_else(|_| source_cwd.clone())
         );
         shutdown_test_runtimes(&mut app);
         let _ = std::fs::remove_dir_all(&source_cwd);
@@ -694,7 +742,7 @@ mod tests {
                 .map(|workspace| workspace.id.clone())
                 .collect::<Vec<_>>();
 
-            let request: crate::api::schema::Request = serde_json::from_value(serde_json::json!({
+            let request: crate::api::types::Request = serde_json::from_value(serde_json::json!({
                 "id": "req",
                 "method": "workspace.close",
                 "params": { "workspace_id": parent_id }
@@ -810,21 +858,11 @@ mod tests {
         app.state.selected = 1;
         app.state.mode = crate::app::Mode::Terminal;
         app.state.ensure_test_terminals();
-        let closed_pane_ids = [0, 2].map(|index| app.state.workspaces[index].tabs[0].root_pane);
         let closed_terminal_ids = [0, 2].map(|index| {
             app.state
                 .terminal_id_for_pane(index, app.state.workspaces[index].tabs[0].root_pane)
                 .expect("closed workspace pane has a terminal")
         });
-        for pane_id in closed_pane_ids {
-            app.state.plugin_panes.insert(
-                pane_id,
-                crate::app::state::PluginPaneRecord {
-                    plugin_id: "example.pane".into(),
-                    entrypoint: "board".into(),
-                },
-            );
-        }
         app.state.assert_invariants_for_test();
 
         let parent_id = app.public_workspace_id(0);
@@ -847,9 +885,6 @@ mod tests {
         assert_eq!(app.state.workspaces[0].id, survivor_id);
         for terminal_id in closed_terminal_ids {
             assert!(!app.state.terminals.contains_key(&terminal_id));
-        }
-        for pane_id in closed_pane_ids {
-            assert!(!app.state.plugin_panes.contains_key(&pane_id));
         }
         assert!(app.state.terminal_runtime_shutdowns.is_empty());
         app.state.assert_invariants_for_test();
@@ -959,9 +994,9 @@ mod tests {
                 std::collections::HashMap::from([("summary".into(), "done".into())]),
             ),
         ] {
-            let response = app.handle_api_request(crate::api::schema::Request {
+            let response = app.handle_api_request(crate::api::types::Request {
                 id: "req".into(),
-                method: crate::api::schema::Method::WorkspaceReportMetadata(
+                method: crate::api::types::Method::WorkspaceReportMetadata(
                     WorkspaceReportMetadataParams {
                         workspace_id: workspace_id.clone(),
                         source: "user:test".into(),

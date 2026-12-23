@@ -274,32 +274,6 @@ fn help_commands_exit_successfully() {
 }
 
 #[test]
-fn root_and_command_group_help_point_agents_to_plain_text_docs() {
-    for args in [&["--help"][..], &["agent", "--help"][..]] {
-        let output = Command::new(env!("CARGO_BIN_EXE_forersi-terminal"))
-            .args(args)
-            .env_remove("HERDR_SOCKET_PATH")
-            .env_remove("HERDR_CLIENT_SOCKET_PATH")
-            .env_remove("HERDR_ENV")
-            .output()
-            .unwrap();
-        assert!(output.status.success(), "herdr {} failed", args.join(" "));
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        for expected in [
-            "Are you an AI? Use these resources ONLY IF your task specifically asks you to:",
-            "herdr --skill",
-            "https://github.com/herdrdev/herdr",
-        ] {
-            assert!(
-                stdout.contains(expected),
-                "herdr {} help did not contain {expected:?}: {stdout}",
-                args.join(" ")
-            );
-        }
-    }
-}
-
-#[test]
 fn subcommand_help_explains_automation_semantics_without_a_server() {
     let cases: &[(&[&str], &str)] = &[
         (&["agent", "wait", "--help"], "Without --until"),
@@ -466,7 +440,7 @@ fn root_help_hides_explicit_client_command() {
 }
 
 #[test]
-fn root_help_advertises_api_schema_command_group() {
+fn root_help_advertises_api_command_group() {
     let output = Command::new(env!("CARGO_BIN_EXE_forersi-terminal"))
         .arg("--help")
         .output()
@@ -475,50 +449,8 @@ fn root_help_advertises_api_schema_command_group() {
     assert!(output.status.success());
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
-        stdout.contains("herdr api <subcommand>"),
-        "root help should advertise the api command group: {stdout}"
-    );
-}
-
-#[test]
-fn api_schema_default_output_is_a_short_summary() {
-    let output = Command::new(env!("CARGO_BIN_EXE_forersi-terminal"))
-        .args(["api", "schema"])
-        .output()
-        .unwrap();
-
-    assert!(output.status.success());
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(stdout.contains("Herdr API schema"), "stdout: {stdout}");
-    assert!(
-        stdout.contains("Use `herdr api schema --json`"),
-        "stdout: {stdout}"
-    );
-    assert!(
-        stdout.len() < 400,
-        "summary should stay small enough for terminal output: {stdout}"
-    );
-}
-
-#[test]
-fn api_schema_json_prints_bundled_schema() {
-    let output = Command::new(env!("CARGO_BIN_EXE_forersi-terminal"))
-        .args(["api", "schema", "--json"])
-        .output()
-        .unwrap();
-
-    assert!(output.status.success());
-    let schema: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert!(schema
-        .get("protocol")
-        .and_then(serde_json::Value::as_u64)
-        .is_some_and(|protocol| protocol > 0));
-    assert_eq!(
-        schema
-            .get("schemas")
-            .and_then(serde_json::Value::as_object)
-            .map(serde_json::Map::len),
-        Some(5)
+        stdout.contains("herdr api snapshot"),
+        "root help should advertise api snapshot: {stdout}"
     );
 }
 
@@ -554,34 +486,6 @@ fn api_snapshot_prints_live_session_snapshot() {
 
     assert_eq!(value["result"]["marker"], "snapshot-passthrough");
     server.join().unwrap();
-    cleanup_test_base(&base);
-}
-
-#[test]
-fn api_schema_output_writes_bundled_schema_to_file() {
-    let base = unique_test_dir();
-    fs::create_dir_all(&base).unwrap();
-    let schema_path = base.join("herdr-api.schema.json");
-
-    let output = Command::new(env!("CARGO_BIN_EXE_forersi-terminal"))
-        .args(["api", "schema", "--output"])
-        .arg(&schema_path)
-        .output()
-        .unwrap();
-
-    assert!(output.status.success());
-    assert!(
-        String::from_utf8_lossy(&output.stdout).contains("wrote API schema"),
-        "stdout: {}",
-        String::from_utf8_lossy(&output.stdout)
-    );
-    let schema: serde_json::Value =
-        serde_json::from_slice(&fs::read(&schema_path).unwrap()).unwrap();
-    assert!(schema
-        .get("protocol")
-        .and_then(serde_json::Value::as_u64)
-        .is_some_and(|protocol| protocol > 0));
-
     cleanup_test_base(&base);
 }
 

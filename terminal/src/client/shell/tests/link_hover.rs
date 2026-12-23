@@ -25,7 +25,7 @@ fn hover_request(outcome: &ClientShellInput) -> String {
     };
     assert!(matches!(
         request.method,
-        crate::api::schema::Method::PaneLinkResolve(_)
+        crate::api::types::Method::PaneLinkResolve(_)
     ));
     request.id.clone()
 }
@@ -34,14 +34,14 @@ fn resolve_hover(state: &mut ClientShellState, id: &str) -> bool {
     let (repaint, actions) = state.handle_endpoint_result(
         "boot-1",
         id,
-        Ok(crate::api::schema::ResponseResult::PaneLinkResolved {
+        Ok(crate::api::types::ResponseResult::PaneLinkResolved {
             regions: vec![
-                crate::api::schema::PaneLinkRegion {
+                crate::api::types::PaneLinkRegion {
                     row: 0,
                     start_col: 1,
                     end_col: 3,
                 },
-                crate::api::schema::PaneLinkRegion {
+                crate::api::types::PaneLinkRegion {
                     row: 1,
                     start_col: 0,
                     end_col: 2,
@@ -135,14 +135,14 @@ fn ctrl_hover_coalesces_motion_and_ignores_old_replies() {
     let (repaint, actions) = state.handle_endpoint_result(
         "boot-1",
         &id,
-        Ok(crate::api::schema::ResponseResult::PaneLinkResolved { regions: vec![] }),
+        Ok(crate::api::types::ResponseResult::PaneLinkResolved { regions: vec![] }),
     );
     assert!(!repaint);
     assert!(
         matches!(
             &actions[..],
             [ClientShellAction::Endpoint { request, .. }]
-                if matches!(&request.method, crate::api::schema::Method::PaneLinkResolve(params)
+                if matches!(&request.method, crate::api::types::Method::PaneLinkResolve(params)
                     if params.viewport_row == 1 && params.col == 0)
         ),
         "only the latest pointer position should be queried"

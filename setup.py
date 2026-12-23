@@ -120,6 +120,30 @@ def local_shared_build_env(project_root: Path) -> dict[str, str]:
     return overrides
 
 
+def collect_packaged_skills_data_files(project_root: Path) -> list[tuple[str, list[str]]]:
+    """Collect relative files under `skills/` grouped by target directory under `share/forersi/skills`."""
+    skills_root = project_root / "skills"
+    if not skills_root.is_dir():
+        return []
+    grouped: dict[str, list[str]] = {}
+    for file_path in sorted(skills_root.rglob("*")):
+        if (
+            not file_path.is_file()
+            or file_path.is_symlink()
+            or file_path.name.startswith(".")
+            or file_path.name.endswith((".pyc", ".pyo", ".local.md"))
+            or "__pycache__" in file_path.relative_to(skills_root).parts
+        ):
+            continue
+        rel_file = file_path.relative_to(project_root).as_posix()
+        rel_parent = file_path.parent.relative_to(skills_root).as_posix()
+        install_dir = (
+            "share/forersi/skills" if rel_parent == "." else f"share/forersi/skills/{rel_parent}"
+        )
+        grouped.setdefault(install_dir, []).append(rel_file)
+    return list(grouped.items())
+
+
 root = Path(__file__).parent
 with (root / "pyproject.toml").open("rb") as source:
     project = tomllib.load(source)["project"]
@@ -162,6 +186,7 @@ setup(
                 "tasks/kaggle/data/LICENSE-MODELDATA-MIT.txt",
             ],
         ),
+        *collect_packaged_skills_data_files(root),
     ],
     rust_extensions=[
         RustExtension(

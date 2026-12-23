@@ -165,7 +165,7 @@ impl ClientShellState {
                     );
                 } else {
                     self.push_endpoint_method(
-                        crate::api::schema::Method::PaneFocus(crate::api::schema::PaneTarget {
+                        crate::api::types::Method::PaneFocus(crate::api::types::PaneTarget {
                             pane_id,
                         }),
                         outcome,
@@ -283,7 +283,7 @@ impl ClientShellState {
             .insert(pane_id.clone(), offset_from_bottom);
         self.pane_scroll_in_flight.insert(pane_id.clone(), serial);
         if !self.push_endpoint_method_with_kind(
-            crate::api::schema::Method::PaneScroll(crate::api::schema::PaneScrollParams {
+            crate::api::types::Method::PaneScroll(crate::api::types::PaneScrollParams {
                 pane_id: pane_id.clone(),
                 offset_from_bottom: offset_from_bottom as u64,
             }),
@@ -302,7 +302,7 @@ impl ClientShellState {
         &mut self,
         pane_id: String,
         serial: u64,
-        result: Result<crate::api::schema::ResponseResult, ClientShellEndpointError>,
+        result: Result<crate::api::types::ResponseResult, ClientShellEndpointError>,
         outcome: &mut ClientShellInput,
     ) -> bool {
         if self.pane_scroll_in_flight.get(&pane_id).copied() != Some(serial) {
@@ -310,9 +310,7 @@ impl ClientShellState {
         }
         self.pane_scroll_in_flight.remove(&pane_id);
         let repaint = match result {
-            Ok(crate::api::schema::ResponseResult::PaneInfo { pane })
-                if pane.pane_id == pane_id =>
-            {
+            Ok(crate::api::types::ResponseResult::PaneInfo { pane }) if pane.pane_id == pane_id => {
                 if let Some(scroll) = pane.scroll {
                     if self.pane_scroll_targets.contains_key(&pane_id) {
                         self.pane_scroll_targets.insert(
@@ -791,7 +789,7 @@ impl ClientShellState {
         &self,
         source_workspace_id: &str,
         before_workspace_id: Option<&str>,
-    ) -> Option<crate::api::schema::Method> {
+    ) -> Option<crate::api::types::Method> {
         let snapshot = self.snapshot.as_deref()?;
         let source = snapshot
             .workspaces
@@ -855,8 +853,8 @@ impl ClientShellState {
             {
                 return None;
             }
-            Some(crate::api::schema::Method::WorkspaceMoveBlock(
-                crate::api::schema::WorkspaceMoveBlockParams {
+            Some(crate::api::types::Method::WorkspaceMoveBlock(
+                crate::api::types::WorkspaceMoveBlockParams {
                     workspace_ids,
                     before_workspace_id: before_workspace_id.map(str::to_owned),
                 },
@@ -870,8 +868,8 @@ impl ClientShellState {
                         .position(|workspace| workspace.workspace_id == target)
                 })
                 .unwrap_or(snapshot.workspaces.len());
-            Some(crate::api::schema::Method::WorkspaceMove(
-                crate::api::schema::WorkspaceMoveParams {
+            Some(crate::api::types::Method::WorkspaceMove(
+                crate::api::types::WorkspaceMoveParams {
                     workspace_id: source.workspace_id.clone(),
                     insert_index,
                 },
@@ -904,136 +902,6 @@ impl ClientShellState {
                 && super::contains(self.hits.overlay_primary, point)
             {
                 self.complete_onboarding(outcome);
-            }
-            return;
-        }
-        if matches!(
-            self.overlay,
-            Some(ClientShellOverlay::ProductAnnouncement(_))
-        ) {
-            match mouse.kind {
-                MouseEventKind::Down(MouseButton::Left)
-                    if super::contains(self.hits.overlay_primary, point) =>
-                {
-                    self.dismiss_product_announcement(outcome);
-                }
-                MouseEventKind::Down(MouseButton::Left)
-                    if super::contains(self.hits.product_announcement_scrollbar, point) =>
-                {
-                    if let Some(metrics) = self.hits.product_announcement_scroll_metrics {
-                        if let Some(grab_row_offset) = crate::ui::scrollbar_thumb_grab_offset(
-                            metrics,
-                            self.hits.product_announcement_scrollbar,
-                            mouse.row,
-                        ) {
-                            self.chrome_drag =
-                                Some(ClientChromeDrag::ProductAnnouncementScrollbar {
-                                    grab_row_offset,
-                                });
-                        } else {
-                            let offset = crate::ui::scrollbar_offset_from_row(
-                                metrics,
-                                self.hits.product_announcement_scrollbar,
-                                mouse.row,
-                            );
-                            self.set_product_announcement_offset_from_bottom(offset);
-                            outcome.repaint = true;
-                        }
-                    }
-                }
-                MouseEventKind::Drag(MouseButton::Left) => {
-                    if let (
-                        Some(ClientChromeDrag::ProductAnnouncementScrollbar { grab_row_offset }),
-                        Some(metrics),
-                    ) = (
-                        self.chrome_drag.as_ref(),
-                        self.hits.product_announcement_scroll_metrics,
-                    ) {
-                        let offset = crate::ui::scrollbar_offset_from_drag_row(
-                            metrics,
-                            self.hits.product_announcement_scrollbar,
-                            mouse.row,
-                            *grab_row_offset,
-                        );
-                        self.set_product_announcement_offset_from_bottom(offset);
-                        outcome.repaint = true;
-                    }
-                }
-                MouseEventKind::Up(MouseButton::Left) => {
-                    self.chrome_drag = None;
-                }
-                MouseEventKind::ScrollUp => {
-                    self.scroll_product_announcement(-3);
-                    outcome.repaint = true;
-                }
-                MouseEventKind::ScrollDown => {
-                    self.scroll_product_announcement(3);
-                    outcome.repaint = true;
-                }
-                _ => {}
-            }
-            return;
-        }
-        if matches!(self.overlay, Some(ClientShellOverlay::ReleaseNotes(_))) {
-            let (close, track, metrics) = self
-                .current_release_notes_input_geometry()
-                .map(|(close, track, metrics)| (close, track, Some(metrics)))
-                .unwrap_or((
-                    self.hits.overlay_primary,
-                    (!self.hits.release_notes_scrollbar.is_empty())
-                        .then_some(self.hits.release_notes_scrollbar),
-                    self.hits.release_notes_scroll_metrics,
-                ));
-            match mouse.kind {
-                MouseEventKind::Down(MouseButton::Left) if super::contains(close, point) => {
-                    self.dismiss_release_notes(outcome);
-                }
-                MouseEventKind::Down(MouseButton::Left)
-                    if track.is_some_and(|track| super::contains(track, point)) =>
-                {
-                    if let (Some(track), Some(metrics)) = (track, metrics) {
-                        if let Some(grab_row_offset) =
-                            crate::ui::scrollbar_thumb_grab_offset(metrics, track, mouse.row)
-                        {
-                            self.chrome_drag =
-                                Some(ClientChromeDrag::ReleaseNotesScrollbar { grab_row_offset });
-                        } else {
-                            let offset =
-                                crate::ui::scrollbar_offset_from_row(metrics, track, mouse.row);
-                            self.set_release_notes_offset_from_bottom(offset);
-                            outcome.repaint = true;
-                        }
-                    }
-                }
-                MouseEventKind::Drag(MouseButton::Left) => {
-                    if let (
-                        Some(ClientChromeDrag::ReleaseNotesScrollbar { grab_row_offset }),
-                        Some(track),
-                        Some(metrics),
-                    ) = (self.chrome_drag.as_ref(), track, metrics)
-                    {
-                        let offset = crate::ui::scrollbar_offset_from_drag_row(
-                            metrics,
-                            track,
-                            mouse.row,
-                            *grab_row_offset,
-                        );
-                        self.set_release_notes_offset_from_bottom(offset);
-                        outcome.repaint = true;
-                    }
-                }
-                MouseEventKind::Up(MouseButton::Left) => {
-                    self.chrome_drag = None;
-                }
-                MouseEventKind::ScrollUp => {
-                    self.scroll_release_notes(-3);
-                    outcome.repaint = true;
-                }
-                MouseEventKind::ScrollDown => {
-                    self.scroll_release_notes(3);
-                    outcome.repaint = true;
-                }
-                _ => {}
             }
             return;
         }
@@ -1198,8 +1066,8 @@ impl ClientShellState {
                 self.last_pane_click = None;
                 let pane_id = hit.pane_id.clone();
                 self.push_endpoint_method_with_kind(
-                    crate::api::schema::Method::PaneLinkActivate(
-                        crate::api::schema::PaneLinkActivateParams {
+                    crate::api::types::Method::PaneLinkActivate(
+                        crate::api::types::PaneLinkActivateParams {
                             pane_id: pane_id.clone(),
                             viewport_row,
                             col,
@@ -1318,13 +1186,6 @@ impl ClientShellState {
                     }
                     return;
                 }
-                Some(
-                    ClientChromeDrag::ProductAnnouncementScrollbar { .. }
-                    | ClientChromeDrag::ReleaseNotesScrollbar { .. },
-                ) => {
-                    self.chrome_drag = None;
-                    return;
-                }
                 Some(ClientChromeDrag::PaneScrollbar {
                     hit,
                     grab_row_offset,
@@ -1401,8 +1262,8 @@ impl ClientShellState {
                     }
                     if should_send {
                         self.push_endpoint_method(
-                            crate::api::schema::Method::LayoutSetSplitRatio(
-                                crate::api::schema::LayoutSetSplitRatioParams {
+                            crate::api::types::Method::LayoutSetSplitRatio(
+                                crate::api::types::LayoutSetSplitRatioParams {
                                     tab_id: Some(tab_id),
                                     pane_id: None,
                                     path: hit.path,
@@ -1504,8 +1365,8 @@ impl ClientShellState {
                         });
                         if valid_drop {
                             self.push_endpoint_method(
-                                crate::api::schema::Method::TabMove(
-                                    crate::api::schema::TabMoveParams {
+                                crate::api::types::Method::TabMove(
+                                    crate::api::types::TabMoveParams {
                                         tab_id,
                                         insert_index: insert_index.unwrap_or_default(),
                                     },
@@ -1567,8 +1428,8 @@ impl ClientShellState {
                                 .is_none_or(|sent| (sent - ratio).abs() > f32::EPSILON)
                         {
                             self.push_endpoint_method(
-                                crate::api::schema::Method::LayoutSetSplitRatio(
-                                    crate::api::schema::LayoutSetSplitRatioParams {
+                                crate::api::types::Method::LayoutSetSplitRatio(
+                                    crate::api::types::LayoutSetSplitRatioParams {
                                         tab_id: Some(tab_id),
                                         pane_id: None,
                                         path: hit.path,
@@ -1585,9 +1446,7 @@ impl ClientShellState {
                     ClientChromeDrag::WorkspaceScrollbar { .. }
                     | ClientChromeDrag::AgentScrollbar { .. }
                     | ClientChromeDrag::HelpScrollbar { .. }
-                    | ClientChromeDrag::NavigatorScrollbar { .. }
-                    | ClientChromeDrag::ProductAnnouncementScrollbar { .. }
-                    | ClientChromeDrag::ReleaseNotesScrollbar { .. } => {}
+                    | ClientChromeDrag::NavigatorScrollbar { .. } => {}
                 }
                 return;
             }
@@ -1597,7 +1456,7 @@ impl ClientShellState {
             }
             if let Some(press) = self.tab_press.take() {
                 self.push_endpoint_method(
-                    crate::api::schema::Method::TabFocus(crate::api::schema::TabTarget {
+                    crate::api::types::Method::TabFocus(crate::api::types::TabTarget {
                         tab_id: press.tab_id,
                     }),
                     outcome,
@@ -1658,83 +1517,6 @@ impl ClientShellState {
                     } else if !self.handle_fore_rsi_footer_click(point, outcome) {
                         self.overlay = None;
                         outcome.repaint = true;
-                    }
-                }
-                _ => {}
-            }
-            return;
-        }
-        if matches!(
-            self.overlay,
-            Some(
-                ClientShellOverlay::WorktreeCreate(_)
-                    | ClientShellOverlay::WorktreeOpen(_)
-                    | ClientShellOverlay::WorktreeRemove(_)
-            )
-        ) {
-            match mouse.kind {
-                MouseEventKind::ScrollUp
-                    if matches!(self.overlay, Some(ClientShellOverlay::WorktreeOpen(_))) =>
-                {
-                    self.move_worktree_open_selection(-1);
-                    outcome.repaint = true;
-                }
-                MouseEventKind::ScrollDown
-                    if matches!(self.overlay, Some(ClientShellOverlay::WorktreeOpen(_))) =>
-                {
-                    self.move_worktree_open_selection(1);
-                    outcome.repaint = true;
-                }
-                MouseEventKind::Down(MouseButton::Left) => {
-                    if super::contains(self.hits.overlay_cancel, point) {
-                        let busy =
-                            matches!(
-                                self.overlay,
-                                Some(
-                                    ClientShellOverlay::WorktreeCreate(
-                                        ClientWorktreeCreateOverlay { creating: true, .. }
-                                    ) | ClientShellOverlay::WorktreeOpen(
-                                        ClientWorktreeOpenOverlay { opening: true, .. }
-                                    ) | ClientShellOverlay::WorktreeRemove(
-                                        ClientWorktreeRemoveOverlay { removing: true, .. }
-                                    )
-                                )
-                            );
-                        if !busy {
-                            self.overlay = None;
-                            outcome.repaint = true;
-                        }
-                    } else if super::contains(self.hits.worktree_search, point) {
-                        if let Some(ClientShellOverlay::WorktreeOpen(open)) = self.overlay.as_mut()
-                        {
-                            open.search_focused = true;
-                            outcome.repaint = true;
-                        }
-                    } else if let Some((_, index)) = self
-                        .hits
-                        .worktree_rows
-                        .iter()
-                        .find(|(rect, _)| super::contains(*rect, point))
-                        .copied()
-                    {
-                        if let Some(ClientShellOverlay::WorktreeOpen(open)) = self.overlay.as_mut()
-                        {
-                            open.selected = index;
-                        }
-                        self.submit_worktree_open(outcome);
-                    } else if super::contains(self.hits.overlay_primary, point) {
-                        match self.overlay.as_ref() {
-                            Some(ClientShellOverlay::WorktreeCreate(_)) => {
-                                self.submit_worktree_create(outcome)
-                            }
-                            Some(ClientShellOverlay::WorktreeOpen(_)) => {
-                                self.submit_worktree_open(outcome)
-                            }
-                            Some(ClientShellOverlay::WorktreeRemove(_)) => {
-                                self.submit_worktree_remove(outcome)
-                            }
-                            _ => {}
-                        }
                     }
                 }
                 _ => {}
@@ -2055,7 +1837,7 @@ impl ClientShellState {
                             outcome,
                         );
                         self.push_endpoint_method(
-                            crate::api::schema::Method::PaneFocus(crate::api::schema::PaneTarget {
+                            crate::api::types::Method::PaneFocus(crate::api::types::PaneTarget {
                                 pane_id: hit.pane_id.clone(),
                             }),
                             outcome,
@@ -2431,7 +2213,7 @@ impl ClientShellState {
                         sw.inner_session.as_deref(),
                     );
                     self.push_endpoint_method(
-                        crate::api::schema::Method::PaneFocus(crate::api::schema::PaneTarget {
+                        crate::api::types::Method::PaneFocus(crate::api::types::PaneTarget {
                             pane_id: sw.progress_pane_id,
                         }),
                         outcome,
@@ -2447,7 +2229,7 @@ impl ClientShellState {
                     .map(|(_, pane_id)| pane_id.clone());
                 if let Some(pane_id) = agent_pane_id {
                     self.push_endpoint_method(
-                        crate::api::schema::Method::PaneFocus(crate::api::schema::PaneTarget {
+                        crate::api::types::Method::PaneFocus(crate::api::types::PaneTarget {
                             pane_id,
                         }),
                         outcome,
@@ -2469,7 +2251,7 @@ impl ClientShellState {
                 if let Some(hit) = scrollbar_hit {
                     self.mode = ClientShellMode::Terminal;
                     self.push_endpoint_method(
-                        crate::api::schema::Method::PaneFocus(crate::api::schema::PaneTarget {
+                        crate::api::types::Method::PaneFocus(crate::api::types::PaneTarget {
                             pane_id: hit.pane_id.clone(),
                         }),
                         outcome,
@@ -2582,7 +2364,7 @@ impl ClientShellState {
                         }
                     }
                     self.push_endpoint_method(
-                        crate::api::schema::Method::PaneFocus(crate::api::schema::PaneTarget {
+                        crate::api::types::Method::PaneFocus(crate::api::types::PaneTarget {
                             pane_id: hit.pane_id,
                         }),
                         outcome,
@@ -2640,7 +2422,7 @@ impl ClientShellState {
                 {
                     if self.focused_pane_id().as_deref() != Some(hit.pane_id.as_str()) {
                         self.push_endpoint_method(
-                            crate::api::schema::Method::PaneFocus(crate::api::schema::PaneTarget {
+                            crate::api::types::Method::PaneFocus(crate::api::types::PaneTarget {
                                 pane_id: hit.pane_id.clone(),
                             }),
                             outcome,
