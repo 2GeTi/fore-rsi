@@ -56,6 +56,7 @@ __all__ = [
     "resolve_archived_workflow_source",
     "resolve_enclosing_git_root",
     "resolve_local_workflow_spec_dir",
+    "resolve_remote_ssh_mirror",
     "resolve_session_agent_working_directory",
     "resolve_session_workspace_subpath",
     "resolve_sibling_or_subworkflow_session_dir",
@@ -785,23 +786,33 @@ def read_session_workflow_record(session_root: Path) -> dict[str, object] | None
     return None
 
 
+def resolve_remote_ssh_mirror(
+    session_directory: Path,
+    record: Mapping[str, object] | None = None,
+) -> tuple[str | None, Path]:
+    """Return `(remote_ssh_target, mirror_root)` for a local `--ssh` mirror, else `(None, resolved)`."""
+    resolved = session_directory.expanduser().resolve()
+    if resolved.parent.name == WorkflowConfig.SUBWORKFLOWS_DIR_NAME:
+        parent_root = resolved.parent.parent
+        parent_record = read_session_workflow_record(parent_root) or {}
+        parent_target = parent_record.get("remote_ssh_target")
+        if isinstance(parent_target, str) and parent_target.strip():
+            return parent_target.strip(), parent_root
+    effective_record = (
+        record if record is not None else (read_session_workflow_record(resolved) or {})
+    )
+    raw_target = effective_record.get("remote_ssh_target")
+    if isinstance(raw_target, str) and raw_target.strip():
+        return raw_target.strip(), resolved
+    return None, resolved
+
+
 def is_remote_ssh_mirror_directory(
     session_directory: Path,
     record: Mapping[str, object] | None = None,
 ) -> bool:
     """Return whether `session_directory` is a local `--ssh` mirror record (`remote_ssh_target` set)."""
-    resolved = session_directory.expanduser().resolve()
-    effective_record = (
-        record if record is not None else (read_session_workflow_record(resolved) or {})
-    )
-    raw_target = effective_record.get("remote_ssh_target")
-    if isinstance(raw_target, str) and bool(raw_target.strip()):
-        return True
-    if resolved.parent.name == WorkflowConfig.SUBWORKFLOWS_DIR_NAME:
-        parent_record = read_session_workflow_record(resolved.parent.parent) or {}
-        parent_target = parent_record.get("remote_ssh_target")
-        return isinstance(parent_target, str) and bool(parent_target.strip())
-    return False
+    return resolve_remote_ssh_mirror(session_directory, record)[0] is not None
 
 
 def detect_unmarked_subworkflows_relocation(runtime_dir: Path, session_root: Path) -> bool:

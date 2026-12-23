@@ -31,6 +31,8 @@ from forersi.sessions.remote_mirror import (
     local_mirror_identity,
     read_next_protocol_frame,
 )
+from forersi.sessions.remote_responder import REMOTE_HOST_RESOURCES_RELATIVE_PATH
+from forersi.ui.tui.work_progress.resource_status import read_resource_telemetry
 from forersi.utils.paths import write_private_text
 from forersi.utils.terminal import run_terminal, terminal_attached_clients
 from forersi.workflow_runtimes import WorkflowRunner
@@ -336,6 +338,21 @@ async def test_remote_session_mirror_batch_atomic_deltas_and_control_forwarding(
             )
             mirrored_rec = WorkflowRunner.read_workflow_session(mirror.mirror_directory)
             assert mirrored_rec is not None and mirrored_rec.get("remote_ssh_target") == "gpu-host"
+            remote_host_file = mirror.mirror_directory / REMOTE_HOST_RESOURCES_RELATIVE_PATH
+            assert remote_host_file.is_file()
+            initial_telemetry = read_resource_telemetry(mirror.mirror_directory)
+            assert initial_telemetry.host.remote_ssh_target == "gpu-host"
+            assert initial_telemetry.host.has_telemetry
+            assert initial_telemetry.host.cpu_cores >= 1
+            assert initial_telemetry.host.disk_total_gib > 0.0
+
+            # Verify missing remote host telemetry never falls back to local machine hardware specs.
+            remote_host_file.unlink()
+            missing_telemetry = read_resource_telemetry(mirror.mirror_directory)
+            assert missing_telemetry.host.remote_ssh_target == "gpu-host"
+            assert not missing_telemetry.host.has_telemetry
+            assert missing_telemetry.host.cpu_cores == 0
+            assert missing_telemetry.host.disk_total_gib == 0.0
 
             # Verify control forwarding pauses while an incremental multi-chunk batch is open.
             mirror.batch_in_progress = True
@@ -398,6 +415,19 @@ async def test_remote_session_mirror_batch_atomic_deltas_and_control_forwarding(
             inner_mirror_dir = inner_output_dir / inner_local
             assert not (inner_mirror_dir / "stale_inner.txt").exists()
             assert (inner_mirror_dir / "runtime" / ".client-light").is_file()
+            inner_remote_host_file = inner_mirror_dir / REMOTE_HOST_RESOURCES_RELATIVE_PATH
+            assert inner_remote_host_file.is_file()
+            inner_telemetry = read_resource_telemetry(inner_mirror_dir)
+            assert inner_telemetry.host.remote_ssh_target == "gpu-host"
+            assert inner_telemetry.host.has_telemetry
+            assert inner_telemetry.host.cpu_cores >= 1
+            assert inner_telemetry.host.disk_total_gib > 0.0
+            inner_remote_host_file.unlink()
+            missing_inner_telemetry = read_resource_telemetry(inner_mirror_dir)
+            assert missing_inner_telemetry.host.remote_ssh_target == "gpu-host"
+            assert not missing_inner_telemetry.host.has_telemetry
+            assert missing_inner_telemetry.host.cpu_cores == 0
+            assert missing_inner_telemetry.host.disk_total_gib == 0.0
             assert (
                 inner_mirror_dir
                 / "runtime"

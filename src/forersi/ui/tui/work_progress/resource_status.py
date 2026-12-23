@@ -12,12 +12,7 @@ Workflow-layer `Overview` and `Progress charts`.
 
 from __future__ import annotations
 
-import ctypes
-import os
-import platform
-import shutil
 import sqlite3
-import sys
 import time
 from collections.abc import Mapping, Sequence
 from contextlib import suppress
@@ -37,8 +32,15 @@ from forersi.reporting import (
     group_measurements,
     improvement_percent,
 )
+from forersi.sessions.remote_responder import (
+    REMOTE_HOST_RESOURCES_RELATIVE_PATH,
+    sample_host_resources,
+)
 from forersi.workflow_runtimes.exploration_pool import ExplorationItem, ExplorationPool
-from forersi.workflow_runtimes.session_location import session_logical_name
+from forersi.workflow_runtimes.session_location import (
+    resolve_remote_ssh_mirror,
+    session_logical_name,
+)
 from forersi.workflow_runtimes.task_state import (
     REFERENCE_LANDMARKS_FILENAME,
     read_reference_landmarks,
@@ -80,7 +82,7 @@ class ComputeSlotRow:
 
 @dataclass(frozen=True, slots=True)
 class HostResourceSnapshot:
-    """Zero-subprocess local workstation CPU, memory, and filesystem headroom."""
+    """Zero-subprocess workstation or remote SSH host CPU, memory, and filesystem headroom."""
 
     os_arch: str
     cpu_cores: int
@@ -89,6 +91,12 @@ class HostResourceSnapshot:
     disk_free_gib: float
     disk_total_gib: float
     disk_used_pct: float
+    remote_ssh_target: str | None = None
+
+    @property
+    def has_telemetry(self) -> bool:
+        """Return whether this snapshot contains real CPU or filesystem telemetry."""
+        return self.cpu_cores > 0 or self.disk_total_gib > 0.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -195,13 +203,22 @@ def read_resource_telemetry(
     """
     session_root = session_directory.resolve()
     target_dir, delegated = resolve_compute_owner_directory(session_root)
-    sig = compute_files_signature(session_root, target_dir, items)
+    remote_ssh_target, remote_mirror_root = resolve_remote_ssh_mirror(session_root)
+    sig = compute_files_signature(
+        session_root,
+        target_dir,
+        items,
+        remote_mirror_root=remote_mirror_root if remote_ssh_target is not None else None,
+    )
     now = time.monotonic()
     cached = RESOURCE_CACHE.get(session_root)
     if (
         cached is not None
         and cached.signature == sig
-        and (now - cached.host_checked_at) < HOST_CACHE_TTL_SECONDS
+        and (
+            remote_ssh_target is not None
+            or (now - cached.host_checked_at) < HOST_CACHE_TTL_SECONDS
+        )
     ):
         return cached.snapshot
 
@@ -263,11 +280,21 @@ def read_resource_telemetry(
     if in_use_count == 0 and unmapped_leases:
         in_use_count = len(unmapped_leases)
 
-    host = (
-        cached.snapshot.host
-        if (cached and (now - cached.host_checked_at) < HOST_CACHE_TTL_SECONDS)
-        else sample_local_host_resources(session_root)
-    )
+    if remote_ssh_target is not None:
+        host = _parse_host_resource_snapshot(
+            read_json_file_dict(remote_mirror_root / REMOTE_HOST_RESOURCES_RELATIVE_PATH) or {},
+            remote_ssh_target=remote_ssh_target,
+        )
+    else:
+        host = (
+            cached.snapshot.host
+            if (
+                cached is not None
+                and cached.snapshot.host.remote_ssh_target is None
+                and (now - cached.host_checked_at) < HOST_CACHE_TTL_SECONDS
+            )
+            else _parse_host_resource_snapshot(sample_host_resources(session_root))
+        )
     snapshot = ResourceTelemetrySnapshot(
         source_session_name=target_dir.name,
         is_delegated_inner=delegated,
@@ -720,91 +747,60 @@ def read_leases_by_item(target_dir: Path) -> dict[str, tuple[tuple[str, ...], st
     return out
 
 
-def sample_local_host_resources(target_path: Path) -> HostResourceSnapshot:
-    """Collect zero-subprocess local OS, CPU, RAM, and disk headroom."""
-    sys_name = platform.system()
-    os_label = "macOS" if sys_name == "Darwin" else (sys_name or "Host")
-    arch = platform.machine() or ""
-    os_arch = f"{os_label} {arch}".strip()
-    cpu_cores = max(1, os.cpu_count() or 1)
-
-    load_1m: float | None = None
-    getloadavg_fn = getattr(os, "getloadavg", None)
-    if callable(getloadavg_fn):
-        with suppress(OSError):
-            load_tuple = getloadavg_fn()
-            if isinstance(load_tuple, tuple) and load_tuple:
-                load_1m = float(load_tuple[0])
-
-    ram_total_gib = detect_total_ram_gib()
-
-    disk_free_gib = 0.0
-    disk_total_gib = 0.0
-    disk_used_pct = 0.0
-    probe = target_path if target_path.exists() else Path.cwd()
-    with suppress(OSError):
-        du = shutil.disk_usage(probe)
-        gib = float(1024**3)
-        disk_free_gib = du.free / gib
-        disk_total_gib = du.total / gib
-        if du.total > 0:
-            disk_used_pct = (du.used / du.total) * 100.0
-
+def _parse_host_resource_snapshot(
+    payload: Mapping[str, object],
+    *,
+    remote_ssh_target: str | None = None,
+) -> HostResourceSnapshot:
+    """Convert a `sample_host_resources` dict or mirrored JSON payload into `HostResourceSnapshot`."""
+    raw_cores = payload.get("cpu_cores")
+    cpu_cores = (
+        raw_cores
+        if isinstance(raw_cores, int) and not isinstance(raw_cores, bool) and raw_cores > 0
+        else 0
+    )
+    disk_total = _parse_optional_float(payload.get("disk_total_gib")) or 0.0
+    if cpu_cores <= 0 and disk_total <= 0.0:
+        return HostResourceSnapshot(
+            os_arch="",
+            cpu_cores=0,
+            load_1m=None,
+            ram_total_gib=None,
+            disk_free_gib=0.0,
+            disk_total_gib=0.0,
+            disk_used_pct=0.0,
+            remote_ssh_target=remote_ssh_target,
+        )
+    disk_free = max(0.0, _parse_optional_float(payload.get("disk_free_gib")) or 0.0)
+    disk_used_pct = max(0.0, _parse_optional_float(payload.get("disk_used_pct")) or 0.0)
     return HostResourceSnapshot(
-        os_arch=os_arch,
+        os_arch=str(payload.get("os_arch") or "").strip(),
         cpu_cores=cpu_cores,
-        load_1m=load_1m,
-        ram_total_gib=ram_total_gib,
-        disk_free_gib=disk_free_gib,
-        disk_total_gib=disk_total_gib,
+        load_1m=_parse_optional_float(payload.get("load_1m")),
+        ram_total_gib=_parse_optional_float(payload.get("ram_total_gib")),
+        disk_free_gib=disk_free,
+        disk_total_gib=max(0.0, disk_total),
         disk_used_pct=disk_used_pct,
+        remote_ssh_target=remote_ssh_target,
     )
 
 
-def detect_total_ram_gib() -> float | None:
-    """Detect physical system RAM in GiB without spawning external subprocesses."""
-    gib = float(1024**3)
-    sysconf_fn = getattr(os, "sysconf", None)
-    if callable(sysconf_fn):
-        with suppress(OSError, ValueError, KeyError):
-            page_size = int(sysconf_fn("SC_PAGE_SIZE"))
-            phys_pages = int(sysconf_fn("SC_PHYS_PAGES"))
-            if page_size > 0 and phys_pages > 0:
-                return (page_size * phys_pages) / gib
-    if sys.platform == "win32":
-        with suppress(OSError, AttributeError, ValueError, TypeError):
-
-            class MemoryStatusEx(ctypes.Structure):
-                _fields_ = [
-                    ("dwLength", ctypes.c_ulong),
-                    ("dwMemoryLoad", ctypes.c_ulong),
-                    ("ullTotalPhys", ctypes.c_ulonglong),
-                    ("ullAvailPhys", ctypes.c_ulonglong),
-                    ("ullTotalPageFile", ctypes.c_ulonglong),
-                    ("ullAvailPageFile", ctypes.c_ulonglong),
-                    ("ullTotalVirtual", ctypes.c_ulonglong),
-                    ("ullAvailVirtual", ctypes.c_ulonglong),
-                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
-                ]
-
-            stat = MemoryStatusEx()
-            stat.dwLength = ctypes.sizeof(MemoryStatusEx)
-            windll = getattr(ctypes, "windll", None)
-            if (
-                windll is not None
-                and windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(stat))
-                and stat.ullTotalPhys > 0
-            ):
-                return float(stat.ullTotalPhys) / gib
-    return None
+def _parse_optional_float(raw: object) -> float | None:
+    """Convert numeric JSON values to `float`, ignoring booleans and non-finite inputs."""
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        return None
+    value = float(raw)
+    return value if value == value and value not in (float("inf"), float("-inf")) else None
 
 
 def compute_files_signature(
     session_root: Path,
     target_dir: Path,
     items: Sequence[ExplorationItem],
+    *,
+    remote_mirror_root: Path | None = None,
 ) -> tuple[object, ...]:
-    """Build a lightweight stat signature across task revisions and workflow checkpoints."""
+    """Build a lightweight stat signature across task revisions, checkpoints, and remote host telemetry."""
     task_dir = target_dir / WorkflowConfig.RUNTIME_DIR_NAME / "task"
     task_stats: list[tuple[str, int, int]] = []
     if task_dir.is_dir():
@@ -816,7 +812,14 @@ def compute_files_signature(
     exp_ids = tuple(
         (it.exploration_id, it.experimenter_name) for it in items if it.status == "experimenting"
     )
+    remote_host_sig = (
+        file_stat_signature(remote_mirror_root / REMOTE_HOST_RESOURCES_RELATIVE_PATH)
+        if remote_mirror_root is not None
+        else None
+    )
     return (
+        file_stat_signature(session_root / WorkflowConfig.RUNTIME_DIR_NAME / "workflow.json"),
+        remote_host_sig,
         file_stat_signature(
             session_root / WorkflowConfig.RUNTIME_DIR_NAME / "workflow" / "checkpoint.json"
         ),

@@ -16,6 +16,7 @@ import ctypes
 import json
 import math
 import os
+import platform
 import queue
 import shlex
 import shutil
@@ -34,9 +35,11 @@ from typing import Any
 
 __all__ = [
     "INNER_MIRROR_PREFIX",
+    "REMOTE_HOST_RESOURCES_RELATIVE_PATH",
     "REMOTE_PROTOCOL_PREFIX",
     "resolve_workflow_record_python",
     "run_remote_stdio_responder",
+    "sample_host_resources",
 ]
 
 WINDOWS_KERNEL32: Any = None
@@ -60,6 +63,8 @@ if os.name == "nt":
 
 REMOTE_PROTOCOL_PREFIX = "FORERSI_SYNC:"
 INNER_MIRROR_PREFIX = "@inner/"
+REMOTE_HOST_RESOURCES_RELATIVE_PATH = "runtime/remote_host_resources.json"
+HOST_RESOURCES_POLL_INTERVAL_SECONDS = 5.0
 TRANSCRIPT_TAIL_BYTE_CAP = 524_288
 APPEND_STREAM_CHUNK_BYTES = 524_288
 MAX_SYNCED_FILE_BYTES = 2_097_152
@@ -112,6 +117,7 @@ EXCLUDED_FILE_NAMES: frozenset[str] = frozenset(
         ".resume-request",
         ".stop-request",
         ".workflow-switch",
+        "remote_host_resources.json",
         "transcript_full.jsonl",
         "workflow.log",
     }
@@ -261,8 +267,14 @@ def run_remote_stdio_responder(encoded_argument: str | None = None) -> None:
     known_signatures: dict[str, tuple[int, ...]] = {}
     streamed_offsets: dict[str, tuple[int, int, int]] = {}
     codex_rollout_cache: dict[str, tuple[Path | None, float]] = {}
+    host_resources_bytes = _serialize_host_resources(session_directory)
+    last_host_sample_at = time.monotonic()
     initial_updates, initial_appends, initial_removed = collect_session_delta(
-        session_directory, known_signatures, streamed_offsets, codex_rollout_cache
+        session_directory,
+        known_signatures,
+        streamed_offsets,
+        codex_rollout_cache,
+        host_resources_bytes,
     )
     emit_delta_frames(initial_updates, initial_appends, initial_removed, initial=True)
     last_heartbeat_at = time.monotonic()
@@ -294,8 +306,16 @@ def run_remote_stdio_responder(encoded_argument: str | None = None) -> None:
                 ack_frame["error"] = command_error
             emit_protocol_frame(ack_frame)
 
+        now_monotonic = time.monotonic()
+        if now_monotonic - last_host_sample_at >= HOST_RESOURCES_POLL_INTERVAL_SECONDS:
+            host_resources_bytes = _serialize_host_resources(session_directory)
+            last_host_sample_at = now_monotonic
         updates, appends, removed = collect_session_delta(
-            session_directory, known_signatures, streamed_offsets, codex_rollout_cache
+            session_directory,
+            known_signatures,
+            streamed_offsets,
+            codex_rollout_cache,
+            host_resources_bytes,
         )
         if updates or appends or removed:
             emit_delta_frames(updates, appends, removed, initial=False)
@@ -438,6 +458,7 @@ def collect_session_delta(
     known_signatures: dict[str, tuple[int, ...]],
     streamed_offsets: dict[str, tuple[int, int, int]],
     codex_rollout_cache: dict[str, tuple[Path | None, float]],
+    host_resources_bytes: bytes | None = None,
 ) -> tuple[dict[str, str], list[tuple[str, str]], list[str]]:
     """Scan `session_directory`, managed inner sessions, and Codex rollouts into compressed deltas."""
     updates: dict[str, str] = {}
@@ -539,6 +560,18 @@ def collect_session_delta(
             continue
         known_signatures[virtual_posix] = rollout_signature
         updates[virtual_posix] = encode_compressed_blob(rollout_bytes)
+
+    if host_resources_bytes is not None:
+        host_signature = (len(host_resources_bytes), zlib.crc32(host_resources_bytes))
+        encoded_host_resources: str | None = None
+        for _, virtual_prefix in scan_targets:
+            virtual_host_posix = f"{virtual_prefix}{REMOTE_HOST_RESOURCES_RELATIVE_PATH}"
+            current_paths.add(virtual_host_posix)
+            if known_signatures.get(virtual_host_posix) != host_signature:
+                if encoded_host_resources is None:
+                    encoded_host_resources = encode_compressed_blob(host_resources_bytes)
+                known_signatures[virtual_host_posix] = host_signature
+                updates[virtual_host_posix] = encoded_host_resources
 
     removed_paths = sorted(set(known_signatures) - current_paths)
     for removed_key in removed_paths:
@@ -664,6 +697,92 @@ def discover_remote_managed_inner_directories(session_directory: Path) -> list[t
                     found.append((resolved.name, resolved))
                     break
     return found[-2:]
+
+
+def sample_host_resources(target_path: Path) -> dict[str, object]:
+    """Sample zero-subprocess host OS, CPU, RAM, load, and disk headroom using stdlib only."""
+    sys_name = platform.system()
+    os_label = "macOS" if sys_name == "Darwin" else (sys_name or "Host")
+    arch = platform.machine() or ""
+    os_arch = f"{os_label} {arch}".strip()
+    cpu_cores = max(1, os.cpu_count() or 1)
+
+    load_1m: float | None = None
+    getloadavg_fn = getattr(os, "getloadavg", None)
+    if callable(getloadavg_fn):
+        with suppress(OSError):
+            load_tuple = getloadavg_fn()
+            if isinstance(load_tuple, tuple) and load_tuple:
+                load_1m = round(float(load_tuple[0]), 1)
+
+    ram_raw = _detect_total_ram_gib()
+    ram_total_gib = round(ram_raw, 1) if ram_raw is not None else None
+
+    disk_free_gib = 0.0
+    disk_total_gib = 0.0
+    disk_used_pct = 0.0
+    probe = target_path if target_path.exists() else Path.cwd()
+    with suppress(OSError):
+        usage = shutil.disk_usage(probe)
+        gib = float(1024**3)
+        disk_free_gib = round(usage.free / gib, 1)
+        disk_total_gib = round(usage.total / gib, 1)
+        if usage.total > 0:
+            disk_used_pct = round((usage.used / usage.total) * 100.0, 1)
+
+    return {
+        "os_arch": os_arch,
+        "cpu_cores": cpu_cores,
+        "load_1m": load_1m,
+        "ram_total_gib": ram_total_gib,
+        "disk_free_gib": disk_free_gib,
+        "disk_total_gib": disk_total_gib,
+        "disk_used_pct": disk_used_pct,
+    }
+
+
+def _serialize_host_resources(session_directory: Path) -> bytes:
+    """Serialize `sample_host_resources(session_directory)` to deterministic JSON bytes."""
+    payload = sample_host_resources(session_directory)
+    return (json.dumps(payload, separators=(",", ":"), sort_keys=True) + "\n").encode("utf-8")
+
+
+def _detect_total_ram_gib() -> float | None:
+    """Detect physical RAM in GiB without spawning subprocesses."""
+    gib = float(1024**3)
+    sysconf_fn = getattr(os, "sysconf", None)
+    if callable(sysconf_fn):
+        with suppress(OSError, ValueError, KeyError):
+            page_size = int(sysconf_fn("SC_PAGE_SIZE"))
+            phys_pages = int(sysconf_fn("SC_PHYS_PAGES"))
+            if page_size > 0 and phys_pages > 0:
+                return (page_size * phys_pages) / gib
+    if sys.platform == "win32":
+        with suppress(OSError, AttributeError, ValueError, TypeError):
+
+            class MemoryStatusEx(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_ulong),
+                    ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong),
+                    ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong),
+                    ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong),
+                    ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+                ]
+
+            mem_stat = MemoryStatusEx()
+            mem_stat.dwLength = ctypes.sizeof(MemoryStatusEx)
+            windll = getattr(ctypes, "windll", None)
+            if (
+                windll is not None
+                and windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(mem_stat))
+                and mem_stat.ullTotalPhys > 0
+            ):
+                return float(mem_stat.ullTotalPhys) / gib
+    return None
 
 
 def collect_codex_virtual_entries(
