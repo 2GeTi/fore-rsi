@@ -7,7 +7,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 [English](guide.md) | 简体中文
 
-本指南按日常操作目标说明如何选用工作流、编写任务说明、登录与配置四个 CLI 后端、管理多账号额度与跨机迁移，以及在运行中调控团队和阅读 `Work progress` 与 `report.md`。
+本指南按实际上手顺序说明如何选对工作流、编写可复现的任务书、挂载自定义或私有技能、配置四个 CLI 后端、管理后台会话与弹性并发，以及阅读 `Work progress` 与 `report.md`。
 
 - 初次安装与示例试跑：见[快速开始](../README_zh.md#快速开始)
 - 命令语法、参数默认值、退出码与目录结构：见 [CLI 参考](cli_zh.md)
@@ -15,19 +15,17 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 ## 选择工作流
 
-命令行省略 `--workflow` 时默认启动 `rsi-default`，它会自动拉起内层任务会话（默认 `task-default`，推理优化任务可选 `task-inference`），并配备外层 `Supervisor` 复盘原始轨迹，在流程自身造成瓶颈时在线修改工作流代码与提示词。如果只需要直接运行单层任务、不需要外层工作流演进，启动时显式传入 `--workflow task-default` 或 `--workflow task-inference` 即可。
+按优化目标以及是否需要外层在线演进工作流，在以下三个主力工作流之间选择：
 
-| 目标 | 内置工作流 | 典型场景 |
+| `--workflow` | 什么时候选它 | 启动后的行为 |
 | --- | --- | --- |
-| 边解题边在线优化工作流（默认） | `rsi-default`（省略 `--workflow`） | 运行数小时以上的工程重构、科研或推理优化任务，由外层监督在线改进工作流 |
-| 单层直接运行具体任务 | `task-default`、`task-inference` | 短周期试跑、预算紧凑或工作流已调优时，直接跑通代码、模型或推理优化 |
-| 基于历史记录改进现有工作流包 | `rsi-default` 搭配 `--reference` | 复盘已有会话轨迹与代码，交付可独立复用的 `--workflow <dir>` 目录 |
-| 维护 ForeRSI 本身 | `forersi-maintain` | 在隔离 Git 工作树中演进 ForeRSI 运行时、CLI、TUI、内置终端、工作流或文档 |
-| 独立盲审、巡检或整理知识 | `sidecar-checker`、`sidecar-watchdog`、`sidecar-knowledge` | 盲审候选节点、诊断并修复运行中会话或整理知识库 |
+| `task-default` | 软件工程、算法竞赛、表格建模与通用科研课题的单层直跑 | 直接运行探索、实验、独立 `Checker` 盲审与 `Watchdog` 巡检循环，全部预算直接投入解题 |
+| `task-inference` | 针对固定模型、加速卡芯片与负载的大模型或深度学习推理优化单层直跑 | 先建立分阶段热点与 Roofline 画像（`shared/target_profile.md` 与 `shared/experiment_runbook.md`），持久化编译缓存至 `<cache-dir>/workflows/task-inference/`，并自动挂载内置 `skills/inference/` 五项加速技能 |
+| `rsi-default`（省略时默认） | 数小时以上的无人值守长跑且流程规则可能成为瓶颈，或基于 `--reference` 历史会话演进独立 `--workflow` 目录 | 启动并监督内层 `task-default` 或 `task-inference` 会话（共享同一总预算），在流程规则反复拖慢进展时在线修改工作流提示词与钩子 |
 
-单层直接运行代码重构、算法竞赛与基准调优任务时选用 `--workflow task-default`。目标围绕大模型推理延迟、并发吞吐或显存利用率展开时选用 `--workflow task-inference`，先摸底模型架构与集群拓扑再进入迭代。
+此外，仓库自维护使用 `forersi-maintain`，离线独立盲审、会话体检修复与知识整理可单独调用 `sidecar-checker`、`sidecar-watchdog` 与 `sidecar-knowledge`。
 
-启动单层推理优化工作流运行任务文件：
+希望把全部 Token 预算直接用于推理集群攻坚时，单层启动 `task-inference`：
 
 ```bash
 forersi --session vllm-opt \
@@ -35,9 +33,9 @@ forersi --session vllm-opt \
   --task tasks/inference/sglang-throughput_zh.md
 ```
 
-命令会创建名为 `vllm-opt` 的会话，先建立模型与硬件画像再展开多分支优化，所有产物保存在 `outputs/vllm-opt/`。
+命令会创建 `outputs/vllm-opt/`，先摸底目标模型与加速卡拓扑，再展开多分支并行优化。
 
-基于历史会话改进现有工作流包，交付可独立复用的工作流目录：
+基于已跑完的历史会话复盘流程瓶颈，演进出可独立复用的工作流目录：
 
 ```bash
 forersi --session refine-task-flow \
@@ -46,11 +44,20 @@ forersi --session refine-task-flow \
   --task tasks/rsi-default/rsi-inference_zh.md
 ```
 
-ForeRSI 会在真实内层任务运行中验证改版效果，并将通过盲审的候选工作流目录保存在 `outputs/refine-task-flow/workspaces/`。
+ForeRSI 会在真实内层任务运行中验证改版效果，并将通过盲审的工作流包保存在 `outputs/refine-task-flow/workspaces/`。
 
 ## 编写任务说明
 
-省略 `--task` 可直接在 Coordinator 对话窗输入需求。随手写三五句简短目标搭配默认 `$80` 单场预算就能直接开跑，Coordinator 会自动在 `shared/operator_intent.md` 中补全正向预期、早期 `screen` 快筛节点与常见假合规提醒。对于持续数小时的可复现长任务，可以把要解决谁的什么问题、满意线与冲刺上限、真正在乎与不在乎的取舍、带保护原因的硬边界、预算上限与评测命令写进 Markdown 文件并通过 `--task` 传入：
+省略 `--task` 可直接在 Coordinator 对话窗输入需求。写三五句目标说明搭配默认 `$80` 单场预算就能直接开跑，Coordinator 会自动在 `shared/operator_intent.md` 补全正向预期、早期 `screen` 快筛节点与公平边界。
+
+对于持续数小时的可复现长跑任务，在 Markdown 任务书中写清下面四件事并通过 `--task my-task.md` 传入：
+
+1. 目标与公平边界：写清基线参考值、达标线与冲刺目标，同时注明不可妥协的硬约束及其保护目的（例如保持 BF16 精度、上下文长度、留出集标签只读或生成质量一致）。
+2. 评测命令与指标优先级：给出把结果写进 `$ARTIFACTS_DIR` 的完整评测命令，区分 10 到 30 秒的快速筛查与全量晋级评测，并写明多并发或多指标并存时以哪项指标作为主判据。
+3. 硬件配额与远端机器连接方式：写明本机 CPU 或显卡限制，或说明本机 ForeRSI 如何驱动远端集群。常见实用范式是在本机开发机运行 `forersi`，由 Agent 通过 `rsync` 将候选代码同步到远端 GPU 机器，再经免密 `ssh` 在远端常驻容器内执行评测（写清 SSH 主机别名、常驻容器名、预挂载的只读权重与持久编译缓存路径，以及可用卡号与端口）。
+4. 团队并发与预算上限：给出各角色并发数与模型（通常设 2 到 4 名 `Explorer`、每条独立评测队列 1 名 `Experimenter`、1 名跨模型家族 `Checker` 与 1 名 `Watchdog`）；多条探索分支共用单条实验队列时开启 `--elastic-slots`；把代表最终达标的指标写进停止条件，把时长、Token 与美元限额（默认 `$80`）写进预算，后续追加预算不会改变优化目标。
+
+本地 CPU 建模任务书示例：
 
 ```markdown
 # 降低表格数据五折交叉验证 RMSE
@@ -78,18 +85,106 @@ ForeRSI 会在真实内层任务运行中验证改版效果，并将通过盲审
 python eval.py --output-dir "$ARTIFACTS_DIR"
 ```
 
-编写任务文件时把握好以下四点，能显著减少无效排队与返工：
+<details>
+<summary>远端常驻容器推理任务书模板（本机运行 ForeRSI + 免密 SSH 与 rsync）</summary>
 
-- 用正向预期和渐进 `screen` 快筛代替矛盾禁令：鼓励先用十余秒小探针验明思路，再尽早将首个可运行切片交由 `Experimenter` 跑 `screen` 快筛看真实输出分布，对确需设立的硬边界一并写清保护原因。
-- 控制并发规模并搭配跨家族盲审：通常安排 2 到 4 名 Explorer 并行探索正交方向，搭配 1 名 Experimenter 统一调度实验硬件，并让 Checker 使用与 Explorer 不同的模型家族在全新上下文把关。入口 Coordinator 的后端与模型由命令行的 `--harness` 与 `--model` 指定，其余角色写在团队分工小节。
-- 区分停机条件与资源预算：只有代表最终达标的科学或工程指标才写进停止条件；时间、Token 和费用上限（默认 `$80`）写在预算里，后续追加预算时不会改动任务目标。
-- 隔离评测产物：将预测文件、日志与临时构建目录统一写进 `$ARTIFACTS_DIR`，保持节点代码工作区干净。
+```markdown
+# 优化远端 GPU 节点 SGLang TP2 吞吐与首字后延迟
 
-正式开跑前，可先运行 `forersi check` 预检默认 `rsi-default` 及其联动的底层任务工作流，在交互式页面里翻看未折叠渲染提示词、状态图与只读真源码挂载 `READY` / `RISK` / `BLOCKED` 三支柱预检报告；加上 `--static-only` 可跑零开销静态核验，加上 `--workflow task-default` 则只校验或单层运行任务本身：
+## 优化目标
+在 262144 上下文长度下提升 BF16 Qwen3.5-35B-A3B 在 SGLang 上的 c=16 输出吞吐（tok/s），
+并降低 c=1 平均 TPOT（ms/token）。优先晋级在不退化 c=1 TPOT 与 GSM8K 准确率前提下
+提升 c=16 输出吞吐的改动。
+
+## 远端集群与公平边界
+- 本机运行 ForeRSI，经免密 SSH 连接远端主机 `gpu-box` 的常驻容器 `sglang-dev`
+- 每次评测前用 `rsync -az --delete` 将候选代码同步至远端
+  `/workspace/candidates/$EXPLORATION_ID/`，再进入 `sglang-dev` 执行
+- 可用硬件：0,1 号卡与 30000 端口（单条实验队列）；只读权重位于
+  `/models/Qwen3.5-35B-A3B`，持久编译缓存位于 `/cache/forersi-jit`
+- 保持 BF16 权重精度、262144 上下文窗口及采样输出一致性
+- 停止条件：c=16 输出吞吐 >= 2200 tok/s 且 GSM8K 准确率不退化
+- 资源预算：活跃运行时长上限 12 小时，API 预估花费上限 $120
+
+## 团队分工
+- Explorer（共 4 槽位，开启弹性并发槽位）：
+    - 1 名通用槽位 codex (gpt-5.4, high)：挂载会话全部技能
+    - 1 名第一性原理槽位 claude (claude-opus-4-6, high)：仅挂载
+      `profile-stage-bottlenecks` 与 `replay-layer-in-seconds`
+    - 2 名专项槽位 codex (gpt-5.4, high)：分别聚焦 `kernel-and-attention`
+      与 `scheduler-and-ipc`，挂载对应子系统技能
+- Experimenter：1 名 codex (gpt-5.4-mini, medium)，仅挂载
+  `cache-compile-and-warm-load`、`hot-reload-live-server` 与 `cluster-eval`
+- Checker：1 名 claude (claude-opus-4-6, high)
+- Watchdog：1 名 codex (gpt-5.4-mini, low)
+
+## 评测命令
+同步候选目录后，在 `sglang-dev` 内执行 15 秒快筛或完整 c=1/c=16 压测，
+并将 JSON 结果拷回本机 `"$ARTIFACTS_DIR"`：
+
+./scripts/run_remote_eval.sh --host gpu-box --output-dir "$ARTIFACTS_DIR"
+```
+
+</details>
+
+正式开跑前，可对任务书与准备挂载的技能跑一次半秒级零 Token 静态校验或交互式只读走查：
 
 ```bash
-forersi check --task house-prices-cpu_zh
-forersi --session house-prices --task house-prices-cpu_zh
+forersi check --workflow task-inference --task my-task.md --skill ./my-skills --static-only
+forersi check --workflow task-inference --task my-task.md --skill ./my-skills
+```
+
+## 挂载自定义与私有技能
+
+只在 `my-task.md` 正文里提技能名字不会加载该技能。启动时在命令行传入 `--skill`，ForeRSI 才会定位各叶子目录下的 `SKILL.md` 并完整快照到会话目录 `<session>/runtime/skills/`，同时保留本机各 CLI 后端原有的全局默认技能。自定义 Python 工作流也可通过 `BaseWorkflow.skills` 预挂载技能，`task-inference` 就是用这种方式自动带上内置推理加速技能的。
+
+ForeRSI 按以下优先级查找 `--skill` 目标（`SKILL.md` 头部写法与内置五项推理加速技能说明见[可选技能目录](../skills/README_zh.md)）：
+
+| 存放位置 | Git 跟踪策略 | 典型用途 |
+| --- | --- | --- |
+| 显式路径（`./my-skill` 或 `/abs/path/to/skills`） | 由调用方管理 | 直接挂载本地技能目录，或传入父级目录自动展开其下全部含 `SKILL.md` 的叶子技能 |
+| `local/skills/` | 已由 `.gitignore` 忽略 | 在项目工作区内放置含内部集群地址、SSH 脚本与私有硬件剖析经验的技能，避免误提交 |
+| `~/.config/forersi/skills/`（Windows 为 `%APPDATA%\forersi\skills`） | 仓库外部 | 在同一台机器的多个项目间复用个人或团队私有技能 |
+| `skills/` | 随仓库或安装包发行 | 项目公共技能及 ForeRSI 随包发行的 `skills/inference/` 推理加速技能 |
+
+启动时可按技能名（自动检索 `local/skills/` 或 `~/.config/forersi/skills/`）或本地目录路径同时挂载多项技能，也可在 `forersi resume` 恢复时向已有会话增量追加新技能：
+
+```bash
+forersi --session serving-opt \
+  --workflow task-inference \
+  --task my-task.md \
+  --skill cluster-ops \
+  --skill ./team-kernel-playbooks \
+  --elastic-slots \
+  --detach
+```
+
+```bash
+forersi resume --session serving-opt --skill ./new-trace-skill --detach
+```
+
+### 按角色与 Explorer 分组差异化挂载技能
+
+技能快照进 `<session>/runtime/skills/` 后，Coordinator 会根据 `my-task.md` 团队分工小节的说明为各槽位分配技能子集（独立盲审 `Checker` 与 `forersi check` 只读走查始终不挂载任务技能）：
+
+- 未指定过滤清单的槽位默认全挂：角色或某组 `Explorer` 未限定技能范围时，默认挂载当前会话快照中的全部技能。
+- 指定技能清单的槽位按列表精挂：为某组 `Explorer` 或 `Experimenter` 点名列出技能短名后，该槽位只挂载列出的技能。当会话同时挂载了私有调优预设和中性剖析执行工具时，若希望保留一路不受预设思路束缚的第一性原理 `Explorer`，应为该组显式指定只挂中性剖析与回放工具，不要留空技能列表（留空会挂载全部会话技能，显式只列中性工具才能排除私有预设）。
+
+在 `my-task.md` 的团队分工小节直接写明各分组的职责焦点与技能范围即可：
+
+```markdown
+## 团队分工
+- Explorer（共 4 槽位）：
+    - 1 名全量工具槽位：挂载全部会话技能
+    - 1 名第一性原理槽位：仅挂载 `profile-stage-bottlenecks` 与
+      `replay-layer-in-seconds`（不挂私有预设技能）
+    - 1 名 `attention-kernels` 专项槽位：挂载 `replay-layer-in-seconds`
+      与 `priv-kernel-diag`
+    - 1 名 `scheduler-batching` 专项槽位：挂载 `profile-stage-bottlenecks`
+      与 `priv-sched-trace`
+- Experimenter（1 槽位）：仅挂载 `cache-compile-and-warm-load`、
+  `hot-reload-live-server` 与 `priv-cluster-runner`
+- Checker（1 槽位，跨家族模型）与 Watchdog（1 槽位）
 ```
 
 ## 配置 Agent 后端
@@ -162,7 +257,31 @@ ForeRSI 将单场会话的账单消耗与账号剩余额度分开记录，支持
 - 额度与 API 余额：面板展示 Codex、Claude Code 与 Antigravity 的滚动窗口剩余比例与重置时刻；当 Pi 启用标准 DeepSeek、OpenRouter 或 Moonshot 密钥时，同步展示可用余额。
 - 本地缓存刷新：查询结果在本地缓存 5 分钟，关闭面板后不会在后台轮询；需要最新读数时点击面板内的刷新按钮。
 
-### 暂停、恢复与后台托管
+### 后台启动、重连面板与开启弹性槽位
+
+使用 `--detach` 在后台无人值守启动长任务；当多条 `Explorer` 分支共用单台实验机或单个远端容器排队评测时，一并加上 `--elastic-slots`：
+
+```bash
+forersi --session nightly-run \
+  --workflow task-inference \
+  --task path/to/task.md \
+  --skill ./my-skills \
+  --elastic-slots \
+  --detach
+```
+
+命令会打印会话名与产物路径并立即返回 Shell。随时查看状态或重新连回实时 TUI 面板（注意没有 `forersi attach` 子命令；`forersi --session` 在会话运行中时直接接入实时面板，已暂停或结束时打开 `Work progress` 待命视图）：
+
+```bash
+forersi list
+forersi --session nightly-run
+```
+
+连接面板后，先按 `Ctrl+B` 松开再按 `q`（或点击左下角 `[后台运行]` 按钮）即可关闭当前查看窗口并保持后台继续运行。在运行中的会话内连按两次 `Ctrl+C` 会安全停止所有成员并保存断点（等同于在 Shell 执行 `forersi stop --session nightly-run`）；浏览已暂停、待命或已结束的视图时按一次 `Ctrl+C` 即可退出。
+
+未开启 `--elastic-slots` 时，排队等待 `Experimenter` 跑评测的 `Explorer` 分支会一直占住原有槽位。在启动或 `forersi resume` 时加上 `--elastic-slots`（或在聊天窗通知 Coordinator 开启），角色在前序分支被动等待下游评测或审查期间可按需扩展至最高 2 倍并发槽位，避免单条硬件实验队列卡住新方向编码。
+
+### 暂停、追加预算与断点恢复
 
 连接交互工作区时，左侧栏底部提供状态指示与快捷控制，顶部提示栏也会在触发预算上限、额度限流或登录过期时给出单步恢复按钮：
 
@@ -175,22 +294,11 @@ ForeRSI 将单场会话的账单消耗与账号剩余额度分开记录，支持
 | `[去登录 / 换号]` | 登录态失效或单账号限流时，直接打开账号面板完成登录或切换备选账号 |
 | `[○ 自动续跑]` | 开启后在服务商返回的确定性额度重置时刻到期后自动恢复，与命令行 `--auto-resume-on-quota-reset` 对应 |
 
+当会话因触达活跃时长、美元（默认 `$80`）或 Token 预算上限而暂停时，运行 `forersi --session nightly-run` 打开面板点击顶部提示栏的一键追加恢复按钮（或按 `b` 在账号与预算面板输入新上限并恢复）；也可以运行 `forersi resume --session nightly-run` 后在聊天窗让 Coordinator 上调预算（命令行的 `--budget` 参数仅用于 `forersi check` 预检）。
+
 当 Codex、Claude Code 或 Pi 的隔离账号触发额度上限或短期 OAuth 授权到期时，ForeRSI 会优先切换到同一后端仍有余量的备选账号，全部备选账号不可用后再递补同角色的后备模型。自动续跑默认关闭；开启 `--auto-resume-on-quota-reset` 或面板开关后，若宿主进程遭遇意外强杀也会从最新断点自动拉起，但不会误重启你手动暂停或用 `forersi stop` 停下的会话。
 
 在本机桌面从不支持 Kitty 内联 PNG 图表的终端启动交互会话时，若系统装有 Ghostty、Kitty 或 WezTerm（Windows 下为 WezTerm），ForeRSI 会自动切到该图形终端以支持顺滑鼠标操作与内联图表；希望留在当前终端时，启动前设置 `FORERSI_HOST_TERMINAL=current`。
-
-在无人值守环境下后台启动长任务：
-
-```bash
-forersi --session nightly-run --task path/to/task.md --detach
-```
-
-命令启动后会打印会话名和目录路径并立即返回 Shell，随时可查看状态或重新挂接界面：
-
-```bash
-forersi list
-forersi --session nightly-run
-```
 
 ### 延续历史会话与跨机迁移
 

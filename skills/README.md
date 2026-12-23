@@ -48,7 +48,7 @@ Run `scripts/trace_summary.py` against a warmed steady-state window and compare 
 
 ## Mount skills from the CLI or Python SDK
 
-Mount a single leaf skill by bare name, relative category path, or filesystem path, or pass a parent category folder to mount every leaf skill inside it:
+Mentioning a skill name inside a `--task` Markdown file alone does not discover or load that skill. Pass `--skill` on the command line (or declare `BaseWorkflow.skills` in Python) by bare name, relative category path, or filesystem path, or target a parent category folder to mount every leaf skill inside it:
 
 ```bash
 forersi --session sglang-opt --task tasks/inference/sglang-throughput.md --skill torch-profiler
@@ -56,7 +56,7 @@ forersi --session sglang-opt --task tasks/inference/sglang-throughput.md --skill
 forersi resume --session sglang-opt --skill ./custom-kernel-skill
 ```
 
-Each session snapshots mounted skills into `<session>/runtime/skills/` so detached runs, `forersi resume`, relocated session folders, and managed `rsi-default` inner runs stay self-contained. Blind `Checker` reviews and read-only `forersi check` walkthroughs never mount optional task skills.
+Each session snapshots mounted skills into `<session>/runtime/skills/` so detached runs, `forersi resume`, relocated session folders, and managed `rsi-default` inner runs stay self-contained. Inside your `--task` file, roles or `Explorer` groups with no skill filter mount all session skills, whereas listing specific skill slugs on an `Explorer` group or `Experimenter` restricts those slots to only that subset (see [Differentiate skills across roles and Explorer groups](../docs/guide.md#differentiate-skills-across-roles-and-explorer-groups)). Blind `Checker` reviews and read-only `forersi check` walkthroughs never mount optional task skills.
 
 ## Packaged inference acceleration skills
 

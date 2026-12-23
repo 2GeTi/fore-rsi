@@ -12,7 +12,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 | 文档 | 内容说明 |
 | --- | --- |
 | [快速开始](../README_zh.md#快速开始) | 安装 `forersi`、启动首个任务、切到后台运行，以及停止或删除会话 |
-| [用户指南](guide_zh.md) | 编写任务文件、登录各 CLI 后端、运行中调控团队、查看 Work progress 与 `report.md` |
+| [用户指南](guide_zh.md) | 选型工作流、编写任务书、挂载自定义或私有技能、登录各 CLI 后端、管理后台与弹性并发会话 |
 | [CLI 参考](cli_zh.md) | 命令语法、`list` 状态表、会话与工作流参数、退出码与会话目录结构 |
 | [自定义工作流](workflows_zh.md) | 内置工作流包导航，以及使用 Python 编写、运行与打包自定义工作流的完整教程 |
 | [示例任务](../tasks/README_zh.md) | 可直接运行的内置本地 CPU 房价预测、SGLang 推理优化与工作流演进示例 |

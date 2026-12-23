@@ -20,7 +20,7 @@ forersi --version
 forersi --help
 ```
 
-省略子命令时，`forersi` 会根据目标会话状态自动分流：会话尚不存在时直接创建并启动；会话正在运行时接入实时工作区；会话已保存在磁盘但当前未运行时，以只读待命视角打开 `Work progress`。如果想跳过待命画面立即从断点接着跑，显式使用 `resume` 子命令。
+省略子命令时，`forersi` 会根据目标会话状态自动分流：会话尚不存在时直接创建并启动；会话正在运行时重新接入实时 TUI 面板（没有 `forersi attach` 子命令）；会话已保存在磁盘但当前未运行时，以只读待命视角打开 `Work progress`。如果想跳过待命画面立即从断点接着跑，显式使用 `resume` 子命令。
 
 ## 会话子命令
 
@@ -94,7 +94,7 @@ forersi stop --ssh gpu-box --session sglang-opt
 | `--static-only` | `False` | 仅在 `forersi check` 中有效：执行零 Token 跨语言静态契约核验后立即退出 |
 | `--allow-risk` | `False` | 仅在 `forersi check` 中有效：当第 2 层无 `BLOCKED` 阻断但存在 `RISK` 条件性风险时，按退出码 `0` 放行而非默认退出码 `3` |
 | `--timeout SECONDS` | 无 | 仅在 `forersi check` 中有效：第 2 层只读源码挂载走查的总挂钟秒数上限，省略时沿用内置超时 |
-| `--budget USD` | 无 | 仅在 `forersi check` 搭配 `pi` 后端时有效：预估花费超出 `USD` 美元上限即停止第 2 层预检（其他后端或无单价模型会在启动前报错退出） |
+| `--budget USD` | 无 | 仅在 `forersi check` 搭配 `pi` 后端时有效：预估花费超出 `USD` 美元上限即停止第 2 层预检（任务会话的时长、美元与 Token 预算在 `--task` 任务书或面板 `b` 账号与预算中设置） |
 
 ## 工作流与 Agent 参数
 
@@ -105,7 +105,7 @@ forersi stop --ssh gpu-box --session sglang-opt
 | `--workflow TARGET` | `rsi-default` | 启动 / 恢复 / 预检 | 内置工作流名、已安装插件名、本地目录、Python 脚本路径或 `module:ClassName` |
 | `--task PATH` / `NAME` | 无 | 启动 / 预检 | Markdown 任务文件路径或内置示例任务名（`house-prices-cpu`、`house-prices-cpu_zh`） |
 | `--reference SESSION [...]` | 无 | 启动 / 预检 | 以只读方式挂载一个或多个历史会话名或目录，支持空格、逗号或重复传参（详见[用户指南](guide_zh.md#延续历史会话与跨机迁移)） |
-| `--skill TARGET [...]` | 无 | 启动 / 恢复 / 预检 | 按短名、分类相对路径或本地目录路径挂载一个或多个可选 Agent Skill（检索 `local/skills/`、`<user_config_dir>/skills/` 与 `skills/`）；支持传入父级分类目录展开全部叶子技能，自动快照至 `<session>/runtime/skills/`（`resume` 时增量追加），保留本机 CLI 默认技能，且不挂载至独立盲审 `Checker` 与 `check` 只读走查 |
+| `--skill TARGET [...]` | 无 | 启动 / 恢复 / 预检 | 按短名、分类相对路径或本地目录路径挂载一个或多个可选 Agent Skill（检索 `local/skills/`、`<user_config_dir>/skills/` 与 `skills/`；仅在 `--task` 任务书里提名字不会加载技能）；支持传入父级分类目录展开全部叶子技能，自动快照至 `<session>/runtime/skills/`（`resume` 时增量追加），保留本机 CLI 默认技能，且不挂载至独立盲审 `Checker` 与 `check` 只读走查 |
 | `--harness {pi,codex,claude,agy}` | `pi` | 启动 / 预检 | 未按角色单独指定后端时的默认 CLI 后端（同时兼容 `antigravity` 全称） |
 | `--model STR` | 后端默认 | 启动 / 恢复 / 预检 | 入口角色（或 `check` 只读认知走查）使用的模型标识 |
 | `--effort {off,minimal,low,medium,high,xhigh,max}` | 后端默认 | 启动 / 恢复 / 预检 | 入口角色（或 `check` 只读认知走查）的推理强度档位 |
@@ -160,7 +160,7 @@ forersi stop --ssh gpu-box --session sglang-opt
 ├── explorations/             # 探索节点记录、frontier_brief.md 摘要与 lineage.sqlite3 图谱库
 ├── workspaces/               # 按候选节点隔离的独立 Git 工作目录
 ├── knowledge_base/           # 跨节点与跨轮次复用的领域和工作流知识条目
-├── shared/                   # 实验运行手册、目标画像、文献台账与团队消息空间
+├── shared/                   # 实验运行手册、目标画像、文献记录与团队消息空间
 ├── watchdog/                 # 已发布的巡查报告与 published.json 索引
 ├── subworkflows/             # 内嵌挂载的 Sidecar 与子工作流目录（rsi-default 内层任务位于同级 <output-dir>/<inner-session>/）
 └── runtime/                  # 会话状态、任务修订记录、各后端对话日志与断点文件
@@ -174,6 +174,6 @@ forersi stop --ssh gpu-box --session sglang-opt
 | `<user_config_dir>/pricing.toml` | 自定义模型每百万 Token 美元单价覆盖表 |
 | `<user_config_dir>/skills/` | 供 `--skill` 检索的用户级私有 Agent Skill 目录 |
 | `<user_state_dir>/sessions.sqlite3` | 记录 `--session` 短名称与本地会话目录的绑定索引 |
-| `<user_state_dir>/account_profiles/` | 目录隔离多账号配置、当前激活标记与额度状态台账 |
+| `<user_state_dir>/account_profiles/` | 目录隔离多账号配置、当前激活标记与额度状态记录 |
 | `<user_state_dir>/subscription_quota/` | 本地缓存 5 分钟的各后端额度查询快照 |
 | `<user_state_dir>/remote_sessions/` | `--ssh` 前景连接同步到本地的增量会话镜像 |

@@ -20,7 +20,7 @@ forersi --version
 forersi --help
 ```
 
-When you omit the subcommand, `forersi` branches on the target session state: it creates and starts the session if absent, attaches live if already running, or opens `Work progress` in read-only standby viewer mode if a saved session is not currently running. Pass `resume` when you want a saved session to continue from its checkpoint immediately instead of opening in standby.
+When you omit the subcommand, `forersi` branches on the target session state: it creates and starts the session if absent, reconnects to the live TUI if already running (there is no `forersi attach` subcommand), or opens `Work progress` in read-only standby viewer mode if a saved session is not currently running. Pass `resume` when you want a saved session to continue from its checkpoint immediately instead of opening in standby.
 
 ## Session commands
 
@@ -94,7 +94,7 @@ Inside an attached workspace, click the detach button in the sidebar footer or p
 | `--static-only` | `False` | Valid with `forersi check` only: run zero-token static contract and compiler checks and exit immediately |
 | `--allow-risk` | `False` | Valid with `forersi check` only: exit `0` instead of `3` when Layer 2 reports `RISK` findings with zero `BLOCKED` pillars |
 | `--timeout SECONDS` | None | Valid with `forersi check` only: wall-clock timeout in seconds for the Layer 2 read-only source walkthrough (uses the built-in limit when omitted) |
-| `--budget USD` | None | Valid with `forersi check` on `pi` only: stop Layer 2 once estimated spend exceeds `USD` (rejected up front on other backends or unpriced models) |
+| `--budget USD` | None | Valid with `forersi check` on `pi` only: stop Layer 2 once estimated spend exceeds `USD` (task session runtime, USD, and token budgets live in `--task` or the `b` Accounts & Budgets panel) |
 
 ## Workflow and agent options
 
@@ -105,7 +105,7 @@ The Scope column below shows whether each option applies on initial launch, `res
 | `--workflow TARGET` | `rsi-default` | Run / Resume / Check | Built-in workflow name, installed plugin, local directory, Python script path, or `module:ClassName` |
 | `--task PATH` / `NAME` | None | Run / Check | Markdown task file path or built-in starter name (`house-prices-cpu`, `house-prices-cpu_zh`) |
 | `--reference SESSION [...]` | None | Run / Check | Mount one or more prior session names or directories read-only; accepts space-separated, comma-separated, or repeated flags (see [User Guide](guide.md#continue-or-migrate-sessions)) |
-| `--skill TARGET [...]` | None | Run / Resume / Check | Mount one or more optional Agent Skills by bare name, category subpath, or local directory path (`local/skills/`, `<user_config_dir>/skills/`, or `skills/`); expands parent category folders, snapshots into `<session>/runtime/skills/` (additive on `resume`), preserves user default CLI skills, and excludes blind `Checker` reviews and read-only `check` walkthroughs |
+| `--skill TARGET [...]` | None | Run / Resume / Check | Mount one or more optional Agent Skills by bare name, category subpath, or local directory path (`local/skills/`, `<user_config_dir>/skills/`, or `skills/`; mentioning a skill in `--task` alone does not load it); expands parent category folders, snapshots into `<session>/runtime/skills/` (additive on `resume`), preserves user default CLI skills, and excludes blind `Checker` reviews and read-only `check` walkthroughs |
 | `--harness {pi,codex,claude,agy}` | `pi` | Run / Check | Default CLI backend for roles without a per-role assignment (`antigravity` accepted as alias) |
 | `--model STR` | Backend default | Run / Resume / Check | Model identifier for the entry role (or read-only walkthrough reviewer on `check`) |
 | `--effort {off,minimal,low,medium,high,xhigh,max}` | Backend default | Run / Resume / Check | Reasoning effort level for the entry role (or read-only walkthrough reviewer on `check`) |

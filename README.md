@@ -17,7 +17,7 @@ ForeRSI is a command-line tool and built-in terminal workspace that coordinates 
 
 ## Quick start
 
-Follow the three steps below to install ForeRSI, launch your first session, and manage running workspaces.
+Follow the steps below to install ForeRSI, try the starter task, launch your own task and skills, and control running workspaces.
 
 ### Install
 
@@ -113,25 +113,42 @@ Run the bundled CPU-only [House Prices Regression](tasks/kaggle/house-prices-cpu
 forersi --session house-prices --task house-prices-cpu
 ```
 
-ForeRSI defaults to `rsi-default` on the `pi` backend, pairing an inner task team with an outer supervisor that updates workflow prompts and logic when recurring bottlenecks appear. Pass `--workflow task-default` (or `--workflow task-inference` for LLM serving) when you want a direct single-layer task run with no outer workflow supervisor. Before opening the workspace, ForeRSI installs the chosen CLI if missing, walks you through sign-in in the terminal when needed, and opens the agent panes alongside the live `Work progress` view.
-
-Pass `--harness` and `--model` to run on Claude Code, Codex, or Antigravity instead:
+ForeRSI installs the selected agent CLI if missing, walks you through sign-in in the terminal when needed, and opens the agent panes alongside the live `Work progress` view. Pass `--harness` and `--model` to run on Claude Code, Codex, or Antigravity instead of the default `pi` backend:
 
 ```bash
 forersi --session house-prices --task house-prices-cpu --harness codex --model gpt-5.4
 ```
 
-To work directly on your own repository without writing a task file first, change into that folder and omit `--task`:
+To work directly on your own repository without writing a task file first, change into that folder and omit `--task` to enter your goal and evaluation command in the Coordinator chat pane:
 
 ```bash
 forersi --session my-task --harness claude
 ```
 
-Omitting the task file opens the Coordinator chat pane where you enter your goal, constraints, and evaluation command directly. Pass `--skill` to mount optional Agent Skills from `local/skills/`, `~/.config/forersi/skills/`, `skills/`, or any local folder while keeping your CLI's own default skills intact. For GPU workloads, try the [SGLang throughput task](tasks/inference/sglang-throughput.md) or browse [Example Tasks](tasks/README.md). See the [User Guide](docs/guide.md) for custom task files, mixing models per role, and steering a running team.
+### Run your own task and skills
+
+To run an unattended engineering or cluster optimization job with your own task specification and private diagnostic skills:
+
+```bash
+forersi --session my-serving \
+  --workflow task-inference \
+  --task my-task.md \
+  --skill ./my-skills \
+  --harness codex \
+  --elastic-slots \
+  --detach
+```
+
+Four choices shape how your run executes:
+
+- Choose a workflow: Pass `--workflow task-default` for direct single-layer coding, competition, or ML tasks, or `--workflow task-inference` for single-layer LLM serving optimization (with built-in inference skills auto-mounted). Omit `--workflow` to run two-layer `rsi-default`, where an outer supervisor evolves workflow prompts and hooks live when recurring process bottlenecks appear.
+- Write `my-task.md`: State the target metric and fairness rules, the evaluation command writing outputs to `$ARTIFACTS_DIR`, local GPU limits or remote SSH plus `rsync` container access, and role concurrency with runtime or USD budgets (see [Write a task](docs/guide.md#write-a-task) and [Example Tasks](tasks/README.md)).
+- Mount skills via `--skill`: Mentioning a skill name inside `my-task.md` alone does not load it. Pass `--skill` with a folder path or a skill name stored under Git-ignored `local/skills/` or your user skill directory so ForeRSI snapshots `SKILL.md` into `runtime/skills/`. Once mounted, you can assign different skill subsets per role or `Explorer` group in your task file (see [Mount custom and private skills](docs/guide.md#mount-custom-and-private-skills)).
+- Enable `--elastic-slots` on shared queues: When multiple `Explorer` directions share one bottleneck `Experimenter` rig or remote container, `--elastic-slots` opens up to 2x role slots so new branches keep coding while earlier branches wait for benchmarks.
 
 ### Inspect progress and control sessions
 
-Inside a running workspace, click the detach button in the bottom-left footer or press `Ctrl+B` then `q` to return to your shell while agents continue in the background. To stop all active agents and save checkpoints, press `Ctrl+C` twice inside a running session; when viewing a paused or finished session, press `Ctrl+C` once to exit.
+Inside a running workspace, click the detach button in the bottom-left footer or press `Ctrl+B` then `q` to return to your shell while agents keep running in the background. Press `Ctrl+C` twice inside a running session to stop all active agents and save checkpoints; press `Ctrl+C` once to exit a paused or finished view.
 
 Check active and saved sessions from your shell:
 
@@ -146,25 +163,27 @@ SESSION       WORKFLOW     WORKFLOW_STATE  TERMINAL_SERVER
 house-prices  rsi-default  running         running
 ```
 
-Reopen an active or paused session anytime:
+Reconnect to a detached, running, or saved session anytime (there is no `forersi attach` subcommand; `forersi --session` attaches live when running, or opens `Work progress` when paused or finished):
 
 ```bash
 forersi --session house-prices
 ```
 
-Reopening an existing session focuses `Work progress` in the terminal while updating `outputs/house-prices/report.md` on disk.
+Reopening a session focuses `Work progress` in the terminal while updating `outputs/house-prices/report.md` on disk.
 
-From your shell, stop a running session while keeping its checkpoints and logs:
+Stop a running session from your shell while keeping its checkpoints and logs:
 
 ```bash
 forersi stop --session house-prices
 ```
 
-Resume a stopped or paused session from saved checkpoints:
+Resume a stopped or paused session from saved checkpoints (add `--detach` to resume in the background):
 
 ```bash
 forersi resume --session house-prices
 ```
+
+When a runtime, USD (default `$80`), or token budget cap pauses a session, reopen `forersi --session house-prices` and click `[+2h & Resume]` or `[+$80 & Resume]` in the top alert bar (or press `b` to edit budgets), or raise the cap in chat after `forersi resume`. To start a fresh round that inherits a prior session's verified frontier and knowledge read-only, pass `--reference house-prices`.
 
 Delete a session's outputs and agent logs while preserving your cross-session cache:
 
@@ -172,13 +191,11 @@ Delete a session's outputs and agent logs while preserving your cross-session ca
 forersi delete --session house-prices
 ```
 
-Before launching a long run, use `forersi check` to inspect the workflow state graph, tool schemas, and full rendered prompts. By default it verifies `rsi-default` alongside its coupled inner task workflow and sidecars in an interactive inspector with a background read-only source-mounted walkthrough. You can also run a sub-second 0-token static check, print plain-text output with optional time and USD caps, or target a single task workflow directly:
+Before launching a long run, run `forersi check` to verify workflow state graphs, tool schemas, and rendered prompts with a sub-second 0-token static check or an interactive read-only walkthrough (see [CLI Reference](docs/cli.md) for headless `--timeout` and `--budget` flags):
 
 ```bash
-forersi check --task house-prices-cpu
-forersi check --static-only
-forersi check --task house-prices-cpu --detach --timeout 600 --budget 0.50
-forersi check --workflow task-default --static-only
+forersi check --task house-prices-cpu --static-only
+forersi check --workflow task-default --task house-prices-cpu
 ```
 
 ## How ForeRSI works
@@ -234,7 +251,7 @@ Browse the [Documentation Index](docs/README.md) or jump straight to a guide:
 
 | Guide | Contents |
 | --- | --- |
-| [User Guide](docs/guide.md) | Choosing workflows, authoring task files, signing in to all four CLI backends, steering live runs, and reading reports |
+| [User Guide](docs/guide.md) | Choosing workflows, writing task files, mounting custom skills, configuring backends, and managing detached or elastic sessions |
 | [CLI Reference](docs/cli.md) | Command syntax, `list` states, startup and logging options, exit codes, and session directory layout |
 | [Custom Workflows](docs/workflows.md) | Built-in workflow package map and tutorial for writing, checking, running, and packaging custom Python workflows |
 | [Example Tasks](tasks/README.md) | Runnable tasks for CPU House Prices, GPU SGLang inference, and RSI workflow evolution |
