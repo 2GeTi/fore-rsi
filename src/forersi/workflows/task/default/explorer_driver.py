@@ -117,6 +117,7 @@ class ExplorerPoolDriver:
         self.baseline_claim_owner_slot: int | None = None
         self.last_all_parked_restudy_pool_count: int = -1
         self.has_published_blocker: bool = False
+        self._slot_tasks: dict[int, asyncio.Task[None]] = {}
 
     async def run_slot_loop(self, slot: ExplorerSlot, workspace_id: str) -> None:
         """Drive `slot` across `EXPLORER_STATE_GRAPH` with elastic zero-token sleep and clean kick resets.
@@ -1026,9 +1027,22 @@ class ExplorerPoolDriver:
                 claimed_items.add(eid)
 
     def ensure_slot_capacity(self, max_slots: int) -> None:
-        """Grow `self.slots` up to `max_slots` without dropping existing active slots."""
+        """Grow `self.slots` up to `max_slots` and spawn any missing active `run_slot_loop` coroutines."""
         while len(self.slots) < max(1, max_slots):
             self.slots.append(ExplorerSlot(slot_index=len(self.slots)))
+        workspace_id = self.workflow.active_pool_workspace_id
+        if workspace_id is None or self.workflow.should_stop_execution():
+            return
+        for slot in self.slots:
+            existing = self._slot_tasks.get(slot.slot_index)
+            if existing is None or existing.done():
+                self._slot_tasks[slot.slot_index] = self.workflow.spawn_pool_worker_task(
+                    self.run_slot_loop(slot, workspace_id)
+                )
+
+    def clear_slot_tasks(self) -> None:
+        """Clear tracked `run_slot_loop` handles when `run_workflow` tears down."""
+        self._slot_tasks.clear()
 
     def wake_all(self) -> None:
         """Wake parked or scaled-down `ExplorerSlot` coroutines and clear any all-parked blocker."""

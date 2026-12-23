@@ -499,6 +499,7 @@ class CheckerAgent(BaseAgent):
                 else None
             )
             sync_target = effective_sync_target_dir(self.workflow, decision)
+            self.workflow.pending_review_sync_target_dir = sync_target
             stop_conditions = tuple(revision.task_submission.constraints.stop_conditions)
             is_finish = decision.action == "finish"
             neutral_pool_batches = await asyncio.to_thread(
@@ -556,6 +557,7 @@ class CheckerAgent(BaseAgent):
             )
         finally:
             self.active_candidate_id = None
+            self.workflow.pending_review_sync_target_dir = None
 
 
 # ------------------------------------------------------------------
@@ -701,6 +703,7 @@ def commit_curation_turn(
                 f"Batch #{cid} makes zero entry additions, updates, or removals relative to its parent; "
                 "edit `knowledge_base/` before promoting or use `action='retire_batch'`."
             )
+        validate_clean_knowledge_markdown(kb_dir)
         curator.active_candidate_id = cid
         curator.last_validated_diff = diff
         return decision.model_copy(update={"candidate_id": cid})
@@ -733,6 +736,16 @@ def commit_curation_turn(
             f"Multiple unmerged `mature` knowledge leaves exist ({leaf_labels}); "
             "branch and promote one unified synthesis batch merging them before `action='finish'`."
         )
+    final_kb = workflow.item_knowledge_dir(mature_leaves[0])
+    if final_kb is None or not final_kb.is_dir():
+        raise ToolError(
+            f"Final mature batch #{mature_leaves[0].exploration_id} has no `knowledge_base/` directory on disk."
+        )
+    try:
+        validate_knowledge_tree(final_kb, source="builtin")
+    except ValueError as error:
+        raise ToolError(f"Knowledge tree validation failed in `{final_kb}`: {error}") from error
+    validate_clean_knowledge_markdown(final_kb)
     revision = workflow.task.current_task
     if decision.confirmed_stop_condition and revision is not None:
         allowed = tuple(revision.task_submission.constraints.stop_conditions)

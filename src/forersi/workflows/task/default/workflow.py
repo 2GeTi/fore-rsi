@@ -271,6 +271,9 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         )
         self.experiments = ExperimentLeaseTable(self)
         self.explorers = ExplorerPoolDriver(self)
+        self._active_pool_workspace_id: str | None = None
+        self._pool_tasks: set[asyncio.Task[Any]] = set()
+        self._pool_tasks_changed = asyncio.Event()
 
     # ------------------------------------------------------------------
     # Primary lifecycle entry points and offline session recovery
@@ -416,21 +419,13 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         self.save_checkpoint()
         self.request_report_refresh()
 
-        max_explorers = max(self.authorized_explorer_slots(), len(self.explorers.slots), 1)
-        self.explorers.ensure_slot_capacity(max_explorers)
-        max_experimenters = self.authorized_experimenter_slots()
-
-        pool_tasks: list[asyncio.Task[Any]] = [
-            asyncio.create_task(self.explorers.run_slot_loop(slot, workspace_id))
-            for slot in self.explorers.slots
-        ]
-        for exp_idx in range(max_experimenters):
-            pool_tasks.append(
-                asyncio.create_task(self.experiments.run_experimenter_worker(exp_idx, workspace_id))
-            )
-        pool_tasks.append(asyncio.create_task(run_attached_watchdog_sidecar(self)))
+        self._active_pool_workspace_id = workspace_id
+        self._pool_tasks.clear()
+        self._pool_tasks_changed.clear()
+        self.ensure_worker_pool_capacity()
+        self.spawn_pool_worker_task(run_attached_watchdog_sidecar(self))
         for extra_coro in self.extra_subflow_workers(workspace_id, revision):
-            pool_tasks.append(asyncio.create_task(extra_coro))
+            self.spawn_pool_worker_task(extra_coro)
 
         stop_waiter = asyncio.create_task(
             self.wait_for_first_signal(
@@ -439,23 +434,40 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             )
         )
         try:
-            done, _ = await asyncio.wait(
-                {*pool_tasks, stop_waiter},
-                return_when=asyncio.FIRST_COMPLETED,
-            )
-            for finished in done:
-                if (
-                    finished is not stop_waiter
-                    and not finished.cancelled()
-                    and (worker_err := finished.exception()) is not None
-                ):
-                    raise worker_err
+            while not stop_waiter.done() and self._pool_tasks:
+                self._pool_tasks_changed.clear()
+                change_waiter = asyncio.create_task(self._pool_tasks_changed.wait())
+                try:
+                    done, _ = await asyncio.wait(
+                        {*self._pool_tasks, stop_waiter, change_waiter},
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                finally:
+                    if not change_waiter.done():
+                        change_waiter.cancel()
+                        await asyncio.gather(change_waiter, return_exceptions=True)
+                for finished in done:
+                    if finished in (stop_waiter, change_waiter):
+                        continue
+                    self._pool_tasks.discard(finished)
+                    if (
+                        not finished.cancelled()
+                        and (worker_err := finished.exception()) is not None
+                    ):
+                        raise worker_err
+                if self.should_stop_execution():
+                    break
         finally:
+            self._active_pool_workspace_id = None
             stop_waiter.cancel()
-            for task_handle in pool_tasks:
+            active_handles = tuple(self._pool_tasks)
+            self._pool_tasks.clear()
+            self.explorers.clear_slot_tasks()
+            self.experiments.clear_worker_tasks()
+            for task_handle in active_handles:
                 if not task_handle.done():
                     task_handle.cancel()
-            await asyncio.gather(stop_waiter, *pool_tasks, return_exceptions=True)
+            await asyncio.gather(stop_waiter, *active_handles, return_exceptions=True)
             task_stop = self.task.recorded_stop
             is_terminal_stop = task_stop is not None and not task_stop.is_budget_limit
             if self.experiments.active_leases:
@@ -586,6 +598,24 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
     def active_workflow_state_path(self) -> Path:
         """Return `<session>/runtime/active_workflow.json`."""
         return WorkflowRunner.runtime_directory(self.session_directory) / ACTIVE_WORKFLOW_STATE_NAME
+
+    @property
+    def active_pool_workspace_id(self) -> str | None:
+        """Return `workspace_id` while the active worker pool is running inside `run_workflow`."""
+        return self._active_pool_workspace_id
+
+    def spawn_pool_worker_task(self, coro: Coroutine[Any, Any, Any]) -> asyncio.Task[Any]:
+        """Register and wake supervision on a worker coroutine inside `run_workflow`'s live task pool."""
+        task_handle = asyncio.create_task(coro)
+        self._pool_tasks.add(task_handle)
+        self._pool_tasks_changed.set()
+        return task_handle
+
+    def ensure_worker_pool_capacity(self) -> None:
+        """Align `ExplorerSlot` and `Experimenter` worker coroutines with current authorized capacities."""
+        max_explorers = max(self.authorized_explorer_slots(), len(self.explorers.slots), 1)
+        self.explorers.ensure_slot_capacity(max_explorers)
+        self.experiments.ensure_worker_capacity(self.authorized_experimenter_slots())
 
     def should_stop_execution(self) -> bool:
         """Return `True` when shutdown, operator pause, or a terminal `TaskStop` has latched."""
@@ -946,11 +976,15 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         cid = self.checkpoint.pending_closeout_candidate_id
         cond = (self.checkpoint.pending_stop_condition or "").strip()
         ev = (self.checkpoint.pending_stop_evidence or "").strip()
-        prefix = (
-            f"Candidate `#{cid}` stop condition `{cond}`: "
-            if cond
-            else f"Candidate `#{cid}` open-ended `finish` closeout: "
-        )
+        is_finish = self.checkpoint.pending_closeout_is_finish
+        if cond and is_finish:
+            prefix = f"Candidate `#{cid}` whole-task `finish` + stop condition `{cond}`: "
+        elif cond:
+            prefix = f"Candidate `#{cid}` stop condition `{cond}`: "
+        elif is_finish:
+            prefix = f"Candidate `#{cid}` open-ended `finish` closeout: "
+        else:
+            prefix = f"Candidate `#{cid}` closeout verification: "
         return prefix + (ev or "Verify deliverables on disk against `shared/operator_intent.md`.")
 
     def enqueue_coordinator_followup_directions(
@@ -982,6 +1016,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         cid = self.checkpoint.pending_closeout_candidate_id
         hook_due = bool(self.checkpoint.pending_closeout_hook_due)
         stop_cond = self.checkpoint.pending_stop_condition
+        is_finish = bool(self.checkpoint.pending_closeout_is_finish)
         prior_evidence = (self.checkpoint.pending_stop_evidence or "").strip()
 
         if approved:
@@ -1008,10 +1043,15 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                     if prior_evidence
                     else summary
                 )
+                default_reason = (
+                    "Coordinator verified final `finish` deliverable"
+                    if is_finish
+                    else "Coordinator verified final closeout"
+                )
                 self.task.record_stop(
                     TaskStop(
                         cause="condition",
-                        reason=stop_cond if stop_cond else "Coordinator verified final closeout",
+                        reason=stop_cond if stop_cond else default_reason,
                         revision_number=rev.revision_number if rev is not None else 1,
                         evidence=merged_evidence,
                     )
@@ -1213,10 +1253,9 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         previous: TaskRevision,
         current: TaskRevision,
     ) -> None:
-        """Sync units, grow slots if authorized quota expanded, and steer healthy in-flight workers."""
-        self.experiments.sync_units_from_revision()
-        new_max = self.authorized_explorer_slots()
-        self.explorers.ensure_slot_capacity(new_max)
+        """Sync units, grow Explorer/Experimenter worker pools if authorized quota expanded, and steer healthy workers."""
+        self.experiments.sync_units_from_revision(previous=previous, current=current)
+        self.ensure_worker_pool_capacity()
         await self.checker_sidecar.sync_with_parent(current)
         if not self.same_task_requirements(previous, current):
             intent_path = operator_intent_file_path(self.session_directory)
@@ -1228,6 +1267,20 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             return
         self.explorers.wake_all()
         self.experiments.notify_queue()
+        self.save_checkpoint()
+
+    async def on_external_task_revision(self, revision: TaskRevision) -> None:
+        """Apply externally persisted `TaskRevision` updates, preserving dynamic units unless explicitly modified."""
+        prior_revision = (
+            self.task.task_revisions[-2] if len(self.task.task_revisions) >= 2 else None
+        )
+        await super().on_external_task_revision(revision)
+        self.experiments.sync_units_from_revision(previous=prior_revision, current=revision)
+        self.ensure_worker_pool_capacity()
+        await self.checker_sidecar.sync_with_parent(revision)
+        self.explorers.wake_all()
+        self.experiments.notify_queue()
+        self.save_checkpoint()
 
     def mark_watchdog_sidecar_running(self, *, running: bool) -> None:
         """Record whether the attached `sidecar-watchdog` subworkflow is active."""
@@ -1740,7 +1793,31 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                         *existing[1:],
                     ]
                 else:
-                    roles_map[role_name] = [AgentAllocation.model_validate({"quota": norm_quota})]
+                    donor = next(
+                        (
+                            alloc
+                            for allocs in roles_map.values()
+                            for alloc in allocs
+                            if alloc.quota != 0
+                        ),
+                        None,
+                    )
+                    if donor is not None:
+                        roles_map[role_name] = [
+                            donor.model_copy(
+                                update={"quota": norm_quota, "specialty": "", "skills": ()}
+                            )
+                        ]
+                    else:
+                        roles_map[role_name] = [
+                            AgentAllocation.model_validate(
+                                {
+                                    "model": self.config.entry_model or "gpt-5.4",
+                                    "effort": self.config.entry_effort or "high",
+                                    "quota": norm_quota,
+                                }
+                            )
+                        ]
                 updated_quotas[role_name] = norm_quota
             if updated_quotas:
                 team = rev.task_submission.agent_team
@@ -1754,8 +1831,11 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                     elastic_slots=team.elastic_slots,
                 ):
                     pass
+                self.ensure_worker_pool_capacity()
                 self.experiments.notify_queue()
         self.explorers.wake_all()
+        if invalidated or demoted or updated_quotas:
+            self.save_checkpoint()
         return {
             "invalidated": invalidated,
             "demoted": demoted,
@@ -1877,6 +1957,8 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                 self.node_overlays[eid] = None
                 continue
             src_path = Path(rebase_session_internal_path(src, self.session_directory)).expanduser()
+            if src_path.is_file() and src_path.name == "workflow.py":
+                src_path = src_path.parent
             if not src_path.is_dir():
                 archived = resolve_archived_workflow_source(self.session_directory, src)
                 if archived is None:
@@ -2072,6 +2154,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             ):
                 pass
             await self.checker_sidecar.sync_with_parent(current_rev)
+            self.ensure_worker_pool_capacity()
             self.explorers.wake_all()
             self.experiments.notify_queue()
         finally:

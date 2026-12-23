@@ -80,10 +80,13 @@ __all__ = [
     "capture_session_snapshot",
     "collect_target_accessible_directories",
     "count_settled_candidates_behind_external_reference",
+    "count_settled_nodes_for_workflow_source",
     "count_trailing_non_mature_candidates",
     "derive_session_checkin_horizon_seconds",
     "evaluate_wakeup_reasons",
     "filter_non_report_primary_paths",
+    "matches_workflow_source",
+    "normalize_workflow_source_targets",
     "read_active_explorer_slot_count",
     "resolve_monitored_session_target",
     "summarize_session_agent_conversations",
@@ -250,11 +253,15 @@ class SessionMonitor:
         wake_on_watchdog_reports: bool = True,
         wake_on_inflight_pulses: bool = True,
         include_stage_delta: bool = True,
+        overlay_workflow_dir: str | None = None,
+        overlay_settled_baseline: int | None = None,
         interrupt_event: asyncio.Event | None = None,
         on_poll: Callable[[], None] | None = None,
     ) -> tuple[SessionSnapshot | None, list[str]]:
         """Block with zero LLM spend until an urgent fault, causal milestone, pulse signal, or check window."""
         event_target = max(1, int(wake_after_events))
+        primary_ref = session_ref.strip() if session_ref and session_ref.strip() else None
+        cleaned_overlay = (overlay_workflow_dir or "").strip()
         targets: list[str] = []
         for candidate in (session_ref, *extra_session_refs):
             if candidate and candidate.strip() and candidate.strip() not in targets:
@@ -262,12 +269,22 @@ class SessionMonitor:
 
         baselines: dict[str, SessionSnapshot] = {}
         primary_snap: SessionSnapshot | None = None
+        overlay_base_count = max(0, int(overlay_settled_baseline or 0))
+        last_overlay_checked_settled = -1
         for ref in targets:
             snap = await self.snapshot_async(ref)
             if snap is not None:
                 if primary_snap is None:
                     primary_snap = snap
                 baselines[ref] = snap
+                if cleaned_overlay and ref == primary_ref:
+                    last_overlay_checked_settled = snap.settled_items
+                    if overlay_settled_baseline is None and snap.exists:
+                        overlay_base_count = await asyncio.to_thread(
+                            count_settled_nodes_for_workflow_source,
+                            Path(snap.session_directory),
+                            cleaned_overlay,
+                        )
                 if snap.baseline_settled:
                     self.seen_baseline_settled_sessions.add(snap.session_directory)
                 if snap.target_profile_ready:
@@ -327,6 +344,23 @@ class SessionMonitor:
                     wake_on_watchdog_reports=wake_on_watchdog_reports,
                     include_stage_delta=include_stage_delta,
                 )
+                if (
+                    cleaned_overlay
+                    and allow_routine
+                    and ref == primary_ref
+                    and current.exists
+                    and current.settled_items != last_overlay_checked_settled
+                ):
+                    last_overlay_checked_settled = current.settled_items
+                    overlay_settled = await asyncio.to_thread(
+                        count_settled_nodes_for_workflow_source,
+                        Path(current.session_directory),
+                        cleaned_overlay,
+                    )
+                    if overlay_settled > overlay_base_count:
+                        reasons.append(
+                            f"overlay_progress_advanced(settled=+{overlay_settled - overlay_base_count})"
+                        )
                 if (
                     wake_on_inflight_pulses
                     and allow_routine
@@ -920,6 +954,59 @@ def read_active_explorer_slot_count(session_dir: Path) -> int:
             if total > 0:
                 return total
     return 1
+
+
+def normalize_workflow_source_targets(workflow_dir: str) -> frozenset[str]:
+    """Return canonical directory and `workflow.py` path representations for `workflow_dir`."""
+    cleaned = workflow_dir.strip()
+    if not cleaned:
+        return frozenset()
+    targets = {cleaned}
+    with suppress(OSError):
+        resolved = Path(cleaned).expanduser().resolve()
+        if resolved.name == "workflow.py":
+            resolved = resolved.parent
+        targets.add(str(resolved))
+        targets.add(str(resolved / "workflow.py"))
+    return frozenset(targets)
+
+
+def matches_workflow_source(raw_source: str | None, targets: frozenset[str]) -> bool:
+    """Return `True` when `raw_source` matches any normalized workflow directory or `workflow.py` target."""
+    cleaned = (raw_source or "").strip()
+    if not cleaned or not targets:
+        return False
+    if cleaned in targets:
+        return True
+    with suppress(OSError):
+        resolved = Path(cleaned).expanduser().resolve()
+        package_dir = resolved.parent if resolved.name == "workflow.py" else resolved
+        return str(resolved) in targets or str(package_dir) in targets
+    return False
+
+
+def count_settled_nodes_for_workflow_source(
+    session_dir: Path | None,
+    workflow_dir: str,
+) -> int:
+    """Count non-baseline settled (`mature`, `retired`, `rejected`) items matching `workflow_dir`."""
+    if (
+        session_dir is None
+        or not (session_dir / EXPLORATIONS_DIR_NAME / EXPLORATION_DB_FILENAME).is_file()
+    ):
+        return 0
+    targets = normalize_workflow_source_targets(workflow_dir)
+    if not targets:
+        return 0
+    with suppress(OSError, sqlite3.Error, ValueError):
+        return sum(
+            1
+            for item in ExplorationPool(session_dir, read_only=True).list()
+            if item.exploration_id != BASELINE_ID
+            and item.status in ("mature", "retired", "rejected")
+            and matches_workflow_source(item.workflow_source, targets)
+        )
+    return 0
 
 
 def count_trailing_non_mature_candidates(items: Sequence[ExplorationItem]) -> int:

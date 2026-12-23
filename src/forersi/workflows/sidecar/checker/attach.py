@@ -76,6 +76,7 @@ class AttachedCheckerSidecar:
         self.lease_lock = asyncio.Lock()
         self.pool_condition = asyncio.Condition(self.lease_lock)
         self.busy_checkers: set[CheckerAgent] = set()
+        self.spawning_checkers = 0
         self.synced_revision_number = -1
         self.synced_prompts_dirs: tuple[Path, ...] = ()
         self.verification_seq = 0
@@ -318,25 +319,47 @@ class AttachedCheckerSidecar:
                     return chosen
 
                 max_cap = sub_wf.agent_scheduler.max_concurrent_role(CheckerAgent)
-                current_count = len(group.members_of_role(CheckerAgent))
+                live_members = [
+                    m
+                    for m in group.members_of_role(CheckerAgent)
+                    if m.state not in (AgentState.RETIRED, AgentState.FAILED)
+                ]
+                current_count = len(live_members) + self.spawning_checkers
                 can_spawn = max_cap == "unlimited" or current_count < max(1, int(max_cap))
                 if not can_spawn:
                     await self.pool_condition.wait()
                     continue
+                self.spawning_checkers += 1
 
-            created = await sub_wf.agent_scheduler.create_agent(
-                agent_class=CheckerAgent,
-                workgroup=group,
-                workflow=sub_wf,
-                workspace_id=sub_wf.active_workspace_id or "",
-                is_entry_agent=False,
-                preferred_exclude_family=author_family,
-            )
-            async with self.pool_condition:
-                self.busy_checkers.add(created)
-                sub_wf.checkpoint.checker_name = created.agent_name
-                sub_wf.save_checkpoint()
-                return created
+            created: CheckerAgent | None = None
+            try:
+                created = await sub_wf.agent_scheduler.create_agent(
+                    agent_class=CheckerAgent,
+                    workgroup=group,
+                    workflow=sub_wf,
+                    workspace_id=sub_wf.active_workspace_id or "",
+                    is_entry_agent=False,
+                    preferred_exclude_family=author_family,
+                )
+            finally:
+                async with self.pool_condition:
+                    self.spawning_checkers = max(0, self.spawning_checkers - 1)
+                    if created is not None:
+                        self.busy_checkers.add(created)
+                        active_names = {
+                            m.agent_name
+                            for m in group.members_of_role(CheckerAgent)
+                            if m.state not in (AgentState.RETIRED, AgentState.FAILED)
+                        }
+                        if (
+                            sub_wf.checkpoint.checker_name is None
+                            or sub_wf.checkpoint.checker_name not in active_names
+                        ):
+                            sub_wf.checkpoint.checker_name = created.agent_name
+                            sub_wf.save_checkpoint()
+                    self.pool_condition.notify_all()
+            assert created is not None
+            return created
 
     async def release_checker(self, checker: CheckerAgent) -> None:
         """Release a leased `CheckerAgent` and wake queued verification callers."""

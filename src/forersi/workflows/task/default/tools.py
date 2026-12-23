@@ -1331,15 +1331,29 @@ class ExperimenterAgent(BaseAgent):
     ) -> dict[str, object]:
         """Complete `STUDY_ENVIRONMENT` after writing `shared/experiment_runbook.md`."""
         self.require_tool_submission("complete_environment_study")
-        if resource_units:
-            self.workflow.experiments.update_resource_units(resource_units)
         if not self.workflow.runbook_path.is_file():
             raise ToolError(
                 f"Write `{self.workflow.runbook_path}` on disk before calling `complete_environment_study`."
             )
+        if resource_units is not None:
+            clean = {
+                k.strip(): v.strip()
+                for k, v in resource_units.items()
+                if k.strip() and v.strip()
+            }
+            if not clean:
+                raise ToolError(
+                    "`resource_units` must contain at least one non-empty unit ID and description when supplied."
+                )
+            self.workflow.experiments.update_resource_units(clean)
         self.workflow.experiments.runbook_ready = True
         self.workflow.explorers.wake_all()
-        return {"runbook_ready": True, "summary": summary.strip()}
+        self.workflow.save_checkpoint()
+        return {
+            "runbook_ready": True,
+            "units": list(self.workflow.experiments.resource_units),
+            "summary": summary.strip(),
+        }
 
     async def set_experiment_capacity(
         self,
@@ -1350,10 +1364,10 @@ class ExperimenterAgent(BaseAgent):
         clean = {k.strip(): v.strip() for k, v in resource_units.items() if k.strip() and v.strip()}
         if not clean:
             raise ToolError("`resource_units` must contain at least one unit ID and description.")
-        self.workflow.experiments.update_resource_units(clean)
         if self.workflow.runbook_path.is_file():
             self.workflow.experiments.runbook_ready = True
-        return {"units": list(clean), "reason": reason.strip()}
+        self.workflow.experiments.update_resource_units(clean)
+        return {"units": list(self.workflow.experiments.resource_units), "reason": reason.strip()}
 
     async def claim_experiment(
         self,

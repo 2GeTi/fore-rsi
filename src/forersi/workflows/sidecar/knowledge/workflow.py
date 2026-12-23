@@ -70,6 +70,7 @@ class SidecarKnowledgeWorkflow(
         cache_directory: Path | None = None,
     ) -> None:
         super().__init__(config, session_directory, cache_directory=cache_directory)
+        self.pending_review_sync_target_dir: str | None = None
         self.bind_reference_sessions(())
 
     async def run_lead_subflow(self, workspace_id: str) -> None:
@@ -89,10 +90,15 @@ class SidecarKnowledgeWorkflow(
         }
 
     def workflow_accessible_directories(self) -> tuple[Path, ...]:
-        """Include `checkpoint.sync_target_dir` when curating into an external formal knowledge tree."""
+        """Include committed and pending-review `sync_target_dir` roots for `Curator` and `Checker`."""
         base_dirs = list(super().workflow_accessible_directories())
-        raw_sync = (self.checkpoint.sync_target_dir or "").strip()
-        if raw_sync:
+        for raw_candidate in (
+            self.checkpoint.sync_target_dir,
+            self.pending_review_sync_target_dir,
+        ):
+            raw_sync = (raw_candidate or "").strip()
+            if not raw_sync:
+                continue
             sync_path = Path(raw_sync).expanduser().resolve()
             target_root = sync_path if sync_path.is_dir() else sync_path.parent
             if target_root.is_dir() and target_root not in base_dirs:

@@ -1122,10 +1122,11 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
             )
         )
         if kicked:
-            self.checkpoint.current_stage = "diagnose_inner"
             self.checkpoint.pending_feedback = (
                 f"Outer Watchdog (`{sender}`) triggered an anti-corruption reset: {reason}"
             )
+            if "watchdog_kick_respawn" not in self.checkpoint.pending_wake_reasons:
+                self.checkpoint.pending_wake_reasons.append("watchdog_kick_respawn")
             self.save_checkpoint()
             self.operator_interrupt.set()
         return kicked
@@ -1185,7 +1186,31 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
                         *existing[1:],
                     ]
                 else:
-                    roles_map[role_name] = [AgentAllocation.model_validate({"quota": norm_quota})]
+                    donor = next(
+                        (
+                            alloc
+                            for allocs in roles_map.values()
+                            for alloc in allocs
+                            if alloc.quota != 0
+                        ),
+                        None,
+                    )
+                    if donor is not None:
+                        roles_map[role_name] = [
+                            donor.model_copy(
+                                update={"quota": norm_quota, "specialty": "", "skills": ()}
+                            )
+                        ]
+                    else:
+                        roles_map[role_name] = [
+                            AgentAllocation.model_validate(
+                                {
+                                    "model": self.config.entry_model or "gpt-5.4",
+                                    "effort": self.config.entry_effort or "high",
+                                    "quota": norm_quota,
+                                }
+                            )
+                        ]
                 updated_quotas[role_name] = norm_quota
             if updated_quotas:
                 team = rev.task_submission.agent_team

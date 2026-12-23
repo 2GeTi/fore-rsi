@@ -107,6 +107,8 @@ class TaskDefaultWorkflowCheckpoint(BaseModel):
     suggested_orthogonal_tracks: int = 0
     requested_directions: list[str] = Field(default_factory=list)
     experimenter_pool_agents: list[str] = Field(default_factory=list)
+    experiment_resource_units: dict[str, str] = Field(default_factory=dict)
+    experiment_resource_units_revision: int = 0
     explorer_pool_slots: list[ExplorerSlotCheckpoint] = Field(default_factory=list)
     interrupted_runs: dict[str, InterruptedRunCheckpoint] = Field(default_factory=dict)
     pending_agent_inboxes: dict[str, list[InboxNoticeCheckpoint]] = Field(default_factory=dict)

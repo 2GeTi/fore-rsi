@@ -24,7 +24,7 @@ from forersi.workflow_runtimes.task import (
     check_team_backends_ready,
     find_unpriced_budget_models,
 )
-from forersi.workflow_runtimes.turn1_briefing import KickDirective, Turn1Briefing
+from forersi.workflow_runtimes.turn1_briefing import KickDirective, Turn1Briefing, VerifiedFact
 from forersi.workflow_runtimes.workspace_patches import archive_retired_workspace
 from forersi.workflow_runtimes.workspace_provisioning import (
     compute_workspace_fingerprint,
@@ -41,7 +41,7 @@ from .checkpoint import (
 )
 from .maintenance_loop import run_maintenance_subflow
 from .tools import CheckerAgent, CoordinatorAgent, MaintainerAgent, ScopeAndDesignPlan
-from .worktree import resolve_parent_worktree_path
+from .worktree import resolve_parent_worktree_path, resolve_worktree_base_revision
 
 __all__ = [
     "CHECKERS_WORKGROUP_NAME",
@@ -417,15 +417,98 @@ class ForersiMaintainWorkflow(
         )
         if member is None:
             return False
+
+        cid = (
+            (
+                (member.current_execution.candidate_id if member.current_execution else None)
+                or member.active_candidate_id
+                or self.checkpoint.active_candidate_id
+                or ""
+            )
+            .strip()
+            .lstrip("#")
+        )
+        snapshot_ws: str | None = None
+        archive_patch: str | None = None
+        base_ws: str | None = None
+        base_commit: str | None = None
+        if preserve_node and cid and cid != BASELINE_ID:
+            with suppress(FileNotFoundError):
+                cand = self.exploration_pool.get(cid)
+                if cand.code_workspace_path and Path(cand.code_workspace_path).is_dir():
+                    wt_path = Path(cand.code_workspace_path).resolve()
+                    parent_wt = await asyncio.to_thread(
+                        resolve_parent_worktree_path,
+                        self,
+                        wt_path,
+                        cand,
+                    )
+                    base_commit = await asyncio.to_thread(
+                        resolve_worktree_base_revision,
+                        self,
+                        wt_path,
+                        cand,
+                    )
+                    base_repo = (
+                        Path(self.checkpoint.repository_root).resolve()
+                        if (
+                            self.checkpoint.repository_root
+                            and Path(self.checkpoint.repository_root).is_dir()
+                        )
+                        else None
+                    )
+                    chosen_base = parent_wt or base_repo
+                    if chosen_base is not None:
+                        base_ws = str(chosen_base)
+                    attempts_dir = (
+                        self.exploration_pool.item_directory(cid, cand.name) / "attempts"
+                    )
+                    seq = (
+                        len(list(attempts_dir.glob("attempt-*.patch"))) + 1
+                        if attempts_dir.is_dir()
+                        else 1
+                    )
+                    archive_patch = str((attempts_dir / f"attempt-{seq}.patch").resolve())
+                    snapshot_ws = str(wt_path)
+                    briefing = briefing.model_copy(
+                        update={
+                            "verified_code_and_env_facts": (
+                                *briefing.verified_code_and_env_facts,
+                                VerifiedFact(
+                                    source=snapshot_ws,
+                                    fact=(
+                                        f"Preserved maintenance candidate `#{cid}` (`{cand.name}`) "
+                                        f"at `{snapshot_ws}` (safety_patch=`{archive_patch}`). "
+                                        "Inspect live `git status` and full modified files on disk "
+                                        "before planning or continuing slices."
+                                    ),
+                                ),
+                            )
+                        }
+                    )
+
         kicked = await member.kick_and_respawn(
             KickDirective(
                 reason=reason,
                 sender=sender,
                 briefing=briefing,
+                snapshot_workspace_path=snapshot_ws,
+                archive_patch_path=archive_patch,
+                base_workspace_path=base_ws,
+                base_git_commit=base_commit,
             )
         )
-        if kicked and not preserve_node:
-            await self._retire_kicked_candidate(member, reason=reason, sender=sender)
+        if kicked:
+            if preserve_node:
+                self.checkpoint.pending_cycle_state.clear()
+                if cid and cid != BASELINE_ID:
+                    with suppress(FileNotFoundError):
+                        if self.exploration_pool.get(cid).status == "pending_confirmation":
+                            self.exploration_pool.update(cid, status="exploring")
+                self.save_checkpoint()
+            else:
+                await self._retire_kicked_candidate(member, reason=reason, sender=sender)
+            self.operator_interrupt.set()
         return kicked
 
     async def execute_watchdog_pool_repair(
@@ -467,7 +550,31 @@ class ForersiMaintainWorkflow(
                         *existing[1:],
                     ]
                 else:
-                    roles_map[role_name] = [AgentAllocation.model_validate({"quota": norm_quota})]
+                    donor = next(
+                        (
+                            alloc
+                            for allocs in roles_map.values()
+                            for alloc in allocs
+                            if alloc.quota != 0
+                        ),
+                        None,
+                    )
+                    if donor is not None:
+                        roles_map[role_name] = [
+                            donor.model_copy(
+                                update={"quota": norm_quota, "specialty": "", "skills": ()}
+                            )
+                        ]
+                    else:
+                        roles_map[role_name] = [
+                            AgentAllocation.model_validate(
+                                {
+                                    "model": self.config.entry_model or "gpt-5.4",
+                                    "effort": self.config.entry_effort or "high",
+                                    "quota": norm_quota,
+                                }
+                            )
+                        ]
                 updated_quotas[role_name] = norm_quota
             if updated_quotas:
                 team = rev.task_submission.agent_team

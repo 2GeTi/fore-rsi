@@ -464,14 +464,28 @@ class LeadCheckerPoolWorkflow[
         elif not lead_allocations and checker_allocations:
             normalized[lead_role] = [checker_allocations[0].model_copy(update={"quota": 1})]
         elif not lead_allocations and not checker_allocations:
-            allocation_kwargs: dict[str, object] = {"quota": 1}
-            if self.config.harness in ("pi", "codex", "claude", "agy", "antigravity"):
-                allocation_kwargs["harness"] = self.config.harness
-            if self.config.entry_model:
-                allocation_kwargs["model"] = self.config.entry_model
-            if self.config.entry_effort is not None:
-                allocation_kwargs["effort"] = self.config.entry_effort
-            fallback = AgentAllocation.model_validate(allocation_kwargs)
+            donor = next(
+                (
+                    alloc
+                    for allocs in normalized.values()
+                    for alloc in allocs
+                    if alloc.quota != 0
+                ),
+                None,
+            )
+            if donor is not None:
+                fallback = donor.model_copy(
+                    update={"quota": 1, "specialty": "", "skills": ()}
+                )
+            else:
+                allocation_kwargs: dict[str, object] = {
+                    "model": self.config.entry_model or "gpt-5.4",
+                    "effort": self.config.entry_effort or "high",
+                    "quota": 1,
+                }
+                if self.config.harness in ("pi", "codex", "claude", "agy", "antigravity"):
+                    allocation_kwargs["harness"] = self.config.harness
+                fallback = AgentAllocation.model_validate(allocation_kwargs)
             normalized[lead_role] = [fallback]
             normalized[checker_role] = [fallback]
         return normalized

@@ -93,6 +93,26 @@ WATCHDOG_CAUSAL_RESET_FILENAME = ".watchdog-causal-reset"
 FRONTIER_STALL_THRESHOLD = 3
 HIGH_SPEND_ZERO_PROBE_TOKENS = 90_000
 ANOMALY_POLL_SECONDS = 0.4
+_WATCHDOG_WATERMARK_FIELDS: tuple[str, ...] = (
+    "seen_target_profile_ready",
+    "seen_experiment_runbook_ready",
+    "seen_baseline_settled",
+    "seen_settled_candidate_count",
+    "seen_retired_streak_watermark",
+    "seen_reference_lag_watermark",
+    "seen_self_retire_streak_watermark",
+    "seen_zero_hardware_retire_watermark",
+    "seen_experiment_blocker",
+    "seen_target_settled_turns",
+    "seen_inner_watchdog_stopped_state",
+    "seen_inner_experiment_blocker",
+    "seen_inner_retired_streak_watermark",
+    "seen_inner_reference_lag_watermark",
+    "seen_inner_self_retire_streak_watermark",
+    "seen_inner_zero_hardware_retire_watermark",
+    "next_check_after_seconds",
+    "next_check_at_epoch",
+)
 
 __all__ = [
     "WATCHDOG_CAUSAL_RESET_FILENAME",
@@ -507,6 +527,11 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
         if target_dir is None or not target_dir.is_dir():
             return
 
+        pre_wait_watermarks = {
+            field_name: getattr(workflow.checkpoint, field_name)
+            for field_name in _WATCHDOG_WATERMARK_FIELDS
+        }
+        pre_wait_zero_probe_keys = set(workflow.alerted_zero_probe_keys)
         if standalone_one_shot:
             rec = WorkflowRunner.read_workflow_session(target_dir)
             target_live = isinstance(rec, dict) and rec.get("state") == WorkflowState.RUNNING.value
@@ -524,19 +549,19 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
         if not wake_reasons or workflow.shutting_down:
             return
 
-        auditor = await workflow.ensure_lead_member(workspace_id)
-        if workflow.checkpoint.pending_feedback:
-            auditor.add_to_inbox(
-                workflow.checkpoint.pending_feedback,
-                sender="coordinator",
-                coalesce_key="operator_steering",
-            )
-            workflow.checkpoint.pending_feedback = None
-        await maybe_rotate_watchdog_causally(workflow, auditor, target_dir)
-
         rev_num = workflow.checkpoint.review_number + 1
         decision_applied = False
+        dispatched_feedback: str | None = None
         try:
+            auditor = await workflow.ensure_lead_member(workspace_id)
+            await maybe_rotate_watchdog_causally(workflow, auditor, target_dir)
+            dispatched_feedback = workflow.checkpoint.pending_feedback
+            if dispatched_feedback:
+                auditor.add_to_inbox(
+                    dispatched_feedback,
+                    sender="coordinator",
+                    coalesce_key="operator_steering",
+                )
             prior_expectation = (
                 {
                     "expected_delta_evidence": workflow.checkpoint.expected_delta_evidence,
@@ -650,9 +675,9 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
                     raw_parent_spend = parent_spend_fn()
                     if isinstance(raw_parent_spend, Mapping):
                         combined_spend = dict(raw_parent_spend)
-            standards = ", ".join(
-                f"`{p}`" for p in resolve_principle_paths(("oversight", "eval", "code_style"))
-            )
+            standards = [
+                str(p) for p in resolve_principle_paths(("oversight", "eval", "code_style"))
+            ]
             compacted_now = auditor.reanchor_due
             inflection_wake = any(
                 token in reason
@@ -734,6 +759,13 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
                 )
                 workflow.checkpoint.review_number = rev_num
                 decision_applied = True
+                if dispatched_feedback and workflow.checkpoint.pending_feedback:
+                    current_fb = workflow.checkpoint.pending_feedback.strip()
+                    if current_fb == dispatched_feedback.strip():
+                        workflow.checkpoint.pending_feedback = None
+                    elif current_fb.startswith(dispatched_feedback.strip()):
+                        remainder = current_fb[len(dispatched_feedback.strip()) :].strip()
+                        workflow.checkpoint.pending_feedback = remainder or None
                 metrics_now = await asyncio.to_thread(
                     collect_session_telemetry_metrics,
                     target_dir,
@@ -766,10 +798,14 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
                 workflow.checkpoint.last_reviewed_file_digests = current_file_digests
                 workflow.save_checkpoint()
         finally:
-            if not decision_applied and wake_reasons:
-                workflow.checkpoint.pending_wake_reasons = list(
-                    dict.fromkeys([*wake_reasons, *workflow.checkpoint.pending_wake_reasons])
-                )
+            if not decision_applied:
+                for field_name, prior_val in pre_wait_watermarks.items():
+                    setattr(workflow.checkpoint, field_name, prior_val)
+                workflow.alerted_zero_probe_keys = pre_wait_zero_probe_keys
+                if wake_reasons:
+                    workflow.checkpoint.pending_wake_reasons = list(
+                        dict.fromkeys([*wake_reasons, *workflow.checkpoint.pending_wake_reasons])
+                    )
                 workflow.save_checkpoint()
 
         if standalone_one_shot:
@@ -878,7 +914,6 @@ async def wait_for_watchdog_anomaly(
             and (shared_dir / "target_profile.md").is_file()
         ):
             workflow.checkpoint.seen_target_profile_ready = True
-            workflow.checkpoint.initial_checkin_done = True
             reasons.append("cold_start_target_profile_ready")
 
         if (
@@ -886,7 +921,6 @@ async def wait_for_watchdog_anomaly(
             and (shared_dir / "experiment_runbook.md").is_file()
         ):
             workflow.checkpoint.seen_experiment_runbook_ready = True
-            workflow.checkpoint.initial_checkin_done = True
             reasons.append("cold_start_experiment_runbook_ready")
 
         baseline_settled = any(
@@ -894,7 +928,6 @@ async def wait_for_watchdog_anomaly(
         )
         if not workflow.checkpoint.seen_baseline_settled and baseline_settled:
             workflow.checkpoint.seen_baseline_settled = True
-            workflow.checkpoint.initial_checkin_done = True
             reasons.append("baseline_settled")
 
         # 2. Candidate settlements (excluding zero-hardware local probe self-retires unless streaking),
@@ -913,7 +946,6 @@ async def wait_for_watchdog_anomaly(
                     workflow.checkpoint.seen_settled_candidate_count :
                 ]
                 workflow.checkpoint.seen_settled_candidate_count = len(hardware_settled_candidates)
-                workflow.checkpoint.initial_checkin_done = True
                 settled_tags = ",".join(
                     f"#{it.exploration_id}:{it.status}" for it in newly_settled if it.exploration_id
                 )
@@ -1123,7 +1155,7 @@ async def wait_for_watchdog_anomaly(
             reasons.append("scheduled_adaptive_checkin")
 
         if reasons:
-            return reasons, pulses
+            return list(dict.fromkeys(reasons)), pulses
 
         if parent is None:
             rec = WorkflowRunner.read_workflow_session(target_dir)

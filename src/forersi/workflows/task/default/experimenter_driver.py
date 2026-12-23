@@ -9,6 +9,7 @@ import asyncio
 import json
 import time
 from collections import deque
+from collections.abc import Mapping
 from contextlib import suppress
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -46,6 +47,8 @@ from .state_machine import (
 from .tools import ExperimenterAgent
 
 if TYPE_CHECKING:
+    from forersi.workflow_runtimes.task import TaskRevision
+
     from .workflow import TaskDefaultWorkflow
 
 __all__ = [
@@ -71,6 +74,7 @@ class ExperimentLeaseTable:
         self.study_in_progress: bool = False
         self.reference_adoption_resolved: bool = False
         self.saved_agent_names: list[str] = []
+        self._worker_tasks: dict[int, asyncio.Task[None]] = {}
 
     async def run_experimenter_worker(
         self,
@@ -718,31 +722,99 @@ class ExperimentLeaseTable:
     # Hardware unit leases, queue mutations, report commits, and failover
     # ------------------------------------------------------------------
 
-    def sync_units_from_revision(self) -> None:
-        """Load configured `experiment_resources.units` from the latest `TaskRevision`."""
-        rev = self.workflow.task.current_task
+    def sync_units_from_revision(
+        self,
+        *,
+        previous: TaskRevision | None = None,
+        current: TaskRevision | None = None,
+    ) -> None:
+        """Sync `resource_units` from `TaskRevision`, keeping dynamic units unless the revision explicitly edited `experiment_resources.units`."""
+        rev = current or self.workflow.task.current_task
         if rev is None:
             return
-        configured = dict(rev.task_submission.constraints.resources.experiment_resources.units)
-        self.resource_units = (
-            {str(k).strip(): str(v).strip() for k, v in configured.items() if str(k).strip()}
-            if configured
-            else {"default": "Shared execution slot"}
-        )
+        configured_now = self._configured_units_for_revision(rev)
+        saved_dynamic = {
+            str(k).strip(): str(v).strip()
+            for k, v in self.workflow.checkpoint.experiment_resource_units.items()
+            if str(k).strip()
+        }
+        explicitly_changed = False
+        if previous is not None:
+            explicitly_changed = self._configured_units_for_revision(previous) != configured_now
+        elif (
+            saved_dynamic
+            and self.workflow.checkpoint.experiment_resource_units_revision > 0
+            and rev.revision_number != self.workflow.checkpoint.experiment_resource_units_revision
+        ):
+            recorded_rev = next(
+                (
+                    r
+                    for r in self.workflow.task.task_revisions
+                    if r.revision_number
+                    == self.workflow.checkpoint.experiment_resource_units_revision
+                ),
+                None,
+            )
+            if recorded_rev is not None:
+                explicitly_changed = (
+                    self._configured_units_for_revision(recorded_rev) != configured_now
+                )
 
-    def update_resource_units(self, units: dict[str, str]) -> None:
-        """Update `self.resource_units` while preserving any unit IDs currently leased in flight."""
-        merged = dict(units)
-        for lease in self.active_leases.values():
-            for uid in lease.units:
-                merged.setdefault(uid, self.resource_units.get(uid, "Active leased unit"))
+        if explicitly_changed:
+            self.workflow.checkpoint.experiment_resource_units = {}
+            self.workflow.checkpoint.experiment_resource_units_revision = 0
+            self.resource_units = self._merge_active_leased_units(configured_now)
+            return
+
+        if saved_dynamic:
+            merged = self._merge_active_leased_units(saved_dynamic)
+            self.resource_units = merged
+            self.workflow.checkpoint.experiment_resource_units = dict(merged)
+            self.workflow.checkpoint.experiment_resource_units_revision = rev.revision_number
+            return
+
+        self.resource_units = self._merge_active_leased_units(configured_now)
+
+    def update_resource_units(self, units: Mapping[str, str]) -> None:
+        """Persist dynamically registered `resource_units`, grow authorized workers, and wake `Experimenter` + `Explorer` pools."""
+        cleaned = {
+            str(k).strip(): str(v).strip()
+            for k, v in units.items()
+            if str(k).strip() and str(v).strip()
+        }
+        if not cleaned:
+            return
+        merged = self._merge_active_leased_units(cleaned)
         self.resource_units = merged
+        rev = self.workflow.task.current_task
+        self.workflow.checkpoint.experiment_resource_units = dict(merged)
+        self.workflow.checkpoint.experiment_resource_units_revision = (
+            rev.revision_number if rev is not None else 1
+        )
         self.deferred_until_queue_change.clear()
+        self.workflow.ensure_worker_pool_capacity()
         self.notify_queue()
+        self.workflow.explorers.wake_all()
+        self.workflow.save_checkpoint()
+
+    def ensure_worker_capacity(self, max_workers: int) -> None:
+        """Spawn any missing `run_experimenter_worker` coroutines up to `max_workers` when the pool is running."""
+        workspace_id = self.workflow.active_pool_workspace_id
+        if workspace_id is None or self.workflow.should_stop_execution():
+            return
+        for worker_idx in range(max(0, int(max_workers))):
+            existing = self._worker_tasks.get(worker_idx)
+            if existing is None or existing.done():
+                self._worker_tasks[worker_idx] = self.workflow.spawn_pool_worker_task(
+                    self.run_experimenter_worker(worker_idx, workspace_id)
+                )
+
+    def clear_worker_tasks(self) -> None:
+        """Clear tracked `run_experimenter_worker` handles when `run_workflow` tears down."""
+        self._worker_tasks.clear()
 
     def restore_from_checkpoint(self) -> None:
-        """Reconstruct `fifo_queue`, `active_leases`, and `runbook_ready` on resume."""
-        self.sync_units_from_revision()
+        """Reconstruct `fifo_queue`, `active_leases`, `resource_units`, and `runbook_ready` on resume."""
         self.runbook_ready = self.workflow.runbook_path.is_file()
         self.reference_adoption_resolved = self.workflow.has_baseline_item()
         self.saved_agent_names = list(self.workflow.checkpoint.experimenter_pool_agents)
@@ -764,6 +836,7 @@ class ExperimentLeaseTable:
                         experiment_commands=tuple(saved.experiment_commands),
                         estimated_seconds=saved.estimated_seconds,
                     )
+        self.sync_units_from_revision()
         for item in self.workflow.exploration_pool.list():
             eid = item.exploration_id
             if not eid:
@@ -780,6 +853,23 @@ class ExperimentLeaseTable:
             elif item.status == "experimenting" and eid not in self.active_leases:
                 self.workflow.exploration_pool.update(eid, status="queued_for_experiment")
                 self.fifo_queue.appendleft(eid)
+
+    @staticmethod
+    def _configured_units_for_revision(revision: TaskRevision | None) -> dict[str, str]:
+        """Normalize `experiment_resources.units` declared on `revision`."""
+        if revision is None:
+            return {"default": "Shared execution slot"}
+        configured = dict(revision.task_submission.constraints.resources.experiment_resources.units)
+        cleaned = {str(k).strip(): str(v).strip() for k, v in configured.items() if str(k).strip()}
+        return cleaned or {"default": "Shared execution slot"}
+
+    def _merge_active_leased_units(self, base_units: Mapping[str, str]) -> dict[str, str]:
+        """Preserve any unit IDs currently held by in-flight `active_leases`."""
+        merged = dict(base_units)
+        for lease in self.active_leases.values():
+            for uid in lease.units:
+                merged.setdefault(uid, self.resource_units.get(uid, "Active leased unit"))
+        return merged
 
     def notify_queue(self) -> None:
         """Wake sleeping `Experimenter` workers immediately when queue, unit, or inbox state changes."""

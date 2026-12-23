@@ -550,11 +550,15 @@ def collect_session_telemetry_metrics(
     corpus_file = ctx.session_dir / SHARED_DIR_NAME / "research_corpus.md"
     sp = ctx.spend_split
     settled_n = len(ctx.settled_candidates)
+    hardware_settled_n = sum(
+        1 for it in ctx.settled_candidates if not pool_mod.is_zero_hardware_local_retirement(it)
+    )
     return {
         "elapsed_seconds": elapsed,
         "budget_remaining_seconds": max(0, int(t_budget - elapsed)) if t_budget is not None else -1,
         "nodes_total": len(ctx.items),
         "settled_nodes": settled_n,
+        "hardware_settled_nodes": hardware_settled_n,
         "mature_non_baseline": len(ctx.mature_candidates),
         "settled_since_primary_advance": pool_mod.compute_settled_since_primary_advance(
             ctx.items, landmarks=ctx.landmarks
