@@ -116,7 +116,8 @@ CONTEXT_OVERFLOW_RE = re.compile(
     r"|request too large"
     r"|input(?: is)? too long"
     r"|context window[^\n]{0,60}(?:exceeded|full|limit)"
-    r"|turn ended: (?:MAX_TOKENS|MAX_TOKEN_BUDGET_EXCEEDED)\b",
+    r"|turn ended: (?:MAX_TOKENS|MAX_TOKEN_BUDGET_EXCEEDED)\b"
+    r"|\b400\b[^\n]{0,40}invalid input received",
     re.IGNORECASE,
 )
 
@@ -125,6 +126,10 @@ NON_RETRYABLE_TURN_RE = re.compile(
     r"|paused on an interactive tool confirmation"
     r"|\binput_required\b"
     r"|turn ended: (?:SAFETY|RECITATION|TERMINAL_CUSTOM_HOOK)\b"
+    r"|not available in your current location"
+    r"|user location is not supported"
+    r"|country, region, or territory not supported"
+    r"|\bunsupported_country_region_territory\b"
     r"|\b(?:thread|conversation|trajectory|session)\s+(?:id\s+)?['\"]?[0-9a-f-]{8,}['\"]?\s+not found\b"
     r"|no conversation found with session id",
     re.IGNORECASE,
@@ -195,10 +200,12 @@ def classify_turn_error(
       1. `AgentQuotaExhaustedError` (`0.0s`): billing/credits/plan capacity (`402`) or static
          invalid API key, excluding per-minute/per-second burst rate limits.
       2. `AgentContextOverflowError` (`0.0s`): prompt/context window overflow (`context_length_exceeded`,
-         `prompt is too long`, `turn ended: MAX_TOKENS`) eligible for automatic conversation rotation.
+         `prompt is too long`, `turn ended: MAX_TOKENS`) or poisoned-transcript `400 Invalid input
+         received` rejections eligible for bounded automatic conversation rotation.
       3. `AgentNonRetryableTurnError` (`0.0s`): operator cancellation, interactive prompt block,
-         safety/recitation stop, missing conversation/thread ID, or explicit invalid/unknown model
-         error before `model_verified` is established.
+         safety/recitation stop, unsupported region/location `400` blocks, missing
+         conversation/thread ID, or explicit invalid/unknown model error before `model_verified`
+         is established.
       4. `AgentTransientTurnError` (`5.0s` base): recoverable CLI session login expiry / account
          switch (`401` / `not logged in` / `auth timed out`), upstream `404 Requested entity was
          not found`, `408`/`429`/`500`/`502`/`503`/`504`/`529`, overload, or burst

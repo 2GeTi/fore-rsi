@@ -1024,6 +1024,8 @@ class BaseAgent:
 
         pending = self.take_inbox() if mode == "queue" else []
         previous_prompt_accepted = self.agent_runtime.last_prompt_accepted
+        previous_dispatched_handoff = self.last_dispatched_handoff
+        previous_dispatched_intent_digest = self.last_dispatched_operator_intent_digest
         previous_reanchored_events = self.last_reanchored_compaction_events
         reanchor_triggered = False
         pending_handoff: str | None = None
@@ -1031,6 +1033,7 @@ class BaseAgent:
         if mode == "queue":
             self.last_dispatched_inbox = pending
             self.agent_runtime.last_prompt_accepted = False
+            has_saved_conversation = self.agent_runtime.has_saved_conversation()
             if (
                 not self.agent_runtime.operator_chat_owned
                 and not self.delivered_operator_intent_digest
@@ -1038,7 +1041,7 @@ class BaseAgent:
                 and self.last_observed_prompt_tokens == 0
                 and self.observed_compaction_events == 0
                 and self.observed_call_count == 0
-                and self.agent_runtime.has_saved_conversation()
+                and has_saved_conversation
             ):
                 self.base_workflow.hydrate_member_prompt_trace(self)
                 if (
@@ -1051,10 +1054,14 @@ class BaseAgent:
                     )
                     if seeded_digest:
                         self.delivered_operator_intent_digest = seeded_digest
-            pending_handoff = consume_pending_turn1_briefing(
-                self,
-                include_core_principles=False,
+            handoff_already_in_transcript = (
+                previous_prompt_accepted and previous_dispatched_handoff and has_saved_conversation
             )
+            if not handoff_already_in_transcript:
+                pending_handoff = consume_pending_turn1_briefing(
+                    self,
+                    include_core_principles=False,
+                )
             if not self.agent_runtime.operator_chat_owned:
                 reanchor_triggered = self.consume_compaction_notice()
                 self.last_reanchored_compaction_events = self.observed_compaction_events
@@ -1064,20 +1071,32 @@ class BaseAgent:
                     not self.delivered_operator_intent_digest
                     and not self.model_verified
                     and self.observed_call_count == 0
-                    and not self.agent_runtime.has_saved_conversation()
+                    and not has_saved_conversation
                 )
                 revision_changed = bool(
                     current_digest and current_digest != self.delivered_operator_intent_digest
                 )
-                if current_digest and (
-                    is_fresh_turn1
-                    or pending_handoff is not None
-                    or reanchor_triggered
-                    or revision_changed
+                intent_already_in_transcript = (
+                    previous_prompt_accepted
+                    and bool(current_digest)
+                    and previous_dispatched_intent_digest == current_digest
+                    and has_saved_conversation
+                )
+                if (
+                    current_digest
+                    and not intent_already_in_transcript
+                    and (
+                        is_fresh_turn1
+                        or pending_handoff is not None
+                        or reanchor_triggered
+                        or revision_changed
+                    )
                 ):
                     intent_context_block, _ = format_operator_intent_context_block(
                         intent_session_dir
                     )
+                    self.last_dispatched_operator_intent_digest = current_digest
+                elif intent_already_in_transcript:
                     self.last_dispatched_operator_intent_digest = current_digest
                 else:
                     self.last_dispatched_operator_intent_digest = ""
@@ -1086,7 +1105,9 @@ class BaseAgent:
             self.last_dispatched_compaction_reanchor = (
                 reanchor_triggered and pending_handoff is None
             )
-            self.last_dispatched_handoff = pending_handoff is not None
+            self.last_dispatched_handoff = (
+                handoff_already_in_transcript or pending_handoff is not None
+            )
         try:
             composed = self.compose_operator_intent_and_reanchor(
                 message,
@@ -1115,8 +1136,8 @@ class BaseAgent:
                 self.agent_runtime.last_prompt_accepted = previous_prompt_accepted
                 self.last_reanchored_compaction_events = previous_reanchored_events
                 self.last_dispatched_compaction_reanchor = False
-                self.last_dispatched_handoff = False
-                self.last_dispatched_operator_intent_digest = ""
+                self.last_dispatched_handoff = previous_dispatched_handoff
+                self.last_dispatched_operator_intent_digest = previous_dispatched_intent_digest
                 if reanchor_triggered and pending_handoff is None:
                     self.compaction_detected_since_last_step = True
             self.inbox = coalesce_inbox_messages(
