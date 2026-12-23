@@ -194,7 +194,12 @@ class WatchdogDecision(BaseModel):
     )
     intent_ambiguity_notice: str | None = Field(
         default=None,
-        description="Optional non-blocking notice to `Coordinator` ONLY when `shared/operator_intent.md` itself contains a genuine user-intent contradiction.",
+        description=(
+            "Optional non-blocking escalation to `Coordinator` when `shared/operator_intent.md` "
+            "contains a genuine user-intent contradiction OR when primary evidence shows multiple "
+            "independent branches hitting the same shared charter, evaluation-budget, hardware-concurrency, "
+            "or stale-baseline constraint mismatch that single-worker interventions cannot resolve."
+        ),
     )
     invalidate_node_ids: list[SingleLineText] = Field(default_factory=list)
     demote_mature_node_ids: list[SingleLineText] = Field(default_factory=list)
@@ -1297,7 +1302,7 @@ async def apply_watchdog_decision(
             source=auditor.get_full_name(),
         )
         report_lines.append(
-            f"- Async charter ambiguity notice sent to Coordinator: {decision.intent_ambiguity_notice}"
+            f"- Async charter/constraint escalation sent to Coordinator: {decision.intent_ambiguity_notice}"
         )
 
     if decision.action == "observe":

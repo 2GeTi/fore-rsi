@@ -664,21 +664,22 @@ class TaskPoolWorkflow(BaseWorkflow):
         return {"approved": approved, "summary": summary}
 
     def notify_intent_ambiguity(self, note: str, *, source: str = "sidecar-watchdog") -> None:
-        """Deliver a non-blocking upstream charter ambiguity escalation to `Coordinator`."""
+        """Deliver a non-blocking charter ambiguity or shared-constraint escalation to `Coordinator`."""
         cleaned = note.strip()
         if not cleaned or self.shutting_down:
             return
         if self.is_resident_coordinator_enabled():
+            digest = hashlib.sha256(" ".join(cleaned.split()).encode("utf-8")).hexdigest()[:12]
             self.emit_coordinator_event(
                 kind="escalation_request",
                 source=source,
-                summary=f"Task charter ambiguity flagged by `{source}`:\n{cleaned}",
-                coalesce_key=f"ambiguity:{source}",
+                summary=f"Charter or shared-constraint escalation flagged by `{source}`:\n{cleaned}",
+                coalesce_key=f"ambiguity:{source}:{digest}",
             )
             return
         if self.coordinator is not None:
             self.coordinator.deliver_inbox_message(
-                f"Heads-up from `{source}` about a possible ambiguity in the task charter:\n{cleaned}",
+                f"Heads-up from `{source}` about a charter ambiguity or shared constraint mismatch:\n{cleaned}",
                 sender=source,
             )
 

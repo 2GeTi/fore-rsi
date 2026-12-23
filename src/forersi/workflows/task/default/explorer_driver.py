@@ -1141,6 +1141,19 @@ class ExplorerPoolDriver:
             f"all_explorer_slots_parked_impasse(pool_nodes={pool_count})",
             urgent=True,
         )
+        if self.workflow.is_resident_coordinator_enabled():
+            self.workflow.emit_coordinator_event(
+                kind="escalation_request",
+                source="explorer-impasse",
+                coalesce_key="all_slots_parked_impasse",
+                summary=(
+                    f"{blocker}. All active Explorer slots remain parked even after "
+                    "`restudy_impasse`; inspect `shared/decision_ledger.md`, "
+                    "`shared/experiment_runbook.md`, and recent raw `artifacts/` to verify "
+                    "whether evaluation budgets, hardware concurrency, baseline floor, or "
+                    "charter constraints are blocking further progress."
+                ),
+            )
         return ExplorerStep.SELECT_DIRECTION
 
     def claim_foundation_state_if_needed(self, slot: ExplorerSlot) -> bool:
@@ -1558,7 +1571,10 @@ class ExplorerPoolDriver:
 
     def should_route_slot_to_impasse_study(self, slot: ExplorerSlot) -> bool:
         """Claim single-writer `STUDY_PRIMARY` (`restudy_impasse`) when frontier advances stalled."""
-        if self.primary_study_owner_slot not in (None, slot.slot_index):
+        if (
+            self.workflow.checkpoint.impasse_restudy_pending
+            or self.primary_study_owner_slot not in (None, slot.slot_index)
+        ):
             return False
         items = self.workflow.exploration_pool.list()
         settled = [
@@ -1595,6 +1611,41 @@ class ExplorerPoolDriver:
             self.workflow.checkpoint.impasse_restudy_pending = True
             slot.study_mode = "restudy_impasse"
             self.primary_study_owner_slot = slot.slot_index
+            if self.workflow.is_resident_coordinator_enabled():
+                impasse_reasons: list[str] = []
+                if self_retire_escalation:
+                    impasse_reasons.append(f"local self-retire streak (`{self_retire_escalation}`)")
+                if stagnant_streak >= IMPASSE_RESTUDY_STREAK:
+                    impasse_reasons.append(
+                        f"`{stagnant_streak}` consecutive settled candidates without primary advance"
+                    )
+                if ref_lag >= IMPASSE_RESTUDY_STREAK:
+                    impasse_reasons.append(
+                        f"`{ref_lag}` settled candidates lagging external reference floors"
+                    )
+                if len(tail) == IMPASSE_RESTUDY_STREAK and all(
+                    it.status == "retired" for it in tail
+                ):
+                    tail_ids = ", ".join(f"`#{it.exploration_id}`" for it in tail)
+                    impasse_reasons.append(
+                        f"all `{IMPASSE_RESTUDY_STREAK}` recent settled candidates retired ({tail_ids})"
+                    )
+                slot_label = (
+                    slot.agent.get_full_name()
+                    if slot.agent is not None
+                    else (slot.saved_agent_name or f"slot-{slot.slot_index}")
+                )
+                self.workflow.emit_coordinator_event(
+                    kind="checkpoint_review",
+                    source="explorer-impasse",
+                    coalesce_key="impasse_checkpoint",
+                    summary=(
+                        f"Adverse impasse checkpoint triggered ({'; '.join(impasse_reasons)}); "
+                        f"`{slot_label}` routed to `restudy_impasse`. Audit whether shared "
+                        "evaluation budgets, hardware concurrency, proxy splits, starting "
+                        "baseline floor, or role allocations are blocking progress."
+                    ),
+                )
             return True
         return False
 
