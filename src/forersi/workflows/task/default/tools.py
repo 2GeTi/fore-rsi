@@ -8,7 +8,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import time
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any, Literal
@@ -34,8 +34,13 @@ from forersi.workflow_runtimes.experiment_report import (
     MetricTarget,
 )
 from forersi.workflow_runtimes.exploration_pool import (
+    ACTIVE_EXPLORATION_STATUSES,
+    MAX_INFLIGHT_SYNTHESIS_NODES,
+    MIN_NON_MERGE_NODES_BETWEEN_SYNTHESES,
     ExplorationItem,
     ExplorationSubmission,
+    is_multi_parent_synthesis,
+    summarize_synthesis_cadence,
     validate_and_select_parent_anchors,
 )
 from forersi.workflow_runtimes.shared_docs import SharedVisibilityScope
@@ -754,6 +759,7 @@ class ExplorerAgent(BaseAgent):
         orthogonal_parallel_tracks: int | None = None,
         mechanism_family: str = "",
         external_refs: list[str] | None = None,
+        supersede_queued_ids: list[str] | None = None,
         working_mode_reflection: WorkingModeReflectionInput = "",
     ) -> dict[str, object]:
         """Register `#0` baseline (`PREPARE_BASELINE`) or a new candidate `#k` (`SELECT_DIRECTION`)."""
@@ -794,6 +800,28 @@ class ExplorerAgent(BaseAgent):
                 self.workflow.validate_direction_submission(sub, record_md)
         except DOMAIN_TOOL_ERRORS as error:
             raise ToolError(str(error)) from error
+
+        validated_supersede_ids: tuple[str, ...] = ()
+        if not is_baseline:
+            pool_items_now = self.workflow.exploration_pool.list()
+            items_by_id = {
+                item_id: existing_item
+                for existing_item in pool_items_now
+                if (item_id := (existing_item.exploration_id or "").strip())
+            }
+            if supersede_queued_ids:
+                validated_supersede_ids = self._validate_direction_supersede_ids(
+                    supersede_queued_ids,
+                    candidate_parents=parents,
+                    items_by_id=items_by_id,
+                )
+            if is_multi_parent_synthesis(parents, items_by_id):
+                self._enforce_synthesis_cadence_guard(
+                    parents,
+                    pool_items=pool_items_now,
+                    items_by_id=items_by_id,
+                    superseded_queued_ids=validated_supersede_ids,
+                )
 
         rev = self.workflow.task.current_task
         rev_num = rev.revision_number if rev is not None else 1
@@ -881,6 +909,7 @@ class ExplorerAgent(BaseAgent):
             task_revision_number=rev_num,
             record_entry=record_md,
         )
+        self._retire_superseded_queued_items(validated_supersede_ids, superseded_by_id=eid)
         target_ws = (
             Path(code_workspace_path).expanduser().resolve()
             if (code_workspace_path and Path(code_workspace_path).expanduser().is_dir())
@@ -1026,6 +1055,34 @@ class ExplorerAgent(BaseAgent):
                 )
             except ValueError as error:
                 raise ToolError(str(error)) from error
+            pool_items_now = self.workflow.exploration_pool.list()
+            items_by_id = {
+                item_id: existing_item
+                for existing_item in pool_items_now
+                if (item_id := (existing_item.exploration_id or "").strip())
+            }
+            if is_multi_parent_synthesis(updated_parents, items_by_id):
+                cleaned_sup_for_update = tuple(
+                    dict.fromkeys(
+                        clean_id
+                        for raw_sup_id in (supersede_queued_ids or ())
+                        if (clean_id := str(raw_sup_id).strip().lstrip("#"))
+                        and clean_id != eid
+                        and clean_id != BASELINE_ID
+                    )
+                )
+                was_already_merge = is_multi_parent_synthesis(
+                    item.parent_exploration_ids,
+                    items_by_id,
+                )
+                self._enforce_synthesis_cadence_guard(
+                    updated_parents,
+                    pool_items=pool_items_now,
+                    items_by_id=items_by_id,
+                    superseded_queued_ids=cleaned_sup_for_update,
+                    exclude_exploration_id=eid,
+                    check_cadence_limits=not was_already_merge,
+                )
             updates["parent_exploration_ids"] = updated_parents
         if item.code_workspace_path and Path(item.code_workspace_path).is_dir():
             updates["submitted_workspace_fingerprint"] = await asyncio.to_thread(
@@ -1081,18 +1138,16 @@ class ExplorerAgent(BaseAgent):
             raise ToolError(str(error)) from error
 
         if supersede_queued_ids:
-            for raw_sup_id in supersede_queued_ids:
-                clean_sup_id = raw_sup_id.strip()
-                if not clean_sup_id or clean_sup_id == eid:
-                    continue
-                with suppress(FileNotFoundError):
-                    sup_item = self.workflow.exploration_pool.get(clean_sup_id)
-                    if sup_item.status == "queued_for_experiment":
-                        self.workflow.experiments.return_queued_item(
-                            clean_sup_id,
-                            reason=f"Superseded by #{eid}",
-                            retire=True,
-                        )
+            cleaned_sup = tuple(
+                dict.fromkeys(
+                    clean_id
+                    for raw_sup_id in supersede_queued_ids
+                    if (clean_id := str(raw_sup_id).strip().lstrip("#"))
+                    and clean_id != eid
+                    and clean_id != BASELINE_ID
+                )
+            )
+            self._retire_superseded_queued_items(cleaned_sup, superseded_by_id=eid)
         if has_experiment and self.workflow.has_team_experimenter():
             updates["status"] = "queued_for_experiment"
             self.workflow.exploration_pool.update(eid, updates, record_entry=record_md or None)
@@ -1245,6 +1300,165 @@ class ExplorerAgent(BaseAgent):
         )
         return {"exploration_id": eid, "status": "retired"}
 
+    def _validate_direction_supersede_ids(
+        self,
+        raw_supersede_ids: Sequence[str] | None,
+        *,
+        candidate_parents: Sequence[str],
+        items_by_id: Mapping[str, ExplorationItem],
+    ) -> tuple[str, ...]:
+        """Validate unstarted `queued_for_experiment` drafts retired on `submit_exploration_item`."""
+        if not raw_supersede_ids:
+            return ()
+        cleaned_ids = tuple(
+            dict.fromkeys(
+                clean_id
+                for raw_id in raw_supersede_ids
+                if isinstance(raw_id, str) and (clean_id := raw_id.strip().lstrip("#"))
+            )
+        )
+        parent_set = set(candidate_parents)
+        is_merge = is_multi_parent_synthesis(candidate_parents, items_by_id)
+        for sup_id in cleaned_ids:
+            if sup_id == BASELINE_ID:
+                raise ToolError("Baseline `#0` cannot be superseded via `supersede_queued_ids`.")
+            sup_item = items_by_id.get(sup_id)
+            if sup_item is None:
+                raise ToolError(
+                    f"`supersede_queued_ids` item `#{sup_id}` does not exist in the exploration pool."
+                )
+            if (
+                sup_item.status != "queued_for_experiment"
+                or sup_id in self.workflow.experiments.active_leases
+            ):
+                raise ToolError(
+                    f"`supersede_queued_ids` item `#{sup_id}` has status `{sup_item.status}` "
+                    "(or an active hardware lease); only unstarted `queued_for_experiment` drafts "
+                    "without an active lease can be superseded."
+                )
+            sup_parents = {
+                clean_p
+                for raw_p in sup_item.parent_exploration_ids
+                if isinstance(raw_p, str) and (clean_p := raw_p.strip().lstrip("#"))
+            }
+            if is_merge:
+                if not sup_parents or not (sup_parents <= parent_set):
+                    sup_txt = "+".join(f"#{p}" for p in sup_item.parent_exploration_ids) or "none"
+                    cand_txt = "+".join(f"#{p}" for p in candidate_parents)
+                    raise ToolError(
+                        f"Multi-parent synthesis ({cand_txt}) cannot supersede queued `#{sup_id}` "
+                        f"({sup_txt}) because `#{sup_id}`'s parent set is not covered by ({cand_txt})."
+                    )
+            elif sup_item.explorer_name != self.agent_name and sup_parents != parent_set:
+                raise ToolError(
+                    f"Single-parent submission cannot supersede peer queued item `#{sup_id}` "
+                    f"owned by `{sup_item.explorer_name}`."
+                )
+        return cleaned_ids
+
+    def _enforce_synthesis_cadence_guard(
+        self,
+        parents: Sequence[str],
+        *,
+        pool_items: Sequence[ExplorationItem],
+        items_by_id: Mapping[str, ExplorationItem],
+        superseded_queued_ids: Sequence[str] = (),
+        exclude_exploration_id: str | None = None,
+        check_cadence_limits: bool = True,
+    ) -> None:
+        """Enforce multi-parent subset-coverage, `<=2` concurrent merge, and `>2` non-merge spacing invariants."""
+        excluded_ids = set(superseded_queued_ids)
+        if exclude_exploration_id:
+            excluded_ids.add(exclude_exploration_id.strip().lstrip("#"))
+        filtered_items = [
+            item for item in pool_items if (item.exploration_id or "").strip() not in excluded_ids
+        ]
+        candidate_parent_set = set(parents)
+        cand_txt = "+".join(f"#{p}" for p in parents)
+        for existing in filtered_items:
+            existing_id = (existing.exploration_id or "").strip()
+            if (
+                not existing_id
+                or existing_id == BASELINE_ID
+                or existing.status not in (*ACTIVE_EXPLORATION_STATUSES, "mature")
+            ):
+                continue
+            existing_parents = tuple(
+                dict.fromkeys(
+                    clean_p
+                    for raw_p in existing.parent_exploration_ids
+                    if isinstance(raw_p, str) and (clean_p := raw_p.strip().lstrip("#"))
+                )
+            )
+            if not is_multi_parent_synthesis(existing_parents, items_by_id):
+                continue
+            if candidate_parent_set <= set(existing_parents):
+                existing_txt = "+".join(f"#{p}" for p in existing_parents)
+                raise ToolError(
+                    f"Multi-parent synthesis ({cand_txt}) is already covered by `#{existing_id}` "
+                    f"({existing_txt}, status=`{existing.status}`). Anchor on a single clean "
+                    "`mature` trunk (or `#0`) and submit a fresh-mechanism exploration in this "
+                    "same turn instead."
+                )
+
+        if not check_cadence_limits:
+            return
+        cadence = summarize_synthesis_cadence(filtered_items)
+        if cadence.active_merge_count >= MAX_INFLIGHT_SYNTHESIS_NODES:
+            active_tags = ", ".join(
+                f"`#{mid}` ({'+'.join('#' + p for p in mparents)}, `{mstatus}`)"
+                for mid, mparents, mstatus in cadence.active_merges
+            )
+            raise ToolError(
+                f"Search-tree synthesis cap reached: {cadence.active_merge_count}/"
+                f"{MAX_INFLIGHT_SYNTHESIS_NODES} multi-parent merges are already in flight "
+                f"({active_tags}). Anchor on the latest single `mature` trunk (or `#0`) and "
+                "submit a fresh-mechanism exploration in this same turn instead."
+            )
+        if (
+            cadence.last_merge_id is not None
+            and cadence.non_merge_nodes_since_last_merge < MIN_NON_MERGE_NODES_BETWEEN_SYNTHESES
+        ):
+            active_clause = (
+                "; active merges: "
+                + ", ".join(
+                    f"`#{mid}` ({'+'.join('#' + p for p in mparents)}, `{mstatus}`)"
+                    for mid, mparents, mstatus in cadence.active_merges
+                )
+                if cadence.active_merges
+                else ""
+            )
+            raise ToolError(
+                f"Search-tree synthesis spacing requires more than 2 (>={MIN_NON_MERGE_NODES_BETWEEN_SYNTHESES}) "
+                f"non-merge exploration nodes between consecutive multi-parent merges, but only "
+                f"{cadence.non_merge_nodes_since_last_merge} non-merge node(s) have opened since "
+                f"merge `#{cadence.last_merge_id}`{active_clause}. Anchor on the latest single "
+                "`mature` trunk (or `#0`) and submit a fresh-mechanism exploration in this same "
+                "turn instead."
+            )
+
+    def _retire_superseded_queued_items(
+        self,
+        supersede_ids: Sequence[str],
+        *,
+        superseded_by_id: str,
+    ) -> None:
+        """Retire unstarted, unleased `queued_for_experiment` items superseded by `#superseded_by_id`."""
+        for sup_id in supersede_ids:
+            if not sup_id or sup_id in (superseded_by_id, BASELINE_ID):
+                continue
+            with suppress(FileNotFoundError):
+                sup_item = self.workflow.exploration_pool.get(sup_id)
+                if (
+                    sup_item.status == "queued_for_experiment"
+                    and sup_id not in self.workflow.experiments.active_leases
+                ):
+                    self.workflow.experiments.return_queued_item(
+                        sup_id,
+                        reason=f"Superseded by #{superseded_by_id}",
+                        retire=True,
+                    )
+
 
 class ExperimenterAgent(BaseAgent):
     """Execution-host environment and isolated benchmark measurement owner."""
@@ -1263,6 +1477,7 @@ class ExperimenterAgent(BaseAgent):
         self.workflow = workflow
         self.settled_in_turn: set[str] = set()
         self.tracked_in_turn: set[str] = set()
+        self.completed_infra_ready: bool = True
 
         tools = [
             register_agent_tool(self.complete_environment_study),
@@ -1331,9 +1546,9 @@ class ExperimenterAgent(BaseAgent):
         return tuple(lines)
 
     def on_inbox_message(self, *, sender: BaseAgent | None) -> None:
-        """Wake `ExperimentLeaseTable` immediately when an inbox or idle steer notice arrives."""
+        """Wake `ExperimentLeaseTable` and re-arm idle infra iteration when an inbox or steer notice arrives."""
         _ = sender
-        self.workflow.experiments.notify_queue()
+        self.workflow.experiments.mark_proactive_infra_dirty()
 
     async def list_experiments(self) -> dict[str, object]:
         """List free hardware units, queued candidate items, and active runs owned by this Experimenter."""
@@ -1351,7 +1566,11 @@ class ExperimenterAgent(BaseAgent):
                 self.workflow.render_role_prompt("common/system.j2", role_context),
                 self.workflow.render_role_prompt(
                     "experimenter/system.j2",
-                    role_context,
+                    {
+                        **role_context,
+                        "member_specialty": self.specialty,
+                        "mounted_skills": self.mounted_skills(),
+                    },
                 ),
             ]
         )
@@ -1376,8 +1595,17 @@ class ExperimenterAgent(BaseAgent):
         self,
         resource_units: dict[str, str] | None = None,
         summary: str = "",
+        *,
+        infra_ready: bool = True,
     ) -> dict[str, object]:
-        """Complete `STUDY_ENVIRONMENT` after writing `shared/experiment_runbook.md`."""
+        """Complete `STUDY_ENVIRONMENT` after writing `shared/experiment_runbook.md`.
+
+        Pass `infra_ready=False` during idle `proactive_frontier_infra` turns when additional
+        evaluation-acceleration work (such as warm-server hot-reload hooks, sublayer replay
+        snapshots, or missing `#0` fast-screen reference baselines) still remains to iterate on
+        while units are free; pass `infra_ready=True` once the evaluation flywheel and `#0`
+        reference baselines are complete so `Experimenter` parks at zero tokens.
+        """
         self.require_tool_submission("complete_environment_study")
         if not self.workflow.runbook_path.is_file():
             raise ToolError(
@@ -1392,11 +1620,13 @@ class ExperimenterAgent(BaseAgent):
                     "`resource_units` must contain at least one non-empty unit ID and description when supplied."
                 )
             self.workflow.experiments.update_resource_units(clean)
+        self.completed_infra_ready = bool(infra_ready)
         self.workflow.experiments.runbook_ready = True
         self.workflow.explorers.wake_all()
         self.workflow.save_checkpoint()
         return {
             "runbook_ready": True,
+            "infra_ready": self.completed_infra_ready,
             "units": list(self.workflow.experiments.resource_units),
             "summary": summary.strip(),
         }

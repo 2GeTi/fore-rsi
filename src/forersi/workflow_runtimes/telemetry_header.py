@@ -64,6 +64,7 @@ from forersi.workflow_runtimes.metric_comparisons import (
 from forersi.workflow_runtimes.oversight_spend import compute_oversight_spend_breakdown
 from forersi.workflow_runtimes.session_location import read_session_workflow_record
 from forersi.workflow_runtimes.shared_docs import SHARED_DIR_NAME
+from forersi.workflow_runtimes.skills import load_snapshotted_session_skills, session_skills_root
 from forersi.workflow_runtimes.task_state import REFERENCE_LANDMARKS_FILENAME, ReferenceLandmark
 from forersi.workflow_runtimes.watchdog_reports import WatchdogReports
 
@@ -108,6 +109,8 @@ class _SessionTelemetryContext:
     workflow_summary_lines: tuple[str, ...]
     agent_states: dict[str, Mapping[str, object]]
     hardware_leases: tuple[Mapping[str, object], ...] = ()
+    session_skills_dir: Path | None = None
+    session_skill_slugs: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -262,7 +265,9 @@ def build_zero_prose_telemetry_header(
         if m not in pulsed and e.get("role") != "Coordinator" and e.get("state") == "running":
             age_s = step_age_seconds(e)
             age_lbl = f"{age_s}s in step" if age_s is not None else "running"
-            unpulsed.append(f"`{m}` on `{e.get('step') or 'active_turn'}` ({age_lbl})")
+            m_skills, _ = _resolve_member_skills(ctx, m)
+            sk_lbl = f", skills: {', '.join(f'`{s}`' for s in m_skills)}" if m_skills else ""
+            unpulsed.append(f"`{m}` on `{e.get('step') or 'active_turn'}` ({age_lbl}{sk_lbl})")
     unsettled_txt = f"; active unsettled steps: {'; '.join(unpulsed)}" if unpulsed else ""
     eval_dur_txt = f" ({full_eval_clause})" if show_eval else ""
     lines.append(
@@ -279,6 +284,12 @@ def build_zero_prose_telemetry_header(
         f"{metrics['cached_fulltext_papers']} unpacked full-text paper(s) in `cache/literature/`, "
         f"{metrics['cached_external_repos']} cloned external repo(s) in `cache/repos/`"
     )
+    skills_anchor_txt = ""
+    if ctx.session_skills_dir is not None and ctx.session_skill_slugs:
+        skills_list_txt = ", ".join(f"`{s}`" for s in ctx.session_skill_slugs)
+        skills_anchor_txt = (
+            f", snapshotted session skills in `{ctx.session_skills_dir}` ({skills_list_txt})"
+        )
     distinct_files: set[str] = set()
     recent_list: list[str] = []
     if ctx.pool is not None and ctx.settled_candidates:
@@ -371,7 +382,7 @@ def build_zero_prose_telemetry_header(
         )
         lines.append(
             f"- Primary research and shared anchors (network is `{net_tag}`): {metrics['study_rounds']} study round(s) "
-            f"completed, {cache_txt}, {intent_txt}, {prof_txt}{opt_docs}, and {lm_txt}."
+            f"completed, {cache_txt}{skills_anchor_txt}, {intent_txt}, {prof_txt}{opt_docs}, and {lm_txt}."
         )
         lines.append(
             f"- Exploration file-touch diversity and promotion momentum: {len(distinct_files)} distinct workspace file(s) "
@@ -381,12 +392,17 @@ def build_zero_prose_telemetry_header(
         )
     else:
         lines.append(
-            f"- Task requirements and primary cache anchors (network is `{net_tag}`): {intent_txt}, {cache_txt}."
+            f"- Task requirements and primary cache anchors (network is `{net_tag}`): {intent_txt}, {cache_txt}{skills_anchor_txt}."
         )
         lines.append(
             f"- Candidate file-touch diversity and promotion momentum: {len(distinct_files)} distinct file(s) modified "
             f"across {settled_n} settled candidate(s), {mature_n} promoted non-baseline `mature` candidate(s); "
             f"recent settled touches: {recent_touches}."
+        )
+
+    if any(it.exploration_id != BASELINE_ID for it in ctx.items):
+        lines.append(
+            f"- Search-tree synthesis cadence: {pool_mod.format_synthesis_cadence_summary(ctx.items)}."
         )
 
     if reanchor := [p.member for p in pulses if p.compactions_since_principle_read >= 1]:
@@ -417,7 +433,11 @@ def build_zero_prose_telemetry_header(
 
     lines.extend(
         _build_inspected_nodes_lines(
-            ctx, candidate_ids=candidate_ids, frontier=frontier, show_eval_pool=show_eval
+            ctx,
+            candidate_ids=candidate_ids,
+            frontier=frontier,
+            show_eval_pool=show_eval,
+            pulses=pulses,
         )
     )
     if shared_diffs := ledger_mod.collect_session_shared_diff_lines(ctx.session_dir):
@@ -452,6 +472,13 @@ def build_zero_prose_telemetry_header(
         for p in pulses:
             deg = " (3+ context compactions)" if p.compaction_events >= 3 else ""
             its = ", ".join(f"`#{i}`" for i in p.item_ids) if p.item_ids else "none"
+            p_skills, p_spec = _resolve_member_skills(ctx, p.member, pulse=p)
+            spec_clause = f"; specialty: {p_spec!r}" if p_spec else ""
+            skills_clause = (
+                f"; mounted skills: {', '.join(f'`{s}`' for s in p_skills)}"
+                if p_skills
+                else ("; mounted skills: none" if ctx.session_skill_slugs else "")
+            )
             tx = (
                 f"; live transcript (`session.jsonl`): `{p.transcript_path}`"
                 if p.transcript_path
@@ -478,7 +505,7 @@ def build_zero_prose_telemetry_header(
                     f"({run_n} with running detached PID, {idle_n} idle{idle_tag})"
                 )
             lines.append(
-                f"- `{p.member}` is `{p.state}` on step `{p.step}` (items: {its}){deg}: "
+                f"- `{p.member}` is `{p.state}` on step `{p.step}` (items: {its}{spec_clause}{skills_clause}){deg}: "
                 f"{age_txt}this turn {p.turn_tool_calls} tool call(s) "
                 f"(reads={p.turn_read_calls}{slice_txt}, writes={p.turn_write_calls}, execs={p.turn_exec_calls}); "
                 f"conversation total {p.tool_calls_total} tool call(s) / {p.call_count} LLM call(s), "
@@ -552,8 +579,15 @@ def build_global_situation_snapshot(workflow: TaskPoolWorkflow) -> str:
                 if isinstance(raw_ids, list) and raw_ids
                 else "none"
             )
+            m_skills, m_spec = _resolve_member_skills(ctx, m)
+            spec_tag = f", specialty {m_spec!r}" if m_spec else ""
+            sk_tag = (
+                f", skills: {', '.join(f'`{s}`' for s in m_skills)}"
+                if m_skills
+                else (", skills: none" if ctx.session_skill_slugs else "")
+            )
             agent_lines.append(
-                f"- `{m}` ({e.get('role')}): `{e.get('state')}` at step `{e.get('step') or 'idle'}` (items: {its})"
+                f"- `{m}` ({e.get('role')}{spec_tag}): `{e.get('state')}` at step `{e.get('step') or 'idle'}` (items: {its}{sk_tag})"
             )
     if agent_lines:
         lines.extend(["\nLive team members and what each slot is doing:", *agent_lines])
@@ -822,6 +856,9 @@ def _load_session_telemetry_context(
     mature = tuple(it for it in settled if it.status == "mature")
     lms = tuple(task_state.read_reference_landmarks(resolved))
     ckpt = spend_mod.read_checkpoint_json(resolved)
+    snap_skills = load_snapshotted_session_skills(resolved)
+    skills_dir = (session_skills_root(resolved) / "skills").resolve() if snap_skills else None
+    skill_slugs = tuple(s.slug for s in snap_skills)
     return _SessionTelemetryContext(
         resolved,
         pool,
@@ -838,7 +875,42 @@ def _load_session_telemetry_context(
         wf_lines,
         agent_states,
         tuple(hardware_leases),
+        skills_dir,
+        skill_slugs,
     )
+
+
+def _resolve_member_skills(
+    ctx: _SessionTelemetryContext,
+    member_key: str,
+    *,
+    pulse: MemberInFlightPulse | None = None,
+) -> tuple[tuple[str, ...], str | None]:
+    """Resolve `(mounted_skill_slugs, specialty)` for `member_key` from pulse or `agent_states.json`."""
+    clean_key = member_key.strip()
+    entry = ctx.agent_states.get(clean_key)
+    if entry is None and clean_key:
+        short = clean_key.rsplit("/", 1)[-1]
+        entry = next(
+            (e for k, e in ctx.agent_states.items() if k.rsplit("/", 1)[-1] == short),
+            None,
+        )
+    spec: str | None = None
+    if pulse is not None and pulse.specialty:
+        spec = pulse.specialty
+    elif entry is not None and isinstance(raw_sp := entry.get("specialty"), str) and raw_sp.strip():
+        spec = raw_sp.strip()
+
+    if pulse is not None and pulse.mounted_skills:
+        return pulse.mounted_skills, spec
+    if entry is not None and "skills" in entry and isinstance(raw_sk := entry.get("skills"), list):
+        return tuple(str(s).strip() for s in raw_sk if str(s).strip()), spec
+    role_val = (pulse.role if pulse is not None and pulse.role else None) or (
+        str(entry.get("role") or "") if entry is not None else ""
+    )
+    if role_val == "Checker":
+        return (), spec
+    return ctx.session_skill_slugs, spec
 
 
 def _format_budget_and_spend_summary(ctx: _SessionTelemetryContext, *, own_first: bool) -> str:
@@ -1370,6 +1442,7 @@ def _build_inspected_nodes_lines(
     candidate_ids: Sequence[str],
     frontier: _FrontierSummary,
     show_eval_pool: bool,
+    pulses: Sequence[MemberInFlightPulse] = (),
 ) -> list[str]:
     """Render per-node spend, multi-anchor measurements, parent diffs, and cumulative `#0` diffs."""
     if ctx.pool is None:
@@ -1383,6 +1456,18 @@ def _build_inspected_nodes_lines(
     )
     if not inspected:
         return []
+
+    pulse_by_item = {iid: p for p in pulses for iid in p.item_ids}
+    state_member_by_item: dict[str, str] = {}
+    for m_key, m_entry in ctx.agent_states.items():
+        if m_entry.get("role") == "Checker":
+            continue
+        raw_ids = m_entry.get("item_ids")
+        if isinstance(raw_ids, list):
+            for raw_id in raw_ids:
+                cid = str(raw_id).strip()
+                if cid:
+                    state_member_by_item.setdefault(cid, m_key)
 
     hdr = "\nCandidates to inspect directly on disk (spend and raw file changes):"
     if show_eval_pool:
@@ -1401,6 +1486,30 @@ def _build_inspected_nodes_lines(
         )
         dur_s = item.node_duration_seconds(ctx.usage.active_seconds)
         parents_txt = ", ".join(f"`#{pid}`" for pid in item.parent_exploration_ids) or "none"
+        bound_pulse = pulse_by_item.get(eid)
+        owner_member = (
+            bound_pulse.member
+            if bound_pulse is not None
+            else (
+                state_member_by_item.get(eid)
+                or (
+                    f"{item.workgroup_name}/{item.explorer_name}"
+                    if item.workgroup_name and item.explorer_name
+                    else (item.explorer_name or "")
+                )
+            )
+        )
+        node_skills_txt = ""
+        if owner_member or ctx.session_skill_slugs:
+            n_skills, n_spec = _resolve_member_skills(ctx, owner_member, pulse=bound_pulse)
+            owner_tag = f", owner `{owner_member}`" if owner_member else ""
+            spec_tag = f" ({n_spec})" if n_spec else ""
+            if n_skills:
+                node_skills_txt = f"{owner_tag}{spec_tag}, mounted skills: " + ", ".join(
+                    f"`{s}`" for s in n_skills
+                )
+            elif owner_tag:
+                node_skills_txt = f"{owner_tag}{spec_tag}"
         adopted_txt = ""
         if show_eval_pool or item.adopted_conditions:
             ac_list = (
@@ -1410,7 +1519,7 @@ def _build_inspected_nodes_lines(
             )
             adopted_txt = f", adopted conditions: {ac_list}"
         out.append(
-            f"- Node `#{eid}` ({item.name}, status `{item.status}`, parents: {parents_txt}{adopted_txt}): "
+            f"- Node `#{eid}` ({item.name}, status `{item.status}`, parents: {parents_txt}{node_skills_txt}{adopted_txt}): "
             f"{f'{dur_s:.1f}s' if dur_s is not None else '0.0s'} active work, {tok_txt} tokens, {format_usd(usd_val)}{eff_txt}."
         )
         if show_eval_pool or item.measurements or item.prior_stage_evaluations:

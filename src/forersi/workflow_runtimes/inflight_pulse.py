@@ -128,6 +128,8 @@ class MemberInFlightPulse:
 
     member: str
     role: str | None = None
+    specialty: str | None = None
+    mounted_skills: tuple[str, ...] = ()
     state: str = "unknown"
     step: str | None = None
     turn_started_at_seconds: float | None = None
@@ -193,6 +195,7 @@ class MemberInFlightPulse:
     def to_dict(self) -> dict[str, object]:
         """Serialize this pulse snapshot for `target_context` JSON artifacts."""
         data = asdict(self)
+        data["mounted_skills"] = list(self.mounted_skills)
         data["item_ids"] = list(self.item_ids)
         data["leased_units"] = list(self.leased_units)
         data["running_leased_units"] = list(self.running_leased_units)
@@ -346,6 +349,18 @@ class InFlightPulseMonitor:
                 if isinstance(raw_ids, (list, tuple))
                 else ()
             )
+            raw_skills = row.get("skills")
+            mounted_skills = (
+                tuple(dict.fromkeys(str(s).strip() for s in raw_skills if str(s).strip()))
+                if isinstance(raw_skills, list | tuple)
+                else ()
+            )
+            raw_specialty = row.get("specialty")
+            specialty = (
+                raw_specialty.strip()
+                if isinstance(raw_specialty, str) and raw_specialty.strip()
+                else None
+            )
             short_name = member_name.rsplit("/", 1)[-1]
             running_units, idle_units = leases_by_owner.get(
                 member_name,
@@ -380,6 +395,8 @@ class InFlightPulseMonitor:
                 MemberInFlightPulse(
                     member=member_name,
                     role=str(row["role"]) if row.get("role") else None,
+                    specialty=specialty,
+                    mounted_skills=mounted_skills,
                     state=str(row.get("state") or "running"),
                     step=str(row["step"]) if row.get("step") else None,
                     turn_started_at_seconds=turn_started,
@@ -610,8 +627,10 @@ class InFlightPulseMonitor:
                     )
                     if pulse.compaction_events >= 3 and (
                         high_water_refilled
-                        or pulse.compaction_events >= 4
-                        or pulse.writes_since_last_exec >= unprobed_compaction_floor
+                        or (
+                            not routine_suppressed
+                            and pulse.writes_since_last_exec >= unprobed_compaction_floor
+                        )
                     ):
                         watermark.alerted_compaction_count = pulse.compaction_events
                         signals.append(
@@ -1403,6 +1422,8 @@ def read_agent_state_rows(session_dir: Path) -> list[dict[str, object]]:
                         {
                             "member": f"{wg}/{ag}",
                             "role": entry.get("role"),
+                            "specialty": entry.get("specialty"),
+                            "skills": entry.get("skills") or [],
                             "state": entry.get("state"),
                             "step": entry.get("step"),
                             "turn_started_at_seconds": entry.get("turn_started_at_seconds"),

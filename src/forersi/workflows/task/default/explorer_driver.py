@@ -33,6 +33,7 @@ from forersi.workflow_runtimes.exploration_pool import (
     ExplorationItem,
     ExplorationPool,
     compute_settled_since_primary_advance,
+    format_synthesis_cadence_summary,
     is_zero_hardware_local_retirement,
     measure_self_retire_escalation,
 )
@@ -527,6 +528,8 @@ class ExplorerPoolDriver:
             "record_draft_path": record_draft,
             "spec_draft_path": spec_draft,
             "feedback": slot.feedback,
+            "member_specialty": agent.specialty,
+            "mounted_skills": agent.mounted_skills(),
             "comparison_catalog": self.workflow.comparison_catalog_summary(),
             "compaction_reanchor_due": compaction_reanchor_due,
             "replenish_full_principles": replenish_due,
@@ -601,6 +604,7 @@ class ExplorerPoolDriver:
                         pool_items_all,
                         viewer_slot_index=slot.slot_index,
                     ),
+                    "synthesis_cadence_summary": format_synthesis_cadence_summary(pool_items_all),
                     "suggested_direction": slot.suggested_direction,
                     "research_corpus_path": self.workflow.research_corpus_path,
                     "untested_corpus_leads": resolved_leads,
@@ -2249,7 +2253,7 @@ def _collect_peer_slot_activities(
     *,
     viewer_slot_index: int,
 ) -> list[str]:
-    """Summarize active peer Explorer slots' in-flight nodes, mechanism families, or live focuses."""
+    """Summarize active peer Explorer slots' in-flight nodes, parent sets, skills, or live focuses."""
     items_by_id = {it.exploration_id: it for it in pool_items if it.exploration_id is not None}
     activities: list[str] = []
     for peer in slots:
@@ -2260,18 +2264,25 @@ def _collect_peer_slot_activities(
             if peer.agent is not None
             else (peer.saved_agent_name or f"explorer-{peer.slot_index + 1}")
         )
+        skills_tag = ""
+        if peer.agent is not None and peer.agent.agent_runtime.agent_config.skills:
+            mounted = [s.slug for s in peer.agent.mounted_skills()]
+            if mounted:
+                skills_tag = f", skills: {', '.join(mounted)}"
         if peer.active_item_id and peer.active_item_id in items_by_id:
             active_it = items_by_id[peer.active_item_id]
             fam_txt = (
                 f", family `{active_it.mechanism_family}`" if active_it.mechanism_family else ""
             )
-            parents_txt = ", ".join(f"#{pid}" for pid in active_it.parent_exploration_ids) or "root"
+            unique_parents = list(dict.fromkeys(active_it.parent_exploration_ids))
+            parents_txt = ", ".join(f"#{pid}" for pid in unique_parents) or "root"
+            merge_tag = " [multi-parent merge]" if len(unique_parents) > 1 else ""
             activities.append(
                 f"`{label}` on `#{peer.active_item_id}` ({active_it.name}{fam_txt}, "
-                f"parents: {parents_txt}, step `{peer.state}`)"
+                f"parents: {parents_txt}{merge_tag}, step `{peer.state}`{skills_tag})"
             )
         elif peer.live_focus:
-            activities.append(f"`{label}` selecting direction: {peer.live_focus}")
+            activities.append(f"`{label}` selecting direction{skills_tag}: {peer.live_focus}")
     return activities
 
 

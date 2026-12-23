@@ -768,8 +768,8 @@ class LeadCheckerPoolWorkflow[
     ) -> RoleMemberT:
         """Ensure one live quota-eligible `role_cls` member in `workgroup_name` (preferring cross-family)."""
         group = self.workgroups.ensure(workgroup_name)
-        await group.reactivate_members(self)
         prior_names = [m.agent_name for m in group.members_of_role(role_cls)]
+        await group.reactivate_members(self)
         for existing_member in list(group.members_of_role(role_cls)):
             await existing_member.retire_if_over_quota()
         if (
@@ -781,11 +781,30 @@ class LeadCheckerPoolWorkflow[
         existing = group.members_of_role(role_cls)
         if existing:
             return existing[0]
+        retired_short = {
+            full_key.partition("/")[2] or full_key for full_key in group.retired_records
+        }
+        group_saved = group.saved_agent_names.get(role_cls.role_name)
         effective_saved_name = saved_name
-        if prior_names and (
-            effective_saved_name is None or effective_saved_name in prior_names
+        if (
+            group_saved
+            and group_saved not in group.agents
+            and group_saved not in retired_short
+            and (
+                effective_saved_name is None
+                or effective_saved_name in prior_names
+                or effective_saved_name in retired_short
+            )
         ):
-            effective_saved_name = group.allocate_successor_member_name(prior_names[-1])
+            effective_saved_name = group_saved
+        elif (prior_names or (effective_saved_name and effective_saved_name in retired_short)) and (
+            effective_saved_name is None
+            or effective_saved_name in prior_names
+            or effective_saved_name in retired_short
+        ):
+            seed_name = effective_saved_name or prior_names[-1]
+            effective_saved_name = group.allocate_successor_member_name(seed_name)
+            group.saved_agent_names[role_cls.role_name] = effective_saved_name
         peer_family = (
             None
             if role_cls is peer_cls and workgroup_name == peer_workgroup_name

@@ -33,6 +33,10 @@ from forersi.workflow_runtimes.session_monitor import (
     resolve_monitored_session_target,
 )
 from forersi.workflow_runtimes.shared_docs import SharedDocs
+from forersi.workflow_runtimes.skills import (
+    SnapshottedSkill,
+    load_snapshotted_session_skills,
+)
 from forersi.workflow_runtimes.subworkflows import (
     read_persisted_session_references,
     resolve_enclosing_parent_session_dir,
@@ -297,8 +301,37 @@ class SidecarWatchdogWorkflow(
             else self.knowledge_base
         )
 
+    def target_session_skills(
+        self,
+        target_dir: Path | None = None,
+        *,
+        inner_dir: Path | None = None,
+    ) -> tuple[Path | None, tuple[SnapshottedSkill, ...]]:
+        """Return `(skills_directory, snapshotted_skills)` mounted on the monitored target session."""
+        resolved_target = (
+            target_dir or self.resolve_target_session_dir() or self.session_directory
+        ).resolve()
+        parent = self.attached_parent
+        if (
+            parent is not None
+            and parent.session_directory.resolve() == resolved_target
+            and parent.session_skills
+        ):
+            return (parent.session_skills_root / "skills").resolve(), parent.session_skills
+        for candidate_root in (resolved_target, inner_dir):
+            if candidate_root is None or not candidate_root.is_dir():
+                continue
+            if loaded := load_snapshotted_session_skills(candidate_root):
+                return (
+                    (
+                        candidate_root / WorkflowConfig.RUNTIME_DIR_NAME / "skills" / "skills"
+                    ).resolve(),
+                    loaded,
+                )
+        return None, ()
+
     def extra_prompt_context(self) -> dict[str, Any]:
-        """Expose target-session paths and inherited parent overlay prompt variables."""
+        """Expose target-session paths, mounted skills, and inherited parent overlay prompt variables."""
         parent = self.attached_parent
         inherited: dict[str, Any] = {}
         if parent is not None:
@@ -308,6 +341,7 @@ class SidecarWatchdogWorkflow(
                 inherited.update(raw)
         target_root = (self.resolve_target_session_dir() or self.session_directory).resolve()
         inner_dir = self.resolve_managed_inner_session_dir(target_root)
+        skills_dir, target_skills = self.target_session_skills(target_root, inner_dir=inner_dir)
         intent_path = operator_intent_file_path(target_root)
         local_intent = operator_intent_file_path(self.session_directory)
         local_intent_path = (
@@ -334,7 +368,12 @@ class SidecarWatchdogWorkflow(
             "knowledge_base": self.target_knowledge_base(),
             "target_profile_path": (target_root / "shared" / "target_profile.md").resolve(),
             "runbook_path": (target_root / "shared" / "experiment_runbook.md").resolve(),
+            "upstream_graduation_path": (
+                target_root / "shared" / "upstream_graduation.md"
+            ).resolve(),
             "frontier_brief_path": (target_root / "explorations" / "frontier_brief.md").resolve(),
+            "target_session_skills": target_skills,
+            "target_session_skills_directory": skills_dir,
             "active_wake_policy_summary": format_active_wake_policy_summary(
                 self.checkpoint.wake_policy,
                 snoozed_member_steps=self.checkpoint.snoozed_member_steps,

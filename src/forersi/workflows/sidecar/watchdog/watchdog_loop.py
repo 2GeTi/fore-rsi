@@ -21,6 +21,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_valida
 from forersi.agent_runtimes.tool_mcp import register_agent_tool
 from forersi.config import AgentConfig, WorkflowConfig
 from forersi.reporting import BASELINE_ID
+from forersi.utils.paths import write_private_text
 from forersi.utils.prompt_renderer import merge_prompts
 from forersi.workflow_runtimes.base_agent import AgentState, BaseAgent
 from forersi.workflow_runtimes.base_workflow import BaseWorkflow
@@ -205,8 +206,16 @@ class WatchdogWakePolicy(BaseModel):
         default_factory=list,
         description=(
             "Target `<workgroup>/<agent>` (or `<agent>`) members whose current `(step, item_ids)` "
-            "turn you already inspected and approved, suppressing routine churn, slice, and "
-            "workspace-growth wakeups for those members until `(step, item_ids)` changes."
+            "turn you already inspected and approved, incrementally merging with existing active "
+            "snoozes to suppress routine churn, slice, and workspace-growth wakeups until "
+            "`(step, item_ids)` changes."
+        ),
+    )
+    unsnooze_members: list[SingleLineText] = Field(
+        default_factory=list,
+        description=(
+            "Target `<workgroup>/<agent>` (or `<agent>`) members to remove from active step-snoozes "
+            "without clearing other snoozed members."
         ),
     )
     settle_batch_size: int = Field(
@@ -226,7 +235,12 @@ class WatchdogWakePolicy(BaseModel):
         ),
     )
 
-    @field_validator("focus_members", "snooze_members_until_step_change", mode="before")
+    @field_validator(
+        "focus_members",
+        "snooze_members_until_step_change",
+        "unsnooze_members",
+        mode="before",
+    )
     @classmethod
     def _normalize_member_lists(cls, raw_members: object) -> object:
         """Normalize member keys and drop empty or duplicate entries."""
@@ -257,26 +271,28 @@ class WatchdogDecision(BaseModel):
             "and execution logs, `shared/` probes, and `workflows/principles/` guides)."
         ),
     )
-    summary: RequiredText = Field(
+    summary: str = Field(
+        default="",
         description=(
-            "Concise diagnosis of unmet user targets from `shared/operator_intent.md`, verified "
-            "progress versus remaining bottlenecks or spend-to-progress imbalances, applied "
-            "principles and official idioms, and any cross-slot blind spot for outer Supervisor."
+            "Optional diagnosis report text. Leave empty (`''`) on routine healthy `observe` "
+            "check-ins so no redundant `watchdog/` file is published; populate selectively on "
+            "`observe` only for notable milestone or cross-slot findings, and populate whenever "
+            "issuing an intervention or running in standalone `--reference` forensic mode."
+        ),
+    )
+    corruption_self_and_peer_check: str = Field(
+        default="",
+        description=(
+            "Optional self-and-peer honesty check (leave empty `''` on quiet healthy `observe` "
+            "turns; populate when publishing a report or intervention to note whether prior "
+            "`expected_delta_evidence` materialized in raw files and how peer roles/promotions hold up)."
         ),
     )
     stated_principles: list[RequiredText] = Field(
         default_factory=list,
         description=(
-            "Governing principles from `workflows/principles/` and code/doc guides applied in this "
-            "decision, written in plain everyday sentences."
-        ),
-    )
-    corruption_self_and_peer_check: RequiredText = Field(
-        description=(
-            "Honest self-and-peer check: whether prior `expected_delta_evidence` materialized in "
-            "raw files, whether you read complete modules and `artifacts/` directly, and how visible "
-            "workers and `Checker`-promoted `mature` nodes (plus outer `Supervisor`/outer `Checker` "
-            "when running at Layer 2) hold up against the real user goal and external floors."
+            "Optional governing principles from `workflows/principles/`, mounted `SKILL.md` "
+            "playbooks, and code/doc guides applied when publishing a report or intervention."
         ),
     )
     steers: dict[SingleLineText, RequiredText] = Field(
@@ -321,6 +337,14 @@ class WatchdogDecision(BaseModel):
             "contains a genuine user-requirement contradiction OR when primary evidence shows "
             "multiple independent branches hitting the same shared requirement, evaluation-budget, "
             "hardware-concurrency, or stale-baseline mismatch that single-worker steers cannot resolve."
+        ),
+    )
+    upstream_graduation_note: str | None = Field(
+        default=None,
+        description=(
+            "Optional verified workflow, harness, or runtime-level bottleneck to record into "
+            "`<target_session>/shared/upstream_graduation.md` so recurring framework or skill gaps "
+            "are captured cleanly even in single-layer sessions."
         ),
     )
     invalidate_node_ids: list[SingleLineText] = Field(default_factory=list)
@@ -496,8 +520,10 @@ class AuditorAgent(BaseAgent):
         """Include live review cadence and expected physical delta across lossless context rotations."""
         ckpt = self.workflow.checkpoint
         lines = [
-            f"Completed Watchdog reviews: {ckpt.review_number} (posture=`{ckpt.horizon_mode}`).",
+            f"Completed Watchdog check-ins: {ckpt.review_number} (posture=`{ckpt.horizon_mode}`).",
         ]
+        if ckpt.last_heartbeat_summary:
+            lines.append(f"Latest check-in pulse: {ckpt.last_heartbeat_summary}")
         if ckpt.expected_delta_evidence:
             lines.append(f"Latest expected physical delta: {ckpt.expected_delta_evidence}")
         if ckpt.observed_node_ids:
@@ -514,8 +540,8 @@ class AuditorAgent(BaseAgent):
         self,
         action: WatchdogActionKind,
         inspected_paths: list[str],
-        summary: str,
-        corruption_self_and_peer_check: str,
+        summary: str = "",
+        corruption_self_and_peer_check: str = "",
         *,
         stated_principles: list[str] | None = None,
         steers: dict[str, str] | None = None,
@@ -524,6 +550,7 @@ class AuditorAgent(BaseAgent):
         kick_disposition: WatchdogKickDisposition = "reset_and_retire",
         kick_briefing: Turn1Briefing | None = None,
         intent_ambiguity_notice: str | None = None,
+        upstream_graduation_note: str | None = None,
         invalidate_node_ids: list[str] | None = None,
         demote_mature_node_ids: list[str] | None = None,
         role_quotas: dict[str, int | Literal["unlimited"]] | None = None,
@@ -547,6 +574,7 @@ class AuditorAgent(BaseAgent):
                 kick_disposition=kick_disposition,
                 kick_briefing=kick_briefing,
                 intent_ambiguity_notice=intent_ambiguity_notice,
+                upstream_graduation_note=upstream_graduation_note,
                 invalidate_node_ids=invalidate_node_ids or [],
                 demote_mature_node_ids=demote_mature_node_ids or [],
                 role_quotas=role_quotas or {},
@@ -570,22 +598,29 @@ class AuditorAgent(BaseAgent):
                 "never derived `record.md` or `report.md` summaries alone."
             )
 
-        if self.workflow.attached_parent is None and (
-            decision.action != "observe"
-            or decision.steers
-            or decision.kick_target_member is not None
-            or decision.intent_ambiguity_notice
-            or decision.invalidate_node_ids
-            or decision.demote_mature_node_ids
-            or decision.role_quotas
-        ):
-            raise ToolError(
-                "Standalone `--reference` `sidecar-watchdog` runs in read-only forensic/observation "
-                "mode without an in-process `attached_parent` and cannot steer, kick, or mutate "
-                "another process's live agents or `ExplorationPool`; submit `action='observe'` "
-                "(leaving `steers`, `kick_target_member`, `intent_ambiguity_notice`, and pool-repair "
-                "fields empty) to publish your primary-evidence audit report."
-            )
+        if self.workflow.attached_parent is None:
+            if (
+                decision.action != "observe"
+                or decision.steers
+                or decision.kick_target_member is not None
+                or decision.intent_ambiguity_notice
+                or decision.upstream_graduation_note
+                or decision.invalidate_node_ids
+                or decision.demote_mature_node_ids
+                or decision.role_quotas
+            ):
+                raise ToolError(
+                    "Standalone `--reference` `sidecar-watchdog` runs in read-only forensic/observation "
+                    "mode without an in-process `attached_parent` and cannot steer, kick, or mutate "
+                    "another process's live agents, `shared/upstream_graduation.md`, or `ExplorationPool`; "
+                    "submit `action='observe'` (leaving intervention and graduation fields empty) "
+                    "to publish your primary-evidence audit report."
+                )
+            if not decision.summary.strip():
+                raise ToolError(
+                    "Standalone `--reference` forensic mode requires a non-empty `summary` so your "
+                    "audit findings publish to `watchdog/`."
+                )
 
         alias_map: dict[str, str] | None = None
         valid_members: list[str] | None = None
@@ -624,18 +659,30 @@ class AuditorAgent(BaseAgent):
                 raise ToolError(
                     "`action='kick_respawn'` requires both `kick_target_member` and a structured `kick_briefing`."
                 )
+            if not decision.summary.strip():
+                raise ToolError(
+                    "`action='kick_respawn'` requires a concise `summary` stating the primary-evidence reason."
+                )
         elif decision.action == "preempt_steer" and not decision.steers:
             raise ToolError("`action='preempt_steer'` requires at least one entry in `steers`.")
-        elif decision.action == "repair_pool" and not (
-            decision.invalidate_node_ids or decision.demote_mature_node_ids or decision.role_quotas
-        ):
-            raise ToolError(
-                "`action='repair_pool'` requires `invalidate_node_ids`, `demote_mature_node_ids`, or `role_quotas`."
-            )
+        elif decision.action == "repair_pool":
+            if not (
+                decision.invalidate_node_ids
+                or decision.demote_mature_node_ids
+                or decision.role_quotas
+            ):
+                raise ToolError(
+                    "`action='repair_pool'` requires `invalidate_node_ids`, `demote_mature_node_ids`, or `role_quotas`."
+                )
+            if not decision.summary.strip():
+                raise ToolError(
+                    "`action='repair_pool'` requires a concise `summary` stating the primary-evidence reason."
+                )
 
         if decision.wake_policy is not None and (
             decision.wake_policy.focus_members
             or decision.wake_policy.snooze_members_until_step_change
+            or decision.wake_policy.unsnooze_members
         ):
             all_aliases = _resolve_known_target_member_aliases(self.workflow)
             norm_focus = list(
@@ -643,10 +690,16 @@ class AuditorAgent(BaseAgent):
                     all_aliases.get(m, m) for m in decision.wake_policy.focus_members if m
                 )
             )
+            norm_unsnooze = list(
+                dict.fromkeys(
+                    all_aliases.get(m, m) for m in decision.wake_policy.unsnooze_members if m
+                )
+            )
+            excluded = set(norm_focus) | set(norm_unsnooze)
             norm_snooze = [
                 resolved
                 for m in decision.wake_policy.snooze_members_until_step_change
-                if m and (resolved := all_aliases.get(m, m)) not in norm_focus
+                if m and (resolved := all_aliases.get(m, m)) not in excluded
             ]
             norm_snooze = list(dict.fromkeys(norm_snooze))
             decision = decision.model_copy(
@@ -655,6 +708,7 @@ class AuditorAgent(BaseAgent):
                         update={
                             "focus_members": norm_focus,
                             "snooze_members_until_step_change": norm_snooze,
+                            "unsnooze_members": norm_unsnooze,
                         }
                     )
                 }
@@ -857,13 +911,10 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
                     "lag",
                     "reset",
                     "zero_probe",
-                    "compaction",
-                    "step_churn",
-                    "micro_slice",
                     "idle_lease",
-                    "workspace_growth",
                     "no_viable_direction",
                     "self_retire",
+                    "pool_blocked",
                 )
             )
             replenish_principles = should_replenish_full_principles(
@@ -925,7 +976,7 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
                 raise
             if ok and auditor.pending_decision is not None:
                 decision = auditor.pending_decision
-                await apply_watchdog_decision(
+                applied_meta = await apply_watchdog_decision(
                     workflow,
                     auditor,
                     decision,
@@ -934,6 +985,12 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
                     review_number=rev_num,
                 )
                 workflow.checkpoint.review_number = rev_num
+                workflow.checkpoint.last_heartbeat_summary = (
+                    decision.summary.strip()[:240]
+                    if decision.summary.strip()
+                    else f"Check-in #{rev_num} (`{decision.action}`, quiet; woke on {', '.join(wake_reasons)[:160]})"
+                )
+                _ = applied_meta
                 decision_applied = True
                 if dispatched_feedback and workflow.checkpoint.pending_feedback:
                     current_fb = workflow.checkpoint.pending_feedback.strip()
@@ -1577,32 +1634,33 @@ async def apply_watchdog_decision(
     pulses: Sequence[MemberInFlightPulse],
     review_number: int,
 ) -> dict[str, object]:
-    """Execute `WatchdogDecision` directly against the target session and publish `WatchdogReports`."""
+    """Execute `WatchdogDecision` against the target session and selectively publish `WatchdogReports`."""
     parent = workflow.attached_parent
-    report_root = target_dir if parent is not None else workflow.session_directory
-    reports = WatchdogReports(report_root)
-    draft_path = reports.start_review(auditor.agent_name, review_number)
-    report_lines = [
-        f"# Watchdog Priority-0 Review #{review_number} (`{decision.action}`)",
-        "",
-        f"- Summary: {decision.summary}",
-        f"- Self & peer anti-corruption check: {decision.corruption_self_and_peer_check}",
-        "- Inspected primary files: " + ", ".join(f"`{p}`" for p in decision.inspected_paths),
-    ]
-    if decision.stated_principles:
-        report_lines.append("- Stated principles applied:")
-        for principle_line in decision.stated_principles:
-            report_lines.append(f"  - {principle_line}")
-    applied_meta: dict[str, object] = {"action": decision.action}
+    cleaned_summary = decision.summary.strip()
+    cleaned_check = decision.corruption_self_and_peer_check.strip()
+    cleaned_ambiguity = (decision.intent_ambiguity_notice or "").strip()
+    cleaned_graduation = (decision.upstream_graduation_note or "").strip()
 
-    if decision.intent_ambiguity_notice and parent is not None:
+    report_lines: list[str] = []
+    applied_meta: dict[str, object] = {"action": decision.action, "report_published": False}
+
+    if cleaned_ambiguity and parent is not None:
         parent.notify_intent_ambiguity(
-            decision.intent_ambiguity_notice,
+            cleaned_ambiguity,
             source=auditor.get_full_name(),
         )
-        report_lines.append(
-            f"- Async task-requirement/constraint escalation sent to Coordinator: {decision.intent_ambiguity_notice}"
+        report_lines.append(f"- Escalation to Coordinator: {cleaned_ambiguity}")
+
+    if cleaned_graduation and parent is not None:
+        grad_path = await asyncio.to_thread(
+            parent.record_upstream_graduation_note,
+            cleaned_graduation,
+            source=auditor.get_full_name(),
+            review_number=review_number,
+            inspected_paths=decision.inspected_paths,
         )
+        applied_meta["upstream_graduation_path"] = str(grad_path)
+        report_lines.append(f"- Upstream graduation recorded (`{grad_path}`): {cleaned_graduation}")
 
     if decision.action == "observe":
         active_ids = [eid for p in pulses for eid in p.item_ids if eid and eid != BASELINE_ID]
@@ -1619,7 +1677,8 @@ async def apply_watchdog_decision(
                 sender=auditor.get_full_name(),
             )
         applied_meta["steered_members"] = steered_targets
-        report_lines.append(f"- Preempt-and-steered members: {steered_targets}")
+        for target_member, steer_text in decision.steers.items():
+            report_lines.append(f"- Steered `{target_member}`: {steer_text}")
 
     elif decision.action == "kick_respawn" and parent is not None:
         assert decision.kick_target_member is not None and decision.kick_briefing is not None
@@ -1629,7 +1688,7 @@ async def apply_watchdog_decision(
         if callable(kick_hook):
             kick_kwargs: dict[str, object] = {
                 "briefing": decision.kick_briefing,
-                "reason": decision.summary,
+                "reason": cleaned_summary,
                 "requires_restudy": decision.kick_requires_restudy,
                 "sender": auditor.get_full_name(),
             }
@@ -1653,17 +1712,50 @@ async def apply_watchdog_decision(
                 invalidate_node_ids=decision.invalidate_node_ids,
                 demote_mature_node_ids=decision.demote_mature_node_ids,
                 role_quotas=decision.role_quotas,
-                reason=decision.summary,
+                reason=cleaned_summary,
             )
             applied_meta["pool_repair"] = repaired
             report_lines.append(f"- Pool integrity repair: {repaired}")
 
-    draft_path.write_text("\n".join(report_lines) + "\n", encoding="utf-8")
-    published_path = reports.publish(
-        draft_path,
-        draft_path,
-        is_intervention=(decision.action != "observe"),
+    is_intervention = (
+        decision.action != "observe" or bool(cleaned_ambiguity) or bool(cleaned_graduation)
     )
+    should_publish = (
+        parent is None or is_intervention or bool(cleaned_summary) or bool(cleaned_check)
+    )
+    if not should_publish:
+        return applied_meta
+
+    def publish_report_sync() -> Path:
+        report_root = target_dir if parent is not None else workflow.session_directory
+        reports = WatchdogReports(report_root)
+        report_num = reports.next_available_review_number(auditor.agent_name, review_number)
+        draft_path = reports.start_review(auditor.agent_name, report_num)
+        header_lines = [
+            f"# Watchdog Review #{report_num} (`{decision.action}`)",
+            "",
+        ]
+        if cleaned_summary:
+            header_lines.append(f"- Diagnosis: {cleaned_summary}")
+        if cleaned_check:
+            header_lines.append(f"- Self & peer check: {cleaned_check}")
+        header_lines.append(
+            "- Inspected primary files: " + ", ".join(f"`{p}`" for p in decision.inspected_paths)
+        )
+        if decision.stated_principles:
+            header_lines.append("- Applied principles:")
+            for principle_line in decision.stated_principles:
+                header_lines.append(f"  - {principle_line}")
+        header_lines.extend(report_lines)
+        write_private_text(draft_path, "\n".join(header_lines) + "\n")
+        return reports.publish(
+            draft_path,
+            draft_path,
+            is_intervention=(decision.action != "observe"),
+        )
+
+    published_path = await asyncio.to_thread(publish_report_sync)
+    applied_meta["report_published"] = True
     applied_meta["report_path"] = str(published_path)
     return applied_meta
 
@@ -2007,51 +2099,53 @@ def _update_snoozed_member_steps(
     decision: WatchdogDecision,
     pulses: Sequence[MemberInFlightPulse],
 ) -> None:
-    """Record `(step, item_ids)` anchors for `snooze_members_until_step_change` and drop steered/focused targets."""
+    """Incrementally merge `(step, item_ids)` step-snoozes and drop unsnoozed, focused, or steered members."""
     ckpt = workflow.checkpoint
-    policy = ckpt.wake_policy
+    policy = decision.wake_policy if decision.wake_policy is not None else ckpt.wake_policy
     pulse_by_key: dict[str, MemberInFlightPulse] = {}
     for pulse in pulses:
         pulse_by_key[pulse.member] = pulse
         pulse_by_key.setdefault(pulse.member.rsplit("/", 1)[-1], pulse)
 
+    merged_snoozed: dict[str, tuple[str, list[str]]] = {}
+    for member_name, anchor in ckpt.snoozed_member_steps.items():
+        if _member_matches_policy_list(
+            member_name, policy.focus_members
+        ) or _member_matches_policy_list(member_name, policy.unsnooze_members):
+            continue
+        matched = pulse_by_key.get(member_name)
+        if (
+            matched is not None
+            and (
+                (matched.step or "").strip().lower(),
+                list(matched.item_ids),
+            )
+            == anchor
+        ):
+            merged_snoozed[matched.member] = anchor
+
     if decision.wake_policy is not None:
-        next_snoozed: dict[str, tuple[str, list[str]]] = {}
         for target in policy.snooze_members_until_step_change:
-            if _member_matches_policy_list(target, policy.focus_members):
+            if _member_matches_policy_list(
+                target, policy.focus_members
+            ) or _member_matches_policy_list(target, policy.unsnooze_members):
                 continue
             matched = pulse_by_key.get(target)
             if matched is not None:
-                next_snoozed[matched.member] = (
+                merged_snoozed[matched.member] = (
                     (matched.step or "").strip().lower(),
                     list(matched.item_ids),
                 )
-        ckpt.snoozed_member_steps = next_snoozed
-    else:
-        kept: dict[str, tuple[str, list[str]]] = {}
-        for member_name, anchor in ckpt.snoozed_member_steps.items():
-            if _member_matches_policy_list(member_name, policy.focus_members):
-                continue
-            matched = pulse_by_key.get(member_name)
-            if (
-                matched is not None
-                and (
-                    (matched.step or "").strip().lower(),
-                    list(matched.item_ids),
-                )
-                == anchor
-            ):
-                kept[member_name] = anchor
-        ckpt.snoozed_member_steps = kept
 
     intervened = set(decision.steers)
     if decision.kick_target_member:
         intervened.add(decision.kick_target_member)
     for target in intervened:
-        ckpt.snoozed_member_steps.pop(target, None)
-        for existing in list(ckpt.snoozed_member_steps):
+        merged_snoozed.pop(target, None)
+        for existing in list(merged_snoozed):
             if existing.rsplit("/", 1)[-1] == target:
-                ckpt.snoozed_member_steps.pop(existing, None)
+                merged_snoozed.pop(existing, None)
+    ckpt.snoozed_member_steps = merged_snoozed
 
 
 def _resolve_suppressed_routine_members(

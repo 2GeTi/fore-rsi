@@ -1376,11 +1376,22 @@ def collect_target_accessible_directories(
     *,
     pool: ExplorationPool | None = None,
 ) -> tuple[Path, ...]:
-    """Return `<target_dir>` and any existing external `code_workspace_path` roots for `--add-dir`."""
+    """Return `<target_dir>`, its snapshotted `runtime/skills/` tree, and external `code_workspace_path` roots."""
     if target_dir is None:
         return ()
+    from forersi.workflow_runtimes.skills import (
+        load_snapshotted_session_skills,
+        session_skills_root,
+    )
+
     resolved_target = target_dir.expanduser().resolve()
     directories: list[Path] = [resolved_target]
+    skills_root = session_skills_root(resolved_target)
+    if skills_root.is_dir():
+        directories.append(skills_root.resolve())
+        for snap_skill in load_snapshotted_session_skills(resolved_target):
+            if snap_skill.directory.is_dir():
+                directories.append(snap_skill.directory.resolve())
     effective_pool = pool
     if (
         effective_pool is None

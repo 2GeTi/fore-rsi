@@ -187,8 +187,6 @@ def stage_zero_api_claude_workflow_driver(bin_dir: Path, sess_dir: Path) -> Path
         "            res = await client.call_tool('submit_watchdog_audit', {\n"
         "                'action': 'observe',\n"
         "                'inspected_paths': [str(intent_file)],\n"
-        "                'summary': 'Cold-start task requirements and telemetry verified.',\n"
-        "                'corruption_self_and_peer_check': 'Self-check: read operator_intent.md directly with zero compaction drift; peer-check: Explorer/Experimenter startup aligned with target.',\n"
         "                'next_check_after_seconds': 900,\n"
         "                'expected_delta_evidence': '#0 and #1 settle cleanly.',\n"
         "                'horizon_mode': 'normal',\n"
@@ -559,6 +557,7 @@ async def test_task_default_full_lifecycle_with_attached_checker_and_watchdog(
         assert wd_ckpt.next_check_after_seconds == 900
         assert wd_ckpt.next_check_at_epoch is not None
         assert wd_ckpt.expected_delta_evidence == "#0 and #1 settle cleanly."
+        assert not (sess_dir / "watchdog" / "published.json").exists()
 
         # 3. Verify telemetry metrics read `study_rounds`, `network_reachability`, and separated cache counts
         #    directly from `runtime/workflow/checkpoint.json` and `runtime/workflow.json`.

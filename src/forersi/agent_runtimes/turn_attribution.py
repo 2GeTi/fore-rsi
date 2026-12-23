@@ -42,7 +42,6 @@ __all__ = [
 
 TURN_SENDERS_DIRNAME = "turn_senders"
 _ENTRY_MEMBERS_FILENAME = ".entry_members"
-_TASK_REQUIREMENTS_PREFIX = WorkflowConfig.OPERATOR_INTENT_CONTEXT_HEADING
 _WORKING_REGISTER_SPLIT_TOKEN = f"\n{WorkflowConfig.WORKING_REGISTER_HEADING}"
 _HANDOFF_HEADLINE_PREFIXES: tuple[str, ...] = (
     "Clean-boundary conversation rotation (",
@@ -111,17 +110,6 @@ def extract_turn_step_body(raw_text: str) -> str:
         if len(parts) < 2 or not parts[1].strip():
             break
         body = parts[1].strip()
-
-    if _TASK_REQUIREMENTS_PREFIX in body:
-        req_pos = body.find(_TASK_REQUIREMENTS_PREFIX)
-        tail_from_req = body[req_pos:]
-        # When `compose_operator_intent_and_reanchor` prepended `intent_context_block` directly
-        # ahead of the step prompt, the step prompt is the final coherent section after the intent
-        # block; keep the final non-empty double-newline block when earlier blocks are intent prose.
-        if req_pos == 0:
-            paragraphs = [chunk.strip() for chunk in tail_from_req.split("\n\n") if chunk.strip()]
-            if len(paragraphs) >= 3:
-                body = "\n\n".join(paragraphs[-2:]) if len(paragraphs) >= 4 else paragraphs[-1]
 
     return body
 

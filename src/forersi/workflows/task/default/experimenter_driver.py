@@ -84,6 +84,7 @@ class ExperimentLeaseTable:
         self.study_in_progress: bool = False
         self.reference_adoption_resolved: bool = False
         self.last_infra_frontier_id: str | None = None
+        self.proactive_infra_ready: bool = False
         self.saved_agent_names: list[str] = []
         self._worker_tasks: dict[int, asyncio.Task[None]] = {}
         self._live_worker_agents: dict[int, ExperimenterAgent] = {}
@@ -278,7 +279,17 @@ class ExperimentLeaseTable:
                     if (
                         proactive_frontier is not None
                         and proactive_frontier.exploration_id is not None
-                        and proactive_frontier.exploration_id != self.last_infra_frontier_id
+                    ):
+                        target_frontier_id = proactive_frontier.exploration_id
+                        if target_frontier_id != self.last_infra_frontier_id:
+                            self.last_infra_frontier_id = target_frontier_id
+                            self.proactive_infra_ready = False
+                            self.workflow.checkpoint.last_infra_frontier_id = target_frontier_id
+                            self.workflow.checkpoint.proactive_infra_ready = False
+                    if (
+                        proactive_frontier is not None
+                        and proactive_frontier.exploration_id is not None
+                        and not self.proactive_infra_ready
                     ):
                         target_frontier_id = proactive_frontier.exploration_id
                         EXPERIMENTER_STATE_GRAPH.validate_transition(
@@ -292,6 +303,7 @@ class ExperimentLeaseTable:
                             )
                             if self.has_claimable_queued_experiment() or bool(agent.inbox):
                                 continue
+                            agent.completed_infra_ready = True
                             self._proactive_infra_agent = agent
                             rev = self.workflow.task.current_task
                             assert rev is not None
@@ -328,8 +340,13 @@ class ExperimentLeaseTable:
                                     "`complete_environment_study` directly without repeating prose."
                                 ),
                             )
+                            infra_settled = not self._proactive_infra_preempted and bool(
+                                agent.completed_infra_ready
+                            )
                             self.last_infra_frontier_id = target_frontier_id
+                            self.proactive_infra_ready = infra_settled
                             self.workflow.checkpoint.last_infra_frontier_id = target_frontier_id
+                            self.workflow.checkpoint.proactive_infra_ready = infra_settled
                             self.workflow.save_checkpoint()
                             EXPERIMENTER_STATE_GRAPH.validate_transition(
                                 ExperimenterStep.STUDY_ENVIRONMENT,
@@ -411,13 +428,7 @@ class ExperimentLeaseTable:
                             direct_id = BASELINE_ID
                             self.workflow.save_checkpoint()
 
-                    menu_ids = [
-                        eid
-                        for eid in list(self.fifo_queue)
-                        if eid not in self.deferred_until_queue_change
-                        and self.workflow.exploration_pool.get(eid).status
-                        == "queued_for_experiment"
-                    ]
+                    menu_ids = self._ordered_queued_ids(exclude_deferred=True)
                     if direct_id is None and not menu_ids:
                         EXPERIMENTER_STATE_GRAPH.validate_transition(
                             state, ExperimenterStep.AWAIT_QUEUE
@@ -583,7 +594,7 @@ class ExperimentLeaseTable:
                             "due_runs": due_runs,
                             "other_active_runs": other_active_runs,
                             "peer_active_experiments": peer_active,
-                            "queued_experiments": list(self.fifo_queue),
+                            "queued_experiments": self._ordered_queued_ids(),
                             "comparison_catalog": self.workflow.comparison_catalog_summary(),
                             "tool": "submit_experiment_report",
                             "track_tool": "track_experiment",
@@ -793,10 +804,26 @@ class ExperimentLeaseTable:
             "estimated_seconds": lease.estimated_seconds if lease else None,
         }
 
+    def _ordered_queued_ids(self, *, exclude_deferred: bool = False) -> list[str]:
+        """Return `queued_for_experiment` IDs with `evaluation_mode=='screen'` stably prioritized first."""
+        eligible: list[str] = []
+        for eid in list(self.fifo_queue):
+            if exclude_deferred and eid in self.deferred_until_queue_change:
+                continue
+            with suppress(FileNotFoundError):
+                if self.workflow.exploration_pool.get(eid).status == "queued_for_experiment":
+                    eligible.append(eid)
+        return sorted(
+            eligible,
+            key=lambda eid: (
+                0 if eid == BASELINE_ID else (1 if self.queued_modes.get(eid) == "screen" else 2)
+            ),
+        )
+
     def snapshot_status_for_agent(self, agent_name: str) -> dict[str, object]:
         """Return structured status for `list_experiments` MCP tool calls."""
         queued_entries = []
-        for eid in list(self.fifo_queue):
+        for eid in self._ordered_queued_ids():
             with suppress(FileNotFoundError):
                 entry = self.build_item_prompt_entry(eid)
                 queued_entries.append(
@@ -849,6 +876,8 @@ class ExperimentLeaseTable:
         """Render `common/user.j2` + `template` for `agent`."""
         compacted_now = agent.reanchor_due
         enriched = dict(context)
+        enriched.setdefault("member_specialty", agent.specialty)
+        enriched.setdefault("mounted_skills", agent.mounted_skills())
         enriched.setdefault("compaction_reanchor_due", compacted_now)
         enriched.setdefault(
             "principle_reanchor_paths",
@@ -976,11 +1005,21 @@ class ExperimentLeaseTable:
         self._live_worker_agents.clear()
         self._pending_handoff_by_worker.clear()
 
+    def mark_proactive_infra_dirty(self) -> None:
+        """Re-allow idle `proactive_frontier_infra` iteration after new messages, steers, or revisions."""
+        if self.proactive_infra_ready or self.workflow.checkpoint.proactive_infra_ready:
+            self.proactive_infra_ready = False
+            self.workflow.checkpoint.proactive_infra_ready = False
+        self.notify_queue()
+
     def restore_from_checkpoint(self) -> None:
         """Reconstruct `fifo_queue`, `active_leases`, `resource_units`, and `runbook_ready` on resume."""
         self.runbook_ready = self.workflow.runbook_path.is_file()
         self.reference_adoption_resolved = self.workflow.has_baseline_item()
         self.last_infra_frontier_id = self.workflow.checkpoint.last_infra_frontier_id
+        self.proactive_infra_ready = bool(
+            self.last_infra_frontier_id and self.workflow.checkpoint.proactive_infra_ready
+        )
         self.saved_agent_names = list(self.workflow.checkpoint.experimenter_pool_agents)
         for eid, saved in self.workflow.checkpoint.interrupted_runs.items():
             with suppress(FileNotFoundError):
@@ -1054,7 +1093,7 @@ class ExperimentLeaseTable:
         event = self.item_events.setdefault(eid, asyncio.Event())
         event.clear()
         if eid not in self.fifo_queue and eid not in self.active_leases:
-            if eid == BASELINE_ID or evaluation_mode == "screen":
+            if eid == BASELINE_ID:
                 self.fifo_queue.appendleft(eid)
             else:
                 self.fifo_queue.append(eid)
@@ -1519,9 +1558,7 @@ class ExperimentLeaseTable:
             and self.saved_agent_names[worker_index] == prior_short
         ):
             self.saved_agent_names[worker_index] = (
-                agent.workgroup.allocate_successor_member_name(prior_short)
-                if preserve_seat
-                else ""
+                agent.workgroup.allocate_successor_member_name(prior_short) if preserve_seat else ""
             )
         for lease in self.active_leases.values():
             if lease.owner == prior_short:

@@ -1208,6 +1208,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                 ),
                 "experimenter_pool_agents": self.experiments.snapshot_agent_names(),
                 "last_infra_frontier_id": self.experiments.last_infra_frontier_id,
+                "proactive_infra_ready": self.experiments.proactive_infra_ready,
                 "explorer_pool_slots": self.explorers.snapshot_slot_checkpoints(),
                 "interrupted_runs": self.experiments.snapshot_interrupted_runs(),
                 "pending_agent_inboxes": self.workgroups.snapshot_pending_inboxes(),
@@ -1443,7 +1444,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         if self.watchdog_sidecar_running:
             self.request_watchdog_review("operator_intent_updated")
         self.explorers.wake_all()
-        self.experiments.notify_queue()
+        self.experiments.mark_proactive_infra_dirty()
         self.save_checkpoint()
         return relayed
 
@@ -1525,7 +1526,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             await self.relay_operator_intent_update(notice, sender="coordinator")
             return
         self.explorers.wake_all()
-        self.experiments.notify_queue()
+        self.experiments.mark_proactive_infra_dirty()
         self.save_checkpoint()
 
     async def on_external_task_revision(self, revision: TaskRevision) -> None:
@@ -1540,7 +1541,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         await self.explorers.rotate_over_quota_idle_agents()
         await self.experiments.rotate_over_quota_idle_agents()
         self.explorers.wake_all()
-        self.experiments.notify_queue()
+        self.experiments.mark_proactive_infra_dirty()
         self.save_checkpoint()
 
     def mark_watchdog_sidecar_running(self, *, running: bool) -> None:
@@ -1616,7 +1617,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         if woke_explorer:
             self.explorers.wake_all()
         if woke_experimenter:
-            self.experiments.notify_queue()
+            self.experiments.mark_proactive_infra_dirty()
         return delivered
 
     def _match_watchdog_explorer_slot(self, target: str) -> ExplorerSlot | None:

@@ -17,6 +17,7 @@ from loguru import logger
 from forersi.reporting import BASELINE_ID
 from forersi.utils.paths import write_private_text
 from forersi.utils.prompt_renderer import merge_prompts
+from forersi.workflow_runtimes.base_agent import AgentState
 from forersi.workflow_runtimes.exploration_pool import ExplorationItem
 from forersi.workflow_runtimes.host_pulse import compute_touched_file_line_deltas
 from forersi.workflow_runtimes.hygiene import find_stray_build_artifacts
@@ -26,7 +27,10 @@ from forersi.workflow_runtimes.task_pool_workflow import (
     coordinator_transcript_paths,
     operator_intent_digest,
 )
-from forersi.workflow_runtimes.turn1_briefing import should_rotate_conversation
+from forersi.workflow_runtimes.turn1_briefing import (
+    should_rotate_conversation,
+    write_pending_turn1_briefing,
+)
 from forersi.workflow_runtimes.turn_errors import (
     AgentKickedTurnError,
     AgentQuotaExhaustedError,
@@ -195,6 +199,12 @@ async def run_maintenance_subflow(
             transient_failures += 1
             if transient_failures >= workflow.config.max_attempts:
                 raise
+            if maintainer.state == AgentState.FAILED or maintainer.agent_runtime.closed:
+                await _replace_maintainer_onto_successor_seat(
+                    workflow,
+                    maintainer,
+                    reason=f"Transient turn fault on {maintainer.get_full_name()}: {transient_error}",
+                )
             logger.warning(
                 "Maintainer cycle transient error ({}/{}); retrying in 20s: {}",
                 transient_failures,
@@ -207,17 +217,43 @@ async def run_maintenance_subflow(
             role_cls = (
                 CheckerAgent if isinstance(quota_error.agent, CheckerAgent) else MaintainerAgent
             )
+            active_cid = maintainer.active_candidate_id or workflow.checkpoint.active_candidate_id
+            active_wt = resolve_active_maintainer_worktree(maintainer) if active_cid else None
+            prior_label = maintainer.get_full_name()
             if await workflow.failover_exhausted_agent(
                 quota_error,
                 required_roles=(role_cls,),
             ):
+                if (
+                    role_cls is MaintainerAgent
+                    and active_cid
+                    and active_wt is not None
+                    and workflow.saved_lead_agent_name
+                ):
+                    successor_full = (
+                        f"{workflow.lead_workgroup_name}/{workflow.saved_lead_agent_name}"
+                    )
+                    write_pending_turn1_briefing(
+                        workflow.workflow_runtime_directory,
+                        successor_full,
+                        kind="boundary",
+                        reason=f"Quota failover from {prior_label}: {quota_error}",
+                        role=MaintainerAgent.role_name,
+                        slot_reserved=True,
+                        briefing=build_slice_relay_turn1_briefing(
+                            workflow,
+                            candidate_id=active_cid,
+                            worktree_path=active_wt,
+                            summary_of_evidence=(
+                                f"Quota failover from `{prior_label}`; continue frozen slices on "
+                                f"preserved worktree `{active_wt}`."
+                            ),
+                        ),
+                    )
+                    workflow.save_checkpoint()
                 wake_reasons = ("quota_failover_retry",)
                 continue
-            error_text = str(quota_error)
-            workflow.stop_reason = error_text
-            workflow.operator_pause_reason = error_text
-            workflow.report_outcome = error_text
-            return
+            raise
         finally:
             if not completed_turn and feedback:
                 merged_feedback = "\n\n".join(
@@ -1063,6 +1099,44 @@ async def run_blind_check_passes(
 # ------------------------------------------------------------------
 # Read-only candidate resolution, working register, and line-footprint helpers
 # ------------------------------------------------------------------
+
+
+async def _replace_maintainer_onto_successor_seat(
+    workflow: ForersiMaintainWorkflow,
+    maintainer: MaintainerAgent,
+    *,
+    reason: str,
+) -> str:
+    """Retire a faulted `Maintainer` onto its generational seat successor (`maintainer-1-2`) with Turn-1 handoff."""
+    prior_full = maintainer.get_full_name()
+    active_cid = maintainer.active_candidate_id or workflow.checkpoint.active_candidate_id
+    active_wt = resolve_active_maintainer_worktree(maintainer) if active_cid else None
+    successor_name = maintainer.workgroup.allocate_successor_member_name(maintainer.agent_name)
+    workflow.set_saved_lead_agent_name(successor_name)
+    maintainer.workgroup.saved_agent_names[MaintainerAgent.role_name] = successor_name
+    await maintainer.workgroup.discard_member(maintainer, forget_saved_name=True)
+    maintainer.workgroup.saved_agent_names[MaintainerAgent.role_name] = successor_name
+    if active_cid and active_wt is not None:
+        write_pending_turn1_briefing(
+            workflow.workflow_runtime_directory,
+            f"{workflow.lead_workgroup_name}/{successor_name}",
+            kind="boundary",
+            reason=reason,
+            role=MaintainerAgent.role_name,
+            slot_reserved=True,
+            briefing=build_slice_relay_turn1_briefing(
+                workflow,
+                candidate_id=active_cid,
+                worktree_path=active_wt,
+                summary_of_evidence=(
+                    f"Recovered after fault on `{prior_full}`; continue frozen slices on "
+                    f"preserved worktree `{active_wt}`."
+                ),
+            ),
+        )
+    workflow.save_checkpoint()
+    workflow.publish_agent_states()
+    return successor_name
 
 
 def resolve_finish_target_candidate(

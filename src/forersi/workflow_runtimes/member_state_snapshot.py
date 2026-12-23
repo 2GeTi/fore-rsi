@@ -68,6 +68,8 @@ def build_member_state_entry(
     item_ids: Sequence[str] = (),
     model: str | None = None,
     effort: str | None = None,
+    specialty: str | None = None,
+    skills: Sequence[str] = (),
     active_subagents: int = 0,
     max_subagents: int = AgentConfig.DEFAULT_MAX_SUBAGENTS,
     native_session_id: str | None = None,
@@ -79,6 +81,10 @@ def build_member_state_entry(
     """Construct one canonical `agent_states.json` member entry dictionary."""
     preserved_on_pause = TERMINAL_PANE_STATES | {"quota_exhausted"}
     effective_state = "paused" if (paused_all and state not in preserved_on_pause) else state
+    clean_specialty = (
+        specialty.strip() if isinstance(specialty, str) and specialty.strip() else None
+    )
+    clean_skills = list(dict.fromkeys(str(s).strip() for s in skills if str(s).strip()))
     return {
         "workgroup": workgroup,
         "agent": agent_name,
@@ -93,6 +99,8 @@ def build_member_state_entry(
         "item_ids": [] if paused_all else [nid for nid in item_ids if nid],
         "model": model,
         "effort": effort,
+        "specialty": clean_specialty,
+        "skills": clean_skills,
         "active_subagents": 0 if paused_all else active_subagents,
         "max_subagents": max_subagents,
         "native_session_id": native_session_id,
@@ -140,6 +148,8 @@ def build_live_member_state_entry(
         item_ids=agent.active_usage_node_ids(),
         model=model,
         effort=effort,
+        specialty=agent.specialty or None,
+        skills=[s.slug for s in agent.mounted_skills()],
         active_subagents=agent.active_subagent_count(),
         max_subagents=agent.effective_max_subagents(),
         native_session_id=runtime.native_session_id(),
@@ -168,8 +178,9 @@ def build_saved_member_state_entry(
     )
     from forersi.agent_runtimes.saved_transcript import list_saved_member_transcript_files
 
-    role_configs = workflow.saved_standby_role_configs()
-    role_cfg = role_configs.get(role_name)
+    role_cfg = workflow.resolve_saved_member_agent_config(role_name, agent_name)
+    if role_cfg is None:
+        role_cfg = workflow.saved_standby_role_configs().get(role_name)
     saved_harnesses = find_saved_member_harnesses(workflow.session_directory, workgroup, agent_name)
     raw_harness = (
         saved_harnesses[0]
@@ -186,6 +197,17 @@ def build_saved_member_state_entry(
         if role_cls is not None
         else workflow.declared_role_activity_kinds().get(role_name, "execution")
     )
+    mounts_skills = (
+        role_cls.mounts_session_skills if role_cls is not None else (role_name != "Checker")
+    )
+    saved_skills: list[str] = []
+    if mounts_skills and workflow.session_skills:
+        requested = set(role_cfg.skills) if (role_cfg is not None and role_cfg.skills) else set()
+        saved_skills = [
+            skill.slug
+            for skill in workflow.session_skills
+            if not requested or skill.slug in requested or skill.name in requested
+        ]
     transcript_files = list_saved_member_transcript_files(
         workflow.session_directory, workgroup, agent_name
     )
@@ -205,6 +227,8 @@ def build_saved_member_state_entry(
         item_ids=item_ids,
         model=role_cfg.model if role_cfg is not None else None,
         effort=role_cfg.effort if role_cfg is not None else None,
+        specialty=role_cfg.specialty if role_cfg is not None else None,
+        skills=saved_skills,
         max_subagents=max_subagents,
         transcript_path=str(transcript_files[-1]) if transcript_files else None,
         paused_all=paused_all,
@@ -357,9 +381,7 @@ def publish_workflow_agent_states(
             if isinstance(raw_members, list) and raw_members:
                 for entry in raw_members:
                     if isinstance(entry, dict):
-                        if entry.get("state") not in (
-                            TERMINAL_PANE_STATES | {"quota_exhausted"}
-                        ):
+                        if entry.get("state") not in (TERMINAL_PANE_STATES | {"quota_exhausted"}):
                             entry["state"] = "paused"
                         entry["step"] = None
                         entry["turn_started_at_seconds"] = None
@@ -524,6 +546,10 @@ def _project_team_member_listing(
     active_nodes = [str(nid) for nid in raw_nodes if nid] if isinstance(raw_nodes, list) else []
     if node_filter is not None and node_filter not in active_nodes:
         return None
+    raw_skills = entry.get("skills")
+    mounted_skills = (
+        [str(s) for s in raw_skills if str(s).strip()] if isinstance(raw_skills, list) else []
+    )
     projected: dict[str, object] = {
         "member": f"{wg_val}/{ag_val}",
         "workgroup": wg_val,
@@ -531,6 +557,8 @@ def _project_team_member_listing(
         "role": role_val,
         "harness": entry.get("harness"),
         "model": entry.get("model"),
+        "specialty": entry.get("specialty"),
+        "skills": mounted_skills,
         "state": state_val,
         "active_step": entry.get("step"),
         "active_node_ids": active_nodes,

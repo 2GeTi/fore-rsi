@@ -653,8 +653,55 @@ class BaseWorkflow(ABC):
                 effort=chosen.effort,
                 max_subagents=chosen.max_subagents,
                 auto_compact_tokens=saved_team.effective_auto_compact_tokens,
+                specialty=chosen.specialty,
+                skills=chosen.skills,
             )
         return configs
+
+    def resolve_saved_member_agent_config(
+        self,
+        role_name: str,
+        agent_name: str,
+    ) -> AgentConfig | None:
+        """Resolve slice-accurate `AgentConfig` (including `specialty` and `skills`) for a saved member."""
+        task_store = getattr(self, "task", None)
+        existing_revision = (
+            getattr(task_store, "current_task", None) if task_store is not None else None
+        )
+        if existing_revision is None:
+            return None
+        saved_team = existing_revision.task_submission.agent_team
+        eff_fn = getattr(self, "effective_team_roles", None)
+        role_map = eff_fn(saved_team.roles) if callable(eff_fn) else saved_team.roles
+        allocations = [a for a in role_map.get(role_name, ()) if a.quota != 0]
+        if not allocations:
+            return self.saved_standby_role_configs().get(role_name)
+        slot_number: int | None = None
+        tail = agent_name.rsplit("-", 1)[-1]
+        if tail.isdecimal() and int(tail) >= 1:
+            slot_number = int(tail)
+        chosen = allocations[0]
+        if slot_number is not None and len(allocations) > 1:
+            running = 0
+            for alloc in allocations:
+                if alloc.quota == "unlimited":
+                    chosen = alloc
+                    break
+                running += int(alloc.quota)
+                if slot_number <= running:
+                    chosen = alloc
+                    break
+            else:
+                chosen = allocations[-1]
+        return AgentConfig(
+            harness=chosen.harness or self.config.harness_or_default,
+            model=chosen.model,
+            effort=chosen.effort,
+            max_subagents=chosen.max_subagents,
+            auto_compact_tokens=saved_team.effective_auto_compact_tokens,
+            specialty=chosen.specialty,
+            skills=chosen.skills,
+        )
 
     async def should_exit_unattached_standby(self, *, is_active: bool) -> bool:
         """Return `True` when an unactivated standby host loses all attached terminal clients."""

@@ -55,6 +55,7 @@ class SidecarWatchdogCheckpoint(LeadCheckerCheckpoint):
     expected_delta_evidence: str = ""
     horizon_mode: str = "tight"
     prior_due_reason: str = ""
+    last_heartbeat_summary: str = ""
     last_checkin_metrics: dict[str, int | float | str] = Field(default_factory=dict)
     last_reviewed_tree_digest: str = ""
     last_reviewed_file_digests: dict[str, str] = Field(default_factory=dict)

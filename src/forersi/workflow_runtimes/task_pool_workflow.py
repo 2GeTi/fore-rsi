@@ -706,6 +706,50 @@ class TaskPoolWorkflow(BaseWorkflow):
                 sender=source,
             )
 
+    def record_upstream_graduation_note(
+        self,
+        note: str,
+        *,
+        source: str = "sidecar-watchdog",
+        review_number: int | None = None,
+        inspected_paths: Sequence[str] = (),
+    ) -> Path:
+        """Append a deduplicated workflow/harness/runtime gap to `<session>/shared/upstream_graduation.md`."""
+        handoff_path = (self.shared_directory / "upstream_graduation.md").resolve()
+        handoff_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        cleaned = note.strip()
+        if not cleaned:
+            return handoff_path
+        existing = (
+            handoff_path.read_text(encoding="utf-8", errors="replace")
+            if handoff_path.is_file()
+            else ""
+        )
+        if " ".join(cleaned.split()) not in " ".join(existing.split()):
+            stamp = datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%SZ")
+            header = (
+                "# Upstream Graduation Handoff\n\n"
+                f"- Session: `{self.session_directory.resolve()}`\n\n"
+                "## Verified Workflow, Harness, and Runtime Gaps\n"
+            )
+            base = existing.rstrip() if existing.strip() else header.rstrip()
+            rev_tag = f" check-in #{review_number}" if review_number is not None else ""
+            evidence = ", ".join(f"`{p}`" for p in list(inspected_paths)[:6] if str(p).strip())
+            lines = [f"\n\n### [{stamp}] `{source}`{rev_tag}", cleaned]
+            if evidence:
+                lines.append(f"- Primary evidence: {evidence}")
+            write_private_text(handoff_path, base + "\n".join(lines) + "\n")
+        if not self.shutting_down:
+            digest = hashlib.sha256(" ".join(cleaned.split()).encode("utf-8")).hexdigest()[:12]
+            self.emit_coordinator_event(
+                kind="intent_notice",
+                source=source,
+                summary=f"Recorded upstream graduation note in `{handoff_path}`: {cleaned}",
+                coalesce_key=f"upstream_graduation:{digest}",
+                relay_to_team=False,
+            )
+        return handoff_path
+
     async def relay_operator_intent_update(
         self,
         notice: str,
@@ -2331,6 +2375,18 @@ def format_task_comments(raw_comments: Sequence[str] | str | None) -> str:
     return "\n".join(f"- {line}" for line in lines)
 
 
+def _raw_comment_items(raw_comments: Sequence[str] | str | None) -> list[str]:
+    """Return non-empty stripped comment items preserving exact verbatim user wording."""
+    if isinstance(raw_comments, str):
+        cleaned = raw_comments.strip()
+        return [cleaned] if cleaned else []
+    if not raw_comments:
+        return []
+    return [
+        comment.strip() for comment in raw_comments if isinstance(comment, str) and comment.strip()
+    ]
+
+
 def record_task_submission_intent(
     session_directory: Path,
     previous: TaskRevision | None,
@@ -2338,9 +2394,19 @@ def record_task_submission_intent(
     *,
     task_file: Path | None = None,
 ) -> None:
-    """Persist verbatim task requirements, user notes, and revision deltas into `shared/operator_intent.md`."""
+    """Persist verbatim task requirements, user notes, and revision deltas into `shared/operator_intent.md`.
+
+    Preserves 100% of historical user wording untouched while omitting verbatim duplicates of
+    already-recorded `Original task file`, `goal`, or cumulative `task_comments` items across revisions.
+    """
+    intent_path = operator_intent_file_path(session_directory)
+    existing_text = ""
+    if intent_path.is_file():
+        with suppress(OSError, UnicodeDecodeError):
+            existing_text = intent_path.read_text(encoding="utf-8", errors="replace")
+
     submission = current.task_submission
-    comments = format_task_comments(submission.task_comments)
+    current_comment_items = _raw_comment_items(submission.task_comments)
     if previous is None:
         raw_parts: list[str] = []
         if task_file is not None and task_file.expanduser().is_file():
@@ -2348,40 +2414,56 @@ def record_task_submission_intent(
                 raw_task_text = (
                     task_file.expanduser().read_text(encoding="utf-8", errors="replace").strip()
                 )
-                if raw_task_text:
+                if raw_task_text and raw_task_text not in existing_text:
                     raw_parts.append(f"Original task file (`{task_file.name}`):\n{raw_task_text}")
         goal_text = submission.goal.strip()
-        if goal_text:
+        if goal_text and goal_text not in existing_text:
             raw_parts.append(f"Goal:\n{goal_text}")
+        new_initial_comments = [c for c in current_comment_items if c not in existing_text]
+        comments = format_task_comments(new_initial_comments)
         interpreted_parts: list[str] = []
         if comments:
             interpreted_parts.append(comments)
         if submission.constraints.stop_conditions:
-            interpreted_parts.append(
-                f"Stop conditions: {list(submission.constraints.stop_conditions)}"
-            )
+            stop_line = f"Stop conditions: {list(submission.constraints.stop_conditions)}"
+            if stop_line not in existing_text:
+                interpreted_parts.append(stop_line)
         if submission.constraints.common_constraints:
-            interpreted_parts.append(
-                f"Common invariants: {dict(submission.constraints.common_constraints)}"
-            )
+            common_line = f"Common invariants: {dict(submission.constraints.common_constraints)}"
+            if common_line not in existing_text:
+                interpreted_parts.append(common_line)
         if raw_parts or interpreted_parts:
             record_operator_intent(
                 session_directory,
                 source=f"Task requirements (revision #{current.revision_number})",
-                note="\n\n".join(raw_parts) if raw_parts else goal_text,
+                note="\n\n".join(raw_parts) if raw_parts else (goal_text or comments),
                 interpreted_intent="\n".join(interpreted_parts) if interpreted_parts else None,
             )
         return
+
     previous_submission = previous.task_submission
-    previous_comments = format_task_comments(previous_submission.task_comments)
+    prior_comment_set = set(_raw_comment_items(previous_submission.task_comments))
+    added_comment_items = [
+        item
+        for item in current_comment_items
+        if item not in prior_comment_set and item not in existing_text
+    ]
     deltas: list[str] = []
-    if submission.goal.strip() != previous_submission.goal.strip():
-        deltas.append(f"- Updated `goal`: {submission.goal.strip()}")
-    if comments and comments != previous_comments:
-        deltas.append(f"Task notes (`task_comments`):\n{comments}")
+    goal_now = submission.goal.strip()
+    if goal_now and goal_now != previous_submission.goal.strip() and goal_now not in existing_text:
+        deltas.append(f"- Updated `goal`: {goal_now}")
+    if added_comment_items:
+        deltas.append(f"Task notes (`task_comments`):\n{format_task_comments(added_comment_items)}")
     if submission.constraints.stop_conditions != previous_submission.constraints.stop_conditions:
         deltas.append(
             f"- Updated `stop_conditions`: {list(submission.constraints.stop_conditions)}"
+        )
+    if (
+        submission.constraints.common_constraints
+        != previous_submission.constraints.common_constraints
+    ):
+        deltas.append(
+            f"- Updated `common_constraints`: {dict(submission.constraints.common_constraints)}"
         )
     if deltas:
         record_operator_intent(
