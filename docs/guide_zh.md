@@ -197,10 +197,10 @@ ForeRSI 原生调度 Pi、OpenAI Codex、Claude Code 与 Google Antigravity 四�
 
 | 后端参数 | 前景交互登录方式 | 无头环境常用凭据变量 | 配置目录覆盖变量 |
 | --- | --- | --- | --- |
-| `pi` | 内置供应商选择界面（支持 Google AI Ultra、ChatGPT Codex 等订阅 OAuth 与各家 API Key） | `OPENAI_API_KEY`、`ANTHROPIC_API_KEY`、`DEEPSEEK_API_KEY`、`OPENROUTER_API_KEY`、`MOONSHOT_API_KEY`、`GEMINI_API_KEY`、`GOOGLE_API_KEY`、`XAI_API_KEY`、`MISTRAL_API_KEY`、`GROQ_API_KEY` | `PI_CODING_AGENT_DIR` |
-| `codex` | 浏览器登录、设备码或 API Key | `OPENAI_API_KEY` 或先执行 `codex login --with-api-key` | `CODEX_HOME` |
-| `claude` | Claude 订阅账号或 Console OAuth | `ANTHROPIC_API_KEY` 或 `CLAUDE_CODE_OAUTH_TOKEN` | `CLAUDE_CONFIG_DIR` |
-| `agy` | Antigravity 登录或 Gemini Key | `GEMINI_API_KEY`，或设 `AGY_ADC_AUTH=true` 使用 `gcloud` ADC | 默认用户配置目录 |
+| `pi` | 内置供应商选择界面（支持 Google AI Ultra、ChatGPT Codex 等订阅 OAuth 与各家 API Key） | `PI_API_KEYS`（`provider:key` 多密钥池），或单供应商 `OPENAI_API_KEY`、`ANTHROPIC_API_KEY`、`DEEPSEEK_API_KEY`、`OPENROUTER_API_KEY`、`MOONSHOT_API_KEY`、`GEMINI_API_KEY`、`GOOGLE_API_KEY`、`XAI_API_KEY`、`MISTRAL_API_KEY`、`GROQ_API_KEY` | `PI_CODING_AGENT_DIR` |
+| `codex` | 浏览器登录、设备码或 API Key | `OPENAI_API_KEY`、`OPENAI_API_KEYS` 或先执行 `codex login --with-api-key` | `CODEX_HOME` |
+| `claude` | Claude 订阅账号或 Console OAuth | `ANTHROPIC_API_KEY`、`ANTHROPIC_API_KEYS` 或 `CLAUDE_CODE_OAUTH_TOKEN` | `CLAUDE_CONFIG_DIR` |
+| `agy` | Antigravity 登录或 Gemini Key | `GEMINI_API_KEY`、`GEMINI_API_KEYS`，或设 `AGY_ADC_AUTH=true` 使用 `gcloud` ADC | 默认用户配置目录 |
 
 在 `pi` 后端下，若订阅计划与按量 API 同时提供同名模型，建议写成 `google-ai-ultra/gemini-4-carbon` 或 `openai-codex/gpt-5.4` 这类带供应商前缀的标识。启动前核验凭据时会直接定位到对应订阅通道，避免多供应商同名模型产生歧义。
 
@@ -252,10 +252,16 @@ ForeRSI 将单场会话的账单消耗与账号剩余额度分开记录，支持
 
 在本地运行中或可恢复的会话里，切到 `Work progress` 按 `b` 可打开账号与预算面板（已结束的根会话与 `--ssh` 远程镜像不查本机账号余量）：
 
-- 目录隔离多账号：在 Codex、Claude Code 与 Pi 下点击新增账号按钮，会在独立配置目录中调用原生 CLI 登录，不会覆盖宿主机全局默认凭据。登录成功才启用新账号，中途按 `Ctrl+C` 取消不影响原账号；运行中的成员会在回合边界平滑切换并保留对话上下文。
-- Antigravity 换号、在线切换 OAuth 订阅与多密钥分片：桌面端使用操作系统钥匙串保存单实例登录态，点击换号按钮会原地运行 `agy acp --login`。在面板内 Antigravity 下方的认证模式行中，你可以一键将会话切回本机 Antigravity OAuth 订阅，也可以填入一把或多把显式授权的 Gemini API Key（逗号或空格分隔，以 `0600` 权限写入 `<session>/runtime/harnesses/agy/api_keys.json`，或通过 `GEMINI_API_KEYS="keyA,keyB"` 及 `<session>/runtime/harnesses/agy/api_key` 传入）。ForeRSI 不会在 OAuth 订阅额度耗尽时自动滑落到付费 API 密钥池；显式启用密钥后，各成员槽位固定绑定同一把密钥以保留提示词缓存，运行中切换订阅或更新密钥会在各成员下一轮启动时直接热生效，无需暂停或重启会话。
+- 目录隔离多账号：在 Codex、Claude Code 与 Pi 下点击新增账号按钮，会在独立配置目录中调用原生 CLI 登录，不改动宿主机全局默认凭据。登录完成后新账号才会生效；运行中的成员在回合边界自动切换并保留原有对话历史。
+- Antigravity 钥匙串换号：桌面端使用操作系统钥匙串保存单实例登录态，点击换号按钮会原地运行 `agy acp --login`，并在各成员下一轮启动时热生效。
 - 额度与 API 余额：面板展示 Codex、Claude Code 与 Antigravity 的滚动窗口剩余比例与重置时刻；当 Pi 启用标准 DeepSeek、OpenRouter 或 Moonshot 密钥时，同步展示可用余额。
 - 本地缓存刷新：查询结果在本地缓存 5 分钟，关闭面板后不会在后台轮询；需要最新读数时点击面板内的刷新按钮。
+
+四个后端行右侧均提供 `[API Key]` 入口，用于按当前会话配置按量付费密钥池（以 `0600` 权限保存在 `<session>/runtime/harnesses/<agy|codex|claude|pi>/api_keys.json`）：
+
+- 显式人工授权：OAuth 订阅额度耗尽时，ForeRSI 不会自动滑落到付费 API 密钥池。只有当你在当前会话显式填入并启用密钥（或在命令行传入 `GEMINI_API_KEYS`、`OPENAI_API_KEYS`、`ANTHROPIC_API_KEYS`、`PI_API_KEYS`）时才会走按量密钥；点击 `[用 OAuth 订阅]` 或 `[用本机账号]` 可在下一轮直接切回订阅或本地账号。
+- 按成员槽位固定分流：填入多把以逗号或空格分隔的密钥时（`pi` 后端可写成 `deepseek:sk-...` 这类带供应商前缀的形式），每个成员槽位跨轮次固定绑定同一把密钥，既保留各成员的提示词缓存，又成倍放大单把密钥的每分钟请求与消费速率上限。
+- 1-Token 真实生成验活与限流隔离：保存密钥或启动预检时，系统会并发向每把密钥发送 1 个 Token 的最小生成请求，替代免配额的模型列表检查。遇到 `401`（密钥无效）或 `403`（未开启计费或无权限）会按序号与尾号掩码提示具体原因并拦截保存；若多把密钥中有部分触发 `429` 月度消费封顶而其余密钥正常，系统会自动将触顶密钥记入 `disabled_keys` 隔离并启用剩余可用密钥分流，防止探索槽位分到失效密钥。
 
 ### 后台启动、重连面板与开启弹性槽位
 

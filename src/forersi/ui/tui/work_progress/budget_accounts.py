@@ -27,6 +27,7 @@ from forersi.agent_runtimes.account_profiles import (
     ISOLATED_PROFILE_HARNESSES,
     SavedAccountProfile,
     active_account_profile_stamp,
+    describe_session_auth,
     format_compact_eta_seconds,
     inspect_local_harness_account,
     list_account_profiles,
@@ -247,18 +248,36 @@ def probe_harness_account_status(
             color = "#64748b"
         return HarnessAccountStatus(normalized, provider_title, badge, color, False, False)
     snapshot = inspect_local_harness_account(normalized)
-    session_agy_keys: tuple[str, ...] = ()
-    explicit_agy_oauth = False
-    if normalized == "antigravity":
-        from forersi.agent_runtimes.antigravity.runtime import AntigravityAgentRuntime
+    session_auth = describe_session_auth(normalized, session_directory)
+    has_session_keys = session_auth.mode == "api_key" and bool(session_auth.all_keys)
+    healthy_session_keys = session_auth.healthy_keys if has_session_keys else ()
+    explicit_oauth = session_auth.mode == "oauth"
 
-        agy_mode, session_agy_keys = AntigravityAgentRuntime.describe_session_auth_mode(
-            session_directory
+    if has_session_keys and not healthy_session_keys:
+        total_keys = len(session_auth.all_keys)
+        if is_zh:
+            capped_badge = (
+                f"! API Key (0/{total_keys} 把可用，需更换)"
+                if total_keys > 1
+                else "! API Key 限流或失效，需更换"
+            )
+        else:
+            capped_badge = (
+                f"! API key (0/{total_keys} usable, replace)"
+                if total_keys > 1
+                else "! API key capped/invalid, replace"
+            )
+        return HarnessAccountStatus(
+            normalized,
+            provider_title,
+            capped_badge,
+            COLOR_AMBER,
+            snapshot.cli_installed,
+            False,
         )
-        explicit_agy_oauth = agy_mode == "oauth"
 
-    effective_signed_in = bool(session_agy_keys) or (
-        snapshot.has_oauth if explicit_agy_oauth else snapshot.signed_in
+    effective_signed_in = bool(healthy_session_keys) or (
+        snapshot.has_oauth if explicit_oauth else snapshot.signed_in
     )
     if not snapshot.cli_installed and not effective_signed_in:
         return HarnessAccountStatus(
@@ -271,7 +290,7 @@ def probe_harness_account_status(
         )
     if effective_signed_in:
         effective_notice = quota_notice
-        if effective_notice is not None:
+        if effective_notice is not None and not healthy_session_keys:
             _, profile_generation, _ = active_account_profile_stamp(normalized)
             if normalized in ISOLATED_PROFILE_HARNESSES:
                 profiles = list_account_profiles(normalized)
@@ -297,22 +316,34 @@ def probe_harness_account_status(
                     for m in notice_models
                 ):
                     effective_notice = None
-        if session_agy_keys:
-            key_count = len(session_agy_keys)
-            if key_count > 1:
+        if healthy_session_keys:
+            healthy_count = len(healthy_session_keys)
+            total_count = len(session_auth.all_keys)
+            if total_count > 1 and healthy_count < total_count:
                 base = (
-                    f"✓ Gemini API Key ({key_count} 把按槽位分流)"
+                    f"✓ API Key ({healthy_count}/{total_count} 把按槽位分流)"
                     if is_zh
-                    else f"✓ Gemini API key ({key_count} slot-pinned)"
+                    else f"✓ API key ({healthy_count}/{total_count} slot-pinned)"
+                )
+            elif healthy_count > 1:
+                base = (
+                    f"✓ API Key ({healthy_count} 把按槽位分流)"
+                    if is_zh
+                    else f"✓ API key ({healthy_count} slot-pinned)"
                 )
             else:
-                base = "✓ Gemini API Key" if is_zh else "✓ Gemini API key"
+                base = "✓ API Key" if is_zh else "✓ API key"
             email_suffix = ""
-        elif explicit_agy_oauth:
+        elif explicit_oauth and normalized == "antigravity":
             base = "✓ OAuth 订阅" if is_zh else "✓ OAuth"
             email_suffix = f" ({mask_email_short(snapshot.identity)})" if snapshot.identity else ""
         else:
-            api_only = normalized != "pi" and snapshot.has_api_key and not snapshot.has_oauth
+            api_only = (
+                not explicit_oauth
+                and normalized != "pi"
+                and snapshot.has_api_key
+                and not snapshot.has_oauth
+            )
             base = (
                 ("✓ API Key" if api_only else "✓ 已登录")
                 if is_zh
@@ -330,7 +361,7 @@ def probe_harness_account_status(
             tag = "部分限流，已接力" if is_zh else "partial quota, failover active"
             detail = (
                 f" ({mask_email_short(snapshot.identity)} · {tag})"
-                if (snapshot.identity and not session_agy_keys)
+                if (snapshot.identity and not healthy_session_keys)
                 else f" ({tag})"
             )
             badge, color = f"{base}{detail}", COLOR_GREEN

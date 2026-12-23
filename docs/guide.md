@@ -199,10 +199,10 @@ Launch `forersi` interactively once to follow guided terminal sign-in for any un
 
 | `--harness` | Interactive sign-in | Headless API or token variables | Profile directory override |
 | --- | --- | --- | --- |
-| `pi` | Built-in provider selector (subscription OAuth such as Google AI Ultra or ChatGPT Codex, plus API keys) | `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `DEEPSEEK_API_KEY`, `OPENROUTER_API_KEY`, `MOONSHOT_API_KEY`, `GEMINI_API_KEY`, `GOOGLE_API_KEY`, `XAI_API_KEY`, `MISTRAL_API_KEY`, `GROQ_API_KEY` | `PI_CODING_AGENT_DIR` |
-| `codex` | Browser login, device code, or API key | `OPENAI_API_KEY`, or run `codex login --with-api-key` | `CODEX_HOME` |
-| `claude` | Claude subscription or Console OAuth | `ANTHROPIC_API_KEY` or `CLAUDE_CODE_OAUTH_TOKEN` | `CLAUDE_CONFIG_DIR` |
-| `agy` | Antigravity sign-in or Gemini API key | `GEMINI_API_KEY`, or set `AGY_ADC_AUTH=true` with `gcloud` ADC | Default user config |
+| `pi` | Built-in provider selector (subscription OAuth such as Google AI Ultra or ChatGPT Codex, plus API keys) | `PI_API_KEYS` (`provider:key` pool), or single-provider `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `DEEPSEEK_API_KEY`, `OPENROUTER_API_KEY`, `MOONSHOT_API_KEY`, `GEMINI_API_KEY`, `GOOGLE_API_KEY`, `XAI_API_KEY`, `MISTRAL_API_KEY`, `GROQ_API_KEY` | `PI_CODING_AGENT_DIR` |
+| `codex` | Browser login, device code, or API key | `OPENAI_API_KEY`, `OPENAI_API_KEYS`, or `codex login --with-api-key` | `CODEX_HOME` |
+| `claude` | Claude subscription or Console OAuth | `ANTHROPIC_API_KEY`, `ANTHROPIC_API_KEYS`, or `CLAUDE_CODE_OAUTH_TOKEN` | `CLAUDE_CONFIG_DIR` |
+| `agy` | Antigravity sign-in or Gemini API key | `GEMINI_API_KEY`, `GEMINI_API_KEYS`, or `AGY_ADC_AUTH=true` with `gcloud` ADC | Default user config |
 
 When a model name exists on both a Pi subscription plan and an API-key catalog, prefix it with the provider ID, such as `google-ai-ultra/gemini-4-carbon` or `openai-codex/gpt-5.4`. Passing `provider/model` on `pi` routes pre-launch authentication directly to that subscription provider without ambiguity.
 
@@ -254,10 +254,16 @@ ForeRSI tracks session spend separately from provider account balances so you ca
 
 In a running or resumable local session, focus `Work progress` and press `b` to open the Accounts & Budgets panel (completed root sessions and `--ssh` mirrors skip local balance queries):
 
-- Directory-isolated profiles: Clicking add-account under Codex, Claude Code, or Pi runs native CLI login inside an isolated profile directory without touching global credentials on the host. Profiles activate only after login succeeds, so cancelling with `Ctrl+C` leaves your active account intact, and running agents pick up account switches between turns without losing chat history.
-- Antigravity login, live OAuth switch, and multi-key sharding: Desktop login uses a single OS Keychain session, so clicking switch runs `agy acp --login` in place. Inside the Accounts & Budgets row for Antigravity, you can switch a live session back to your local Antigravity OAuth subscription in one click or paste one or more explicitly authorized Gemini API keys (comma- or space-separated, stored mode `0600` in `<session>/runtime/harnesses/agy/api_keys.json`, or supplied ahead of time via `GEMINI_API_KEYS="keyA,keyB"` or `<session>/runtime/harnesses/agy/api_key`). ForeRSI never silently falls back from an exhausted OAuth subscription to a paid API key pool; when keys are authorized, each member slot stays deterministically pinned to one key to preserve prompt caches and picks up auth mode changes on its next turn without pausing or restarting the session.
+- Directory-isolated profiles: Clicking add-account under Codex, Claude Code, or Pi runs native CLI login inside an isolated profile directory without touching host-wide credentials. Profiles activate only after login finishes, and running agents pick up account switches between turns while keeping their chat history.
+- Antigravity OS Keychain login: Desktop Antigravity keeps a single OS Keychain session, so clicking switch runs `agy acp --login` in place and refreshes running members on their next turn.
 - Subscription windows and API balances: Displays rolling remaining percentages and reset timestamps for Codex, Claude Code, and Antigravity, plus live API balances for Pi when standard DeepSeek, OpenRouter, or Moonshot keys are active.
 - Cached queries: Readings cache locally for 5 minutes with zero background polling while closed; click the refresh button inside the panel to re-query immediately.
+
+Every backend row in Accounts & Budgets also includes an `[API Key]` toggle for session-scoped pay-as-you-go key pools (`<session>/runtime/harnesses/<agy|codex|claude|pi>/api_keys.json`, permissions `0600`):
+
+- Explicit authorization only: ForeRSI never falls back automatically from an exhausted OAuth subscription to a paid API key pool. Paid keys take effect only when you enter and apply them for that session (or pass `GEMINI_API_KEYS`, `OPENAI_API_KEYS`, `ANTHROPIC_API_KEYS`, or `PI_API_KEYS` on the command line), and clicking `[Use OAuth]` or `[Use Account]` switches the session back to local subscription or profile credentials on the next turn.
+- Deterministic slot pinning: When you supply multiple comma- or space-separated keys (on `pi`, prefix keys with the provider name when needed, such as `deepseek:sk-...`), each member slot binds deterministically to one key across turns. That keeps per-member prompt caches warm while multiplying per-key request and spend-rate ceilings.
+- 1-token generation check and cap quarantine: Applying keys or starting a session runs a concurrent 1-token generation check against each key rather than a quota-exempt model list check. Keys rejected with `401` (invalid key) or `403` (billing or permission denied) block the update with per-key diagnostics, while keys hitting a `429` monthly spending cap alongside healthy keys are quarantined into `disabled_keys` automatically so active slots use only verified keys.
 
 ### Run detached, reattach, and use elastic slots
 

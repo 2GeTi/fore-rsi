@@ -23,18 +23,26 @@ from mcp.server.mcpserver.exceptions import ToolError
 from forersi.agent_runtimes.account_profiles import (
     ISOLATED_PROFILE_HARNESSES,
     SIGNED_OUT_PROFILE_ID,
+    SessionApiKeyEntry,
+    SessionAuthMode,
     activate_account_profile,
     active_account_profile_id,
     active_account_profile_stamp,
     classify_profile_quota_or_auth_fault,
+    describe_session_auth,
     extract_quota_reset_timestamp,
+    infer_enclosing_session_dir,
     is_burst_rate_limit_fault,
     list_account_profiles,
     maybe_prefer_healthy_pi_oauth_profile,
     models_match_quota_key,
     parse_burst_retry_delay_seconds,
+    probe_session_api_key_pool,
     record_profile_quota_exhausted,
     select_healthy_backup_profile,
+    select_member_session_api_key,
+    session_key_launch_overrides,
+    session_member_credential_tag,
 )
 from forersi.agent_runtimes.context_window import resolve_auto_compact_tokens
 from forersi.agent_runtimes.ephemeral import (
@@ -109,6 +117,7 @@ class BudgetCapableEphemeralRuntime(Protocol):
         *,
         model: str | None = None,
         timeout_seconds: float | None = None,
+        context_scope_root: Path | None = None,
     ) -> str | None:
         """Resolve the effective model identifier used by `run_ephemeral_subagent`."""
         ...
@@ -147,7 +156,7 @@ class AgentRuntime(ABC):
     supports_ephemeral_subagent: ClassVar[bool] = False
     supports_ephemeral_budget: ClassVar[bool] = False
     TERMINAL_READY_TIMEOUT_MS: ClassVar[int] = 90_000
-    launched_profile_stamp: tuple[str, int, int] | None = None
+    launched_profile_stamp: tuple[str, int, int, str] | None = None
     profile_reload_pending: bool = False
     turn_in_progress: bool = False
     pending_delivery: MessageDeliveryMode | None = None
@@ -230,8 +239,11 @@ class AgentRuntime(ABC):
         self.last_headless_preview_at = 0.0
         self.headless_preview_dirty = False
         self.headless_preview_task: asyncio.Task[None] | None = None
-        self.launched_profile_stamp: tuple[str, int, int] | None = active_account_profile_stamp(
-            self.harness_name
+        self._launched_session_key_entry: SessionApiKeyEntry | None = (
+            self.resolve_member_api_key_entry()
+        )
+        self.launched_profile_stamp: tuple[str, int, int, str] | None = (
+            self.current_credential_stamp()
         )
         self.config_restart_pending = False
         self.profile_reload_pending = False
@@ -1032,27 +1044,115 @@ class AgentRuntime(ABC):
         """Return whether this member currently has an active persisted conversation to resume in place."""
         return self.has_saved_member(self.workflow_directory, self.workgroup_name, self.agent_name)
 
+    def resolve_member_api_key_entry(self) -> SessionApiKeyEntry | None:
+        """Resolve this member slot's deterministically pinned session API key, if configured."""
+        return select_member_session_api_key(
+            self.harness_name,
+            self.workflow_directory,
+            self.workgroup_name,
+            self.agent_name,
+            default_model=self.agent_config.model,
+        )
+
+    def session_auth_mode(self) -> SessionAuthMode:
+        """Return `'api_key'`, `'oauth'`, or `'default'` for this member's enclosing session."""
+        return describe_session_auth(
+            self.harness_name,
+            self.workflow_directory,
+            default_model=self.agent_config.model,
+        ).mode
+
+    def member_session_key_overrides(self) -> dict[str, str | None]:
+        """Return environment and slot-home overrides enforcing this member's session auth mode."""
+        return session_key_launch_overrides(
+            self.harness_name,
+            self.workflow_directory,
+            entry=self.resolve_member_api_key_entry(),
+            auth_mode=self.session_auth_mode(),
+        )
+
+    def current_credential_stamp(self) -> tuple[str, int, int, str]:
+        """Return `(profile_id, generation, mtime_ns, session_cred_tag)` in `<0.1ms`."""
+        profile_id, generation, stamp_ns = active_account_profile_stamp(self.harness_name)
+        cred_tag = session_member_credential_tag(
+            self.harness_name,
+            self.workflow_directory,
+            self.workgroup_name,
+            self.agent_name,
+            default_model=self.agent_config.model,
+        )
+        return (profile_id, generation, stamp_ns, cred_tag)
+
+    def on_session_credentials_updated(self) -> None:
+        """Hook called when dormant member credentials change before the next turn wakes."""
+
     def sync_profile_reload_if_needed(self) -> bool:
-        """Flag `profile_reload_pending` in `<0.05ms` if the harness active account profile changed."""
-        current_stamp = active_account_profile_stamp(self.harness_name)
+        """Flag `profile_reload_pending` in `<0.1ms` when active profile or session key changed."""
+        current_stamp = self.current_credential_stamp()
         if self.launched_profile_stamp is None:
             self.launched_profile_stamp = current_stamp
+            self._launched_session_key_entry = self.resolve_member_api_key_entry()
             return self.profile_reload_pending
         if current_stamp != self.launched_profile_stamp:
+            if self.dormant:
+                self.launched_profile_stamp = current_stamp
+                self._launched_session_key_entry = self.resolve_member_api_key_entry()
+                self.on_session_credentials_updated()
+                return self.profile_reload_pending
             self.config_restart_pending = True
             self.profile_reload_pending = True
             return True
         return self.profile_reload_pending
 
     def acknowledge_profile_reload(self) -> None:
-        """Clear pending config/profile reload flags after starting or reconnecting onto active profile."""
-        self.launched_profile_stamp = active_account_profile_stamp(self.harness_name)
+        """Clear pending config/profile reload flags after starting or reconnecting onto active credentials."""
+        self.launched_profile_stamp = self.current_credential_stamp()
+        self._launched_session_key_entry = self.resolve_member_api_key_entry()
         self.config_restart_pending = False
         self.profile_reload_pending = False
 
     async def try_reload_mid_turn_credentials(self) -> bool:
-        """Return `True` after refreshing runtime credentials when the operator switched accounts mid-turn."""
-        return False
+        """Reload member credentials without pausing when profile/keys changed or one pool key hit cap."""
+        if self.closed:
+            return False
+        prior_stamp = self.launched_profile_stamp
+        current_stamp = self.current_credential_stamp()
+        if current_stamp == prior_stamp and self._launched_session_key_entry is not None:
+            snapshot = describe_session_auth(
+                self.harness_name,
+                self.workflow_directory,
+                default_model=self.agent_config.model,
+            )
+            if snapshot.mode == "api_key" and len(snapshot.all_keys) > 1:
+                report = await probe_session_api_key_pool(
+                    self.harness_name,
+                    self.workflow_directory,
+                    default_model=self.agent_config.model,
+                    use_cache=False,
+                    persist_quarantine=True,
+                )
+                if report.quarantined_verdicts and report.healthy_entries:
+                    logger.warning("{}", report.format_quarantine_notice(is_zh=False))
+                current_stamp = self.current_credential_stamp()
+
+        if current_stamp == prior_stamp:
+            return False
+        if self.session_auth_mode() == "api_key" and self.resolve_member_api_key_entry() is None:
+            return False
+
+        self.notify_auth_required(False)
+        if not self.dormant:
+            if self.headless_active:
+                await self.suspend_to_dormant_pane()
+                self.prepare_dormant_identity(system_prompt=self.effective_system_prompt())
+                self.acknowledge_profile_reload()
+                return True
+            self.config_restart_pending = True
+            self.profile_reload_pending = True
+            return await self.reconnect(initial_state=self.current_pane_state)
+        self.prepare_dormant_identity(system_prompt=self.effective_system_prompt())
+        self.acknowledge_profile_reload()
+        return True
 
     def effective_working_directory(self) -> Path:
         """Return the directory passed as process `cwd` for panes and headless background turns."""
@@ -1062,11 +1162,13 @@ class AgentRuntime(ABC):
         """Return whether this member's terminal pane and control transport are still live."""
         if self.closed:
             return False
-        if self.dormant or self.headless_active:
+        if self.dormant:
             return self.pane_id is not None or self.workspace_id == ""
         self.sync_profile_reload_if_needed()
         if self.profile_reload_pending and not self.turn_active:
             return False
+        if self.headless_active:
+            return self.pane_id is not None or self.workspace_id == ""
         try:
             return await self.get_agent() is not None
         except (OSError, subprocess.CalledProcessError, ValueError):
@@ -1122,6 +1224,52 @@ class AgentRuntime(ABC):
                 dormant=target_dormant,
             )
             return True
+
+    @classmethod
+    async def check_session_api_keys_ready(
+        cls,
+        *,
+        model: str | None = None,
+        session_dir: Path | None = None,
+    ) -> bool | None:
+        """Return `True`/`False` via 1-token check when session API keys are active, else `None`."""
+        snapshot = describe_session_auth(cls.harness_name, session_dir, default_model=model)
+        if snapshot.mode != "api_key":
+            return None
+        report = await probe_session_api_key_pool(
+            cls.harness_name,
+            session_dir,
+            default_model=model,
+            use_cache=True,
+            persist_quarantine=True,
+        )
+        if report.quarantined_verdicts and report.healthy_entries:
+            logger.warning("{}", report.format_quarantine_notice(is_zh=False))
+        return bool(report.healthy_entries)
+
+    @classmethod
+    async def verify_session_api_keys_or_exit(
+        cls,
+        *,
+        model: str | None = None,
+        session_dir: Path | None = None,
+    ) -> bool:
+        """Verify active session API keys with 1-token probes; return `False` when not in key mode."""
+        snapshot = describe_session_auth(cls.harness_name, session_dir, default_model=model)
+        if snapshot.mode != "api_key":
+            return False
+        report = await probe_session_api_key_pool(
+            cls.harness_name,
+            session_dir,
+            default_model=model,
+            use_cache=True,
+            persist_quarantine=True,
+        )
+        if not report.healthy_entries:
+            raise SystemExit(f"forersi: {report.format_failure_summary(is_zh=False)}")
+        if report.quarantined_verdicts:
+            logger.warning("{}", report.format_quarantine_notice(is_zh=False))
+        return True
 
     @classmethod
     async def can_open_standby(
@@ -1838,10 +1986,17 @@ class AgentRuntime(ABC):
         started_at = time.monotonic()
         tried_profiles: set[str] = set()
         burst_retries = 0
+        key_failover_retries = 0
         harness_key = cls.harness_name
         supports_profiles = harness_key in ISOLATED_PROFILE_HARNESSES
+        inferred_session = infer_enclosing_session_dir(
+            (context_scope_root, cwd, *extra_directories)
+        )
         prior_usage: EphemeralSubagentResult | None = None
-        if harness_key == "pi":
+        if (
+            harness_key == "pi"
+            and describe_session_auth("pi", inferred_session, default_model=model).mode != "api_key"
+        ):
             maybe_prefer_healthy_pi_oauth_profile(model=model)
 
         while True:
@@ -1872,6 +2027,7 @@ class AgentRuntime(ABC):
                         executable,
                         model=model,
                         timeout_seconds=remaining_timeout,
+                        context_scope_root=inferred_session or context_scope_root or cwd,
                     )
                 except TimeoutError as exc:
                     if (
@@ -2004,6 +2160,26 @@ class AgentRuntime(ABC):
                         tried_profiles.discard(current_profile)
                         continue
                 is_quota_fault, is_auth_fault = classify_profile_quota_or_auth_fault(detail)
+                if is_quota_fault or is_auth_fault:
+                    session_snap = describe_session_auth(
+                        harness_key, inferred_session, default_model=model
+                    )
+                    if (
+                        session_snap.mode == "api_key"
+                        and len(session_snap.all_keys) > 1
+                        and key_failover_retries < len(session_snap.all_keys) - 1
+                    ):
+                        report = await probe_session_api_key_pool(
+                            harness_key,
+                            inferred_session,
+                            default_model=model,
+                            use_cache=False,
+                            persist_quarantine=True,
+                        )
+                        if report.healthy_entries:
+                            key_failover_retries += 1
+                            tried_profiles.discard(current_profile)
+                            continue
                 if supports_profiles and (is_quota_fault or is_auth_fault):
                     now = time.time()
                     live_model = (

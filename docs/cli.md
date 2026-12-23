@@ -132,8 +132,8 @@ Non-session management subcommands write diagnostic logs to standard error. Work
 | `PI_CODING_AGENT_DIR` | Override Pi profile directory (`~/.pi/agent` by default) |
 | `CODEX_HOME` | Override Codex profile directory |
 | `CLAUDE_CONFIG_DIR` | Override Claude Code configuration directory |
-| `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `CLAUDE_CODE_OAUTH_TOKEN`, `GEMINI_API_KEY`, `GOOGLE_API_KEY` | Headless backend credentials read at launch or `resume`; for `agy`, switching in Accounts & Budgets, writing `<session>/runtime/harnesses/agy/api_key` (`0600`), or passing a new `GEMINI_API_KEY` to `forersi resume` refreshes credentials in place without restarting `forersi-terminal` |
-| `GEMINI_API_KEYS` | Comma- or whitespace-separated explicit `GEMINI_API_KEY` pool sharded deterministically per `--harness agy` member slot (overridden per session in Accounts & Budgets or `<session>/runtime/harnesses/agy/api_keys.json` across `oauth` and `api_key` modes, hot-reloaded at turn boundaries) |
+| `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `CLAUDE_CODE_OAUTH_TOKEN`, `GEMINI_API_KEY`, `GOOGLE_API_KEY` | Headless backend credentials read at launch or `resume`; switching modes in Accounts & Budgets, writing `<session>/runtime/harnesses/<harness>/api_key` (`0600`), or passing updated keys to `forersi resume` refreshes credentials in place without restarting `forersi-terminal` |
+| `GEMINI_API_KEYS`, `OPENAI_API_KEYS`, `ANTHROPIC_API_KEYS`, `PI_API_KEYS` | Comma- or whitespace-separated explicit API key pools sharded deterministically per member slot across `agy`, `codex`, `claude`, and `pi` (`PI_API_KEYS` accepts `provider:key` tokens such as `deepseek:sk-...`); verified by a 1-token generation check and configurable live per session in Accounts & Budgets or `<session>/runtime/harnesses/<harness>/api_keys.json` (`0600`) |
 | `DEEPSEEK_API_KEY`, `OPENROUTER_API_KEY`, `MOONSHOT_API_KEY` | Pi provider keys and live balance endpoints queried in Accounts & Budgets |
 | `AGY_ADC_AUTH` | Set `true` to authenticate Antigravity with Google Cloud ADC (`gcloud auth application-default login`) |
 | `CLAUDE_CODE_MAX_CONTEXT_TOKENS`, `CLAUDE_CODE_DISABLE_1M_CONTEXT`, `CLAUDE_CODE_AUTO_COMPACT_WINDOW`, `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE` | Control Claude Code 1M context upgrades, custom gateway limits, and auto-compaction thresholds |
@@ -175,6 +175,6 @@ Shared user-level files outside individual sessions live in standard OS director
 | `<user_config_dir>/pricing.toml` | Custom per-1M-token USD pricing overrides checked before built-in tables |
 | `<user_config_dir>/skills/` | Optional user-level private Agent Skills searched by `--skill` |
 | `<user_state_dir>/sessions.sqlite3` | Local index mapping `--session` short names to canonical session directories |
-| `<user_state_dir>/account_profiles/` | Directory-isolated account profiles, active account markers, and quota state ledgers |
+| `<user_state_dir>/account_profiles/` | Directory-isolated account profiles, active account markers, quota state ledgers, and digest-only 1-token API key probe caches |
 | `<user_state_dir>/subscription_quota/` | 5-minute cached provider quota snapshots |
 | `<user_state_dir>/remote_sessions/` | Local delta mirrors synced during interactive `--ssh` sessions |

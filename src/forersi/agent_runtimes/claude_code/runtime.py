@@ -23,9 +23,12 @@ from forersi.agent_runtimes.account_profiles import (
     SIGNED_OUT_PROFILE_ID,
     apply_harness_profile_environment,
     default_harness_config_dir,
+    describe_session_auth,
     find_claude_cli,
     harness_launch_environment_overrides,
     resolve_profile_config_dir,
+    select_ephemeral_session_api_key,
+    session_key_launch_overrides,
 )
 from forersi.agent_runtimes.authentication import (
     CANCELLED_SIGN_IN,
@@ -198,9 +201,14 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         model: str | None = None,
         session_dir: Path | None = None,
     ) -> None:
-        """Check `claude auth status --json` and guide interactive login when signed out."""
-        _ = session_dir
-        if await cls.is_authenticated(executable, apply_harness_profile_environment("claude")):
+        """Check `claude auth status --json` (or 1-token session keys) and guide interactive login."""
+        if await cls.verify_session_api_keys_or_exit(model=model, session_dir=session_dir):
+            return
+        auth_mode = describe_session_auth("claude", session_dir, default_model=model).mode
+        extra = session_key_launch_overrides("claude", session_dir, entry=None, auth_mode=auth_mode)
+        if await cls.is_authenticated(
+            executable, apply_harness_profile_environment("claude", extra_overrides=extra)
+        ):
             return
         if not await run_isolated_or_default_sign_in(
             "claude",
@@ -240,11 +248,20 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         session_dir: Path | None = None,
     ) -> bool:
         """Return non-interactively whether `claude` is installed and signed in."""
-        _ = model, session_dir
         if (executable := find_claude_cli()) is None:
             return False
-        environment = apply_harness_profile_environment("claude")
         try:
+            if (
+                keys_ok := await cls.check_session_api_keys_ready(
+                    model=model, session_dir=session_dir
+                )
+            ) is not None:
+                return keys_ok
+            auth_mode = describe_session_auth("claude", session_dir, default_model=model).mode
+            extra = session_key_launch_overrides(
+                "claude", session_dir, entry=None, auth_mode=auth_mode
+            )
+            environment = apply_harness_profile_environment("claude", extra_overrides=extra)
             return await cls.is_authenticated(executable, environment)
         except (OSError, SystemExit):
             return False
@@ -268,6 +285,7 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
             requested_model=self.agent_config.model,
             resuming_in_place="--resume" in session_arguments,
             auto_compact_tokens=self.agent_config.auto_compact_tokens,
+            session_env_overrides=self.member_session_key_overrides(),
         )
         self.profile_environment.update(context_env)
         disallowed_tools = ["EnterPlanMode", "ExitPlanMode", "AskUserQuestion"]
@@ -773,6 +791,7 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         """Return pane environment variables configuring MCP routing, timeout, and key isolation."""
         environment: dict[str, str | None] = {
             **harness_launch_environment_overrides("claude"),
+            **self.member_session_key_overrides(),
             "FORERSI_MCP_ADDRESS_FILE": str(self.get_agent_file_path(".mcp-url")),
             "FORERSI_PYTHON": sys.executable,
             "MCP_TOOL_TIMEOUT": str(LOOPBACK_MCP_TIMEOUT_SECONDS * 1000),
@@ -964,17 +983,14 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
 
     def effective_auto_compact_tokens(self) -> int:
         """Return Claude Code's active auto-compaction token budget across aliases and overrides."""
-        profile = (
-            Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
-            .expanduser()
-            .resolve()
-        )
+        profile = resolve_profile_config_dir("claude").resolve()
         return resolve_claude_effective_compact_tokens(
             profile,
             self.agent_working_directory,
             requested_model=self.agent_config.model,
             live_model=self.live_model_selection[0] if self.live_model_selection else None,
             auto_compact_tokens=self.agent_config.auto_compact_tokens,
+            session_env_overrides=self.member_session_key_overrides(),
         )
 
     def native_session_id(self) -> str | None:
@@ -1276,12 +1292,25 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         profile = resolve_profile_config_dir("claude").resolve()
         resolved_cwd = cwd.resolve()
         scope_root = (context_scope_root or resolved_cwd).expanduser().resolve()
+        auth_mode, key_entry, session_dir = select_ephemeral_session_api_key(
+            "claude",
+            (context_scope_root, cwd, *extra_directories),
+            shard_seed=f"{cwd}:{prompt[:256]}",
+            default_model=model,
+        )
+        key_overrides = session_key_launch_overrides(
+            "claude",
+            session_dir,
+            entry=key_entry,
+            auth_mode=auth_mode,
+        )
         selected_model, auto_compact_window, context_env = resolve_claude_launch_context(
             profile,
             resolved_cwd,
             requested_model=model,
             resuming_in_place=False,
             auto_compact_tokens=auto_compact_tokens,
+            session_env_overrides=key_overrides,
         )
         disallowed = ["EnterPlanMode", "ExitPlanMode", "AskUserQuestion", "Task", "Agent"]
         if read_only:
@@ -1346,7 +1375,9 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
             cmd,
             cwd=cwd,
             stdin_text=prompt,
-            env=apply_harness_profile_environment("claude", extra_overrides=context_env),
+            env=apply_harness_profile_environment(
+                "claude", extra_overrides={**context_env, **key_overrides}
+            ),
             timeout_seconds=timeout_seconds,
         )
         effective_fallback = selected_model or model

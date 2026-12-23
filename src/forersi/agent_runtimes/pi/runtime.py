@@ -27,10 +27,13 @@ from forersi.agent_runtimes.account_profiles import (
     adapt_pi_google_model_provider,
     apply_harness_profile_environment,
     default_harness_config_dir,
+    describe_session_auth,
     harness_launch_environment_overrides,
     has_local_pi_credentials,
     maybe_prefer_healthy_pi_oauth_profile,
     resolve_profile_config_dir,
+    select_ephemeral_session_api_key,
+    session_key_launch_overrides,
 )
 from forersi.agent_runtimes.authentication import (
     CANCELLED_SIGN_IN,
@@ -182,8 +185,11 @@ class PiAgentRuntime(AgentRuntime):
                                   +-- Yes --> run `pi auth login <provider> [--api-key]`
                                           --> re-verify `check_credentials` --> return or abort
         """
-        _ = session_dir
-        environment = apply_harness_profile_environment("pi")
+        if await cls.verify_session_api_keys_or_exit(model=model, session_dir=session_dir):
+            return
+        auth_mode = describe_session_auth("pi", session_dir, default_model=model).mode
+        extra = session_key_launch_overrides("pi", session_dir, entry=None, auth_mode=auth_mode)
+        environment = apply_harness_profile_environment("pi", extra_overrides=extra)
         ready, provider = await cls.check_credentials(
             executable, model=model, environment=environment
         )
@@ -286,16 +292,23 @@ class PiAgentRuntime(AgentRuntime):
         session_dir: Path | None = None,
     ) -> bool:
         """Return non-interactively whether `pi` is installed and has configured credentials."""
-        _ = session_dir
         executable = find_installed_cli(
             cls.harness_name,
             default_harness_config_dir("pi") / "bin" / ("pi.cmd" if os.name == "nt" else "pi"),
         )
         if executable is None:
             return False
-        maybe_prefer_healthy_pi_oauth_profile(model=model)
-        environment = apply_harness_profile_environment("pi")
         try:
+            if (
+                keys_ok := await cls.check_session_api_keys_ready(
+                    model=model, session_dir=session_dir
+                )
+            ) is not None:
+                return keys_ok
+            auth_mode = describe_session_auth("pi", session_dir, default_model=model).mode
+            maybe_prefer_healthy_pi_oauth_profile(model=model)
+            extra = session_key_launch_overrides("pi", session_dir, entry=None, auth_mode=auth_mode)
+            environment = apply_harness_profile_environment("pi", extra_overrides=extra)
             ready, _ = await cls.check_credentials(executable, model=model, environment=environment)
             return ready
         except (OSError, SystemExit):
@@ -341,12 +354,22 @@ class PiAgentRuntime(AgentRuntime):
         else:
             launch_arguments.extend(["--forersi-ipc-port", str(endpoint["port"])])
         launch_arguments.extend(["--forersi-ipc-token-file", endpoint["token_file"]])
+        if self.resolve_member_api_key_entry() is None:
+            maybe_prefer_healthy_pi_oauth_profile(model=self.agent_config.model)
+        effective_env = apply_harness_profile_environment(
+            "pi",
+            extra_overrides=self.launch_environment(),
+        )
         if headless:
             launch_arguments.extend(["--mode", "rpc"])
         else:
             # Pi deduplicates extensions by path; reuse the user's installed terminal hook if present.
             hook = (
-                resolve_profile_config_dir("pi").resolve() / "extensions" / "herdr-agent-state.ts"
+                Path(
+                    effective_env.get("PI_CODING_AGENT_DIR") or resolve_profile_config_dir("pi")
+                ).resolve()
+                / "extensions"
+                / "herdr-agent-state.ts"
             )
             if not hook.is_file():
                 hook = terminal_executable().with_name(hook.name)
@@ -359,12 +382,6 @@ class PiAgentRuntime(AgentRuntime):
         for skill_dir in dict.fromkeys(self.skill_directories):
             if skill_dir.is_dir():
                 launch_arguments.extend(["--skill", str(skill_dir)])
-
-        maybe_prefer_healthy_pi_oauth_profile(model=self.agent_config.model)
-        effective_env = apply_harness_profile_environment(
-            "pi",
-            extra_overrides=self.launch_environment(),
-        )
         effective_model = adapt_pi_google_model_provider(
             self.agent_config.model,
             environment=effective_env,
@@ -533,10 +550,14 @@ class PiAgentRuntime(AgentRuntime):
             finally:
                 await self.finalize_kicked_pane_and_permits()
 
+    def on_session_credentials_updated(self) -> None:
+        """Clear cached Pi compaction budget when dormant credentials change."""
+        self.live_auto_compact_tokens = None
+
     def refresh_agent_config(self) -> None:
         """Rewrite `.instructions.md` and schedule reconnect when compaction or profile changes."""
         if self.sync_profile_reload_if_needed():
-            self.live_auto_compact_tokens = None
+            self.on_session_credentials_updated()
         instructions = self.get_agent_file_path(".instructions.md")
         if instructions.is_file() and (prompt := self.effective_system_prompt()) is not None:
             write_private_text(instructions, prompt)
@@ -545,9 +566,10 @@ class PiAgentRuntime(AgentRuntime):
             self.config_restart_pending = True
 
     def launch_environment(self) -> dict[str, str | None]:
-        """Expose `PI_CODING_AGENT_DIR`, context scope boundary, and interactive entry flag."""
+        """Expose `PI_CODING_AGENT_DIR`, session key overrides, context scope, and entry flag."""
         return {
             **harness_launch_environment_overrides("pi"),
+            **self.member_session_key_overrides(),
             CONTEXT_SCOPE_ROOT_ENV: str(self.context_scope_root),
             "FORERSI_PI_INTERACTIVE_ENTRY": "1" if self.is_entry_pane else "0",
         }
@@ -1152,6 +1174,7 @@ class PiAgentRuntime(AgentRuntime):
         *,
         model: str | None = None,
         timeout_seconds: float | None = None,
+        context_scope_root: Path | None = None,
     ) -> str | None:
         """Query offline `pi --mode rpc` `get_state` for the authoritative `provider/id` model.
 
@@ -1160,7 +1183,19 @@ class PiAgentRuntime(AgentRuntime):
         wildcards and `defaultProvider`/`defaultModel`), custom `models.json` catalogs, and
         fuzzy `--model` patterns with zero network calls and zero token spend.
         """
-        environment = apply_harness_profile_environment("pi")
+        auth_mode, key_entry, session_dir = select_ephemeral_session_api_key(
+            "pi",
+            (context_scope_root, Path.cwd()),
+            shard_seed="resolve_ephemeral_model",
+            default_model=model,
+        )
+        key_overrides = session_key_launch_overrides(
+            "pi",
+            session_dir,
+            entry=key_entry,
+            auth_mode=auth_mode,
+        )
+        environment = apply_harness_profile_environment("pi", extra_overrides=key_overrides)
         clean_model = adapt_pi_google_model_provider(model, environment=environment)
         probe_timeout = (
             min(15.0, max(0.1, timeout_seconds)) if timeout_seconds is not None else 15.0
@@ -1300,9 +1335,21 @@ class PiAgentRuntime(AgentRuntime):
             *tool_flags,
         ]
         scope_root = (context_scope_root or cwd).expanduser().resolve()
+        auth_mode, key_entry, session_dir = select_ephemeral_session_api_key(
+            "pi",
+            (context_scope_root, cwd, *extra_directories),
+            shard_seed=f"{cwd}:{prompt[:256]}",
+            default_model=model,
+        )
+        key_overrides = session_key_launch_overrides(
+            "pi",
+            session_dir,
+            entry=key_entry,
+            auth_mode=auth_mode,
+        )
         environment = apply_harness_profile_environment(
             "pi",
-            extra_overrides={CONTEXT_SCOPE_ROOT_ENV: str(scope_root)},
+            extra_overrides={CONTEXT_SCOPE_ROOT_ENV: str(scope_root), **key_overrides},
         )
         effective_model = adapt_pi_google_model_provider(model, environment=environment)
         if effective_model is not None:

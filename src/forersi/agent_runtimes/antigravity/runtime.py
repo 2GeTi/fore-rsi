@@ -6,32 +6,23 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import os
 import re
 import subprocess
 import sys
 import time
-import zlib
-from collections.abc import Iterable, Sequence
+from collections.abc import Sequence
 from contextlib import suppress
 from pathlib import Path
 from typing import TYPE_CHECKING
-from uuid import UUID, uuid4
+from uuid import UUID
 
-from starlette.requests import ClientDisconnect, Request
-from starlette.responses import JSONResponse, Response
-
-from forersi.agent_runtimes.authentication import (
-    CANCELLED_SIGN_IN,
-    cached_account_auth_probe,
-    prompt_login_choice,
-    prompt_secret,
-    run_auth_probe,
-    run_interactive_login,
+from forersi.agent_runtimes.account_profiles import (
+    describe_session_auth,
+    select_ephemeral_session_api_key,
+    session_key_launch_overrides,
 )
 from forersi.agent_runtimes.base_runtime import (
-    LOOPBACK_MCP_TIMEOUT_SECONDS,
     AgentRuntime,
     MessageDeliveryMode,
 )
@@ -41,11 +32,7 @@ from forersi.agent_runtimes.ephemeral import (
     EphemeralSubagentResult,
     terminate_ephemeral_tree,
 )
-from forersi.agent_runtimes.installation import (
-    find_installed_cli,
-    get_or_install_cli,
-    resolve_cli_executable,
-)
+from forersi.agent_runtimes.installation import get_or_install_cli
 
 if TYPE_CHECKING:
     from forersi.agent_runtimes.windows_job import WindowsProcessJob
@@ -55,19 +42,28 @@ from forersi.utils.paths import append_unique_lines, write_private_text
 from forersi.utils.terminal import run_terminal
 from forersi.workflow_runtimes.session_location import is_isolated_session_cwd
 
-from .acp import check_auth_method
 from .auth_gate import (
+    can_open_agy_standby,
+    default_agy_installed_path,
+    ensure_agy_cli_authenticated,
+    has_agy_account_login,
     invalidate_agy_headless_auth,
-    is_agy_models_table_output,
-    write_agy_auth_stamp,
+    latest_local_agy_oauth_mtime,
+    run_agy_interactive_sign_in,
+)
+from .customizations import (
+    agy_base_environment,
+    ensure_agy_mcp_server_name,
+    materialize_agy_member_workspace,
+    refresh_agy_member_rules_and_skills,
+    resolve_agy_model_args,
+    sanitize_composer_prompt,
 )
 from .ephemeral import run_agy_ephemeral_subagent
 from .headless import run_agy_headless_turn_loop, stop_agy_headless_turn
 from .native_status import (
-    agy_python_command,
     stage_agy_script,
     status_line_environment,
-    status_line_settings,
 )
 from .record_file import (
     agy_member_conversations_dir,
@@ -82,30 +78,19 @@ from .usage import (
     find_agy_transcript,
     record_agy_conversation_cost,
 )
+from .webhook_events import (
+    ACTIVE_TURN_STATES,
+    SETTLED_COMPOSER_STATES,
+    mount_agy_webhook_routes,
+    sync_agy_status_from_disk,
+)
 
 __all__ = [
-    "AGY_API_KEYS_FILENAME",
-    "AGY_SINGLE_API_KEY_FILENAME",
     "SETTLED_COMPOSER_STATES",
     "AntigravityAgentRuntime",
     "resolve_agy_model_args",
     "sanitize_composer_prompt",
 ]
-
-AGY_API_KEYS_FILENAME = "api_keys.json"
-AGY_SINGLE_API_KEY_FILENAME = "api_key"
-_AGY_MEMBER_SLOT_SUFFIX_RE = re.compile(r"-(\d+)(?:-\d+)?$")
-_AGY_WORKGROUP_KEY_OFFSETS: dict[str, int] = {
-    "global": 0,
-    "explorers": 0,
-    "maintainers": 0,
-    "experimenters": 1,
-    "supervisors": 1,
-    "checkers": 2,
-    "curators": 2,
-    "watchdogs": 3,
-    "auditors": 3,
-}
 
 PLACEHOLDER_PREFIXES = (
     "Auto mode:",
@@ -115,16 +100,6 @@ PLACEHOLDER_PREFIXES = (
 )
 ANSI_DIM_COMPOSER_RE = re.compile(r">\s*(?:\x1b\[[0-9;]*[2m]|\x1b\[90m|\x1b\[38;5;24\dm)")
 ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
-ACTIVE_TURN_STATES = frozenset({"working", "tool_use", "reviewing"})
-SETTLED_COMPOSER_STATES = frozenset({"idle", "error"})
-AGY_SUFFIXED_EFFORT_FAMILIES: dict[str, frozenset[str]] = {
-    "gemini-4-neon": frozenset({"low", "medium", "high", "xhigh"}),
-    "gemini-4-hydrogen": frozenset({"low", "medium", "high", "xhigh"}),
-    "gemini-4-carbon": frozenset({"low", "medium", "high"}),
-    "claude-opus-5-5": frozenset({"low", "medium", "high"}),
-    "claude-sonnet-5-5": frozenset({"low", "medium", "high"}),
-}
-AGY_EFFORT_SUFFIXES = ("-low", "-medium", "-high", "-xhigh")
 
 
 class AntigravityAgentRuntime(AgentRuntime):
@@ -182,8 +157,7 @@ class AntigravityAgentRuntime(AgentRuntime):
             agent_working_directory=agent_working_directory,
             context_scope_root=context_scope_root,
         )
-        self.tool_mcp.custom_route("/status", methods=["POST"])(self.on_status_event)
-        self.tool_mcp.custom_route("/turn", methods=["POST"])(self.on_turn_event)
+        mount_agy_webhook_routes(self)
         self.server_name = ""
         self.conversation_id: str | None = None
         self.transcript_published = False
@@ -229,7 +203,6 @@ class AntigravityAgentRuntime(AgentRuntime):
         self.kick_in_progress = False
         self.tui_preempt_steer_pending = False
         self.tui_preempt_cancelled = False
-        self._launched_gemini_api_key: str | None = None
         self.active_process_started_wall: float = 0.0
         self._last_reloaded_oauth_mtime: float = 0.0
 
@@ -243,7 +216,7 @@ class AntigravityAgentRuntime(AgentRuntime):
         windows = os.name == "nt"
         return await get_or_install_cli(
             "agy",
-            cls.default_installed_path(),
+            default_agy_installed_path(),
             "https://antigravity.google/cli/install." + ("ps1" if windows else "sh"),
             shell="bash",
         )
@@ -256,38 +229,7 @@ class AntigravityAgentRuntime(AgentRuntime):
         session_dir: Path | None = None,
     ) -> bool:
         """Return non-interactively whether `agy` is installed and authenticated for standby."""
-        _ = model
-        executable = find_installed_cli("agy", cls.default_installed_path())
-        if executable is None:
-            return False
-        try:
-            if os.environ.get("AGY_ADC_AUTH", "").lower() == "true":
-                return await check_auth_method(executable, os.environ, method_id="agent-platform")
-            if probe_keys := cls.session_gemini_api_keys(session_dir):
-                checks = await asyncio.gather(
-                    *(
-                        check_auth_method(
-                            executable,
-                            {**os.environ, "GEMINI_API_KEY": key},
-                            method_id="gemini-api-key",
-                        )
-                        for key in probe_keys
-                    )
-                )
-                return all(checks)
-            return await cls.has_account_login(executable)
-        except (OSError, TimeoutError, RuntimeError, SystemExit):
-            return False
-
-    @staticmethod
-    def default_installed_path() -> Path:
-        """Return the default user installation path for the `agy` launcher."""
-        if os.name == "nt":
-            return (
-                Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData/Local"))
-                / "agy/bin/agy.exe"
-            )
-        return Path.home() / ".local/bin/agy"
+        return await can_open_agy_standby(model=model, session_dir=session_dir)
 
     @classmethod
     async def ensure_authenticated(
@@ -297,73 +239,8 @@ class AntigravityAgentRuntime(AgentRuntime):
         model: str | None = None,
         session_dir: Path | None = None,
     ) -> None:
-        """Verify Antigravity credentials on the foreground terminal before starting a session.
-
-        Called by `sessions.host` before launching `forersi-terminal`. Folder trust prompts for
-        repository-bound sessions are handled natively inside the focused `Coordinator` entry pane
-        rather than spawning a standalone pre-session `agy` TUI, while ForeRSI-managed empty
-        `session-cwds/` directories are pre-trusted via the member-private `--settings` file so
-        detached sessions never block.
-        """
-        _ = model
-        if os.environ.get("AGY_ADC_AUTH", "").lower() == "true":
-            if not await check_auth_method(executable, os.environ, method_id="agent-platform"):
-                gcloud = resolve_cli_executable("gcloud")
-                if gcloud is None:
-                    raise SystemExit(
-                        "forersi: AGY_ADC_AUTH=true requires Google Cloud Application Default Credentials. "
-                        "Install gcloud and run 'gcloud auth application-default login', or unset AGY_ADC_AUTH."
-                    )
-                await prompt_login_choice(
-                    "Antigravity ADC authentication (AGY_ADC_AUTH=true) is not configured:",
-                    ("Sign in with gcloud auth application-default login",),
-                )
-                if (
-                    await run_interactive_login(
-                        [str(gcloud), "auth", "application-default", "login"]
-                    )
-                    != 0
-                ):
-                    raise SystemExit(CANCELLED_SIGN_IN)
-                if not await check_auth_method(executable, os.environ, method_id="agent-platform"):
-                    raise SystemExit(CANCELLED_SIGN_IN)
-        elif probe_keys := cls.session_gemini_api_keys(session_dir):
-            for index, key in enumerate(probe_keys, start=1):
-                if not await check_auth_method(
-                    executable,
-                    {**os.environ, "GEMINI_API_KEY": key},
-                    method_id="gemini-api-key",
-                ):
-                    slot_note = f" (key {index}/{len(probe_keys)})" if len(probe_keys) > 1 else ""
-                    raise SystemExit(
-                        f"forersi: Antigravity rejected GEMINI_API_KEY authentication{slot_note}."
-                    )
-        elif not await cls.has_account_login(executable):
-            if cls.configured_model_provider() == "gemini":
-                os.environ["GEMINI_API_KEY"] = await prompt_secret(
-                    "Antigravity settings.json selects modelProvider='gemini'. Enter GEMINI_API_KEY: "
-                )
-                if not await check_auth_method(executable, os.environ, method_id="gemini-api-key"):
-                    raise SystemExit(CANCELLED_SIGN_IN)
-            else:
-                choice = await prompt_login_choice(
-                    "Antigravity is not signed in. Choose how to authenticate:",
-                    (
-                        "Sign in with Google / Gemini Enterprise account",
-                        "Enter GEMINI_API_KEY for this session",
-                    ),
-                )
-                if choice == 0:
-                    if await run_interactive_login([str(executable), "acp", "--login"]) != 0:
-                        raise SystemExit(CANCELLED_SIGN_IN)
-                    if not await cls.has_account_login(executable):
-                        raise SystemExit(CANCELLED_SIGN_IN)
-                else:
-                    os.environ["GEMINI_API_KEY"] = await prompt_secret("GEMINI_API_KEY: ")
-                    if not await check_auth_method(
-                        executable, os.environ, method_id="gemini-api-key"
-                    ):
-                        raise SystemExit(CANCELLED_SIGN_IN)
+        """Verify Antigravity credentials on the foreground terminal before starting a session."""
+        await ensure_agy_cli_authenticated(executable, model=model, session_dir=session_dir)
 
     @classmethod
     async def interactive_sign_in(
@@ -375,18 +252,13 @@ class AntigravityAgentRuntime(AgentRuntime):
     ) -> bool:
         """Run single-instance `agy acp --login` on the foreground TTY and warm `agy models`."""
         _ = model
-        if (
-            await run_interactive_login(
-                [str(executable), "acp", "--login"], environment=environment
-            )
-            != 0
-        ):
-            return False
-        with suppress(OSError, TimeoutError, RuntimeError):
-            await run_auth_probe(
-                [str(executable), "models"], environment=environment, timeout_seconds=8.0
-            )
-        return True
+        return await run_agy_interactive_sign_in(executable, environment=environment)
+
+    @classmethod
+    def session_gemini_api_keys(cls, session_dir: Path | None = None) -> tuple[str, ...]:
+        """Return healthy operator-authorized Gemini API keys for `session_dir` (`task_pool_workflow` bridge)."""
+        snap = describe_session_auth("antigravity", session_dir)
+        return tuple(entry.secret for entry in snap.healthy_keys) if snap.mode == "api_key" else ()
 
     # -------------------------------------------------------------------------
     # Core member lifecycle (workspace preparation, dispatch, teardown)
@@ -399,12 +271,7 @@ class AntigravityAgentRuntime(AgentRuntime):
         auto_compact_tokens: int = AgentConfig.AUTO_COMPACT_TOKENS,
     ) -> dict[str, str]:
         """Return clean `os.environ` with ForeRSI's model-clamped auto-compaction trigger default."""
-        environment = {
-            key: value for key, value in os.environ.items() if not key.startswith("ANTIGRAVITY_")
-        }
-        compact_tokens = resolve_auto_compact_tokens(model, target=auto_compact_tokens)
-        environment.setdefault("AGY_CLI_AUTO_COMPACT_OVERRIDE", str(compact_tokens))
-        return environment
+        return agy_base_environment(model=model, auto_compact_tokens=auto_compact_tokens)
 
     def effective_auto_compact_tokens(self) -> int:
         """Return `AGY_CLI_AUTO_COMPACT_OVERRIDE` when set, else the model-clamped compact budget."""
@@ -459,337 +326,33 @@ class AntigravityAgentRuntime(AgentRuntime):
         if self.dispatcher_task is None or self.dispatcher_task.done():
             self.dispatcher_task = asyncio.create_task(self.dispatch_prompts())
 
-    @staticmethod
-    def parse_gemini_api_keys_input(raw_text: str) -> tuple[str, ...]:
-        """Parse and validate 1+ comma/whitespace-separated Gemini API keys."""
-        parts = [part.strip() for part in re.split(r"[\s,;]+", raw_text.strip()) if part.strip()]
-        distinct: list[str] = []
-        for token in parts:
-            if (
-                any(ch.isspace() or ord(ch) < 33 or ch in {'"', "'"} for ch in token)
-                or len(token) < 12
-            ):
-                raise ValueError(f"Invalid Gemini API key token: {token[:12]!r}")
-            if token not in distinct:
-                distinct.append(token)
-        if not distinct:
-            raise ValueError("Enter at least one Gemini API key.")
-        return tuple(distinct)
-
-    @classmethod
-    def configure_session_agy_oauth(cls, session_directory: Path) -> None:
-        """Switch `session_directory` live to local Antigravity OAuth subscription (zero restart)."""
-        agy_dir = cls.harness_dir(session_directory)
-        agy_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-        write_private_text(
-            agy_dir / AGY_API_KEYS_FILENAME,
-            json.dumps({"mode": "oauth", "keys": []}, ensure_ascii=False, indent=2) + "\n",
-        )
-        (agy_dir / AGY_SINGLE_API_KEY_FILENAME).unlink(missing_ok=True)
-
-    @classmethod
-    def configure_session_agy_api_keys(
-        cls,
-        session_directory: Path,
-        keys: Sequence[str],
-    ) -> tuple[str, ...]:
-        """Write 1+ slot-pinned Gemini API keys (`0o600`) for `session_directory` (zero restart)."""
-        cleaned = cls.parse_gemini_api_keys_input(" ".join(keys))
-        agy_dir = cls.harness_dir(session_directory)
-        agy_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-        write_private_text(
-            agy_dir / AGY_API_KEYS_FILENAME,
-            json.dumps({"mode": "api_key", "keys": list(cleaned)}, ensure_ascii=False, indent=2)
-            + "\n",
-        )
-        (agy_dir / AGY_SINGLE_API_KEY_FILENAME).unlink(missing_ok=True)
-        return cleaned
-
-    @classmethod
-    def describe_session_auth_mode(
-        cls,
-        session_directory: Path | None = None,
-    ) -> tuple[str, tuple[str, ...]]:
-        """Return `('api_key', keys)` when Gemini API key(s) are active for `session_directory`, else `('oauth', ())`."""
-        keys = cls.session_gemini_api_keys(session_directory)
-        if keys:
-            return ("api_key", keys)
-        return ("oauth", ())
-
-    @classmethod
-    def _load_session_agy_key_pool(
-        cls,
-        workflow_directory: Path | None,
-    ) -> tuple[tuple[str, ...], dict[str, int | str], bool]:
-        """Load explicit operator-configured session or environment `GEMINI_API_KEY` pool.
-
-        Checks `<session>/runtime/harnesses/agy/api_keys.json` (falling back to the enclosing root
-        session when `workflow_directory` is an attached `<root>/subworkflows/<name>` sidecar),
-        then `<session>/runtime/harnesses/agy/api_key`, then `GEMINI_API_KEYS`, then
-        `GEMINI_API_KEY`. An explicit `{"mode": "oauth"}` record disables environment key fallback
-        so live switching back to local desktop OAuth takes effect without restarting the host.
-        Never scans global user credential ledgers.
-        """
-        candidate_dirs: list[Path] = []
-        if workflow_directory is not None:
-            current = workflow_directory.expanduser().resolve()
-            for _ in range(4):
-                agy_dir = cls.harness_dir(current)
-                if agy_dir not in candidate_dirs:
-                    candidate_dirs.append(agy_dir)
-                if current.parent.name != "subworkflows":
-                    break
-                current = current.parent.parent
-
-        for agy_dir in candidate_dirs:
-            pool_file = agy_dir / AGY_API_KEYS_FILENAME
-            if pool_file.is_file():
-                if os.name != "nt":
-                    with suppress(OSError):
-                        if (pool_file.stat().st_mode & 0o777) != 0o600:
-                            os.chmod(pool_file, 0o600)
-                try:
-                    raw_pool = json.loads(pool_file.read_text(encoding="utf-8"))
-                except (OSError, json.JSONDecodeError):
-                    raw_pool = None
-                if isinstance(raw_pool, list):
-                    keys = tuple(
-                        item.strip() for item in raw_pool if isinstance(item, str) and item.strip()
-                    )
-                    if keys:
-                        return keys, {}, False
-                elif isinstance(raw_pool, dict):
-                    mode = str(raw_pool.get("mode") or "").strip().lower()
-                    if mode == "oauth":
-                        return (), {}, True
-                    raw_keys = raw_pool.get("keys")
-                    keys = (
-                        tuple(
-                            item.strip()
-                            for item in raw_keys
-                            if isinstance(item, str) and item.strip()
-                        )
-                        if isinstance(raw_keys, list)
-                        else ()
-                    )
-                    assignments: dict[str, int | str] = {}
-                    raw_assignments = raw_pool.get("assignments")
-                    if isinstance(raw_assignments, dict):
-                        for raw_selector, raw_target in raw_assignments.items():
-                            if not isinstance(raw_selector, str):
-                                continue
-                            selector = raw_selector.strip().lower()
-                            if not selector:
-                                continue
-                            if not isinstance(raw_target, bool) and isinstance(raw_target, int):
-                                assignments[selector] = raw_target
-                            elif isinstance(raw_target, str) and raw_target.strip():
-                                assignments[selector] = raw_target.strip()
-                    if keys or assignments:
-                        return keys, assignments, False
-
-            single_file = agy_dir / AGY_SINGLE_API_KEY_FILENAME
-            if single_file.is_file():
-                if os.name != "nt":
-                    with suppress(OSError):
-                        if (single_file.stat().st_mode & 0o777) != 0o600:
-                            os.chmod(single_file, 0o600)
-                with suppress(OSError):
-                    for raw_line in single_file.read_text(encoding="utf-8").splitlines():
-                        cleaned = raw_line.strip()
-                        if cleaned and not cleaned.startswith("#"):
-                            return (cleaned,), {}, False
-
-        return cls._load_env_agy_key_pool(), {}, False
-
-    @staticmethod
-    def _load_env_agy_key_pool() -> tuple[str, ...]:
-        """Parse explicit `GEMINI_API_KEYS` (comma/whitespace-delimited) or `GEMINI_API_KEY`."""
-        raw_multi = os.environ.get("GEMINI_API_KEYS", "").strip()
-        if raw_multi:
-            parts = tuple(part.strip() for part in re.split(r"[\s,]+", raw_multi) if part.strip())
-            if parts:
-                return parts
-        raw_single = os.environ.get("GEMINI_API_KEY", "").strip()
-        return (raw_single,) if raw_single else ()
-
-    @classmethod
-    def session_gemini_api_keys(cls, session_dir: Path | None = None) -> tuple[str, ...]:
-        """Return distinct operator-supplied `GEMINI_API_KEY` values configured for `session_dir`."""
-        if os.environ.get("AGY_ADC_AUTH", "").strip().lower() == "true":
-            return ()
-        keys, assignments, explicit_oauth = cls._load_session_agy_key_pool(session_dir)
-        if explicit_oauth:
-            return ()
-        distinct: list[str] = []
-        for key in keys:
-            if key and key not in distinct:
-                distinct.append(key)
-        for target in assignments.values():
-            if isinstance(target, str) and not target.isdigit() and target not in distinct:
-                distinct.append(target)
-        return tuple(distinct)
-
-    @classmethod
-    def select_member_gemini_api_key(
-        cls,
-        workflow_directory: Path | None,
-        workgroup_name: str,
-        agent_name: str,
-    ) -> str:
-        """Deterministically resolve the single pinned `GEMINI_API_KEY` for one member slot."""
-        if os.environ.get("AGY_ADC_AUTH", "").strip().lower() == "true":
-            return ""
-        keys, assignments, explicit_oauth = cls._load_session_agy_key_pool(workflow_directory)
-        if explicit_oauth:
-            return ""
-        clean_group = workgroup_name.strip().lower()
-        clean_agent = agent_name.strip().lower()
-        full_name = f"{clean_group}/{clean_agent}" if clean_group else clean_agent
-
-        for selector in (full_name, clean_agent, clean_group):
-            if not selector or selector not in assignments:
-                continue
-            target = assignments[selector]
-            if isinstance(target, int):
-                if 0 <= target < len(keys):
-                    return keys[target]
-                continue
-            if target in keys:
-                return target
-            if target.isdigit():
-                idx = int(target)
-                if 0 <= idx < len(keys):
-                    return keys[idx]
-                continue
-            return target
-
-        effective_keys = keys or cls._load_env_agy_key_pool()
-        if not effective_keys:
-            return ""
-        if len(effective_keys) == 1:
-            return effective_keys[0]
-
-        group_offset = _AGY_WORKGROUP_KEY_OFFSETS.get(clean_group)
-        if group_offset is None:
-            group_offset = zlib.crc32(clean_group.encode())
-        slot_match = _AGY_MEMBER_SLOT_SUFFIX_RE.search(clean_agent)
-        if slot_match is not None:
-            slot_zero_based = max(0, int(slot_match.group(1)) - 1)
-        elif clean_agent in {"coordinator", "lead"}:
-            slot_zero_based = 0
-        else:
-            slot_zero_based = zlib.crc32(clean_agent.encode())
-        return effective_keys[(group_offset + slot_zero_based) % len(effective_keys)]
-
-    def resolve_member_gemini_api_key(self) -> str:
-        """Resolve this member's pinned `GEMINI_API_KEY` from session `api_keys.json` or env."""
-        return self.select_member_gemini_api_key(
-            self.workflow_directory,
-            self.workgroup_name,
-            self.agent_name,
-        )
-
-    @classmethod
-    def _infer_session_dir_from_paths(cls, paths: Iterable[Path | None]) -> Path | None:
-        """Locate an enclosing ForeRSI session directory from `cwd`, `context_scope_root`, or `--add-dir`."""
-        seen: set[Path] = set()
-        for raw_path in paths:
-            if raw_path is None:
-                continue
-            with suppress(OSError):
-                resolved = Path(raw_path).expanduser().resolve()
-                for candidate in (resolved, *resolved.parents):
-                    if candidate in seen:
-                        continue
-                    seen.add(candidate)
-                    runtime_dir = candidate / "runtime"
-                    if (runtime_dir / "workflow.json").is_file() or (
-                        runtime_dir / "harnesses" / "agy"
-                    ).is_dir():
-                        return candidate
-        return None
-
-    def sync_profile_reload_if_needed(self) -> bool:
-        """Flag turn-boundary TUI pane reload when `api_keys.json` / `api_key` updates this member's key."""
-        pending = super().sync_profile_reload_if_needed()
-        current_key = self.resolve_member_gemini_api_key()
-        if self.dormant or self.headless_active:
-            if (
-                self._launched_gemini_api_key is not None
-                and current_key != self._launched_gemini_api_key
-                and self.member_workspace.is_dir()
-            ):
-                self.prepare_member_customizations(system_prompt=self.system_prompt_text)
-            self._launched_gemini_api_key = current_key
-            return pending
-        if self._launched_gemini_api_key is None:
-            self._launched_gemini_api_key = current_key
-            return pending
-        if current_key != self._launched_gemini_api_key:
-            self.config_restart_pending = True
-            self.profile_reload_pending = True
-            return True
-        return pending
-
-    def acknowledge_profile_reload(self) -> None:
-        """Record the active account profile stamp and resolved `GEMINI_API_KEY` after launch/reconnect."""
-        super().acknowledge_profile_reload()
-        self._launched_gemini_api_key = self.resolve_member_gemini_api_key()
-
-    @staticmethod
-    def local_oauth_state_paths() -> tuple[Path, ...]:
-        """Return watched local Antigravity desktop and CLI OAuth state files."""
-        gemini_dir = Path.home() / ".gemini"
-        agy_dir = gemini_dir / "antigravity-cli"
-        return (
-            agy_dir / "settings.json",
-            agy_dir / "antigravity_state.pbtxt",
-            agy_dir / "jetski_state.pbtxt",
-            gemini_dir / "antigravity" / "antigravity_state.pbtxt",
-            gemini_dir / "jetski-standalone-oauth-token-unified",
-        )
-
-    @classmethod
-    def latest_local_oauth_state_mtime(cls) -> float:
-        """Return the newest filesystem `st_mtime` across local Antigravity OAuth credential files."""
-        latest = 0.0
-        for path in cls.local_oauth_state_paths():
-            with suppress(OSError):
-                if path.exists():
-                    latest = max(latest, path.stat().st_mtime)
-        return latest
+    def on_session_credentials_updated(self) -> None:
+        """Rewrite `<member>.settings.json` (`modelProvider`) when dormant credentials change."""
+        if self.member_workspace.is_dir():
+            self.prepare_member_customizations(system_prompt=self.system_prompt_text)
 
     async def try_reload_mid_turn_credentials(self) -> bool:
-        """Refresh `agy` auth without pausing when OAuth account or `api_keys.json` switched mid-turn."""
-        if self.closed:
+        """Refresh `agy` auth without pausing when session keys or local Keychain OAuth switched."""
+        if await super().try_reload_mid_turn_credentials():
+            self.active_process_started_wall = time.time()
+            return True
+        if self.closed or self.resolve_member_api_key_entry() is not None:
             return False
-        current_key = self.resolve_member_gemini_api_key()
-        key_changed = (
-            self._launched_gemini_api_key is not None
-            and current_key != self._launched_gemini_api_key
-        )
-        adc_mode = os.environ.get("AGY_ADC_AUTH", "").strip().lower() == "true"
-        oauth_mtime = 0.0
-        oauth_switched = False
-        if not current_key and not adc_mode and self.active_process_started_wall > 0.0:
-            oauth_mtime = self.latest_local_oauth_state_mtime()
-            oauth_switched = oauth_mtime > max(
-                self.active_process_started_wall,
-                self._last_reloaded_oauth_mtime,
-            )
+        if os.environ.get("AGY_ADC_AUTH", "").strip().lower() == "true":
+            return False
+        if self.active_process_started_wall <= 0.0:
+            return False
 
-        if not key_changed and not oauth_switched:
+        oauth_mtime = latest_local_agy_oauth_mtime()
+        if oauth_mtime <= max(self.active_process_started_wall, self._last_reloaded_oauth_mtime):
             return False
 
         executable = self.headless_executable or await self.ensure_installed()
         self.headless_executable = executable
-        if oauth_switched:
-            self._last_reloaded_oauth_mtime = oauth_mtime
-        if not current_key and not adc_mode:
-            invalidate_agy_headless_auth(executable)
-            if not await self.has_account_login(executable):
-                return False
+        self._last_reloaded_oauth_mtime = oauth_mtime
+        invalidate_agy_headless_auth(executable)
+        if not await has_agy_account_login(executable):
+            return False
 
         self.active_process_started_wall = time.time()
         self.notify_auth_required(False)
@@ -797,7 +360,6 @@ class AntigravityAgentRuntime(AgentRuntime):
             self.config_restart_pending = True
             self.profile_reload_pending = True
             return await self.reconnect(initial_state=self.current_pane_state)
-
         self.prepare_dormant_identity(system_prompt=self.effective_system_prompt())
         self.acknowledge_profile_reload()
         return True
@@ -810,7 +372,6 @@ class AntigravityAgentRuntime(AgentRuntime):
     ) -> list[str]:
         """Build the replayable command launching native `agy` inside this member's terminal pane."""
         self.prepare_member_customizations(system_prompt=system_prompt)
-        self._launched_gemini_api_key = self.resolve_member_gemini_api_key()
         launcher = stage_agy_script("agy_launch.py")
         accessible_dirs = self.accessible_directories()
         self.launched_directories = accessible_dirs
@@ -842,19 +403,14 @@ class AntigravityAgentRuntime(AgentRuntime):
             target=self.agent_config.auto_compact_tokens,
         )
         adc_auth = os.environ.get("AGY_ADC_AUTH", "").strip()
-        gemini_api_key = self.resolve_member_gemini_api_key()
-        environment: dict[str, str | None] = {
+        return {
             "HERDR_AGENT": self.harness_name,
-            "GEMINI_API_KEY": gemini_api_key or None,
-            "GEMINI_API_KEYS": None,
+            **self.member_session_key_overrides(),
             "AGY_ADC_AUTH": adc_auth or None,
             "AGY_CLI_AUTO_COMPACT_OVERRIDE": os.environ.get(
                 "AGY_CLI_AUTO_COMPACT_OVERRIDE", str(compact_tokens)
             ),
             "FORERSI_AGY_TURN_HOOK": str(stage_agy_script("turn_events.py")),
-            "FORERSI_AGY_API_KEY_FILE": str(
-                (self.harness_directory / AGY_SINGLE_API_KEY_FILENAME).resolve()
-            ),
             "FORERSI_AGY_SETTINGS_FILE": str(self.settings_file.resolve()),
             **status_line_environment(
                 self.status_file,
@@ -863,7 +419,6 @@ class AntigravityAgentRuntime(AgentRuntime):
                 user_statusline=self.user_statusline_command,
             ),
         }
-        return environment
 
     async def wait_for_dispatch_ready(self, agent: dict[str, object]) -> None:
         """Wait for `agy` `idle` readiness and warm up its workspace MCP server via `/mcp`.
@@ -880,7 +435,7 @@ class AntigravityAgentRuntime(AgentRuntime):
             None if self.is_entry_pane else time.monotonic() + self.DISPATCH_READY_TIMEOUT_SECONDS
         )
         while True:
-            self.sync_status_from_disk()
+            sync_agy_status_from_disk(self)
             async with self.changed:
                 if self.failure is not None:
                     raise RuntimeError(self.failure)
@@ -919,7 +474,7 @@ class AntigravityAgentRuntime(AgentRuntime):
                 next_mcp_nudge = time.monotonic() + self.MCP_WARMUP_RETRY_INTERVAL_SECONDS
         try:
             while not self.tool_mcp_host.has_listed_tools(self.tool_mcp):
-                self.sync_status_from_disk()
+                sync_agy_status_from_disk(self)
                 async with self.changed:
                     if self.failure is not None:
                         raise RuntimeError(self.failure)
@@ -980,7 +535,7 @@ class AntigravityAgentRuntime(AgentRuntime):
         """
         deadline = time.monotonic() + timeout
         while True:
-            self.sync_status_from_disk()
+            sync_agy_status_from_disk(self)
             async with self.changed:
                 if self.failure is not None:
                     raise RuntimeError(self.failure)
@@ -1192,7 +747,7 @@ class AntigravityAgentRuntime(AgentRuntime):
     def is_operator_turn_busy(self) -> bool:
         """Return whether Antigravity is currently executing a workflow or interactive operator turn."""
         if not self.dormant and not self.headless_active:
-            self.sync_status_from_disk()
+            sync_agy_status_from_disk(self)
         return (
             super().is_operator_turn_busy()
             or self.active_turn
@@ -1286,7 +841,7 @@ class AntigravityAgentRuntime(AgentRuntime):
         try:
             while True:
                 if not self.headless_active:
-                    self.sync_status_from_disk()
+                    sync_agy_status_from_disk(self)
                 async with self.changed:
                     if self.kick_in_progress:
                         await self.changed.wait()
@@ -1413,7 +968,7 @@ class AntigravityAgentRuntime(AgentRuntime):
         """Return whether native `agy` is running an active invocation or foreground tool call."""
         if self.headless_active:
             return bool(self.headless_in_flight_steps) or self.native_active_subagents() > 0
-        self.sync_status_from_disk()
+        sync_agy_status_from_disk(self)
         return (
             self.active_turn
             or self.pending_input_count > 0
@@ -1448,7 +1003,7 @@ class AntigravityAgentRuntime(AgentRuntime):
                 await terminate_ephemeral_tree(process, job)
             return
 
-        self.sync_status_from_disk()
+        sync_agy_status_from_disk(self)
         async with self.changed:
             if (
                 self.terminal_id is None
@@ -1738,7 +1293,7 @@ class AntigravityAgentRuntime(AgentRuntime):
                     )
                 esc_deadline = time.monotonic() + 1.0
                 while time.monotonic() < esc_deadline and not self.closed:
-                    self.sync_status_from_disk()
+                    sync_agy_status_from_disk(self)
                     if not self.active_turn and self.agent_state in SETTLED_COMPOSER_STATES:
                         break
                     await asyncio.sleep(0.05)
@@ -1812,483 +1367,36 @@ class AntigravityAgentRuntime(AgentRuntime):
                 return not bool(ANSI_DIM_COMPOSER_RE.search(raw_lines[idx - 1]))
         return False
 
-    async def on_status_event(self, request: Request) -> Response:
-        """Ingest a live status-line snapshot posted by `native_status.py` (`POST /status`)."""
-        try:
-            snapshot = await request.json()
-        except (ClientDisconnect, ValueError):
-            return Response(status_code=204)
-        if isinstance(snapshot, dict):
-            async with self.changed:
-                self.apply_status_snapshot(snapshot)
-                self.changed.notify_all()
-        return Response(status_code=204)
-
-    def sync_status_from_disk(self) -> None:
-        """Read `<member>.status.json` so readiness/settle checks never miss an early startup frame."""
-        if not self.status_file.is_file():
-            return
-        try:
-            snapshot = json.loads(self.status_file.read_bytes())
-        except (OSError, json.JSONDecodeError):
-            return
-        if isinstance(snapshot, dict):
-            self.apply_status_snapshot(snapshot)
-
-    def apply_status_snapshot(self, snapshot: dict[str, object]) -> None:
-        """Reconcile `snapshot` from `native_status.py` into member readiness, turn, and cost state."""
-        self.bind_conversation_id(snapshot.get("conversation_id"))
-
-        new_state = str(snapshot.get("agent_state") or "").strip()
-        if not new_state:
-            return
-        prior_state = self.agent_state
-        self.agent_state = new_state
-        raw_pending = snapshot.get("pending_input_count", 0)
-        self.pending_input_count = (
-            int(raw_pending)
-            if isinstance(raw_pending, int | float | str) and raw_pending != ""
-            else 0
-        )
-        self.tool_confirmation_pending = bool(snapshot.get("tool_confirmation_pending", False))
-        self.record_model_selection(snapshot.get("model"), snapshot.get("effort"))
-
-        cost_val = snapshot.get("cost_usd")
-        if isinstance(cost_val, int | float) and cost_val > 0:
-            self.record_status_cost(float(cost_val))
-
-        if new_state == "idle" and (
-            self.expected_launch_id is None or self.conversation_id == self.expected_launch_id
-        ):
-            self.status_ready = True
-
-        if new_state in ACTIVE_TURN_STATES:
-            self.idle_since = None
-            self.error_since = None
-            if self.awaiting_background_tasks and prior_state == "idle":
-                self.active_turn = True
-                self.awaiting_background_tasks = False
-                self.background_wait_deadline = None
-            self.record_stream_activity(assistant_output=(new_state == "working"))
-            if self.awaiting_turn_start:
-                self.acknowledge_turn_start()
-        elif new_state == "idle":
-            self.error_since = None
-            now = time.monotonic()
-            if prior_state in ACTIVE_TURN_STATES and self.idle_since is None:
-                self.idle_since = now
-            # Prefer `Stop` hook when `PreInvocation` fired so `terminationReason` errors and
-            # `fullyIdle: false` background-task waits are never swallowed; fall back to `idle`
-            # settling only for slash commands or after a 2s grace.
-            grace_elapsed = not self.pre_invocation_seen or (
-                self.idle_since is not None and (now - self.idle_since) >= 2.0
-            )
-            if (
-                not self.awaiting_turn_start
-                and not self.awaiting_background_tasks
-                and self.pending_input_count == 0
-                and (prior_state in ACTIVE_TURN_STATES or self.active_turn)
-                and grace_elapsed
-            ):
-                self.active_turn = False
-                self.pre_invocation_seen = False
-                if self.workflow_turn_active and not self.has_ready_steers:
-                    self.workflow_turn_active = False
-                    self.completed_step_cancelled = False
-                self.sync_owned_conversations()
-                if self.on_model_selection_changed is not None:
-                    self.on_model_selection_changed()
-        elif new_state == "error" and self.workflow_turn_active:
-            now = time.monotonic()
-            if self.error_since is None:
-                self.error_since = now
-            # Prefer `Stop` hook for 1.5s when `PreInvocation` ran so upstream HTTP/gRPC error
-            # details (e.g. `NOT_FOUND (code 404)` or quota limits) are not replaced by a generic string.
-            if not self.pre_invocation_seen or (now - self.error_since) >= 1.5:
-                if self.failure is None:
-                    self.failure = (
-                        "Antigravity reported an execution error during the workflow turn."
-                    )
-                self.awaiting_turn_start = False
-                self.awaiting_start_deadline = None
-                self.awaiting_background_tasks = False
-                self.background_wait_deadline = None
-                self.active_turn = False
-                self.pre_invocation_seen = False
-                self.error_since = None
-                self.workflow_turn_active = False
-                self.sync_owned_conversations()
-                if self.on_model_selection_changed is not None:
-                    self.on_model_selection_changed()
-
-        if self.tool_confirmation_pending and self.workflow_turn_active and not self.is_entry_pane:
-            self.failure = (
-                "Antigravity paused on an interactive tool confirmation during an unattended step."
-            )
-            self.awaiting_turn_start = False
-            self.awaiting_start_deadline = None
-            self.awaiting_background_tasks = False
-            self.background_wait_deadline = None
-            self.background_wait_started_wall = 0.0
-            self.background_wait_started_mono = 0.0
-            self.subagents.pending_step_spawns = 0
-            self.active_turn = False
-            self.workflow_turn_active = False
-            self.sync_owned_conversations()
-            if self.on_model_selection_changed is not None:
-                self.on_model_selection_changed()
-
-    async def on_turn_event(self, request: Request) -> Response:
-        """Process `PreInvocation`, `PreToolUse`, and `Stop` hook payloads (`POST /turn`).
-
-        Hook event transitions:
-            `PreInvocation` --> `active_turn = True`, clear `awaiting_turn_start` & `awaiting_background_tasks`
-            `PreToolUse`    --> deny interactive question tools during unattended turns, allow all else
-            `Stop`          --> `active_turn = False`
-                                +-- rejected reason --> latch `self.failure` & clear `workflow_turn_active`
-                                +-- `!fullyIdle` & `!step_completed` --> arm `awaiting_background_tasks`
-                                +-- settled / `step_completed` --> `workflow_turn_active = False`
-        """
-        payload = await request.json()
-        if not isinstance(payload, dict):
-            return JSONResponse({})
-        event_name = str(payload.get("hookEventName") or "")
-        async with self.changed:
-            self.bind_conversation_id(payload.get("conversationId"))
-
-            if event_name == "PreInvocation":
-                self.acknowledge_turn_start()
-                self.subagents.pending_step_spawns = 0
-                self.record_stream_activity(assistant_output=False)
-                if self.headless_active:
-                    self.headless_awaiting_background = False
-                    injected: list[dict[str, object]] = []
-                    if not self.completed_step_cancelled and self.has_ready_steers:
-                        injected = [
-                            {"systemMessage": {"systemMessage": text.strip()}}
-                            for text in self.drain_unconsumed_steers()
-                        ]
-                        self.changed.notify_all()
-                    if self.on_model_selection_changed is not None:
-                        self.on_model_selection_changed()
-                    if injected:
-                        return JSONResponse({"injectSteps": injected})
-                    return JSONResponse({})
-                self.active_turn = True
-                self.pre_invocation_seen = True
-                self.awaiting_background_tasks = False
-                self.background_wait_deadline = None
-                self.idle_since = None
-                self.error_since = None
-                self.changed.notify_all()
-                if self.on_model_selection_changed is not None:
-                    self.on_model_selection_changed()
-                return JSONResponse({})
-
-            if event_name == "PreToolUse":
-                tool_call = payload.get("toolCall")
-                tool_name = str(tool_call.get("name") or "") if isinstance(tool_call, dict) else ""
-                self.record_stream_activity(assistant_output=False)
-                if self.server_name and tool_name.startswith(
-                    (
-                        f"mcp_{self.server_name}_",
-                        f"mcp__{self.server_name}__",
-                        f"{self.server_name}:",
-                        f"{self.server_name}/",
-                    )
-                ):
-                    return JSONResponse({"decision": "allow"})
-                if (
-                    tool_name in {"invoke_subagent", "browser_subagent"}
-                    and (max_sub := self.agent_config.max_subagents) is not None
-                ):
-                    if max_sub <= 0:
-                        return JSONResponse(
-                            {
-                                "decision": "deny",
-                                "reason": (
-                                    "Subagents are disabled for this role (`max_subagents=0`); "
-                                    "complete the work directly in this session."
-                                ),
-                            }
-                        )
-                    _, active_on_disk, _ = self.subagents.inspect(
-                        self.conversation_files(),
-                        id_file=self.id_file,
-                        include_child_mtime=False,
-                    )
-                    if (
-                        self.subagents.latest_planner_step_index
-                        != self.subagents.pending_step_anchor
-                    ):
-                        self.subagents.pending_step_spawns = 0
-                        self.subagents.pending_step_anchor = (
-                            self.subagents.latest_planner_step_index
-                        )
-                    ephemeral_active = (
-                        self.ephemeral_subagent_count()
-                        if self.ephemeral_subagent_count is not None
-                        else 0
-                    )
-                    active_total = (
-                        active_on_disk + self.subagents.pending_step_spawns + ephemeral_active
-                    )
-                    if active_total >= max_sub:
-                        return JSONResponse(
-                            {
-                                "decision": "deny",
-                                "reason": (
-                                    f"Role subagent limit reached ({active_total}/{max_sub} active "
-                                    f"subagents; `max_subagents={max_sub}`). Wait for an active "
-                                    "subagent to finish before invoking another."
-                                ),
-                            }
-                        )
-                    self.subagents.pending_step_spawns += 1
-                    if self.on_model_selection_changed is not None:
-                        self.on_model_selection_changed()
-                    return JSONResponse({"decision": "allow"})
-                if self.workflow_turn_active and tool_name in {
-                    "ask_question",
-                    "ask_permission",
-                    "ask_custom_permission",
-                    "ask_user",
-                    "ask_user_question",
-                }:
-                    return JSONResponse(
-                        {
-                            "decision": "deny",
-                            "reason": (
-                                "Interactive question and permission forms are unavailable during "
-                                "automated workflow turns; proceed autonomously or use team tools."
-                            ),
-                        }
-                    )
-                return JSONResponse({"decision": "allow"})
-
-            if event_name == "Stop":
-                reason = str(payload.get("terminationReason") or "")
-                error_detail = str(payload.get("error") or "").strip()
-                fully_idle = payload.get("fullyIdle") is not False
-                accepted = reason in {
-                    "",
-                    "NO_TOOL_CALL",
-                    "INJECTED_RESPONSE",
-                    "MAX_INVOCATIONS",
-                } or (
-                    (self.completed_step_cancelled or self.tui_preempt_cancelled)
-                    and reason == "USER_CANCELED"
-                )
-                self.subagents.pending_step_spawns = 0
-                self.record_stream_activity(assistant_output=True)
-                if self.headless_active:
-                    # Stage: `Stop` marks the end of the foreground model invocation (any remaining
-                    # `ACTIVE` tool steps are backgrounded `run_command`/`schedule` tasks), while
-                    # `run_agy_headless_turn_loop` owns `active_turn` and `workflow_turn_active`
-                    # until the `agy --print` subprocess exits and unlocks `<conversation_id>.db`.
-                    self.headless_in_flight_steps.clear()
-                    if (
-                        accepted
-                        and reason in {"", "NO_TOOL_CALL", "INJECTED_RESPONSE"}
-                        and not self.completed_step_cancelled
-                        and self.has_ready_steers
-                    ):
-                        steered_msgs = [text.strip() for text in self.drain_unconsumed_steers()]
-                        self.headless_awaiting_background = False
-                        self.changed.notify_all()
-                        if self.on_model_selection_changed is not None:
-                            self.on_model_selection_changed()
-                        return JSONResponse(
-                            {"decision": "continue", "reason": "\n\n".join(steered_msgs)}
-                        )
-                    self.headless_awaiting_background = bool(
-                        accepted
-                        and not fully_idle
-                        and not self.step_completed
-                        and not self.completed_step_cancelled
-                    )
-                    if not accepted and not self.headless_steer_preempted:
-                        self.headless_stop_error = (
-                            error_detail or f"Antigravity turn ended: {reason}."
-                        )
-                    if self.on_model_selection_changed is not None:
-                        self.on_model_selection_changed()
-                    return JSONResponse({})
-                self.active_turn = False
-                self.pre_invocation_seen = False
-                self.idle_since = None
-                self.error_since = None
-                if accepted:
-                    self.acknowledge_turn_start()
-                else:
-                    self.awaiting_turn_start = False
-                    self.awaiting_start_deadline = None
-                if fully_idle:
-                    self.sync_owned_conversations()
-                if self.workflow_turn_active:
-                    if not accepted:
-                        self.failure = error_detail or f"Antigravity turn ended: {reason}."
-                        self.awaiting_background_tasks = False
-                        self.background_wait_deadline = None
-                        self.workflow_turn_active = False
-                        self.completed_step_cancelled = False
-                    elif (
-                        self.awaiting_turn_start
-                        or self.has_ready_steers
-                        or self.tui_preempt_cancelled
-                        or self.pending_delivery == "steer"
-                        or self.pending_input_count > 0
-                    ):
-                        self.awaiting_background_tasks = False
-                        self.background_wait_deadline = None
-                    elif (
-                        not fully_idle
-                        and not self.step_completed
-                        and not self.completed_step_cancelled
-                    ):
-                        # Stage: `agy` backgrounds commands exceeding `WaitMsBeforeAsync` (10s) and
-                        # prompts the model to pause its invocation until reactive task wakeup.
-                        now_mono = time.monotonic()
-                        self.awaiting_background_tasks = True
-                        self.background_wait_started_wall = time.time()
-                        self.background_wait_started_mono = now_mono
-                        self.background_wait_deadline = (
-                            now_mono + self.BACKGROUND_TASK_WAIT_TIMEOUT_SECONDS
-                        )
-                    else:
-                        self.awaiting_background_tasks = False
-                        self.background_wait_deadline = None
-                        self.workflow_turn_active = False
-                        self.completed_step_cancelled = False
-                self.changed.notify_all()
-                if self.on_model_selection_changed is not None:
-                    self.on_model_selection_changed()
-                return JSONResponse({})
-
-        return JSONResponse({})
-
     def prepare_member_customizations(self, *, system_prompt: str | None) -> None:
         """Materialize member-private `.agents/` files (`mcp_config.json`, rules, `hooks.json`) and settings."""
         if not self.server_name:
-            self.server_name = self.ensure_mcp_server_name()
-        agents_root = self.member_workspace / ".agents"
-        agents_root.mkdir(mode=0o700, parents=True, exist_ok=True)
-        member_git_dir = self.member_workspace / ".git"
-        if not member_git_dir.exists():
-            (member_git_dir / "objects").mkdir(mode=0o700, parents=True, exist_ok=True)
-            (member_git_dir / "refs").mkdir(mode=0o700, parents=True, exist_ok=True)
-            write_private_text(member_git_dir / "HEAD", "ref: refs/heads/main\n")
-
-        mcp_path = agents_root / "mcp_config.json"
-        if self.tools:
-            write_private_text(
-                mcp_path,
-                json.dumps(
-                    {
-                        "mcpServers": {
-                            self.server_name: {
-                                **self.tool_stdio_server(),
-                                "timeoutSeconds": LOOPBACK_MCP_TIMEOUT_SECONDS,
-                            }
-                        }
-                    },
-                    ensure_ascii=False,
-                    indent=2,
-                )
-                + "\n",
-            )
-        else:
-            mcp_path.unlink(missing_ok=True)
-
-        self._write_member_skills_manifest(agents_root)
-
-        effective_prompt = self.effective_system_prompt(system_prompt)
-        rules_dir = agents_root / "rules"
-        (rules_dir / "fore-rsi-role.md").unlink(missing_ok=True)
-        rule_path = rules_dir / "forersi-role.md"
-        if effective_prompt:
-            write_private_text(
-                rule_path,
-                f"---\ntrigger: always_on\n---\n\n{effective_prompt.strip()}\n",
-            )
-        elif self.tools:
-            rule_path.unlink(missing_ok=True)
-
-        hook_command = agy_python_command("FORERSI_AGY_TURN_HOOK")
-        matcher = (
-            "ask_question|ask_permission|ask_custom_permission|ask_user|ask_user_question|"
-            "invoke_subagent|browser_subagent|"
-            f"mcp_{self.server_name}_.*|mcp__{self.server_name}__.*"
+            self.server_name = ensure_agy_mcp_server_name(self.harness_directory)
+        self.user_statusline_command = materialize_agy_member_workspace(
+            member_workspace=self.member_workspace,
+            settings_file=self.settings_file,
+            agent_working_directory=self.agent_working_directory,
+            server_name=self.server_name,
+            has_tools=bool(self.tools),
+            stdio_server_descriptor=self.tool_stdio_server(),
+            skill_directories=self.skill_directories,
+            effective_prompt=self.effective_system_prompt(system_prompt),
+            use_gemini_api_key=(self.resolve_member_api_key_entry() is not None),
         )
-        hooks_config = {
-            "forersi": {
-                "PreInvocation": [{"type": "command", "command": hook_command, "timeout": 15}],
-                "PreToolUse": [
-                    {
-                        "matcher": matcher,
-                        "hooks": [{"type": "command", "command": hook_command, "timeout": 15}],
-                    }
-                ],
-                "Stop": [{"type": "command", "command": hook_command, "timeout": 15}],
-            }
-        }
-        write_private_text(agents_root / "hooks.json", json.dumps(hooks_config, indent=2) + "\n")
-
-        user_sl_cmd, user_stack_default = self.read_user_statusline_config()
-        self.user_statusline_command = user_sl_cmd
-        stack_default = user_stack_default if user_sl_cmd else True
-        settings: dict[str, object] = status_line_settings(stack_with_default=stack_default) | {
-            "agentMode": "",
-            "editorMode": "default",
-            "artifactReviewPolicy": "always-proceed",
-            "queuedMessages": "send-immediately",
-            "allowNonWorkspaceAccess": True,
-        }
-        if is_isolated_session_cwd(self.agent_working_directory):
-            settings["trustedWorkspaces"] = list(
-                dict.fromkeys(
-                    (
-                        str(self.member_workspace.resolve()),
-                        str(self.agent_working_directory),
-                    )
-                )
-            )
-        if self.resolve_member_gemini_api_key():
-            settings["modelProvider"] = "gemini"
-        write_private_text(self.settings_file, json.dumps(settings, ensure_ascii=False) + "\n")
 
     def refresh_agent_config(self) -> None:
         """Update `.agents/rules/forersi-role.md` and schedule pane restart when dirs or keys change."""
         if self.launched_directories != self.accessible_directories():
             self.config_restart_pending = True
         self.sync_profile_reload_if_needed()
-        agents_root = self.member_workspace / ".agents"
-        if not agents_root.is_dir():
-            return
-        self._write_member_skills_manifest(agents_root)
-        rule_path = agents_root / "rules" / "forersi-role.md"
-        if effective_prompt := self.effective_system_prompt():
-            write_private_text(
-                rule_path,
-                f"---\ntrigger: always_on\n---\n\n{effective_prompt.strip()}\n",
-            )
-        else:
-            rule_path.unlink(missing_ok=True)
+        refresh_agy_member_rules_and_skills(
+            self.member_workspace,
+            skill_directories=self.skill_directories,
+            effective_prompt=self.effective_system_prompt(),
+        )
 
-    def _write_member_skills_manifest(self, agents_root: Path) -> None:
-        """Write or remove `.agents/skills.json` for `self.skill_directories`."""
-        skills_path = agents_root / "skills.json"
-        if self.skill_directories:
-            from forersi.workflow_runtimes.skills import build_antigravity_skills_manifest
-
-            manifest = build_antigravity_skills_manifest(self.skill_directories)
-            if manifest is not None:
-                write_private_text(
-                    skills_path,
-                    json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",
-                )
-                return
-        skills_path.unlink(missing_ok=True)
+    def ensure_mcp_server_name(self) -> str:
+        """Allocate or read one compact workflow-wide MCP server identifier (`frsi_<6hex>`)."""
+        return ensure_agy_mcp_server_name(self.harness_directory)
 
     def record_status_cost(self, total_usd: float) -> None:
         """Persist cumulative USD cost across active and rotated `agy` conversations to `<member>.cost.json`."""
@@ -2299,61 +1407,6 @@ class AntigravityAgentRuntime(AgentRuntime):
             cost_by_conversation=self.cost_by_conversation,
             last_recorded_cost_usd=self.last_recorded_cost_usd,
         )
-
-    def ensure_mcp_server_name(self) -> str:
-        """Allocate or read one compact workflow-wide MCP server identifier (`frsi_<6hex>`)."""
-        name_file = self.harness_directory / "mcp-name"
-        if name_file.is_file() and (existing := name_file.read_text(encoding="utf-8").strip()):
-            return existing
-        name = f"frsi_{uuid4().hex[:6]}"
-        write_private_text(name_file, name + "\n")
-        return name
-
-    @staticmethod
-    def read_user_statusline_config() -> tuple[str | None, bool]:
-        """Return `(command, stack_with_default)` if user configured an active `statusLine` in `settings.json`."""
-        settings_path = Path.home() / ".gemini" / "antigravity-cli" / "settings.json"
-        if not settings_path.is_file():
-            return None, False
-        try:
-            raw = json.loads(settings_path.read_bytes()).get("statusLine")
-        except (OSError, json.JSONDecodeError):
-            return None, False
-        if not isinstance(raw, dict) or raw.get("enabled", True) is False:
-            return None, False
-        command = raw.get("command")
-        if not isinstance(command, str) or not command.strip():
-            return None, False
-        cleaned = command.strip()
-        if "FORERSI_AGY_STATUSLINE" in cleaned or "native_status.py" in cleaned:
-            return None, False
-        return cleaned, bool(raw.get("stack_with_default", False))
-
-    @classmethod
-    async def has_account_login(cls, executable: Path) -> bool:
-        """Return whether `agy models` succeeds with at least one tabular model row."""
-        watched = cls.local_oauth_state_paths()
-
-        async def probe() -> bool:
-            returncode, stdout, stderr = await run_auth_probe([str(executable), "models"])
-            ok = is_agy_models_table_output(returncode, stdout, stderr)
-            if ok:
-                write_agy_auth_stamp(executable, status="ok")
-            return ok
-
-        return await cached_account_auth_probe("agy", executable, watched, probe)
-
-    @staticmethod
-    def configured_model_provider() -> str | None:
-        """Read `modelProvider` from `~/.gemini/antigravity-cli/settings.json` if configured."""
-        settings_path = Path.home() / ".gemini" / "antigravity-cli" / "settings.json"
-        if not settings_path.is_file():
-            return None
-        try:
-            provider = json.loads(settings_path.read_bytes()).get("modelProvider")
-        except (OSError, json.JSONDecodeError):
-            return None
-        return provider if isinstance(provider, str) else None
 
     @classmethod
     async def run_ephemeral_subagent(
@@ -2379,21 +1432,27 @@ class AntigravityAgentRuntime(AgentRuntime):
         effective_prompt = (
             sanitize_composer_prompt(prompt) if (not read_only and skill_directories) else prompt
         )
-        environment = cls.agy_environment(
+        environment = agy_base_environment(
             model=resolved_model,
             auto_compact_tokens=auto_compact_tokens,
         )
         if os.environ.get("AGY_ADC_AUTH", "").strip().lower() != "true":
-            inferred_session = cls._infer_session_dir_from_paths(
-                (context_scope_root, cwd, *extra_directories)
+            auth_mode, key_entry, session_dir = select_ephemeral_session_api_key(
+                "antigravity",
+                (context_scope_root, cwd, *extra_directories),
+                shard_seed=f"{cwd}:{prompt[:256]}",
+                default_model=resolved_model,
             )
-            pool_keys = cls.session_gemini_api_keys(inferred_session)
-            environment.pop("GEMINI_API_KEYS", None)
-            if pool_keys:
-                shard_idx = zlib.crc32(f"{cwd}:{prompt[:256]}".encode()) % len(pool_keys)
-                environment["GEMINI_API_KEY"] = pool_keys[shard_idx]
-            else:
-                environment.pop("GEMINI_API_KEY", None)
+            for key, val in session_key_launch_overrides(
+                "antigravity",
+                session_dir,
+                entry=key_entry,
+                auth_mode=auth_mode,
+            ).items():
+                if val is None:
+                    environment.pop(key, None)
+                else:
+                    environment[key] = val
         return await run_agy_ephemeral_subagent(
             executable,
             prompt=effective_prompt,
@@ -2406,35 +1465,3 @@ class AntigravityAgentRuntime(AgentRuntime):
             skill_directories=() if read_only else skill_directories,
             read_only=read_only,
         )
-
-
-def resolve_agy_model_args(model: str | None, effort: str | None) -> list[str]:
-    """Build `agy` `--model` / `--effort` flags, mapping suffixed tier families cleanly."""
-    clean_model = (model or "").strip()
-    clean_effort = (effort or "").strip().lower()
-    if clean_model in AGY_SUFFIXED_EFFORT_FAMILIES:
-        supported = AGY_SUFFIXED_EFFORT_FAMILIES[clean_model]
-        tier = clean_effort
-        if tier in {"max", "xhigh"} and "xhigh" not in supported:
-            tier = "high"
-        elif tier == "max":
-            tier = "xhigh"
-        if tier not in supported:
-            tier = "high" if "high" in supported else "medium"
-        return ["--model", f"{clean_model}-{tier}"]
-    if clean_model.endswith(AGY_EFFORT_SUFFIXES):
-        return ["--model", clean_model]
-    args: list[str] = []
-    if clean_model:
-        args.extend(["--model", clean_model])
-    if clean_effort:
-        args.extend(["--effort", clean_effort])
-    return args
-
-
-def sanitize_composer_prompt(message: str) -> str:
-    """Prevent workflow prompts starting with `/` or `@` from triggering TUI slash/mention menus."""
-    stripped = message.lstrip(" ")
-    if stripped.startswith(("/", "@")):
-        return " " + stripped
-    return message

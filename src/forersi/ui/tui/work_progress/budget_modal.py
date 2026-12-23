@@ -24,13 +24,19 @@ from textual.widgets import Button, Input, Label, Static
 
 from forersi.agent_runtimes.account_profiles import (
     ISOLATED_PROFILE_HARNESSES,
+    ApiKeyProbeError,
     activate_account_profile,
     active_account_profile_id,
+    clear_session_auth_override,
+    configure_session_oauth_mode,
     delete_account_profile,
+    describe_session_auth,
+    has_explicit_env_credentials,
+    probe_and_configure_session_api_keys,
+    probe_session_api_key_pool,
     read_json_dict,
     sign_out_active_profile,
 )
-from forersi.agent_runtimes.antigravity.runtime import AntigravityAgentRuntime
 from forersi.agent_runtimes.quota_monitor import refresh_account
 from forersi.agent_runtimes.usage import (
     SessionUsageSummary,
@@ -195,28 +201,28 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
             content-align: left middle;
         }
         #budget-dialog.-narrow .account-provider {
-            width: 17;
+            width: 16;
         }
-        #agy-auth-row {
+        .harness-auth-row {
             layout: horizontal;
             height: auto;
             margin-bottom: 1;
             align-vertical: middle;
         }
-        #agy-auth-row.-stacked {
+        .harness-auth-row.-stacked {
             layout: vertical;
         }
-        #agy-auth-head {
+        .harness-auth-head {
             width: auto;
             height: 1;
             align-vertical: middle;
         }
-        #agy-auth-key-row {
+        .harness-auth-key-row {
             width: 1fr;
             height: 1;
             align-vertical: middle;
         }
-        #agy-auth-row.-stacked > #agy-auth-key-row {
+        .harness-auth-row.-stacked > .harness-auth-key-row {
             width: 100%;
             margin-top: 1;
             padding-left: 2;
@@ -312,14 +318,14 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
         }
         .preset-btn {
             margin-right: 1;
-            background: $surface !important;
+            background: $background !important;
             color: $foreground !important;
         }
         .preset-btn:hover,
         .preset-btn:focus,
         .preset-btn.-active {
-            background: #2563eb !important;
-            color: #ffffff !important;
+            background: $background !important;
+            color: #2f6fed !important;
         }
         .compact-input {
             width: 18;
@@ -340,46 +346,66 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
         }
         .quick-btn {
             margin-left: 1;
-            background: $surface !important;
+            background: $background !important;
             color: $foreground !important;
         }
         .quick-btn:hover,
         .quick-btn:focus,
         .quick-btn.-active {
-            background: #2563eb !important;
-            color: #ffffff !important;
+            background: $background !important;
+            color: #2f6fed !important;
+        }
+        .apikey-toggle-btn {
+            width: 13;
+            min-width: 13;
+            margin-left: 1;
+            background: $background !important;
+            color: $text-muted !important;
+        }
+        #budget-dialog.-narrow .apikey-toggle-btn {
+            width: 9;
+            min-width: 9;
+        }
+        .apikey-toggle-btn.-key-active {
+            color: #16a34a !important;
+        }
+        .apikey-toggle-btn:hover,
+        .apikey-toggle-btn:focus,
+        .apikey-toggle-btn.-active {
+            background: $background !important;
+            color: #2f6fed !important;
         }
         .step-btn {
             width: 5;
             min-width: 5;
             margin-left: 1;
-            background: $surface !important;
+            background: $background !important;
             color: $foreground !important;
         }
         .step-btn:hover,
         .step-btn:focus,
         .step-btn.-active {
-            background: #2563eb !important;
-            color: #ffffff !important;
+            background: $background !important;
+            color: #2f6fed !important;
         }
         .login-btn {
-            width: 12;
-            min-width: 12;
+            width: 13;
+            min-width: 13;
             margin-left: 1;
-            background: $surface !important;
+            background: $background !important;
             color: #2f6fed !important;
         }
         .login-btn:hover,
         .login-btn:focus,
         .login-btn.-active {
-            background: #2563eb !important;
-            color: #ffffff !important;
+            background: $background !important;
+            color: #60a5fa !important;
         }
         .logout-slot {
             width: 12;
             min-width: 12;
             margin-left: 1;
-            background: $surface !important;
+            background: $background !important;
             color: $text-muted !important;
         }
         .logout-slot:hover,
@@ -393,6 +419,10 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
             min-width: 12;
             height: 1;
             margin-left: 1;
+        }
+        #budget-warning {
+            color: #d97706;
+            height: auto;
         }
         #budget-error {
             color: #e11d48;
@@ -424,23 +454,23 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
             color: #ffffff !important;
         }
         #btn-save-only {
-            background: $panel !important;
+            background: $background !important;
             color: $foreground !important;
         }
         #btn-save-only:hover,
         #btn-save-only:focus,
         #btn-save-only.-active {
-            background: #2563eb !important;
-            color: #ffffff !important;
+            background: $background !important;
+            color: #2f6fed !important;
         }
         #btn-cancel {
-            background: $surface !important;
+            background: $background !important;
             color: $text-muted !important;
         }
         #btn-cancel:hover,
         #btn-cancel:focus,
         #btn-cancel.-active {
-            background: $panel !important;
+            background: $background !important;
             color: $foreground !important;
         }
         Button:disabled,
@@ -504,6 +534,11 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
             self.latest_revision is not None
             and self.latest_revision.task_submission.constraints.harness_budgets
         )
+        self.expanded_key_harnesses: set[str] = {
+            harness_key
+            for harness_key in ALL_HARNESS_KEYS
+            if describe_session_auth(harness_key, self.session_directory).mode == "api_key"
+        }
         paused_harnesses = self.current_paused_quota_harnesses()
         self.account_statuses: dict[str, HarnessAccountStatus] = {
             harness_key: probe_harness_account_status(
@@ -579,7 +614,7 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
         """Render signed-in badge, email/provider identity, and cumulative spend for `harness_key`."""
         account_status = self.account_statuses[harness_key]
         harness_usage = self.usage_summary.by_harness.get(harness_key, TokenUsage())
-        status_text = Text(no_wrap=True)
+        status_text = Text(no_wrap=True, overflow="ellipsis")
         status_text.append(
             account_status.status_badge,
             style=f"bold {account_status.status_color}",
@@ -607,8 +642,13 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
             self.query_one("#budget-dialog", Vertical).set_class(width < 88, "-narrow")
         with suppress(NoMatches, WrongType):
             self.query_one("#preset-bar", Container).set_class(width < 98, "-stacked")
-        with suppress(NoMatches, WrongType):
-            self.query_one("#agy-auth-row", Container).set_class(width < 92, "-stacked")
+        for auth_row in self.query(".harness-auth-row"):
+            auth_row.set_class(width < 94, "-stacked")
+        for harness_key in ALL_HARNESS_KEYS:
+            with suppress(NoMatches, WrongType):
+                self.query_one(
+                    f"#btn-keytoggle-{harness_key}", Button
+                ).label = self.apikey_toggle_button_label(harness_key, viewport_width=width)
 
     def query_subscription_quota(self, *, force: bool = False) -> None:
         """Refresh quota readings for all installed, signed-in harnesses."""
@@ -620,7 +660,11 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
     def query_account_quota(self, harness: str, *, force: bool) -> None:
         """Launch or replace the asynchronous quota worker for `harness`."""
         status = self.account_statuses[harness]
-        if not status.cli_installed or not status.signed_in:
+        if (
+            not status.cli_installed
+            or not status.signed_in
+            or describe_session_auth(harness, self.session_directory).mode == "api_key"
+        ):
             self.clear_account_quota(harness)
             return
         self.run_worker(
@@ -664,29 +708,72 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
         label.update(Text(text or ("额度未知" if self.is_zh else "Quota unknown")))
         label.display = True
 
-    def agy_oauth_button_label(self) -> Text:
-        """Return the bracketed label for the live Antigravity OAuth subscription switcher."""
-        agy_mode, _ = AntigravityAgentRuntime.describe_session_auth_mode(self.session_directory)
-        active = agy_mode == "oauth"
-        if self.is_zh:
-            return bracket_button_label("✓ OAuth 订阅" if active else "用 OAuth 订阅")
-        return bracket_button_label("✓ OAuth" if active else "Use OAuth")
+    def apikey_toggle_button_label(
+        self, harness_key: str, *, viewport_width: int | None = None
+    ) -> Text:
+        """Return `[✓ API Key]` (`[✓ Key]` when narrow) when active, or `[API Key]` to toggle."""
+        width = viewport_width if viewport_width is not None else (self.size.width or 120)
+        noun = "Key" if width < 88 else "API Key"
+        snap = describe_session_auth(harness_key, self.session_directory)
+        if snap.mode == "api_key" and snap.healthy_keys:
+            return bracket_button_label(f"✓ {noun}")
+        if snap.mode == "api_key" and snap.all_keys:
+            return bracket_button_label(f"! {noun}")
+        expanded = harness_key in self.expanded_key_harnesses
+        return bracket_button_label(f"− {noun}" if expanded else noun)
 
-    def agy_api_keys_placeholder(self) -> str:
-        """Return a descriptive masked-input placeholder showing active slot-pinned key count."""
-        _, keys = AntigravityAgentRuntime.describe_session_auth_mode(self.session_directory)
-        if keys:
-            count = len(keys)
+    def oauth_mode_button_label(self, harness_key: str) -> Text:
+        """Return the bracketed label for switching `harness_key` back to OAuth / local profile."""
+        snap = describe_session_auth(harness_key, self.session_directory)
+        active = snap.mode != "api_key"
+        if harness_key == "antigravity":
+            if self.is_zh:
+                return bracket_button_label("✓ OAuth 订阅" if active else "用 OAuth 订阅")
+            return bracket_button_label("✓ OAuth" if active else "Use OAuth")
+        if self.is_zh:
+            return bracket_button_label("✓ 本机账号" if active else "用本机账号")
+        return bracket_button_label("✓ Account" if active else "Use Account")
+
+    def session_api_keys_placeholder(self, harness_key: str) -> str:
+        """Return a descriptive masked-input placeholder showing healthy/quarantined key counts."""
+        snap = describe_session_auth(harness_key, self.session_directory)
+        if snap.mode == "api_key" and snap.all_keys:
+            healthy = len(snap.healthy_keys)
+            total = len(snap.all_keys)
+            quarantined = total - healthy
+            if quarantined > 0:
+                return (
+                    f"已启用 {healthy}/{total} 把 Key（{quarantined} 把限流已隔离；填新 Key 替换）"
+                    if self.is_zh
+                    else f"{healthy}/{total} keys active ({quarantined} capped quarantined; enter to replace)"
+                )
             return (
-                f"已启用 {count} 把 Key（填入新 Key 可替换，逗号/空格分隔）"
+                f"已启用 {healthy} 把 Key（填新 Key 替换，逗号/空格分隔）"
                 if self.is_zh
-                else f"{count} key(s) active (enter comma/space-separated keys to replace)"
+                else f"{healthy} key(s) active (enter comma/space-separated keys to replace)"
+            )
+        if harness_key == "pi":
+            return (
+                "填入 1 或多把 Key（如 deepseek:sk-...，按槽位分流）"
+                if self.is_zh
+                else "1+ keys (e.g. deepseek:sk-..., pinned per slot)"
             )
         return (
-            "填入 1 或多把 Gemini API Key（逗号/空格分隔，按槽位固定分流）"
+            "填入 1 或多把 API Key（逗号/空格分隔，按槽位固定分流）"
             if self.is_zh
-            else "1+ Gemini API keys (comma/space-separated, pinned per slot)"
+            else "1+ API keys (comma/space-separated, pinned per slot)"
         )
+
+    def infer_harness_probe_model(self, harness_key: str) -> str | None:
+        """Return the first active model configured for `harness_key` in the form or task revision."""
+        if self.latest_revision is None:
+            return None
+        for allocs in self.latest_revision.task_submission.agent_team.roles.values():
+            for alloc in allocs:
+                alloc_harness = alloc.harness or self.default_harness
+                if alloc.quota != 0 and alloc_harness == harness_key and alloc.model:
+                    return alloc.model
+        return None
 
     def caps_toggle_label(self) -> Text:
         """Return the bracketed label for the collapsible per-backend cap toggle."""
@@ -812,6 +899,20 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
                                 id=f"acct-head-{harness_key}",
                                 classes="account-status",
                             )
+                            key_active = (
+                                describe_session_auth(harness_key, self.session_directory).mode
+                                == "api_key"
+                            )
+                            key_toggle_classes = (
+                                "apikey-toggle-btn -key-active"
+                                if key_active
+                                else "apikey-toggle-btn"
+                            )
+                            yield Button(
+                                self.apikey_toggle_button_label(harness_key),
+                                id=f"btn-keytoggle-{harness_key}",
+                                classes=key_toggle_classes,
+                            )
                             yield Button(
                                 self.primary_login_button_label(
                                     harness_key, signed_in=account_status.signed_in
@@ -830,33 +931,37 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
                             yield logout_spacer
 
                         yield Static(id=f"quota-{harness_key}", classes="account-quota")
-                        if harness_key == "antigravity":
-                            with Container(id="agy-auth-row"):
-                                with Horizontal(id="agy-auth-head"):
-                                    yield Static(
-                                        Text("  认证模式" if is_zh else "  Auth mode", style="dim"),
-                                        classes="account-provider",
-                                    )
-                                    yield Button(
-                                        self.agy_oauth_button_label(),
-                                        id="btn-agy-use-oauth",
-                                        classes="preset-btn",
-                                    )
-                                with Horizontal(id="agy-auth-key-row"):
-                                    yield Input(
-                                        value="",
-                                        password=True,
-                                        placeholder=self.agy_api_keys_placeholder(),
-                                        id="in-agy-api-keys",
-                                        classes="role-input",
-                                    )
-                                    yield Button(
-                                        bracket_button_label(
-                                            "应用 Key" if is_zh else "Apply Key(s)"
-                                        ),
-                                        id="btn-agy-apply-keys",
-                                        classes="quick-btn",
-                                    )
+                        auth_row = Container(
+                            id=f"auth-row-{harness_key}",
+                            classes="harness-auth-row",
+                        )
+                        auth_row.display = harness_key in self.expanded_key_harnesses
+                        with auth_row:
+                            with Horizontal(classes="harness-auth-head"):
+                                yield Static(
+                                    Text("  会话凭据" if is_zh else "  Auth mode", style="dim"),
+                                    classes="account-provider",
+                                )
+                                yield Button(
+                                    self.oauth_mode_button_label(harness_key),
+                                    id=f"btn-use-oauth-{harness_key}",
+                                    classes="quick-btn",
+                                )
+                            with Horizontal(classes="harness-auth-key-row"):
+                                yield Input(
+                                    value="",
+                                    password=True,
+                                    placeholder=self.session_api_keys_placeholder(harness_key),
+                                    id=f"in-apikeys-{harness_key}",
+                                    classes="role-input",
+                                )
+                                yield Button(
+                                    bracket_button_label(
+                                        "验活并启用" if is_zh else "Verify & Apply"
+                                    ),
+                                    id=f"btn-apply-keys-{harness_key}",
+                                    classes="quick-btn",
+                                )
                         if harness_key in ISOLATED_PROFILE_HARNESSES:
                             yield SavedProfileRow(harness_key, is_zh=is_zh)
 
@@ -1027,6 +1132,7 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
                             classes="quick-btn",
                         )
 
+            yield Static("", id="budget-warning")
             yield Static("", id="budget-error")
             with Horizontal(id="budget-footer"):
                 if self.latest_revision is None:
@@ -1097,6 +1203,7 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
             return
         if button_id == "btn-refresh-auth":
             if not self.is_remote_ssh:
+                await self.reprobe_active_session_key_pools()
                 await self.refresh_account_statuses()
                 self.query_subscription_quota(force=True)
             return
@@ -1114,6 +1221,13 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
             profile = event.button.profile
             harness_key = profile.harness
             if await asyncio.to_thread(activate_account_profile, harness_key, profile.profile_id):
+                if describe_session_auth(harness_key, self.session_directory).mode == "api_key":
+                    switch_fn = (
+                        configure_session_oauth_mode
+                        if has_explicit_env_credentials(harness_key)
+                        else clear_session_auth_override
+                    )
+                    await asyncio.to_thread(switch_fn, harness_key, self.session_directory)
                 self.clear_account_quota(harness_key)
                 await self.refresh_account_statuses()
                 self.query_account_quota(harness_key, force=True)
@@ -1137,13 +1251,19 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
                 )
                 self.app.notify(notice_text, timeout=4.0, markup=False)
             return
-        if button_id == "btn-agy-use-oauth":
+        if button_id.startswith("btn-keytoggle-"):
             if not self.is_remote_ssh:
-                await self.apply_agy_oauth_mode()
+                self.toggle_harness_key_row(button_id.removeprefix("btn-keytoggle-"))
             return
-        if button_id == "btn-agy-apply-keys":
+        if button_id.startswith("btn-use-oauth-"):
             if not self.is_remote_ssh:
-                await self.apply_agy_api_keys_from_input()
+                await self.apply_harness_oauth_mode(button_id.removeprefix("btn-use-oauth-"))
+            return
+        if button_id.startswith("btn-apply-keys-"):
+            if not self.is_remote_ssh:
+                await self.apply_harness_api_keys_from_input(
+                    button_id.removeprefix("btn-apply-keys-")
+                )
             return
         if button_id.startswith("btn-login-"):
             if self.is_remote_ssh:
@@ -1266,67 +1386,152 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
                 ).display = not account_status.signed_in
         for row in self.query(SavedProfileRow):
             await row.reload_profiles()
-        with suppress(NoMatches, WrongType):
-            self.query_one("#btn-agy-use-oauth", Button).label = self.agy_oauth_button_label()
-            self.query_one("#in-agy-api-keys", Input).placeholder = self.agy_api_keys_placeholder()
+        for harness_key in ALL_HARNESS_KEYS:
+            with suppress(NoMatches, WrongType):
+                snap = describe_session_auth(harness_key, self.session_directory)
+                toggle_btn = self.query_one(f"#btn-keytoggle-{harness_key}", Button)
+                toggle_btn.label = self.apikey_toggle_button_label(harness_key)
+                toggle_btn.set_class(snap.mode == "api_key", "-key-active")
+                self.query_one(
+                    f"#btn-use-oauth-{harness_key}", Button
+                ).label = self.oauth_mode_button_label(harness_key)
+                self.query_one(
+                    f"#in-apikeys-{harness_key}", Input
+                ).placeholder = self.session_api_keys_placeholder(harness_key)
 
-    async def apply_agy_oauth_mode(self) -> None:
-        """Switch the session's `agy` auth mode back to local OAuth subscription live in place."""
-        error_widget = self.query_one("#budget-error", Static)
-        try:
-            await asyncio.to_thread(
-                AntigravityAgentRuntime.configure_session_agy_oauth,
-                self.session_directory,
+    def toggle_harness_key_row(self, harness_key: str) -> None:
+        """Expand or collapse the session API key row for `harness_key`."""
+        if harness_key in self.expanded_key_harnesses:
+            self.expanded_key_harnesses.discard(harness_key)
+        else:
+            self.expanded_key_harnesses.add(harness_key)
+        with suppress(NoMatches, WrongType):
+            row = self.query_one(f"#auth-row-{harness_key}", Container)
+            row.display = harness_key in self.expanded_key_harnesses
+            row.set_class(self.size.width < 94, "-stacked")
+            toggle_btn = self.query_one(f"#btn-keytoggle-{harness_key}", Button)
+            toggle_btn.label = self.apikey_toggle_button_label(harness_key)
+            if harness_key in self.expanded_key_harnesses:
+                self.query_one(f"#in-apikeys-{harness_key}", Input).focus()
+
+    async def reprobe_active_session_key_pools(self) -> None:
+        """Re-verify configured session API key pools (`use_cache=False`) when Refresh is pressed."""
+        active_harnesses = [
+            harness_key
+            for harness_key in ALL_HARNESS_KEYS
+            if describe_session_auth(harness_key, self.session_directory).mode == "api_key"
+        ]
+        if not active_harnesses:
+            return
+        warning_widget = self.query_one("#budget-warning", Static)
+        warning_widget.update(
+            "正在核验会话 API Key 可用性…" if self.is_zh else "Verifying session API keys…"
+        )
+        reports = await asyncio.gather(
+            *(
+                probe_session_api_key_pool(
+                    harness_key,
+                    self.session_directory,
+                    default_model=self.infer_harness_probe_model(harness_key),
+                    use_cache=False,
+                )
+                for harness_key in active_harnesses
             )
+        )
+        notices = [
+            report.format_quarantine_notice(is_zh=self.is_zh)
+            for report in reports
+            if report.quarantined_verdicts
+        ]
+        warning_widget.update("；".join(notices) if notices else "")
+
+    async def apply_harness_oauth_mode(self, harness_key: str) -> None:
+        """Switch `harness_key` back to local OAuth subscription or active profile live in place."""
+        error_widget = self.query_one("#budget-error", Static)
+        warning_widget = self.query_one("#budget-warning", Static)
+        switch_fn = (
+            configure_session_oauth_mode
+            if (harness_key == "antigravity" or has_explicit_env_credentials(harness_key))
+            else clear_session_auth_override
+        )
+        try:
+            await asyncio.to_thread(switch_fn, harness_key, self.session_directory)
         except OSError as exc:
             error_widget.update(str(exc))
             return
         error_widget.update("")
+        warning_widget.update("")
         with suppress(NoMatches, WrongType):
-            self.query_one("#in-agy-api-keys", Input).value = ""
-        self.clear_account_quota("antigravity")
+            self.query_one(f"#in-apikeys-{harness_key}", Input).value = ""
+        self.clear_account_quota(harness_key)
         await self.refresh_account_statuses()
-        self.query_account_quota("antigravity", force=True)
+        self.query_account_quota(harness_key, force=True)
+        badge = display_harness_badge(harness_key)
         notice_text = (
-            "已切换 agy 为本机 OAuth 订阅（运行中成员下一轮热生效）"
+            f"已切换 {badge} 为本机 OAuth / 账号模式（运行中成员下一轮热生效）"
             if self.is_zh
-            else "Switched agy to local OAuth subscription (live on next turn)"
+            else f"Switched {badge} to local OAuth / account mode (live on next turn)"
         )
         self.app.notify(notice_text, timeout=4.0, markup=False)
 
-    async def apply_agy_api_keys_from_input(self) -> bool:
-        """Validate and persist 1+ slot-pinned Gemini API keys (`0o600`) from `#in-agy-api-keys`."""
+    async def apply_harness_api_keys_from_input(self, harness_key: str) -> bool:
+        """Run 1-token generation checks and persist slot-pinned API keys (`0o600`) for `harness_key`."""
         error_widget = self.query_one("#budget-error", Static)
-        input_widget = self.query_one("#in-agy-api-keys", Input)
-        try:
-            keys = AntigravityAgentRuntime.parse_gemini_api_keys_input(input_widget.value)
-            saved_keys = await asyncio.to_thread(
-                AntigravityAgentRuntime.configure_session_agy_api_keys,
-                self.session_directory,
-                keys,
+        warning_widget = self.query_one("#budget-warning", Static)
+        input_widget = self.query_one(f"#in-apikeys-{harness_key}", Input)
+        apply_btn = self.query_one(f"#btn-apply-keys-{harness_key}", Button)
+        raw_value = input_widget.value.strip()
+        if not raw_value:
+            error_widget.update(
+                "请先填入至少 1 把 API Key。" if self.is_zh else "Enter at least one API key first."
             )
+            return False
+
+        error_widget.update("")
+        warning_widget.update(
+            "正在并发执行 1-Token 生成验活…" if self.is_zh else "Verifying 1-token generation…"
+        )
+        apply_btn.disabled = True
+        try:
+            report = await probe_and_configure_session_api_keys(
+                harness_key,
+                self.session_directory,
+                raw_value,
+                default_model=self.infer_harness_probe_model(harness_key),
+                is_zh=self.is_zh,
+            )
+        except ApiKeyProbeError as exc:
+            warning_widget.update("")
+            error_widget.update(exc.report.format_failure_summary(is_zh=self.is_zh))
+            return False
         except (ValueError, OSError) as exc:
+            warning_widget.update("")
             error_widget.update(str(exc))
             return False
-        error_widget.update("")
+        finally:
+            apply_btn.disabled = False
+
         input_widget.value = ""
-        self.clear_account_quota("antigravity")
+        quarantine_notice = report.format_quarantine_notice(is_zh=self.is_zh)
+        warning_widget.update(quarantine_notice)
+        self.clear_account_quota(harness_key)
         await self.refresh_account_statuses()
-        count = len(saved_keys)
-        notice_text = (
+        badge = display_harness_badge(harness_key)
+        count = len(report.healthy_entries)
+        notice_text = quarantine_notice or (
             (
-                f"已启用 {count} 把 Gemini API Key 按槽位固定分流（运行中成员下一轮热生效）"
+                f"已通过 1-Token 验活并启用 {count} 把 {badge} API Key 按槽位分流（下一轮热生效）"
                 if count > 1
-                else "已启用 Gemini API Key（运行中成员下一轮热生效）"
+                else f"已通过 1-Token 验活并启用 {badge} API Key（下一轮热生效）"
             )
             if self.is_zh
             else (
-                f"Applied {count} slot-pinned Gemini API keys (live on next turn)"
+                f"Verified & applied {count} slot-pinned {badge} API keys (live on next turn)"
                 if count > 1
-                else "Applied Gemini API key (live on next turn)"
+                else f"Verified & applied {badge} API key (live on next turn)"
             )
         )
-        self.app.notify(notice_text, timeout=4.0, markup=False)
+        self.app.notify(notice_text, timeout=4.5, markup=False)
         return True
 
     def adjust_role_concurrency(self, role_index: int, delta: int) -> None:
@@ -1473,18 +1678,13 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
             return
         try:
             if not self.is_remote_ssh:
-                with suppress(NoMatches, WrongType):
-                    raw_agy_keys = self.query_one("#in-agy-api-keys", Input).value.strip()
-                    if raw_agy_keys:
-                        parsed_keys = AntigravityAgentRuntime.parse_gemini_api_keys_input(
-                            raw_agy_keys
-                        )
-                        await asyncio.to_thread(
-                            AntigravityAgentRuntime.configure_session_agy_api_keys,
-                            self.session_directory,
-                            parsed_keys,
-                        )
-                        self.query_one("#in-agy-api-keys", Input).value = ""
+                for harness_key in ALL_HARNESS_KEYS:
+                    with suppress(NoMatches, WrongType):
+                        raw_keys = self.query_one(f"#in-apikeys-{harness_key}", Input).value.strip()
+                        if raw_keys and not await self.apply_harness_api_keys_from_input(
+                            harness_key
+                        ):
+                            return
             new_time = parse_duration_input(self.query_one("#in-time-budget", Input).value)
             new_cost = parse_usd_input(self.query_one("#in-cost-budget", Input).value)
             new_tokens = parse_token_input(self.query_one("#in-token-budget", Input).value)

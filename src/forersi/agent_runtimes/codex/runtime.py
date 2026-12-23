@@ -24,8 +24,12 @@ from websockets.exceptions import WebSocketException
 from forersi.agent_runtimes.account_profiles import (
     apply_harness_profile_environment,
     default_harness_config_dir,
+    describe_session_auth,
     harness_launch_environment_overrides,
+    materialize_session_key_home,
     resolve_profile_config_dir,
+    select_ephemeral_session_api_key,
+    session_key_launch_overrides,
 )
 from forersi.agent_runtimes.authentication import (
     CANCELLED_SIGN_IN,
@@ -188,12 +192,23 @@ class CodexAgentRuntime(AgentRuntime):
         session_dir: Path | None = None,
     ) -> bool:
         """Return non-interactively whether `codex` is installed and authenticated."""
-        _ = model, session_dir
         executable = cls.find_executable()
         if executable is None:
             return False
         try:
-            return await cls.is_authenticated(executable)
+            if (
+                keys_ok := await cls.check_session_api_keys_ready(
+                    model=model, session_dir=session_dir
+                )
+            ) is not None:
+                return keys_ok
+            explicit_oauth = (
+                describe_session_auth("codex", session_dir, default_model=model).mode == "oauth"
+            )
+            return await cls.is_authenticated(
+                executable,
+                ignore_ambient_api_key=explicit_oauth,
+            )
         except (
             OSError,
             ValueError,
@@ -245,8 +260,12 @@ class CodexAgentRuntime(AgentRuntime):
         session_dir: Path | None = None,
     ) -> None:
         """Probe Codex account/provider readiness and run `codex login` if unauthenticated."""
-        _ = session_dir
-        if await cls.is_authenticated(executable):
+        if await cls.verify_session_api_keys_or_exit(model=model, session_dir=session_dir):
+            return
+        explicit_oauth = (
+            describe_session_auth("codex", session_dir, default_model=model).mode == "oauth"
+        )
+        if await cls.is_authenticated(executable, ignore_ambient_api_key=explicit_oauth):
             return
         if not await run_isolated_or_default_sign_in(
             "codex",
@@ -335,7 +354,12 @@ class CodexAgentRuntime(AgentRuntime):
             on_subagent_thread=self.record_subagent_thread,
             writable_roots=writable_roots,
         )
-        profile_home = resolve_profile_config_dir("codex")
+        key_entry = self.resolve_member_api_key_entry()
+        profile_home = (
+            materialize_session_key_home("codex", self.workflow_directory, key_entry)
+            if key_entry is not None
+            else resolve_profile_config_dir("codex")
+        )
         default_home = default_harness_config_dir("codex")
         settings = [
             *self.NON_INTERACTIVE_SETTINGS,
@@ -362,6 +386,7 @@ class CodexAgentRuntime(AgentRuntime):
             codex_home=str(profile_home),
             cwd=self.agent_working_directory,
             skill_roots=self.skill_directories,
+            env_overrides=self.member_session_key_overrides(),
         )
         return server
 
@@ -413,12 +438,16 @@ class CodexAgentRuntime(AgentRuntime):
             self.app_server.thread_id,
         ]
 
+    def on_session_credentials_updated(self) -> None:
+        """Clear cached native `app-server` config when dormant credentials change."""
+        self.launched_auto_compact_tokens = None
+        self.last_native_config = None
+        self.last_codex_home = None
+
     def refresh_agent_config(self) -> None:
         """Schedule an `app_server` restart on the next idle boundary when subagent, compaction, directory, prompt, or account profile changes."""
         if self.sync_profile_reload_if_needed():
-            self.launched_auto_compact_tokens = None
-            self.last_native_config = None
-            self.last_codex_home = None
+            self.on_session_credentials_updated()
         current_context = self.agent_config.auto_compact_tokens
         if self.launched_context_settings != current_context:
             self.launched_auto_compact_tokens = None
@@ -431,11 +460,12 @@ class CodexAgentRuntime(AgentRuntime):
             self.config_restart_pending = True
 
     def launch_environment(self) -> dict[str, str | None]:
-        """Pass `CODEX_HOME`, unset ambient keys on isolated profiles, and expose the WebSocket token."""
+        """Pass `CODEX_HOME`, session key or isolated profile overrides, and the WebSocket token."""
         if self.app_server is None:
             raise RuntimeError("Start the Codex app-server before attaching the TUI.")
         return {
             **harness_launch_environment_overrides("codex"),
+            **self.member_session_key_overrides(),
             "CODEX_HOME": str(self.app_server.codex_home),
             CodexAppServer.TOKEN_ENV: self.app_server.token,
         }
@@ -882,16 +912,29 @@ class CodexAgentRuntime(AgentRuntime):
         reconcile_codex_relocated_storage(workflow_directory, cls.harness_dir(workflow_directory))
 
     @classmethod
-    async def is_authenticated(cls, executable: Path, *, codex_home: Path | None = None) -> bool:
+    async def is_authenticated(
+        cls,
+        executable: Path,
+        *,
+        codex_home: Path | None = None,
+        ignore_ambient_api_key: bool = False,
+    ) -> bool:
         """Check local Codex credentials/config first, falling back to a short-lived `CodexAppServer`."""
         profile_home = codex_home if codex_home is not None else resolve_profile_config_dir("codex")
         profile_home.mkdir(mode=0o700, parents=True, exist_ok=True)
-        local_status = check_local_codex_auth(profile_home)
+        local_status = check_local_codex_auth(
+            profile_home, ignore_ambient_api_key=ignore_ambient_api_key
+        )
         if local_status is not None:
             return local_status
         server = CodexAppServer()
         try:
-            await server.start(executable, [], codex_home=str(profile_home))
+            await server.start(
+                executable,
+                [],
+                codex_home=str(profile_home),
+                env_overrides={"OPENAI_API_KEY": None} if ignore_ambient_api_key else None,
+            )
             config = (await server.request("config/read", {"cwd": str(Path.cwd())}))["config"]
             provider_name = config.get("model_provider")
             if isinstance(provider_name, str):
@@ -951,7 +994,20 @@ class CodexAgentRuntime(AgentRuntime):
             if item != resolved_cwd:
                 add_dir_args.extend(["--add-dir", str(item)])
         sandbox_mode = "read-only" if read_only else "danger-full-access"
-        codex_home = resolve_profile_config_dir("codex")
+        auth_mode, key_entry, session_dir = select_ephemeral_session_api_key(
+            "codex",
+            (context_scope_root, cwd, *extra_directories),
+            shard_seed=f"{cwd}:{prompt[:256]}",
+            default_model=model,
+        )
+        codex_home = (
+            materialize_session_key_home("codex", session_dir, key_entry)
+            if key_entry is not None
+            else resolve_profile_config_dir("codex")
+        )
+        key_overrides = session_key_launch_overrides(
+            "codex", session_dir, entry=key_entry, auth_mode=auth_mode
+        )
         default_home = default_harness_config_dir("codex")
         native = await read_codex_effective_config(
             executable,
@@ -981,12 +1037,12 @@ class CodexAgentRuntime(AgentRuntime):
         with TemporaryDirectory(prefix="forersi-codex-sub-") as tmp:
             tmp_path = Path(tmp)
             last_msg_file = tmp_path / "last_message.txt"
-            env_overrides: dict[str, str] | None = None
+            env_overrides: dict[str, str | None] = dict(key_overrides)
             if effective_skills:
                 from forersi.workflow_runtimes.skills import stage_merged_codex_home
 
                 merged_home = stage_merged_codex_home(codex_home, tmp_path, effective_skills)
-                env_overrides = {"CODEX_HOME": str(merged_home)}
+                env_overrides["CODEX_HOME"] = str(merged_home)
                 context_args.extend(["-c", "allow_symlinked_codex_home=true"])
                 if "CODEX_SQLITE_HOME" not in os.environ and default_home.exists():
                     context_args.extend(["-c", f"sqlite_home={json.dumps(str(default_home))}"])
@@ -1155,7 +1211,11 @@ def parse_codex_ephemeral_jsonl(
     )
 
 
-def check_local_codex_auth(codex_home: Path | None = None) -> bool | None:
+def check_local_codex_auth(
+    codex_home: Path | None = None,
+    *,
+    ignore_ambient_api_key: bool = False,
+) -> bool | None:
     """Inspect `$CODEX_HOME/{config.toml,auth.json}` directly when unambiguous; return `None` to fall back."""
     resolved_home = codex_home if codex_home is not None else resolve_profile_config_dir("codex")
     if (Path.cwd() / ".codex" / "config.toml").is_file():
@@ -1188,7 +1248,11 @@ def check_local_codex_auth(codex_home: Path | None = None) -> bool | None:
     is_default_home = True
     with suppress(OSError):
         is_default_home = resolved_home.resolve() == default_harness_config_dir("codex").resolve()
-    if is_default_home and os.environ.get("OPENAI_API_KEY", "").strip():
+    if (
+        is_default_home
+        and not ignore_ambient_api_key
+        and os.environ.get("OPENAI_API_KEY", "").strip()
+    ):
         return True
     if not is_default_home and not (resolved_home / "auth.json").is_file():
         return False

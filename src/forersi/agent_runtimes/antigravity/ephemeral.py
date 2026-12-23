@@ -24,7 +24,6 @@ from forersi.agent_runtimes.ephemeral import (
 )
 from forersi.agent_runtimes.pricing import float_field, int_field
 from forersi.sessions.manager import immediate_sqlite_transaction
-from forersi.utils.paths import write_private_text
 from forersi.workflow_runtimes.session_location import is_isolated_session_cwd
 
 from .auth_gate import (
@@ -33,7 +32,8 @@ from .auth_gate import (
     invalidate_agy_headless_auth,
     is_agy_session_auth_error,
 )
-from .native_status import agy_python_command, stage_agy_script, stage_windows_runner
+from .customizations import materialize_agy_ephemeral_workspace
+from .native_status import stage_agy_script, stage_windows_runner
 from .turn_events import EPHEMERAL_DENY_REASON_ENV, EPHEMERAL_ID_FILE_ENV
 from .usage import discover_agy_descendant_ids, find_agy_transcript
 
@@ -104,15 +104,8 @@ async def run_agy_ephemeral_subagent(
         tmp_dir = Path(tmp)
         cid_file = tmp_dir / "conversation.id"
         ephemeral_ws = tmp_dir / "workspace"
-        agents_dir = ephemeral_ws / ".agents"
-        agents_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-        ephemeral_git_dir = ephemeral_ws / ".git"
-        (ephemeral_git_dir / "objects").mkdir(mode=0o700, parents=True, exist_ok=True)
-        (ephemeral_git_dir / "refs").mkdir(mode=0o700, parents=True, exist_ok=True)
-        write_private_text(ephemeral_git_dir / "HEAD", "ref: refs/heads/main\n")
-
+        settings_path = tmp_dir / "settings.json"
         staged_hook = stage_agy_script("turn_events.py")
-        hook_command = agy_python_command("FORERSI_AGY_TURN_HOOK")
         denied_tools = [
             "ask_question",
             "ask_permission",
@@ -128,59 +121,33 @@ async def run_agy_ephemeral_subagent(
             "run_workflow",
             "schedule",
         ]
-        skill_parent_dirs: list[Path] = []
-        has_mounted_skills = False
-        if not read_only and skill_directories:
-            from forersi.workflow_runtimes.skills import build_antigravity_skills_manifest
-
-            skills_manifest = build_antigravity_skills_manifest(skill_directories)
-            if skills_manifest is not None:
-                has_mounted_skills = True
-                write_private_text(
-                    agents_dir / "skills.json",
-                    json.dumps(skills_manifest, ensure_ascii=False, indent=2) + "\n",
-                )
-                for skill_dir in skill_directories:
-                    candidate_parent = Path(skill_dir).expanduser().resolve().parent
-                    if candidate_parent.is_dir():
-                        skill_parent_dirs.append(candidate_parent)
-
-        resolved_extra_dirs = tuple(
-            Path(item).expanduser().resolve()
-            for item in (*extra_directories, *skill_parent_dirs)
-            if Path(item).exists()
+        raw_extra_dirs = tuple(
+            Path(item).expanduser().resolve() for item in extra_directories if Path(item).exists()
         )
-        if read_only and not resolved_extra_dirs:
+        if read_only and not raw_extra_dirs:
             tool_matcher = ".*"
         elif read_only:
             tool_matcher = "|".join((*denied_tools, *READ_ONLY_DENIED_TOOLS))
         else:
             tool_matcher = "|".join(denied_tools)
-        hooks_config = {
-            "forersi-ephemeral": {
-                "SessionStart": [{"type": "command", "command": hook_command, "timeout": 10}],
-                "PreToolUse": [
-                    {
-                        "matcher": tool_matcher,
-                        "hooks": [{"type": "command", "command": hook_command, "timeout": 10}],
-                    }
-                ],
-            }
-        }
-        write_private_text(agents_dir / "hooks.json", json.dumps(hooks_config) + "\n")
 
-        settings: dict[str, object] = {
-            "agentMode": "",
-            "artifactReviewPolicy": "always-proceed",
-            "allowNonWorkspaceAccess": not read_only,
-        }
-        if (
+        use_gemini_key = bool(
             environment.get("GEMINI_API_KEY")
             and environment.get("AGY_ADC_AUTH", "").lower() != "true"
-        ):
-            settings["modelProvider"] = "gemini"
-        settings_path = tmp_dir / "settings.json"
-        write_private_text(settings_path, json.dumps(settings, ensure_ascii=False) + "\n")
+        )
+        has_mounted_skills, skill_parent_dirs = materialize_agy_ephemeral_workspace(
+            ephemeral_workspace=ephemeral_ws,
+            settings_path=settings_path,
+            tool_matcher=tool_matcher,
+            skill_directories=() if read_only else skill_directories,
+            read_only=read_only,
+            use_gemini_api_key=use_gemini_key,
+        )
+        resolved_extra_dirs = tuple(
+            Path(item).expanduser().resolve()
+            for item in (*raw_extra_dirs, *skill_parent_dirs)
+            if Path(item).exists()
+        )
 
         env = {
             key: value

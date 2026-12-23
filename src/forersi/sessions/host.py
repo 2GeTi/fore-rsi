@@ -306,6 +306,7 @@ async def resume_existing_workflow(
                 return False
         else:
             from forersi.agent_runtimes import canonical_harness_name
+            from forersi.agent_runtimes.account_profiles import has_explicit_env_credentials
             from forersi.workflow_runtimes.task import Task
 
             needs_runtime = workflow_requires_agent_runtime(workflow_spec)
@@ -380,19 +381,15 @@ async def resume_existing_workflow(
                         session_dir=session_dir,
                     )
             env_changed = dict(os.environ) != env_before
-            agy_env_supplied = any(
-                rt.harness_name == "agy" for rt, _, _ in resolved_targets
-            ) and bool(
-                os.environ.get("GEMINI_API_KEY", "").strip()
-                or os.environ.get("GEMINI_API_KEYS", "").strip()
-                or os.environ.get("AGY_ADC_AUTH", "").strip()
+            explicit_env_supplied = any(
+                has_explicit_env_credentials(rt.harness_name) for rt, _, _ in resolved_targets
             )
 
             # Wake an already-open standby host once foreground CLI/auth checks pass, or respawn
             # the workflow host in place (keeping a healthy `forersi-terminal` server live) when
             # new credentials or CLI overrides were supplied.
             if standby_live:
-                if not has_cli_overrides and not env_changed and not agy_env_supplied:
+                if not has_cli_overrides and not env_changed and not explicit_env_supplied:
                     setup_logging(config.logging)
                     if await request_standby_resume(session_dir):
                         await terminal.start_server()

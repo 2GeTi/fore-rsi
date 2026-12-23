@@ -1,18 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Cross-process singleflight authentication gate for headless `agy --print` turns.
+"""Antigravity authentication probes, OAuth state inspection, and headless singleflight gate.
 
-When Antigravity (`agy`) is signed out or an OAuth session expires mid-run, launching concurrent
-`agy --print` subprocesses triggers interactive OAuth browser tabs from every worker on every retry.
-`ensure_agy_headless_auth` coordinates headless turns across all coroutines and OS processes via a
-lightweight `agy models` probe (which never opens a browser):
-- While signed in, a short cross-process stamp (`AGY_AUTH_STAMP_TTL_SECONDS`) avoids redundant
-  probes while still letting every `agy --print` subprocess load the latest OS Keychain account on
-  each turn (so switching Google accounts elsewhere takes effect immediately).
-- While signed out, one singleflight coordinator holds the cross-process lock and polls `agy models`
-  quietly (zero browser tabs) until a fresh sign-in appears or the wait window expires, then wakes
-  all waiting turns onto the newly signed-in account.
+Coordinates interactive sign-in, session API-key 1-token verification, local OAuth file mtime
+tracking, and cross-process singleflight `agy models` checks so concurrent `agy --print` workers
+never spawn duplicate browser tabs while immediately picking up fresh Keychain sign-ins.
 """
 
 from __future__ import annotations
@@ -30,12 +23,25 @@ from weakref import WeakKeyDictionary
 
 from loguru import logger
 
+from forersi.agent_runtimes.account_profiles import (
+    describe_session_auth,
+    probe_and_configure_session_api_keys,
+    probe_session_api_key_pool,
+)
 from forersi.agent_runtimes.authentication import (
     AUTH_PROBE_CACHE_FILENAME,
+    CANCELLED_SIGN_IN,
+    cached_account_auth_probe,
+    prompt_login_choice,
+    prompt_secret,
     run_auth_probe,
+    run_interactive_login,
 )
+from forersi.agent_runtimes.installation import find_installed_cli, resolve_cli_executable
 from forersi.config import user_state_dir
 from forersi.utils.paths import try_lock_file_nonblocking, unlock_file, write_private_text
+
+from .acp import check_auth_method
 
 __all__ = [
     "AGY_AUTH_POLL_INTERVAL_SECONDS",
@@ -45,12 +51,20 @@ __all__ = [
     "AGY_HEADLESS_AUTH_LOCK_FILENAME",
     "AGY_HEADLESS_AUTH_STATE_FILENAME",
     "agy_probe_environment",
+    "can_open_agy_standby",
+    "configured_agy_model_provider",
+    "default_agy_installed_path",
+    "ensure_agy_cli_authenticated",
     "ensure_agy_headless_auth",
+    "has_agy_account_login",
     "has_fresh_agy_auth_stamp",
     "has_unauthenticated_agy_auth_stamp",
     "invalidate_agy_headless_auth",
     "is_agy_models_table_output",
     "is_agy_session_auth_error",
+    "latest_local_agy_oauth_mtime",
+    "local_agy_oauth_state_paths",
+    "run_agy_interactive_sign_in",
     "write_agy_auth_stamp",
 ]
 
@@ -361,3 +375,226 @@ def clear_stale_agy_auth_probe_cache() -> None:
     """Evict `auth_probe_cache.json` when an expired or logged-out `agy` session is detected."""
     with suppress(OSError):
         (user_state_dir() / AUTH_PROBE_CACHE_FILENAME).unlink(missing_ok=True)
+
+
+def default_agy_installed_path() -> Path:
+    """Return the default user installation path for the `agy` launcher."""
+    if os.name == "nt":
+        return (
+            Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData/Local")) / "agy/bin/agy.exe"
+        )
+    return Path.home() / ".local/bin/agy"
+
+
+def local_agy_oauth_state_paths(home: Path | None = None) -> tuple[Path, ...]:
+    """Return watched local Antigravity desktop and CLI OAuth state files."""
+    gemini_dir = (home or Path.home()).expanduser() / ".gemini"
+    agy_dir = gemini_dir / "antigravity-cli"
+    return (
+        agy_dir / "settings.json",
+        agy_dir / "antigravity_state.pbtxt",
+        agy_dir / "jetski_state.pbtxt",
+        gemini_dir / "antigravity" / "antigravity_state.pbtxt",
+        gemini_dir / "jetski-standalone-oauth-token-unified",
+    )
+
+
+def latest_local_agy_oauth_mtime(home: Path | None = None) -> float:
+    """Return the newest filesystem `st_mtime` across local Antigravity OAuth credential files."""
+    latest = 0.0
+    for path in local_agy_oauth_state_paths(home):
+        with suppress(OSError):
+            if path.exists():
+                latest = max(latest, path.stat().st_mtime)
+    return latest
+
+
+def configured_agy_model_provider(home: Path | None = None) -> str | None:
+    """Read `modelProvider` from `~/.gemini/antigravity-cli/settings.json` if configured."""
+    settings_path = (home or Path.home()).expanduser() / ".gemini/antigravity-cli/settings.json"
+    if not settings_path.is_file():
+        return None
+    try:
+        provider = json.loads(settings_path.read_bytes()).get("modelProvider")
+    except (OSError, json.JSONDecodeError):
+        return None
+    return provider if isinstance(provider, str) else None
+
+
+async def has_agy_account_login(executable: Path) -> bool:
+    """Return whether `agy models` succeeds with at least one tabular model row."""
+    watched = local_agy_oauth_state_paths()
+    clean_env = {
+        key: value
+        for key, value in agy_probe_environment(os.environ).items()
+        if key not in ("GEMINI_API_KEY", "GEMINI_API_KEYS")
+    }
+
+    async def probe() -> bool:
+        returncode, stdout, stderr = await run_auth_probe(
+            [str(executable), "models"],
+            environment=clean_env,
+        )
+        ok = is_agy_models_table_output(returncode, stdout, stderr)
+        if ok:
+            write_agy_auth_stamp(executable, status="ok")
+        return ok
+
+    return await cached_account_auth_probe("agy", executable, watched, probe)
+
+
+async def can_open_agy_standby(
+    *,
+    model: str | None = None,
+    session_dir: Path | None = None,
+) -> bool:
+    """Return non-interactively whether `agy` is installed and authenticated for standby."""
+    executable = find_installed_cli("agy", default_agy_installed_path())
+    if executable is None:
+        return False
+    try:
+        if os.environ.get("AGY_ADC_AUTH", "").lower() == "true":
+            return await check_auth_method(executable, os.environ, method_id="agent-platform")
+        snapshot = describe_session_auth("antigravity", session_dir, default_model=model)
+        if snapshot.mode == "api_key":
+            report = await probe_session_api_key_pool(
+                "antigravity",
+                session_dir,
+                default_model=model,
+                use_cache=True,
+                persist_quarantine=True,
+            )
+            if report.quarantined_verdicts and report.healthy_entries:
+                logger.warning("{}", report.format_quarantine_notice(is_zh=False))
+            return bool(report.healthy_entries)
+        return await has_agy_account_login(executable)
+    except (OSError, TimeoutError, RuntimeError, SystemExit):
+        return False
+
+
+async def ensure_agy_cli_authenticated(
+    executable: Path,
+    *,
+    model: str | None = None,
+    session_dir: Path | None = None,
+) -> None:
+    """Verify Antigravity credentials on the foreground TTY before starting or resuming a session."""
+    if os.environ.get("AGY_ADC_AUTH", "").lower() == "true":
+        if not await check_auth_method(executable, os.environ, method_id="agent-platform"):
+            gcloud = resolve_cli_executable("gcloud")
+            if gcloud is None:
+                raise SystemExit(
+                    "forersi: AGY_ADC_AUTH=true requires Google Cloud Application Default Credentials. "
+                    "Install gcloud and run 'gcloud auth application-default login', or unset AGY_ADC_AUTH."
+                )
+            await prompt_login_choice(
+                "Antigravity ADC authentication (AGY_ADC_AUTH=true) is not configured:",
+                ("Sign in with gcloud auth application-default login",),
+            )
+            if (
+                await run_interactive_login([str(gcloud), "auth", "application-default", "login"])
+                != 0
+            ):
+                raise SystemExit(CANCELLED_SIGN_IN)
+            if not await check_auth_method(executable, os.environ, method_id="agent-platform"):
+                raise SystemExit(CANCELLED_SIGN_IN)
+        return
+
+    snapshot = describe_session_auth("antigravity", session_dir, default_model=model)
+    if snapshot.mode == "api_key":
+        report = await probe_session_api_key_pool(
+            "antigravity",
+            session_dir,
+            default_model=model,
+            use_cache=True,
+            persist_quarantine=True,
+        )
+        if not report.healthy_entries:
+            raise SystemExit(f"forersi: {report.format_failure_summary(is_zh=False)}")
+        if report.quarantined_verdicts:
+            logger.warning("{}", report.format_quarantine_notice(is_zh=False))
+        return
+
+    if await has_agy_account_login(executable):
+        return
+
+    if configured_agy_model_provider() == "gemini" and snapshot.mode != "oauth":
+        entered = await prompt_secret(
+            "Antigravity settings.json selects modelProvider='gemini'. Enter GEMINI_API_KEY: "
+        )
+        await _verify_and_bind_interactive_agy_key(entered, session_dir=session_dir, model=model)
+        return
+
+    choice = await prompt_login_choice(
+        "Antigravity is not signed in. Choose how to authenticate:",
+        (
+            "Sign in with Google / Gemini Enterprise account",
+            "Enter GEMINI_API_KEY(s) for this session",
+        ),
+    )
+    if choice == 0:
+        if await run_interactive_login([str(executable), "acp", "--login"]) != 0:
+            raise SystemExit(CANCELLED_SIGN_IN)
+        if not await has_agy_account_login(executable):
+            raise SystemExit(CANCELLED_SIGN_IN)
+    else:
+        entered = await prompt_secret("GEMINI_API_KEY (comma/space-separated for multiple): ")
+        await _verify_and_bind_interactive_agy_key(entered, session_dir=session_dir, model=model)
+
+
+async def run_agy_interactive_sign_in(
+    executable: Path,
+    *,
+    environment: dict[str, str],
+) -> bool:
+    """Run single-instance `agy acp --login` on the foreground TTY and warm `agy models`."""
+    if (
+        await run_interactive_login([str(executable), "acp", "--login"], environment=environment)
+        != 0
+    ):
+        return False
+    with suppress(OSError, TimeoutError, RuntimeError):
+        await run_auth_probe(
+            [str(executable), "models"], environment=environment, timeout_seconds=8.0
+        )
+    return True
+
+
+async def _verify_and_bind_interactive_agy_key(
+    raw_keys: str,
+    *,
+    session_dir: Path | None,
+    model: str | None,
+) -> None:
+    """Validate interactive `GEMINI_API_KEY` input via 1-token generation probe and bind to session."""
+    if session_dir is not None:
+        try:
+            report = await probe_and_configure_session_api_keys(
+                "antigravity",
+                session_dir,
+                raw_keys,
+                default_model=model,
+            )
+        except ValueError as err:
+            raise SystemExit(f"forersi: {err}") from None
+        if report.quarantined_verdicts:
+            logger.warning("{}", report.format_quarantine_notice(is_zh=False))
+        return
+
+    os.environ["GEMINI_API_KEYS"] = raw_keys
+    report = await probe_session_api_key_pool(
+        "antigravity",
+        None,
+        default_model=model,
+        use_cache=False,
+        persist_quarantine=False,
+    )
+    if not report.healthy_entries:
+        os.environ.pop("GEMINI_API_KEYS", None)
+        raise SystemExit(f"forersi: {report.format_failure_summary(is_zh=False)}")
+    healthy_tokens = [entry.raw_token for entry in report.healthy_entries]
+    if len(healthy_tokens) == 1:
+        os.environ.pop("GEMINI_API_KEYS", None)
+        os.environ["GEMINI_API_KEY"] = healthy_tokens[0]
+    else:
+        os.environ["GEMINI_API_KEYS"] = ",".join(healthy_tokens)

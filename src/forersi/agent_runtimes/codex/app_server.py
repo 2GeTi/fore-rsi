@@ -150,6 +150,7 @@ class CodexAppServer:
         codex_home: str | Path | None = None,
         cwd: Path | None = None,
         skill_roots: Sequence[Path] = (),
+        env_overrides: Mapping[str, str | None] | None = None,
     ) -> None:
         """Spawn `codex app-server` on an ephemeral loopback port and complete `initialize`.
 
@@ -165,9 +166,16 @@ class CodexAppServer:
             Path(codex_home).expanduser() if codex_home else resolve_profile_config_dir("codex")
         )
         child_env = {**os.environ, "CODEX_HOME": str(effective_dir)}
+        child_env.pop("OPENAI_API_KEYS", None)
         with suppress(OSError):
             if effective_dir.resolve() != default_harness_config_dir("codex").resolve():
                 child_env.pop("OPENAI_API_KEY", None)
+        if env_overrides:
+            for key, value in env_overrides.items():
+                if value is None:
+                    child_env.pop(key, None)
+                else:
+                    child_env[key] = value
         self.process = await asyncio.create_subprocess_exec(
             str(executable),
             "app-server",

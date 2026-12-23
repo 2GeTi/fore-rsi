@@ -26,6 +26,7 @@ from .auth_gate import (
     invalidate_agy_headless_auth,
     is_agy_session_auth_error,
 )
+from .customizations import resolve_agy_model_args, sanitize_composer_prompt
 from .ephemeral import format_agy_stream_user_input
 from .native_status import RUNNER_DIR_ENV
 
@@ -217,10 +218,8 @@ def build_agy_headless_command(
     prompt: str,
 ) -> tuple[list[str], dict[str, str], str]:
     """Build `agy --input-format stream-json --output-format stream-json`, env, and `stdin` payload."""
-    # Break import cycle with `.runtime`.
-    from .runtime import resolve_agy_model_args, sanitize_composer_prompt
-
     runtime.prepare_member_customizations(system_prompt=runtime.effective_system_prompt())
+    runtime.acknowledge_profile_reload()
     conv_id = runtime.native_session_id()
     safe_prompt = sanitize_composer_prompt(prompt)
     add_dir_args: list[str] = []

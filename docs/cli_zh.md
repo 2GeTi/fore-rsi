@@ -132,8 +132,8 @@ forersi stop --ssh gpu-box --session sglang-opt
 | `PI_CODING_AGENT_DIR` | 覆盖 Pi 配置目录（默认 `~/.pi/agent`） |
 | `CODEX_HOME` | 覆盖 Codex 配置目录 |
 | `CLAUDE_CONFIG_DIR` | 覆盖 Claude Code 配置目录 |
-| `OPENAI_API_KEY`、`ANTHROPIC_API_KEY`、`CLAUDE_CODE_OAUTH_TOKEN`、`GEMINI_API_KEY`、`GOOGLE_API_KEY` | 启动或 `resume` 时读取的后端认证密钥；`agy` 后端同时支持在账号与预算面板切换、写入 `<session>/runtime/harnesses/agy/api_key`（`0600`）或携带新 `GEMINI_API_KEY` 执行 `forersi resume` 原地热更新，无需重启 `forersi-terminal` |
-| `GEMINI_API_KEYS` | 以逗号或空白分隔的显式 `GEMINI_API_KEY` 密钥池，按 `--harness agy` 成员槽位确定性分片固定（可在账号与预算面板或 `<session>/runtime/harnesses/agy/api_keys.json` 按会话在线切换本机 OAuth 订阅与多密钥模式，并在回合边界热加载） |
+| `OPENAI_API_KEY`、`ANTHROPIC_API_KEY`、`CLAUDE_CODE_OAUTH_TOKEN`、`GEMINI_API_KEY`、`GOOGLE_API_KEY` | 启动或 `resume` 时读取的无头后端认证密钥；在账号与预算面板切换凭据模式、写入 `<session>/runtime/harnesses/<harness>/api_key`（`0600`）或携带新密钥执行 `forersi resume` 均可原地热更新，无需重启 `forersi-terminal` |
+| `GEMINI_API_KEYS`、`OPENAI_API_KEYS`、`ANTHROPIC_API_KEYS`、`PI_API_KEYS` | 以逗号或空白分隔的显式 API 密钥池，在 `agy`、`codex`、`claude` 与 `pi` 上按成员槽位确定性分流绑定（`PI_API_KEYS` 支持 `deepseek:sk-...` 这类 `provider:key` 前缀）；经 1 个 Token 最小生成请求验活，支持在账号与预算面板或 `<session>/runtime/harnesses/<harness>/api_keys.json`（`0600`）按会话在线切换并在回合边界热生效 |
 | `DEEPSEEK_API_KEY`、`OPENROUTER_API_KEY`、`MOONSHOT_API_KEY` | 供 Pi 调用模型及在账号与预算面板中查询可用余额的密钥 |
 | `AGY_ADC_AUTH` | 设为 `true` 时使用 Google Cloud ADC（`gcloud auth application-default login`）认证 Antigravity |
 | `CLAUDE_CODE_MAX_CONTEXT_TOKENS`、`CLAUDE_CODE_DISABLE_1M_CONTEXT`、`CLAUDE_CODE_AUTO_COMPACT_WINDOW`、`CLAUDE_AUTOCOMPACT_PCT_OVERRIDE` | 控制 Claude Code 1M 长上下文开关、自定义网关容量上限或自动压缩阈值 |
@@ -175,6 +175,6 @@ forersi stop --ssh gpu-box --session sglang-opt
 | `<user_config_dir>/pricing.toml` | 自定义模型每百万 Token 美元单价覆盖表 |
 | `<user_config_dir>/skills/` | 供 `--skill` 检索的用户级私有 Agent Skill 目录 |
 | `<user_state_dir>/sessions.sqlite3` | 记录 `--session` 短名称与本地会话目录的绑定索引 |
-| `<user_state_dir>/account_profiles/` | 目录隔离多账号配置、当前激活标记与额度状态记录 |
+| `<user_state_dir>/account_profiles/` | 目录隔离多账号配置、当前激活标记、额度状态记录与仅存摘要哈希的 1-Token 密钥验活缓存 |
 | `<user_state_dir>/subscription_quota/` | 本地缓存 5 分钟的各后端额度查询快照 |
 | `<user_state_dir>/remote_sessions/` | `--ssh` 前景连接同步到本地的增量会话镜像 |

@@ -5,6 +5,7 @@
 
 import json
 import os
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -66,6 +67,7 @@ def resolve_claude_launch_context(
     requested_model: str | None,
     resuming_in_place: bool,
     auto_compact_tokens: int = AgentConfig.AUTO_COMPACT_TOKENS,
+    session_env_overrides: Mapping[str, str | None] | None = None,
 ) -> tuple[str | None, int | None, dict[str, str]]:
     """Resolve `(--model, --autocompact, env_overrides)` for one Claude Code launch.
 
@@ -85,7 +87,9 @@ def resolve_claude_launch_context(
                 further by Claude Code to `cT(model)`) unless already configured by the operator
     """
     settings, effective_env, oauth_account = load_claude_context_settings(
-        profile, working_directory
+        profile,
+        working_directory,
+        session_env_overrides=session_env_overrides,
     )
     disable_1m = (
         effective_env.get("CLAUDE_CODE_DISABLE_1M_CONTEXT", "").strip().lower() in TRUTHY_VALUES
@@ -147,6 +151,8 @@ def resolve_claude_launch_context(
 def load_claude_context_settings(
     profile: Path,
     working_directory: Path,
+    *,
+    session_env_overrides: Mapping[str, str | None] | None = None,
 ) -> tuple[dict[str, Any], dict[str, str], dict[str, Any]]:
     """Read merged Claude `settings.json` keys, effective `env` map, and `oauthAccount` metadata."""
     merged_settings: dict[str, Any] = {}
@@ -174,6 +180,12 @@ def load_claude_context_settings(
     for key, value in os.environ.items():
         if is_default or key not in CLAUDE_SECRET_ENV_KEYS:
             effective_env[key] = value
+    if session_env_overrides:
+        for key, override_val in session_env_overrides.items():
+            if override_val is None:
+                effective_env.pop(key, None)
+            else:
+                effective_env[key] = override_val
 
     oauth_account: dict[str, Any] = {}
     state_candidates: tuple[Path, ...] = (profile / ".claude.json",)
@@ -284,10 +296,13 @@ def resolve_claude_effective_compact_tokens(
     requested_model: str | None,
     live_model: str | None = None,
     auto_compact_tokens: int = AgentConfig.AUTO_COMPACT_TOKENS,
+    session_env_overrides: Mapping[str, str | None] | None = None,
 ) -> int:
     """Resolve Claude Code's effective auto-compaction trigger threshold matching `resolve_claude_launch_context`."""
     settings, effective_env, oauth_account = load_claude_context_settings(
-        profile, working_directory
+        profile,
+        working_directory,
+        session_env_overrides=session_env_overrides,
     )
     clean_req = requested_model.strip() if requested_model and requested_model.strip() else None
     clean_live = live_model.strip() if live_model and live_model.strip() else None
@@ -297,6 +312,7 @@ def resolve_claude_effective_compact_tokens(
         requested_model=clean_req,
         resuming_in_place=False,
         auto_compact_tokens=auto_compact_tokens,
+        session_env_overrides=session_env_overrides,
     )
     raw_default = (
         effective_env.get("ANTHROPIC_MODEL")
