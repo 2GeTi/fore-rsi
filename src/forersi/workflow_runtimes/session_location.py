@@ -41,6 +41,7 @@ __all__ = [
     "is_directory_usable_for_cache",
     "is_foreign_os_path",
     "is_inside",
+    "is_isolated_session_cwd",
     "is_relocated_session_directory",
     "is_remote_ssh_mirror_directory",
     "is_valid_terminal_session_name",
@@ -963,6 +964,16 @@ def ensure_isolated_session_cwd(session_uuid: str) -> Path:
     return cwd_dir
 
 
+def is_isolated_session_cwd(directory: Path) -> bool:
+    """Return whether `directory` is a ForeRSI-managed `<user_state_dir>/session-cwds/<uuid>` folder."""
+    try:
+        cwds_root = (user_state_dir() / SESSION_CWDS_DIR_NAME).resolve()
+        resolved = directory.expanduser().resolve()
+    except OSError:
+        return False
+    return resolved != cwds_root and resolved.is_relative_to(cwds_root)
+
+
 def resolve_session_agent_working_directory(
     session_directory: Path,
     *,
@@ -1070,7 +1081,7 @@ def cleanup_session_agent_working_directories(session_directory: Path) -> None:
                 with suppress(OSError):
                     candidates.append(Path(raw_agent_cwd.strip()).expanduser().resolve())
             for target in dict.fromkeys(candidates):
-                if target != cwds_root and target.is_relative_to(cwds_root) and target.exists():
+                if is_isolated_session_cwd(target) and target.exists():
                     remove_directory_tree(target, ignore_errors=True)
         sub_root = current / WorkflowConfig.SUBWORKFLOWS_DIR_NAME
         if sub_root.is_dir():

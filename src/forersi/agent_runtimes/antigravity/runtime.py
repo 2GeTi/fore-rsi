@@ -52,6 +52,7 @@ from forersi.agent_runtimes.tool_mcp import AgentTool, ToolMcpHost
 from forersi.config import AgentConfig, ReasoningEffort
 from forersi.utils.paths import append_unique_lines, write_private_text
 from forersi.utils.terminal import run_terminal
+from forersi.workflow_runtimes.session_location import is_isolated_session_cwd
 
 from .acp import check_auth_method
 from .auth_gate import is_agy_models_table_output, write_agy_auth_stamp
@@ -251,9 +252,11 @@ class AntigravityAgentRuntime(AgentRuntime):
     async def ensure_authenticated(cls, executable: Path, *, model: str | None = None) -> None:
         """Verify Antigravity credentials on the foreground terminal before starting a session.
 
-        Called by `sessions.host` before launching `forersi-terminal`. Folder trust prompts are
-        handled natively inside the focused `Coordinator` entry pane inside the ForeRSI workspace
-        rather than spawning a standalone pre-session `agy` TUI.
+        Called by `sessions.host` before launching `forersi-terminal`. Folder trust prompts for
+        repository-bound sessions are handled natively inside the focused `Coordinator` entry pane
+        rather than spawning a standalone pre-session `agy` TUI, while ForeRSI-managed empty
+        `session-cwds/` directories are pre-trusted via the member-private `--settings` file so
+        detached sessions never block.
         """
         if os.environ.get("AGY_ADC_AUTH", "").lower() == "true":
             if not await check_auth_method(executable, os.environ, method_id="agent-platform"):
@@ -1821,6 +1824,8 @@ class AntigravityAgentRuntime(AgentRuntime):
             "queuedMessages": "send-immediately",
             "allowNonWorkspaceAccess": True,
         }
+        if is_isolated_session_cwd(self.agent_working_directory):
+            settings["trustedWorkspaces"] = [str(self.agent_working_directory)]
         if (
             os.environ.get("GEMINI_API_KEY")
             and os.environ.get("AGY_ADC_AUTH", "").lower() != "true"
