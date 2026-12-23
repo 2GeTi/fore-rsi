@@ -342,22 +342,25 @@ class AttachedCheckerSidecar:
                     preferred_exclude_family=author_family,
                 )
             finally:
+                active_names: frozenset[str] = frozenset()
+                persist_created_name = False
                 async with self.pool_condition:
                     self.spawning_checkers = max(0, self.spawning_checkers - 1)
                     if created is not None:
                         self.busy_checkers.add(created)
-                        active_names = {
+                        active_names = frozenset(
                             m.agent_name
                             for m in group.members_of_role(CheckerAgent)
                             if m.state not in (AgentState.RETIRED, AgentState.FAILED)
-                        }
+                        )
                         if (
                             sub_wf.checkpoint.checker_name is None
                             or sub_wf.checkpoint.checker_name not in active_names
                         ):
-                            sub_wf.checkpoint.checker_name = created.agent_name
-                            sub_wf.save_checkpoint()
+                            persist_created_name = True
                     self.pool_condition.notify_all()
+                if persist_created_name and created is not None:
+                    await sub_wf.record_active_checker_name(created.agent_name, active_names)
             assert created is not None
             return created
 

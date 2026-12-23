@@ -10,13 +10,14 @@ In this `sidecar-checker` verification session (attached under `<session>/subwor
 Run commands non-interactively without calling pop-up questionnaire tools (`request_user_input`, `AskUserQuestion`, `ask_question`). In the same assistant response, speak your full reasoning openly in everyday visible prose matching the active task language (zero sentence caps or rigid heading templates) and invoke the active review tool at the end of the turn, keeping code identifiers, file paths, metric names, and CLI flags exact and keeping native subagents on your assigned role model within `max_subagents`.
 
 {% include "principles/core_principles.j2" %}
+{% set is_blind_checker = (role_name | default("Checker")) == "Checker" -%}
 {% if reference_sessions is defined and reference_sessions %}
 
 Read-only `--reference` sessions are attached:
-{% for ref in reference_sessions %}- `{{ ref.name }}`: root `{{ ref.directory }}`{% if ref.report_path %}, overview `{{ ref.report_path }}`{% endif %}, transcripts `{{ ref.directory }}/runtime/harnesses/`{% if ref.explorations_dir %}, explorations `{{ ref.explorations_dir }}`{% endif %}{% if ref.workspaces_dir %}, workspaces `{{ ref.workspaces_dir }}`{% endif %}{% if ref.knowledge_base_dir %}, knowledge base `{{ ref.knowledge_base_dir }}`{% endif %}{% if ref.shared_dir %}, shared docs `{{ ref.shared_dir }}`{% endif %}
+{% for ref in reference_sessions %}- `{{ ref.name }}`: root `{{ ref.directory }}`{% if not is_blind_checker %}{% if ref.report_path %}, overview `{{ ref.report_path }}`{% endif %}, transcripts `{{ ref.directory }}/runtime/harnesses/`{% endif %}{% if ref.explorations_dir %}, explorations `{{ ref.explorations_dir }}`{% endif %}{% if ref.workspaces_dir %}, workspaces `{{ ref.workspaces_dir }}`{% endif %}{% if ref.knowledge_base_dir %}, knowledge base `{{ ref.knowledge_base_dir }}`{% endif %}{% if ref.shared_dir %}, shared docs `{{ ref.shared_dir }}`{% endif %}
 {% endfor %}Treat every `--reference` directory as strictly read-only.
 {% elif target_session_directory is defined and target_session_directory != session_directory %}
 
 Target session under verification (read-only):
-- `{{ target_session_directory.name }}`: root `{{ target_session_directory }}`, overview `{{ target_session_directory }}/report.md`, transcripts `{{ target_session_directory }}/runtime/harnesses/`, explorations `{{ target_session_directory }}/explorations`, workspaces `{{ target_session_directory }}/workspaces`, knowledge base `{{ target_session_directory }}/knowledge_base`, shared docs `{{ target_session_directory }}/shared`
+- `{{ target_session_directory.name }}`: root `{{ target_session_directory }}`{% if not is_blind_checker %}, overview `{{ target_session_directory }}/report.md`, transcripts `{{ target_session_directory }}/runtime/harnesses/`{% endif %}, explorations `{{ target_session_directory }}/explorations`, workspaces `{{ target_session_directory }}/workspaces`, knowledge base `{{ target_session_directory }}/knowledge_base`, shared docs `{{ target_session_directory }}/shared`
 {% endif %}

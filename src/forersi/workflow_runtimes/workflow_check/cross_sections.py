@@ -382,7 +382,37 @@ def _render_template_roots(
             if probed_bools:
                 alt = dict(merged_overrides)
                 for bk in probed_bools:
-                    alt[bk] = not bool(shape.filter_defaults.get(bk, False))
+                    target_truthy = not bool(shape.filter_defaults.get(bk, False))
+                    if not target_truthy:
+                        alt[bk] = False
+                    elif bk in shape.loop_tuples:
+                        width = shape.loop_tuples[bk]
+                        alt[bk] = [tuple(f"<{bk}_{i}>" for i in range(1, width + 1))]
+                    elif bk in shape.loop_attrs:
+                        alt[bk] = _build_loop_placeholder(bk, shape.loop_attrs[bk])
+                    elif bk in shape.attr_map:
+                        alt[bk] = shape.attr_map[bk]
+                    elif bk in shape.list_vars or bk.endswith(_LIST_ATTR_SUFFIXES):
+                        alt[bk] = [f"<{bk}_item>"]
+                    elif (
+                        bk in shape.string_vars
+                        or bk in shape.printed_vars
+                        or bk.endswith(
+                            (
+                                *_STRING_VAR_SUFFIXES,
+                                "_file",
+                                "_dir",
+                                "_directory",
+                                "_feedback",
+                                "_summary",
+                                "_note",
+                                "_text",
+                            )
+                        )
+                    ):
+                        alt[bk] = f"<{bk}>"
+                    else:
+                        alt[bk] = True
                 variants.append(("alternate_branch", alt))
 
             rendered_default = ""

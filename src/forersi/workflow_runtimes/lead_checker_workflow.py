@@ -1103,20 +1103,31 @@ class LeadCheckerPoolWorkflow[
                 )
             except OSError:
                 is_local_report = False
-            if is_local_report:
+            if is_local_report and rebased_candidate.name not in set(
+                reports_store.published_names()
+            ):
                 rebased_candidate.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
                 review_path = rebased_candidate
             else:
+                review_number = reports_store.next_available_review_number(
+                    agent.agent_name,
+                    review_number,
+                )
+                saved_cycle["review_number"] = review_number
                 review_path = reports_store.start_review(agent.agent_name, review_number)
-            if str(review_path) != saved_path:
+            if str(review_path) != saved_path or saved_cycle.get("review_number") != saved_number:
                 saved_cycle[path_key] = str(review_path)
                 self.persist_cycle_step(
                     saved_cycle,
                     expected_steering_revision=started_steering_revision,
                 )
         else:
-            review_number = next_review_number
-            review_path = WatchdogReports(self.session_directory).start_review(
+            reports_store = WatchdogReports(self.session_directory)
+            review_number = reports_store.next_available_review_number(
+                agent.agent_name,
+                next_review_number,
+            )
+            review_path = reports_store.start_review(
                 agent.agent_name,
                 review_number,
             )
@@ -1263,11 +1274,10 @@ class LeadCheckerPoolWorkflow[
         """Return optional workflow-owned progress bullets projected into `telemetry_summary.json`."""
         return ()
 
-    def save_checkpoint(self) -> None:
-        """Persist `self.checkpoint` and active elapsed runtime atomically to `checkpoint.json`."""
+    def snapshot_checkpoint_for_save(self) -> CheckpointT | None:
+        """Refresh `self.checkpoint` in memory from live workgroup and coordinator state on the event loop."""
         if self.standby or self.storage_abandoned:
-            return
-        self.task.flush_elapsed()
+            return None
         retired_records: dict[str, list[str]] = {
             name: list(paths) for name, paths in self.checkpoint.retired_records.items()
         }
@@ -1294,13 +1304,26 @@ class LeadCheckerPoolWorkflow[
                 "coordinator_open_watchpoints": list(self.coordinator_open_watchpoints),
             }
         )
-        save_pool_checkpoint(self.session_directory, self.checkpoint)
+        return self.checkpoint
+
+    def flush_checkpoint_snapshot(self, snapshot: CheckpointT) -> None:
+        """Write an immutable `snapshot` of `self.checkpoint` and active elapsed time atomically to disk."""
+        if self.standby or self.storage_abandoned:
+            return
+        self.task.flush_elapsed()
+        save_pool_checkpoint(self.session_directory, snapshot)
         if self.has_owned_exploration_pool():
             write_workflow_telemetry_summary(
                 self.session_directory,
                 self.telemetry_progress_lines(),
                 uses_experimenter="Experimenter" in self.agent_roles,
             )
+
+    def save_checkpoint(self) -> None:
+        """Persist `self.checkpoint` and active elapsed runtime atomically to `checkpoint.json`."""
+        snapshot = self.snapshot_checkpoint_for_save()
+        if snapshot is not None:
+            self.flush_checkpoint_snapshot(snapshot)
 
 
 class ResumableCycleSession:

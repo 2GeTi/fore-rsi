@@ -252,7 +252,8 @@ def build_slice_relay_turn1_briefing(
             )
         )
     plan_file = (
-        workflow.workflow_runtime_directory / f"plan_cycle_{workflow.checkpoint.review_number}.json"
+        workflow.workflow_runtime_directory
+        / f"plan_cycle_{workflow.active_cycle_review_number()}.json"
     )
     if plan_file.is_file():
         facts.append(

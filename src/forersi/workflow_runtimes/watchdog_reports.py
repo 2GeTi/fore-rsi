@@ -38,6 +38,14 @@ class WatchdogReports:
         self.index = self.directory / "published.json"
         self.interventions_index = self.directory / "interventions.json"
 
+    def next_available_review_number(self, member_name: str, minimum: int = 1) -> int:
+        """Return the smallest `number >= max(1, minimum)` whose `<member_name>-review-<number>.md` is unpublished."""
+        published = set(self.published_names())
+        candidate = max(1, int(minimum))
+        while f"{member_name}-review-{candidate}.md" in published:
+            candidate += 1
+        return candidate
+
     def start_review(self, member_name: str, number: int) -> Path:
         """Allocate and return `<session>/watchdog/<member_name>-review-<number>.md` for one review turn.
 
@@ -101,12 +109,15 @@ class WatchdogReports:
                 )
         return path
 
-    def list(self) -> builtins.list[Path]:
+    def list(self, *, member_prefix: str | None = None) -> builtins.list[Path]:
         """Return resolved paths of published `.md` reports in submission order, skipping missing/linked files.
 
-        Consumed by `sidecar-watchdog` (prior review context) and `WorkProgressApp`.
+        Consumed by `sidecar-watchdog` (prior review context), `forersi-maintain` (filtering
+        `Maintainer`-authored deliverable reports separately from `Watchdog`), and `WorkProgressApp`.
         """
-        paths = (self.directory / name for name in self.published_names())
+        paths = (
+            self.directory / name for name in self.published_names(member_prefix=member_prefix)
+        )
         return [
             path
             for path in paths
@@ -116,9 +127,13 @@ class WatchdogReports:
             and path.is_file()
         ]
 
-    def published_names(self) -> builtins.list[str]:
+    def published_names(self, *, member_prefix: str | None = None) -> builtins.list[str]:
         """Read relative report paths from `published.json`, returning `[]` before the first report."""
-        return self.read_name_index(self.index, label="Watchdog report index")
+        names = self.read_name_index(self.index, label="Watchdog report index")
+        if member_prefix is None:
+            return names
+        clean_prefix = f"{member_prefix.rstrip('-')}-"
+        return [name for name in names if name.startswith(clean_prefix)]
 
     def intervention_names(self) -> builtins.list[str]:
         """Read relative verified-intervention report paths from `interventions.json`."""

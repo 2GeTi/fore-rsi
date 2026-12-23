@@ -25,6 +25,7 @@ from forersi.workflow_runtimes.task import (
     find_unpriced_budget_models,
 )
 from forersi.workflow_runtimes.turn1_briefing import KickDirective, Turn1Briefing, VerifiedFact
+from forersi.workflow_runtimes.watchdog_reports import WatchdogReports
 from forersi.workflow_runtimes.workspace_patches import archive_retired_workspace
 from forersi.workflow_runtimes.workspace_provisioning import (
     compute_workspace_fingerprint,
@@ -142,11 +143,37 @@ class ForersiMaintainWorkflow(
         normalized["Watchdog"] = [auto_watchdog.model_copy(update={"quota": 1}), *standby_tail]
         return normalized
 
+    def active_cycle_review_number(self) -> int:
+        """Return the active in-flight cycle number, falling back to settled `checkpoint.review_number`."""
+        pending_num = self.checkpoint.pending_cycle_state.get("review_number")
+        if isinstance(pending_num, int) and not isinstance(pending_num, bool) and pending_num > 0:
+            return pending_num
+        return self.checkpoint.review_number
+
+    def published_maintainer_reports(
+        self,
+        maintainer: MaintainerAgent | None = None,
+    ) -> list[Path]:
+        """Return `Maintainer`-authored `.md` deliverable reports in publication order (excluding `Watchdog`)."""
+        reports_store = WatchdogReports(self.session_directory)
+        prefixes = {"maintainer-"}
+        if self.checkpoint.maintainer_name:
+            prefixes.add(f"{self.checkpoint.maintainer_name}-")
+        if maintainer is not None and maintainer.agent_name:
+            prefixes.add(f"{maintainer.agent_name}-")
+        recorded = set(self.checkpoint.published_report_names)
+        prefix_tuple = tuple(sorted(prefixes))
+        return [
+            path
+            for path in reports_store.list()
+            if path.name in recorded or path.name.startswith(prefix_tuple)
+        ]
+
     def build_coordinator_candidate_context(self, candidate_id: str | None) -> str:
         """Include the frozen Stage-1 `plan_cycle_<n>.json` path alongside candidate worktree pointers."""
         base = super().build_coordinator_candidate_context(candidate_id)
         plan_file = (
-            self.workflow_runtime_directory / f"plan_cycle_{self.checkpoint.review_number}.json"
+            self.workflow_runtime_directory / f"plan_cycle_{self.active_cycle_review_number()}.json"
         )
         if not plan_file.is_file():
             return base
@@ -169,7 +196,7 @@ class ForersiMaintainWorkflow(
             return ()
         priority = list(super().compaction_reanchor_paths(agent))
         plan_file = (
-            self.workflow_runtime_directory / f"plan_cycle_{self.checkpoint.review_number}.json"
+            self.workflow_runtime_directory / f"plan_cycle_{self.active_cycle_review_number()}.json"
         )
         if plan_file.is_file() and plan_file not in priority:
             priority.insert(0, plan_file)

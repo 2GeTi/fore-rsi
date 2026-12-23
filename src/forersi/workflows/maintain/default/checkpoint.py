@@ -33,6 +33,7 @@ class ForersiMaintainCheckpoint(LeadCheckerCheckpoint):
 
     maintainer_name: str | None = None
     review_number: int = 0
+    published_report_names: list[str] = Field(default_factory=list)
     repository_root: str | None = None
     active_candidate_id: str | None = None
     active_mode: Literal["evolve", "audit", "review_pr"] = "evolve"

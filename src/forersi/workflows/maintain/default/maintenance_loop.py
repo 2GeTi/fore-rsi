@@ -32,7 +32,6 @@ from forersi.workflow_runtimes.turn_errors import (
     AgentQuotaExhaustedError,
     AgentTransientTurnError,
 )
-from forersi.workflow_runtimes.watchdog_reports import WatchdogReports
 from forersi.workflow_runtimes.working_register import (
     append_working_register_reminder,
     should_replenish_full_principles,
@@ -148,10 +147,9 @@ async def run_maintenance_subflow(
                 feedback=feedback,
             )
             transient_failures = 0
-            workflow.checkpoint.review_number = maintainer.review_number
-            workflow.save_checkpoint()
-            workflow.request_report_refresh()
             if relay_exec is not None:
+                workflow.save_checkpoint()
+                workflow.request_report_refresh()
                 briefing = build_slice_relay_turn1_briefing(
                     workflow,
                     candidate_id=relay_exec.candidate_id,
@@ -175,6 +173,12 @@ async def run_maintenance_subflow(
                 completed_turn = True
                 wake_reasons = ("slice_checkpoint_relay",)
                 continue
+            workflow.checkpoint.review_number = max(
+                workflow.checkpoint.review_number,
+                maintainer.review_number,
+            )
+            workflow.save_checkpoint()
+            workflow.request_report_refresh()
             finished, next_reasons = await execute_maintenance_decision(
                 workflow,
                 workflow.task.current_task or revision,
@@ -281,7 +285,10 @@ async def run_maintainer_graph_cycle(
             operator_intent_digest(intent_path),
             started_steering_rev,
         ],
-        next_review_number=len(maintainer.reports.published_names()) + 1,
+        next_review_number=maintainer.reports.next_available_review_number(
+            maintainer.agent_name,
+            workflow.checkpoint.review_number + 1,
+        ),
     )
     maintainer.review_number = cycle.review_number
     maintainer.review_path = cycle.review_path
@@ -969,10 +976,9 @@ async def run_blind_check_passes(
         }
         effective_report_path: str | None = decision.report_path
         if effective_report_path is None and active_mode in ("audit", "review_pr"):
-            reports_store = WatchdogReports(workflow.session_directory)
-            published = await asyncio.to_thread(reports_store.published_names)
-            if published:
-                effective_report_path = str((reports_store.directory / published[-1]).resolve())
+            maintainer_reports = await asyncio.to_thread(workflow.published_maintainer_reports)
+            if maintainer_reports:
+                effective_report_path = str(maintainer_reports[-1].resolve())
         pass1_ctx: dict[str, object] = {
             **common_ctx,
             "revision": revision.revision_number,

@@ -398,7 +398,11 @@ class ExplorerAgent(BaseAgent):
         """Render `common/system.j2` + `explorer/system.j2` across active/node-pinned overlays."""
         prompt = merge_prompts(
             [
-                self.workflow.render_role_prompt("common/system.j2", exploration_id=exploration_id),
+                self.workflow.render_role_prompt(
+                    "common/system.j2",
+                    {"role_name": self.role_name},
+                    exploration_id=exploration_id,
+                ),
                 self.workflow.render_role_prompt(
                     "explorer/system.j2",
                     {
@@ -1298,12 +1302,13 @@ class ExperimenterAgent(BaseAgent):
 
     def refresh_system_prompt(self) -> None:
         """Render `common/system.j2` + `experimenter/system.j2`."""
+        role_context = {"role_name": self.role_name}
         prompt = merge_prompts(
             [
-                self.workflow.render_role_prompt("common/system.j2"),
+                self.workflow.render_role_prompt("common/system.j2", role_context),
                 self.workflow.render_role_prompt(
                     "experimenter/system.j2",
-                    {"role_name": self.role_name},
+                    role_context,
                 ),
             ]
         )

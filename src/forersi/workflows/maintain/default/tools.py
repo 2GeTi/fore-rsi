@@ -417,7 +417,7 @@ class MaintainerAgent(BaseAgent):
         super().__init__(agent_name, workgroup, agent_config, workflow=workflow, tools=tools)
         self.system_prompt = merge_prompts(
             [
-                workflow.render_role_prompt("common/system.j2"),
+                workflow.render_role_prompt("common/system.j2", {"role_name": self.role_name}),
                 workflow.render_role_prompt("maintainer/system.j2", {"role_name": self.role_name}),
             ]
         )
@@ -449,7 +449,7 @@ class CheckerAgent(BaseAgent):
         super().__init__(agent_name, workgroup, agent_config, workflow=workflow)
         self.system_prompt = merge_prompts(
             [
-                workflow.render_role_prompt("common/system.j2"),
+                workflow.render_role_prompt("common/system.j2", {"role_name": self.role_name}),
                 workflow.render_role_prompt("checker/system.j2", {"role_name": self.role_name}),
             ]
         )
@@ -956,7 +956,7 @@ def commit_maintenance_turn(
             active_mode in ("audit", "review_pr")
             and not mature_items
             and not (decision.report_path and decision.report_path.strip())
-            and not maintainer.reports.published_names()
+            and not workflow.published_maintainer_reports(maintainer)
         ):
             raise ToolError(
                 f"In `{active_mode}` mode without a promoted candidate worktree, write your "
@@ -981,13 +981,14 @@ def commit_maintenance_turn(
     published_report: str | None = None
     if decision.report_path and decision.report_path.strip():
         try:
-            published_report = str(
-                maintainer.reports.publish(
-                    Path(decision.report_path.strip()), maintainer.review_path
-                )
+            published_path = maintainer.reports.publish(
+                Path(decision.report_path.strip()), maintainer.review_path
             )
         except (OSError, ValueError) as error:
             raise ToolError(str(error)) from error
+        published_report = str(published_path)
+        if published_path.name not in workflow.checkpoint.published_report_names:
+            workflow.checkpoint.published_report_names.append(published_path.name)
 
     should_bind_active = bool(
         cid

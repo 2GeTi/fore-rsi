@@ -3,7 +3,7 @@ SPDX-License-Identifier: Apache-2.0
 SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 #}
 
-Please run a fresh, zero-context blind verification on session `{{ target_session_directory }}`. {{ task_file_line }}, the operator charter is at `{{ operator_intent_path }}`{% if local_operator_intent_path %}, standalone checker session directives are at `{{ local_operator_intent_path }}`{% endif %}, declared whole-task stop conditions are {{ stop_conditions_text }}, and our verification standards on disk are {{ standards_text }}.
+Please run a fresh, zero-context blind verification on session `{{ target_session_directory }}`. {{ task_file_line }}, the operator charter is at `{{ operator_intent_path }}`{% if local_operator_intent_path and local_operator_intent_path is not boolean %}, standalone checker session directives are at `{{ local_operator_intent_path }}`{% endif %}, declared whole-task stop conditions are {{ stop_conditions_text }}, and our verification standards on disk are {{ standards_text }}.
 {% if steering_feedback %}
 
 Operator verification focus note:

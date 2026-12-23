@@ -14,5 +14,5 @@ In this session, roles divide the work across shared files on disk and handle on
 {% if reference_sessions %}
 
 Read-only `--reference` sessions from earlier runs are attached:
-{% for ref in reference_sessions %}- `{{ ref.name }}`: root `{{ ref.directory }}`{% if ref.report_path %}, overview `{{ ref.report_path }}`{% endif %}{% if ref.explorations_dir %}, explorations `{{ ref.explorations_dir }}`{% endif %}{% if ref.workspaces_dir %}, workspaces `{{ ref.workspaces_dir }}`{% endif %}
+{% for ref in reference_sessions %}- `{{ ref.name }}`: root `{{ ref.directory }}`{% if ref.report_path and (role_name | default("")) != "Checker" %}, overview `{{ ref.report_path }}`{% endif %}{% if ref.explorations_dir %}, explorations `{{ ref.explorations_dir }}`{% endif %}{% if ref.workspaces_dir %}, workspaces `{{ ref.workspaces_dir }}`{% endif %}{% if ref.knowledge_base_dir %}, knowledge base `{{ ref.knowledge_base_dir }}`{% endif %}{% if ref.shared_dir %}, shared docs `{{ ref.shared_dir }}`{% endif %}
 {% endfor %}{% endif %}

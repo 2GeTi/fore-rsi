@@ -345,7 +345,7 @@ class AuditorAgent(BaseAgent):
         """Render `common/system.j2` + `auditor/system.j2` across active overlay/parent prompt roots."""
         prompt = merge_prompts(
             [
-                self.workflow.render_role_prompt("common/system.j2"),
+                self.workflow.render_role_prompt("common/system.j2", {"role_name": self.role_name}),
                 self.workflow.render_role_prompt(
                     "auditor/system.j2",
                     {

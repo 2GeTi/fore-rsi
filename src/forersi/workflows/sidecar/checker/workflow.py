@@ -6,8 +6,9 @@
 from __future__ import annotations
 
 import asyncio
+import re
 import subprocess
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar
@@ -19,8 +20,12 @@ from forersi.config import WorkflowConfig
 from forersi.reporting import BASELINE_ID
 from forersi.utils.paths import prune_covered_directories
 from forersi.utils.prompt_renderer import render_prompt_from_dirs
-from forersi.workflow_runtimes.base_agent import BaseAgent
-from forersi.workflow_runtimes.exploration_pool import ExplorationPool
+from forersi.workflow_runtimes.base_agent import AgentState, BaseAgent
+from forersi.workflow_runtimes.exploration_pool import (
+    ACTIVE_EXPLORATION_STATUSES,
+    ExplorationItem,
+    ExplorationPool,
+)
 from forersi.workflow_runtimes.lead_checker_workflow import LeadCheckerPoolWorkflow
 from forersi.workflow_runtimes.session_monitor import (
     collect_target_accessible_directories,
@@ -31,6 +36,10 @@ from forersi.workflow_runtimes.subworkflows import (
     read_persisted_session_references,
     resolve_enclosing_parent_session_dir,
 )
+from forersi.workflow_runtimes.task_pool_workflow import (
+    operator_intent_file_path,
+    record_operator_intent,
+)
 from forersi.workflow_runtimes.watchdog_reports import WatchdogReports
 from forersi.workflow_runtimes.workspace_provisioning import remove_provisioned_workspace
 
@@ -39,6 +48,7 @@ from .checker import (
     CheckerAgent,
     CoordinatorAgent,
     PublicationCandidateSpec,
+    PublicationVerdict,
     provision_verification_workspace,
 )
 from .checkpoint import (
@@ -56,6 +66,9 @@ __all__ = [
     "SidecarCheckerCheckpoint",
     "SidecarCheckerWorkflow",
 ]
+
+_EXPLICIT_CANDIDATE_ID_RE = re.compile(r"(?<![A-Za-z0-9_/&])#([A-Za-z0-9][A-Za-z0-9._-]*)")
+_STANDALONE_VERIFICATION_BATCH_SIZE = 4
 
 
 class SidecarCheckerWorkflow(
@@ -92,9 +105,10 @@ class SidecarCheckerWorkflow(
         self.active_workspace_id: str = ""
         self.attached_ready = asyncio.Event()
         self.attached_close_event = asyncio.Event()
+        self._steering_lock = asyncio.Lock()
 
     async def run_lead_subflow(self, workspace_id: str) -> None:
-        """Serve resident attached parent reviews, or run one-shot standalone `--reference` verification."""
+        """Serve resident attached parent reviews, or run standalone `--reference` blind verification."""
         self.active_workspace_id = workspace_id
         if self.attached_parent is not None:
             self.attached_ready.set()
@@ -113,77 +127,94 @@ class SidecarCheckerWorkflow(
             lambda td: ExplorationPool(td, read_only=True).list(),
             target_dir,
         )
-        candidates = [
-            it
-            for it in pool_items
-            if it.exploration_id and it.exploration_id != BASELINE_ID and it.status == "mature"
-        ][-3:]
-        if not candidates:
-            candidates = [it for it in pool_items if it.exploration_id][-1:]
+        directive_texts = await self._collect_standalone_directive_texts(target_dir)
+        candidates = _select_standalone_verification_candidates(pool_items, directive_texts)
         if not candidates:
             return
 
         reports = WatchdogReports(self.session_directory)
         published_count = len(await asyncio.to_thread(reports.published_names))
-        review_number = max(self.checkpoint.verification_number + 1, published_count + 1)
+        base_review_number = max(self.checkpoint.verification_number + 1, published_count + 1)
 
-        provisioned_dirs: list[Path] = []
-        specs: list[PublicationCandidateSpec] = []
-        try:
-            for idx, item in enumerate(candidates, start=1):
-                assert item.exploration_id is not None
-                verify_ws = (
-                    await asyncio.to_thread(
-                        provision_verification_workspace,
-                        self.workspaces_directory,
-                        Path(item.code_workspace_path),
-                        sequence_number=review_number * 100 + idx,
-                        exploration_id=item.exploration_id,
+        all_verdicts: list[PublicationVerdict] = []
+        last_checker: CheckerAgent | None = None
+        for batch_start in range(0, len(candidates), _STANDALONE_VERIFICATION_BATCH_SIZE):
+            if self.shutting_down or self.task.should_stop:
+                return
+            batch_items = candidates[
+                batch_start : batch_start + _STANDALONE_VERIFICATION_BATCH_SIZE
+            ]
+            provisioned_dirs: list[Path] = []
+            specs: list[PublicationCandidateSpec] = []
+            try:
+                for offset, item in enumerate(batch_items, start=1):
+                    assert item.exploration_id is not None
+                    seq_idx = batch_start + offset
+                    verify_ws = (
+                        await asyncio.to_thread(
+                            provision_verification_workspace,
+                            self.workspaces_directory,
+                            Path(item.code_workspace_path),
+                            sequence_number=base_review_number * 100 + seq_idx,
+                            exploration_id=item.exploration_id,
+                        )
+                        if item.code_workspace_path and Path(item.code_workspace_path).is_dir()
+                        else None
                     )
-                    if item.code_workspace_path and Path(item.code_workspace_path).is_dir()
-                    else None
-                )
-                if verify_ws is not None:
-                    provisioned_dirs.append(verify_ws)
-                specs.append(
-                    PublicationCandidateSpec(
-                        exploration_id=item.exploration_id,
-                        is_baseline=(item.exploration_id == BASELINE_ID),
-                        publish=True,
-                        is_finish=False,
-                        requested_adopted_conditions=tuple(item.adopted_conditions),
-                        author_claim_headline=item.description,
-                        verification_workspace=verify_ws,
+                    if verify_ws is not None:
+                        provisioned_dirs.append(verify_ws)
+                    specs.append(
+                        PublicationCandidateSpec(
+                            exploration_id=item.exploration_id,
+                            is_baseline=(item.exploration_id == BASELINE_ID),
+                            publish=True,
+                            is_finish=False,
+                            requested_adopted_conditions=tuple(item.adopted_conditions),
+                            author_claim_headline=item.description,
+                            verification_workspace=verify_ws,
+                        )
                     )
+                checker, result = await self.run_resilient_checker_turn(
+                    workspace_id,
+                    lambda c, batch_specs=specs: c.verify_publication_batch(batch_specs),
                 )
-            checker, result = await self.run_resilient_checker_turn(
-                workspace_id,
-                lambda c: c.verify_publication_batch(specs),
-            )
+                last_checker = checker
+                all_verdicts.extend(result.verdicts)
+            finally:
+                for verify_dir in provisioned_dirs:
+                    with suppress(OSError, subprocess.SubprocessError):
+                        await asyncio.to_thread(remove_provisioned_workspace, verify_dir)
+
+        if not all_verdicts or last_checker is None:
+            return
+        checker_name = last_checker.agent_name
+
+        def _publish_standalone_report() -> int:
+            review_num = reports.next_available_review_number(checker_name, base_review_number)
             lines = [
-                f"# Standalone Blind Checker Verification #{review_number} (`{target_dir.name}`)",
+                f"# Standalone Blind Checker Verification #{review_num} (`{target_dir.name}`)",
                 "",
             ]
-            for v in result.verdicts:
+            for v in all_verdicts:
                 status = "APPROVED" if v.approved else f"REJECTED ({v.rejection_kind})"
-                lines.append(f"## Node `#{v.exploration_item_id}` — {status}")
+                lines.append(f"## Node `#{v.exploration_item_id}` ({status})")
                 lines.append(f"- Independent reconstruction: {v.independent_reconstruction}")
                 lines.append(f"- Adversarial probe: {v.adversarial_probe_attempted}")
                 lines.append(f"- Verdict reason: {v.reason}\n")
-            report_text = "\n".join(lines)
+            draft = reports.start_review(checker_name, review_num)
+            draft.write_text("\n".join(lines), encoding="utf-8")
+            reports.publish(draft, draft, is_intervention=False)
+            return review_num
 
-            def _publish_standalone_report() -> None:
-                draft = reports.start_review(checker.agent_name, review_number)
-                draft.write_text(report_text, encoding="utf-8")
-                reports.publish(draft, draft, is_intervention=False)
-
-            await asyncio.to_thread(_publish_standalone_report)
-            self.checkpoint.verification_number = review_number
-            await asyncio.to_thread(self.save_checkpoint)
-        finally:
-            for verify_dir in provisioned_dirs:
-                with suppress(OSError, subprocess.SubprocessError):
-                    await asyncio.to_thread(remove_provisioned_workspace, verify_dir)
+        published_review_number = await asyncio.to_thread(_publish_standalone_report)
+        async with self._steering_lock:
+            self.checkpoint.verification_number = max(
+                self.checkpoint.verification_number,
+                published_review_number,
+            )
+            snapshot = self.snapshot_checkpoint_for_save()
+            if snapshot is not None:
+                await asyncio.to_thread(self.flush_checkpoint_snapshot, snapshot)
 
     # ------------------------------------------------------------------
     # Read-only target pool, directory access, and prompt context queries
@@ -342,3 +373,246 @@ class SidecarCheckerWorkflow(
                 )
                 return render_prompt_from_dirs(template, self.prompts_dirs, merged)
         return super().render_role_prompt(template, context, exploration_id=exploration_id)
+
+    # ------------------------------------------------------------------
+    # Event-loop steering & checkpoint synchronization
+    # ------------------------------------------------------------------
+
+    async def wake_lead_member(
+        self,
+        wake_reason: str,
+        message: str | None = None,
+        *,
+        steer: bool = False,
+    ) -> None:
+        """Stage shared `Checker` notices under `_steering_lock` and steer all running `Checker` slots."""
+        async with self._steering_lock:
+            if message:
+                cleaned_msg = message.strip()
+                checker_group = self.workgroups.workgroups_by_name.get(self.checker_workgroup_name)
+                checkers = (
+                    checker_group.members_of_role(CheckerAgent) if checker_group is not None else []
+                )
+                preempted_in_place = False
+                if steer:
+                    for member in checkers:
+                        if member.state == AgentState.RUNNING and await member.preempt_and_steer(
+                            cleaned_msg,
+                            sender=self.coordinator,
+                        ):
+                            preempted_in_place = True
+                if not preempted_in_place and cleaned_msg:
+                    existing = (self.checkpoint.pending_feedback or "").strip()
+                    existing_blocks = {blk.strip() for blk in existing.split("\n\n") if blk.strip()}
+                    if cleaned_msg not in existing_blocks:
+                        self.checkpoint.pending_feedback = (
+                            f"{existing}\n\n{cleaned_msg}" if existing else cleaned_msg
+                        )
+            if wake_reason not in self.checkpoint.pending_wake_reasons:
+                self.checkpoint.pending_wake_reasons.append(wake_reason)
+            snapshot = self.snapshot_checkpoint_for_save()
+            if snapshot is not None:
+                await asyncio.to_thread(self.flush_checkpoint_snapshot, snapshot)
+        self.notify_operator_interrupt()
+
+    async def deliver_lead_steering(
+        self,
+        note: str,
+        *,
+        interpreted_intent: str | None = None,
+        expanded_checks: list[str] | None = None,
+    ) -> None:
+        """Persist `steer_checker` intent under `_steering_lock` and wake or steer `Checker` slots."""
+        cleaned = note.strip()
+        message_parts = [f"The user sent a new steering note: {cleaned}"]
+        if interpreted_intent and interpreted_intent.strip():
+            message_parts.append(f"Interpreted intent: {interpreted_intent.strip()}")
+        if expanded_checks:
+            clean_checks = [check.strip() for check in expanded_checks if check and check.strip()]
+            if clean_checks:
+                message_parts.append("Expanded checks: " + "; ".join(clean_checks))
+        async with self._steering_lock:
+            self.checkpoint.steering_revision += 1
+            self.checkpoint.pending_cycle_state.clear()
+            await asyncio.to_thread(
+                record_operator_intent,
+                self.session_directory,
+                source="Operator steering (`Coordinator`)",
+                note=cleaned,
+                interpreted_intent=interpreted_intent,
+                expanded_checks=expanded_checks,
+            )
+        await self.wake_lead_member(
+            "operator_steering",
+            "\n".join(message_parts),
+            steer=True,
+        )
+
+    async def record_active_checker_name(
+        self,
+        agent_name: str,
+        active_names: frozenset[str],
+    ) -> None:
+        """Persist `checkpoint.checker_name` under `_steering_lock` when attached slots spawn."""
+        async with self._steering_lock:
+            if (
+                self.checkpoint.checker_name is not None
+                and self.checkpoint.checker_name in active_names
+            ):
+                return
+            self.checkpoint.checker_name = agent_name
+            snapshot = self.snapshot_checkpoint_for_save()
+            if snapshot is not None:
+                await asyncio.to_thread(self.flush_checkpoint_snapshot, snapshot)
+
+    async def acquire_steering_context(
+        self,
+        checker: CheckerAgent,
+        target_dir: Path,
+    ) -> tuple[Path | None, str | None]:
+        """Stage `checker.inbox` into `checkpoint.pending_feedback` on the event loop under `_steering_lock`."""
+        async with self._steering_lock:
+            feedback_parts: list[str] = []
+            if self.checkpoint.pending_feedback:
+                cleaned_pending = self.checkpoint.pending_feedback.strip()
+                if cleaned_pending:
+                    feedback_parts.append(cleaned_pending)
+            drained_inbox = False
+            checker_group = self.workgroups.workgroups_by_name.get(self.checker_workgroup_name)
+            inbox_owners = (
+                checker_group.members_of_role(CheckerAgent)
+                if checker_group is not None
+                else [checker]
+            )
+            if checker not in inbox_owners:
+                inbox_owners = [checker, *inbox_owners]
+            for member in inbox_owners:
+                for entry in member.pending_inbox():
+                    msg = str(entry.get("message") or "").strip()
+                    if msg and msg not in feedback_parts:
+                        feedback_parts.append(msg)
+                    drained_inbox = True
+                if member.inbox:
+                    member.inbox.clear()
+                    drained_inbox = True
+            merged_feedback = "\n\n".join(feedback_parts) if feedback_parts else None
+            needs_save = drained_inbox
+            if merged_feedback and self.checkpoint.pending_feedback != merged_feedback:
+                self.checkpoint.pending_feedback = merged_feedback
+                needs_save = True
+            if needs_save:
+                snapshot = self.snapshot_checkpoint_for_save()
+                if snapshot is not None:
+                    await asyncio.to_thread(self.flush_checkpoint_snapshot, snapshot)
+
+        local_intent = operator_intent_file_path(self.session_directory)
+        has_local_intent = (
+            self.session_directory.resolve() != target_dir.resolve()
+            and await asyncio.to_thread(local_intent.is_file)
+        )
+        return (local_intent if has_local_intent else None), merged_feedback
+
+    async def commit_consumed_steering_feedback(self, consumed_feedback: str | None) -> None:
+        """Clear `consumed_feedback` blocks under `_steering_lock` without clobbering newer steers."""
+        if not consumed_feedback:
+            return
+        consumed_blocks = {
+            part.strip() for part in consumed_feedback.split("\n\n") if part.strip()
+        }
+        if not consumed_blocks:
+            return
+        async with self._steering_lock:
+            current = (self.checkpoint.pending_feedback or "").strip()
+            if not current:
+                return
+            remaining_blocks = [
+                part.strip()
+                for part in current.split("\n\n")
+                if part.strip() and part.strip() not in consumed_blocks
+            ]
+            next_feedback = "\n\n".join(remaining_blocks) or None
+            if next_feedback == self.checkpoint.pending_feedback:
+                return
+            self.checkpoint.pending_feedback = next_feedback
+            snapshot = self.snapshot_checkpoint_for_save()
+            if snapshot is not None:
+                await asyncio.to_thread(self.flush_checkpoint_snapshot, snapshot)
+
+    async def _collect_standalone_directive_texts(self, target_dir: Path) -> tuple[str, ...]:
+        """Gather standalone `--task`, local `operator_intent.md`, and `pending_feedback` texts."""
+        texts: list[str] = []
+        revision = self.task.current_task
+        if revision is not None:
+            sub = revision.task_submission
+            if sub.goal:
+                texts.append(sub.goal)
+            if sub.task_comments:
+                texts.extend(sub.task_comments)
+        async with self._steering_lock:
+            if self.checkpoint.pending_feedback:
+                texts.append(self.checkpoint.pending_feedback)
+        if self.session_directory.resolve() != target_dir.resolve():
+            local_intent = operator_intent_file_path(self.session_directory)
+            intent_text = await asyncio.to_thread(_read_optional_utf8, local_intent)
+            if intent_text:
+                texts.append(intent_text)
+        return tuple(texts)
+
+
+def _read_optional_utf8(path: Path) -> str:
+    """Read UTF-8 text from `path` if it exists, returning `''` on missing or unreadable files."""
+    if not path.is_file():
+        return ""
+    with suppress(OSError, UnicodeError):
+        return path.read_text(encoding="utf-8")
+    return ""
+
+
+def _select_standalone_verification_candidates(
+    pool_items: Sequence[ExplorationItem],
+    directive_texts: Sequence[str],
+) -> list[ExplorationItem]:
+    """Resolve target candidates for standalone `--reference` blind verification.
+
+    Honors explicit `#<id>` candidate targets in `--task` (`goal`, `task_comments`), local
+    `shared/operator_intent.md`, or `steer_checker` feedback; otherwise covers all unsettled
+    `pending_confirmation` candidates and `mature` candidates (falling back to active derived
+    items or the latest recorded node). When `#0` is the sole matched `#<id>` in prose (such as
+    `verify parity against #0`), includes `#0` alongside default derived candidates so promoted
+    branches are never skipped.
+    """
+    valid_items = [it for it in pool_items if it.exploration_id]
+    if not valid_items:
+        return []
+    items_by_id = {it.exploration_id: it for it in valid_items if it.exploration_id}
+
+    default_candidates = [
+        it
+        for it in valid_items
+        if it.exploration_id != BASELINE_ID and it.status in ("pending_confirmation", "mature")
+    ]
+    if not default_candidates:
+        default_candidates = [
+            it
+            for it in valid_items
+            if it.exploration_id != BASELINE_ID and it.status in ACTIVE_EXPLORATION_STATUSES
+        ]
+    if not default_candidates:
+        default_candidates = valid_items[-1:]
+
+    explicit_ids: list[str] = []
+    for raw_text in directive_texts:
+        if not raw_text:
+            continue
+        for match in _EXPLICIT_CANDIDATE_ID_RE.finditer(raw_text):
+            cid = match.group(1)
+            if cid in items_by_id and cid not in explicit_ids:
+                explicit_ids.append(cid)
+
+    if not explicit_ids:
+        return default_candidates
+    if explicit_ids == [BASELINE_ID] and any(
+        it.exploration_id != BASELINE_ID for it in default_candidates
+    ):
+        return [items_by_id[BASELINE_ID], *default_candidates]
+    return [items_by_id[cid] for cid in explicit_ids]

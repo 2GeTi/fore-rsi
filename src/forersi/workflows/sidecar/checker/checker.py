@@ -426,8 +426,8 @@ class CheckerAgent(BaseAgent):
                     +-> rejected --> classify premise_or_bloat vs prose_only
         """
         target_dir = self.workflow.resolve_target_session_dir()
-        local_intent_path, steering_feedback = await asyncio.to_thread(
-            self._peek_local_steering_context,
+        local_intent_path, steering_feedback = await self.workflow.acquire_steering_context(
+            self,
             target_dir,
         )
         await self.reset_conversation()
@@ -464,7 +464,7 @@ class CheckerAgent(BaseAgent):
                 raise RuntimeError(
                     f"{self.get_full_name()} did not call `submit_publication_check`."
                 )
-            await asyncio.to_thread(self._commit_consumed_steering_feedback, steering_feedback)
+            await self.workflow.commit_consumed_steering_feedback(steering_feedback)
             return self.pending_publication_check
         finally:
             self.temporary_bound_node_ids = prior_bound
@@ -474,8 +474,8 @@ class CheckerAgent(BaseAgent):
     async def verify_reference_adoption(self, plan_summary: str) -> ReferenceCheckDecision:
         """Run a fresh zero-context blind check on a `--reference` adoption plan."""
         target_dir = self.workflow.resolve_target_session_dir()
-        local_intent_path, steering_feedback = await asyncio.to_thread(
-            self._peek_local_steering_context,
+        local_intent_path, steering_feedback = await self.workflow.acquire_steering_context(
+            self,
             target_dir,
         )
         await self.reset_conversation()
@@ -510,17 +510,22 @@ class CheckerAgent(BaseAgent):
         )
         if not ok or self.pending_reference_decision is None:
             raise RuntimeError(f"{self.get_full_name()} did not call `submit_reference_check`.")
-        await asyncio.to_thread(self._commit_consumed_steering_feedback, steering_feedback)
+        await self.workflow.commit_consumed_steering_feedback(steering_feedback)
         return self.pending_reference_decision
 
     def refresh_system_prompt(self, *, exploration_id: str | None = None) -> None:
         """Render `common/system.j2` + `checker/system.j2` across active overlay/parent prompt roots."""
+        role_context = {"role_name": self.role_name}
         prompt = merge_prompts(
             [
-                self.workflow.render_role_prompt("common/system.j2", exploration_id=exploration_id),
+                self.workflow.render_role_prompt(
+                    "common/system.j2",
+                    role_context,
+                    exploration_id=exploration_id,
+                ),
                 self.workflow.render_role_prompt(
                     "checker/system.j2",
-                    {"role_name": self.role_name},
+                    role_context,
                     exploration_id=exploration_id,
                 ),
             ]
@@ -622,52 +627,6 @@ class CheckerAgent(BaseAgent):
             stop_confirmation=check.stop_confirmation,
         )
         return {"recorded": True, "count": len(normalized_verdicts)}
-
-    def _peek_local_steering_context(self, target_dir: Path) -> tuple[Path | None, str | None]:
-        """Peek standalone `steer_checker` feedback (staging inbox notices into `checkpoint.pending_feedback`) and resolve local `shared/operator_intent.md`."""
-        feedback_parts: list[str] = []
-        if self.workflow.checkpoint.pending_feedback:
-            cleaned_pending = self.workflow.checkpoint.pending_feedback.strip()
-            if cleaned_pending:
-                feedback_parts.append(cleaned_pending)
-        drained_inbox = False
-        for entry in self.pending_inbox():
-            msg = str(entry.get("message") or "").strip()
-            if msg and msg not in feedback_parts:
-                feedback_parts.append(msg)
-            drained_inbox = True
-        if drained_inbox:
-            self.inbox.clear()
-        merged_feedback = "\n\n".join(feedback_parts) if feedback_parts else None
-        if merged_feedback and self.workflow.checkpoint.pending_feedback != merged_feedback:
-            self.workflow.checkpoint.pending_feedback = merged_feedback
-            self.workflow.save_checkpoint()
-        local_intent = operator_intent_file_path(self.workflow.session_directory)
-        local_intent_path = (
-            local_intent
-            if (
-                self.workflow.session_directory.resolve() != target_dir.resolve()
-                and local_intent.is_file()
-            )
-            else None
-        )
-        return local_intent_path, merged_feedback
-
-    def _commit_consumed_steering_feedback(self, consumed_feedback: str | None) -> None:
-        """Clear `consumed_feedback` from `checkpoint.pending_feedback` strictly after a verdict commits."""
-        if not consumed_feedback:
-            return
-        current = (self.workflow.checkpoint.pending_feedback or "").strip()
-        if not current:
-            return
-        if current == consumed_feedback:
-            self.workflow.checkpoint.pending_feedback = None
-        elif current.startswith(consumed_feedback):
-            remainder = current[len(consumed_feedback) :].strip()
-            self.workflow.checkpoint.pending_feedback = remainder or None
-        else:
-            return
-        self.workflow.save_checkpoint()
 
 
 def write_candidate_author_claim_file(

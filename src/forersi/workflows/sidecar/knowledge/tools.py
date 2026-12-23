@@ -293,7 +293,7 @@ class CuratorAgent(BaseAgent):
         super().__init__(agent_name, workgroup, agent_config, workflow=workflow, tools=tools)
         self.system_prompt = merge_prompts(
             [
-                workflow.render_role_prompt("common/system.j2"),
+                workflow.render_role_prompt("common/system.j2", {"role_name": self.role_name}),
                 workflow.render_role_prompt(
                     "curator/system.j2",
                     {
@@ -456,7 +456,7 @@ class CheckerAgent(BaseAgent):
         super().__init__(agent_name, workgroup, agent_config, workflow=workflow, tools=tools)
         self.system_prompt = merge_prompts(
             [
-                workflow.render_role_prompt("common/system.j2"),
+                workflow.render_role_prompt("common/system.j2", {"role_name": self.role_name}),
                 workflow.render_role_prompt(
                     "checker/system.j2",
                     {"role_name": self.role_name},
