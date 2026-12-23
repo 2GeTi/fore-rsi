@@ -133,6 +133,7 @@ Non-session management subcommands write diagnostic logs to standard error. Work
 | `CODEX_HOME` | Override Codex profile directory |
 | `CLAUDE_CONFIG_DIR` | Override Claude Code configuration directory |
 | `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `CLAUDE_CODE_OAUTH_TOKEN`, `GEMINI_API_KEY`, `GOOGLE_API_KEY` | Headless backend credentials read automatically at launch |
+| `GEMINI_API_KEYS` | Comma- or whitespace-separated explicit `GEMINI_API_KEY` pool sharded deterministically per `--harness agy` member slot (overridden per session by `<session>/runtime/harnesses/agy/api_keys.json` or `api_key`, hot-reloaded at turn boundaries) |
 | `DEEPSEEK_API_KEY`, `OPENROUTER_API_KEY`, `MOONSHOT_API_KEY` | Pi provider keys and live balance endpoints queried in Accounts & Budgets |
 | `AGY_ADC_AUTH` | Set `true` to authenticate Antigravity with Google Cloud ADC (`gcloud auth application-default login`) |
 | `CLAUDE_CODE_MAX_CONTEXT_TOKENS`, `CLAUDE_CODE_DISABLE_1M_CONTEXT`, `CLAUDE_CODE_AUTO_COMPACT_WINDOW`, `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE` | Control Claude Code 1M context upgrades, custom gateway limits, and auto-compaction thresholds |

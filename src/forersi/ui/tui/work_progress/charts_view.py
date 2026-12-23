@@ -29,7 +29,7 @@ from rich.text import Text
 from textual import events
 from textual.css.query import NoMatches, WrongType
 from textual.geometry import Region
-from textual.widgets import Static
+from textual.widgets import Static, Tabs
 
 from forersi.config import WorkflowConfig
 from forersi.reporting import (
@@ -90,11 +90,13 @@ ChartKind = Literal["milestones", "search"]
 
 CLIENT_KITTY_FILENAME = ".client-kitty"
 CLIENT_SSH_FILENAME = ".client-ssh"
+CLIENT_CELL_SIZE_FILENAME = ".client-cell-size"
 CHARTS_OVERLAY_FILENAME = ".charts-overlay.json"
 CHART_CACHE_DIRNAME = ".chart_cache"
 LOCAL_INLINE_CHART_DPI = 200
 SSH_INLINE_CHART_DPI = 144
 MAX_CACHED_CHART_FILES = 36
+_DEFAULT_CELL_ASPECT = 0.48
 
 CHART_KIND_OPTIONS: tuple[tuple[ChartKind, str], ...] = (
     ("milestones", "Milestones"),
@@ -133,7 +135,9 @@ class ProgressChartsView(Static):
         self.x_axis: ResolvedXAxis = "time"
         self.user_selected_axis: bool = False
         self.ordered_keys: list[ComparisonKey] = []
-        self.rendering_keys: set[tuple[Path, ComparisonKey, ResolvedXAxis, bool]] = set()
+        self.rendering_keys: set[tuple[Path, ComparisonKey, ResolvedXAxis, bool, float | None]] = (
+            set()
+        )
         self.last_overlay_payload: str = ""
         self.last_overlay_stat: tuple[int, int] | None = None
 
@@ -403,6 +407,31 @@ class ProgressChartsView(Static):
         except OSError:
             return False
 
+    def _is_charts_tab_active(self) -> bool:
+        """Return `True` strictly when `ProgressChartsView` is displayed on the active `#charts-graph-tab`."""
+        if not self.display:
+            return False
+        app = self.progress_app
+        if getattr(app, "active_graph_mode", "charts") != "charts":
+            return False
+        with suppress(NoMatches, WrongType):
+            graph_tabs = app.query_one("#graph-tabs", Tabs)
+            if graph_tabs.active and graph_tabs.active != "charts-graph-tab":
+                return False
+        return True
+
+    def _target_viewport_aspect(self) -> float | None:
+        """Estimate quantized pixel `width / height` aspect of the inline Kitty chart interior."""
+        region = self.effective_viewport_region()
+        inner_cols = max(0, (self.content_size.width or region.width) - 2)
+        inner_rows = max(0, (self.content_size.height or region.height) - 3)
+        if inner_cols < 20 or inner_rows < 4:
+            return None
+        cell_aspect = _read_client_cell_aspect(self.progress_app.root_session_directory)
+        raw_aspect = (inner_cols * cell_aspect) / max(1, inner_rows)
+        quantized = round(raw_aspect * 4.0) / 4.0
+        return min(3.75, max(1.80, quantized))
+
     def inline_chart_dpi(self) -> int:
         """Choose compact DPI when streaming inline Base64 over an SSH PTY, full DPI locally."""
         return (
@@ -441,12 +470,17 @@ class ProgressChartsView(Static):
         observations: Sequence[Observation],
         baseline: MeasuredBaseline | None,
         meta: ChartSessionMeta,
+        *,
+        viewport_aspect: float | None = None,
     ) -> tuple[Path | None, Path | None, bool]:
         """Return `(milestones_png, search_png, needs_render)` from `.chart_cache/` static PNGs."""
         spec = self._chart_cache_spec(key, axis, dark_theme=meta.dark_theme)
         if spec is None:
             return (None, None, False)
         cache_dir, cache_stem, title, direction, baseline_idx = spec
+        effective_aspect = (
+            self._target_viewport_aspect() if viewport_aspect is None else viewport_aspect
+        )
         return are_cached_progress_charts_fresh(
             cache_dir,
             cache_stem,
@@ -459,6 +493,7 @@ class ProgressChartsView(Static):
             x_axis=axis,
             dpi=self.inline_chart_dpi(),
             wide_layout=True,
+            viewport_aspect=effective_aspect,
         )
 
     def render_cached_png_pair(
@@ -467,6 +502,7 @@ class ProgressChartsView(Static):
         axis: ResolvedXAxis,
         *,
         dark_theme: bool | None = None,
+        viewport_aspect: float | None = None,
     ) -> tuple[Path | None, Path | None]:
         """Render `(milestones_png, search_png)` for `(key, axis)` into `.chart_cache/`."""
         _, _, baselines, comparable, _ = self.chart_data_source()
@@ -478,6 +514,9 @@ class ProgressChartsView(Static):
         if spec is None:
             return (None, None)
         cache_dir, cache_stem, title, direction, baseline_idx = spec
+        effective_aspect = (
+            self._target_viewport_aspect() if viewport_aspect is None else viewport_aspect
+        )
         cache_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         m_name, s_name = render_progress_charts(
             cache_dir,
@@ -493,6 +532,7 @@ class ProgressChartsView(Static):
             animate=False,
             dpi=self.inline_chart_dpi(),
             wide_layout=True,
+            viewport_aspect=effective_aspect,
         )
         with suppress(OSError):
             prune_chart_cache_directory(cache_dir)
@@ -504,11 +544,15 @@ class ProgressChartsView(Static):
         axis: ResolvedXAxis,
         *,
         dark_theme: bool,
+        viewport_aspect: float | None = None,
     ) -> None:
         """Trigger non-blocking PNG generation when Kitty graphics needs an uncached chart pair."""
         app = self.progress_app
         source_dir, _, _, _, _ = self.chart_data_source()
-        job_key = (source_dir, key, axis, dark_theme)
+        effective_aspect = (
+            self._target_viewport_aspect() if viewport_aspect is None else viewport_aspect
+        )
+        job_key = (source_dir, key, axis, dark_theme, effective_aspect)
         if job_key in self.rendering_keys:
             return
         self.rendering_keys.add(job_key)
@@ -520,10 +564,11 @@ class ProgressChartsView(Static):
                     key,
                     axis,
                     dark_theme=dark_theme,
+                    viewport_aspect=effective_aspect,
                 )
             finally:
                 self.rendering_keys.discard(job_key)
-                if self.is_mounted and self.display:
+                if self.is_mounted and self._is_charts_tab_active():
                     self.refresh()
 
         app.call_later(lambda: asyncio.create_task(worker()))
@@ -545,7 +590,11 @@ class ProgressChartsView(Static):
     ) -> None:
         """Write pane-relative PNG placement coordinates clamped strictly inside `#graphs`."""
         app = self.progress_app
-        if getattr(app, "resizing_split", False) or not self.display or not placements:
+        if (
+            getattr(app, "resizing_split", False)
+            or not self._is_charts_tab_active()
+            or not placements
+        ):
             self.hide_overlay()
             return
         root_dir = app.root_session_directory
@@ -613,7 +662,9 @@ class ProgressChartsView(Static):
         app = self.progress_app
         is_zh = app.language == "zh"
 
-        def make_pair(labels: tuple[tuple[ChartKind, str], ...], *, prefix: str = "", sep: str = "  ") -> Text:
+        def make_pair(
+            labels: tuple[tuple[ChartKind, str], ...], *, prefix: str = "", sep: str = "  "
+        ) -> Text:
             out = Text(no_wrap=True)
             if prefix:
                 out.append(prefix, style="dim")
@@ -644,7 +695,8 @@ class ProgressChartsView(Static):
             candidates.append(
                 make_pair(
                     full_labels,
-                    prefix=app.tr("Inner experiments · {name}").format(name=delegated_inner) + "   ",
+                    prefix=app.tr("Inner experiments · {name}").format(name=delegated_inner)
+                    + "   ",
                 )
             )
         candidates.append(make_pair(full_labels))
@@ -696,6 +748,7 @@ class ProgressChartsView(Static):
 
         available_height = raw_height - 1
         resizing_split = bool(getattr(app, "resizing_split", False))
+        viewport_aspect = self._target_viewport_aspect()
         if resizing_split:
             milestones_png, search_png, needs_render = (None, None, False)
         else:
@@ -705,10 +758,16 @@ class ProgressChartsView(Static):
                 observations,
                 baseline,
                 meta,
+                viewport_aspect=viewport_aspect,
             )
         active_png = milestones_png if self.chart_kind == "milestones" else search_png
         if (needs_render or active_png is None) and not resizing_split:
-            self.schedule_background_png_render(key, active_axis, dark_theme=meta.dark_theme)
+            self.schedule_background_png_render(
+                key,
+                active_axis,
+                dark_theme=meta.dark_theme,
+                viewport_aspect=viewport_aspect,
+            )
 
         layout_settled = (
             self.content_size.height <= 0 or effective_region.height == self.content_size.height
@@ -716,15 +775,16 @@ class ProgressChartsView(Static):
         widget_layout_pending = self.region.width <= 0 or (
             self.content_size.height > 0 and self.region.height != self.content_size.height
         )
+        tab_active = self._is_charts_tab_active()
         kitty_ready = (
             not resizing_split
             and layout_settled
-            and self.display
+            and tab_active
             and effective_region.width > 0
             and active_png is not None
             and available_height >= 6
         )
-        if not resizing_split and widget_layout_pending and self.display:
+        if not resizing_split and widget_layout_pending and tab_active:
             app.call_after_refresh(self.refresh)
 
         inner_width = max(1, width - 2)
@@ -1021,20 +1081,39 @@ def client_ssh_active(root_session_directory: Path) -> bool:
     )
 
 
+def _read_client_cell_aspect(root_session_directory: Path) -> float:
+    """Read terminal cell `width_px / height_px` from `.client-cell-size` (default `0.48`)."""
+    marker = root_session_directory / WorkflowConfig.RUNTIME_DIR_NAME / CLIENT_CELL_SIZE_FILENAME
+    with suppress(OSError, ValueError):
+        if marker.is_file():
+            raw = marker.read_text(encoding="utf-8").strip().lower()
+            if "x" in raw:
+                w_str, h_str = raw.split("x", 1)
+                w_px, h_px = int(w_str), int(h_str)
+                if w_px > 0 and h_px > 0:
+                    return min(0.85, max(0.30, w_px / h_px))
+    return _DEFAULT_CELL_ASPECT
+
+
 def hide_charts_overlay(
     root_session_directory: Path,
     *,
     previous: str = "",
     force: bool = False,
 ) -> str:
-    """Write `{"visible": false}` to `.charts-overlay.json` when this viewer owns or resets an overlay."""
+    """Write `{"visible": false}` to `.charts-overlay.json` whenever an overlay is active on disk."""
     overlay_path = (
         root_session_directory / WorkflowConfig.RUNTIME_DIR_NAME / CHARTS_OVERLAY_FILENAME
     )
     payload = '{"visible": false, "charts": []}'
-    if previous == payload and overlay_path.is_file():
-        return payload
-    if previous or (force and overlay_path.is_file()):
+    disk_has_active_overlay = False
+    if overlay_path.is_file():
+        with suppress(OSError):
+            raw_disk = overlay_path.read_text(encoding="utf-8").strip()
+            if raw_disk == payload:
+                return payload
+            disk_has_active_overlay = bool(raw_disk)
+    if disk_has_active_overlay or previous or (force and overlay_path.is_file()):
         with suppress(OSError):
             write_private_text(overlay_path, payload + "\n")
             return payload

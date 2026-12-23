@@ -12,12 +12,15 @@ from forersi.workflow_runtimes.lead_checker_workflow import (
     LeadCheckerCheckpoint,
 )
 
+from .watchdog_loop import WatchdogWakePolicy
+
 AUDITORS_WORKGROUP_NAME = "watchdogs"
 
 __all__ = [
     "AUDITORS_WORKGROUP_NAME",
     "CHECKPOINT_FILENAME",
     "SidecarWatchdogCheckpoint",
+    "WatchdogWakePolicy",
 ]
 
 
@@ -55,3 +58,7 @@ class SidecarWatchdogCheckpoint(LeadCheckerCheckpoint):
     last_checkin_metrics: dict[str, int | float | str] = Field(default_factory=dict)
     last_reviewed_tree_digest: str = ""
     last_reviewed_file_digests: dict[str, str] = Field(default_factory=dict)
+    wake_policy: WatchdogWakePolicy = Field(default_factory=WatchdogWakePolicy)
+    quiet_until_epoch: float | None = None
+    snoozed_member_steps: dict[str, tuple[str, list[str]]] = Field(default_factory=dict)
+    deferred_wake_reasons: list[str] = Field(default_factory=list)

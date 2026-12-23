@@ -181,8 +181,14 @@ class CodexAgentRuntime(AgentRuntime):
         return cls.find_executable() or fallback
 
     @classmethod
-    async def can_open_standby(cls, *, model: str | None = None) -> bool:
+    async def can_open_standby(
+        cls,
+        *,
+        model: str | None = None,
+        session_dir: Path | None = None,
+    ) -> bool:
         """Return non-interactively whether `codex` is installed and authenticated."""
+        _ = model, session_dir
         executable = cls.find_executable()
         if executable is None:
             return False
@@ -231,8 +237,15 @@ class CodexAgentRuntime(AgentRuntime):
         return find_installed_cli("codex.exe", installed) or executable
 
     @classmethod
-    async def ensure_authenticated(cls, executable: Path, *, model: str | None = None) -> None:
+    async def ensure_authenticated(
+        cls,
+        executable: Path,
+        *,
+        model: str | None = None,
+        session_dir: Path | None = None,
+    ) -> None:
         """Probe Codex account/provider readiness and run `codex login` if unauthenticated."""
+        _ = session_dir
         if await cls.is_authenticated(executable):
             return
         if not await run_isolated_or_default_sign_in(

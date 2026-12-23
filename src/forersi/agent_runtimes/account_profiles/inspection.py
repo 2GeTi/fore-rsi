@@ -294,7 +294,9 @@ def inspect_antigravity_account(
         or any(path.is_file() for path in state_files)
     )
     has_api_key = bool(
-        os.environ.get("AGY_ADC_AUTH", "").lower() == "true" or os.environ.get("GEMINI_API_KEY")
+        os.environ.get("AGY_ADC_AUTH", "").lower() == "true"
+        or os.environ.get("GEMINI_API_KEY", "").strip()
+        or os.environ.get("GEMINI_API_KEYS", "").strip()
     )
     quota_seed = agy_email.strip() if (cli_installed and has_oauth) else ""
     if cli_installed and has_oauth and not quota_seed:

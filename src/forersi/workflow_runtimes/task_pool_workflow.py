@@ -445,6 +445,12 @@ class TaskPoolWorkflow(BaseWorkflow):
         fast_candidates: list[tuple[CanonicalHarness, str, str]] = []
         for hk, lead_m, pool_m in STANDBY_HARNESS_MODELS:
             installed, has_creds = has_fast_local_harness_credentials(hk)
+            if hk == "antigravity" and installed and not has_creds:
+                from forersi.agent_runtimes.antigravity.runtime import AntigravityAgentRuntime
+
+                has_creds = bool(
+                    AntigravityAgentRuntime.session_gemini_api_keys(self.session_directory)
+                )
             if installed and has_creds:
                 fast_candidates.append((hk, lead_m, pool_m))
 
@@ -455,9 +461,17 @@ class TaskPoolWorkflow(BaseWorkflow):
             rt_cls = get_agent_runtime_class(hk)
             try:
                 async with asyncio.timeout(5.0):
-                    lead_ok = await rt_cls.can_open_standby(model=lead_m)
+                    lead_ok = await rt_cls.can_open_standby(
+                        model=lead_m,
+                        session_dir=self.session_directory,
+                    )
                     pool_ok = (
-                        lead_ok if pool_m == lead_m else await rt_cls.can_open_standby(model=pool_m)
+                        lead_ok
+                        if pool_m == lead_m
+                        else await rt_cls.can_open_standby(
+                            model=pool_m,
+                            session_dir=self.session_directory,
+                        )
                     )
                 if lead_ok and pool_ok:
                     return candidate

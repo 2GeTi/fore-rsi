@@ -52,6 +52,7 @@ from .checkpoint import (
 from .watchdog_loop import (
     AuditorAgent,
     CoordinatorAgent,
+    format_active_wake_policy_summary,
     resolve_target_task_declaration_path,
     run_watchdog_loop,
 )
@@ -334,6 +335,10 @@ class SidecarWatchdogWorkflow(
             "target_profile_path": (target_root / "shared" / "target_profile.md").resolve(),
             "runbook_path": (target_root / "shared" / "experiment_runbook.md").resolve(),
             "frontier_brief_path": (target_root / "explorations" / "frontier_brief.md").resolve(),
+            "active_wake_policy_summary": format_active_wake_policy_summary(
+                self.checkpoint.wake_policy,
+                snoozed_member_steps=self.checkpoint.snoozed_member_steps,
+            ),
         }
 
     # ------------------------------------------------------------------
@@ -393,6 +398,7 @@ class SidecarWatchdogWorkflow(
                     member.refresh_system_prompt()
 
         if parent_revision.revision_number != self.synced_parent_revision:
+            had_synced_revision = self.synced_parent_revision >= 0
             new_submission = build_watchdog_sidecar_submission(parent, parent_revision)
             if new_submission is None:
                 self.request_operator_stop("Watchdog disabled on parent session")
@@ -409,6 +415,11 @@ class SidecarWatchdogWorkflow(
             ):
                 self.task.publish_task(new_submission)
             self.synced_parent_revision = parent_revision.revision_number
+            if (
+                had_synced_revision
+                and "task_revision_updated" not in self.checkpoint.pending_wake_reasons
+            ):
+                self.checkpoint.pending_wake_reasons.append("task_revision_updated")
 
         await self.agent_scheduler.sync_exhaustion_from(parent.agent_scheduler)
         if (group := self.workgroups.workgroups_by_name.get(self.lead_workgroup_name)) is not None:

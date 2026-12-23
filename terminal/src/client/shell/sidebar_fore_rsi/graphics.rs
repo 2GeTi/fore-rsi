@@ -73,6 +73,7 @@ struct ChartRectSpec {
 
 struct CachedOverlaySpec {
     path: std::path::PathBuf,
+    exists: bool,
     mtime: Option<std::time::SystemTime>,
     len: u64,
     spec: Option<ChartsOverlaySpec>,
@@ -85,18 +86,88 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
     static LAST_LIGHT_SIGNAL: std::cell::RefCell<Option<(String, bool)>> =
         const { std::cell::RefCell::new(None) };
+    static LAST_CELL_SIZE_SIGNAL: std::cell::RefCell<Option<(String, u32, u32)>> =
+        const { std::cell::RefCell::new(None) };
     static CACHED_OVERLAY_JSON: std::cell::RefCell<Option<CachedOverlaySpec>> =
         const { std::cell::RefCell::new(None) };
     static CACHED_CHART_PNGS: std::cell::RefCell<std::collections::HashMap<String, CachedChartPng>> =
         std::cell::RefCell::new(std::collections::HashMap::new());
 }
 
-/// Sync `.client-kitty` / `.client-ssh` / `.client-light` markers and return active `Work progress` chart PNG placements.
+fn charts_overlay_path(root_dir: &str) -> std::path::PathBuf {
+    std::path::Path::new(root_dir)
+        .join("runtime")
+        .join(".charts-overlay.json")
+}
+
+/// Return `true` when `.charts-overlay.json` changed on disk while `Work progress` is focused.
+pub(in crate::client::shell) fn charts_overlay_changed_on_disk(
+    snapshot: Option<&ClientShellSnapshot>,
+    kitty_active: bool,
+) -> bool {
+    if !kitty_active {
+        return false;
+    }
+    let Some(snap) = snapshot else {
+        return false;
+    };
+    if !progress_pane(snap).is_some_and(|pane| pane.focused) {
+        return false;
+    }
+    let Some(root_dir) = root_session_dir_for(snap) else {
+        return false;
+    };
+    let overlay_path = charts_overlay_path(root_dir.as_ref());
+    let (exists, mtime, len) = match std::fs::metadata(&overlay_path) {
+        Ok(meta) => (true, meta.modified().ok(), meta.len()),
+        Err(_) => (false, None, 0),
+    };
+    CACHED_OVERLAY_JSON.with(|slot| {
+        let guard = slot.borrow();
+        let Some(ref cached) = *guard else {
+            return exists;
+        };
+        if cached.path != overlay_path {
+            return exists
+                || cached
+                    .spec
+                    .as_ref()
+                    .is_some_and(|s| s.visible && !s.charts.is_empty());
+        }
+        cached.exists != exists || cached.mtime != mtime || cached.len != len
+    })
+}
+
+/// Return `true` when `PaneSurfacePatch` fast-path updates must fall back to full graphics composition.
+pub(in crate::client::shell) fn charts_overlay_blocks_surface_patch(
+    snapshot: Option<&ClientShellSnapshot>,
+    kitty_active: bool,
+) -> bool {
+    if !kitty_active {
+        return false;
+    }
+    let Some(snap) = snapshot else {
+        return false;
+    };
+    if !progress_pane(snap).is_some_and(|pane| pane.focused) {
+        return false;
+    }
+    let currently_visible = CACHED_OVERLAY_JSON.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .and_then(|cached| cached.spec.as_ref())
+            .is_some_and(|spec| spec.visible && !spec.charts.is_empty())
+    });
+    currently_visible || charts_overlay_changed_on_disk(snapshot, kitty_active)
+}
+
+/// Sync `.client-kitty` / `.client-ssh` / `.client-light` / `.client-cell-size` markers and return active `Work progress` chart PNG placements.
 pub(in crate::client::shell) fn sync_and_collect_chart_placements(
     snapshot: Option<&ClientShellSnapshot>,
     pane_surface: Rect,
     kitty_active: bool,
     light_theme: bool,
+    cell_size: crate::kitty_graphics::HostCellSize,
 ) -> Vec<crate::kitty_graphics::surface::ChromeGraphicPlacement> {
     let Some(snap) = snapshot else {
         return Vec::new();
@@ -135,6 +206,24 @@ pub(in crate::client::shell) fn sync_and_collect_chart_placements(
             }
         }
     });
+    if kitty_active && cell_size.width_px > 0 && cell_size.height_px > 0 {
+        LAST_CELL_SIZE_SIGNAL.with(|slot| {
+            let mut guard = slot.borrow_mut();
+            let desired = (
+                root_dir.as_ref().to_owned(),
+                cell_size.width_px,
+                cell_size.height_px,
+            );
+            if guard.as_ref() != Some(&desired) {
+                let payload = format!("{}x{}\n", cell_size.width_px, cell_size.height_px);
+                if write_runtime_request(root_dir.as_ref(), ".client-cell-size", payload.as_bytes())
+                    .is_ok()
+                {
+                    *guard = Some(desired);
+                }
+            }
+        });
+    }
     if !kitty_active || pane_surface.is_empty() {
         return Vec::new();
     }
@@ -144,10 +233,17 @@ pub(in crate::client::shell) fn sync_and_collect_chart_placements(
     if !progress.focused {
         return Vec::new();
     }
-    let overlay_path = std::path::Path::new(root_dir.as_ref())
-        .join("runtime")
-        .join(".charts-overlay.json");
+    let overlay_path = charts_overlay_path(root_dir.as_ref());
     let Ok(meta) = std::fs::metadata(&overlay_path) else {
+        CACHED_OVERLAY_JSON.with(|slot| {
+            *slot.borrow_mut() = Some(CachedOverlaySpec {
+                path: overlay_path,
+                exists: false,
+                mtime: None,
+                len: 0,
+                spec: None,
+            });
+        });
         return Vec::new();
     };
     let mtime = meta.modified().ok();
@@ -155,7 +251,11 @@ pub(in crate::client::shell) fn sync_and_collect_chart_placements(
     let parsed = CACHED_OVERLAY_JSON.with(|slot| {
         let mut guard = slot.borrow_mut();
         if let Some(ref cached) = *guard {
-            if cached.path == overlay_path && cached.mtime == mtime && cached.len == len {
+            if cached.path == overlay_path
+                && cached.exists
+                && cached.mtime == mtime
+                && cached.len == len
+            {
                 return cached.spec.as_ref().map(|s| {
                     (
                         s.visible,
@@ -181,6 +281,7 @@ pub(in crate::client::shell) fn sync_and_collect_chart_placements(
         });
         *guard = Some(CachedOverlaySpec {
             path: overlay_path.clone(),
+            exists: true,
             mtime,
             len,
             spec,

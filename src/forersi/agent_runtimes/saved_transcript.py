@@ -757,7 +757,7 @@ def read_tail_lines(path: Path, max_bytes: int | None) -> tuple[list[str], bool]
 
 
 def clean_transcript_links(text: str) -> str:
-    """Replace `[label](file://...)` or `[label](https://...)` links with clean underlined labels."""
+    """Replace `[label](file://...)` or `[label](https://...)` links with clean cyan labels."""
 
     def replace_link(match: re.Match[str]) -> str:
         label = match.group(1).strip()
@@ -769,7 +769,7 @@ def clean_transcript_links(text: str) -> str:
                 label = tail
         elif not label and target:
             label = unquote(target.rstrip("/").rsplit("/", 1)[-1])
-        return f"\x1b[4;36m{label}\x1b[24;39m"
+        return f"\x1b[36m{label}\x1b[39m"
 
     return TRANSCRIPT_MD_LINK_RE.sub(replace_link, text)
 

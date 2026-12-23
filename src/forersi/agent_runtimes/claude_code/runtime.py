@@ -191,8 +191,15 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         )
 
     @classmethod
-    async def ensure_authenticated(cls, executable: Path, *, model: str | None = None) -> None:
+    async def ensure_authenticated(
+        cls,
+        executable: Path,
+        *,
+        model: str | None = None,
+        session_dir: Path | None = None,
+    ) -> None:
         """Check `claude auth status --json` and guide interactive login when signed out."""
+        _ = session_dir
         if await cls.is_authenticated(executable, apply_harness_profile_environment("claude")):
             return
         if not await run_isolated_or_default_sign_in(
@@ -226,9 +233,14 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         return return_code == 0 and await cls.is_authenticated(executable, environment)
 
     @classmethod
-    async def can_open_standby(cls, *, model: str | None = None) -> bool:
+    async def can_open_standby(
+        cls,
+        *,
+        model: str | None = None,
+        session_dir: Path | None = None,
+    ) -> bool:
         """Return non-interactively whether `claude` is installed and signed in."""
-        _ = model
+        _ = model, session_dir
         if (executable := find_claude_cli()) is None:
             return False
         environment = apply_harness_profile_environment("claude")

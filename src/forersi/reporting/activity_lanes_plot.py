@@ -90,21 +90,21 @@ _STANDARD_LAYOUT = _ChartLayoutProfile(
 )
 
 _WIDE_LAYOUT = _ChartLayoutProfile(
-    fig_w_single=11.8,
-    fig_h_single=4.4,
-    left_single=0.078,
-    right_single=0.968,
-    fig_w_dual=14.2,
-    top_in=0.48,
-    score_in=2.22,
-    gap_base_in=0.26,
-    lane_pitch_in=0.192,
-    bot_in=0.48,
-    left_dual=0.092,
-    right_dual=0.858,
-    title_max_single=50.0,
-    title_max_dual=46.0,
-    legend_max_cols=7,
+    fig_w_single=12.4,
+    fig_h_single=4.2,
+    left_single=0.056,
+    right_single=0.980,
+    fig_w_dual=14.6,
+    top_in=0.41,
+    score_in=2.18,
+    gap_base_in=0.24,
+    lane_pitch_in=0.186,
+    bot_in=0.49,
+    left_dual=0.062,
+    right_dual=0.908,
+    title_max_single=54.0,
+    title_max_dual=50.0,
+    legend_max_cols=9,
 )
 
 
@@ -115,6 +115,7 @@ def create_chart_axes(
     dpi: int,
     timeline: SessionActivityTimeline | None = None,
     wide_layout: bool = False,
+    viewport_aspect: float | None = None,
 ) -> tuple[Figure, FigureCanvasAgg, Axes, Axes | None]:
     """Create a publication or TUI `Figure`, Agg canvas, score `Axes`, and optional lanes `Axes`."""
     from matplotlib.backends.backend_agg import FigureCanvasAgg
@@ -123,8 +124,13 @@ def create_chart_axes(
     prof = _WIDE_LAYOUT if wide_layout else _STANDARD_LAYOUT
     pal = chart_palette(meta.dark_theme)
     if timeline is None or not timeline.has_lanes:
+        fig_h_single = prof.fig_h_single
+        if wide_layout and viewport_aspect is not None and viewport_aspect > 0:
+            fig_w_single = round(min(18.5, max(10.5, fig_h_single * viewport_aspect)), 2)
+        else:
+            fig_w_single = prof.fig_w_single
         figure = Figure(
-            figsize=(prof.fig_w_single, prof.fig_h_single),
+            figsize=(fig_w_single, fig_h_single),
             dpi=dpi,
             facecolor=pal.canvas_bg,
         )
@@ -132,8 +138,8 @@ def create_chart_axes(
         figure.subplots_adjust(
             left=prof.left_single,
             right=prof.right_single,
-            bottom=0.145,
-            top=0.865,
+            bottom=0.125 if wide_layout else 0.145,
+            top=0.885 if wide_layout else 0.865,
         )
         axis = figure.add_subplot(figure.add_gridspec(1, 1)[0])
         axis.set_facecolor(pal.canvas_bg)
@@ -146,13 +152,20 @@ def create_chart_axes(
     legend_rows = (
         max(1, math.ceil(len(legend_labels) / prof.legend_max_cols)) if legend_labels else 0
     )
-    row_extra = 0.17 if wide_layout else 0.21
+    row_extra = 0.16 if wide_layout else 0.21
     gap_in = prof.gap_base_in + row_extra * max(0, legend_rows - 1)
-    lanes_in = max(0.82, prof.lane_pitch_in * (y_bottom - y_top))
+    lanes_in = max(0.80, prof.lane_pitch_in * (y_bottom - y_top))
     fig_h = prof.top_in + prof.score_in + gap_in + lanes_in + prof.bot_in
     mean_panel_in = 0.5 * (prof.score_in + lanes_in)
+    if wide_layout:
+        if viewport_aspect is not None and viewport_aspect > 0:
+            fig_w_dual = round(min(21.5, max(11.6, fig_h * viewport_aspect)), 2)
+        else:
+            fig_w_dual = round(min(20.5, max(prof.fig_w_dual, fig_h * 3.05)), 2)
+    else:
+        fig_w_dual = prof.fig_w_dual
 
-    figure = Figure(figsize=(prof.fig_w_dual, fig_h), dpi=dpi, facecolor=pal.canvas_bg)
+    figure = Figure(figsize=(fig_w_dual, fig_h), dpi=dpi, facecolor=pal.canvas_bg)
     canvas = FigureCanvasAgg(figure)
     figure.subplots_adjust(
         left=prof.left_dual,
@@ -198,7 +211,7 @@ def _apply_editorial_title(
     score_axis.set_title(
         main_title,
         loc="left",
-        pad=23.0 if max_units < 40.0 else 13.5,
+        pad=23.0 if max_units < 40.0 else 11.0,
         fontsize=12.8,
         fontweight=FONT_SEMIBOLD,
         color=pal.ink_dark,
@@ -217,10 +230,19 @@ def fit_chart_gutters(
     fig_w = float(figure.bbox.width)
     if fig_w <= 0.0:
         return renderer
+    is_wide = (fig_w / max(1.0, float(figure.dpi))) >= 10.4
 
-    leftmost_px = fig_w
+    ax_x0 = float(score_axis.bbox.x0)
+    leftmost_px = ax_x0
     if score_axis.yaxis.label.get_text():
         leftmost_px = min(leftmost_px, float(score_axis.yaxis.label.get_window_extent(renderer).x0))
+    for tick_lbl in score_axis.get_yticklabels():
+        if tick_lbl.get_visible() and tick_lbl.get_text().strip():
+            leftmost_px = min(leftmost_px, float(tick_lbl.get_window_extent(renderer).x0))
+    x_tick_source = lanes_axis if lanes_axis is not None else score_axis
+    for x_lbl in x_tick_source.get_xticklabels():
+        if x_lbl.get_visible() and x_lbl.get_text().strip():
+            leftmost_px = min(leftmost_px, float(x_lbl.get_window_extent(renderer).x0))
     if lanes_axis is not None:
         for txt in lanes_axis.texts:
             gid = txt.get_gid() or ""
@@ -232,9 +254,13 @@ def fit_chart_gutters(
     cur_left = float(figure.subplotpars.left)
     cur_right = float(figure.subplotpars.right)
     new_left = cur_left
-    min_pad_px = fig_w * 0.017
-    if leftmost_px < min_pad_px:
-        max_left = 0.215 if lanes_axis is not None else 0.185
+    min_pad_px = fig_w * (0.013 if is_wide else 0.017)
+    max_left = 0.215 if lanes_axis is not None else 0.185
+    if is_wide:
+        left_extent_px = max(0.0, ax_x0 - leftmost_px)
+        desired_left = (left_extent_px + min_pad_px) / fig_w
+        new_left = min(max_left, max(0.036, desired_left))
+    elif leftmost_px < min_pad_px:
         new_left = min(max_left, cur_left + (min_pad_px - leftmost_px) / fig_w)
 
     act_texts = (
@@ -248,10 +274,19 @@ def fit_chart_gutters(
         else []
     )
     pt_to_px = float(figure.dpi) / 72.0
-    col_gap_px = (11.0 * pt_to_px) if cost_texts else 0.0
+    col_gap_px = ((9.5 if is_wide else 11.0) * pt_to_px) if cost_texts else 0.0
     max_act_w = 0.0
     max_cost_w = 0.0
     new_right = cur_right
+    right_axis_x1 = float((lanes_axis if lanes_axis is not None else score_axis).bbox.x1)
+    max_xtick_protrusion = 0.0
+    for x_lbl in x_tick_source.get_xticklabels():
+        if x_lbl.get_visible() and x_lbl.get_text().strip():
+            max_xtick_protrusion = max(
+                max_xtick_protrusion,
+                float(x_lbl.get_window_extent(renderer).x1) - right_axis_x1,
+            )
+    right_pad_px = fig_w * (0.013 if is_wide else 0.016)
     if lanes_axis is not None and act_texts:
         ax_x1 = float(lanes_axis.bbox.x1)
         max_act_w = max(
@@ -262,9 +297,17 @@ def fit_chart_gutters(
             if cost_texts
             else 0.0
         )
-        needed_right_px = max_act_w + col_gap_px + max_cost_w + fig_w * 0.016
-        if ax_x1 + needed_right_px > fig_w:
+        needed_right_px = (
+            max(max_act_w + col_gap_px + max_cost_w, max_xtick_protrusion) + right_pad_px
+        )
+        if is_wide:
+            new_right = min(0.976, max(new_left + 0.50, 1.0 - needed_right_px / fig_w))
+        elif ax_x1 + needed_right_px > fig_w:
             new_right = max(new_left + 0.50, 1.0 - needed_right_px / fig_w)
+    elif is_wide:
+        new_right = min(
+            0.984, max(new_left + 0.55, 1.0 - (max_xtick_protrusion + right_pad_px) / fig_w)
+        )
 
     if abs(new_left - cur_left) > 1e-4 or abs(new_right - cur_right) > 1e-4:
         figure.subplots_adjust(left=new_left, right=new_right)
@@ -306,7 +349,7 @@ def render_activity_lanes_panel(
 
     pal = axis_chart_palette(lanes_axis)
     fig = lanes_axis.figure
-    is_wide = (float(fig.bbox.width) / max(1.0, float(fig.dpi))) >= 11.5
+    is_wide = (float(fig.bbox.width) / max(1.0, float(fig.dpi))) >= 10.4
     text_halo = [pe.withStroke(linewidth=2.6, foreground=pal.canvas_bg)]
     row_ys, headers, y_bottom = _compute_lane_row_positions(timeline)
     y_top = _resolve_lanes_y_top(timeline)
@@ -340,9 +383,15 @@ def render_activity_lanes_panel(
         color=pal.spine,
         labelsize=9.2,
         labelcolor=pal.ink_body,
-        pad=4.5,
+        pad=3.5 if is_wide else 4.5,
     )
-    lanes_axis.set_xlabel(x_label, fontsize=10.0, fontweight=600, color=pal.ink_slate, labelpad=7)
+    lanes_axis.set_xlabel(
+        x_label,
+        fontsize=10.0,
+        fontweight=600,
+        color=pal.ink_slate,
+        labelpad=5.5 if is_wide else 7.0,
+    )
 
     rail_x0 = max(0.0, x_left)
     rail_x1 = max(rail_x0 + 1e-6, min(x_right, timeline.end_seconds / max(1e-9, divisor)))
@@ -392,7 +441,11 @@ def render_activity_lanes_panel(
                 fontsize=7.2,
                 color=pal.ink_faint,
                 style="italic",
-                bbox={"boxstyle": "square,pad=0.18", "facecolor": pal.canvas_bg, "edgecolor": "none"},
+                bbox={
+                    "boxstyle": "square,pad=0.18",
+                    "facecolor": pal.canvas_bg,
+                    "edgecolor": "none",
+                },
                 zorder=2.2,
             )
         else:
@@ -409,7 +462,7 @@ def render_activity_lanes_panel(
             )
 
         lanes_axis.scatter(
-            [-0.011],
+            [-0.008 if is_wide else -0.011],
             [ry],
             s=20 if not lane.is_configured_idle else 15,
             facecolor="none" if lane.is_configured_idle else dot_color,
@@ -420,7 +473,7 @@ def render_activity_lanes_panel(
             zorder=3.5,
         )
         lanes_axis.text(
-            -0.018 if is_wide else -0.021,
+            -0.014 if is_wide else -0.021,
             ry,
             lane.label,
             transform=lanes_axis.get_yaxis_transform(),
@@ -441,7 +494,7 @@ def render_activity_lanes_panel(
         )
         rail_fs = 8.35 if is_wide else 7.55
         act_artist = lanes_axis.text(
-            1.010 if is_wide else 1.012,
+            1.004 if is_wide else 1.012,
             ry,
             activity_txt,
             transform=lanes_axis.get_yaxis_transform(),
@@ -516,8 +569,12 @@ def render_activity_lanes_panel(
                 bg_polys.append(
                     [(x0, ry - half_h), (x1, ry - half_h), (x1, ry + half_h), (x0, ry + half_h)]
                 )
-                bg_facecolors.append(mcolors.to_rgba(_COLOR_MEASURING_BG, 0.24 if pal.is_dark else 0.20))
-                bg_edgecolors.append(mcolors.to_rgba(_COLOR_MEASURING_FG, 0.55 if pal.is_dark else 0.42))
+                bg_facecolors.append(
+                    mcolors.to_rgba(_COLOR_MEASURING_BG, 0.24 if pal.is_dark else 0.20)
+                )
+                bg_edgecolors.append(
+                    mcolors.to_rgba(_COLOR_MEASURING_FG, 0.55 if pal.is_dark else 0.42)
+                )
                 if s_idx in best_label_span_idx and sp.node_id is not None:
                     deferred_bg_labels.append((x0, x1, f"#{sp.node_id}"))
                 continue
@@ -805,15 +862,51 @@ def _build_lane_legend_entries(
     retired_outcomes = ("retired", "rejected")
     settled_outcomes = ("mature", "retired", "rejected")
     solid_specs = (
-        (any(s.kind == "coordinating" for s in fg), pal.coordinating, 0.88, "流程统筹", "Coordinator"),
-        (any(s.kind == "supervising" for s in fg), _COLOR_SUPERVISING, 0.88, "外层调度", "Supervisor"),
-        (any(s.kind == "working" and s.node_outcome == "mature" for s in fg), _COLOR_WORKING_MATURE, 0.92, "已采纳", "Adopted"),
-        (any(s.kind == "working" and s.node_outcome not in settled_outcomes for s in fg), _COLOR_WORKING_ACTIVE, 0.88, "在途探索", "In progress"),
-        (any(s.kind == "working" and s.node_outcome in retired_outcomes for s in fg), pal.ink_muted, 0.76, "未采纳", "Not adopted"),
+        (
+            any(s.kind == "coordinating" for s in fg),
+            pal.coordinating,
+            0.88,
+            "流程统筹",
+            "Coordinator",
+        ),
+        (
+            any(s.kind == "supervising" for s in fg),
+            _COLOR_SUPERVISING,
+            0.88,
+            "外层调度",
+            "Supervisor",
+        ),
+        (
+            any(s.kind == "working" and s.node_outcome == "mature" for s in fg),
+            _COLOR_WORKING_MATURE,
+            0.92,
+            "已采纳",
+            "Adopted",
+        ),
+        (
+            any(s.kind == "working" and s.node_outcome not in settled_outcomes for s in fg),
+            _COLOR_WORKING_ACTIVE,
+            0.88,
+            "在途探索",
+            "In progress",
+        ),
+        (
+            any(s.kind == "working" and s.node_outcome in retired_outcomes for s in fg),
+            pal.ink_muted,
+            0.76,
+            "未采纳",
+            "Not adopted",
+        ),
         (None, "", 0.0, "评测占用", "Eval window"),
         (any(s.kind == "measuring" for s in fg), _COLOR_MEASURING_FG, 0.92, "实验执行", "Eval run"),
         (any(s.kind == "reviewing" for s in fg), _COLOR_REVIEWING, 0.88, "独立审查", "Review"),
-        (any(s.kind == "oversight" and not s.is_intervention for s in fg), _COLOR_OVERSIGHT, 0.78, "定期巡检", "Routine check"),
+        (
+            any(s.kind == "oversight" and not s.is_intervention for s in fg),
+            _COLOR_OVERSIGHT,
+            0.78,
+            "定期巡检",
+            "Routine check",
+        ),
         (any(s.is_intervention for s in fg), _COLOR_INTERVENTION, 0.95, "巡检干预", "Intervention"),
     )
     handles: list[Any] = []
@@ -823,8 +916,12 @@ def _build_lane_legend_entries(
             if any(s.is_background_compute for s in all_spans):
                 handles.append(
                     Patch(
-                        facecolor=mcolors.to_rgba(_COLOR_MEASURING_BG, 0.30 if pal.is_dark else 0.26),
-                        edgecolor=mcolors.to_rgba(_COLOR_MEASURING_FG, 0.72 if pal.is_dark else 0.65),
+                        facecolor=mcolors.to_rgba(
+                            _COLOR_MEASURING_BG, 0.30 if pal.is_dark else 0.26
+                        ),
+                        edgecolor=mcolors.to_rgba(
+                            _COLOR_MEASURING_FG, 0.72 if pal.is_dark else 0.65
+                        ),
                         linewidth=0.8,
                     )
                 )
@@ -847,7 +944,7 @@ def _attach_activity_lane_legend(
     if not handles:
         return
     fig = lanes_axis.figure
-    is_wide = (float(fig.bbox.width) / max(1.0, float(fig.dpi))) >= 11.5
+    is_wide = (float(fig.bbox.width) / max(1.0, float(fig.dpi))) >= 10.4
     max_cols = _WIDE_LAYOUT.legend_max_cols if is_wide else _STANDARD_LAYOUT.legend_max_cols
     n_rows = max(1, math.ceil(len(labels) / max_cols))
     legend = lanes_axis.legend(

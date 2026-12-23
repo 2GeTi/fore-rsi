@@ -253,7 +253,7 @@ ForeRSI 将单场会话的账单消耗与账号剩余额度分开记录，支持
 在本地运行中或可恢复的会话里，切到 `Work progress` 按 `b` 可打开账号与预算面板（已结束的根会话与 `--ssh` 远程镜像不查本机账号余量）：
 
 - 目录隔离多账号：在 Codex、Claude Code 与 Pi 下点击新增账号按钮，会在独立配置目录中调用原生 CLI 登录，不会覆盖宿主机全局默认凭据。登录成功才启用新账号，中途按 `Ctrl+C` 取消不影响原账号；运行中的成员会在回合边界平滑切换并保留对话上下文。
-- Antigravity 换号：桌面端使用操作系统钥匙串保存单实例登录态，点击换号按钮会原地运行 `agy acp --login`。
+- Antigravity 换号与多密钥分片：桌面端使用操作系统钥匙串保存单实例登录态，点击换号按钮会原地运行 `agy acp --login`。多槽位并发调用 API 触及单把密钥的每分钟输入 Token 上限时，可通过 `GEMINI_API_KEYS="keyA,keyB"` 或会话内 `<session>/runtime/harnesses/agy/api_keys.json`（写成 `["keyA", "keyB"]` 或 `{"keys": [...], "assignments": {"explorers/explorer-1": 0}}`）显式提供多把授权密钥；各成员槽位固定绑定同一把密钥以保留提示词缓存，运行中修改 `api_keys.json` 会在回合边界平滑生效，无需重启会话。
 - 额度与 API 余额：面板展示 Codex、Claude Code 与 Antigravity 的滚动窗口剩余比例与重置时刻；当 Pi 启用标准 DeepSeek、OpenRouter 或 Moonshot 密钥时，同步展示可用余额。
 - 本地缓存刷新：查询结果在本地缓存 5 分钟，关闭面板后不会在后台轮询；需要最新读数时点击面板内的刷新按钮。
 

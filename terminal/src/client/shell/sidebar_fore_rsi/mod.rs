@@ -38,7 +38,8 @@ use controls::{
     LEGACY_TRUNCATED_TOKEN_VALUE_LEN, MEMBER_TOKEN, VIEW_TOKEN,
 };
 pub(in crate::client::shell) use graphics::{
-    brand_logo_placement, sync_and_collect_chart_placements,
+    brand_logo_placement, charts_overlay_blocks_surface_patch, charts_overlay_changed_on_disk,
+    sync_and_collect_chart_placements,
 };
 use graphics::{render_brand_header_cells, BRAND_HEADER_ROWS};
 

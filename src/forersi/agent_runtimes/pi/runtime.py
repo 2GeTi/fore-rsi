@@ -162,7 +162,13 @@ class PiAgentRuntime(AgentRuntime):
         )
 
     @classmethod
-    async def ensure_authenticated(cls, executable: Path, *, model: str | None = None) -> None:
+    async def ensure_authenticated(
+        cls,
+        executable: Path,
+        *,
+        model: str | None = None,
+        session_dir: Path | None = None,
+    ) -> None:
         """Verify Pi provider credentials and launch Pi's native provider selector if missing.
 
         Called by `sessions.host` on the foreground terminal before starting a session.
@@ -176,6 +182,7 @@ class PiAgentRuntime(AgentRuntime):
                                   +-- Yes --> run `pi auth login <provider> [--api-key]`
                                           --> re-verify `check_credentials` --> return or abort
         """
+        _ = session_dir
         environment = apply_harness_profile_environment("pi")
         ready, provider = await cls.check_credentials(
             executable, model=model, environment=environment
@@ -272,8 +279,14 @@ class PiAgentRuntime(AgentRuntime):
         return ready
 
     @classmethod
-    async def can_open_standby(cls, *, model: str | None = None) -> bool:
+    async def can_open_standby(
+        cls,
+        *,
+        model: str | None = None,
+        session_dir: Path | None = None,
+    ) -> bool:
         """Return non-interactively whether `pi` is installed and has configured credentials."""
+        _ = session_dir
         executable = find_installed_cli(
             cls.harness_name,
             default_harness_config_dir("pi") / "bin" / ("pi.cmd" if os.name == "nt" else "pi"),

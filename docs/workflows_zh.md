@@ -24,7 +24,7 @@ ForeRSI 的工作流就是普通的 Python 类。你可以直接在命令行运�
 | 任务层 | `task-inference` | 单层直接运行的显卡瓶颈分析与大模型推理服务优化 | [task/inference/README.md](../src/forersi/workflows/task/inference/README.md) |
 | 基础设施层 | `forersi-maintain` | 在独立 Git 工作树中演进 ForeRSI 运行时、终端与文档 | [maintain/default/README.md](../src/forersi/workflows/maintain/default/README.md) |
 | 通用子工作流 | `sidecar-checker` | 在全新会话中盲审基线、历史导入与候选晋级 | [sidecar/checker/README.md](../src/forersi/workflows/sidecar/checker/README.md) |
-| 通用子工作流 | `sidecar-watchdog` | 仅在物理异常脉冲时唤醒，纠偏或秒级重置偏航槽位 | [sidecar/watchdog/README.md](../src/forersi/workflows/sidecar/watchdog/README.md) |
+| 通用子工作流 | `sidecar-watchdog` | 按物理异常脉冲与自主调节的唤醒阈值巡检，纠偏或秒级重置偏航槽位 | [sidecar/watchdog/README.md](../src/forersi/workflows/sidecar/watchdog/README.md) |
 | 通用子工作流 | `sidecar-knowledge` | 将外部论文、源码和历史经验整理进 `knowledge_base/` | [sidecar/knowledge/README.md](../src/forersi/workflows/sidecar/knowledge/README.md) |
 
 ## 工作流怎么跑起来

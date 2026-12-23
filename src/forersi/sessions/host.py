@@ -129,10 +129,14 @@ async def run_new_workflow(config: Config, terminal: TuiRunner, arguments: Seque
         # Stage 3: launch the terminal workspace and hand off execution to the detached host.
         started = False
         bound = False
+        session_dir = WorkflowRunner.session_directory(config.output_dir, name)
         try:
             if needs_runtime:
                 ready, _ = await asyncio.gather(
-                    runtime_class.can_open_standby(model=config.workflow.entry_model),
+                    runtime_class.can_open_standby(
+                        model=config.workflow.entry_model,
+                        session_dir=session_dir,
+                    ),
                     start_terminal_server_shielded(terminal),
                 )
                 if not ready:
@@ -142,7 +146,9 @@ async def run_new_workflow(config: Config, terminal: TuiRunner, arguments: Seque
                             "credentials; sign in interactively first."
                         )
                     await runtime_class.ensure_authenticated(
-                        executable, model=config.workflow.entry_model
+                        executable,
+                        model=config.workflow.entry_model,
+                        session_dir=session_dir,
                     )
             else:
                 await start_terminal_server_shielded(terminal)
@@ -268,7 +274,10 @@ async def resume_existing_workflow(
             else:
                 await reset_stopped_terminal_session(name)
                 can_standby, _ = await asyncio.gather(
-                    runtime_class.can_open_standby(model=merged_workflow.entry_model),
+                    runtime_class.can_open_standby(
+                        model=merged_workflow.entry_model,
+                        session_dir=session_dir,
+                    ),
                     start_terminal_server_shielded(terminal),
                 )
                 server_ready = True
@@ -340,14 +349,20 @@ async def resume_existing_workflow(
             if not standby_live:
                 await reset_stopped_terminal_session(name)
                 *auth_ok, _ = await asyncio.gather(
-                    *(rt.can_open_standby(model=tm) for rt, _, tm in resolved_targets),
+                    *(
+                        rt.can_open_standby(model=tm, session_dir=session_dir)
+                        for rt, _, tm in resolved_targets
+                    ),
                     start_terminal_server_shielded(terminal),
                 )
                 server_ready = True
             else:
                 auth_ok = list(
                     await asyncio.gather(
-                        *(rt.can_open_standby(model=tm) for rt, _, tm in resolved_targets)
+                        *(
+                            rt.can_open_standby(model=tm, session_dir=session_dir)
+                            for rt, _, tm in resolved_targets
+                        )
                     )
                 )
             for (target_runtime, executable, target_model), ok in zip(
@@ -359,7 +374,11 @@ async def resume_existing_workflow(
                             f"Detached resume requires pre-authenticated {target_runtime.harness_name!r} "
                             "credentials; sign in interactively first."
                         )
-                    await target_runtime.ensure_authenticated(executable, model=target_model)
+                    await target_runtime.ensure_authenticated(
+                        executable,
+                        model=target_model,
+                        session_dir=session_dir,
+                    )
             env_changed = dict(os.environ) != env_before
 
             # Wake an already-open standby host once foreground CLI/auth checks pass, or restart on overrides/new env.
@@ -653,7 +672,11 @@ async def run_interactive_host(
                     default_cache_dir=config.cache_dir,
                 )
             )
-            if not await can_enter_standby_after_stop(workflow_spec, config.workflow):
+            if not await can_enter_standby_after_stop(
+                workflow_spec,
+                config.workflow,
+                session_dir=session_dir,
+            ):
                 break
             current_resume = True
             current_standby = True
@@ -675,6 +698,8 @@ async def run_interactive_host(
 async def can_enter_standby_after_stop(
     workflow_spec: str,
     workflow_config: WorkflowConfig,
+    *,
+    session_dir: Path | None = None,
 ) -> bool:
     """Return whether a stopped/completed interactive run can transition in-process into `standby`."""
     from forersi.agent_runtimes import get_agent_runtime_class
@@ -688,7 +713,10 @@ async def can_enter_standby_after_stop(
     if not workflow_requires_agent_runtime(workflow_spec):
         return True
     runtime_class = get_agent_runtime_class(workflow_config.harness_or_default)
-    return await runtime_class.can_open_standby(model=workflow_config.entry_model)
+    return await runtime_class.can_open_standby(
+        model=workflow_config.entry_model,
+        session_dir=session_dir,
+    )
 
 
 # ------------------------------------------------------------------

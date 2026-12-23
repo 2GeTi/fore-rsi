@@ -1106,8 +1106,14 @@ class AgentRuntime(ABC):
             return True
 
     @classmethod
-    async def can_open_standby(cls, *, model: str | None = None) -> bool:
+    async def can_open_standby(
+        cls,
+        *,
+        model: str | None = None,
+        session_dir: Path | None = None,
+    ) -> bool:
         """Return non-interactively whether this backend CLI is installed and authenticated."""
+        _ = model, session_dir
         return False
 
     async def publish_agent_state_to_pane(self, state: str) -> None:
@@ -1220,7 +1226,13 @@ class AgentRuntime(ABC):
 
     @classmethod
     @abstractmethod
-    async def ensure_authenticated(cls, executable: Path, *, model: str | None = None) -> None:
+    async def ensure_authenticated(
+        cls,
+        executable: Path,
+        *,
+        model: str | None = None,
+        session_dir: Path | None = None,
+    ) -> None:
         """Verify credentials for `executable` (and optional `model`), running interactive login if needed.
 
         Called by `sessions.host` on the foreground TTY before spawning the detached workflow host.
@@ -1726,9 +1738,14 @@ class AgentRuntime(ABC):
             self.pane_id = self.terminal_id = None
 
     @classmethod
-    async def ensure_ephemeral_standby(cls, *, model: str | None = None) -> bool:
+    async def ensure_ephemeral_standby(
+        cls,
+        *,
+        model: str | None = None,
+        session_dir: Path | None = None,
+    ) -> bool:
         """Verify `can_open_standby`, rotating to an authenticated backup profile when eligible."""
-        if await cls.can_open_standby(model=model):
+        if await cls.can_open_standby(model=model, session_dir=session_dir):
             return True
         harness_key = cls.harness_name
         if harness_key not in ISOLATED_PROFILE_HARNESSES:
@@ -1743,7 +1760,7 @@ class AgentRuntime(ABC):
                 continue
             if activate_account_profile(
                 harness_key, candidate.profile_id
-            ) and await cls.can_open_standby(model=model):
+            ) and await cls.can_open_standby(model=model, session_dir=session_dir):
                 return True
         activate_account_profile(harness_key, current_id)
         return False

@@ -111,6 +111,15 @@ PRINCIPLE_REANCHOR_TOKENS = (
     "blind_review.md",
 )
 EXIT_CODE_RE = re.compile(r"(?:exit[ _-]?code|returncode)\s*[:=]\s*(-?\d+)", re.IGNORECASE)
+_PASSIVE_CHURN_EXEMPT_STEPS = frozenset(
+    {
+        "await_experiment",
+        "check_experiments",
+        "blind_check",
+    }
+)
+_HARD_EMERGENCY_ERROR_STREAK = 10
+_HARD_EMERGENCY_REPEATED_SIGNATURE_STREAK = 8
 
 
 @dataclass(frozen=True, slots=True)
@@ -202,7 +211,8 @@ class InFlightWakeCriteria:
     min_repeated_error_signature_streak: int = 6
     min_unprobed_writes: int = 6
     min_unprobed_added_lines: int = 240
-    step_churn_tool_calls: int = 24
+    step_churn_tool_calls: int = 40
+    max_turn_micro_slice_reads: int = 16
     min_idle_lease_turn_calls: int = 14
     min_idle_lease_micro_slice_reads: int = 10
     min_workspace_growth_added_lines: int = 200
@@ -260,6 +270,7 @@ class MemberWakeWatermark:
     turn_anchor: tuple[str, tuple[str, ...], float | None] = ("", (), None)
     last_turn_tool_calls: int = 0
     turn_churn_watermark: int = 0
+    turn_micro_slice_watermark: int = 0
     idle_lease_calls_watermark: int = 0
     idle_lease_slices_watermark: int = 0
     workspace_path: str = ""
@@ -500,6 +511,9 @@ class InFlightPulseMonitor:
                     turn_churn_watermark=(
                         prior.turn_churn_watermark if same_turn and prior is not None else 0
                     ),
+                    turn_micro_slice_watermark=(
+                        prior.turn_micro_slice_watermark if same_turn and prior is not None else 0
+                    ),
                     idle_lease_calls_watermark=(
                         prior.idle_lease_calls_watermark if same_turn and prior is not None else 0
                     ),
@@ -522,11 +536,13 @@ class InFlightPulseMonitor:
         session_key: str,
         pulses: Sequence[MemberInFlightPulse],
         *,
+        criteria: InFlightWakeCriteria | None = None,
         exempt_edit_roles: frozenset[str] | set[str] = frozenset(),
+        suppress_routine_members: frozenset[str] | set[str] = frozenset(),
     ) -> list[str]:
         """Return watermark-debounced mid-turn supervisor wakeup reasons for `pulses`."""
         signals: list[str] = []
-        criteria = self.criteria
+        active_criteria = criteria or self.criteria
         with self.lock:
             for pulse in pulses:
                 key = (session_key, pulse.member)
@@ -567,6 +583,7 @@ class InFlightPulseMonitor:
                     ):
                         watermark.turn_anchor = turn_anchor
                         watermark.turn_churn_watermark = 0
+                        watermark.turn_micro_slice_watermark = 0
                         watermark.idle_lease_calls_watermark = 0
                         watermark.idle_lease_slices_watermark = 0
                     if watermark.workspace_path != workspace_key:
@@ -579,16 +596,22 @@ class InFlightPulseMonitor:
                 if compaction_advanced:
                     watermark.compaction_events = pulse.compaction_events
 
+                routine_suppressed = pulse.member in suppress_routine_members
                 streak = max(
                     pulse.consecutive_tool_error_streak,
                     pulse.repeated_error_signature_streak,
                 )
                 if pulse.compaction_events > watermark.alerted_compaction_count:
                     high_water_refilled = pulse.latest_prompt_tokens >= 435_000
+                    unprobed_compaction_floor = (
+                        active_criteria.min_unprobed_writes
+                        if active_criteria.min_unprobed_writes > 0
+                        else 6
+                    )
                     if pulse.compaction_events >= 3 and (
                         high_water_refilled
                         or pulse.compaction_events >= 4
-                        or pulse.writes_since_last_exec >= criteria.min_unprobed_writes
+                        or pulse.writes_since_last_exec >= unprobed_compaction_floor
                     ):
                         watermark.alerted_compaction_count = pulse.compaction_events
                         signals.append(
@@ -600,11 +623,27 @@ class InFlightPulseMonitor:
                 if streak == 0:
                     watermark.error_streak_watermark = 0
                 else:
+                    sig_floor = (
+                        _HARD_EMERGENCY_REPEATED_SIGNATURE_STREAK
+                        if routine_suppressed
+                        or active_criteria.min_repeated_error_signature_streak <= 0
+                        else min(
+                            active_criteria.min_repeated_error_signature_streak,
+                            _HARD_EMERGENCY_REPEATED_SIGNATURE_STREAK,
+                        )
+                    )
+                    err_floor = (
+                        _HARD_EMERGENCY_ERROR_STREAK
+                        if routine_suppressed or active_criteria.min_error_streak <= 0
+                        else min(
+                            active_criteria.min_error_streak,
+                            _HARD_EMERGENCY_ERROR_STREAK,
+                        )
+                    )
                     effective_error_floor = (
-                        criteria.min_repeated_error_signature_streak
-                        if pulse.repeated_error_signature_streak
-                        >= criteria.min_repeated_error_signature_streak
-                        else criteria.min_error_streak
+                        sig_floor
+                        if pulse.repeated_error_signature_streak >= sig_floor
+                        else err_floor
                     )
                     next_error_target = max(
                         effective_error_floor,
@@ -617,17 +656,22 @@ class InFlightPulseMonitor:
                         )
 
                 role_name = (pulse.role or "").strip()
+                is_coordinator = (
+                    role_name.lower() == "coordinator"
+                    or pulse.member == "global/coordinator"
+                    or pulse.member.endswith("/coordinator")
+                )
                 is_edit_exempt = bool(role_name and role_name in exempt_edit_roles)
-                if pulse.writes_since_last_exec == 0 or is_edit_exempt:
+                if pulse.writes_since_last_exec == 0 or is_edit_exempt or is_coordinator:
                     watermark.unprobed_writes_watermark = 0
                     watermark.unprobed_lines_watermark = 0
-                else:
+                elif not routine_suppressed and active_criteria.min_unprobed_writes > 0:
                     writes_target = max(
-                        criteria.min_unprobed_writes,
+                        active_criteria.min_unprobed_writes,
                         watermark.unprobed_writes_watermark * 2,
                     )
                     lines_target = max(
-                        criteria.min_unprobed_added_lines,
+                        active_criteria.min_unprobed_added_lines,
                         watermark.unprobed_lines_watermark * 2,
                     )
                     if (
@@ -643,13 +687,15 @@ class InFlightPulseMonitor:
                         )
 
                 if (
-                    criteria.step_churn_tool_calls > 0
+                    not routine_suppressed
+                    and active_criteria.step_churn_tool_calls > 0
                     and not is_edit_exempt
+                    and not is_coordinator
                     and pulse.state == "running"
-                    and step_key not in ("await_experiment", "blind_check")
+                    and step_key not in _PASSIVE_CHURN_EXEMPT_STEPS
                 ):
                     turn_calls = pulse.turn_tool_calls
-                    churn_stride = criteria.step_churn_tool_calls
+                    churn_stride = active_criteria.step_churn_tool_calls
                     next_churn_target = (
                         watermark.turn_churn_watermark + churn_stride
                         if watermark.turn_churn_watermark > 0
@@ -666,9 +712,41 @@ class InFlightPulseMonitor:
                             f"total_tool_calls={pulse.tool_calls_total})"
                         )
 
-                if pulse.idle_leased_units and not is_edit_exempt and pulse.state == "running":
-                    idle_slice_stride = max(1, criteria.min_idle_lease_micro_slice_reads)
-                    idle_call_stride = max(1, criteria.min_idle_lease_turn_calls)
+                if (
+                    not routine_suppressed
+                    and active_criteria.max_turn_micro_slice_reads > 0
+                    and not is_edit_exempt
+                    and not is_coordinator
+                    and pulse.state == "running"
+                    and step_key not in _PASSIVE_CHURN_EXEMPT_STEPS
+                ):
+                    turn_slices = pulse.turn_micro_slice_reads
+                    slice_stride = active_criteria.max_turn_micro_slice_reads
+                    next_slice_churn_target = (
+                        watermark.turn_micro_slice_watermark + slice_stride
+                        if watermark.turn_micro_slice_watermark > 0
+                        else slice_stride
+                    )
+                    if turn_slices >= next_slice_churn_target:
+                        watermark.turn_micro_slice_watermark = (
+                            turn_slices // slice_stride
+                        ) * slice_stride
+                        signals.append(
+                            f"inflight_micro_slice_churn({pulse.member},"
+                            f"step={pulse.step or 'active'},"
+                            f"turn_micro_slices={turn_slices},"
+                            f"turn_file_slices={pulse.turn_file_slice_reads},"
+                            f"turn_reads={pulse.turn_read_calls})"
+                        )
+
+                if (
+                    pulse.idle_leased_units
+                    and not is_edit_exempt
+                    and not is_coordinator
+                    and pulse.state == "running"
+                ):
+                    idle_slice_stride = max(1, active_criteria.min_idle_lease_micro_slice_reads)
+                    idle_call_stride = max(1, active_criteria.min_idle_lease_turn_calls)
                     next_slice_target = (
                         watermark.idle_lease_slices_watermark + idle_slice_stride
                         if watermark.idle_lease_slices_watermark > 0
@@ -680,11 +758,11 @@ class InFlightPulseMonitor:
                         else idle_call_stride
                     )
                     crossed_slices = (
-                        criteria.min_idle_lease_micro_slice_reads > 0
+                        active_criteria.min_idle_lease_micro_slice_reads > 0
                         and pulse.turn_micro_slice_reads >= next_slice_target
                     )
                     crossed_calls = (
-                        criteria.min_idle_lease_turn_calls > 0
+                        active_criteria.min_idle_lease_turn_calls > 0
                         and pulse.turn_tool_calls >= next_call_target
                         and pulse.turn_read_calls > pulse.turn_exec_calls
                     )
@@ -706,48 +784,51 @@ class InFlightPulseMonitor:
                             f"turn_micro_slices={pulse.turn_micro_slice_reads})"
                         )
 
-                if workspace_key and not is_edit_exempt:
+                if workspace_key and not is_edit_exempt and not is_coordinator:
                     if pulse.workspace_added_lines == 0:
                         watermark.workspace_growth_lines_watermark = 0
                     if pulse.workspace_untracked_files == 0:
                         watermark.workspace_untracked_watermark = 0
-
-                    growth_lines_target = (
-                        max(
-                            criteria.min_workspace_growth_added_lines,
-                            watermark.workspace_growth_lines_watermark * 2,
-                        )
-                        if criteria.min_workspace_growth_added_lines > 0
-                        else 0
-                    )
-                    untracked_target = (
-                        max(
-                            criteria.min_workspace_untracked_files,
-                            watermark.workspace_untracked_watermark * 2,
-                        )
-                        if criteria.min_workspace_untracked_files > 0
-                        else 0
-                    )
-                    crossed_growth_lines = (
-                        growth_lines_target > 0
-                        and pulse.workspace_added_lines >= growth_lines_target
-                    )
-                    crossed_untracked = (
-                        untracked_target > 0 and pulse.workspace_untracked_files >= untracked_target
-                    )
-                    if crossed_growth_lines or crossed_untracked:
-                        if crossed_growth_lines:
-                            watermark.workspace_growth_lines_watermark = pulse.workspace_added_lines
-                        if crossed_untracked:
-                            watermark.workspace_untracked_watermark = (
-                                pulse.workspace_untracked_files
+                    if not routine_suppressed:
+                        growth_lines_target = (
+                            max(
+                                active_criteria.min_workspace_growth_added_lines,
+                                watermark.workspace_growth_lines_watermark * 2,
                             )
-                        signals.append(
-                            f"inflight_workspace_growth_review({pulse.member},"
-                            f"added_lines={pulse.workspace_added_lines},"
-                            f"untracked_files={pulse.workspace_untracked_files},"
-                            f"files_changed={pulse.workspace_files_changed})"
+                            if active_criteria.min_workspace_growth_added_lines > 0
+                            else 0
                         )
+                        untracked_target = (
+                            max(
+                                active_criteria.min_workspace_untracked_files,
+                                watermark.workspace_untracked_watermark * 2,
+                            )
+                            if active_criteria.min_workspace_untracked_files > 0
+                            else 0
+                        )
+                        crossed_growth_lines = (
+                            growth_lines_target > 0
+                            and pulse.workspace_added_lines >= growth_lines_target
+                        )
+                        crossed_untracked = (
+                            untracked_target > 0
+                            and pulse.workspace_untracked_files >= untracked_target
+                        )
+                        if crossed_growth_lines or crossed_untracked:
+                            if crossed_growth_lines:
+                                watermark.workspace_growth_lines_watermark = (
+                                    pulse.workspace_added_lines
+                                )
+                            if crossed_untracked:
+                                watermark.workspace_untracked_watermark = (
+                                    pulse.workspace_untracked_files
+                                )
+                            signals.append(
+                                f"inflight_workspace_growth_review({pulse.member},"
+                                f"added_lines={pulse.workspace_added_lines},"
+                                f"untracked_files={pulse.workspace_untracked_files},"
+                                f"files_changed={pulse.workspace_files_changed})"
+                            )
         return signals
 
     def advance_transcript_cursor(
@@ -1095,12 +1176,27 @@ def apply_pulse_jsonl_record(
         )
 
 
+def _unwrap_tool_arg_str(raw: object) -> str:
+    """Decode a plain or JSON-quoted string tool argument (as persisted in `agy` transcripts)."""
+    if raw is None:
+        return ""
+    if not isinstance(raw, str):
+        return str(raw).strip()
+    stripped = raw.strip()
+    if len(stripped) >= 2 and stripped[0] == '"' and stripped[-1] == '"':
+        with suppress(json.JSONDecodeError):
+            decoded = json.loads(stripped)
+            if isinstance(decoded, str):
+                return decoded.strip()
+    return stripped
+
+
 def coerce_tool_args(raw: object) -> dict[str, object]:
     """Decode JSON-string or mapping tool arguments into a normalized dict."""
     if isinstance(raw, Mapping):
         return {str(k): v for k, v in raw.items()}
     if isinstance(raw, str):
-        stripped = raw.strip()
+        stripped = _unwrap_tool_arg_str(raw)
         if stripped.startswith("{"):
             with suppress(json.JSONDecodeError):
                 loaded = json.loads(stripped)
@@ -1117,8 +1213,10 @@ def coerce_int_arg(args: Mapping[str, object], *keys: str) -> int | None:
             continue
         if isinstance(val, int):
             return val
-        if isinstance(val, str) and val.strip().lstrip("-").isdigit():
-            return int(val.strip())
+        if isinstance(val, str):
+            unwrapped = _unwrap_tool_arg_str(val)
+            if unwrapped.lstrip("-").isdigit():
+                return int(unwrapped)
     return None
 
 
@@ -1135,15 +1233,31 @@ def record_tool_invocation(
     if not normalized:
         return
     cursor.in_turn_preamble = False
+    args = coerce_tool_args(tool_input)
+    open_label = normalized
+    if normalized in ("call_mcp_tool", "mcp_tool"):
+        inner_tool = _unwrap_tool_arg_str(args.get("ToolName") or args.get("tool_name")).lower()
+        inner_leaf = inner_tool.split("__")[-1].rsplit(".", 1)[-1].rsplit(":", 1)[-1]
+        if inner_leaf:
+            open_label = f"{normalized}:{inner_leaf}"
     if call_id:
-        cursor.open_tools[call_id] = normalized
+        cursor.open_tools[call_id] = open_label
         if len(cursor.open_tools) > 256:
             oldest = next(iter(cursor.open_tools))
             cursor.open_tools.pop(oldest, None)
     cursor.tool_calls_total += 1
     cursor.turn_tool_calls += 1
     cursor.calls_since_principle_read += 1
-    args = coerce_tool_args(tool_input)
+    if normalized in ("call_mcp_tool", "mcp_tool"):
+        cursor.mcp_calls += 1
+        inner_tool = _unwrap_tool_arg_str(args.get("ToolName") or args.get("tool_name")).lower()
+        inner_leaf = inner_tool.split("__")[-1].rsplit(".", 1)[-1].rsplit(":", 1)[-1]
+        _ = coerce_tool_args(
+            args.get("Arguments") if "Arguments" in args else args.get("arguments")
+        )
+        if inner_leaf in EXTERNAL_RESEARCH_TOOL_TOKENS:
+            cursor.external_research_calls += 1
+        return
     mcp_leaf = normalized.split("__")[-1].rsplit(".", 1)[-1].rsplit(":", 1)[-1]
     if normalized.startswith(("mcp__", "mcp_", "forersi:", "forersi/", "submit_")):
         cursor.mcp_calls += 1
@@ -1158,7 +1272,7 @@ def record_tool_invocation(
         cursor.turn_exec_calls += 1
         cursor.writes_since_last_exec = 0
         cmd = " ".join(
-            str(args.get(k) or "")
+            _unwrap_tool_arg_str(args.get(k))
             for k in ("command", "cmd", "CommandLine", "script")
             if args.get(k)
         )
@@ -1185,7 +1299,7 @@ def record_tool_invocation(
         cursor.write_calls += 1
         cursor.turn_write_calls += 1
         cursor.writes_since_last_exec += 1
-        target_path = str(
+        target_path = _unwrap_tool_arg_str(
             args.get("Path")
             or args.get("path")
             or args.get("file_path")
@@ -1197,7 +1311,7 @@ def record_tool_invocation(
     elif leaf in READ_TOOL_TOKENS:
         cursor.read_calls += 1
         cursor.turn_read_calls += 1
-        target_path = str(
+        target_path = _unwrap_tool_arg_str(
             args.get("Path")
             or args.get("path")
             or args.get("file_path")

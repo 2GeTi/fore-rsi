@@ -80,6 +80,13 @@ fn fast_path_blocker(
             .is_some_and(render::sidebar_fore_rsi::has_non_progress_global_alert)
     {
         Some("client_surface_patch.fallback.fore_rsi_alert")
+    } else if state.config.fore_rsi
+        && render::sidebar_fore_rsi::charts_overlay_blocks_surface_patch(
+            state.snapshot.as_deref(),
+            state.kitty_brand_logo_active(),
+        )
+    {
+        Some("client_surface_patch.fallback.fore_rsi_charts_overlay")
     } else if state.visible_endpoint_notice.is_some() {
         Some("client_surface_patch.fallback.endpoint_notice")
     } else if state.visible_notification.is_some() {

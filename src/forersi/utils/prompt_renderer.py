@@ -283,6 +283,11 @@ def format_single_wake_reason(raw_reason: str) -> str:
                 "an in-flight worker reached a high tool-call count within its current turn "
                 f"without settling ({detail})"
             )
+        if head == "inflight_micro_slice_churn":
+            return (
+                "an in-flight worker accumulated repeated <=120-line micro-slice file reads "
+                f"within its current turn ({detail})"
+            )
         if head == "inflight_idle_lease_churn":
             return (
                 "an in-flight worker is holding idle leased hardware while running repeated "

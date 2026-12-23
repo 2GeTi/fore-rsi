@@ -106,6 +106,7 @@ def render_progress_charts(
     animate: bool = True,
     dpi: int = 240,
     wide_layout: bool = False,
+    viewport_aspect: float | None = None,
     cache_directory: Path | None = None,
 ) -> tuple[str, str]:
     """Render `<stem>-milestones.{png,svg}` and `<stem>-search.{png,svg}` into `directory`.
@@ -147,6 +148,7 @@ def render_progress_charts(
         animate=animate,
         dpi=dpi,
         wide_layout=wide_layout,
+        viewport_aspect=viewport_aspect,
         cache_directory=cache_directory,
     )
 
@@ -199,6 +201,7 @@ def are_cached_progress_charts_fresh(
     x_axis: ResolvedXAxis,
     dpi: int,
     wide_layout: bool = True,
+    viewport_aspect: float | None = None,
 ) -> tuple[Path | None, Path | None, bool]:
     """Check whether `(milestones.png, search.png)` in `cache_directory` match `.chart-manifest.json`."""
     milestones_name = f"{stem}-milestones.png"
@@ -229,6 +232,7 @@ def are_cached_progress_charts_fresh(
         animate=False,
         dpi=dpi,
         wide_layout=wide_layout,
+        viewport_aspect=viewport_aspect,
     )
     manifest = read_disk_chart_manifest(cache_directory)
     fresh = manifest.get(milestones_name) == chart_cache_key_digest(m_key) and manifest.get(
@@ -253,6 +257,7 @@ def build_chart_pair_keys(
     animate: bool,
     dpi: int,
     wide_layout: bool,
+    viewport_aspect: float | None = None,
 ) -> tuple[ChartSessionMeta, tuple[object, ...], tuple[object, ...]]:
     """Compute `(render_meta, milestones_key, search_key)` shared by rendering and freshness checks."""
     base_sig = build_chart_series_key(
@@ -266,12 +271,17 @@ def build_chart_pair_keys(
         if quantized_active_sec is not None and meta.active_seconds != quantized_active_sec
         else meta
     )
+    aspect_tag = (
+        f"-ar{viewport_aspect:.2f}"
+        if (wide_layout and viewport_aspect is not None and viewport_aspect > 0)
+        else ""
+    )
     mode_tag = (
         f"{'kinetic' if animate else 'static'}-{dpi}-"
-        f"{'svg' if write_svg else 'nosvg'}{'-wide' if wide_layout else ''}"
+        f"{'svg' if write_svg else 'nosvg'}{'-wide' if wide_layout else ''}{aspect_tag}"
     )
     milestones_key = (
-        f"milestones-{mode_tag}-v24",
+        f"milestones-{mode_tag}-v25",
         milestones_stem if write_svg else "",
         milestones_axis,
         base_sig,
@@ -284,7 +294,7 @@ def build_chart_pair_keys(
         ),
     )
     search_key = (
-        f"search-{mode_tag}-v24",
+        f"search-{mode_tag}-v25",
         search_stem if write_svg else "",
         search_axis,
         base_sig,
@@ -316,6 +326,7 @@ def render_chart_pair(
     animate: bool = True,
     dpi: int = 240,
     wide_layout: bool = False,
+    viewport_aspect: float | None = None,
     cache_directory: Path | None = None,
 ) -> tuple[str, str]:
     """Render or serve from LRU/disk cache one `(milestones, search)` PNG + optional SVG pair."""
@@ -336,6 +347,7 @@ def render_chart_pair(
         animate=animate,
         dpi=dpi,
         wide_layout=wide_layout,
+        viewport_aspect=viewport_aspect,
     )
 
     from matplotlib import rc_context
@@ -390,6 +402,7 @@ def render_chart_pair(
                         write_svg=write_svg,
                         dpi=dpi,
                         wide_layout=wide_layout,
+                        viewport_aspect=viewport_aspect,
                     )
                 if cached_search is None:
                     s_encoder = render_search_chart(
@@ -405,6 +418,7 @@ def render_chart_pair(
                         write_svg=write_svg,
                         dpi=dpi,
                         wide_layout=wide_layout,
+                        viewport_aspect=viewport_aspect,
                     )
 
     for png_path, cache_key, cached, encoder in (
@@ -442,6 +456,7 @@ def render_milestones_chart(
     write_svg: bool = True,
     dpi: int = 240,
     wide_layout: bool = False,
+    viewport_aspect: float | None = None,
 ) -> Callable[[], tuple[bytes, bytes]]:
     """Render a static high-DPI PNG + optional animated SVG milestone curve."""
     stops = select_milestone_chain(observations, baseline, baseline_index, scale, meta)
@@ -461,6 +476,7 @@ def render_milestones_chart(
         dpi=dpi,
         timeline=active_timeline,
         wide_layout=wide_layout,
+        viewport_aspect=viewport_aspect,
     )
     if not stops:
         draw_empty_notice(
@@ -644,6 +660,7 @@ def render_search_chart(
     write_svg: bool = True,
     dpi: int = 240,
     wide_layout: bool = False,
+    viewport_aspect: float | None = None,
 ) -> Callable[[], tuple[bytes, bytes]]:
     """Render a static high-DPI PNG + optional animated SVG search trajectory figure."""
     from matplotlib.ticker import MaxNLocator
@@ -675,6 +692,7 @@ def render_search_chart(
         dpi=dpi,
         timeline=active_timeline,
         wide_layout=wide_layout,
+        viewport_aspect=viewport_aspect,
     )
     if not has_numeric:
         draw_empty_notice(

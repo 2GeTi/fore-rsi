@@ -1772,6 +1772,12 @@ impl ClientShellState {
             if render::sidebar_fore_rsi::expire_optimistic_deadlines(now) {
                 repaint = true;
             }
+            if render::sidebar_fore_rsi::charts_overlay_changed_on_disk(
+                self.snapshot.as_deref(),
+                self.kitty_brand_logo_active(),
+            ) {
+                repaint = true;
+            }
             let is_zh = render::sidebar_fore_rsi::ui_language_is_chinese();
             if self.fore_rsi_language_is_zh != is_zh {
                 self.fore_rsi_language_is_zh = is_zh;
