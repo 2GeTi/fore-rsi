@@ -231,13 +231,9 @@ class LeadCheckerPoolWorkflow[
         cleaned = [d.strip() for d in directions if d and d.strip()]
         if not cleaned:
             return
-        bullet_block = "\n".join(f"- {d}" for d in cleaned)
-        header = (
-            f"Coordinator follow-up ({source_summary}):\n"
-            if source_summary
-            else "Coordinator follow-up:\n"
-        )
-        combined = f"{header}{bullet_block}"
+        bullet_block = cleaned[0] if len(cleaned) == 1 else "\n".join(f"- {d}" for d in cleaned)
+        lead_in = f"{source_summary.strip().rstrip('.')}:" if source_summary.strip() else ""
+        combined = f"{lead_in}\n{bullet_block}" if lead_in else bullet_block
         existing = (self.checkpoint.pending_feedback or "").strip()
         self.checkpoint.pending_feedback = (
             f"{existing}\n\n{combined}".strip() if existing else combined
@@ -773,13 +769,23 @@ class LeadCheckerPoolWorkflow[
         """Ensure one live quota-eligible `role_cls` member in `workgroup_name` (preferring cross-family)."""
         group = self.workgroups.ensure(workgroup_name)
         await group.reactivate_members(self)
+        prior_names = [m.agent_name for m in group.members_of_role(role_cls)]
         for existing_member in list(group.members_of_role(role_cls)):
             await existing_member.retire_if_over_quota()
-        if group.agents and not self.agent_scheduler.can_reuse_workgroup(group):
+        if (
+            group.agents
+            and not self.agent_scheduler.can_reuse_workgroup(group)
+            and self.agent_scheduler.has_healthy_role_quota(role_cls)
+        ):
             await group.close_members()
         existing = group.members_of_role(role_cls)
         if existing:
             return existing[0]
+        effective_saved_name = saved_name
+        if prior_names and (
+            effective_saved_name is None or effective_saved_name in prior_names
+        ):
+            effective_saved_name = group.allocate_successor_member_name(prior_names[-1])
         peer_family = (
             None
             if role_cls is peer_cls and workgroup_name == peer_workgroup_name
@@ -791,7 +797,7 @@ class LeadCheckerPoolWorkflow[
             workflow=self,
             workspace_id=workspace_id,
             is_entry_agent=False,
-            saved_agent_name=saved_name,
+            saved_agent_name=effective_saved_name,
             preferred_exclude_family=peer_family,
         )
 
@@ -827,15 +833,34 @@ class LeadCheckerPoolWorkflow[
         *,
         required_roles: tuple[type[BaseAgent], ...],
     ) -> bool:
-        """Mark the exhausted agent's model depleted and return `True` when a healthy fallback exists."""
+        """Mark the exhausted agent's model depleted; replace only when healthy backup quota exists."""
         exhausted_agent = error.agent
-        if exhausted_agent is not None:
-            await self.agent_scheduler.report_quota_exhausted(exhausted_agent, reason=str(error))
-            await exhausted_agent.workgroup.discard_member(exhausted_agent)
-        if self.agent_scheduler.has_healthy_quota(required_roles):
+
+        def assign_successor_role_name() -> None:
+            if exhausted_agent is None:
+                return
+            prior_name = exhausted_agent.agent_name
+            successor_name = exhausted_agent.workgroup.allocate_successor_member_name(prior_name)
+            if self.saved_lead_agent_name == prior_name:
+                setattr(self.checkpoint, self.lead_checkpoint_field, successor_name)
+                exhausted_agent.workgroup.saved_agent_names[exhausted_agent.role_name] = (
+                    successor_name
+                )
+            if self.checkpoint.checker_name == prior_name:
+                self.checkpoint.checker_name = successor_name
+                exhausted_agent.workgroup.saved_agent_names[exhausted_agent.role_name] = (
+                    successor_name
+                )
+
+        replaced = await self.resolve_quota_exhaustion(
+            exhausted_agent,
+            error,
+            required_roles=required_roles,
+            before_replace=assign_successor_role_name,
+        )
+        if replaced:
             logger.warning("Failing over after model quota exhaustion: {}", error)
-            return True
-        return False
+        return replaced
 
     async def run_resilient_checker_turn[VerdictT](
         self,

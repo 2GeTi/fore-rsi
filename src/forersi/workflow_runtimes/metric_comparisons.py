@@ -16,6 +16,7 @@ import math
 from collections import defaultdict
 from collections.abc import Sequence
 from dataclasses import dataclass
+from decimal import Decimal
 from typing import TYPE_CHECKING, Literal
 
 from forersi.workflow_runtimes.types import BASELINE_ID
@@ -106,27 +107,31 @@ class AnchorDelta:
         unit_suffix = f" {self.unit}" if self.unit else ""
         delta_txt = format_landmark_number(self.signed_delta, signed=True)
         pct_txt = (
-            f"{self.relative_vs_anchor_pct:+.2f}%"
-            if self.relative_vs_anchor_pct is not None
-            else "n/a"
+            "0%"
+            if (self.relative_vs_anchor_pct is not None and abs(self.relative_vs_anchor_pct) < 0.005)
+            else (
+                f"{self.relative_vs_anchor_pct:+.2f}%"
+                if self.relative_vs_anchor_pct is not None
+                else "n/a"
+            )
         )
         if is_zh:
             if self.verdict == "BEAT":
                 return f"领先 {delta_txt}{unit_suffix}（{pct_txt}）"
             if self.verdict == "MATCHED":
-                return f"持平（{pct_txt}）"
+                return "持平"
             if self.verdict == "BEHIND":
                 return f"落后 {delta_txt}{unit_suffix}（{pct_txt}）"
             return f"差距 {delta_txt}{unit_suffix}（{pct_txt}）"
 
         role_word = "floor" if self.role == "floor" else "target"
         if self.verdict == "BEAT":
-            return f"BEAT by {delta_txt}{unit_suffix} ({pct_txt} vs {role_word})"
+            return f"ahead of {role_word} by {delta_txt}{unit_suffix} ({pct_txt})"
         if self.verdict == "MATCHED":
-            return f"MATCHED ({pct_txt} vs {role_word})"
+            return f"on par with {role_word}"
         if self.verdict == "BEHIND":
-            return f"BEHIND by {delta_txt}{unit_suffix} ({pct_txt} vs floor)"
-        return f"GAP {delta_txt}{unit_suffix} ({pct_txt} vs target)"
+            return f"trails floor by {delta_txt}{unit_suffix} ({pct_txt})"
+        return f"gap to target {delta_txt}{unit_suffix} ({pct_txt})"
 
     def format_clause(
         self,
@@ -434,6 +439,20 @@ def evaluate_landmark_gaps(
     )
 
 
+def _anchor_rounding_tolerance(value: float) -> float:
+    """Return half-ULP decimal rounding tolerance (`0.5 * 10^-d`) when `value` carries fractional digits."""
+    if not math.isfinite(value):
+        return 1e-12
+    abs_val = abs(value)
+    base_tol = max(1e-12, abs_val * 1e-9)
+    normalized = Decimal(str(abs_val)).normalize()
+    exponent = normalized.as_tuple().exponent
+    decimals = -exponent if isinstance(exponent, int) and exponent < 0 else 0
+    if decimals <= 0:
+        return base_tol
+    return max(base_tol, 0.5 * (10.0**-decimals) + base_tol)
+
+
 def compute_single_anchor_delta(
     *,
     anchor: ReferenceLandmark,
@@ -447,7 +466,7 @@ def compute_single_anchor_delta(
     oriented_gain = signed_delta if direction == "higher" else -signed_delta
     denom = abs(anchor.value)
     relative_pct = (oriented_gain / denom * 100.0) if denom > 0.0 else None
-    tol = max(1e-12, denom * 1e-9)
+    tol = _anchor_rounding_tolerance(anchor.value)
     if abs(oriented_gain) <= tol:
         verdict: AnchorVerdict = "MATCHED"
     elif oriented_gain > 0.0:
@@ -619,16 +638,24 @@ def comparison_baseline(
             and row.measurement.value is not None
         ):
             return MeasuredBaseline(row.measurement.value, row)
+    for row in observations:
+        if row.measurement.status == "reference" and BASELINE_ID in row.ancestor_ids:
+            for control in row.measurement.parents:
+                if control.exploration_id == BASELINE_ID:
+                    return MeasuredBaseline(control.value, row)
     return None
 
 
 def relative_improvement_percent(
     result: ExperimentMetricResult,
     reference_value: float | None,
+    *,
+    allow_reference: bool = False,
 ) -> float | None:
-    """Compute signed percentage gain of a `"valid"` `result` over `reference_value` (positive = better)."""
+    """Compute signed percentage gain of `result` over `reference_value` (positive = better)."""
+    allowed_statuses = ("valid", "reference") if allow_reference else ("valid",)
     if (
-        result.status != "valid"
+        result.status not in allowed_statuses
         or result.value is None
         or reference_value is None
         or reference_value == 0
@@ -645,9 +672,15 @@ def relative_improvement_percent(
 def improvement_percent(
     result: ExperimentMetricResult,
     baseline: MeasuredBaseline | None,
+    *,
+    allow_reference: bool = False,
 ) -> float | None:
-    """Compute signed percentage gain of a `"valid"` `result` over `baseline` (positive = better)."""
-    return relative_improvement_percent(result, baseline.value if baseline is not None else None)
+    """Compute signed percentage gain of `result` over `baseline` (positive = better)."""
+    return relative_improvement_percent(
+        result,
+        baseline.value if baseline is not None else None,
+        allow_reference=allow_reference,
+    )
 
 
 def format_improvement_percent(gain: float) -> str:
@@ -675,9 +708,19 @@ def comparable_groups(
         for key, observations in groups.items()
         if key in target_keys
         or any(
-            obs.measurement.status == "valid" or obs.exploration_id == BASELINE_ID
+            obs.measurement.status == "valid"
+            or obs.exploration_id == BASELINE_ID
+            or any(ctrl.exploration_id == BASELINE_ID for ctrl in obs.measurement.parents)
             for obs in observations
         )
+        or len(
+            {
+                obs.exploration_id
+                for obs in observations
+                if obs.measurement.status == "reference" and obs.measurement.value is not None
+            }
+        )
+        >= 2
     }
 
 

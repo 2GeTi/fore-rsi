@@ -29,6 +29,7 @@ from forersi.workflow_runtimes.base_agent import BaseAgent
 from forersi.workflow_runtimes.experiment_report import (
     EXPERIMENT_REPORT_FILENAME,
     EXPERIMENT_REPORT_MARKDOWN_FILENAME,
+    ExperimentMetricResult,
     ExperimentReportSubmission,
     MetricTarget,
 )
@@ -1272,6 +1273,7 @@ class ExperimenterAgent(BaseAgent):
             register_agent_tool(self.release_interrupted_lease),
             register_agent_tool(self.return_queued_experiment),
             register_agent_tool(self.submit_experiment_report),
+            register_agent_tool(self.record_baseline_reference_measurements),
             register_agent_tool(self.send_team_message),
             *workflow.extra_role_tools(self),
         ]
@@ -1653,6 +1655,31 @@ class ExperimenterAgent(BaseAgent):
         return {
             "exploration_id": eid,
             "measurements_recorded": len(report.measurements),
+        }
+
+    async def record_baseline_reference_measurements(
+        self,
+        measurements: list[ExperimentMetricResult],
+        summary: str = "",
+        experiment_commands: list[str] | None = None,
+    ) -> dict[str, object]:
+        """Incrementally record or update `status='reference'` fast-screen baselines on `#0` without altering `#0.status` or `valid` metrics."""
+        try:
+            recorded_count, conditions = await asyncio.to_thread(
+                self.workflow.experiments.record_baseline_reference_measurements,
+                measurements,
+                summary=summary,
+                experiment_commands=experiment_commands or (),
+                experimenter_name=self.agent_name,
+                experimenter_model=self.agent_runtime.agent_config.model,
+            )
+        except DOMAIN_TOOL_ERRORS as error:
+            raise ToolError(str(error)) from error
+        self.workflow.explorers.wake_all()
+        return {
+            "exploration_id": BASELINE_ID,
+            "reference_measurements_recorded": recorded_count,
+            "conditions": conditions,
         }
 
 

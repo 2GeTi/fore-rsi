@@ -90,20 +90,20 @@ _STANDARD_LAYOUT = _ChartLayoutProfile(
 )
 
 _WIDE_LAYOUT = _ChartLayoutProfile(
-    fig_w_single=12.4,
-    fig_h_single=4.2,
-    left_single=0.056,
-    right_single=0.980,
-    fig_w_dual=14.6,
-    top_in=0.41,
-    score_in=2.18,
-    gap_base_in=0.24,
-    lane_pitch_in=0.186,
-    bot_in=0.49,
-    left_dual=0.062,
-    right_dual=0.908,
-    title_max_single=54.0,
-    title_max_dual=50.0,
+    fig_w_single=12.8,
+    fig_h_single=4.1,
+    left_single=0.046,
+    right_single=0.986,
+    fig_w_dual=15.0,
+    top_in=0.32,
+    score_in=2.24,
+    gap_base_in=0.22,
+    lane_pitch_in=0.184,
+    bot_in=0.47,
+    left_dual=0.048,
+    right_dual=0.916,
+    title_max_single=56.0,
+    title_max_dual=52.0,
     legend_max_cols=9,
 )
 
@@ -253,28 +253,52 @@ def fit_chart_gutters(
 
     cur_left = float(figure.subplotpars.left)
     cur_right = float(figure.subplotpars.right)
+    cur_bottom = float(figure.subplotpars.bottom)
+    fig_h = float(figure.bbox.height)
     new_left = cur_left
-    min_pad_px = fig_w * (0.013 if is_wide else 0.017)
+    min_pad_px = fig_w * (0.008 if is_wide else 0.017)
     max_left = 0.215 if lanes_axis is not None else 0.185
     if is_wide:
         left_extent_px = max(0.0, ax_x0 - leftmost_px)
         desired_left = (left_extent_px + min_pad_px) / fig_w
-        new_left = min(max_left, max(0.036, desired_left))
+        new_left = min(max_left, max(0.032, desired_left))
     elif leftmost_px < min_pad_px:
         new_left = min(max_left, cur_left + (min_pad_px - leftmost_px) / fig_w)
 
-    act_texts = (
-        [txt for txt in lanes_axis.texts if (txt.get_gid() or "").startswith("forersi-lane-act-")]
-        if lanes_axis is not None
-        else []
-    )
-    cost_texts = (
-        [txt for txt in lanes_axis.texts if (txt.get_gid() or "").startswith("forersi-lane-cost-")]
-        if lanes_axis is not None
-        else []
-    )
+    act_texts = [
+        *(
+            [
+                txt
+                for txt in lanes_axis.texts
+                if (txt.get_gid() or "").startswith("forersi-lane-act-")
+            ]
+            if lanes_axis is not None
+            else []
+        ),
+        *[
+            txt
+            for txt in score_axis.texts
+            if (txt.get_gid() or "").startswith("forersi-score-rail-lbl-")
+        ],
+    ]
+    cost_texts = [
+        *(
+            [
+                txt
+                for txt in lanes_axis.texts
+                if (txt.get_gid() or "").startswith("forersi-lane-cost-")
+            ]
+            if lanes_axis is not None
+            else []
+        ),
+        *[
+            txt
+            for txt in score_axis.texts
+            if (txt.get_gid() or "").startswith("forersi-score-rail-val-")
+        ],
+    ]
     pt_to_px = float(figure.dpi) / 72.0
-    col_gap_px = ((9.5 if is_wide else 11.0) * pt_to_px) if cost_texts else 0.0
+    col_gap_px = ((7.0 if is_wide else 11.0) * pt_to_px) if cost_texts else 0.0
     max_act_w = 0.0
     max_cost_w = 0.0
     new_right = cur_right
@@ -286,7 +310,7 @@ def fit_chart_gutters(
                 max_xtick_protrusion,
                 float(x_lbl.get_window_extent(renderer).x1) - right_axis_x1,
             )
-    right_pad_px = fig_w * (0.013 if is_wide else 0.016)
+    right_pad_px = fig_w * (0.008 if is_wide else 0.016)
     if lanes_axis is not None and act_texts:
         ax_x1 = float(lanes_axis.bbox.x1)
         max_act_w = max(
@@ -301,16 +325,34 @@ def fit_chart_gutters(
             max(max_act_w + col_gap_px + max_cost_w, max_xtick_protrusion) + right_pad_px
         )
         if is_wide:
-            new_right = min(0.976, max(new_left + 0.50, 1.0 - needed_right_px / fig_w))
+            new_right = min(0.982, max(new_left + 0.50, 1.0 - needed_right_px / fig_w))
         elif ax_x1 + needed_right_px > fig_w:
             new_right = max(new_left + 0.50, 1.0 - needed_right_px / fig_w)
     elif is_wide:
         new_right = min(
-            0.984, max(new_left + 0.55, 1.0 - (max_xtick_protrusion + right_pad_px) / fig_w)
+            0.988, max(new_left + 0.55, 1.0 - (max_xtick_protrusion + right_pad_px) / fig_w)
         )
 
-    if abs(new_left - cur_left) > 1e-4 or abs(new_right - cur_right) > 1e-4:
-        figure.subplots_adjust(left=new_left, right=new_right)
+    new_bottom = cur_bottom
+    if fig_h > 0.0:
+        lowest_py = float(x_tick_source.bbox.y0)
+        if x_tick_source.xaxis.label.get_text().strip():
+            lowest_py = min(
+                lowest_py, float(x_tick_source.xaxis.label.get_window_extent(renderer).y0)
+            )
+        for x_lbl in x_tick_source.get_xticklabels():
+            if x_lbl.get_visible() and x_lbl.get_text().strip():
+                lowest_py = min(lowest_py, float(x_lbl.get_window_extent(renderer).y0))
+        min_bot_pad_px = max(4.0, 5.5 * pt_to_px)
+        if lowest_py < min_bot_pad_px:
+            new_bottom = min(0.24, cur_bottom + (min_bot_pad_px - lowest_py) / fig_h)
+
+    if (
+        abs(new_left - cur_left) > 1e-4
+        or abs(new_right - cur_right) > 1e-4
+        or abs(new_bottom - cur_bottom) > 1e-4
+    ):
+        figure.subplots_adjust(left=new_left, right=new_right, bottom=new_bottom)
         canvas.draw()
         renderer = canvas.get_renderer()
         if lanes_axis is not None and act_texts:

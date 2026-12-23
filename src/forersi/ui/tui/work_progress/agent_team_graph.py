@@ -55,6 +55,8 @@ from .i18n import (
 )
 from .resource_status import read_resource_telemetry
 from .team_snapshot import (
+    PAUSED_PANE_STATES,
+    TERMINAL_PANE_STATES,
     AgentMemberSnapshot,
     AgentTeamSnapshot,
     QuotaNoticeSnapshot,
@@ -518,7 +520,9 @@ class AgentTeamGraph(VirtualizedCardCanvas[TeamPlacedCard]):
             max_cells=max(8, width - 5),
         )
         base_glyph = (
-            "✕" if eff_state == "failed" else ("!" if eff_state == "auth_required" else "○")
+            "✕"
+            if eff_state == "failed"
+            else ("!" if eff_state in ("auth_required", "quota_exhausted") else "○")
         )
 
         def build_interior(spinner: str | None) -> list[Text]:
@@ -566,7 +570,9 @@ class AgentTeamGraph(VirtualizedCardCanvas[TeamPlacedCard]):
         eff_state = effective_member_state(member.state, live=live, completed=completed)
         working = live and eff_state in ("running", "queued")
         is_waiting = live and eff_state == "waiting"
+        is_sleeping = live and eff_state == "sleeping"
         auth_needed = eff_state == "auth_required"
+        quota_out = eff_state == "quota_exhausted"
         is_entry = not in_aux_pool and member.workgroup == "global"
         refresh_due = (
             live
@@ -574,7 +580,7 @@ class AgentTeamGraph(VirtualizedCardCanvas[TeamPlacedCard]):
             and member.rotation_recommended
             and not working
             and not auth_needed
-            and eff_state not in ("paused", "retired", "failed")
+            and eff_state not in (PAUSED_PANE_STATES | TERMINAL_PANE_STATES)
         )
         active_color = (
             COLOR_LAVENDER
@@ -588,12 +594,16 @@ class AgentTeamGraph(VirtualizedCardCanvas[TeamPlacedCard]):
             if eff_state == "failed"
             else (
                 COLOR_AMBER
-                if (auth_needed or refresh_due)
-                else (active_color if (is_entry or working or is_waiting) else "default")
+                if (auth_needed or quota_out or refresh_due)
+                else (
+                    COLOR_LAVENDER
+                    if is_sleeping
+                    else (active_color if (is_entry or working or is_waiting) else "default")
+                )
             )
         )
-        muted_states = ("paused", "sleeping") if in_aux_pool else ("paused", "sleeping", "retired")
-        muted = eff_state in muted_states and not working
+        muted_states = ("paused",) if in_aux_pool else ("paused", "retired")
+        muted = (eff_state in muted_states or (eff_state == "sleeping" and not live)) and not working
 
         if in_aux_pool:
             item_badge = (
@@ -616,7 +626,7 @@ class AgentTeamGraph(VirtualizedCardCanvas[TeamPlacedCard]):
             )
         else:
             status_text = self.describe_member_activity(member, eff_state)
-            if review_count > 0 and not working and not auth_needed:
+            if review_count > 0 and not working and not auth_needed and not quota_out:
                 reviews_note = self.app.tr("{count} reviews").format(count=review_count)
                 status_text = f"{status_text} · {reviews_note}"
 
@@ -625,8 +635,12 @@ class AgentTeamGraph(VirtualizedCardCanvas[TeamPlacedCard]):
             if muted
             else (
                 f"bold {color}"
-                if (working or auth_needed or refresh_due) and color != "default"
-                else (color if ((not in_aux_pool or is_waiting) and color != "default") else "")
+                if (working or auth_needed or quota_out or refresh_due) and color != "default"
+                else (
+                    color
+                    if ((not in_aux_pool or is_waiting or is_sleeping) and color != "default")
+                    else ""
+                )
             )
         )
         return self.bake_team_member_card(
@@ -662,11 +676,12 @@ class AgentTeamGraph(VirtualizedCardCanvas[TeamPlacedCard]):
         awaiting_exp = live and member.slot_stage == "await_experiment" and item_id is not None
         awaiting_review = live and member.slot_stage == "blind_check" and item_id is not None
         is_waiting = live and (ex_state == "waiting" or awaiting_exp or awaiting_review)
+        is_sleeping = live and ex_state == "sleeping" and not is_waiting
         is_queued = awaiting_exp and item_id in queued_ids
 
         if ex_state == "failed":
             color, muted = COLOR_ROSE, False
-        elif ex_state == "auth_required":
+        elif ex_state in ("auth_required", "quota_exhausted"):
             color, muted = COLOR_AMBER, False
         elif working:
             color, muted = COLOR_BLUE, False
@@ -674,6 +689,8 @@ class AgentTeamGraph(VirtualizedCardCanvas[TeamPlacedCard]):
             color, muted = COLOR_AMBER, False
         elif is_waiting:
             color, muted = COLOR_SKY, False
+        elif is_sleeping:
+            color, muted = COLOR_LAVENDER, False
         elif ex_state == "ready" and live:
             color, muted = "default", False
         else:
@@ -700,14 +717,18 @@ class AgentTeamGraph(VirtualizedCardCanvas[TeamPlacedCard]):
         )
         ex_status_style = (
             f"bold {COLOR_AMBER}"
-            if ex_state == "auth_required"
+            if ex_state in ("auth_required", "quota_exhausted")
             else (
                 f"bold {COLOR_BLUE}"
                 if working
                 else (
                     COLOR_AMBER
                     if is_queued
-                    else (COLOR_SKY if is_waiting else ("dim" if muted else ""))
+                    else (
+                        COLOR_SKY
+                        if is_waiting
+                        else (COLOR_LAVENDER if is_sleeping else ("dim" if muted else ""))
+                    )
                 )
             )
         )
@@ -752,12 +773,15 @@ class AgentTeamGraph(VirtualizedCardCanvas[TeamPlacedCard]):
             and not working
             and (eff_state == "waiting" or (member.monitoring_gpu and bool(active_ids)))
         )
+        is_sleeping = live and not working and not is_waiting and eff_state == "sleeping"
         if eff_state == "failed":
             color, muted = COLOR_ROSE, False
-        elif eff_state == "auth_required":
+        elif eff_state in ("auth_required", "quota_exhausted"):
             color, muted = COLOR_AMBER, False
         elif working or member.leased_units or is_waiting:
             color, muted = COLOR_SKY, False
+        elif is_sleeping:
+            color, muted = COLOR_LAVENDER, False
         elif eff_state == "ready" and live:
             color, muted = COLOR_GREEN, False
         else:
@@ -786,12 +810,18 @@ class AgentTeamGraph(VirtualizedCardCanvas[TeamPlacedCard]):
             if muted
             else (
                 f"bold {COLOR_AMBER}"
-                if eff_state == "auth_required"
+                if eff_state in ("auth_required", "quota_exhausted")
                 else (
                     f"bold {COLOR_SKY}"
                     if working
                     else (
-                        COLOR_SKY if is_waiting else (COLOR_GREEN if color == COLOR_GREEN else "")
+                        COLOR_SKY
+                        if is_waiting
+                        else (
+                            COLOR_LAVENDER
+                            if is_sleeping
+                            else (COLOR_GREEN if color == COLOR_GREEN else "")
+                        )
                     )
                 )
             )
@@ -952,7 +982,7 @@ class AgentTeamGraph(VirtualizedCardCanvas[TeamPlacedCard]):
                 )
             return self.app.tr("Sign in required")
 
-        if eff_state != "paused":
+        if eff_state not in PAUSED_PANE_STATES:
             if member.slot_stage == "await_experiment" and item_tag:
                 if member.item_id in queued_ids:
                     return self.app.tr("Queued {item} for experiment").format(item=item_tag)
@@ -972,10 +1002,11 @@ class AgentTeamGraph(VirtualizedCardCanvas[TeamPlacedCard]):
             "ready": "Ready",
             "queued": "Queued",
             "auth_required": "Sign in required",
+            "quota_exhausted": "Quota exhausted",
             "waiting": "Waiting",
             "sleeping": "Idle",
             "paused": "Paused",
-            "retired": "Finished",
+            "retired": "Retired",
             "failed": "Failed",
         }
         return self.app.tr(state_labels.get(eff_state, eff_state.capitalize()))

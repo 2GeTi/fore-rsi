@@ -3,7 +3,7 @@ SPDX-License-Identifier: Apache-2.0
 SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 #}
 
-Let's wrap up Stage 3 (`SETTLE_TURN`, mode `{{ mode | default("evolve") }}`, scope `{{ scope | default("major_structural") }}`).
+Let's review what landed and wrap up this maintenance cycle (mode `{{ mode | default("evolve") }}`, scope `{{ scope | default("major_structural") }}`).
 - Active candidate: `{{ ("#" ~ active_candidate_id) if (active_candidate_id is defined and active_candidate_id) else "none" }}` at worktree `{{ (active_worktree_path | default(none)) or "(none)" }}`
 - Slice progress: completed {{ (completed_slice_ids | default([])) | human_list(empty="none", code=true) }}; remaining {{ (remaining_slice_ids | default([])) | human_list(empty="none", code=true) }}
 - Local verification passed: {{ "yes" if (local_verification_passed | default(false)) else "no" }}; unresolved defects logged: {{ (unresolved_defects | default([])) | length }}; optional review note path: `{{ review_path }}`

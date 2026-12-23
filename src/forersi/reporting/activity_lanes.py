@@ -42,6 +42,7 @@ from forersi.agent_runtimes.usage import (
 from forersi.agent_runtimes.usage_store import (
     AGENT_NUMBER_SUFFIX_RE,
     infer_role_name,
+    parse_member_seat_and_generation,
     stat_sig,
     workgroup_rank,
 )
@@ -190,9 +191,14 @@ def extract_session_activity_timeline(
         else None
     )
     managed_inners = discover_managed_inner_session_dirs(primary_dir)
+    quantized_clock = (
+        int(active_seconds // 15.0) * 15
+        if (active_seconds is not None and active_seconds > 0.0)
+        else (0 if active_seconds is not None else None)
+    )
     sig = (
         is_zh,
-        round(active_seconds, 0) if active_seconds is not None else None,
+        quantized_clock,
         _single_dir_stat_signature(primary_dir),
         _single_dir_stat_signature(resolved_outer) if resolved_outer is not None else None,
         tuple((d, _single_dir_stat_signature(d)) for d in managed_inners),
@@ -507,7 +513,9 @@ def _extract_session_lanes(
                             ActivitySpan(s_start, s_end, "measuring", eid, outcome, True)
                         )
             dur = float(item.experiment_duration_seconds or 0)
-            if t_meas is not None and (dur > 0.0 or (has_structured_activity and t_start is not None)):
+            if t_meas is not None and (
+                dur > 0.0 or (has_structured_activity and t_start is not None)
+            ):
                 l_start = (
                     project_time(max(0.0, float(item.measured_at_seconds or 0.0) - dur))
                     if dur > 0.0
@@ -884,7 +892,7 @@ def _split_member_ref(
     return (default_role.lower(), cleaned)
 
 
-def _lane_display_sort_key(lane: ActivityLane) -> tuple[int, str, int, str]:
+def _lane_display_sort_key(lane: ActivityLane) -> tuple[int, str, int, int, str]:
     """Sort lanes deterministically by `RoleActivityKind` stage and numeric member suffix."""
     order: dict[RoleActivityKind, int] = {
         "coordinating": 0,
@@ -895,10 +903,8 @@ def _lane_display_sort_key(lane: ActivityLane) -> tuple[int, str, int, str]:
         "oversight": 5,
     }
     kind_rank = order.get(lane.kind, 6 + workgroup_rank(lane.lane_id.split("/", 1)[0]))
-    num_match = AGENT_NUMBER_SUFFIX_RE.search(lane.label)
-    member_num = int(num_match.group(1)) if num_match is not None else 0
-    role_stem = AGENT_NUMBER_SUFFIX_RE.sub("", lane.label)
-    return (kind_rank, role_stem, member_num, lane.label)
+    role_stem, seat_num, gen_num = parse_member_seat_and_generation(lane.label)
+    return (kind_rank, role_stem, seat_num, gen_num, lane.label)
 
 
 def _bound_lane_pool_count(

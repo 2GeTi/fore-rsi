@@ -9,18 +9,21 @@ import asyncio
 import json
 import time
 from collections import deque
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from forersi.reporting import BASELINE_ID
 from forersi.reporting.frontier_lineage import rank_mature_frontier_nodes
+from forersi.utils.paths import write_private_text
 from forersi.utils.prompt_renderer import merge_prompts
 from forersi.workflow_runtimes.base_agent import AgentState
 from forersi.workflow_runtimes.experiment_report import (
     EXPERIMENT_REPORT_FILENAME,
     EXPERIMENT_REPORT_MARKDOWN_FILENAME,
+    ExperimentMetricResult,
+    ExperimentReport,
     ExperimentReportSubmission,
 )
 from forersi.workflow_runtimes.metric_comparisons import compute_ancestors_map
@@ -1308,6 +1311,125 @@ class ExperimentLeaseTable:
             verified_workspace_fingerprint=verified_fp,
         )
 
+    def record_baseline_reference_measurements(
+        self,
+        measurements: Sequence[ExperimentMetricResult],
+        *,
+        summary: str = "",
+        experiment_commands: Sequence[str] = (),
+        experimenter_name: str,
+        experimenter_model: str | None = None,
+    ) -> tuple[int, list[str]]:
+        """Append or update `status='reference'` fast-screen baselines on `#0` without altering `#0.status` or `valid` metrics."""
+        if not self.workflow.has_baseline_item():
+            raise ValueError(
+                "Baseline `#0` is not registered yet; wait until `#0` exists before recording reference baselines."
+            )
+        if not measurements:
+            raise ValueError(
+                "Pass at least one `status='reference'` measurement for baseline `#0`."
+            )
+        incoming = list(measurements)
+        for row in incoming:
+            if row.status != "reference" or row.value is None:
+                raise ValueError(
+                    f"Every measurement in `record_baseline_reference_measurements` must have "
+                    f"`status='reference'` and a finite numeric `value` (got condition={row.condition!r}, "
+                    f"metric={row.metric!r}, status={row.status!r}, value={row.value!r})."
+                )
+
+        item = self.workflow.exploration_pool.get(BASELINE_ID)
+        item_dir = self.workflow.exploration_pool.item_directory(BASELINE_ID, item.name)
+        local_roots = [item_dir, self.workflow.session_directory]
+        if item.code_workspace_path and Path(item.code_workspace_path).is_dir():
+            local_roots.append(Path(item.code_workspace_path).resolve())
+
+        clean_commands = [cmd.strip() for cmd in experiment_commands if str(cmd).strip()]
+        validation_report = ExperimentReport(
+            text=summary.strip() or "Baseline #0 reference calibration",
+            summary=summary.strip() or None,
+            resources_released=True,
+            measurements=incoming,
+            experiment_commands=clean_commands,
+        )
+        validation_report.validate_measurements(
+            ancestor_ids=frozenset(),
+            local_roots=tuple(local_roots),
+            relative_base=item_dir,
+        )
+
+        valid_conditions = {m.condition for m in item.measurements if m.status == "valid"}
+        merged = list(item.measurements)
+        index_by_pair = {(m.condition, m.metric): idx for idx, m in enumerate(merged)}
+        touched_conditions: list[str] = []
+        for row in incoming:
+            pair = (row.condition, row.metric)
+            if pair in index_by_pair and merged[index_by_pair[pair]].status == "valid":
+                raise ValueError(
+                    f"Baseline `#0` already has a canonical `status='valid'` measurement for "
+                    f"`{row.condition} / {row.metric}`; `record_baseline_reference_measurements` "
+                    "never overwrites `valid` baselines."
+                )
+            if row.condition in valid_conditions and item.status not in ("mature", "retired"):
+                raise ValueError(
+                    f"Condition {row.condition!r} carries pending `status='valid'` measurements on "
+                    "unsettled `#0`; promote `#0` first or use a distinct `<condition>_screen` name."
+                )
+            if pair in index_by_pair:
+                merged[index_by_pair[pair]] = row
+            else:
+                index_by_pair[pair] = len(merged)
+                merged.append(row)
+            if row.condition not in touched_conditions:
+                touched_conditions.append(row.condition)
+
+        merged_commands = list(item.experiment_commands)
+        for cmd in clean_commands:
+            if cmd not in merged_commands:
+                merged_commands.append(cmd)
+
+        updates: dict[str, object] = {
+            "measurements": merged,
+            "experiment_commands": merged_commands,
+        }
+        if item.measured_at_seconds is not None:
+            updates["measured_at_seconds"] = item.measured_at_seconds
+        if not item.experimenter_name:
+            updates["experimenter_name"] = experimenter_name
+            updates["experimenter_model"] = experimenter_model
+        if not item.experiment_summary and summary.strip():
+            updates["experiment_summary"] = " ".join(summary.split())
+
+        note_lines = [
+            f"### Reference Baseline Calibration ({', '.join(f'`{c}`' for c in touched_conditions)})"
+        ]
+        if summary.strip():
+            note_lines.append(summary.strip())
+        for row in incoming:
+            note_lines.append(
+                f"- `{row.condition} / {row.metric}`: {row.value} {row.unit} "
+                f"({row.direction} is better; `reference`) — `{row.evidence}`"
+            )
+        self.workflow.exploration_pool.update(
+            BASELINE_ID,
+            updates,
+            record_entry="\n".join(note_lines),
+        )
+
+        report_json = item_dir / EXPERIMENT_REPORT_FILENAME
+        if report_json.is_file():
+            with suppress(OSError, ValueError):
+                payload = json.loads(report_json.read_text(encoding="utf-8"))
+                if isinstance(payload, dict):
+                    payload["measurements"] = [m.model_dump(mode="json") for m in merged]
+                    if merged_commands:
+                        payload["experiment_commands"] = merged_commands
+                    write_private_text(report_json, json.dumps(payload, indent=2) + "\n")
+
+        self.workflow.request_report_refresh()
+        self.workflow.save_checkpoint()
+        return len(incoming), touched_conditions
+
     async def wait_for_due_leases(
         self,
         owned_ids: list[str],
@@ -1380,6 +1502,8 @@ class ExperimentLeaseTable:
         self,
         worker_index: int,
         agent: ExperimenterAgent,
+        *,
+        preserve_seat: bool = True,
     ) -> tuple[bool, str | None, str | None]:
         """Retire idle over-quota `agent` while keeping its running `active_leases` untouched."""
         has_owned = any(lease.owner == agent.agent_name for lease in self.active_leases.values())
@@ -1394,7 +1518,11 @@ class ExperimentLeaseTable:
             worker_index < len(self.saved_agent_names)
             and self.saved_agent_names[worker_index] == prior_short
         ):
-            self.saved_agent_names[worker_index] = ""
+            self.saved_agent_names[worker_index] = (
+                agent.workgroup.allocate_successor_member_name(prior_short)
+                if preserve_seat
+                else ""
+            )
         for lease in self.active_leases.values():
             if lease.owner == prior_short:
                 lease.owner = ""
@@ -1525,6 +1653,7 @@ class ExperimentLeaseTable:
                     retired, _, _ = await self._retire_worker_agent_if_over_quota(
                         w_idx,
                         current_agent,
+                        preserve_seat=(w_idx < desired_workers),
                     )
                     if retired:
                         while self.saved_agent_names and not self.saved_agent_names[-1]:
@@ -1538,8 +1667,11 @@ class ExperimentLeaseTable:
         agent: ExperimenterAgent | None,
         error: AgentQuotaExhaustedError,
     ) -> None:
-        """Fail over an exhausted `ExperimenterAgent` while keeping live background experiment leases running."""
-        if agent is not None:
+        """Fail over onto backup quota when available, or pause `agent` in place with its leases intact."""
+
+        def handoff_leases_before_replace() -> None:
+            if agent is None:
+                return
             prior_full = agent.get_full_name()
             prior_short = agent.agent_name
             has_owned = any(lease.owner == prior_short for lease in self.active_leases.values())
@@ -1553,7 +1685,9 @@ class ExperimentLeaseTable:
                         w_idx < len(self.saved_agent_names)
                         and self.saved_agent_names[w_idx] == prior_short
                     ):
-                        self.saved_agent_names[w_idx] = ""
+                        self.saved_agent_names[w_idx] = (
+                            agent.workgroup.allocate_successor_member_name(prior_short)
+                        )
             for lease in self.active_leases.values():
                 if lease.owner == prior_short:
                     lease.owner = ""
@@ -1570,11 +1704,14 @@ class ExperimentLeaseTable:
                 self._pending_handoff_by_worker[
                     0 if matched_worker_idx is None else matched_worker_idx
                 ] = prior_full
-            await self.workflow.agent_scheduler.report_quota_exhausted(agent, reason=str(error))
-            await agent.workgroup.discard_member(agent)
-            self.workflow.save_checkpoint()
-            self.workflow.publish_agent_states()
-            self.notify_queue()
-        if not self.workflow.agent_scheduler.has_healthy_quota((ExperimenterAgent,)):
+
+        if not await self.workflow.resolve_quota_exhaustion(
+            agent,
+            error,
+            required_roles=(ExperimenterAgent,),
+            before_replace=handoff_leases_before_replace,
+        ):
             raise error
+        if agent is not None:
+            self.notify_queue()
         return None

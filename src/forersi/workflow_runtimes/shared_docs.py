@@ -24,6 +24,7 @@ __all__ = [
     "SharedDocEntry",
     "SharedDocs",
     "SharedVisibilityScope",
+    "normalize_team_message_newlines",
 ]
 
 type SharedVisibilityScope = Literal["global", "workgroup", "member"]
@@ -748,6 +749,17 @@ def clean_shared_preview_line(line: str) -> str:
     cleaned = INLINE_MARKDOWN_LINK_RE.sub(r"\1", cleaned)
     cleaned = INLINE_MARKDOWN_EMPH_RE.sub(r"\2", cleaned)
     return " ".join(cleaned.replace("`", "").split())
+
+
+def normalize_team_message_newlines(text: str) -> str:
+    """Restore literal `\\n` line breaks only when a single-line tool payload double-escaped them."""
+    if "\n" in text or "\r" in text or "\\n" not in text:
+        return text
+    return re.sub(
+        r"`[^`]*`|\\r\\n|\\n",
+        lambda match: match.group(0) if match.group(0).startswith("`") else "\n",
+        text,
+    )
 
 
 def format_byte_size(num_bytes: int) -> str:

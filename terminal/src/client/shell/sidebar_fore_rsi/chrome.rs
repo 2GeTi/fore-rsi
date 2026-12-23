@@ -482,7 +482,16 @@ fn resolve_global_alert(
         },
     };
     let text = if !explicit_text.is_empty() {
-        Cow::Borrowed(explicit_text)
+        if explicit_text.contains(['\n', '\r', '\t']) {
+            Cow::Owned(
+                explicit_text
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" "),
+            )
+        } else {
+            Cow::Borrowed(explicit_text)
+        }
     } else {
         let fallback = match (kind, is_zh) {
             (GlobalAlertKind::QuotaReady, true) => "额度预计已重置",
@@ -576,26 +585,9 @@ fn bracket_button_if_fits(raw: &str, max_width: u16) -> Cow<'_, str> {
     }
 }
 
-/// Resolve a guaranteed light or dark pill surface color even when `config.palette` is ANSI `Palette::terminal()`.
-fn sidebar_pill_bg(light_theme: bool, config: &ClientShellConfig) -> ratatui::style::Color {
-    use crate::terminal_theme::{HostAppearance, RgbColor};
-    use ratatui::style::Color;
-
-    if light_theme {
-        if let Color::Rgb(r, g, b) = config.palette.active_row_bg {
-            if (RgbColor { r, g, b }).inferred_appearance() == HostAppearance::Light {
-                return Color::Rgb(r, g, b);
-            }
-        }
-        Color::Rgb(230, 233, 239)
-    } else {
-        if let Color::Rgb(r, g, b) = config.palette.surface0 {
-            if (RgbColor { r, g, b }).inferred_appearance() == HostAppearance::Dark {
-                return Color::Rgb(r, g, b);
-            }
-        }
-        Color::Rgb(36, 42, 54)
-    }
+/// Return `Color::Reset` so bracketed sidebar buttons inherit the clean sidebar background without muddy gray boxes.
+fn sidebar_pill_bg(_light_theme: bool, _config: &ClientShellConfig) -> ratatui::style::Color {
+    ratatui::style::Color::Reset
 }
 
 fn sidebar_pill_text_fg(light_theme: bool, config: &ClientShellConfig) -> ratatui::style::Color {

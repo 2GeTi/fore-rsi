@@ -61,12 +61,12 @@ __all__ = [
     "working_register_path",
 ]
 
-OPERATOR_INTENT_CONTEXT_HEADING = "## Task Requirements (`shared/operator_intent.md`)"
+OPERATOR_INTENT_CONTEXT_HEADING = WorkflowConfig.OPERATOR_INTENT_CONTEXT_HEADING
 PERIODIC_PRINCIPLE_REPLENISH_STRIDE = 6
 STAGNATION_PRINCIPLE_REPLENISH_STEP = 4
 WORKING_REGISTER_FILENAME = "working_register.md"
 WORKING_REGISTER_NOTE_FILENAME = "working_register_notes.md"
-WORKING_REGISTER_HEADING = "# Live Working Register"
+WORKING_REGISTER_HEADING = WorkflowConfig.WORKING_REGISTER_HEADING
 PROBE_CMD_RE = re.compile(
     r"`([^`\n]{6,220})`|(?:^|\n)\s*(?:\$\s*)?((?:pytest|uv run|python|bash|mpirun|cargo|bench|eval|\./)[^\n]{2,200})",
     re.IGNORECASE,
@@ -378,12 +378,10 @@ def collect_pool_register_state(
                     or lead_item.submitted_workspace_fingerprint
                 )
 
-    shared_dir = session_dir / SHARED_DIR_NAME
     footprint_lines: list[str] = []
     if target_ws is not None and target_ws.is_dir():
         fp = collect_workspace_code_footprint(
             target_ws,
-            shared_directory=shared_dir,
             baseline_total_lines=baseline_lines,
             workspace_fingerprint=target_static_fp,
         )
@@ -402,14 +400,6 @@ def collect_pool_register_state(
         footprint_lines.append(
             f"- Workspace `{target_label}` (`{target_ws}`): {fp['source_files']} source files, "
             f"{fp['total_lines']} total lines{delta_clause} | Largest files: {top_desc}"
-        )
-        footprint_lines.append(
-            f"- Active `shared/` footprint: {fp['shared_files']} files ({fp['shared_total_lines']} lines)"
-        )
-    elif shared_dir.is_dir():
-        fp = collect_workspace_code_footprint(None, shared_directory=shared_dir)
-        footprint_lines.append(
-            f"- Active `shared/` footprint: {fp['shared_files']} files ({fp['shared_total_lines']} lines)"
         )
 
     archive_root = session_dir / WorkflowConfig.RUNTIME_DIR_NAME / "reference_shared_archive"
@@ -536,10 +526,6 @@ def build_and_persist_working_register(
         lines.append(agent_notes)
 
     lines.append("\n## Verified Fast Probes, Code Footprint & Primary Research Anchors")
-    if (shared_dir / "experiment_runbook.md").is_file():
-        lines.append(f"- Experiment runbook: `{shared_dir / 'experiment_runbook.md'}`")
-    if (shared_dir / "target_profile.md").is_file():
-        lines.append(f"- Target bottleneck profile: `{shared_dir / 'target_profile.md'}`")
     for cmd_entry in probe_cmds:
         lines.append(f"- Fast probe / command anchor: {cmd_entry}")
     lines.extend(footprint_lines)

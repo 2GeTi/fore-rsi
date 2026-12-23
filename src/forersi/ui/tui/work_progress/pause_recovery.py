@@ -209,15 +209,16 @@ def build_pause_bar_spec(
     accent_color = COLOR_ROSE if is_fault else (COLOR_GREEN if is_ready else COLOR_AMBER)
     glyph = "●" if is_ready else ("■" if diagnostic.kind in ("budget", "deadline") else "!")
 
-    headline = diagnostic.short_masthead or diagnostic.title
+    headline = " ".join((diagnostic.short_masthead or diagnostic.title).split())
     if target.is_delegated:
         separator = "：" if is_chinese else ": "
         target_label = WorkflowRunner.display_session_name(target.session_directory)
         headline = f"{target_label}{separator}{headline}"
 
     detail = ""
-    if is_fault and diagnostic.detail and diagnostic.detail not in headline:
-        detail = f"  {diagnostic.detail}"
+    clean_detail = " ".join(diagnostic.detail.split()) if diagnostic.detail else ""
+    if is_fault and clean_detail and clean_detail not in headline:
+        detail = f"  {clean_detail}"
     elif (
         diagnostic.kind == "quota" and diagnostic.reset_eta and diagnostic.reset_eta not in headline
     ):
@@ -447,7 +448,7 @@ def format_global_alert_metadata(
         if (diagnostic.kind == "quota" and diagnostic.quota_reset_due)
         else diagnostic.kind
     )
-    headline = diagnostic.short_masthead or diagnostic.title
+    headline = " ".join((diagnostic.short_masthead or diagnostic.title).split())
     if target.is_delegated:
         separator = "：" if language == "zh" else ": "
         target_label = WorkflowRunner.display_session_name(target.session_directory)

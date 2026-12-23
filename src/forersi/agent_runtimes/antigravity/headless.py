@@ -88,9 +88,10 @@ async def run_agy_headless_turn_loop(runtime: AntigravityAgentRuntime) -> None:
                 cancel_check=lambda: runtime.closed or runtime.completed_step_cancelled,
                 on_auth_state_change=lambda ok: runtime.notify_auth_required(not ok),
             )
+            runtime.active_process_started_wall = time.time()
             process, job = await spawn_headless_tree(
                 command,
-                cwd=runtime.agent_working_directory,
+                cwd=runtime.effective_working_directory(),
                 env=env,
                 stdin_mode=asyncio.subprocess.PIPE,
                 stdout_mode=asyncio.subprocess.PIPE,
@@ -224,7 +225,11 @@ def build_agy_headless_command(
     safe_prompt = sanitize_composer_prompt(prompt)
     add_dir_args: list[str] = []
     for directory in dict.fromkeys(
-        (*runtime.accessible_directories(), runtime.member_workspace.resolve())
+        (
+            *runtime.accessible_directories(),
+            runtime.agent_working_directory,
+            runtime.member_workspace.resolve(),
+        )
     ):
         add_dir_args.extend(["--add-dir", str(directory)])
     command = [
@@ -245,11 +250,11 @@ def build_agy_headless_command(
         auto_compact_tokens=runtime.agent_config.auto_compact_tokens,
     )
     env.pop("GEMINI_API_KEYS", None)
-    for key, value in runtime.launch_environment().items():
-        if value is None:
-            env.pop(key, None)
+    for env_key, env_value in runtime.launch_environment().items():
+        if env_value is None:
+            env.pop(env_key, None)
         else:
-            env[key] = value
+            env[env_key] = env_value
     if os.name == "nt" and (runner_dir := env.get(RUNNER_DIR_ENV, "").strip()):
         current_path = env.get("PATH", "")
         existing = {os.path.normcase(entry) for entry in current_path.split(os.pathsep) if entry}

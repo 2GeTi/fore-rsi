@@ -188,7 +188,9 @@ class SessionPollCache:
         self.pool = ExplorationPool(self.session_directory, read_only=True)
         self.pool_changes = self.pool.changes()
         self.pool_changes_closed = False
-        self.watchdog_reports = WatchdogReports(self.session_directory)
+        self.watchdog_reports = WatchdogReports(
+            resolve_watchdog_reports_directory(self.session_directory)
+        )
         self.knowledge_base = KnowledgeBase(self.session_directory)
         self.shared_docs = SharedDocs(self.session_directory)
         self.items: list[ExplorationItem] = []
@@ -247,6 +249,13 @@ class SessionPollCache:
                 if (baseline := comparison_baseline(observations, baseline_index)) is not None
             }
 
+        raw_ckpt = read_json_file_dict(self.checkpoint_path)
+        resolved_watchdog_dir = resolve_watchdog_reports_directory(
+            self.session_directory,
+            raw_ckpt,
+        )
+        if resolved_watchdog_dir / "watchdog" != self.watchdog_reports.directory:
+            self.watchdog_reports = WatchdogReports(resolved_watchdog_dir)
         report_paths = tuple(self.watchdog_reports.list())
         task_goal, task_budgets = self.read_task_metadata()
         task_stop = read_task_stop(self.session_directory)
@@ -254,7 +263,6 @@ class SessionPollCache:
         knowledge_entries = tuple(self.knowledge_base.list_session(KNOWLEDGE_KIND))
         meta_knowledge_entries = tuple(self.knowledge_base.list_session(META_KNOWLEDGE_KIND))
         shared_entries = tuple(self.shared_docs.list_entries())
-        raw_ckpt = read_json_file_dict(self.checkpoint_path)
         team_snapshot = self.read_team_snapshot(report_paths, raw_ckpt=raw_ckpt)
 
         discovered_subs = discover_session_subworkflows(self.session_directory)
@@ -545,6 +553,27 @@ def parse_workflow_record(
     standby_live = bool(workflow.get("standby_live"))
     stop_reason = str(workflow["stop_reason"]) if workflow.get("stop_reason") else None
     return (workflow_name, supports_charts, state, standby_live, stop_reason)
+
+
+def resolve_watchdog_reports_directory(
+    session_dir: Path,
+    raw_ckpt: Mapping[str, object] | None = None,
+) -> Path:
+    """Resolve the session directory owning `watchdog/published.json` for root and `sidecar-watchdog` views."""
+    resolved = session_dir.resolve()
+    if (resolved / "watchdog" / "published.json").is_file():
+        return resolved
+    if raw_ckpt is not None:
+        raw_target = raw_ckpt.get("target_session")
+        if isinstance(raw_target, str) and raw_target.strip():
+            target_path = Path(raw_target.strip()).expanduser()
+            if (target_path / "watchdog" / "published.json").is_file():
+                return target_path.resolve()
+    if resolved.parent.name == "subworkflows" and resolved.name.startswith("sidecar-watchdog"):
+        parent_session = resolved.parent.parent
+        if (parent_session / "watchdog" / "published.json").is_file():
+            return parent_session
+    return resolved
 
 
 def extract_goal_from_report_markdown(markdown_text: str) -> str:

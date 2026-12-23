@@ -47,6 +47,7 @@ from .i18n import (
     COLOR_AMBER,
     COLOR_BLUE,
     COLOR_GREEN,
+    COLOR_LAVENDER,
     COLOR_LIME,
     COLOR_ROSE,
     COLOR_SKY,
@@ -825,7 +826,21 @@ def format_overview_metric_cell(
         return Text(app.tr("Failed"), style=COLOR_ROSE, no_wrap=True)
     if measurement.status == "reference":
         val = format_overview_number(measurement.value) if measurement.value is not None else "—"
-        return Text(val, style=COLOR_AMBER, no_wrap=True)
+        ref_gain = improvement_percent(measurement, baseline, allow_reference=True)
+        if ref_gain is None:
+            return Text(val, style=COLOR_AMBER, no_wrap=True)
+        ref_lbl = format_improvement_percent(ref_gain)
+        ref_gain_style = (
+            f"bold {COLOR_AMBER}"
+            if ref_gain > 0.05
+            else (COLOR_LAVENDER if ref_gain < -0.05 else COLOR_AMBER)
+        )
+        ref_val_style = COLOR_LAVENDER if ref_gain < -0.05 else COLOR_AMBER
+        return Text.assemble(
+            (val, ref_val_style),
+            (f" ({ref_lbl})", ref_gain_style),
+            no_wrap=True,
+        )
 
     val_str = format_overview_number(measurement.value) if measurement.value is not None else "—"
     gain = improvement_percent(measurement, baseline)

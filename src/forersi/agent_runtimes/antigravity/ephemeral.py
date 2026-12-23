@@ -25,6 +25,7 @@ from forersi.agent_runtimes.ephemeral import (
 from forersi.agent_runtimes.pricing import float_field, int_field
 from forersi.sessions.manager import immediate_sqlite_transaction
 from forersi.utils.paths import write_private_text
+from forersi.workflow_runtimes.session_location import is_isolated_session_cwd
 
 from .auth_gate import (
     AGY_AUTH_WAIT_TIMEOUT_SECONDS,
@@ -203,8 +204,14 @@ async def run_agy_ephemeral_subagent(
             current_path = env.get("PATH", "")
             env["PATH"] = f"{runner_dir}{os.pathsep}{current_path}" if current_path else runner_dir
 
+        use_ephemeral_ws_cwd = read_only or (has_mounted_skills and is_isolated_session_cwd(cwd))
+        add_dir_candidates = (
+            (ephemeral_ws.resolve(), cwd.resolve(), *resolved_extra_dirs)
+            if (use_ephemeral_ws_cwd and not read_only and cwd.exists())
+            else (ephemeral_ws.resolve(), *resolved_extra_dirs)
+        )
         add_dir_args: list[str] = []
-        for directory in dict.fromkeys((ephemeral_ws.resolve(), *resolved_extra_dirs)):
+        for directory in dict.fromkeys(add_dir_candidates):
             add_dir_args.extend(["--add-dir", str(directory)])
         cmd = [
             str(executable),
@@ -220,7 +227,7 @@ async def run_agy_ephemeral_subagent(
             str(settings_path),
             *model_args,
         ]
-        effective_cwd = ephemeral_ws.resolve() if read_only else cwd
+        effective_cwd = ephemeral_ws.resolve() if use_ephemeral_ws_cwd else cwd
 
         effective_auth_wait = (
             min(AGY_AUTH_WAIT_TIMEOUT_SECONDS, max(5.0, float(timeout_seconds)))

@@ -30,6 +30,10 @@ from forersi.agent_runtimes.account_profiles import (
 )
 from forersi.agent_runtimes.base_runtime import MessageDeliveryMode, PromptStartTimeout
 from forersi.agent_runtimes.tool_mcp import register_agent_tool
+from forersi.agent_runtimes.turn_attribution import (
+    init_turn_senders_ledger,
+    record_dispatched_turn_sender,
+)
 from forersi.config import AgentConfig
 from forersi.workflow_runtimes.ephemeral_subagent import delegate_subagent
 from forersi.workflow_runtimes.step_tools import (
@@ -76,9 +80,9 @@ from forersi.workflow_runtimes.turn_errors import (
 )
 from forersi.workflow_runtimes.types import RoleActivityKind
 from forersi.workflow_runtimes.working_register import (
-    OPERATOR_INTENT_CONTEXT_HEADING,
     append_working_register_reminder,
     format_operator_intent_context_block,
+    read_active_operator_intent_lines,
     read_operator_intent_snapshot,
 )
 
@@ -108,8 +112,36 @@ class AgentState(StrEnum):
     SLEEPING = "sleeping"
     PAUSING = "pausing"
     PAUSED = "paused"
+    QUOTA_EXHAUSTED = "quota_exhausted"
     RETIRED = "retired"
     FAILED = "failed"
+
+    @property
+    def is_terminal(self) -> bool:
+        """Return whether this member is closed (`RETIRED`) or permanently faulted (`FAILED`)."""
+        return self in (AgentState.RETIRED, AgentState.FAILED)
+
+    @property
+    def is_paused_like(self) -> bool:
+        """Return whether this member is suspended in place (`PAUSED` or `QUOTA_EXHAUSTED`)."""
+        return self in (AgentState.PAUSED, AgentState.QUOTA_EXHAUSTED)
+
+    @property
+    def is_dispatchable_idle(self) -> bool:
+        """Return whether this member is resting idle and ready to lease (`READY`/`WAITING`/`SLEEPING`)."""
+        return self in (AgentState.READY, AgentState.WAITING, AgentState.SLEEPING)
+
+    @property
+    def can_start_queued_turn(self) -> bool:
+        """Return whether a queued workflow dispatch transitions this member into `RUNNING`."""
+        return self in (
+            AgentState.READY,
+            AgentState.QUEUED,
+            AgentState.WAITING,
+            AgentState.SLEEPING,
+            AgentState.PAUSED,
+            AgentState.QUOTA_EXHAUSTED,
+        )
 
 
 class _TurnWallClockTimeoutError(TimeoutError):
@@ -242,6 +274,15 @@ class BaseAgent:
         self.on_entry_activated: Callable[[], None] | None = None
         self.agent_runtime.on_entry_pane_activated = self.promote_paused_entry_state
         self.agent_runtime.ephemeral_subagent_count = lambda: self.active_ephemeral_subagents
+        if not workflow.storage_abandoned:
+            init_turn_senders_ledger(
+                workflow.session_directory,
+                entry_member=(
+                    (workgroup.workgroup_name, self.agent_name)
+                    if self.agent_runtime.operator_chat_owned
+                    else None
+                ),
+            )
 
     # ------------------------------------------------------------------
     # Read-only role queries, state properties, and inbox snapshots
@@ -376,7 +417,7 @@ class BaseAgent:
     ) -> str:
         """Assemble `message` with key-moment `operator_intent.md` and Turn-1/compaction framing."""
         composed = message
-        if intent_context_block and OPERATOR_INTENT_CONTEXT_HEADING not in composed:
+        if intent_context_block and intent_context_block not in composed:
             composed = f"{intent_context_block}\n\n{composed}"
         if pending_handoff:
             composed = f"{pending_handoff}\n\n{composed}"
@@ -518,7 +559,7 @@ class BaseAgent:
         Step submission & fault-recovery loop:
             attempt = 1 .. min(workflow.max_attempts, max_attempts)
                 --> send_message(prompt, expected_tool_calls=expected) --> wait_for_settle()
-                    +-- quota / auth exhausted     --> mark `FAILED`, raise `AgentQuotaExhaustedError`
+                    +-- quota / auth exhausted     --> mark `PAUSED`, raise `AgentQuotaExhaustedError`
                     +-- transient network / stream --> if tool already submitted, accept immediately;
                     |                                  else mark step `interrupted` (preserving `attempt_number`),
                     |                                  backoff + `reconnect()` up to `TRANSIENT_TURN_RETRY_LIMIT`
@@ -705,10 +746,17 @@ class BaseAgent:
                     label, error, model_verified=self.model_verified
                 )
                 if isinstance(typed_error, AgentQuotaExhaustedError):
-                    typed_error.agent = self
-                    post_submit_quota_error = typed_error
-                    self.post_submission_quota_error = typed_error
-                    await self.agent_scheduler.report_quota_exhausted(self, reason=str(typed_error))
+                    if await self.agent_runtime.try_reload_mid_turn_credentials():
+                        self.base_workflow.set_harness_auth_required(
+                            self.agent_runtime.harness_name, False
+                        )
+                    else:
+                        typed_error.agent = self
+                        post_submit_quota_error = typed_error
+                        self.post_submission_quota_error = typed_error
+                        await self.agent_scheduler.report_quota_exhausted(
+                            self, reason=str(typed_error)
+                        )
             target_idle = self.idle_state
             if (
                 post_submit_quota_error is None
@@ -980,15 +1028,19 @@ class BaseAgent:
             if self.post_submission_quota_error is not None:
                 pending_quota_error = self.post_submission_quota_error
                 self.post_submission_quota_error = None
-                await self.set_state(AgentState.FAILED)
-                raise pending_quota_error
+                if not await self.agent_runtime.try_reload_mid_turn_credentials():
+                    await self.set_state(AgentState.QUOTA_EXHAUSTED)
+                    raise pending_quota_error
+                self.base_workflow.set_harness_auth_required(
+                    self.agent_runtime.harness_name, False
+                )
             self.sync_accessible_directories()
             await self.refresh_tools_if_needed()
             await self.agent_runtime.wait_for_operator_turn()
             # The previous dispatch owns its notices until its delivery is resolved.
             if self.agent_runtime.has_pending_prompt:
                 await self.agent_runtime.wait_for_settle()
-        if self.state in (AgentState.RETIRED, AgentState.FAILED):
+        if self.state.is_terminal:
             raise RuntimeError(
                 f"{self.agent_name} is {self.state.value} and cannot receive workflow prompts."
             )
@@ -1049,6 +1101,7 @@ class BaseAgent:
                 and self.observed_compaction_events == 0
                 and self.observed_call_count == 0
                 and has_saved_conversation
+                and not has_pending_turn1_briefing(self)
             ):
                 self.base_workflow.hydrate_member_prompt_trace(self)
                 if (
@@ -1073,7 +1126,19 @@ class BaseAgent:
                 reanchor_triggered = self.consume_compaction_notice()
                 self.last_reanchored_compaction_events = self.observed_compaction_events
                 intent_session_dir = self.resolve_operator_intent_session_dir()
-                _, current_digest, _, _ = read_operator_intent_snapshot(intent_session_dir)
+                intent_path, current_digest, _, full_intent_text = read_operator_intent_snapshot(
+                    intent_session_dir
+                )
+                active_intent_lines = (
+                    read_active_operator_intent_lines(intent_path.parent)
+                    if current_digest
+                    else []
+                )
+                expected_intent_body = (
+                    "\n".join(active_intent_lines).strip()
+                    if active_intent_lines
+                    else full_intent_text
+                )
                 is_fresh_turn1 = (
                     not self.delivered_operator_intent_digest
                     and not self.model_verified
@@ -1089,9 +1154,14 @@ class BaseAgent:
                     and previous_dispatched_intent_digest == current_digest
                     and has_saved_conversation
                 )
+                payload_carries_full_intent = bool(expected_intent_body) and (
+                    expected_intent_body in message
+                    or (pending_handoff is not None and expected_intent_body in pending_handoff)
+                )
                 if (
                     current_digest
                     and not intent_already_in_transcript
+                    and not payload_carries_full_intent
                     and (
                         is_fresh_turn1
                         or pending_handoff is not None
@@ -1103,7 +1173,9 @@ class BaseAgent:
                         intent_session_dir
                     )
                     self.last_dispatched_operator_intent_digest = current_digest
-                elif intent_already_in_transcript:
+                elif current_digest and (
+                    intent_already_in_transcript or payload_carries_full_intent
+                ):
                     self.last_dispatched_operator_intent_digest = current_digest
                 else:
                     self.last_dispatched_operator_intent_digest = ""
@@ -1122,6 +1194,8 @@ class BaseAgent:
                 reanchor_triggered=reanchor_triggered,
                 intent_context_block=intent_context_block,
             )
+            resolved_sender = self.sender_label(sender)
+            attribution_sender = resolved_sender
             if pending:
                 inbox_notes = format_bounded_inbox_notes(
                     pending,
@@ -1129,9 +1203,19 @@ class BaseAgent:
                 )
                 if inbox_notes:
                     composed = f"{inbox_notes}\n\n{composed}"
-            await self.agent_runtime.send_message(
-                composed, mode=mode, sender=self.sender_label(sender)
-            )
+                    first_inbox_sender = str(pending[0].get("sender") or "").strip()
+                    if first_inbox_sender and attribution_sender == "workflow":
+                        attribution_sender = first_inbox_sender
+            if not self.base_workflow.storage_abandoned:
+                record_dispatched_turn_sender(
+                    self.base_workflow.session_directory,
+                    self.workgroup.workgroup_name,
+                    self.agent_name,
+                    composed,
+                    attribution_sender,
+                    step_text=message,
+                )
+            await self.agent_runtime.send_message(composed, mode=mode, sender=resolved_sender)
         except BaseException:
             # Restore step tracking, compaction re-anchor flag, and unsent inbox items ahead of newer arrivals.
             self.step_tool_calls = previous_step_tool_calls
@@ -1150,13 +1234,7 @@ class BaseAgent:
             )
             raise
 
-        if mode == "queue" and self.state in (
-            AgentState.READY,
-            AgentState.QUEUED,
-            AgentState.WAITING,
-            AgentState.SLEEPING,
-            AgentState.PAUSED,
-        ):
+        if mode == "queue" and self.state.can_start_queued_turn:
             await self.set_state(AgentState.RUNNING)
         return True
 
@@ -1339,6 +1417,15 @@ class BaseAgent:
                     compaction_events=self.observed_compaction_events,
                     latest_steers=(cleaned,),
                 )
+            if not self.base_workflow.storage_abandoned:
+                record_dispatched_turn_sender(
+                    self.base_workflow.session_directory,
+                    self.workgroup.workgroup_name,
+                    self.agent_name,
+                    notice,
+                    sender_label,
+                    step_text=cleaned,
+                )
             steered = False
             steer_error: BaseException | None = None
             try:
@@ -1499,9 +1586,24 @@ class BaseAgent:
             )
             if isinstance(typed_error, AgentContextOverflowError):
                 raise typed_error from error
-            if isinstance(typed_error, (AgentQuotaExhaustedError, AgentNonRetryableTurnError)):
-                if isinstance(typed_error, AgentQuotaExhaustedError):
-                    typed_error.agent = self
+            if isinstance(typed_error, AgentQuotaExhaustedError):
+                if await self.agent_runtime.try_reload_mid_turn_credentials():
+                    self.base_workflow.set_harness_auth_required(
+                        self.agent_runtime.harness_name, False
+                    )
+                    self.compaction_detected_since_last_step = True
+                    if self.state != AgentState.RUNNING:
+                        self.state = AgentState.READY
+                    logger.info(
+                        "Detected mid-turn credential update on {}; retrying {} in place without pausing.",
+                        self.agent_runtime.harness_name,
+                        self.get_full_name(),
+                    )
+                    return max(0, attempt - 1), False
+                typed_error.agent = self
+                await self.set_state(AgentState.QUOTA_EXHAUSTED)
+                raise typed_error from error
+            if isinstance(typed_error, AgentNonRetryableTurnError):
                 await self.set_state(AgentState.FAILED)
                 raise typed_error from error
             if attempt > limit:
@@ -1981,7 +2083,9 @@ class BaseAgent:
             or self.agent_runtime.is_entry_pane
             or self.foreground_turn_lock.locked()
             or self.agent_runtime.turn_active
-            or self.state in (AgentState.RUNNING, AgentState.RETIRED, AgentState.FAILED)
+            or self.state == AgentState.RUNNING
+            or self.state.is_paused_like
+            or self.state.is_terminal
         ):
             return False
         if not self.agent_scheduler.is_agent_over_quota(self):
@@ -1992,11 +2096,7 @@ class BaseAgent:
             self.agent_runtime.harness_name,
             self.agent_runtime.agent_config.model or "default",
         )
-        if self.workgroup.saved_agent_names.get(self.role_name) == self.agent_name:
-            self.workgroup.saved_agent_names.pop(self.role_name, None)
-        if self.agent_name in self.workgroup.saved_member_names:
-            self.workgroup.saved_member_names.remove(self.agent_name)
-        await self.workgroup.discard_member(self)
+        await self.workgroup.discard_member(self, forget_saved_name=True)
         return True
 
     async def set_state(self, state: AgentState) -> None:
@@ -2009,8 +2109,8 @@ class BaseAgent:
             )
 
     def promote_paused_entry_state(self) -> None:
-        """Promote a standby `PAUSED` entry agent to `READY` when its interactive CLI wakes."""
-        if self.state == AgentState.PAUSED:
+        """Promote a standby `PAUSED` or `QUOTA_EXHAUSTED` entry agent to `READY` when woken."""
+        if self.state.is_paused_like:
             self.state = AgentState.READY
             self.base_workflow.publish_agent_states()
             if self.on_entry_activated is not None:
@@ -2125,7 +2225,8 @@ class BaseAgent:
             cleanup.callback(self.collect_undelivered_messages)
             cleanup.push_async_callback(self.agent_runtime.close, fast=fast)
             if pausing:
-                await self.set_state(AgentState.PAUSED)
+                if self.state != AgentState.QUOTA_EXHAUSTED:
+                    await self.set_state(AgentState.PAUSED)
             else:
                 self.state = AgentState.RETIRED
                 self.base_workflow.publish_agent_states()

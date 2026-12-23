@@ -11,7 +11,7 @@ import json
 import re
 import tempfile
 from collections import OrderedDict
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from contextlib import suppress
 from pathlib import Path
@@ -33,6 +33,11 @@ from forersi.agent_runtimes.transcript_heritage import (
     inspect_transcript_principle_reads,
     parse_transcript_turn_records,
 )
+from forersi.agent_runtimes.turn_attribution import (
+    TurnAttributionIndex,
+    display_speaker_label,
+    load_turn_attribution_index,
+)
 from forersi.agent_runtimes.usage_store import (
     AGENT_NUMBER_SUFFIX_RE,
     BUILTIN_ROLE_NAMES,
@@ -41,6 +46,7 @@ from forersi.agent_runtimes.usage_store import (
     encode_member_stem,
     infer_role_name,
     merge_codex_rollout_files,
+    parse_member_seat_and_generation,
     read_checkpoint_retired_records,
     workgroup_rank,
 )
@@ -63,8 +69,11 @@ __all__ = [
     "extract_settled_step_heritage",
     "format_dormant_member_transcript",
     "format_transcript_markdown_ansi",
+    "format_transcript_user_turn",
+    "format_transient_continuation_notice",
     "infer_member_role_name",
     "inspect_transcript_principle_reads",
+    "is_transient_continuation_prompt",
     "list_saved_member_transcript_files",
     "mount_saved_member_panes",
     "normalize_model_and_effort",
@@ -76,11 +85,16 @@ __all__ = [
     "workgroup_order",
 ]
 
-DORMANT_RENDER_BYTE_CAP = 720_000
-DORMANT_JSONL_TAIL_BYTES = 2_097_152
+DORMANT_RENDER_BYTE_CAP = 14_000_000
+DORMANT_JSONL_TAIL_BYTES = 32_000_000
 DORMANT_FOLD_OSC_PREFIX = "\x1b]777;fold;"
+DORMANT_FOLD_OSC_RE = re.compile(r"\x1b\]777;fold;\d+;[A-Za-z0-9+/=]*\x07")
 MAX_FOLD_DETAIL_LINES = 80
 MAX_FOLD_DETAIL_CHARS = 4_800
+TRANSIENT_CONTINUATION_PREFIXES: tuple[str, ...] = (
+    "Your previous turn was interrupted by a transient API or connection error.",
+    "The previous turn was interrupted by a transient API or connection error.",
+)
 EFFORT_TOKEN_SET = frozenset({"low", "medium", "high", "xhigh", "max"})
 EMBEDDED_EFFORT_PAREN_RE = re.compile(
     r"\s*\((low|medium|high|xhigh|max)\)\s*$",
@@ -342,6 +356,12 @@ def render_saved_member_transcript(
     if not transcript_files:
         return ""
 
+    is_zh = read_ui_language(ui_language_path()) == "zh"
+    attribution = load_turn_attribution_index(
+        session_directory,
+        workgroup_name,
+        agent_name,
+    )
     agy_root = (
         session_directory
         / WorkflowConfig.RUNTIME_DIR_NAME
@@ -377,12 +397,20 @@ def render_saved_member_transcript(
                     agy_dir=agy_root if agy_root.is_dir() else None,
                     member_stem=member_stem,
                     fold_id_start=next_fold_id,
+                    attribution=attribution,
+                    is_zh=is_zh,
                 )
             ):
                 next_fold_id += text.count(DORMANT_FOLD_OSC_PREFIX) + 1
                 segments.append(text)
             continue
-        if text := format_jsonl_messages(path, max_bytes=jsonl_budget, fold_id_start=next_fold_id):
+        if text := format_jsonl_messages(
+            path,
+            max_bytes=jsonl_budget,
+            fold_id_start=next_fold_id,
+            attribution=attribution,
+            is_zh=is_zh,
+        ):
             next_fold_id += text.count(DORMANT_FOLD_OSC_PREFIX) + 1
             segments.append(text)
     return "\n\n".join(segments)
@@ -824,11 +852,114 @@ def format_transcript_markdown_ansi(raw_prose: str) -> str:
     return "\n".join(output_lines).strip()
 
 
+def is_transient_continuation_prompt(raw_text: str) -> bool:
+    """Return `True` when `raw_text` is an automatic transient-disconnect retry prompt."""
+    cleaned = " ".join(raw_text.strip().split())
+    return any(cleaned.startswith(prefix) for prefix in TRANSIENT_CONTINUATION_PREFIXES)
+
+
+def format_transient_continuation_notice(count: int, *, is_zh: bool) -> str:
+    """Render coalesced transient reconnect retries as one compact dim gray status line."""
+    if count <= 1:
+        text = "⟳ 连接中断后自动续跑" if is_zh else "⟳ Auto-continued after transient disconnect"
+    else:
+        text = (
+            f"⟳ 连接中断后自动续跑（已合并 {count} 次重试）"
+            if is_zh
+            else f"⟳ Auto-continued after transient disconnect ({count} retries coalesced)"
+        )
+    return f"\x1b[2m{text}\x1b[0m"
+
+
+def _pick_user_turn_headline(lines: Sequence[str], *, skip_task_header: bool) -> str:
+    """Select the primary human-readable headline for a collapsed turn summary row."""
+    non_empty = [ln.strip() for ln in lines if ln.strip()]
+    if not non_empty:
+        return ""
+    start_idx = 0
+    if skip_task_header and non_empty[0].startswith("## Task Requirements ("):
+        for idx, raw_line in enumerate(lines):
+            stripped = raw_line.strip()
+            if idx > 0 and stripped.startswith(
+                (
+                    "Let's ",
+                    "Step ",
+                    "Before we jump",
+                    "[Coordinator Wakeup",
+                    "Read ",
+                )
+            ):
+                start_idx = idx
+                break
+    for raw_line in lines[start_idx:]:
+        stripped = raw_line.strip()
+        if not stripped:
+            continue
+        if stripped.startswith(("Read only the primary files", "Read only the task declaration")):
+            continue
+        cleaned = stripped.lstrip("# ").strip()
+        if cleaned:
+            return cleaned
+    return non_empty[0].lstrip("# ").strip() or non_empty[0]
+
+
+def format_transcript_user_turn(
+    raw_text: str,
+    *,
+    attribution: TurnAttributionIndex | None,
+    make_fold: Callable[[list[str]], str],
+    is_zh: bool,
+) -> str:
+    """Render one incoming turn as a minimal single-line foldable speaker prefix."""
+    full_lines = [ln.rstrip() for ln in raw_text.splitlines()]
+    non_empty = [ln.strip() for ln in full_lines if ln.strip()]
+    if not non_empty:
+        return ""
+    raw_speaker = attribution.resolve_speaker(raw_text) if attribution is not None else None
+    speaker_label = display_speaker_label(raw_speaker, is_zh=is_zh)
+    skip_task_header = raw_speaker in (None, "", "workflow", "system", "host")
+    head_line = _pick_user_turn_headline(full_lines, skip_task_header=skip_task_header)
+    head = head_line[:140]
+    colon = "：" if is_zh else ": "
+    extra = ""
+    if len(non_empty) > 1:
+        extra = (
+            f" \x1b[2m(+{len(non_empty) - 1} 行)\x1b[0m"
+            if is_zh
+            else f" \x1b[2m(+{len(non_empty) - 1} lines)\x1b[0m"
+        )
+    marker = (
+        make_fold(full_lines)
+        if (len(non_empty) > 1 or len(head_line) > 140 or len(full_lines) > 1)
+        else ""
+    )
+    return f"{marker}\x1b[1;36m{speaker_label}{colon}\x1b[0m\x1b[1m{head}\x1b[0m{extra}"
+
+
 def trim_dormant_body_lines_to_byte_cap(raw_body: str, max_bytes: int, *, is_zh: bool) -> str:
-    """Trim complete leading lines when `raw_body` exceeds `max_bytes`, never slicing mid-OSC-777."""
+    """Strip oldest hidden OSC-777 fold attachments first, trimming visible lines only above `max_bytes`."""
     encoded = raw_body.encode("utf-8", errors="replace")
     if len(encoded) <= max_bytes:
         return raw_body
+
+    lines = raw_body.split("\n")
+    excess_bytes = len(encoded) - max_bytes
+    reclaimed = 0
+    for idx, line in enumerate(lines):
+        if reclaimed >= excess_bytes:
+            break
+        if line.startswith(DORMANT_FOLD_OSC_PREFIX):
+            stripped_line = DORMANT_FOLD_OSC_RE.sub("", line, count=1)
+            saved = len(line.encode("utf-8", errors="replace")) - len(
+                stripped_line.encode("utf-8", errors="replace")
+            )
+            if saved > 0:
+                lines[idx] = stripped_line
+                reclaimed += saved
+    stripped_body = "\n".join(lines)
+    if len(stripped_body.encode("utf-8", errors="replace")) <= max_bytes:
+        return stripped_body
+
     notice = (
         "\x1b[2m… (更早的对话轮次已省略)\x1b[0m"
         if is_zh
@@ -837,7 +968,7 @@ def trim_dormant_body_lines_to_byte_cap(raw_body: str, max_bytes: int, *, is_zh:
     budget = max(4_096, max_bytes - len(notice.encode("utf-8")) - 4)
     kept_reversed: list[str] = []
     used_bytes = 0
-    for line in reversed(raw_body.split("\n")):
+    for line in reversed(lines):
         line_bytes = len(line.encode("utf-8", errors="replace")) + 1
         if used_bytes + line_bytes > budget:
             break
@@ -851,21 +982,21 @@ def trim_dormant_body_lines_to_byte_cap(raw_body: str, max_bytes: int, *, is_zh:
     return f"{notice}\n\n" + "\n".join(kept_reversed)
 
 
-def agent_sort_key(agent_name: str) -> tuple[int, str, int]:
-    """Order `explorer` before `checker` within a workgroup and sort numbered suffixes numerically."""
+def agent_sort_key(agent_name: str) -> tuple[int, str, int, int]:
+    """Order `explorer` before `checker` within a workgroup and sort `(seat, generation)` numerically."""
     role_rank = {
         "coordinator": 0,
         "supervisor": 1,
         "maintainer": 1,
         "watchdog": 1,
+        "auditor": 1,
         "explorer": 2,
+        "curator": 2,
         "checker": 3,
         "experimenter": 4,
     }
-    if match := re.fullmatch(r"([a-z0-9_]+)-(\d+)", agent_name):
-        prefix, number = match[1], int(match[2])
-        return (role_rank.get(prefix, 9), prefix, number)
-    return (role_rank.get(agent_name, 9), agent_name, 0)
+    prefix, seat, generation = parse_member_seat_and_generation(agent_name)
+    return (role_rank.get(prefix, 9), prefix, seat, generation)
 
 
 def format_jsonl_messages(
@@ -873,12 +1004,17 @@ def format_jsonl_messages(
     *,
     max_bytes: int | None = DORMANT_JSONL_TAIL_BYTES,
     fold_id_start: int = 1,
+    attribution: TurnAttributionIndex | None = None,
+    is_zh: bool | None = None,
 ) -> str:
     """Extract readable user prompts, assistant turns, expandable reasoning, and tool calls/outputs from JSONL."""
+    resolved_zh = read_ui_language(ui_language_path()) == "zh" if is_zh is None else is_zh
     chunks: list[str] = []
     codex_event_fallback: list[str] = []
     has_codex_response_items = False
     fold_id = max(1, fold_id_start)
+    pending_transient_retries = 0
+    pending_event_transient_retries = 0
 
     def next_fold(detail_lines: list[str]) -> str:
         nonlocal fold_id
@@ -887,17 +1023,35 @@ def format_jsonl_messages(
             fold_id += 1
         return marker
 
-    def format_user_block(raw_text: str) -> str:
-        full_lines = [line.rstrip() for line in raw_text.splitlines()]
-        non_empty = [line.strip() for line in full_lines if line.strip()]
-        if not non_empty:
-            return ""
-        head = non_empty[0][:140]
-        if len(non_empty) == 1 and len(non_empty[0]) <= 140:
-            return f"\x1b[1;36m❯ {head}\x1b[0m"
-        extra = f" \x1b[2m(+{len(non_empty) - 1} lines)\x1b[0m" if len(non_empty) > 1 else ""
-        marker = next_fold(full_lines)
-        return f"{marker}\x1b[1;36m❯ {head}\x1b[0m{extra}"
+    def flush_transient(target_chunks: list[str], *, event_stream: bool = False) -> None:
+        nonlocal pending_transient_retries, pending_event_transient_retries
+        count = pending_event_transient_retries if event_stream else pending_transient_retries
+        if count > 0:
+            target_chunks.append(format_transient_continuation_notice(count, is_zh=resolved_zh))
+            if event_stream:
+                pending_event_transient_retries = 0
+            else:
+                pending_transient_retries = 0
+
+    def push_user_turn(
+        raw_text: str, target_chunks: list[str], *, event_stream: bool = False
+    ) -> None:
+        nonlocal pending_transient_retries, pending_event_transient_retries
+        if is_transient_continuation_prompt(raw_text):
+            if event_stream:
+                pending_event_transient_retries += 1
+            else:
+                pending_transient_retries += 1
+            return
+        flush_transient(target_chunks, event_stream=event_stream)
+        rendered_user = format_transcript_user_turn(
+            raw_text,
+            attribution=attribution,
+            make_fold=next_fold,
+            is_zh=resolved_zh,
+        )
+        if rendered_user:
+            target_chunks.append(rendered_user)
 
     try:
         lines, truncated = read_tail_lines(path, max_bytes)
@@ -963,15 +1117,16 @@ def format_jsonl_messages(
                         continue
                     if role == "user":
                         has_codex_response_items = True
-                        if rendered_user := format_user_block(text):
-                            chunks.append(rendered_user)
+                        push_user_turn(text, chunks)
                     elif is_assistant:
                         has_codex_response_items = True
+                        flush_transient(chunks)
                         chunks.append(text)
                 elif ptype in ("function_call", "custom_tool_call") and isinstance(
                     tname := payload.get("name"), str
                 ):
                     has_codex_response_items = True
+                    flush_transient(chunks)
                     raw_args = payload.get("arguments") or payload.get("input")
                     parsed_args: object = raw_args
                     if isinstance(raw_args, str) and raw_args.lstrip().startswith("{"):
@@ -986,7 +1141,8 @@ def format_jsonl_messages(
                         tool_outputs_by_id.get(call_id, ""),
                     )
                     marker = next_fold(detail_lines) if detail_lines else ""
-                    chunks.append(f"{marker}  \x1b[32m• {tname}\x1b[0m{hint}")
+                    lead = "  " if marker else ""
+                    chunks.append(f"{marker}{lead}\x1b[32m• {tname}\x1b[0m{hint}")
                 elif ptype == "reasoning":
                     summary_txt = extract_content_text(payload.get("summary"))
                     if summary_txt:
@@ -995,21 +1151,25 @@ def format_jsonl_messages(
                         ]
                         if summary_lines:
                             has_codex_response_items = True
+                            flush_transient(chunks)
                             marker = (
                                 next_fold([line.rstrip() for line in summary_txt.splitlines()])
                                 if len(summary_lines) > 1 or len(summary_lines[-1]) > 120
                                 else ""
                             )
-                            chunks.append(f"{marker}  \x1b[2;3m· {summary_lines[-1][:120]}\x1b[0m")
+                            lead = "  " if marker else ""
+                            chunks.append(
+                                f"{marker}{lead}\x1b[2;3m· {summary_lines[-1][:120]}\x1b[0m"
+                            )
                 continue
             if rec_type == "event_msg" and isinstance(payload, dict):
                 ev_type = payload.get("type")
                 ev_msg = payload.get("message")
                 if isinstance(ev_msg, str) and ev_msg.strip():
                     if ev_type == "user_message":
-                        if rendered_user := format_user_block(ev_msg.strip()):
-                            codex_event_fallback.append(rendered_user)
+                        push_user_turn(ev_msg.strip(), codex_event_fallback, event_stream=True)
                     elif ev_type == "agent_message":
+                        flush_transient(codex_event_fallback, event_stream=True)
                         codex_event_fallback.append(format_transcript_markdown_ansi(ev_msg.strip()))
                 continue
 
@@ -1028,10 +1188,12 @@ def format_jsonl_messages(
             if not text:
                 continue
             if role == "user":
-                if rendered_user := format_user_block(text):
-                    chunks.append(rendered_user)
+                push_user_turn(text, chunks)
             elif is_assistant:
+                flush_transient(chunks)
                 chunks.append(text)
+        flush_transient(chunks)
+        flush_transient(codex_event_fallback, event_stream=True)
     except OSError:
         return ""
     if not has_codex_response_items and codex_event_fallback:
@@ -1221,7 +1383,8 @@ def extract_content_text(
                         marker = ""
                         if fold_fn is not None and (len(lines) > 1 or len(lines[-1]) > 120):
                             marker = str(fold_fn([line.rstrip() for line in thought.splitlines()]))
-                        parts.append(f"{marker}  \x1b[2;3m· {lines[-1][:120]}\x1b[0m")
+                        lead = "  " if marker else ""
+                        parts.append(f"{marker}{lead}\x1b[2;3m· {lines[-1][:120]}\x1b[0m")
                 elif block_type in ("tool_use", "toolCall") and isinstance(
                     tool_name := item.get("name"), str
                 ):
@@ -1235,7 +1398,8 @@ def extract_content_text(
                         )
                         if details:
                             marker = str(fold_fn(details))
-                    parts.append(f"{marker}  \x1b[32m• {tool_name}\x1b[0m{hint}")
+                    lead = "  " if marker else ""
+                    parts.append(f"{marker}{lead}\x1b[32m• {tool_name}\x1b[0m{hint}")
                 else:
                     text = item.get("text")
                     if isinstance(text, str) and text.strip():

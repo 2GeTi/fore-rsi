@@ -48,6 +48,7 @@ VERIFY_REMOTE_ACTIVE_ENV_VAR = "FORERSI_VERIFY_REMOTE_ACTIVE"
 VERIFY_LOCK_TIMEOUT_SECONDS = 3600.0
 DEFAULT_LOCAL_CARGO_JOBS = "2"
 DEFAULT_REMOTE_CARGO_JOBS = "24"
+DEFAULT_REMOTE_PYTEST_MAX_WORKERS = 16
 REMOTE_WORKSPACE_RETENTION_HOURS = 24
 REMOTE_MAX_UNLOCKED_BUILD_CACHES = 4
 REMOTE_STAGING_GRACE_SECONDS = 900
@@ -730,29 +731,7 @@ def resolve_and_prepare_remote_root(
     return normalized_root
 
 
-REMOTE_CACHE_RECLAIM_PYTHON = """from __future__ import annotations
-
-import errno
-import fcntl
-import os
-import shutil
-import stat
-import sys
-import time
-from pathlib import Path
-
-remote_root = Path(sys.argv[1])
-active_slug = sys.argv[2]
-max_age_seconds = float(sys.argv[3]) * 3600.0
-max_unlocked_caches = int(sys.argv[4])
-staging_grace_seconds = float(sys.argv[5])
-
-ws_root = remote_root / "dev-workspaces" / "forersi-verify"
-cache_root = remote_root / ".cache_home" / "forersi" / "worktree-build"
-uid = os.geteuid()
-now = time.time()
-
-
+_REMOTE_LOCK_HELPERS_PYTHON = """
 def owned_lstat(path: Path) -> os.stat_result | None:
     try:
         st = os.lstat(path)
@@ -778,18 +757,39 @@ def is_lock_held(lock_file: Path) -> bool:
     try:
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError as exc:
-            if exc.errno in (errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK):
-                return True
+        except OSError:
             return True
         return False
     finally:
-        try:
+        with suppress(OSError):
             os.close(fd)
-        except OSError:
-            pass
+"""
 
+REMOTE_CACHE_RECLAIM_PYTHON = (
+    """from __future__ import annotations
 
+import fcntl
+import os
+import shutil
+import stat
+import sys
+import time
+from contextlib import suppress
+from pathlib import Path
+
+remote_root = Path(sys.argv[1])
+active_slug = sys.argv[2]
+max_age_seconds = float(sys.argv[3]) * 3600.0
+max_unlocked_caches = int(sys.argv[4])
+staging_grace_seconds = float(sys.argv[5])
+
+ws_root = remote_root / "dev-workspaces" / "forersi-verify"
+cache_root = remote_root / ".cache_home" / "forersi" / "worktree-build"
+uid = os.geteuid()
+now = time.time()
+"""
+    + _REMOTE_LOCK_HELPERS_PYTHON
+    + """
 def remove_owned_path(path: Path) -> None:
     st = owned_lstat(path)
     if st is None:
@@ -946,6 +946,155 @@ finally:
     except OSError:
         pass
 """
+)
+
+REMOTE_BUILD_CACHE_SEED_PYTHON = (
+    """from __future__ import annotations
+
+import fcntl
+import os
+import shutil
+import stat
+import subprocess
+import sys
+import time
+from contextlib import suppress
+from pathlib import Path
+
+remote_root = Path(sys.argv[1])
+active_slug = sys.argv[2]
+staging_grace_seconds = float(sys.argv[3])
+
+ws_root = remote_root / "dev-workspaces" / "forersi-verify"
+cache_root = remote_root / ".cache_home" / "forersi" / "worktree-build"
+dst_dir = cache_root / active_slug
+uid = os.geteuid()
+now = time.time()
+"""
+    + _REMOTE_LOCK_HELPERS_PYTHON
+    + """
+def has_cargo_artifacts(cargo_dir: Path) -> bool:
+    for probe in (cargo_dir / "release" / ".fingerprint", cargo_dir / "debug" / ".fingerprint"):
+        if probe.is_dir():
+            try:
+                if any(probe.iterdir()):
+                    return True
+            except OSError:
+                continue
+    for sub in cargo_dir.glob("*/release/.fingerprint"):
+        if sub.is_dir():
+            try:
+                if any(sub.iterdir()):
+                    return True
+            except OSError:
+                continue
+    return False
+
+
+def has_zig_artifacts(zig_dir: Path) -> bool:
+    probe = zig_dir / "o"
+    if not probe.is_dir():
+        return False
+    try:
+        return any(probe.iterdir())
+    except OSError:
+        return False
+
+
+dst_cargo = dst_dir / "cargo-target"
+dst_zig = dst_dir / "zig-cache"
+need_cargo = not has_cargo_artifacts(dst_cargo)
+need_zig = not has_zig_artifacts(dst_zig)
+if (not need_cargo and not need_zig) or not cache_root.is_dir():
+    raise SystemExit(0)
+
+candidates: list[tuple[float, str, Path]] = []
+for entry in cache_root.iterdir():
+    slug = entry.name
+    if not slug or slug.startswith(".") or slug == active_slug:
+        continue
+    st = owned_lstat(entry)
+    if st is None or not stat.S_ISDIR(st.st_mode):
+        continue
+    if is_actively_staging(ws_root / f"{slug}.staging") or is_lock_held(ws_root / f"{slug}.lock"):
+        continue
+    mtimes = [
+        pst.st_mtime
+        for p in (entry, entry / "cargo-target", entry / "zig-cache")
+        if (pst := owned_lstat(p)) is not None
+    ]
+    candidates.append((max(mtimes) if mtimes else st.st_mtime, slug, entry))
+
+candidates.sort(key=lambda item: (-item[0], item[1]))
+
+
+def copy_tree_reflink(src: Path, dst: Path, *, skip_names: set[str]) -> bool:
+    dst.mkdir(parents=True, exist_ok=True)
+    copied = False
+    for child in src.iterdir():
+        if child.name in skip_names or owned_lstat(child) is None:
+            continue
+        target = dst / child.name
+        if target.exists():
+            continue
+        proc = subprocess.run(
+            ["cp", "-a", "--reflink=auto", str(child), str(target)],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+        if proc.returncode != 0:
+            if child.is_dir() and not child.is_symlink():
+                shutil.copytree(child, target, symlinks=True, dirs_exist_ok=True)
+            else:
+                shutil.copy2(child, target, follow_symlinks=False)
+        copied = True
+    return copied
+
+
+for _, slug, sib_dir in candidates:
+    lock_file = ws_root / f"{slug}.lock"
+    lock_existed = owned_lstat(lock_file) is not None
+    try:
+        lock_fd = os.open(str(lock_file), os.O_CREAT | os.O_RDWR, 0o600)
+    except OSError:
+        continue
+    try:
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except OSError:
+            continue
+        if is_actively_staging(ws_root / f"{slug}.staging"):
+            continue
+        if need_zig and has_zig_artifacts(sib_dir / "zig-cache"):
+            if copy_tree_reflink(sib_dir / "zig-cache", dst_zig, skip_names={"tmp"}):
+                need_zig = False
+                sys.stdout.write(f"==> [verify-remote] Seeded warm zig-cache from `{slug}`.\\n")
+        if need_cargo and has_cargo_artifacts(sib_dir / "cargo-target"):
+            if copy_tree_reflink(
+                sib_dir / "cargo-target",
+                dst_cargo,
+                skip_names={".cargo-lock", "tmp", "incremental"},
+            ):
+                for inc_dir in dst_cargo.rglob("incremental"):
+                    if inc_dir.is_dir() and not inc_dir.is_symlink():
+                        shutil.rmtree(inc_dir, ignore_errors=True)
+                for cargo_lock in dst_cargo.rglob(".cargo-lock"):
+                    cargo_lock.unlink(missing_ok=True)
+                need_cargo = False
+                sys.stdout.write(f"==> [verify-remote] Seeded warm cargo-target from `{slug}`.\\n")
+        sys.stdout.flush()
+    finally:
+        with suppress(OSError):
+            os.close(lock_fd)
+        if not lock_existed:
+            with suppress(OSError):
+                lock_file.unlink(missing_ok=True)
+    if not need_cargo and not need_zig:
+        break
+"""
+)
 
 
 def build_remote_verification_script(
@@ -964,6 +1113,7 @@ def build_remote_verification_script(
     quoted_workspace = shlex.quote(remote_workspace)
     quoted_slug = shlex.quote(slug)
     quoted_reclaim_py = shlex.quote(REMOTE_CACHE_RECLAIM_PYTHON)
+    quoted_seed_py = shlex.quote(REMOTE_BUILD_CACHE_SEED_PYTHON)
     quoted_flags = " ".join(shlex.quote(flag) for flag in remote_flags)
     quoted_added = " ".join(shlex.quote(rel_path) for rel_path in locally_added)
     caller_skip = os.environ.get("SKIP", "").strip()
@@ -1038,6 +1188,7 @@ fi
 rm -f "$REMOTE_WS.staging"
 touch "$REMOTE_WS" "$REMOTE_WS.lock" "$BUILD_CACHE_DIR"
 reclaim_remote_caches "$SLUG"
+python3 -c {quoted_seed_py} "$REMOTE_ROOT" "$SLUG" {REMOTE_STAGING_GRACE_SECONDS} || true
 
 export TMPDIR="$RUN_TMP"
 export TMP="$RUN_TMP"
@@ -1532,6 +1683,11 @@ def run_wheel_and_e2e_steps(
         ):
             return False
         pytest_cache = dist_dir / "pytest-cache"
+        pytest_workers = resolve_pytest_worker_count(verify_env)
+        xdist_with_args = ("--with", "pytest-xdist") if pytest_workers > 1 else ()
+        xdist_run_args = (
+            ("-n", str(pytest_workers), "--dist", "loadfile") if pytest_workers > 1 else ()
+        )
         return run_step(
             "pytest-suite",
             (
@@ -1549,16 +1705,29 @@ def run_wheel_and_e2e_steps(
                 "pytest",
                 "--with",
                 "pytest-asyncio",
+                *xdist_with_args,
                 "pytest",
                 "-c",
                 str((resolved_root / "pyproject.toml").resolve()),
                 "-o",
                 f"cache_dir={pytest_cache}",
+                *xdist_run_args,
                 str((resolved_root / "tests").resolve()),
             ),
             cwd=Path(tempfile.gettempdir()),
             env=verify_env,
         )
+
+
+def resolve_pytest_worker_count(verify_env: Mapping[str, str]) -> int:
+    """Resolve parallel `pytest-xdist` worker count (`1` serialized locally, capped multi-core remotely)."""
+    raw_override = verify_env.get("FORERSI_VERIFY_PYTEST_WORKERS", "").strip()
+    if raw_override.isdigit():
+        return max(1, int(raw_override))
+    if verify_env.get(VERIFY_REMOTE_ACTIVE_ENV_VAR) == "1":
+        cpu_total = os.cpu_count() or 4
+        return min(DEFAULT_REMOTE_PYTEST_MAX_WORKERS, max(2, cpu_total // 4))
+    return 1
 
 
 def run_step(

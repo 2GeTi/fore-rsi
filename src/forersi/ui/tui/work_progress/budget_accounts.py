@@ -106,7 +106,7 @@ class SavedProfileButton(Button):
                 if future
                 else (" · 耗尽" if is_zh else " · quota out")
             )
-        label = bracket_button_label(f"⇄ {mask_email_short(profile.label)}{suffix}")
+        label = bracket_button_label(f"⇄ {mask_email_short(profile.label, max_len=24)}{suffix}")
         super().__init__(label, classes="quick-btn")
         self.column_width = label.cell_len + 3
         self.profile = profile
@@ -247,7 +247,20 @@ def probe_harness_account_status(
             color = "#64748b"
         return HarnessAccountStatus(normalized, provider_title, badge, color, False, False)
     snapshot = inspect_local_harness_account(normalized)
-    if not snapshot.cli_installed and not snapshot.signed_in:
+    session_agy_keys: tuple[str, ...] = ()
+    explicit_agy_oauth = False
+    if normalized == "antigravity":
+        from forersi.agent_runtimes.antigravity.runtime import AntigravityAgentRuntime
+
+        agy_mode, session_agy_keys = AntigravityAgentRuntime.describe_session_auth_mode(
+            session_directory
+        )
+        explicit_agy_oauth = agy_mode == "oauth"
+
+    effective_signed_in = bool(session_agy_keys) or (
+        snapshot.has_oauth if explicit_agy_oauth else snapshot.signed_in
+    )
+    if not snapshot.cli_installed and not effective_signed_in:
         return HarnessAccountStatus(
             normalized,
             provider_title,
@@ -256,7 +269,7 @@ def probe_harness_account_status(
             False,
             False,
         )
-    if snapshot.signed_in:
+    if effective_signed_in:
         effective_notice = quota_notice
         if effective_notice is not None:
             _, profile_generation, _ = active_account_profile_stamp(normalized)
@@ -284,13 +297,28 @@ def probe_harness_account_status(
                     for m in notice_models
                 ):
                     effective_notice = None
-        api_only = normalized != "pi" and snapshot.has_api_key and not snapshot.has_oauth
-        base = (
-            ("✓ API Key" if api_only else "✓ 已登录")
-            if is_zh
-            else ("✓ API key" if api_only else "✓ Signed in")
-        )
-        email_suffix = f" ({mask_email_short(snapshot.identity)})" if snapshot.identity else ""
+        if session_agy_keys:
+            key_count = len(session_agy_keys)
+            if key_count > 1:
+                base = (
+                    f"✓ Gemini API Key ({key_count} 把按槽位分流)"
+                    if is_zh
+                    else f"✓ Gemini API key ({key_count} slot-pinned)"
+                )
+            else:
+                base = "✓ Gemini API Key" if is_zh else "✓ Gemini API key"
+            email_suffix = ""
+        elif explicit_agy_oauth:
+            base = "✓ OAuth 订阅" if is_zh else "✓ OAuth"
+            email_suffix = f" ({mask_email_short(snapshot.identity)})" if snapshot.identity else ""
+        else:
+            api_only = normalized != "pi" and snapshot.has_api_key and not snapshot.has_oauth
+            base = (
+                ("✓ API Key" if api_only else "✓ 已登录")
+                if is_zh
+                else ("✓ API key" if api_only else "✓ Signed in")
+            )
+            email_suffix = f" ({mask_email_short(snapshot.identity)})" if snapshot.identity else ""
         if effective_notice is None and not effective_paused:
             badge, color = f"{base}{email_suffix}", COLOR_GREEN
         elif (
@@ -302,7 +330,7 @@ def probe_harness_account_status(
             tag = "部分限流，已接力" if is_zh else "partial quota, failover active"
             detail = (
                 f" ({mask_email_short(snapshot.identity)} · {tag})"
-                if snapshot.identity
+                if (snapshot.identity and not session_agy_keys)
                 else f" ({tag})"
             )
             badge, color = f"{base}{detail}", COLOR_GREEN
@@ -484,17 +512,20 @@ async def run_login_flow(
     return return_code
 
 
-def mask_email_short(email: str) -> str:
-    """Format account email without hiding distinguishing prefixes (`<= 34` chars shown in full)."""
+def mask_email_short(email: str, *, max_len: int = 34) -> str:
+    """Format account email without hiding distinguishing prefixes (`<= max_len` chars shown in full)."""
     cleaned = email.strip()
-    if len(cleaned) <= 34:
+    if len(cleaned) <= max_len:
         return cleaned
     if "@" not in cleaned:
-        return cleaned[:31] + "…"
+        return cleaned[: max(4, max_len - 3)] + "…"
     local_part, domain_part = cleaned.split("@", 1)
-    keep_length = max(8, 33 - len(domain_part) - 2)
+    keep_length = max(6, max_len - 1 - len(domain_part) - 2)
     prefix = local_part[:keep_length] + "…" if len(local_part) > keep_length else local_part
-    return f"{prefix}@{domain_part}"
+    candidate = f"{prefix}@{domain_part}"
+    if len(candidate) > max_len:
+        return candidate[: max(4, max_len - 1)] + "…"
+    return candidate
 
 
 async def dispatch_pane_action(

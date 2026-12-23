@@ -355,20 +355,42 @@ def snapshot_session_skills(
     skills_container = root / "skills"
     skills_container.mkdir(mode=0o700, parents=True, exist_ok=True)
 
-    merged_by_slug: dict[str, SnapshottedSkill] = {item.slug: item for item in existing}
-    slug_by_source: dict[str, str] = {item.source_directory: item.slug for item in existing}
+    merged_by_slug: dict[str, SnapshottedSkill] = {}
+    slug_by_source: dict[str, str] = {}
+    slug_by_name: dict[str, str] = {}
+    stale_duplicate_dirs: list[Path] = []
+    for item in existing:
+        norm_existing_name = _sanitize_skill_slug(item.name or item.slug).lower()
+        canonical_slug = slug_by_name.get(norm_existing_name)
+        if canonical_slug is not None and canonical_slug != item.slug:
+            base_prefix = f"{canonical_slug}-"
+            if item.slug.startswith(base_prefix) and item.slug[len(base_prefix) :].isdecimal():
+                stale_duplicate_dirs.append(item.directory)
+                continue
+        merged_by_slug[item.slug] = item
+        slug_by_source[item.source_directory] = item.slug
+        if norm_existing_name:
+            slug_by_name.setdefault(norm_existing_name, item.slug)
+    for stale_dir in stale_duplicate_dirs:
+        if stale_dir.exists() and not stale_dir.is_symlink():
+            remove_directory_tree(stale_dir, ignore_errors=True)
 
     for skill in resolved_skills:
         source_str = str(skill.source_directory.resolve())
+        norm_skill_name = _sanitize_skill_slug(skill.name or skill.slug).lower()
         if source_str in slug_by_source:
             target_slug = slug_by_source[source_str]
+        elif norm_skill_name and norm_skill_name in slug_by_name:
+            target_slug = slug_by_name[norm_skill_name]
         elif skill.slug not in merged_by_slug:
             target_slug = skill.slug
         else:
             existing_item = merged_by_slug[skill.slug]
+            norm_existing = _sanitize_skill_slug(existing_item.name or existing_item.slug).lower()
             if (
                 existing_item.source_directory == source_str
                 or skill.source_directory.resolve() == existing_item.directory.resolve()
+                or norm_existing == norm_skill_name
             ):
                 target_slug = skill.slug
             else:
@@ -390,6 +412,8 @@ def snapshot_session_skills(
         )
         merged_by_slug[target_slug] = snapshotted
         slug_by_source[source_str] = target_slug
+        if norm_skill_name:
+            slug_by_name[norm_skill_name] = target_slug
 
     if not additive:
         active_slugs = set(merged_by_slug)

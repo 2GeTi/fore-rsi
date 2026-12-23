@@ -167,7 +167,7 @@ ToastRack, ToastRack:ansi {
     height: 1;
     min-height: 1;
     border: none !important;
-    background: $surface !important;
+    background: $background !important;
     tint: transparent;
     text-style: bold !important;
 }
@@ -176,8 +176,8 @@ ToastRack, ToastRack:ansi {
 #graph-zoom > #graph-zoom-reset { width: 8; min-width: 8; color: #2f6fed; }
 #toggle-details { width: 5; min-width: 5; margin-right: 2; padding: 0; color: #2f6fed; }
 #toggle-details:hover, #graph-zoom > Button:hover {
-    background: #2563eb !important;
-    color: #ffffff !important;
+    background: $background !important;
+    color: #2f6fed !important;
 }
 #graph-zoom > Button:disabled,
 #graph-zoom > Button:disabled:hover,
@@ -185,7 +185,7 @@ ToastRack, ToastRack:ansi {
     height: 1;
     min-height: 1;
     border: none !important;
-    background: $surface !important;
+    background: $background !important;
     color: $text-disabled !important;
     tint: transparent;
     text-style: dim !important;
@@ -233,15 +233,15 @@ ToastRack, ToastRack:ansi {
     color: #ffffff !important;
 }
 .pause-secondary-btn {
-    background: $panel !important;
+    background: $background !important;
     color: $text !important;
     text-style: bold;
 }
 .pause-secondary-btn:hover,
 .pause-secondary-btn:focus,
 .pause-secondary-btn.-active {
-    background: #2563eb !important;
-    color: #ffffff !important;
+    background: $background !important;
+    color: #2f6fed !important;
     text-style: bold;
 }
 #progress-panels { height: 1fr; }

@@ -132,8 +132,8 @@ forersi stop --ssh gpu-box --session sglang-opt
 | `PI_CODING_AGENT_DIR` | 覆盖 Pi 配置目录（默认 `~/.pi/agent`） |
 | `CODEX_HOME` | 覆盖 Codex 配置目录 |
 | `CLAUDE_CONFIG_DIR` | 覆盖 Claude Code 配置目录 |
-| `OPENAI_API_KEY`、`ANTHROPIC_API_KEY`、`CLAUDE_CODE_OAUTH_TOKEN`、`GEMINI_API_KEY`、`GOOGLE_API_KEY` | 启动或 `resume` 时读取的后端认证密钥；`agy` 后端同时支持写入 `<session>/runtime/harnesses/agy/api_key`（`0600`）或携带新 `GEMINI_API_KEY` 执行 `forersi resume` 原地热更新，无需重启 `forersi-terminal` |
-| `GEMINI_API_KEYS` | 以逗号或空白分隔的显式 `GEMINI_API_KEY` 密钥池，按 `--harness agy` 成员槽位确定性分片固定（可由会话目录 `<session>/runtime/harnesses/agy/api_keys.json` 或 `api_key` 单独覆盖，并在回合边界热加载） |
+| `OPENAI_API_KEY`、`ANTHROPIC_API_KEY`、`CLAUDE_CODE_OAUTH_TOKEN`、`GEMINI_API_KEY`、`GOOGLE_API_KEY` | 启动或 `resume` 时读取的后端认证密钥；`agy` 后端同时支持在账号与预算面板切换、写入 `<session>/runtime/harnesses/agy/api_key`（`0600`）或携带新 `GEMINI_API_KEY` 执行 `forersi resume` 原地热更新，无需重启 `forersi-terminal` |
+| `GEMINI_API_KEYS` | 以逗号或空白分隔的显式 `GEMINI_API_KEY` 密钥池，按 `--harness agy` 成员槽位确定性分片固定（可在账号与预算面板或 `<session>/runtime/harnesses/agy/api_keys.json` 按会话在线切换本机 OAuth 订阅与多密钥模式，并在回合边界热加载） |
 | `DEEPSEEK_API_KEY`、`OPENROUTER_API_KEY`、`MOONSHOT_API_KEY` | 供 Pi 调用模型及在账号与预算面板中查询可用余额的密钥 |
 | `AGY_ADC_AUTH` | 设为 `true` 时使用 Google Cloud ADC（`gcloud auth application-default login`）认证 Antigravity |
 | `CLAUDE_CODE_MAX_CONTEXT_TOKENS`、`CLAUDE_CODE_DISABLE_1M_CONTEXT`、`CLAUDE_CODE_AUTO_COMPACT_WINDOW`、`CLAUDE_AUTOCOMPACT_PCT_OVERRIDE` | 控制 Claude Code 1M 长上下文开关、自定义网关容量上限或自动压缩阈值 |

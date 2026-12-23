@@ -30,6 +30,7 @@ from forersi.agent_runtimes.account_profiles import (
     read_json_dict,
     sign_out_active_profile,
 )
+from forersi.agent_runtimes.antigravity.runtime import AntigravityAgentRuntime
 from forersi.agent_runtimes.quota_monitor import refresh_account
 from forersi.agent_runtimes.usage import (
     SessionUsageSummary,
@@ -172,12 +173,19 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
             height: auto;
             margin-bottom: 1;
         }
+        #budget-dialog.-narrow .profile-row {
+            layout: vertical;
+        }
+        #budget-dialog.-narrow .profile-row > ItemGrid {
+            width: 100%;
+        }
         .profile-chip {
             height: auto;
             width: auto;
         }
         .account-provider {
-            width: 22;
+            width: 25;
+            margin-right: 1;
             min-width: 0;
             overflow: hidden;
             text-wrap: nowrap;
@@ -185,6 +193,33 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
             height: 1;
             text-style: bold;
             content-align: left middle;
+        }
+        #budget-dialog.-narrow .account-provider {
+            width: 17;
+        }
+        #agy-auth-row {
+            layout: horizontal;
+            height: auto;
+            margin-bottom: 1;
+            align-vertical: middle;
+        }
+        #agy-auth-row.-stacked {
+            layout: vertical;
+        }
+        #agy-auth-head {
+            width: auto;
+            height: 1;
+            align-vertical: middle;
+        }
+        #agy-auth-key-row {
+            width: 1fr;
+            height: 1;
+            align-vertical: middle;
+        }
+        #agy-auth-row.-stacked > #agy-auth-key-row {
+            width: 100%;
+            margin-top: 1;
+            padding-left: 2;
         }
         .account-status {
             width: 1fr;
@@ -480,6 +515,7 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
                 ),
                 pause_diag=pause_diag,
                 paused_on_quota=(harness_key in paused_harnesses),
+                session_directory=self.session_directory,
                 remote_ssh=self.is_remote_ssh,
             )
             for harness_key in ALL_HARNESS_KEYS
@@ -565,10 +601,14 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
         self.sync_preset_bar_layout(event.size.width)
 
     def sync_preset_bar_layout(self, viewport_width: int | None = None) -> None:
-        """Keep all 7 role-preset buttons on 1 row when wide (`>= 98`) and 2 unclipped rows when narrow."""
+        """Keep preset and auth rows on 1 row when wide (`>= 98`) and 2 unclipped rows when narrow."""
         width = viewport_width if viewport_width is not None else self.size.width
         with suppress(NoMatches, WrongType):
+            self.query_one("#budget-dialog", Vertical).set_class(width < 88, "-narrow")
+        with suppress(NoMatches, WrongType):
             self.query_one("#preset-bar", Container).set_class(width < 98, "-stacked")
+        with suppress(NoMatches, WrongType):
+            self.query_one("#agy-auth-row", Container).set_class(width < 92, "-stacked")
 
     def query_subscription_quota(self, *, force: bool = False) -> None:
         """Refresh quota readings for all installed, signed-in harnesses."""
@@ -623,6 +663,30 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
             text = ""
         label.update(Text(text or ("额度未知" if self.is_zh else "Quota unknown")))
         label.display = True
+
+    def agy_oauth_button_label(self) -> Text:
+        """Return the bracketed label for the live Antigravity OAuth subscription switcher."""
+        agy_mode, _ = AntigravityAgentRuntime.describe_session_auth_mode(self.session_directory)
+        active = agy_mode == "oauth"
+        if self.is_zh:
+            return bracket_button_label("✓ OAuth 订阅" if active else "用 OAuth 订阅")
+        return bracket_button_label("✓ OAuth" if active else "Use OAuth")
+
+    def agy_api_keys_placeholder(self) -> str:
+        """Return a descriptive masked-input placeholder showing active slot-pinned key count."""
+        _, keys = AntigravityAgentRuntime.describe_session_auth_mode(self.session_directory)
+        if keys:
+            count = len(keys)
+            return (
+                f"已启用 {count} 把 Key（填入新 Key 可替换，逗号/空格分隔）"
+                if self.is_zh
+                else f"{count} key(s) active (enter comma/space-separated keys to replace)"
+            )
+        return (
+            "填入 1 或多把 Gemini API Key（逗号/空格分隔，按槽位固定分流）"
+            if self.is_zh
+            else "1+ Gemini API keys (comma/space-separated, pinned per slot)"
+        )
 
     def caps_toggle_label(self) -> Text:
         """Return the bracketed label for the collapsible per-backend cap toggle."""
@@ -766,6 +830,33 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
                             yield logout_spacer
 
                         yield Static(id=f"quota-{harness_key}", classes="account-quota")
+                        if harness_key == "antigravity":
+                            with Container(id="agy-auth-row"):
+                                with Horizontal(id="agy-auth-head"):
+                                    yield Static(
+                                        Text("  认证模式" if is_zh else "  Auth mode", style="dim"),
+                                        classes="account-provider",
+                                    )
+                                    yield Button(
+                                        self.agy_oauth_button_label(),
+                                        id="btn-agy-use-oauth",
+                                        classes="preset-btn",
+                                    )
+                                with Horizontal(id="agy-auth-key-row"):
+                                    yield Input(
+                                        value="",
+                                        password=True,
+                                        placeholder=self.agy_api_keys_placeholder(),
+                                        id="in-agy-api-keys",
+                                        classes="role-input",
+                                    )
+                                    yield Button(
+                                        bracket_button_label(
+                                            "应用 Key" if is_zh else "Apply Key(s)"
+                                        ),
+                                        id="btn-agy-apply-keys",
+                                        classes="quick-btn",
+                                    )
                         if harness_key in ISOLATED_PROFILE_HARNESSES:
                             yield SavedProfileRow(harness_key, is_zh=is_zh)
 
@@ -1046,6 +1137,14 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
                 )
                 self.app.notify(notice_text, timeout=4.0, markup=False)
             return
+        if button_id == "btn-agy-use-oauth":
+            if not self.is_remote_ssh:
+                await self.apply_agy_oauth_mode()
+            return
+        if button_id == "btn-agy-apply-keys":
+            if not self.is_remote_ssh:
+                await self.apply_agy_api_keys_from_input()
+            return
         if button_id.startswith("btn-login-"):
             if self.is_remote_ssh:
                 return
@@ -1147,6 +1246,7 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
                 ),
                 pause_diag=self.pause_diag,
                 paused_on_quota=(harness_key in paused_harnesses),
+                session_directory=self.session_directory,
             )
             self.account_statuses[harness_key] = account_status
             self.query_one(f"#acct-head-{harness_key}", Static).update(
@@ -1166,6 +1266,68 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
                 ).display = not account_status.signed_in
         for row in self.query(SavedProfileRow):
             await row.reload_profiles()
+        with suppress(NoMatches, WrongType):
+            self.query_one("#btn-agy-use-oauth", Button).label = self.agy_oauth_button_label()
+            self.query_one("#in-agy-api-keys", Input).placeholder = self.agy_api_keys_placeholder()
+
+    async def apply_agy_oauth_mode(self) -> None:
+        """Switch the session's `agy` auth mode back to local OAuth subscription live in place."""
+        error_widget = self.query_one("#budget-error", Static)
+        try:
+            await asyncio.to_thread(
+                AntigravityAgentRuntime.configure_session_agy_oauth,
+                self.session_directory,
+            )
+        except OSError as exc:
+            error_widget.update(str(exc))
+            return
+        error_widget.update("")
+        with suppress(NoMatches, WrongType):
+            self.query_one("#in-agy-api-keys", Input).value = ""
+        self.clear_account_quota("antigravity")
+        await self.refresh_account_statuses()
+        self.query_account_quota("antigravity", force=True)
+        notice_text = (
+            "已切换 agy 为本机 OAuth 订阅（运行中成员下一轮热生效）"
+            if self.is_zh
+            else "Switched agy to local OAuth subscription (live on next turn)"
+        )
+        self.app.notify(notice_text, timeout=4.0, markup=False)
+
+    async def apply_agy_api_keys_from_input(self) -> bool:
+        """Validate and persist 1+ slot-pinned Gemini API keys (`0o600`) from `#in-agy-api-keys`."""
+        error_widget = self.query_one("#budget-error", Static)
+        input_widget = self.query_one("#in-agy-api-keys", Input)
+        try:
+            keys = AntigravityAgentRuntime.parse_gemini_api_keys_input(input_widget.value)
+            saved_keys = await asyncio.to_thread(
+                AntigravityAgentRuntime.configure_session_agy_api_keys,
+                self.session_directory,
+                keys,
+            )
+        except (ValueError, OSError) as exc:
+            error_widget.update(str(exc))
+            return False
+        error_widget.update("")
+        input_widget.value = ""
+        self.clear_account_quota("antigravity")
+        await self.refresh_account_statuses()
+        count = len(saved_keys)
+        notice_text = (
+            (
+                f"已启用 {count} 把 Gemini API Key 按槽位固定分流（运行中成员下一轮热生效）"
+                if count > 1
+                else "已启用 Gemini API Key（运行中成员下一轮热生效）"
+            )
+            if self.is_zh
+            else (
+                f"Applied {count} slot-pinned Gemini API keys (live on next turn)"
+                if count > 1
+                else "Applied Gemini API key (live on next turn)"
+            )
+        )
+        self.app.notify(notice_text, timeout=4.0, markup=False)
+        return True
 
     def adjust_role_concurrency(self, role_index: int, delta: int) -> None:
         """Increment or decrement total active concurrency on `role_index` (`min = 1`)."""
@@ -1310,6 +1472,19 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
             self.dismiss(None)
             return
         try:
+            if not self.is_remote_ssh:
+                with suppress(NoMatches, WrongType):
+                    raw_agy_keys = self.query_one("#in-agy-api-keys", Input).value.strip()
+                    if raw_agy_keys:
+                        parsed_keys = AntigravityAgentRuntime.parse_gemini_api_keys_input(
+                            raw_agy_keys
+                        )
+                        await asyncio.to_thread(
+                            AntigravityAgentRuntime.configure_session_agy_api_keys,
+                            self.session_directory,
+                            parsed_keys,
+                        )
+                        self.query_one("#in-agy-api-keys", Input).value = ""
             new_time = parse_duration_input(self.query_one("#in-time-budget", Input).value)
             new_cost = parse_usd_input(self.query_one("#in-cost-budget", Input).value)
             new_tokens = parse_token_input(self.query_one("#in-token-budget", Input).value)

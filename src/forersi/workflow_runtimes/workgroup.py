@@ -12,6 +12,11 @@ from typing import TYPE_CHECKING
 
 from pydantic import BaseModel, ConfigDict
 
+from forersi.agent_runtimes import canonical_harness_name
+from forersi.agent_runtimes.usage_store import (
+    next_seat_member_name,
+    parse_member_seat_and_generation,
+)
 from forersi.workflow_runtimes.base_agent import AgentState, BaseAgent
 from forersi.workflow_runtimes.step_tools import InboxMessage, coalesce_inbox_messages
 
@@ -64,17 +69,32 @@ class Workgroup:
         """Return active and dormant members of `role` currently registered in this workgroup."""
         return [agent for agent in self.agents.values() if isinstance(agent, role)]
 
-    def pop_saved_member_name(self, role_prefix: str) -> str | None:
-        """Pop the earliest unused saved member name matching `role_prefix` (`<role>` or `<role>-N`)."""
-        for idx, candidate in enumerate(self.saved_member_names):
+    def peek_saved_member_name(self, role_prefix: str) -> str | None:
+        """Return the earliest unused saved member name matching `role_prefix` without removing it."""
+        for candidate in self.saved_member_names:
             if candidate in self.agents:
                 continue
-            if candidate == role_prefix or (
-                candidate.startswith(f"{role_prefix}-")
-                and candidate.removeprefix(f"{role_prefix}-").isdecimal()
-            ):
-                return self.saved_member_names.pop(idx)
+            if parse_member_seat_and_generation(candidate)[0] == role_prefix:
+                return candidate
         return None
+
+    def allocate_successor_member_name(self, prior_name: str) -> str:
+        """Return the next seat-preserving successor name (`explorer-9` -> `explorer-9-2`)."""
+        retired_short = {
+            full_key.partition("/")[2] or full_key for full_key in self.retired_records
+        }
+        occupied = {
+            *self.agents.keys(),
+            *self.saved_member_names,
+            *self.saved_agent_names.values(),
+            *retired_short,
+        }
+        return next_seat_member_name(prior_name, occupied)
+
+    def consume_saved_member_name(self, agent_name: str) -> None:
+        """Remove `agent_name` from `self.saved_member_names` once member startup succeeds."""
+        if agent_name in self.saved_member_names:
+            self.saved_member_names.remove(agent_name)
 
     def pop_saved_inbox(
         self,
@@ -99,10 +119,7 @@ class Workgroup:
         for candidate_name in tuple(self.saved_inboxes):
             if candidate_name in reserved_names:
                 continue
-            if candidate_name == role_prefix or (
-                candidate_name.startswith(f"{role_prefix}-")
-                and candidate_name.removeprefix(f"{role_prefix}-").isdecimal()
-            ):
+            if parse_member_seat_and_generation(candidate_name)[0] == role_prefix:
                 orphaned = self.saved_inboxes.pop(candidate_name, None)
                 if orphaned:
                     return list(orphaned)
@@ -178,19 +195,17 @@ class Workgroup:
         if roles:
             return all(
                 any(
-                    isinstance(agent, role)
-                    and agent.state not in (AgentState.RETIRED, AgentState.FAILED)
+                    isinstance(agent, role) and not agent.state.is_terminal
                     for agent in self.agents.values()
                 )
                 for role in roles
             )
         return bool(self.agents) and all(
-            agent.state not in (AgentState.RETIRED, AgentState.FAILED)
-            for agent in self.agents.values()
+            not agent.state.is_terminal for agent in self.agents.values()
         )
 
     async def reactivate_members(self, workflow: BaseWorkflow) -> bool:
-        """Reactivate dormant `RETIRED` members in place, discarding only failed or quota-ineligible ones."""
+        """Reactivate dormant `RETIRED` or quota-recovered `is_paused_like` members in place."""
         await self.discard_failed_members()
         for agent in tuple(self.agents.values()):
             if (
@@ -198,6 +213,13 @@ class Workgroup:
                 and not await workflow.agent_scheduler.reactivate_agent(agent)
             ):
                 await self.discard_member(agent)
+            elif agent.state.is_paused_like and not workflow.standby:
+                cfg = agent.agent_runtime.agent_config
+                if not workflow.agent_scheduler.is_pair_exhausted(
+                    canonical_harness_name(cfg.harness),
+                    cfg.model,
+                ):
+                    await agent.set_state(agent.idle_state)
         return self.has_active_members()
 
     async def close_members(self) -> None:
@@ -213,8 +235,18 @@ class Workgroup:
             if isinstance(result, BaseException):
                 raise result
 
-    async def discard_member(self, agent: BaseAgent) -> None:
+    async def discard_member(
+        self,
+        agent: BaseAgent,
+        *,
+        forget_saved_name: bool = False,
+    ) -> None:
         """Close `agent`, archive its conversation transcript paths, and remove it from `self.agents`."""
+        if forget_saved_name:
+            if self.saved_agent_names.get(agent.role_name) == agent.agent_name:
+                self.saved_agent_names.pop(agent.role_name, None)
+            if agent.agent_name in self.saved_member_names:
+                self.saved_member_names.remove(agent.agent_name)
         prior_files = agent.agent_runtime.conversation_files()
         try:
             await agent.close()
@@ -229,19 +261,22 @@ class Workgroup:
             self.agents.pop(agent.agent_name, None)
 
     async def discard_failed_members(self) -> list[BaseAgent]:
-        """Close and remove any `FAILED` members, clearing their `saved_agent_names` for fresh replacement."""
+        """Close and remove any `FAILED` members, assigning seat-preserving successor names."""
         failed = [agent for agent in self.agents.values() if agent.state == AgentState.FAILED]
         if not failed:
             return []
+        successor_by_role: dict[str, str] = {}
         for agent in failed:
             if self.saved_agent_names.get(agent.role_name) == agent.agent_name:
-                self.saved_agent_names.pop(agent.role_name, None)
-            if agent.agent_name in self.saved_member_names:
-                self.saved_member_names.remove(agent.agent_name)
+                successor_by_role[agent.role_name] = self.allocate_successor_member_name(
+                    agent.agent_name
+                )
         results = await asyncio.gather(
-            *(self.discard_member(agent) for agent in failed),
+            *(self.discard_member(agent, forget_saved_name=True) for agent in failed),
             return_exceptions=True,
         )
+        for role_key, next_name in successor_by_role.items():
+            self.saved_agent_names.setdefault(role_key, next_name)
         for result in results:
             if isinstance(result, BaseException):
                 raise result

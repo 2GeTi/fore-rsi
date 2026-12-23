@@ -158,7 +158,7 @@ def load_checkpoint(session_directory: Path) -> TaskDefaultWorkflowCheckpoint:
             checkpoint.agent_name_counters["coordinator"] = max(
                 checkpoint.agent_name_counters.get("coordinator", 0), 1
             )
-        elif match := re.fullmatch(r"([a-z0-9_]+)-(\d+)", agent_name):
+        elif match := re.fullmatch(r"([a-z0-9_]+)-(\d+)(?:-\d+)?", agent_name):
             role_prefix, index = match[1], int(match[2])
             checkpoint.agent_name_counters[role_prefix] = max(
                 checkpoint.agent_name_counters.get(role_prefix, 0), index

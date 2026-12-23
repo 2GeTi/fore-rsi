@@ -117,7 +117,7 @@ from forersi.workflow_runtimes.workspace_reclamation import reclaim_retired_work
 CoordinatorT = TypeVar("CoordinatorT", bound="BaseAgent")
 
 OPERATOR_INTENT_FILENAME = "operator_intent.md"
-SESSION_RECOVERY_PREFIX = "Picking back up from an earlier session"
+SESSION_RECOVERY_COALESCE_KEY = "session_recovery"
 SCHEDULING_TASK_FIELDS: dict[str, Any] = {
     "agent_team": {
         "roles",
@@ -786,7 +786,10 @@ class TaskPoolWorkflow(BaseWorkflow):
             self.resume = True
         if self.on_resumed is not None:
             self.on_resumed()
-        if self.coordinator is not None and self.coordinator.state == AgentState.PAUSED:
+        if self.coordinator is not None and self.coordinator.state in (
+            AgentState.PAUSED,
+            AgentState.QUOTA_EXHAUSTED,
+        ):
             await self.coordinator.set_state(AgentState.READY)
         self.was_activated = True
         self.active_event.set()
@@ -913,7 +916,10 @@ class TaskPoolWorkflow(BaseWorkflow):
                                 "with `submit_task`."
                             )
                     if self.coordinator is not None:
-                        if self.coordinator.state == AgentState.PAUSED:
+                        if self.coordinator.state in (
+                            AgentState.PAUSED,
+                            AgentState.QUOTA_EXHAUSTED,
+                        ):
                             await self.coordinator.set_state(AgentState.READY)
                         await self.coordinator.agent_runtime.activate_for_viewer()
                         terminal_id = self.coordinator.agent_runtime.terminal_id
@@ -971,17 +977,17 @@ class TaskPoolWorkflow(BaseWorkflow):
             )
         if self.standby:
             return (
-                f"{SESSION_RECOVERY_PREFIX}{rev_clause} — we are paused in standby ({reason}). "
+                f"We are paused in standby{rev_clause} ({reason}). "
                 "Team execution stays paused until the user confirms how they would like to "
                 f"proceed; once confirmed, {next_action}"
             )
         if needs_operator_update:
             return (
-                f"{SESSION_RECOVERY_PREFIX}{rev_clause} ({reason}). "
+                f"This session previously stopped{rev_clause} ({reason}). "
                 f"Wait for the user's instructions, then {next_action}"
             )
         return (
-            f"{SESSION_RECOVERY_PREFIX}{rev_clause} — in-flight workgroups and tasks are "
+            f"Session resumed{rev_clause}; in-flight workgroups and tasks are "
             "continuing where they left off."
         )
 
@@ -999,7 +1005,7 @@ class TaskPoolWorkflow(BaseWorkflow):
         coordinator.inbox = [
             entry
             for entry in coordinator.inbox
-            if not str(entry.get("message", "")).startswith(SESSION_RECOVERY_PREFIX)
+            if entry.get("coalesce_key") != SESSION_RECOVERY_COALESCE_KEY
         ]
         notice = self.build_resume_notice(needs_operator_update=True)
         prompt = (
@@ -1865,7 +1871,11 @@ class BaseCoordinatorAgent(BaseAgent):
         await scheduler.report_quota_exhausted(self, reason=str(quota_errors[0]))
         if scheduler.is_pair_exhausted(harness, agent_config.model):
             return False
-        if self.state == AgentState.FAILED:
+        if self.state in (
+            AgentState.FAILED,
+            AgentState.PAUSED,
+            AgentState.QUOTA_EXHAUSTED,
+        ):
             await self.set_state(self.idle_state)
         reconnected = await self.refresh_tools_if_needed()
         if (

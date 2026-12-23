@@ -3,7 +3,7 @@ SPDX-License-Identifier: Apache-2.0
 SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 #}
 
-Let's pick our next exploration direction (`SELECT_DIRECTION`) for `{{ task_file }}`. Aim for a bottleneck with enough headroom under the scoring formula to close a real chunk of the gap to external baselines and user targets, note which official framework tutorial or primary source code you will read before editing, and plan a `~10-15s` capability probe plus an early `Experimenter` `screen` check so we don't burn budget on tiny tweaks that cannot move the needle. Calling `{{ tool | default("submit_exploration_item") }}` moves straight into `IMPLEMENT_AND_PROBE` without waiting.
+Let's pick our next exploration direction for `{{ task_file }}`. Aim for a bottleneck with enough headroom under the scoring formula to close a real chunk of the gap to external baselines and user targets, note which official framework tutorial or primary source code you will read before editing, and plan a `~10-15s` capability probe plus an early `Experimenter` `screen` check so we don't burn budget on tiny tweaks that cannot move the needle. Calling `{{ tool | default("submit_exploration_item") }}` moves straight into implementation without waiting.
 
 {% if suggested_direction is defined and suggested_direction %}- Requested direction from the user or Coordinator: {{ suggested_direction }}
 {% endif %}{% if starting_anchors is defined and starting_anchors %}- Starting workspaces ready to branch from (see `{{ frontier_brief_path }}` for the full history of `mature` and `retired` nodes; list your settled anchor(s) in `parent_exploration_ids` and pick which workspace to clone via `primary_parent_id`):
@@ -13,8 +13,7 @@ Let's pick our next exploration direction (`SELECT_DIRECTION`) for `{{ task_file
 {% endif %}{% if comparison_catalog is defined and comparison_catalog %}- Current scores against `#0` and external baselines/targets: {{ comparison_catalog | human_catalog }}.
 {% endif %}{% if settled_since_primary_advance | default(0) > 0 %}- Recent frontier pace: {{ settled_since_primary_advance }} hardware-evaluated node(s) have settled since our last frontier or milestone advance.
 {% endif %}{% if pace_telemetry is defined and pace_telemetry %}- Session runtime and spend so far: {{ pace_telemetry | human_pace }}.
-{% endif %}- Session files on disk: task requirements `{{ operator_intent_path }}`, frontier brief `{{ frontier_brief_path }}`, target profile `{{ target_profile_path }}`, external landmarks `{{ reference_landmarks_path }}`, research corpus `{{ research_corpus_path }}`, runbook `{{ runbook_path }}`.
-{% if untested_corpus_leads is defined and untested_corpus_leads %}- Untested primary leads in `shared/research_corpus.md`: {{ untested_corpus_leads | human_list(code=true) }}.
+{% endif %}{% if untested_corpus_leads is defined and untested_corpus_leads %}- Untested primary leads in `shared/research_corpus.md`: {{ untested_corpus_leads | human_list(code=true) }}.
 {% endif %}
 {% include "principles/periodic_principles_refresh.j2" %}
 How to choose a worthwhile next move:

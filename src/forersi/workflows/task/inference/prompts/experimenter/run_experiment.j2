@@ -3,7 +3,7 @@ SPDX-License-Identifier: Apache-2.0
 SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 #}
 {% extends "task-default/experimenter/run_experiment.j2" %}
-{% block extra_run_context %}Inference compiler/weight cache: `{{ inference_cache_dir }}`{% if session_skills_directory %} | Snapshotted inference skills: `{{ session_skills_directory }}`{% endif %} | Inference KB: `{{ inference_kb_dir }}`
+{% block extra_run_context %}- Inference compiler/weight cache: `{{ inference_cache_dir }}`{% if session_skills_directory %} | Snapshotted inference skills: `{{ session_skills_directory }}`{% endif %} | Inference KB: `{{ inference_kb_dir }}`
 {% endblock %}
 {% block domain_execution_rules %}Inference execution rules:
 - Check free accelerators (`nvidia-smi`, `rocm-smi`, `mx-smi`, or `npu-smi`), per-host `MemAvailable`, `peer_active_experiments`, and shared locks before placing runs (recording `host`, devices, port, `<cache_dir>/<hostname>/`-isolated writable compiler-cache mounts on shared NFS/Lustre volumes, and warm weight/server state in `claim_experiment` / `track_experiment` `note`, or deferring via `state="waiting_for_capacity"` when saturated), and restrict file searches strictly to session-owned directories.

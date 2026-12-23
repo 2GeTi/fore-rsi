@@ -214,15 +214,19 @@ def measurement_parent_gains(
     *,
     baselines: Mapping[ComparisonKey, MeasuredBaseline],
     items_by_id: Mapping[str, ExplorationItem],
+    allow_reference: bool = False,
 ) -> list[float]:
     """Return percentage deltas comparing `measurement` against the nearest measured ancestor on each parent branch."""
     key = comparison_key(measurement)
+    allowed_statuses = ("valid", "reference") if allow_reference else ("valid",)
     gains: list[float] = []
     seen_roots: set[str] = set()
     for direct_pid in dict.fromkeys(item.parent_exploration_ids):
         control = next((c for c in measurement.parents if c.exploration_id == direct_pid), None)
         if control is not None:
-            delta = relative_improvement_percent(measurement, control.value)
+            delta = relative_improvement_percent(
+                measurement, control.value, allow_reference=allow_reference
+            )
             if delta is not None:
                 gains.append(delta)
             continue
@@ -238,21 +242,25 @@ def measurement_parent_gains(
                 if (base := baselines.get(key)) is not None:
                     ref_value = base.value
             elif (anc_item := items_by_id.get(pid)) is not None:
-                valid_match = next(
+                matched = next(
                     (
                         m
                         for m in anc_item.measurements
-                        if comparison_key(m) == key and m.status == "valid" and m.value is not None
+                        if comparison_key(m) == key
+                        and m.status in allowed_statuses
+                        and m.value is not None
                     ),
                     None,
                 )
-                if valid_match is not None:
-                    ref_value = valid_match.value
+                if matched is not None:
+                    ref_value = matched.value
                 else:
                     queue.extend(anc_item.parent_exploration_ids)
             if ref_value is not None and pid not in seen_roots:
                 seen_roots.add(pid)
-                delta = relative_improvement_percent(measurement, ref_value)
+                delta = relative_improvement_percent(
+                    measurement, ref_value, allow_reference=allow_reference
+                )
                 if delta is not None:
                     gains.append(delta)
     return gains
@@ -672,6 +680,7 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "{active} (span {span})": "{active}（跨度 {span}）",
     "Adopted conditions": "采纳工况",
     "Exploration graph": "探索图",
+    "Oversight steps": "巡检步骤",
     "Agent team": "团队",
     "Progress charts": "进展曲线",
     "Milestones": "里程碑演进",
@@ -730,8 +739,12 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Queued": "排队中",
     "Sign in required": "需登录",
     "Sign in required ({harnesses})": "需登录（{harnesses}）",
+    "Quota exhausted": "额度耗尽",
+    "quota exhausted": "额度耗尽",
     "Waiting": "等待中",
     "Idle": "休眠",
+    "Retired": "已退役",
+    "retired": "已退役",
     "Finished": "已结束",
     "{count} reviews": "已发 {count} 份报告",
     "Team": "负责组",

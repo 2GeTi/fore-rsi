@@ -75,7 +75,7 @@ from forersi.workflow_runtimes.session_location import (
 )
 from forersi.workflow_runtimes.task import Task, TaskRevision, TaskStop
 from forersi.workflow_runtimes.task_pool_workflow import (
-    SESSION_RECOVERY_PREFIX,
+    SESSION_RECOVERY_COALESCE_KEY,
     TaskPoolWorkflow,
     append_decision_ledger_entry,
     decision_ledger_file_path,
@@ -363,12 +363,10 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             saved_coordinator_name=self.checkpoint.coordinator_name,
         )
         if self.resume and (self.standby or not needs_operator_update):
-            coordinator.inbox = [
-                e
-                for e in coordinator.inbox
-                if not str(e.get("message", "")).startswith(SESSION_RECOVERY_PREFIX)
-            ]
-            coordinator.add_to_inbox(self.build_resume_notice(needs_operator_update))
+            coordinator.add_to_inbox(
+                self.build_resume_notice(needs_operator_update),
+                coalesce_key=SESSION_RECOVERY_COALESCE_KEY,
+            )
 
         self.subflow_tasks.create_task(self.watch_stop_requests())
         self.subflow_tasks.create_task(self.watch_resume_requests())

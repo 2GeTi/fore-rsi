@@ -132,29 +132,6 @@ KNOWN_UPPER_TOKENS: frozenset[str] = frozenset(
         "vram",
     }
 )
-GENERIC_PLACEHOLDER_RE = re.compile(
-    r"^(?:baseline|root|initial|官方基线|初始基线|基线|(?:方案|候选|节点|突破|实验|node|item|candidate|step|trial)\s*#?\d+)$",
-    re.IGNORECASE,
-)
-CJK_CLAUSE_SPLIT_RE = re.compile(r"[与及、+➕/（(：:—]|--")
-LATIN_CLAUSE_SPLIT_RE = re.compile(
-    r"\s+(?:and|with|via|using|plus|\+|&|—|--|-)\s+|\s*[(:+]\s*",
-    re.IGNORECASE,
-)
-CJK_HYPE_PREFIX_RE = re.compile(
-    r"^(?:极窄|极短|极低|极简|极速|超低|超高|超快|紧凑|全新|高效|深度|全局|自适应|流式|原地)+"
-)
-CJK_FILLER_SUFFIX_RE = re.compile(
-    r"(?:优化方案|电路设计|编译方案|架构设计|综合电路|解码电路|电路|方案|优化|设计|实现|机制|算法)$"
-)
-LATIN_HYPE_PREFIX_RE = re.compile(
-    r"^(?:ultra[-\s]?fast|ultra[-\s]?low|novel|efficient|adaptive|advanced|compact|fast)\s+",
-    re.IGNORECASE,
-)
-LATIN_FILLER_SUFFIX_RE = re.compile(
-    r"\s+(?:optimization|implementation|strategy|pipeline|architecture|mechanism|design|circuit)s?$",
-    re.IGNORECASE,
-)
 
 ZH_METRIC_STEMS: dict[str, str] = {
     "output_token_throughput": "输出吞吐量",
@@ -636,7 +613,9 @@ def select_milestone_chain(
                     exploration_id=row.exploration_id,
                     raw_value=row.measurement.value,
                     y=current_best_y,
-                    label=abbreviate_mechanism_label(row.item_name or ""),
+                    label=f"节点 #{row.exploration_id}"
+                    if meta.is_zh
+                    else f"Node #{row.exploration_id}",
                     parent_ids=tuple(row.parent_ids),
                     measured_at_seconds=row.measured_at_seconds,
                     node_duration_seconds=row.node_duration_seconds,
@@ -713,6 +692,7 @@ def compute_search_frontier(
                 )
             )
         else:
+            is_zh_label = bool(scale.y_label and contains_cjk(scale.y_label))
             jumps.append(
                 FrontierJump(
                     exploration_id=top_row.exploration_id,
@@ -720,7 +700,9 @@ def compute_search_frontier(
                     raw_value=top_raw,
                     y=top_y,
                     gain_delta=delta,
-                    label=abbreviate_mechanism_label(top_row.item_name or ""),
+                    label=f"节点 #{top_row.exploration_id}"
+                    if is_zh_label
+                    else f"Node #{top_row.exploration_id}",
                     node_duration_seconds=top_row.node_duration_seconds,
                 )
             )
@@ -1973,54 +1955,8 @@ def segment_intersects_bbox(p0: Point2D, p1: Point2D, bbox: Bbox, *, pad: float 
 
 
 # ---------------------------------------------------------------------------
-# Publication text abbreviation, visual widths, and number formatters
+# Visual widths and number formatters
 # ---------------------------------------------------------------------------
-
-
-def abbreviate_mechanism_label(raw_title: str) -> str:
-    """Distill a verbose branch title into a crisp 4-8 char CJK or 2-3 word technical shorthand."""
-    cleaned = " ".join(raw_title.strip().split())
-    cleaned = re.sub(r"^#\d+[\s:：·.-]*", "", cleaned).strip()
-    if not cleaned or GENERIC_PLACEHOLDER_RE.match(cleaned):
-        return ""
-
-    if contains_cjk(cleaned):
-        parts = [p.strip() for p in CJK_CLAUSE_SPLIT_RE.split(cleaned) if p.strip()]
-        clause = parts[0] if parts and len(parts[0]) >= 3 else cleaned
-        trimmed_pre = CJK_HYPE_PREFIX_RE.sub("", clause).strip()
-        if len(trimmed_pre) >= 4:
-            clause = trimmed_pre
-        trimmed_suf = CJK_FILLER_SUFFIX_RE.sub("", clause).strip()
-        if len(trimmed_suf) >= 4:
-            clause = trimmed_suf
-        if GENERIC_PLACEHOLDER_RE.match(clause):
-            return ""
-        if visual_text_units(clause) > 11.6:
-            return clip_by_visual_units(clause, 11.6)
-        return clause
-
-    parts = [p.strip() for p in LATIN_CLAUSE_SPLIT_RE.split(cleaned) if p.strip()]
-    clause = parts[0] if parts and len(parts[0]) >= 5 else cleaned
-    trimmed_pre = LATIN_HYPE_PREFIX_RE.sub("", clause).strip()
-    if len(trimmed_pre) >= 5:
-        clause = trimmed_pre
-    trimmed_suf = LATIN_FILLER_SUFFIX_RE.sub("", clause).strip()
-    if len(trimmed_suf) >= 5:
-        clause = trimmed_suf
-    if GENERIC_PLACEHOLDER_RE.match(clause):
-        return ""
-    if visual_text_units(clause) > 11.0:
-        words = clause.split()
-        acc: list[str] = []
-        for word in words:
-            trial = " ".join([*acc, word])
-            if acc and visual_text_units(trial) > 11.0:
-                break
-            acc.append(word)
-        clause = " ".join(acc)
-        if visual_text_units(clause) > 11.0:
-            clause = clip_by_visual_units(clause, 11.0)
-    return clause
 
 
 def join_bilingual_tokens(tokens: Sequence[str]) -> str:

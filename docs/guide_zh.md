@@ -253,7 +253,7 @@ ForeRSI 将单场会话的账单消耗与账号剩余额度分开记录，支持
 在本地运行中或可恢复的会话里，切到 `Work progress` 按 `b` 可打开账号与预算面板（已结束的根会话与 `--ssh` 远程镜像不查本机账号余量）：
 
 - 目录隔离多账号：在 Codex、Claude Code 与 Pi 下点击新增账号按钮，会在独立配置目录中调用原生 CLI 登录，不会覆盖宿主机全局默认凭据。登录成功才启用新账号，中途按 `Ctrl+C` 取消不影响原账号；运行中的成员会在回合边界平滑切换并保留对话上下文。
-- Antigravity 换号、单密钥热更新与多密钥分片：桌面端使用操作系统钥匙串保存单实例登录态，点击换号按钮会原地运行 `agy acp --login`。使用单把 `GEMINI_API_KEY` 时，直接更新 `<session>/runtime/harnesses/agy/api_key`（`0600`）或携带新 `GEMINI_API_KEY` 执行 `forersi resume --session <name>`，TUI 窗格与后台回合会原地热生效，无需重启终端服务。多槽位并发调用 API 触及单把密钥的每分钟输入 Token 上限时，可通过 `GEMINI_API_KEYS="keyA,keyB"` 或会话内 `<session>/runtime/harnesses/agy/api_keys.json`（写成 `["keyA", "keyB"]` 或 `{"keys": [...], "assignments": {"explorers/explorer-1": 0}}`）显式提供多把授权密钥；各成员槽位固定绑定同一把密钥以保留提示词缓存，运行中修改 `api_keys.json` 会在回合边界平滑生效，无需重启会话。
+- Antigravity 换号、在线切换 OAuth 订阅与多密钥分片：桌面端使用操作系统钥匙串保存单实例登录态，点击换号按钮会原地运行 `agy acp --login`。在面板内 Antigravity 下方的认证模式行中，你可以一键将会话切回本机 Antigravity OAuth 订阅，也可以填入一把或多把显式授权的 Gemini API Key（逗号或空格分隔，以 `0600` 权限写入 `<session>/runtime/harnesses/agy/api_keys.json`，或通过 `GEMINI_API_KEYS="keyA,keyB"` 及 `<session>/runtime/harnesses/agy/api_key` 传入）。ForeRSI 不会在 OAuth 订阅额度耗尽时自动滑落到付费 API 密钥池；显式启用密钥后，各成员槽位固定绑定同一把密钥以保留提示词缓存，运行中切换订阅或更新密钥会在各成员下一轮启动时直接热生效，无需暂停或重启会话。
 - 额度与 API 余额：面板展示 Codex、Claude Code 与 Antigravity 的滚动窗口剩余比例与重置时刻；当 Pi 启用标准 DeepSeek、OpenRouter 或 Moonshot 密钥时，同步展示可用余额。
 - 本地缓存刷新：查询结果在本地缓存 5 分钟，关闭面板后不会在后台轮询；需要最新读数时点击面板内的刷新按钮。
 
@@ -298,7 +298,7 @@ forersi --session nightly-run
 
 当会话因触达活跃时长、美元（默认 `$80`）或 Token 预算上限而暂停时，运行 `forersi --session nightly-run` 打开面板点击顶部提示栏的一键追加恢复按钮（或按 `b` 在账号与预算面板输入新上限并恢复）；也可以运行 `forersi resume --session nightly-run` 后在聊天窗让 Coordinator 上调预算（命令行的 `--budget` 参数仅用于 `forersi check` 预检）。
 
-当 Codex、Claude Code 或 Pi 的隔离账号触发额度上限或短期 OAuth 授权到期时，ForeRSI 会优先切换到同一后端仍有余量的备选账号，全部备选账号不可用后再递补同角色的后备模型。自动续跑默认关闭；开启 `--auto-resume-on-quota-reset` 或面板开关后，若宿主进程遭遇意外强杀也会从最新断点自动拉起，但不会误重启你手动暂停或用 `forersi stop` 停下的会话。
+当 Codex、Claude Code 或 Pi 的隔离账号触发额度上限或短期 OAuth 授权到期时，ForeRSI 会优先切换到同一后端仍有余量的备选账号，全部备选账号不可用后再递补同角色的后备模型；若当前没有可用的后备账号或后备模型，整场会话会保留各成员原有的名称、对话历史与在途实验租约原地暂停，换号或额度重置后恢复运行时直接在原成员槽位上接着往下跑。自动续跑默认关闭；开启 `--auto-resume-on-quota-reset` 或面板开关后，若宿主进程遭遇意外强杀也会从最新断点自动拉起，但不会误重启你手动暂停或用 `forersi stop` 停下的会话。
 
 在本机桌面从不支持 Kitty 内联 PNG 图表的终端启动交互会话时，若系统装有 Ghostty、Kitty 或 WezTerm（Windows 下为 WezTerm），ForeRSI 会自动切到该图形终端以支持顺滑鼠标操作与内联图表；希望留在当前终端时，启动前设置 `FORERSI_HOST_TERMINAL=current`。
 
@@ -387,7 +387,7 @@ forersi resume --session /data/runs/sglang-round1
 
 ### Work progress 界面与快捷键
 
-左侧边栏列出所有角色对话窗格、运行状态按钮、账号与预算入口，以及内嵌或关联的子会话列表。左侧边栏与 `Work progress` 的 Agent 团队拓扑卡片会明确区分 `运行中`（当前正在执行大模型回合）、`等待中`（零 Token 挂起等待后台在途实验、排队评测、独立 `Checker` 盲审或运行中的内层子会话唤醒）与 `休眠`（名下无任何在途等待工作的真正空闲态）。点击任意条目即可切换窗格；选中运行中的子会话或 `--ssh` 远端会话的 Coordinator 时，会按需直连其原生交互终端。
+左侧边栏列出所有角色对话窗格、运行状态按钮、账号与预算入口，以及内嵌或关联的子会话列表；右上角状态徽标同步展示累计花费、活跃运行时长及已配置的费用、Token 或时间预算上限。左侧边栏与 `Work progress` 的 Agent 团队拓扑卡片会明确区分 `运行中`（当前正在执行大模型回合）、`等待中`（零 Token 挂起等待后台在途实验、排队评测、独立 `Checker` 盲审或运行中的内层子会话唤醒）与 `休眠`（名下无任何在途等待工作的真正空闲态）。探索图节点卡片与实验对比表按 `#0` 声明的统一工况顺序排列，用绿色标示全量 `"valid"` 评测提升，用橘黄色标示 `"reference"` 快筛数值与相对 `#0` 或父节点的提升幅度。点击侧栏任意条目即可切换窗格：点击休眠或后台成员可从第 1 轮起按单行说话人前缀折叠浏览完整对话与工具记录，选中运行中的子会话或 `--ssh` 远端会话的 Coordinator 时则会按需直连其原生交互终端。
 
 在 `Work progress` 焦点下可直接使用的快捷键：
 
@@ -402,7 +402,7 @@ forersi resume --session /data/runs/sglang-round1
 | `Esc` 或 `Backspace` | 从子会话视图返回上一级父会话 |
 | `Ctrl+B` 松开再按 `q` | 退回当前 Shell 并保持运行中的团队继续在后台工作 |
 
-在进展曲线页中，默认的活跃时间视图会在得分曲线正下方对齐展示各角色成员的活动泳道，直观呈现每位成员负责的节点区间、实验评测占用窗口、已配置但未运行的角色、Watchdog 定期巡查与干预节点、离线暂停恢复边界，以及双层演进会话中的外层监督与内层任务联动轨迹。你也可以将横轴切换为评测步数、美元花费、模型调用次数、Token 总量或实验算力耗时，点击右上角高清图按钮即可用系统看图工具打开高清 PNG 图表。若当前终端不支持内联图形（如 macOS 自带 Terminal.app 或 iTerm2），点击概览页实验对比表的任意指标列标题即可直接打开对应 PNG 图表。
+在进展曲线页中，默认的活跃时间视图会在得分曲线（宽屏下右上角对齐展示最优值、较基线涨幅、参考线与有效点数摘要栏）正下方对齐展示各角色成员的活动泳道，直观呈现每位成员负责的节点区间、实验评测占用窗口、已配置但未运行的角色、Watchdog 定期巡查与干预节点、离线暂停恢复边界，以及双层演进会话中的外层监督与内层任务联动轨迹。你也可以将横轴切换为评测步数、美元花费、模型调用次数、Token 总量或实验算力耗时，点击右上角高清图按钮即可用系统看图工具打开高清 PNG 图表。若当前终端不支持内联图形（如 macOS 自带 Terminal.app 或 iTerm2），点击概览页实验对比表的任意指标列标题即可直接打开对应 PNG 图表。
 
 ### 实时 report.md 与进展图表
 

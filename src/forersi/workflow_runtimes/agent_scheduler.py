@@ -33,6 +33,7 @@ from forersi.agent_runtimes.account_profiles import (
     select_healthy_backup_profile,
 )
 from forersi.agent_runtimes.quota_monitor import query_depleted_profile_reset_at
+from forersi.agent_runtimes.usage_store import parse_member_seat_and_generation
 from forersi.config import AgentConfig, AgentHarness, CanonicalHarness, ReasoningEffort
 from forersi.workflow_runtimes.base_agent import AgentState, BaseAgent
 from forersi.workflow_runtimes.turn_errors import (
@@ -314,9 +315,7 @@ class AgentScheduler:
                 role_saved = workgroup.saved_agent_names.get(agent_class.role_name)
                 if saved_agent_name is not None and saved_agent_name not in workgroup.agents:
                     saved_name: str | None = saved_agent_name
-                    if saved_name in workgroup.saved_member_names:
-                        workgroup.saved_member_names.remove(saved_name)
-                elif (pooled_saved := workgroup.pop_saved_member_name(role_prefix)) is not None:
+                elif (pooled_saved := workgroup.peek_saved_member_name(role_prefix)) is not None:
                     saved_name = pooled_saved
                 elif role_saved is not None and role_saved not in workgroup.agents:
                     saved_name = role_saved
@@ -324,16 +323,15 @@ class AgentScheduler:
                     saved_name = None
                 if saved_name is not None:
                     agent_name = saved_name
+                    parsed_prefix, seat_num, _ = parse_member_seat_and_generation(saved_name)
                     if saved_name == role_prefix:
                         self.agent_name_counters[role_prefix] = max(
                             self.agent_name_counters[role_prefix], 1
                         )
-                    else:
-                        suffix = saved_name.removeprefix(f"{role_prefix}-")
-                        if suffix.isdecimal():
-                            self.agent_name_counters[role_prefix] = max(
-                                self.agent_name_counters[role_prefix], int(suffix)
-                            )
+                    elif parsed_prefix == role_prefix and seat_num > 0:
+                        self.agent_name_counters[role_prefix] = max(
+                            self.agent_name_counters[role_prefix], seat_num
+                        )
                 elif is_entry_agent and self.agent_name_counters[role_prefix] == 0:
                     self.agent_name_counters[role_prefix] = 1
                     agent_name = role_prefix
@@ -365,17 +363,17 @@ class AgentScheduler:
                 dormant=dormant,
                 system_prompt=agent.system_prompt,
             )
+            workgroup.consume_saved_member_name(agent_name)
             workflow.publish_agent_states()
         except BaseException as error:
             workgroup.agents.pop(agent_name, None)
             if unread := agent.take_inbox():
                 workgroup.stash_saved_inbox(agent_name, unread, prepend=True)
-            try:
-                await agent.set_state(AgentState.FAILED)
-            finally:
-                await self.release(agent)
-            if isinstance(error, AgentQuotaExhaustedError) and error.agent is None:
-                error.agent = agent
+            classified_error: AgentTurnError | None = None
+            if isinstance(error, AgentQuotaExhaustedError):
+                if error.agent is None:
+                    error.agent = agent
+                is_quota_error = True
             elif (
                 not workflow.shutting_down
                 and isinstance(error, TURN_RUNTIME_EXCEPTIONS)
@@ -386,10 +384,20 @@ class AgentScheduler:
                     if agent.agent_runtime.agent_config.model
                     else agent.get_full_name()
                 )
-                typed_error, _ = classify_turn_error(label, error, model_verified=False)
-                if isinstance(typed_error, AgentQuotaExhaustedError):
-                    typed_error.agent = agent
-                raise typed_error from error
+                classified_error, _ = classify_turn_error(label, error, model_verified=False)
+                is_quota_error = isinstance(classified_error, AgentQuotaExhaustedError)
+                if isinstance(classified_error, AgentQuotaExhaustedError):
+                    classified_error.agent = agent
+            else:
+                is_quota_error = False
+            try:
+                await agent.set_state(
+                    AgentState.QUOTA_EXHAUSTED if is_quota_error else AgentState.FAILED
+                )
+            finally:
+                await self.release(agent)
+            if classified_error is not None:
+                raise classified_error from error
             raise
 
         return agent
@@ -1079,8 +1087,8 @@ class AgentScheduler:
         return self.select_workgroup_to_retire([workgroup]) is None
 
     def is_agent_over_quota(self, agent: BaseAgent) -> bool:
-        """Return whether `agent` occupies a depleted, zeroed, or over-allocated `(role, settings)` slot."""
-        if agent.state in (AgentState.RETIRED, AgentState.FAILED):
+        """Return whether `agent` occupies a zeroed, over-allocated, or replaceable depleted slot."""
+        if agent.state == AgentState.PAUSED or agent.state.is_terminal:
             return False
         slot = self.active_agents.get(agent) or self.dormant_agents.get(agent)
         if slot is None:
@@ -1088,9 +1096,11 @@ class AgentScheduler:
         role, settings = slot
         if role in self.entry_roles:
             return False
-        if self.is_pair_exhausted(settings[0], settings[1]):
-            return True
         limit = self.quotas.get(role, {}).get(settings, 0)
+        if self.is_pair_exhausted(settings[0], settings[1]):
+            return limit == 0 or self.has_healthy_role_quota(role)
+        if agent.state == AgentState.QUOTA_EXHAUSTED:
+            return False
         slot_cap = self.max_role_slots(role, limit)
         if slot_cap is None:
             return False

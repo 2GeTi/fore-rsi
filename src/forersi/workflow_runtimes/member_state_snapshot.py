@@ -13,6 +13,10 @@ from contextlib import suppress
 from subprocess import CalledProcessError
 from typing import TYPE_CHECKING
 
+from forersi.agent_runtimes.base_runtime import (
+    PAUSED_PANE_STATES,
+    TERMINAL_PANE_STATES,
+)
 from forersi.config import AgentConfig
 from forersi.utils.paths import write_private_text
 from forersi.workflow_runtimes.turn1_briefing import should_rotate_conversation
@@ -35,12 +39,12 @@ __all__ = [
 def resolve_effective_member_state(workflow: BaseWorkflow, agent: BaseAgent) -> str:
     """Return `agent`'s published state, reflecting live resting wait/sleep and auth requirements."""
     raw = agent.state.value
-    if workflow.shutting_down or raw in ("retired", "failed"):
+    if workflow.shutting_down or raw in TERMINAL_PANE_STATES or raw == "quota_exhausted":
         return raw
     is_entry_or_coord = agent.agent_runtime.is_entry_pane or agent.role_name == "Coordinator"
     if workflow.auth_required_harnesses and is_entry_or_coord:
         return "auth_required"
-    if raw == "paused":
+    if raw in PAUSED_PANE_STATES:
         return raw
     if is_entry_or_coord:
         return "ready" if raw in ("sleeping", "waiting") else raw
@@ -73,7 +77,8 @@ def build_member_state_entry(
     paused_all: bool = False,
 ) -> dict[str, object]:
     """Construct one canonical `agent_states.json` member entry dictionary."""
-    effective_state = "paused" if (paused_all and state not in ("failed", "retired")) else state
+    preserved_on_pause = TERMINAL_PANE_STATES | {"quota_exhausted"}
+    effective_state = "paused" if (paused_all and state not in preserved_on_pause) else state
     return {
         "workgroup": workgroup,
         "agent": agent_name,
@@ -335,7 +340,9 @@ def publish_workflow_agent_states(
                         isinstance(entry, dict)
                         and (entry.get("workgroup"), entry.get("agent")) not in live_keys
                     ):
-                        if paused_all and entry.get("state") not in ("failed", "retired"):
+                        if paused_all and entry.get("state") not in (
+                            TERMINAL_PANE_STATES | {"quota_exhausted"}
+                        ):
                             entry["state"] = "paused"
                         if paused_all:
                             entry["turn_started_at_seconds"] = None
@@ -350,7 +357,9 @@ def publish_workflow_agent_states(
             if isinstance(raw_members, list) and raw_members:
                 for entry in raw_members:
                     if isinstance(entry, dict):
-                        if entry.get("state") not in ("failed", "retired"):
+                        if entry.get("state") not in (
+                            TERMINAL_PANE_STATES | {"quota_exhausted"}
+                        ):
                             entry["state"] = "paused"
                         entry["step"] = None
                         entry["turn_started_at_seconds"] = None

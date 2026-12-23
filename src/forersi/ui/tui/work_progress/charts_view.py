@@ -138,6 +138,11 @@ class ProgressChartsView(Static):
         self.rendering_keys: set[tuple[Path, ComparisonKey, ResolvedXAxis, bool, float | None]] = (
             set()
         )
+        self._meta_cache: dict[tuple[object, ...], ChartSessionMeta] = {}
+        self._png_pair_cache: dict[
+            tuple[Path, ComparisonKey, ResolvedXAxis, bool, float | None],
+            tuple[Path | None, Path | None],
+        ] = {}
         self.last_overlay_payload: str = ""
         self.last_overlay_stat: tuple[int, int] | None = None
 
@@ -151,6 +156,8 @@ class ProgressChartsView(Static):
         self.selected_key = None
         self.user_selected_axis = False
         self.ordered_keys = []
+        self._meta_cache.clear()
+        self._png_pair_cache.clear()
         self.hide_overlay()
 
     def has_chart_data(self) -> bool:
@@ -287,30 +294,54 @@ class ProgressChartsView(Static):
         return bool(app.current_theme.dark)
 
     def build_meta(self, key: ComparisonKey, *, dark_theme: bool | None = None) -> ChartSessionMeta:
-        """Build session-wide `ChartSessionMeta` for `key` including external reference lines."""
+        """Build session-wide `ChartSessionMeta` for `key`, caching across 15s live clock buckets."""
         app = self.progress_app
         source_dir, raw_items, _, _, delegated_inner = self.chart_data_source()
         items_list = [item for item in raw_items if isinstance(item, ExplorationItem)]
+        resolved_dark = self.is_dark_theme() if dark_theme is None else dark_theme
+        usage = None if delegated_inner else app.usage_summary
+        clock_bucket = int((usage.active_seconds or 0.0) // 15.0) if usage is not None else -1
+        meta_sig = (
+            source_dir,
+            key,
+            app.language == "zh",
+            resolved_dark,
+            len(items_list),
+            tuple(
+                (it.exploration_id, it.status, it.measured_at_seconds, it.completed_at_seconds)
+                for it in items_list
+            ),
+            clock_bucket,
+            round(usage.total.cost_usd, 2) if usage is not None else 0.0,
+            usage.total.turns if usage is not None else 0,
+        )
+        cached = self._meta_cache.get(meta_sig)
+        if cached is not None:
+            return cached
         condition, metric, unit, _ = key
         base_item = next((item for item in items_list if item.exploration_id == BASELINE_ID), None)
         landmarks = read_reference_landmarks(source_dir)
         matched_refs = tuple(
             (lm.label, lm.value) for lm in match_active_landmarks_for_key(key, landmarks)
         )
-        return build_chart_session_meta(
+        built = build_chart_session_meta(
             condition=condition,
             metric=metric,
             unit=unit,
             is_zh=app.language == "zh",
             items=items_list,
-            usage=None if delegated_inner else app.usage_summary,
+            usage=usage,
             baseline_name=base_item.name if base_item is not None else "",
             reference_lines=matched_refs,
             include_stage_history=False,
             session_directory=source_dir,
             outer_session_directory=app.session_directory if delegated_inner else None,
-            dark_theme=self.is_dark_theme() if dark_theme is None else dark_theme,
+            dark_theme=resolved_dark,
         )
+        if len(self._meta_cache) >= 24:
+            self._meta_cache.clear()
+        self._meta_cache[meta_sig] = built
+        return built
 
     def effective_axis(
         self,
@@ -421,7 +452,7 @@ class ProgressChartsView(Static):
         return True
 
     def _target_viewport_aspect(self) -> float | None:
-        """Estimate quantized pixel `width / height` aspect of the inline Kitty chart interior."""
+        """Estimate fine-grained pixel `width / height` aspect of the inline Kitty chart interior."""
         region = self.effective_viewport_region()
         inner_cols = max(0, (self.content_size.width or region.width) - 2)
         inner_rows = max(0, (self.content_size.height or region.height) - 3)
@@ -429,8 +460,8 @@ class ProgressChartsView(Static):
             return None
         cell_aspect = _read_client_cell_aspect(self.progress_app.root_session_directory)
         raw_aspect = (inner_cols * cell_aspect) / max(1, inner_rows)
-        quantized = round(raw_aspect * 4.0) / 4.0
-        return min(3.75, max(1.80, quantized))
+        quantized = round(raw_aspect * 20.0) / 20.0
+        return min(4.80, max(1.60, quantized))
 
     def inline_chart_dpi(self) -> int:
         """Choose compact DPI when streaming inline Base64 over an SSH PTY, full DPI locally."""
@@ -559,19 +590,48 @@ class ProgressChartsView(Static):
 
         async def worker() -> None:
             try:
-                await asyncio.to_thread(
+                m_out, s_out = await asyncio.to_thread(
                     self.render_cached_png_pair,
                     key,
                     axis,
                     dark_theme=dark_theme,
                     viewport_aspect=effective_aspect,
                 )
+                if m_out is not None or s_out is not None:
+                    self._png_pair_cache[job_key] = (m_out, s_out)
             finally:
                 self.rendering_keys.discard(job_key)
                 if self.is_mounted and self._is_charts_tab_active():
                     self.refresh()
 
         app.call_later(lambda: asyncio.create_task(worker()))
+
+    def prewarm_selected_chart(self) -> None:
+        """Pre-render the active or primary metric's inline PNG pair off-thread so tab switch is instant."""
+        if not self.client_kitty_active():
+            return
+        key = self.sync_selection()
+        if key is None:
+            return
+        _, _, baselines, comparable, _ = self.chart_data_source()
+        observations = list(comparable.get(key, ()))
+        if not observations and baselines.get(key) is None:
+            return
+        dark = self.is_dark_theme()
+        viewport_aspect = self._target_viewport_aspect()
+        spec = self._chart_cache_spec(key, self.x_axis, dark_theme=dark)
+        if spec is None:
+            return
+        cache_dir, cache_stem, _, _, _ = spec
+        m_file = cache_dir / f"{cache_stem}-milestones.png"
+        s_file = cache_dir / f"{cache_stem}-search.png"
+        if not (m_file.is_file() and s_file.is_file()):
+            self.schedule_background_png_render(
+                key,
+                self.x_axis,
+                dark_theme=dark,
+                viewport_aspect=viewport_aspect,
+            )
 
     def effective_viewport_region(self) -> Region:
         """Return `self.region`, falling back to `#graphs.content_region` before first layout pass."""
@@ -752,6 +812,8 @@ class ProgressChartsView(Static):
         if resizing_split:
             milestones_png, search_png, needs_render = (None, None, False)
         else:
+            source_dir, _, _, _, _ = self.chart_data_source()
+            pair_key = (source_dir, key, active_axis, meta.dark_theme, viewport_aspect)
             milestones_png, search_png, needs_render = self.resolve_inline_png_pair(
                 key,
                 active_axis,
@@ -760,6 +822,10 @@ class ProgressChartsView(Static):
                 meta,
                 viewport_aspect=viewport_aspect,
             )
+            if milestones_png is not None or search_png is not None:
+                self._png_pair_cache[pair_key] = (milestones_png, search_png)
+            elif pair_key in self._png_pair_cache:
+                milestones_png, search_png = self._png_pair_cache[pair_key]
         active_png = milestones_png if self.chart_kind == "milestones" else search_png
         if (needs_render or active_png is None) and not resizing_split:
             self.schedule_background_png_render(

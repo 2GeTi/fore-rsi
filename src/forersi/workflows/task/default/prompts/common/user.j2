@@ -2,4 +2,4 @@
 SPDX-License-Identifier: Apache-2.0
 SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 #}
-{% if shared_docs is defined %}{{ shared_docs.render_prompt_index(viewer_workgroup=viewer_workgroup | default(none), viewer_member=viewer_member | default(none), include_messages=include_shared_messages | default(true), reuse_hint=true) }}{% endif %}
+{% block extra_user_context %}{% endblock %}

@@ -67,10 +67,20 @@ type MessageDeliveryMode = Literal["queue", "steer"]
 
 AGENT_STATE_METADATA_KEY = "forersi_state"
 LOOPBACK_MCP_TIMEOUT_SECONDS = 86_400
+PAUSED_PANE_STATES: frozenset[str] = frozenset({"paused", "quota_exhausted"})
+TERMINAL_PANE_STATES: frozenset[str] = frozenset({"retired", "failed"})
+HIBERNATABLE_PANE_STATES: frozenset[str] = frozenset(
+    {"waiting", "sleeping", *PAUSED_PANE_STATES, *TERMINAL_PANE_STATES}
+)
+QUIESCENT_PANE_STATES: frozenset[str] = frozenset({"ready", *HIBERNATABLE_PANE_STATES})
 
 __all__ = [
     "AGENT_STATE_METADATA_KEY",
+    "HIBERNATABLE_PANE_STATES",
     "LOOPBACK_MCP_TIMEOUT_SECONDS",
+    "PAUSED_PANE_STATES",
+    "QUIESCENT_PANE_STATES",
+    "TERMINAL_PANE_STATES",
     "AgentRuntime",
     "InboxMessage",
     "MessageDeliveryMode",
@@ -485,13 +495,13 @@ class AgentRuntime(ABC):
         if was_headless:
             await self.release_headless_for_pane_attach()
         executable = await self.ensure_installed()
-        promoted_entry = False
+        prior_pane_state = self.current_pane_state
+        promoted_entry = self.is_entry_pane and prior_pane_state in PAUSED_PANE_STATES
         try:
             await self.open_conversation()
             command = self.build_launch_command(
                 executable, system_prompt=self.effective_system_prompt()
             )
-            promoted_entry = self.is_entry_pane and self.current_pane_state == "paused"
             if promoted_entry:
                 self.current_pane_state = "ready"
             claim = asyncio.create_task(
@@ -518,7 +528,7 @@ class AgentRuntime(ABC):
             await self.wait_for_dispatch_ready(agent)
         except BaseException:
             if promoted_entry:
-                self.current_pane_state = "paused"
+                self.current_pane_state = prior_pane_state
             try:
                 await self.suspend_to_dormant_pane()
             except Exception as cleanup_error:
@@ -598,14 +608,7 @@ class AgentRuntime(ABC):
                 or self.is_entry_pane
                 or self.dormant
                 or self.turn_in_progress
-                or self.current_pane_state
-                not in {
-                    "waiting",
-                    "sleeping",
-                    "paused",
-                    "retired",
-                    "failed",
-                }
+                or self.current_pane_state not in HIBERNATABLE_PANE_STATES
             ):
                 return
             await self.suspend_to_dormant_pane()
@@ -675,7 +678,7 @@ class AgentRuntime(ABC):
                 and self.is_entry_pane
                 and self.has_live_pane_process()
                 and not self.closed
-                and self.current_pane_state != "paused"
+                and self.current_pane_state not in PAUSED_PANE_STATES
             )
             async with self.message_lock:
                 await self.prepare_for_conversation_reset()
@@ -740,7 +743,7 @@ class AgentRuntime(ABC):
         Called by `BaseAgent.send_message` prior to mutating `step_tool_calls`. Overridden by
         backends (such as Antigravity) where operator turns share the same runtime process.
         """
-        if self.current_pane_state not in {"retired", "failed"}:
+        if self.current_pane_state not in TERMINAL_PANE_STATES:
             await self.ensure_turn_ready()
 
     @abstractmethod
@@ -1047,6 +1050,14 @@ class AgentRuntime(ABC):
         self.config_restart_pending = False
         self.profile_reload_pending = False
 
+    async def try_reload_mid_turn_credentials(self) -> bool:
+        """Return `True` after refreshing runtime credentials when the operator switched accounts mid-turn."""
+        return False
+
+    def effective_working_directory(self) -> Path:
+        """Return the directory passed as process `cwd` for panes and headless background turns."""
+        return self.agent_working_directory
+
     async def is_healthy(self) -> bool:
         """Return whether this member's terminal pane and control transport are still live."""
         if self.closed:
@@ -1131,7 +1142,7 @@ class AgentRuntime(ABC):
         """
         async with self.pane_state_lock:
             self.current_pane_state = state
-            if state in {"ready", "waiting", "sleeping", "paused", "retired", "failed"}:
+            if state in QUIESCENT_PANE_STATES:
                 self.turn_in_progress = False
             if self.pane_id is None:
                 return
@@ -1150,14 +1161,7 @@ class AgentRuntime(ABC):
                     self.pane_id,
                     error,
                 )
-        if bool(self.workspace_id) and state in {
-            "ready",
-            "waiting",
-            "sleeping",
-            "paused",
-            "retired",
-            "failed",
-        }:
+        if bool(self.workspace_id) and state in QUIESCENT_PANE_STATES:
             if self.is_entry_pane:
                 get_pane_activation_manager(self.terminal_session_name).release_turn_permit(self)
             elif state != "ready":
@@ -1479,7 +1483,7 @@ class AgentRuntime(ABC):
         pane = await ensure_terminal_pane(
             self.terminal_session_name,
             key=self.pane_key,
-            working_directory=self.agent_working_directory,
+            working_directory=self.effective_working_directory(),
             workspace_id=workspace_id,
             label=self.pane_label,
             tokens=pane_metadata,
@@ -1533,7 +1537,7 @@ class AgentRuntime(ABC):
         pane = await ensure_terminal_pane(
             self.terminal_session_name,
             key=self.pane_key,
-            working_directory=self.agent_working_directory,
+            working_directory=self.effective_working_directory(),
             workspace_id=workspace_id,
             command=command,
             label=self.pane_label,

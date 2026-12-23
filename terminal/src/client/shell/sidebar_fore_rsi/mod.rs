@@ -874,6 +874,7 @@ fn navigation_rows<'a>(
                     member_key.0,
                     member_key.1,
                     member_key.2,
+                    member_key.3,
                     ranks.get(&m.pane.pane_id).copied().unwrap_or(usize::MAX),
                 )
             });
@@ -956,6 +957,7 @@ fn navigation_rows<'a>(
                                     member_key.0,
                                     member_key.1,
                                     member_key.2,
+                                    member_key.3,
                                     ranks.get(&m.pane.pane_id).copied().unwrap_or(usize::MAX),
                                 )
                             });
@@ -1175,7 +1177,7 @@ fn render_row(
                 (
                     Some(
                         "running" | "queued" | "ready" | "waiting" | "sleeping" | "pausing"
-                        | "paused",
+                        | "paused" | "quota_exhausted",
                     ),
                     Some("completed" | "stopped_condition"),
                 ) if !is_global_entry => Some("retired"),
@@ -1209,13 +1211,15 @@ fn render_row(
                 Some("ready") => palette.blue,
                 Some("running") => palette.green,
                 Some("waiting") => palette.teal,
+                Some("sleeping") => palette.mauve,
+                Some("quota_exhausted") => palette.peach,
                 Some("auth_required" | "queued" | "pausing") => palette.yellow,
-                Some("sleeping" | "paused") => palette.overlay1,
+                Some("paused") => palette.overlay1,
                 Some("retired") => palette.overlay0,
                 Some("failed") => palette.red,
                 _ => palette.subtext0,
             };
-            let status = if agent_state == Some("auth_required") {
+            let status = if matches!(agent_state, Some("auth_required" | "quota_exhausted")) {
                 crate::api::types::AgentStatus::Blocked
             } else if agent_state == Some("waiting") {
                 crate::api::types::AgentStatus::Idle
@@ -1226,8 +1230,12 @@ fn render_row(
                     .map(|agent| agent.agent_status)
                     .unwrap_or(crate::api::types::AgentStatus::Unknown)
             };
-            let icon_color = if agent_state == Some("waiting") {
+            let icon_color = if agent_state == Some("quota_exhausted") {
+                palette.peach
+            } else if agent_state == Some("waiting") {
                 palette.teal
+            } else if agent_state == Some("sleeping") {
+                palette.mauve
             } else {
                 status_color(status, palette)
             };
@@ -1458,17 +1466,27 @@ fn snapshot_for(endpoint: &ClientShellEndpoint) -> &ClientShellSnapshot {
         .expect("endpoint navigation content requires a snapshot")
 }
 
-fn workflow_member_sort_key(member_name: Option<&str>) -> (u8, u64, &str) {
+fn parse_workflow_member_name(name: &str) -> (&str, u64, u64) {
+    if let Some((rest, last_tail)) = name.rsplit_once('-') {
+        if let Ok(last_num) = last_tail.parse::<u64>() {
+            if let Some((head, mid_tail)) = rest.rsplit_once('-') {
+                if !head.is_empty() {
+                    if let Ok(seat_num) = mid_tail.parse::<u64>() {
+                        return (head, seat_num, last_num);
+                    }
+                }
+            }
+            return (rest, last_num, 1);
+        }
+    }
+    (name, 0, 1)
+}
+
+fn workflow_member_sort_key(member_name: Option<&str>) -> (u8, u64, u64, &str) {
     let Some(name) = member_name else {
-        return (6, u64::MAX, "");
+        return (6, u64::MAX, u64::MAX, "");
     };
-    let (prefix, number) = match name.rsplit_once('-') {
-        Some((head, tail)) => match tail.parse::<u64>() {
-            Ok(parsed) => (head, parsed),
-            Err(_) => (name, 0),
-        },
-        None => (name, 0),
-    };
+    let (prefix, seat, generation) = parse_workflow_member_name(name);
     let role_rank = match prefix {
         "coordinator" => 0,
         "supervisor" | "maintainer" | "watchdog" | "auditor" => 1,
@@ -1477,7 +1495,7 @@ fn workflow_member_sort_key(member_name: Option<&str>) -> (u8, u64, &str) {
         "experimenter" => 4,
         _ => 5,
     };
-    (role_rank, number, name)
+    (role_rank, seat, generation, name)
 }
 
 fn localized_group_label(label: &str, is_zh: bool) -> Cow<'_, str> {
@@ -1507,6 +1525,7 @@ fn compact_agent_state(state: &str, is_zh: bool) -> &str {
     if !is_zh {
         return match state {
             "auth_required" => "sign in",
+            "quota_exhausted" => "quota out",
             _ => state,
         };
     }
@@ -1515,10 +1534,11 @@ fn compact_agent_state(state: &str, is_zh: bool) -> &str {
         "queued" => "排队",
         "running" => "运行",
         "auth_required" => "需登录",
+        "quota_exhausted" => "缺额度",
         "waiting" => "等待",
         "sleeping" => "休眠",
         "pausing" | "paused" => "暂停",
-        "retired" => "结束",
+        "retired" => "退役",
         "failed" => "失败",
         _ => state,
     }
@@ -1528,6 +1548,7 @@ fn localized_agent_state(state: &str, is_zh: bool) -> &str {
     if !is_zh {
         return match state {
             "auth_required" => "sign in required",
+            "quota_exhausted" => "quota exhausted",
             _ => state,
         };
     }
@@ -1536,11 +1557,12 @@ fn localized_agent_state(state: &str, is_zh: bool) -> &str {
         "queued" => "排队中",
         "running" => "运行中",
         "auth_required" => "需登录",
+        "quota_exhausted" => "额度耗尽",
         "waiting" => "等待中",
         "sleeping" => "休眠",
         "pausing" => "暂停中",
         "paused" => "已暂停",
-        "retired" => "已结束",
+        "retired" => "已退役",
         "failed" => "失败",
         _ => state,
     }

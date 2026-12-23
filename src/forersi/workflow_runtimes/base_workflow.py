@@ -12,7 +12,7 @@ import json
 import sqlite3
 import time
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -53,7 +53,11 @@ from forersi.workflow_runtimes.session_location import (
     read_session_workflow_record,
     resolve_session_agent_working_directory,
 )
-from forersi.workflow_runtimes.shared_docs import SharedDocs, SharedVisibilityScope
+from forersi.workflow_runtimes.shared_docs import (
+    SharedDocs,
+    SharedVisibilityScope,
+    normalize_team_message_newlines,
+)
 from forersi.workflow_runtimes.skills import (
     SnapshottedSkill,
     load_snapshotted_session_skills,
@@ -77,6 +81,7 @@ if TYPE_CHECKING:
     from forersi.workflow_runtimes.knowledge_base import KnowledgeBase
     from forersi.workflow_runtimes.subworkflows import SubworkflowResult
     from forersi.workflow_runtimes.task import TaskSubmission
+    from forersi.workflow_runtimes.turn_errors import AgentQuotaExhaustedError
     from forersi.workflow_runtimes.workgroup import Workgroup, Workgroups
 
 __all__ = [
@@ -1351,7 +1356,7 @@ class BaseWorkflow(ABC):
         """
         if scope not in ("global", "workgroup", "member"):
             raise ValueError("scope must be one of: 'global', 'workgroup', 'member'.")
-        clean_msg = message.strip()
+        clean_msg = normalize_team_message_newlines(message).strip()
         if not clean_msg:
             raise ValueError("message must be non-empty.")
         if len(clean_msg) > 4000:
@@ -1603,6 +1608,46 @@ class BaseWorkflow(ABC):
         """Persist `<session>/runtime/agent_states.json` for real-time `Agent team` visualization."""
         publish_workflow_agent_states(self, paused_all=paused_all)
 
+    async def resolve_quota_exhaustion(
+        self,
+        agent: BaseAgent | None,
+        error: AgentQuotaExhaustedError,
+        *,
+        required_roles: Sequence[type[BaseAgent]],
+        sync_target_scheduler: AgentScheduler | None = None,
+        on_pause: Callable[[], None] | None = None,
+        before_replace: Callable[[], Awaitable[None] | None] | None = None,
+    ) -> bool:
+        """Single-owner quota-exhaustion decision: replace onto healthy backup (`True`) or pause in place (`False`).
+
+        Resolution flow:
+            report_quota_exhausted(agent) (+ optional parent scheduler sync)
+                --> has_healthy_quota(required_roles)?
+                    +-- False --> run `on_pause()`, keep `agent` & saved member name in place,
+                    |             save checkpoint, publish states, return `False`
+                    +-- True  --> run `before_replace()`, `discard_member(..., forget_saved_name=True)`,
+                                  save checkpoint, publish states, return `True`
+        """
+        if agent is not None:
+            await self.agent_scheduler.report_quota_exhausted(agent, reason=str(error))
+        if sync_target_scheduler is not None:
+            await sync_target_scheduler.sync_exhaustion_from(self.agent_scheduler)
+        if not self.agent_scheduler.has_healthy_quota(required_roles):
+            if on_pause is not None:
+                on_pause()
+            self.save_checkpoint()
+            self.publish_agent_states()
+            return False
+        if before_replace is not None:
+            maybe_coro = before_replace()
+            if inspect.isawaitable(maybe_coro):
+                await maybe_coro
+        if agent is not None:
+            await agent.workgroup.discard_member(agent, forget_saved_name=True)
+        self.save_checkpoint()
+        self.publish_agent_states()
+        return True
+
     def persist_usage_coalesced(self, summary: SessionUsageSummary) -> None:
         """Write `runtime/usage.json` immediately on idle or coalesce rapid multi-agent bursts."""
         if self.storage_abandoned or summary.is_empty:
@@ -1740,6 +1785,14 @@ class BaseWorkflow(ABC):
             for agent in tuple(group.agents.values()):
                 if not agent.agent_runtime.operator_chat_owned or agent.agent_runtime.closed:
                     continue
+                if (
+                    agent.agent_runtime.sync_profile_reload_if_needed()
+                    and not agent.foreground_turn_lock.locked()
+                    and not agent.agent_runtime.is_operator_turn_busy()
+                ):
+                    with suppress(OSError, ValueError, RuntimeError):
+                        await agent.refresh_tools_if_needed()
+                        states_dirty = True
                 files = agent.agent_runtime.conversation_files()
                 sig = tuple(
                     (str(path), st[0], st[1])
@@ -2006,11 +2059,27 @@ class BaseWorkflow(ABC):
                 if paused
                 else set()
             )
+            preserved_states: dict[tuple[str, str], str] = {}
+            states_file = self.runtime_directory / "agent_states.json"
+            if states_file.is_file():
+                with suppress(OSError, UnicodeError, json.JSONDecodeError):
+                    raw_states = json.loads(states_file.read_text(encoding="utf-8"))
+                    entries = raw_states.get("members") if isinstance(raw_states, dict) else None
+                    if isinstance(entries, list):
+                        for entry in entries:
+                            if not isinstance(entry, dict):
+                                continue
+                            wg = str(entry.get("workgroup") or "").strip()
+                            ag = str(entry.get("agent") or "").strip()
+                            st = str(entry.get("state") or "").strip()
+                            if wg and ag and st in ("quota_exhausted", "failed", "retired"):
+                                preserved_states[wg, ag] = st
             await mount_saved_member_panes(
                 session_name,
                 self.session_directory,
                 workspace_id,
                 paused_members=paused_set,
+                member_states=preserved_states or None,
                 role_configs=self.saved_standby_role_configs(),
                 inner_session_name=self.subworkflow_pane_prefix,
             )

@@ -3,7 +3,7 @@ SPDX-License-Identifier: Apache-2.0
 SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 #}
 
-Let's start Stage 1 (`SCOPE_AND_DESIGN`) for task revision {{ revision }} (`{{ task_file }}`). Genuine design here verifies the whole surrounding subsystem, studies the target framework's official tutorial first, and freezes net-subtractive slices with `<3s` real-data probes, whereas planning another local patch onto a crowded module is fake compliance. We are waking up now because {{ (wake_reasons | default([])) | human_wake_reasons }}.
+Let's scope and design our plan for task revision {{ revision }} (`{{ task_file }}`). Genuine design here verifies the whole surrounding subsystem, studies the target framework's official tutorial first, and freezes net-subtractive slices with `<3s` real-data probes, whereas planning another local patch onto a crowded module is fake compliance. We are waking up now because {{ (wake_reasons | default([])) | human_wake_reasons }}.
 {% if operator_intent_exists is defined and operator_intent_exists %}- Task requirements on disk: `{{ operator_intent_path }}`
 {% endif %}{% if coordinator_transcript_paths is defined and coordinator_transcript_paths %}- Coordinator transcript(s): {% for p in coordinator_transcript_paths %}`{{ p }}`{% if not loop.last %}, {% endif %}{% endfor %}
 {% endif %}- Repository root: `{{ repository_root }}` (remote GitHub PR actions {{ "allowed" if (allow_remote_pr_actions | default(false)) else "disabled, keep work local" }}){% if shared_directory is defined and shared_directory %}; session scratch for optional `<100`-line read-only prototypes: `{{ shared_directory }}`{% endif %}

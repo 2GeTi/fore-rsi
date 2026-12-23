@@ -56,7 +56,11 @@ from forersi.utils.terminal import run_terminal
 from forersi.workflow_runtimes.session_location import is_isolated_session_cwd
 
 from .acp import check_auth_method
-from .auth_gate import is_agy_models_table_output, write_agy_auth_stamp
+from .auth_gate import (
+    invalidate_agy_headless_auth,
+    is_agy_models_table_output,
+    write_agy_auth_stamp,
+)
 from .ephemeral import run_agy_ephemeral_subagent
 from .headless import run_agy_headless_turn_loop, stop_agy_headless_turn
 from .native_status import (
@@ -90,7 +94,7 @@ __all__ = [
 
 AGY_API_KEYS_FILENAME = "api_keys.json"
 AGY_SINGLE_API_KEY_FILENAME = "api_key"
-_AGY_MEMBER_SLOT_SUFFIX_RE = re.compile(r"-(\d+)$")
+_AGY_MEMBER_SLOT_SUFFIX_RE = re.compile(r"-(\d+)(?:-\d+)?$")
 _AGY_WORKGROUP_KEY_OFFSETS: dict[str, int] = {
     "global": 0,
     "explorers": 0,
@@ -226,6 +230,8 @@ class AntigravityAgentRuntime(AgentRuntime):
         self.tui_preempt_steer_pending = False
         self.tui_preempt_cancelled = False
         self._launched_gemini_api_key: str | None = None
+        self.active_process_started_wall: float = 0.0
+        self._last_reloaded_oauth_mtime: float = 0.0
 
     # -------------------------------------------------------------------------
     # Pre-session CLI installation, authentication, and workspace trust
@@ -407,8 +413,16 @@ class AntigravityAgentRuntime(AgentRuntime):
             return int(raw_override)
         return super().effective_auto_compact_tokens()
 
+    def effective_working_directory(self) -> Path:
+        """Use `<member>.workspace` as `cwd` under isolated `session-cwds/` so `agy` discovers `.agents/skills.json`."""
+        if is_isolated_session_cwd(self.agent_working_directory):
+            self.member_workspace.mkdir(mode=0o700, parents=True, exist_ok=True)
+            return self.member_workspace.resolve()
+        return self.agent_working_directory
+
     async def open_conversation(self) -> None:
         """Prepare member-scoped `.agents` customizations, reset turn state, and start dispatcher."""
+        self.active_process_started_wall = time.time()
         if not self.server_name:
             self.server_name = self.ensure_mcp_server_name()
         if self.id_file.is_file():
@@ -445,17 +459,76 @@ class AntigravityAgentRuntime(AgentRuntime):
         if self.dispatcher_task is None or self.dispatcher_task.done():
             self.dispatcher_task = asyncio.create_task(self.dispatch_prompts())
 
+    @staticmethod
+    def parse_gemini_api_keys_input(raw_text: str) -> tuple[str, ...]:
+        """Parse and validate 1+ comma/whitespace-separated Gemini API keys."""
+        parts = [part.strip() for part in re.split(r"[\s,;]+", raw_text.strip()) if part.strip()]
+        distinct: list[str] = []
+        for token in parts:
+            if (
+                any(ch.isspace() or ord(ch) < 33 or ch in {'"', "'"} for ch in token)
+                or len(token) < 12
+            ):
+                raise ValueError(f"Invalid Gemini API key token: {token[:12]!r}")
+            if token not in distinct:
+                distinct.append(token)
+        if not distinct:
+            raise ValueError("Enter at least one Gemini API key.")
+        return tuple(distinct)
+
+    @classmethod
+    def configure_session_agy_oauth(cls, session_directory: Path) -> None:
+        """Switch `session_directory` live to local Antigravity OAuth subscription (zero restart)."""
+        agy_dir = cls.harness_dir(session_directory)
+        agy_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        write_private_text(
+            agy_dir / AGY_API_KEYS_FILENAME,
+            json.dumps({"mode": "oauth", "keys": []}, ensure_ascii=False, indent=2) + "\n",
+        )
+        (agy_dir / AGY_SINGLE_API_KEY_FILENAME).unlink(missing_ok=True)
+
+    @classmethod
+    def configure_session_agy_api_keys(
+        cls,
+        session_directory: Path,
+        keys: Sequence[str],
+    ) -> tuple[str, ...]:
+        """Write 1+ slot-pinned Gemini API keys (`0o600`) for `session_directory` (zero restart)."""
+        cleaned = cls.parse_gemini_api_keys_input(" ".join(keys))
+        agy_dir = cls.harness_dir(session_directory)
+        agy_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        write_private_text(
+            agy_dir / AGY_API_KEYS_FILENAME,
+            json.dumps({"mode": "api_key", "keys": list(cleaned)}, ensure_ascii=False, indent=2)
+            + "\n",
+        )
+        (agy_dir / AGY_SINGLE_API_KEY_FILENAME).unlink(missing_ok=True)
+        return cleaned
+
+    @classmethod
+    def describe_session_auth_mode(
+        cls,
+        session_directory: Path | None = None,
+    ) -> tuple[str, tuple[str, ...]]:
+        """Return `('api_key', keys)` when Gemini API key(s) are active for `session_directory`, else `('oauth', ())`."""
+        keys = cls.session_gemini_api_keys(session_directory)
+        if keys:
+            return ("api_key", keys)
+        return ("oauth", ())
+
     @classmethod
     def _load_session_agy_key_pool(
         cls,
         workflow_directory: Path | None,
-    ) -> tuple[tuple[str, ...], dict[str, int | str]]:
+    ) -> tuple[tuple[str, ...], dict[str, int | str], bool]:
         """Load explicit operator-configured session or environment `GEMINI_API_KEY` pool.
 
         Checks `<session>/runtime/harnesses/agy/api_keys.json` (falling back to the enclosing root
         session when `workflow_directory` is an attached `<root>/subworkflows/<name>` sidecar),
         then `<session>/runtime/harnesses/agy/api_key`, then `GEMINI_API_KEYS`, then
-        `GEMINI_API_KEY`. Never scans global user credential ledgers.
+        `GEMINI_API_KEY`. An explicit `{"mode": "oauth"}` record disables environment key fallback
+        so live switching back to local desktop OAuth takes effect without restarting the host.
+        Never scans global user credential ledgers.
         """
         candidate_dirs: list[Path] = []
         if workflow_directory is not None:
@@ -484,8 +557,11 @@ class AntigravityAgentRuntime(AgentRuntime):
                         item.strip() for item in raw_pool if isinstance(item, str) and item.strip()
                     )
                     if keys:
-                        return keys, {}
+                        return keys, {}, False
                 elif isinstance(raw_pool, dict):
+                    mode = str(raw_pool.get("mode") or "").strip().lower()
+                    if mode == "oauth":
+                        return (), {}, True
                     raw_keys = raw_pool.get("keys")
                     keys = (
                         tuple(
@@ -510,7 +586,7 @@ class AntigravityAgentRuntime(AgentRuntime):
                             elif isinstance(raw_target, str) and raw_target.strip():
                                 assignments[selector] = raw_target.strip()
                     if keys or assignments:
-                        return keys, assignments
+                        return keys, assignments, False
 
             single_file = agy_dir / AGY_SINGLE_API_KEY_FILENAME
             if single_file.is_file():
@@ -522,9 +598,9 @@ class AntigravityAgentRuntime(AgentRuntime):
                     for raw_line in single_file.read_text(encoding="utf-8").splitlines():
                         cleaned = raw_line.strip()
                         if cleaned and not cleaned.startswith("#"):
-                            return (cleaned,), {}
+                            return (cleaned,), {}, False
 
-        return cls._load_env_agy_key_pool(), {}
+        return cls._load_env_agy_key_pool(), {}, False
 
     @staticmethod
     def _load_env_agy_key_pool() -> tuple[str, ...]:
@@ -542,7 +618,9 @@ class AntigravityAgentRuntime(AgentRuntime):
         """Return distinct operator-supplied `GEMINI_API_KEY` values configured for `session_dir`."""
         if os.environ.get("AGY_ADC_AUTH", "").strip().lower() == "true":
             return ()
-        keys, assignments = cls._load_session_agy_key_pool(session_dir)
+        keys, assignments, explicit_oauth = cls._load_session_agy_key_pool(session_dir)
+        if explicit_oauth:
+            return ()
         distinct: list[str] = []
         for key in keys:
             if key and key not in distinct:
@@ -562,7 +640,9 @@ class AntigravityAgentRuntime(AgentRuntime):
         """Deterministically resolve the single pinned `GEMINI_API_KEY` for one member slot."""
         if os.environ.get("AGY_ADC_AUTH", "").strip().lower() == "true":
             return ""
-        keys, assignments = cls._load_session_agy_key_pool(workflow_directory)
+        keys, assignments, explicit_oauth = cls._load_session_agy_key_pool(workflow_directory)
+        if explicit_oauth:
+            return ""
         clean_group = workgroup_name.strip().lower()
         clean_agent = agent_name.strip().lower()
         full_name = f"{clean_group}/{clean_agent}" if clean_group else clean_agent
@@ -635,6 +715,12 @@ class AntigravityAgentRuntime(AgentRuntime):
         pending = super().sync_profile_reload_if_needed()
         current_key = self.resolve_member_gemini_api_key()
         if self.dormant or self.headless_active:
+            if (
+                self._launched_gemini_api_key is not None
+                and current_key != self._launched_gemini_api_key
+                and self.member_workspace.is_dir()
+            ):
+                self.prepare_member_customizations(system_prompt=self.system_prompt_text)
             self._launched_gemini_api_key = current_key
             return pending
         if self._launched_gemini_api_key is None:
@@ -651,6 +737,71 @@ class AntigravityAgentRuntime(AgentRuntime):
         super().acknowledge_profile_reload()
         self._launched_gemini_api_key = self.resolve_member_gemini_api_key()
 
+    @staticmethod
+    def local_oauth_state_paths() -> tuple[Path, ...]:
+        """Return watched local Antigravity desktop and CLI OAuth state files."""
+        gemini_dir = Path.home() / ".gemini"
+        agy_dir = gemini_dir / "antigravity-cli"
+        return (
+            agy_dir / "settings.json",
+            agy_dir / "antigravity_state.pbtxt",
+            agy_dir / "jetski_state.pbtxt",
+            gemini_dir / "antigravity" / "antigravity_state.pbtxt",
+            gemini_dir / "jetski-standalone-oauth-token-unified",
+        )
+
+    @classmethod
+    def latest_local_oauth_state_mtime(cls) -> float:
+        """Return the newest filesystem `st_mtime` across local Antigravity OAuth credential files."""
+        latest = 0.0
+        for path in cls.local_oauth_state_paths():
+            with suppress(OSError):
+                if path.exists():
+                    latest = max(latest, path.stat().st_mtime)
+        return latest
+
+    async def try_reload_mid_turn_credentials(self) -> bool:
+        """Refresh `agy` auth without pausing when OAuth account or `api_keys.json` switched mid-turn."""
+        if self.closed:
+            return False
+        current_key = self.resolve_member_gemini_api_key()
+        key_changed = (
+            self._launched_gemini_api_key is not None
+            and current_key != self._launched_gemini_api_key
+        )
+        adc_mode = os.environ.get("AGY_ADC_AUTH", "").strip().lower() == "true"
+        oauth_mtime = 0.0
+        oauth_switched = False
+        if not current_key and not adc_mode and self.active_process_started_wall > 0.0:
+            oauth_mtime = self.latest_local_oauth_state_mtime()
+            oauth_switched = oauth_mtime > max(
+                self.active_process_started_wall,
+                self._last_reloaded_oauth_mtime,
+            )
+
+        if not key_changed and not oauth_switched:
+            return False
+
+        executable = self.headless_executable or await self.ensure_installed()
+        self.headless_executable = executable
+        if oauth_switched:
+            self._last_reloaded_oauth_mtime = oauth_mtime
+        if not current_key and not adc_mode:
+            invalidate_agy_headless_auth(executable)
+            if not await self.has_account_login(executable):
+                return False
+
+        self.active_process_started_wall = time.time()
+        self.notify_auth_required(False)
+        if not self.dormant and not self.headless_active:
+            self.config_restart_pending = True
+            self.profile_reload_pending = True
+            return await self.reconnect(initial_state=self.current_pane_state)
+
+        self.prepare_dormant_identity(system_prompt=self.effective_system_prompt())
+        self.acknowledge_profile_reload()
+        return True
+
     def build_launch_command(
         self,
         executable: Path,
@@ -665,7 +816,9 @@ class AntigravityAgentRuntime(AgentRuntime):
         self.launched_directories = accessible_dirs
         self.config_restart_pending = False
         add_dir_args: list[str] = []
-        for directory in dict.fromkeys((*accessible_dirs, self.member_workspace.resolve())):
+        for directory in dict.fromkeys(
+            (*accessible_dirs, self.agent_working_directory, self.member_workspace.resolve())
+        ):
             add_dir_args.extend(["--add-dir", str(directory)])
         command = [
             sys.executable,
@@ -693,6 +846,7 @@ class AntigravityAgentRuntime(AgentRuntime):
         environment: dict[str, str | None] = {
             "HERDR_AGENT": self.harness_name,
             "GEMINI_API_KEY": gemini_api_key or None,
+            "GEMINI_API_KEYS": None,
             "AGY_ADC_AUTH": adc_auth or None,
             "AGY_CLI_AUTO_COMPACT_OVERRIDE": os.environ.get(
                 "AGY_CLI_AUTO_COMPACT_OVERRIDE", str(compact_tokens)
@@ -2091,7 +2245,14 @@ class AntigravityAgentRuntime(AgentRuntime):
             "allowNonWorkspaceAccess": True,
         }
         if is_isolated_session_cwd(self.agent_working_directory):
-            settings["trustedWorkspaces"] = [str(self.agent_working_directory)]
+            settings["trustedWorkspaces"] = list(
+                dict.fromkeys(
+                    (
+                        str(self.member_workspace.resolve()),
+                        str(self.agent_working_directory),
+                    )
+                )
+            )
         if self.resolve_member_gemini_api_key():
             settings["modelProvider"] = "gemini"
         write_private_text(self.settings_file, json.dumps(settings, ensure_ascii=False) + "\n")
@@ -2171,15 +2332,7 @@ class AntigravityAgentRuntime(AgentRuntime):
     @classmethod
     async def has_account_login(cls, executable: Path) -> bool:
         """Return whether `agy models` succeeds with at least one tabular model row."""
-        gemini_dir = Path.home() / ".gemini"
-        agy_dir = gemini_dir / "antigravity-cli"
-        watched = (
-            agy_dir / "settings.json",
-            agy_dir / "antigravity_state.pbtxt",
-            agy_dir / "jetski_state.pbtxt",
-            gemini_dir / "antigravity" / "antigravity_state.pbtxt",
-            gemini_dir / "jetski-standalone-oauth-token-unified",
-        )
+        watched = cls.local_oauth_state_paths()
 
         async def probe() -> bool:
             returncode, stdout, stderr = await run_auth_probe([str(executable), "models"])
@@ -2235,6 +2388,7 @@ class AntigravityAgentRuntime(AgentRuntime):
                 (context_scope_root, cwd, *extra_directories)
             )
             pool_keys = cls.session_gemini_api_keys(inferred_session)
+            environment.pop("GEMINI_API_KEYS", None)
             if pool_keys:
                 shard_idx = zlib.crc32(f"{cwd}:{prompt[:256]}".encode()) % len(pool_keys)
                 environment["GEMINI_API_KEY"] = pool_keys[shard_idx]

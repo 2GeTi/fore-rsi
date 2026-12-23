@@ -3,9 +3,8 @@ SPDX-License-Identifier: Apache-2.0
 SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 #}
 
-Let's check on your background experiment(s) that are now due for inspection (or just exited).
+Let's check on your background experiment(s) for `{{ task_file }}` that are now due for inspection (or just exited).
 
-- Task: `{{ task_file }}` | Task requirements: `{{ operator_intent_path }}` | Target profile: `{{ target_profile_path }}` | Runbook: `{{ runbook_path }}`
 - Hardware units: your leased units are {{ your_resources | human_kv }}; free pool right now: {{ free_units | human_list(empty="none", code=true) }}; active team leases: {{ allocations | human_runs }}.
 {% if pace_telemetry is defined and pace_telemetry %}- Session runtime and budget so far: {{ pace_telemetry | human_pace }}.
 {% endif %}

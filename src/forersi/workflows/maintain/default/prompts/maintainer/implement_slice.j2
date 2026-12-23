@@ -3,7 +3,7 @@ SPDX-License-Identifier: Apache-2.0
 SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 #}
 
-Let's execute Stage 2 (`IMPLEMENT_SLICE_AND_VERIFY`, mode `{{ mode | default("evolve") }}`, scope `{{ scope | default("major_structural") }}`) inside our isolated Git worktree. Genuine completion means idiomatic net-subtractive code, synchronized newcomer-readable bilingual docs, `<3s` real-data probes unpacking actual output payloads, and full-file review outside `git diff`, never empty `import` checks or diff-only skimming.
+Let's implement and verify the next slice (mode `{{ mode | default("evolve") }}`, scope `{{ scope | default("major_structural") }}`) inside our isolated Git worktree. Genuine completion means idiomatic net-subtractive code, synchronized newcomer-readable bilingual docs, `<3s` real-data probes unpacking actual output payloads, and full-file review outside `git diff`, never empty `import` checks or diff-only skimming.
 - Repository root: `{{ repository_root }}` (remote GitHub PR actions {{ "allowed" if (allow_remote_pr_actions | default(false)) else "disabled" }}){% if active_candidate_id is defined and active_candidate_id %}; active candidate `#{{ active_candidate_id }}` at `{{ active_worktree_path }}`{% endif %}
 {% if operator_intent_path is defined and operator_intent_path %}- Task requirements: `{{ operator_intent_path }}`{% if plan_artifact_path is defined and plan_artifact_path %}; frozen Stage-1 plan: `{{ plan_artifact_path }}`{% endif %}
 {% endif %}{% if planned_slices is defined and planned_slices %}- Frozen slice progress ({{ (completed_slice_ids | default([])) | length }}/{{ planned_slices | length }} completed):

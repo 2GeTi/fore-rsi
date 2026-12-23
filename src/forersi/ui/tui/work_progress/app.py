@@ -127,6 +127,10 @@ from .subworkflow_sessions import (
     NodeInnerSession,
     file_stat_signature,
 )
+from .team_snapshot import (
+    PAUSED_PANE_STATES,
+    TERMINAL_PANE_STATES,
+)
 from .work_progress_runtime import (
     progress_runtime_stamp_path,
     resolve_active_progress_runtime,
@@ -506,7 +510,8 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
                 member.workgroup == "global"
                 and member.role == "Coordinator"
                 and member.rotation_recommended
-                and member.state not in ("running", "queued", "paused", "retired", "failed")
+                and member.state
+                not in ({"running", "queued"} | PAUSED_PANE_STATES | TERMINAL_PANE_STATES)
             ):
                 return member
         return None
@@ -894,6 +899,12 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
 
         if changed or (self.selected is None and (self.items or self.report_paths)):
             self.redraw()
+            if (
+                snapshot.pool_changed
+                and self.active_graph_mode != "charts"
+                and hasattr(self.charts_view, "prewarm_selected_chart")
+            ):
+                self.charts_view.prewarm_selected_chart()
         elif clock_changed:
             self.update_cost_badge()
             if self.details_visible and self.details.tab == "cost-tab":
@@ -928,7 +939,11 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             old_id = selection.exploration_id if isinstance(selection, ExplorationItem) else None
             selection = next((item for item in visible if item.exploration_id == old_id), None)
             if selection is None:
-                selection = visible[0] if visible else next(iter(self.report_paths), None)
+                selection = (
+                    visible[0]
+                    if visible
+                    else (self.report_paths[-1] if self.report_paths else None)
+                )
         if not nodes_equal(selection, self.selected):
             self.details.reset_node_state()
         self.selected = selection
@@ -1620,8 +1635,11 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
 
     def sync_tab_labels(self) -> None:
         """Synchronize tab labels for `self.language`."""
+        graph_label = (
+            "Oversight steps" if (not self.items and self.report_paths) else "Exploration graph"
+        )
         for tab_id, label in (
-            ("exploration-graph-tab", "Exploration graph"),
+            ("exploration-graph-tab", graph_label),
             ("team-graph-tab", "Agent team"),
             ("charts-graph-tab", "Progress charts"),
             ("overview-tab", "Overview"),

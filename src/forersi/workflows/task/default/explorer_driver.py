@@ -1991,7 +1991,7 @@ class ExplorerPoolDriver:
             )
             slot.pending_failover_briefing_member = prior_full_name
         slot.agent = None
-        slot.saved_agent_name = None
+        slot.saved_agent_name = agent.workgroup.allocate_successor_member_name(agent.agent_name)
         self.workflow.save_checkpoint()
         return True
 
@@ -2079,38 +2079,48 @@ class ExplorerPoolDriver:
         record_draft: Path | None = None,
         spec_draft: Path | None = None,
     ) -> None:
-        """Report quota depletion on `agent`, preserve drafts/briefing, and fail over onto backup quota."""
+        """Report quota depletion on `agent`; fail over onto backup quota or pause `agent` in place."""
         prior_full_name = agent.get_full_name()
-        await self.workflow.agent_scheduler.report_quota_exhausted(agent, reason=str(error))
-        if slot.active_item_id is not None:
-            slot.preserve_existing_drafts_once = True
-            failover_briefing = await asyncio.to_thread(
-                self.build_quota_failover_briefing,
-                slot,
-                prior_member=prior_full_name,
-                reason=str(error),
-                record_draft=record_draft,
-                spec_draft=spec_draft,
-            )
-            write_pending_turn1_briefing(
-                self.workflow.workflow_runtime_directory,
-                prior_full_name,
-                kind="boundary",
-                reason=f"Quota failover from {prior_full_name}: {error}",
-                role=agent.role_name,
-                slot_reserved=True,
-                briefing=failover_briefing,
-            )
-            slot.pending_failover_briefing_member = prior_full_name
-        await agent.workgroup.discard_member(agent)
-        slot.agent = None
-        slot.saved_agent_name = None
-        self.workflow.save_checkpoint()
-        if not self.workflow.agent_scheduler.has_healthy_quota((ExplorerAgent,)):
+
+        def preserve_slot_on_pause() -> None:
+            if slot.active_item_id is not None:
+                slot.preserve_existing_drafts_once = True
             if self.primary_study_owner_slot == slot.slot_index:
                 self.primary_study_owner_slot = None
             if self.baseline_claim_owner_slot == slot.slot_index:
                 self.baseline_claim_owner_slot = None
+
+        async def handoff_slot_before_replace() -> None:
+            if slot.active_item_id is not None:
+                slot.preserve_existing_drafts_once = True
+                failover_briefing = await asyncio.to_thread(
+                    self.build_quota_failover_briefing,
+                    slot,
+                    prior_member=prior_full_name,
+                    reason=str(error),
+                    record_draft=record_draft,
+                    spec_draft=spec_draft,
+                )
+                write_pending_turn1_briefing(
+                    self.workflow.workflow_runtime_directory,
+                    prior_full_name,
+                    kind="boundary",
+                    reason=f"Quota failover from {prior_full_name}: {error}",
+                    role=agent.role_name,
+                    slot_reserved=True,
+                    briefing=failover_briefing,
+                )
+                slot.pending_failover_briefing_member = prior_full_name
+            slot.agent = None
+            slot.saved_agent_name = agent.workgroup.allocate_successor_member_name(agent.agent_name)
+
+        if not await self.workflow.resolve_quota_exhaustion(
+            agent,
+            error,
+            required_roles=(ExplorerAgent,),
+            on_pause=preserve_slot_on_pause,
+            before_replace=handoff_slot_before_replace,
+        ):
             raise error
 
 
