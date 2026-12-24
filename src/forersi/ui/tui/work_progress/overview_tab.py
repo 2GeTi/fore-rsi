@@ -49,7 +49,6 @@ from .i18n import (
     COLOR_AMBER,
     COLOR_BLUE,
     COLOR_GREEN,
-    COLOR_LAVENDER,
     COLOR_LIME,
     COLOR_ROSE,
     COLOR_SKY,
@@ -57,6 +56,8 @@ from .i18n import (
     classify_measurement_gain,
     compact_metric_unit,
     compact_node_owner_badge,
+    gain_tier,
+    gain_tier_styles,
     localize_system_summary,
     localize_workgroup_name,
     resolve_node_display_color,
@@ -1132,16 +1133,12 @@ def format_overview_metric_cell(
         ref_gain = improvement_percent(measurement, baseline, allow_reference=True)
         if ref_gain is None:
             return Text(val, style=COLOR_AMBER, no_wrap=True)
-        ref_lbl = format_improvement_percent(ref_gain)
-        ref_gain_style = (
-            f"bold {COLOR_AMBER}"
-            if ref_gain > 0.05
-            else (COLOR_LAVENDER if ref_gain < -0.05 else COLOR_AMBER)
+        ref_val_style, ref_gain_style = gain_tier_styles(
+            gain_tier(ref_gain, ref_gain), is_reference=True
         )
-        ref_val_style = COLOR_LAVENDER if ref_gain < -0.05 else COLOR_AMBER
         return Text.assemble(
             (val, ref_val_style),
-            (f" ({ref_lbl})", ref_gain_style),
+            (f" ({format_improvement_percent(ref_gain)})", ref_gain_style),
             no_wrap=True,
         )
 
@@ -1188,7 +1185,9 @@ def format_overview_metric_cell(
             (f" ({gain_label})", COLOR_LIME),
             no_wrap=True,
         )
-    if gain < -0.05:
+    if tier == "regressed":
+        # A drop against the strongest measured parent stays rose even while ancestors keep the
+        # node above `#0`, so the cross-node table never paints a regression as progress.
         return Text.assemble(
             (val_str, "dim"),
             (f" ({gain_label})", COLOR_ROSE),
@@ -1461,11 +1460,12 @@ def format_overview_item_summary(
         return summary
 
     if item.measurements:
-        footer_text, footer_style = app.graph.card_footer(item, status)
-        if footer_text:
+        # Measured rows keep their semantic colors on unadopted nodes, matching graph cards.
+        footer = app.graph.card_footer(item, status)
+        if footer.plain:
             if summary:
-                summary.append(" · ", style="dim")
-            summary.append(footer_text, style="dim" if muted else footer_style)
+                summary.append("   ")
+            summary.append_text(footer)
             return summary
     if item.branch_stop_reason:
         snippet, _ = summarize_lead_text(

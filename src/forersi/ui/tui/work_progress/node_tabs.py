@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 import re
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -19,6 +19,8 @@ from rich.text import Text
 from forersi.agent_runtimes.usage import format_token_count, format_usd
 from forersi.reporting import (
     BASELINE_ID,
+    ComparisonKey,
+    ParentComparisonSummary,
     comparison_key,
     format_improvement_percent,
     relative_improvement_percent,
@@ -50,6 +52,8 @@ from .i18n import (
     COLOR_SKY,
     classify_measurement_gain,
     compact_metric_unit,
+    gain_tier,
+    gain_tier_styles,
     localize_system_summary,
     localize_workgroup_name,
     resolve_node_agent_role,
@@ -180,120 +184,214 @@ def render_proposal_expected_targets(
     details: ProgressDetails,
     item: ExplorationItem,
 ) -> list[RenderableType]:
-    """Render compact `Expected targets` (`expected_value` + `%` vs `#0` and parents) inside `Proposal summary`."""
+    """Render `Expected targets` as an aligned borderless table inside `Proposal summary`.
+
+    Columns read `[Condition] Metric | Expected value | vs strongest parent ... vs #0`, sharing the
+    `Measurements` table grammar: parent columns come strongest-first, every comparison cell shows
+    `+5.01% (3900)` (or `(#13 3900)` when it falls back to a measured ancestor), and multi-parent
+    tables wider than the pane split into balanced column chunks.
+    """
     if item.exploration_id == BASELINE_ID:
         return []
-    expected_targets = [t for t in item.target_metrics if t.expected_value is not None]
-    if not expected_targets:
+    targets = [t for t in item.target_metrics if t.expected_value is not None]
+    if not targets:
         return []
     app = details.app
     is_zh = app.language == "zh"
     items_by_id = {it.exploration_id: it for it in app.items if it.exploration_id is not None}
-    distinct_conditions = {t.condition for t in expected_targets}
-
-    lines = ProseText()
-    lines.append(app.tr("Expected targets"), style="bold dim")
-    for target in expected_targets:
+    by_condition: dict[str, list[ExperimentMetricResult]] = defaultdict(list)
+    for target in targets:
         assert target.expected_value is not None
-        exp_val = float(target.expected_value)
-        key = target.comparison_key()
-        synthetic = ExperimentMetricResult(
-            condition=target.condition,
-            metric=target.metric,
-            unit=target.unit,
-            direction=target.direction,
-            status="valid",
-            value=exp_val,
-            evidence="expected",
-        )
-        disp_metric = localize_metric_identifier(target.metric, is_zh=is_zh)
-        if len(distinct_conditions) > 1 or target.condition not in ("", "default"):
-            metric_label = f"{target.condition} · {disp_metric}"
-        else:
-            metric_label = disp_metric
-        short_unit = compact_metric_unit(target.unit)
-        arrow = "↑" if target.direction == "higher" else "↓"
-
-        lines.append("\n• ", style="dim")
-        lines.append(metric_label)
-        if short_unit:
-            lines.append(f" ({short_unit})", style="dim")
-        lines.append(f" {arrow}  ", style=COLOR_SKY)
-        lines.append(format_overview_number(exp_val), style="bold")
-
-        p_summary = resolve_parent_metric_anchors(
-            item,
-            key,
-            items_by_id,
-            allow_reference=True,
-        )
-        strongest_p = p_summary.strongest_parent
-        multi_parent_anchors = len(p_summary.anchors) > 1
-        ref_entries: list[tuple[str, float, str]] = []
-        if strongest_p is not None:
-            if multi_parent_anchors:
-                tpl = (
-                    "vs strongest #{id} (ancestor)"
-                    if strongest_p.is_ancestor_fallback
-                    else "vs strongest #{id}"
-                )
-            else:
-                tpl = "vs #{id} (ancestor)" if strongest_p.is_ancestor_fallback else "vs #{id}"
-            ref_entries.append(
-                (
-                    strongest_p.resolved_id,
-                    strongest_p.value,
-                    app.tr(tpl).format(id=strongest_p.resolved_id),
-                )
+        by_condition[target.condition].append(
+            ExperimentMetricResult(
+                condition=target.condition,
+                metric=target.metric,
+                unit=target.unit,
+                direction=target.direction,
+                status="valid",
+                value=float(target.expected_value),
+                evidence="expected",
             )
-            for anc in p_summary.anchors:
-                if anc.resolved_id == strongest_p.resolved_id:
-                    continue
-                anc_tpl = "vs #{id} (ancestor)" if anc.is_ancestor_fallback else "vs #{id}"
-                ref_entries.append(
-                    (anc.resolved_id, anc.value, app.tr(anc_tpl).format(id=anc.resolved_id))
-                )
-        if (base := app.baselines.get(key)) is not None:
-            ref_entries.append((BASELINE_ID, base.value, app.tr("vs #{id}").format(id=BASELINE_ID)))
+        )
+    parent_ids, strongest_id = order_parent_columns(
+        item, [comparison_key(m) for rows in by_condition.values() for m in rows], items_by_id
+    )
+    reference_ids = [*parent_ids, BASELINE_ID]
+    avail_width = details.available_content_width()
+    ref_chunks = split_balanced_chunks(reference_ids, max(2, (avail_width - 48) // 20))
 
-        for ref_idx, (_, ref_val, ref_label) in enumerate(ref_entries):
-            gain = relative_improvement_percent(synthetic, ref_val, allow_reference=True)
-            lines.append("  " if ref_idx == 0 else " · ", style="dim")
-            if gain is not None:
-                gain_lbl = format_improvement_percent(gain)
-                if gain > 0.05:
-                    if ref_idx > 0 and strongest_p is not None:
-                        sp_gain = relative_improvement_percent(
-                            synthetic,
-                            strongest_p.value,
-                            allow_reference=True,
-                        )
-                        gain_style = (
-                            f"bold {COLOR_GREEN}"
-                            if (sp_gain is not None and sp_gain > 0.05)
-                            else COLOR_LIME
-                        )
-                    else:
-                        gain_style = f"bold {COLOR_GREEN}"
-                elif gain < -0.05:
-                    gain_style = COLOR_ROSE
-                else:
-                    gain_style = "dim"
-                lines.append(gain_lbl, style=gain_style)
-                lines.append(
-                    f" {ref_label} ({format_overview_number(ref_val)})",
-                    style="dim",
-                )
-            else:
-                lines.append(
-                    f"{ref_label} ({format_overview_number(ref_val)})",
-                    style="dim",
-                )
-
-    return [
+    single_condition = len(by_condition) == 1
+    condition_column = not single_condition and all(len(m) <= 2 for m in by_condition.values())
+    grouped = not single_condition and not condition_column
+    blocks: list[RenderableType] = [
         Text(""),
-        MaxWidthBlock(lines, max_width=PROSE_MAX_WIDTH, indent="  "),
+        MaxWidthBlock(
+            Text(app.tr("Expected targets"), style="bold dim"), max_width=avail_width, indent="  "
+        ),
     ]
+    only_condition = next(iter(by_condition))
+    if single_condition and only_condition.strip().lower() not in ("", "default"):
+        blocks.append(Text(f"  ◆ {only_condition}", style=f"bold {COLOR_BLUE}"))
+
+    for chunk_idx, ref_chunk in enumerate(ref_chunks):
+        if chunk_idx > 0:
+            blocks.append(Text(""))
+        table = Table(
+            expand=False,
+            padding=(0, 2) if len(ref_chunk) >= 3 else (0, 3),
+            header_style="bold dim",
+            pad_edge=False,
+            box=None,
+        )
+        if condition_column:
+            table.add_column(app.tr("Condition"), no_wrap=True, style="bold")
+        table.add_column(app.tr("Metric"), min_width=20, no_wrap=True, overflow="ellipsis")
+        table.add_column(app.tr("Expected value"), justify="right", no_wrap=True)
+        for pid in ref_chunk:
+            table.add_column(
+                format_reference_column_header(
+                    details,
+                    item,
+                    pid,
+                    items_by_id=items_by_id,
+                    strongest=pid == strongest_id,
+                ),
+                justify="right",
+                no_wrap=True,
+            )
+        lead_columns = 3 if condition_column else 2
+        for group_idx, (condition, expected_rows) in enumerate(by_condition.items()):
+            if grouped:
+                if group_idx > 0:
+                    table.add_row(*(Text("") for _ in range(lead_columns + len(ref_chunk))))
+                table.add_row(
+                    Text(f"◆ {condition}", style=f"bold {COLOR_BLUE}"),
+                    *(Text("") for _ in range(lead_columns - 1 + len(ref_chunk))),
+                )
+            for row_idx, expected in enumerate(expected_rows):
+                summary = resolve_parent_metric_anchors(
+                    item, comparison_key(expected), items_by_id, allow_reference=True
+                )
+                cells: list[RenderableType] = []
+                if condition_column:
+                    cells.append(Text(condition if row_idx == 0 else ""))
+                cells.append(
+                    format_measurement_metric_cell(
+                        condition, expected, multi_condition=grouped, is_zh=is_zh
+                    )
+                )
+                assert expected.value is not None
+                cells.append(Text(format_overview_number(expected.value), style="bold"))
+                cells.extend(
+                    format_expected_target_cell(details, expected, pid, summary=summary)
+                    for pid in ref_chunk
+                )
+                table.add_row(*cells)
+        blocks.append(MaxWidthBlock(table, max_width=avail_width, indent="  "))
+    return blocks
+
+
+def format_expected_target_cell(
+    details: ProgressDetails,
+    expected: ExperimentMetricResult,
+    pid: str,
+    *,
+    summary: ParentComparisonSummary,
+) -> Text:
+    """Format `+5.01% (3900)` comparing an `expected_value` against direct parent `#pid` or `#0`.
+
+    Positive deltas read green only when the target also clears its strongest parent (otherwise
+    lime), drops read rose, and a parent that never measured this metric shows a quiet `—`.
+    """
+    app = details.app
+    anchor_note = ""
+    if pid == BASELINE_ID:
+        baseline = app.baselines.get(comparison_key(expected))
+        if baseline is None:
+            return Text("—", style="dim", no_wrap=True)
+        ref_value = baseline.value
+    else:
+        anchor = summary.by_direct_parent.get(pid)
+        if anchor is None:
+            return Text("—", style="dim", no_wrap=True)
+        ref_value = anchor.value
+        if anchor.is_ancestor_fallback:
+            anchor_note = f"#{anchor.resolved_id}"
+    gain = relative_improvement_percent(expected, ref_value, allow_reference=True)
+    strongest = summary.strongest_parent
+    strongest_gain = (
+        relative_improvement_percent(expected, strongest.value, allow_reference=True)
+        if strongest is not None
+        else None
+    )
+    if gain is not None and gain > 0.05:
+        style = (
+            f"bold {COLOR_GREEN}" if strongest_gain is None or strongest_gain > 0.05 else COLOR_LIME
+        )
+    elif gain is not None and gain < -0.05:
+        style = COLOR_ROSE
+    else:
+        style = "dim"
+    return format_comparison_cell(gain, style, ref_value, anchor_note=anchor_note)
+
+
+def order_parent_columns(
+    item: ExplorationItem,
+    keys: Sequence[ComparisonKey],
+    items_by_id: dict[str, ExplorationItem],
+) -> tuple[list[str], str | None]:
+    """Order non-`#0` direct parents strongest-first across `keys` for comparison table columns.
+
+    Returns `(parent_ids, strongest_id)`, where `strongest_id` names the parent that is strongest
+    on every compared metric (so its header can read `vs strongest #ID`), else `None`.
+    """
+    direct = [pid for pid in dict.fromkeys(item.parent_exploration_ids) if pid != BASELINE_ID]
+    if len(direct) <= 1:
+        return direct, None
+    wins: Counter[str] = Counter()
+    for key in keys:
+        summary = resolve_parent_metric_anchors(item, key, items_by_id, allow_reference=True)
+        if (strongest := summary.strongest_parent) is None:
+            continue
+        winner = next(
+            (
+                pid
+                for pid in direct
+                if (anchor := summary.by_direct_parent.get(pid)) is not None
+                and anchor.resolved_id == strongest.resolved_id
+            ),
+            None,
+        )
+        if winner is not None:
+            wins[winner] += 1
+    ordered = sorted(direct, key=lambda pid: -wins[pid])
+    consistent = wins[ordered[0]] > 0 and wins[ordered[0]] == sum(wins.values())
+    return ordered, ordered[0] if consistent else None
+
+
+def format_comparison_cell(
+    gain: float | None,
+    gain_style: str,
+    ref_value: float,
+    *,
+    anchor_note: str = "",
+    strongest_mark: bool = False,
+    base_style: str = "dim",
+) -> Text:
+    """Format one right-aligned `+gain% (ref)` comparison cell shared by `Measurements` and targets.
+
+    `anchor_note` (`#13`) prefixes the reference value when it came from a measured ancestor, and
+    `strongest_mark` stars the strongest parent when column headers cannot name it.
+    """
+    ref_text = format_overview_number(ref_value)
+    if anchor_note:
+        ref_text = f"{anchor_note} {ref_text}"
+    if strongest_mark:
+        ref_text = f"★{ref_text}"
+    if gain is None:
+        return Text(f"({ref_text})", style=base_style, no_wrap=True)
+    gain_label = format_improvement_percent(gain) if abs(gain) > 0.05 else "0%"
+    return Text.assemble((gain_label, gain_style), (f" ({ref_text})", base_style), no_wrap=True)
 
 
 def render_experiments_view(details: ProgressDetails, item: ExplorationItem) -> RenderableType:
@@ -605,8 +703,7 @@ def render_measurements(details: ProgressDetails, item: ExplorationItem) -> list
     """Build condition-grouped `Measurements` tables comparing against `#0` and direct parents."""
     app = details.app
     items_by_id = {it.exploration_id: it for it in app.items if it.exploration_id is not None}
-    direct_parents = list(dict.fromkeys(item.parent_exploration_ids))
-    non_baseline_parents = [pid for pid in direct_parents if pid != BASELINE_ID]
+    strongest_id: str | None = None
 
     if item.exploration_id == BASELINE_ID:
         has_external_control = any(
@@ -616,7 +713,10 @@ def render_measurements(details: ProgressDetails, item: ExplorationItem) -> list
         )
         reference_targets: list[str] = [BASELINE_ID] if has_external_control else []
     else:
-        reference_targets = [*non_baseline_parents, BASELINE_ID]
+        parent_ids, strongest_id = order_parent_columns(
+            item, [comparison_key(r) for r in item.measurements], items_by_id
+        )
+        reference_targets = [*parent_ids, BASELINE_ID]
 
     by_condition: dict[str, list[ExperimentMetricResult]] = defaultdict(list)
     control_entries: list[tuple[str, str, list]] = []
@@ -677,7 +777,13 @@ def render_measurements(details: ProgressDetails, item: ExplorationItem) -> list
         table.add_column(app.tr("Measured value"), justify="right", no_wrap=True)
         for pid in ref_chunk:
             table.add_column(
-                format_reference_column_header(details, item, pid, items_by_id=items_by_id),
+                format_reference_column_header(
+                    details,
+                    item,
+                    pid,
+                    items_by_id=items_by_id,
+                    strongest=pid == strongest_id,
+                ),
                 justify="right",
                 no_wrap=True,
             )
@@ -716,6 +822,7 @@ def render_measurements(details: ProgressDetails, item: ExplorationItem) -> list
                         result,
                         pid,
                         items_by_id=items_by_id,
+                        star_strongest=strongest_id is None,
                     )
                     for pid in ref_chunk
                 ]
@@ -735,12 +842,13 @@ def format_reference_column_header(
     pid: str,
     *,
     items_by_id: dict[str, ExplorationItem],
+    strongest: bool = False,
 ) -> Text:
-    """Format a clickable column header (`较 #0`, `较 #29`) jumping to `#pid`."""
+    """Format a clickable column header (`vs #0`, `vs strongest #29`) jumping to `#pid`."""
     app = details.app
     if item.exploration_id == BASELINE_ID:
         return Text(app.tr("Control baseline"), style="bold dim", no_wrap=True)
-    label = app.tr("vs #{id}").format(id=pid)
+    label = app.tr("vs strongest #{id}" if strongest else "vs #{id}").format(id=pid)
     if pid in items_by_id:
         return Text(
             label,
@@ -809,8 +917,12 @@ def format_reference_comparison_cell(
     pid: str,
     *,
     items_by_id: dict[str, ExplorationItem],
+    star_strongest: bool = True,
 ) -> Text:
-    """Format `+gain% (ref_val)` comparing `result` against `#0` or direct parent `#pid`."""
+    """Format `+gain% (ref_val)` comparing `result` against `#0` or direct parent `#pid`.
+
+    Screen-reference pairs keep amber values with an amber rise or rose drop, matching card rows.
+    """
     app = details.app
     key = comparison_key(result)
     if item.exploration_id == BASELINE_ID:
@@ -883,11 +995,6 @@ def format_reference_comparison_cell(
     if ref_status == "failed":
         return Text(app.tr("Failed"), style=f"dim {COLOR_ROSE}", no_wrap=True)
     assert ref_value is not None
-    ref_str = format_overview_number(ref_value)
-    if ref_note:
-        ref_str = f"{ref_str}·{ref_note}"
-    if is_strongest_multi_parent:
-        ref_str = f"★{ref_str}"
 
     is_reference_pair = result.status == "reference" or ref_status == "reference"
     gain = relative_improvement_percent(
@@ -895,46 +1002,33 @@ def format_reference_comparison_cell(
         ref_value,
         allow_reference=is_reference_pair,
     )
-    if gain is None:
-        return Text(
-            f"({ref_str})",
-            style=COLOR_AMBER if is_reference_pair else "dim",
-            no_wrap=True,
-        )
-    gain_label = format_improvement_percent(gain)
+    star = is_strongest_multi_parent and star_strongest
     if is_reference_pair:
-        ref_gain_style = (
-            f"bold {COLOR_AMBER}"
-            if gain > 0.05
-            else (COLOR_LAVENDER if gain < -0.05 else COLOR_AMBER)
+        _, ref_delta_style = gain_tier_styles(gain_tier(gain, gain), is_reference=True)
+        return format_comparison_cell(
+            gain,
+            ref_delta_style,
+            ref_value,
+            anchor_note=ref_note,
+            strongest_mark=star,
+            base_style=f"dim {COLOR_AMBER}",
         )
-        ref_base_style = f"dim {COLOR_LAVENDER}" if gain < -0.05 else f"dim {COLOR_AMBER}"
-        return Text.assemble(
-            (gain_label, ref_gain_style),
-            (f" ({ref_str})", ref_base_style),
-            no_wrap=True,
-        )
-    if gain > 0.05:
+    if gain is not None and gain > 0.05:
         has_non_base_parent = any(p != BASELINE_ID for p in item.parent_exploration_ids)
         if pid == BASELINE_ID and has_non_base_parent:
             tier = classify_measurement_gain(
                 item, result, baselines=app.baselines, items_by_id=items_by_id
             )
-            pos_style = f"bold {COLOR_GREEN}" if tier == "parent" else COLOR_LIME
+            gain_style = f"bold {COLOR_GREEN}" if tier == "parent" else COLOR_LIME
         else:
-            pos_style = f"bold {COLOR_GREEN}"
-        return Text.assemble(
-            (gain_label, pos_style),
-            (f" ({ref_str})", "dim"),
-            no_wrap=True,
-        )
-    if gain < -0.05:
-        return Text.assemble(
-            (gain_label, COLOR_ROSE),
-            (f" ({ref_str})", "dim"),
-            no_wrap=True,
-        )
-    return Text.assemble(("0%", "dim"), (f" ({ref_str})", "dim"), no_wrap=True)
+            gain_style = f"bold {COLOR_GREEN}"
+    elif gain is not None and gain < -0.05:
+        gain_style = COLOR_ROSE
+    else:
+        gain_style = "dim"
+    return format_comparison_cell(
+        gain, gain_style, ref_value, anchor_note=ref_note, strongest_mark=star
+    )
 
 
 def render_collapsible_markdown_section(
@@ -1009,11 +1103,11 @@ def render_collapsible_controls(
     for idx, (condition, metric_label, parents) in enumerate(control_entries):
         if idx:
             body.append("\n")
-        body.append(f"{condition} · {metric_label}\n", style="bold")
+        body.append(f"{condition}  {metric_label}\n", style="bold")
         for parent in parents:
-            body.append(f"  #{parent.exploration_id}: ", style=f"bold {COLOR_BLUE}")
+            body.append(f"  #{parent.exploration_id}  ", style=f"bold {COLOR_BLUE}")
             body.append(f"{parent.value}")
-            body.append(f" · {parent.evidence}\n", style="dim")
+            body.append(f"  {parent.evidence}\n", style="dim")
     return [header, DisclosureBody(MaxWidthBlock(body, max_width=PROSE_MAX_WIDTH))]
 
 
