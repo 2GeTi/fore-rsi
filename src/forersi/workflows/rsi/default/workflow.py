@@ -58,7 +58,7 @@ from forersi.workflow_runtimes.session_monitor import (
     resolve_monitored_session_target,
 )
 from forersi.workflow_runtimes.subworkflows import discover_session_subworkflows
-from forersi.workflow_runtimes.task import AgentAllocation, Task, TaskRevision
+from forersi.workflow_runtimes.task import Task, TaskRevision
 from forersi.workflow_runtimes.task_pool_workflow import (
     bump_operator_intent_revision,
     decision_ledger_file_path,
@@ -1307,7 +1307,6 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
         """Invalidate flawed outer workflow measurements, demote bad `mature` candidates, or update quotas."""
         invalidated: list[str] = []
         demoted: list[str] = []
-        updated_quotas: dict[str, int | Literal["unlimited"]] = {}
         for raw_id in invalidate_node_ids:
             eid = raw_id.strip().lstrip("#")
             if eid and eid != BASELINE_ID:
@@ -1337,67 +1336,10 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
                         demoted.append(eid)
                         if self.checkpoint.observing_candidate_id == eid:
                             self.checkpoint.observing_candidate_id = None
-        rev = self.task.current_task
-        if role_quotas and rev is not None:
-            allowed_roles = {*self.agent_roles, *self.companion_role_names} - {
-                CoordinatorAgent.role_name
-            }
-            roles_map = self.effective_team_roles(rev.task_submission.agent_team.roles)
-            for raw_role, raw_quota in role_quotas.items():
-                role_name = str(raw_role).strip()
-                if role_name not in allowed_roles:
-                    continue
-                min_quota = (
-                    1 if role_name in (SupervisorAgent.role_name, CheckerAgent.role_name) else 0
-                )
-                norm_quota: int | Literal["unlimited"] = (
-                    "unlimited" if raw_quota == "unlimited" else max(min_quota, int(raw_quota))
-                )
-                existing = roles_map.get(role_name, [])
-                if existing:
-                    roles_map[role_name] = [
-                        existing[0].model_copy(update={"quota": norm_quota}),
-                        *existing[1:],
-                    ]
-                else:
-                    donor = next(
-                        (
-                            alloc
-                            for allocs in roles_map.values()
-                            for alloc in allocs
-                            if alloc.quota != 0
-                        ),
-                        None,
-                    )
-                    if donor is not None:
-                        roles_map[role_name] = [
-                            donor.model_copy(
-                                update={"quota": norm_quota, "specialty": "", "skills": ()}
-                            )
-                        ]
-                    else:
-                        roles_map[role_name] = [
-                            AgentAllocation.model_validate(
-                                {
-                                    "model": self.config.entry_model or "gpt-5.4",
-                                    "effort": self.config.entry_effort or "high",
-                                    "quota": norm_quota,
-                                }
-                            )
-                        ]
-                updated_quotas[role_name] = norm_quota
-            if updated_quotas:
-                team = rev.task_submission.agent_team
-                effective = await self.with_standby_harness_allocations(
-                    roles_map,
-                    constraints=rev.task_submission.constraints,
-                )
-                async with self.agent_scheduler.role_quota_update(
-                    effective,
-                    auto_compact_tokens=team.effective_auto_compact_tokens,
-                    elastic_slots=team.elastic_slots,
-                ):
-                    pass
+        updated_quotas = await self.apply_watchdog_role_quotas(
+            role_quotas,
+            required_role_names=(SupervisorAgent.role_name, CheckerAgent.role_name),
+        )
         if invalidated or demoted or updated_quotas:
             self.save_checkpoint()
             self.operator_interrupt.set()

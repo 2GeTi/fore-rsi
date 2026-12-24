@@ -20,7 +20,7 @@ import os
 import re
 import sqlite3
 import time
-from collections.abc import Awaitable, Callable, Coroutine, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Collection, Coroutine, Mapping, Sequence
 from contextlib import suppress
 from datetime import UTC, datetime
 from pathlib import Path
@@ -245,6 +245,7 @@ class TaskPoolWorkflow(BaseWorkflow):
         self.last_published_kb_sig: tuple[tuple[str, int, int], ...] = ()
         self.report_outcome: str | None = None
         self.cached_standby_targets: tuple[tuple[CanonicalHarness, str, str], ...] | None = None
+        self._watchdog_quota_overrides: tuple[int, dict[str, int | Literal["unlimited"]]] = (0, {})
         self._event_loop: asyncio.AbstractEventLoop | None = None
         with suppress(RuntimeError):
             self._event_loop = asyncio.get_running_loop()
@@ -548,8 +549,103 @@ class TaskPoolWorkflow(BaseWorkflow):
                 present.add(hk)
         return normalized
 
+    def _repair_role_quota(
+        self,
+        roles: dict[str, list[AgentAllocation]],
+        role: str,
+        quota: int | Literal["unlimited"],
+    ) -> None:
+        """Apply one Watchdog total across the role's ordered model allocations.
+
+        Shrink from the tail and grow the last active allocation, as in the budget UI.
+        Keep standby rows and their specialties available for backend failover.
+        """
+        allocations = roles.get(role)
+        if not allocations:
+            donor = next((a for group in roles.values() for a in group if a.quota != 0), None)
+            roles[role] = [
+                donor.model_copy(update={"quota": quota, "specialty": "", "skills": ()})
+                if donor is not None
+                else AgentAllocation(
+                    model=self.config.entry_model or "gpt-5.4",
+                    effort=self.config.entry_effort or "high",
+                    quota=quota,
+                )
+            ]
+            return
+
+        updated = list(allocations)
+        last_active = 0
+        remaining = quota
+        for index, allocation in enumerate(allocations):
+            current = allocation.quota
+            if current == 0:
+                continue
+            last_active = index
+            if remaining == "unlimited":
+                if current == "unlimited":
+                    return
+                continue
+            assigned = remaining if current == "unlimited" else min(remaining, current)
+            remaining -= assigned
+            if assigned != current:
+                updated[index] = allocation.model_copy(update={"quota": assigned})
+        if remaining:
+            target = updated[last_active]
+            total = "unlimited" if remaining == "unlimited" else int(target.quota) + remaining
+            updated[last_active] = target.model_copy(update={"quota": total})
+        roles[role] = updated
+
+    async def apply_watchdog_role_quotas(
+        self,
+        role_quotas: Mapping[str, int | Literal["unlimited"]],
+        *,
+        required_role_names: Collection[str] = (),
+    ) -> dict[str, int | Literal["unlimited"]]:
+        """Apply Watchdog role quota overrides across multi-model allocations on the active revision."""
+        rev = self.task.current_task
+        if not role_quotas or rev is None:
+            return {}
+        allowed_roles = {*self.agent_roles, *self.companion_role_names} - {"Coordinator"}
+        required_set = set(required_role_names)
+        prior_rev, prior_overrides = self._watchdog_quota_overrides
+        merged_overrides: dict[str, int | Literal["unlimited"]] = (
+            dict(prior_overrides) if prior_rev == rev.revision_number else {}
+        )
+        updated_quotas: dict[str, int | Literal["unlimited"]] = {}
+        for raw_role, raw_quota in role_quotas.items():
+            role_name = str(raw_role).strip()
+            if role_name not in allowed_roles:
+                continue
+            min_quota = 1 if role_name in required_set else 0
+            norm_quota: int | Literal["unlimited"] = (
+                "unlimited" if raw_quota == "unlimited" else max(min_quota, int(raw_quota))
+            )
+            merged_overrides[role_name] = norm_quota
+            updated_quotas[role_name] = norm_quota
+        if not updated_quotas:
+            return {}
+        self._watchdog_quota_overrides = (rev.revision_number, merged_overrides)
+        roles_map = self.effective_team_roles(rev.task_submission.agent_team.roles)
+        for role_name, target_quota in merged_overrides.items():
+            if role_name in allowed_roles:
+                self._repair_role_quota(roles_map, role_name, target_quota)
+        team = rev.task_submission.agent_team
+        effective = await self.with_standby_harness_allocations(
+            roles_map,
+            constraints=rev.task_submission.constraints,
+        )
+        async with self.agent_scheduler.role_quota_update(
+            effective,
+            auto_compact_tokens=team.effective_auto_compact_tokens,
+            elastic_slots=team.elastic_slots,
+        ):
+            pass
+        return updated_quotas
+
     async def apply_saved_task_quotas(self, revision: TaskRevision) -> None:
         """Restore `AgentScheduler` role quotas and context thresholds from `revision`."""
+        self._watchdog_quota_overrides = (0, {})
         sub = revision.task_submission
         team = sub.agent_team
         if sub.constraints.auto_resume_on_quota_reset is not None:
@@ -2066,6 +2162,7 @@ async def commit_coordinator_task_submission(
             auto_compact_tokens=team.effective_auto_compact_tokens,
             elastic_slots=team.elastic_slots,
         ):
+            workflow._watchdog_quota_overrides = (0, {})
             previous = workflow.task.current_task
             revision = workflow.task.publish_task(
                 task_submission,

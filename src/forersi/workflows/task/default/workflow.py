@@ -2003,7 +2003,6 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         """Apply verified measurement invalidation (with lease teardown), `mature` demotion, or quota repair."""
         invalidated: list[str] = []
         demoted: list[str] = []
-        updated_quotas: dict[str, int | Literal["unlimited"]] = {}
         for raw_id in invalidate_node_ids:
             eid = raw_id.strip().lstrip("#")
             if eid and eid != BASELINE_ID:
@@ -2032,73 +2031,20 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                             branch_stop_reason=f"Demoted by Watchdog: {reason}",
                         )
                         demoted.append(eid)
-        rev = self.task.current_task
-        if role_quotas and rev is not None:
-            allowed_roles = {*self.agent_roles, *self.companion_role_names} - {
-                CoordinatorAgent.role_name
-            }
-            roles_map = self.effective_team_roles(rev.task_submission.agent_team.roles)
-            for raw_role, raw_quota in role_quotas.items():
-                role_name = str(raw_role).strip()
-                if role_name not in allowed_roles:
-                    continue
-                norm_quota: int | Literal["unlimited"] = (
-                    "unlimited"
-                    if raw_quota == "unlimited"
-                    else max(
-                        1 if role_name == ExplorerAgent.role_name else 0,
-                        int(raw_quota),
-                    )
-                )
-                if role_name == ExplorerAgent.role_name:
-                    self.explorer_quota_cap = None if norm_quota == "unlimited" else int(norm_quota)
-                existing = roles_map.get(role_name, [])
-                if existing:
-                    roles_map[role_name] = [
-                        existing[0].model_copy(update={"quota": norm_quota}),
-                        *existing[1:],
-                    ]
-                else:
-                    donor = next(
-                        (
-                            alloc
-                            for allocs in roles_map.values()
-                            for alloc in allocs
-                            if alloc.quota != 0
-                        ),
-                        None,
-                    )
-                    if donor is not None:
-                        roles_map[role_name] = [
-                            donor.model_copy(
-                                update={"quota": norm_quota, "specialty": "", "skills": ()}
-                            )
-                        ]
-                    else:
-                        roles_map[role_name] = [
-                            AgentAllocation.model_validate(
-                                {
-                                    "model": self.config.entry_model or "gpt-5.4",
-                                    "effort": self.config.entry_effort or "high",
-                                    "quota": norm_quota,
-                                }
-                            )
-                        ]
-                updated_quotas[role_name] = norm_quota
-            if updated_quotas:
-                team = rev.task_submission.agent_team
-                effective = await self.with_standby_harness_allocations(
-                    roles_map,
-                    constraints=rev.task_submission.constraints,
-                )
-                async with self.agent_scheduler.role_quota_update(
-                    effective,
-                    auto_compact_tokens=team.effective_auto_compact_tokens,
-                    elastic_slots=team.elastic_slots,
-                ):
-                    pass
-                self.ensure_worker_pool_capacity()
-                self.experiments.notify_queue()
+        updated_quotas = await self.apply_watchdog_role_quotas(
+            role_quotas,
+            required_role_names=self.required_team_role_names,
+        )
+        if updated_quotas:
+            if ExplorerAgent.role_name in updated_quotas:
+                exp_quota = updated_quotas[ExplorerAgent.role_name]
+                self.explorer_quota_cap = None if exp_quota == "unlimited" else int(exp_quota)
+            self.ensure_worker_pool_capacity()
+            if rev := self.task.current_task:
+                await self.checker_sidecar.sync_with_parent(rev)
+            await self.explorers.rotate_over_quota_idle_agents()
+            await self.experiments.rotate_over_quota_idle_agents()
+            self.experiments.notify_queue()
         self.explorers.wake_all()
         if invalidated or demoted or updated_quotas:
             self.save_checkpoint()
