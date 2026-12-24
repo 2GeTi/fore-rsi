@@ -14,6 +14,8 @@ from contextlib import suppress
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from loguru import logger
+
 from forersi.agent_runtimes import canonical_harness_name
 from forersi.reporting import BASELINE_ID
 from forersi.reporting.frontier_lineage import rank_mature_frontier_nodes
@@ -2410,7 +2412,7 @@ class ExperimentLeaseTable:
 
         # Pass 1: retire excess workers first, then highest-index eligible over-quota workers.
         ordered_workers = sorted(
-            self._live_worker_agents.items(),
+            tuple(self._live_worker_agents.items()),
             key=lambda pair: (pair[0] < desired_workers, -pair[0]),
         )
         for w_idx, current_agent in ordered_workers:
@@ -2451,12 +2453,20 @@ class ExperimentLeaseTable:
             for w_idx in sorted(workers_to_replace):
                 if not self.workflow.agent_scheduler.has_healthy_quota((ExperimenterAgent,)):
                     break
-                await self.ensure_worker_agent(
-                    w_idx,
-                    workspace_id,
-                    None,
-                    park_idle=True,
-                )
+                try:
+                    await self.ensure_worker_agent(
+                        w_idx,
+                        workspace_id,
+                        None,
+                        park_idle=True,
+                    )
+                except AgentQuotaExhaustedError as quota_err:
+                    logger.warning(
+                        "Deferred idle Experimenter replacement on worker #{} until quota recovers: {}",
+                        w_idx,
+                        quota_err,
+                    )
+                    break
         self.notify_queue()
 
     async def handle_experimenter_quota_failover(

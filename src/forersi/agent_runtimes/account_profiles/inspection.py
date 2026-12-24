@@ -29,6 +29,8 @@ __all__ = [
     "SIGNED_OUT_PROFILE_ID",
     "LocalHarnessAccountSnapshot",
     "adapt_pi_google_model_provider",
+    "agy_desktop_state_dirs",
+    "agy_oauth_state_paths",
     "configured_pi_providers",
     "default_harness_config_dir",
     "find_claude_cli",
@@ -272,20 +274,81 @@ def inspect_profile_directory(
     return inspect_pi_auth_credentials(parsed, has_ambient_api_key=has_ambient_key)
 
 
+def agy_desktop_state_dirs(home: Path | None = None) -> tuple[Path, ...]:
+    """Return Antigravity Desktop `userData` directories across macOS, Linux, and Windows.
+
+    When an explicit `home` directory is supplied (such as isolated test sandboxes), restricts
+    resolution strictly beneath `home` so ambient host `XDG_CONFIG_HOME` / `APPDATA` paths never
+    leak into synthetic homes.
+    """
+    resolved_home = (home or Path.home()).expanduser()
+    candidates: list[Path] = []
+    if home is None:
+        if xdg_cfg := os.environ.get("XDG_CONFIG_HOME", "").strip():
+            candidates.append(Path(xdg_cfg).expanduser() / "Antigravity")
+        if appdata := os.environ.get("APPDATA", "").strip():
+            candidates.append(Path(appdata).expanduser() / "Antigravity")
+    candidates.extend(
+        (
+            resolved_home / "Library/Application Support/Antigravity",
+            resolved_home / ".config/Antigravity",
+            resolved_home / "AppData/Roaming/Antigravity",
+        )
+    )
+    deduped: list[Path] = []
+    seen: set[str] = set()
+    for candidate in candidates:
+        key = os.path.normcase(str(candidate))
+        if key not in seen:
+            seen.add(key)
+            deduped.append(candidate)
+    return tuple(deduped)
+
+
+def agy_oauth_state_paths(home: Path | None = None) -> tuple[Path, ...]:
+    """Return watched local Antigravity CLI and Desktop OAuth state files."""
+    resolved_home = (home or Path.home()).expanduser()
+    gemini_dir = resolved_home / ".gemini"
+    agy_cli_dir = gemini_dir / "antigravity-cli"
+    agy_dir = gemini_dir / "antigravity"
+    desktop_files = [
+        path
+        for desktop_dir in agy_desktop_state_dirs(home)
+        for path in (desktop_dir / "app_storage.json", desktop_dir / "credential-user-scope")
+    ]
+    return (
+        agy_cli_dir / "settings.json",
+        agy_cli_dir / "antigravity-oauth-token-unified",
+        agy_cli_dir / "antigravity_state.pbtxt",
+        agy_cli_dir / "jetski_state.pbtxt",
+        agy_dir / "antigravity-oauth-token-unified",
+        agy_dir / "antigravity_state.pbtxt",
+        agy_dir / "agy_accounts_ledger.json",
+        gemini_dir / "jetski-standalone-oauth-token-unified",
+        *desktop_files,
+    )
+
+
 def inspect_antigravity_account(
     *, home: Path | None = None, state_directory: Path
 ) -> tuple[LocalHarnessAccountSnapshot, str]:
     """Inspect single-instance native Antigravity (`agy`) login and return `(snapshot, quota_seed)`."""
     resolved_home = (home or Path.home()).expanduser()
     cli_installed = resolve_harness_cli_installed("antigravity", home=home)
-    agy_email = read_agy_account_email(resolved_home)
+    agy_email = read_agy_account_email(resolved_home, explicit_home=(home is not None))
     agy_stamp = read_json_dict(state_directory / "agy_headless_auth.json")
     probe_cache = read_json_dict(state_directory / AUTH_PROBE_CACHE_FILENAME)
     statuses = {entry.get("status") for entry in agy_stamp.values() if isinstance(entry, Mapping)}
+    desktop_cred_files = tuple(
+        desktop_dir / "credential-user-scope" for desktop_dir in agy_desktop_state_dirs(home)
+    )
     state_files = (
         resolved_home / ".gemini/jetski-standalone-oauth-token-unified",
+        resolved_home / ".gemini/antigravity-cli/antigravity-oauth-token-unified",
+        resolved_home / ".gemini/antigravity/antigravity-oauth-token-unified",
         resolved_home / ".gemini/antigravity-cli/antigravity_state.pbtxt",
         resolved_home / ".gemini/antigravity/antigravity_state.pbtxt",
+        *desktop_cred_files,
     )
     has_oauth = "unauthenticated" not in statuses and (
         "ok" in statuses
@@ -298,7 +361,7 @@ def inspect_antigravity_account(
         or os.environ.get("GEMINI_API_KEY", "").strip()
         or os.environ.get("GEMINI_API_KEYS", "").strip()
     )
-    quota_seed = agy_email.strip() if (cli_installed and has_oauth) else ""
+    quota_seed = agy_email.strip().lower() if (cli_installed and has_oauth and agy_email) else ""
     if cli_installed and has_oauth and not quota_seed:
         for path in state_files:
             if path.is_file():
@@ -312,22 +375,58 @@ def inspect_antigravity_account(
     ), quota_seed
 
 
-def read_agy_account_email(home: Path) -> str:
-    """Extract the active Google Antigravity (`agy`) signed-in email in `<1ms` without subprocesses."""
-    jetski_path = home / ".gemini/jetski-standalone-oauth-token-unified"
-    jetski_mtime, jetski_email = -1, ""
-    if jetski_path.is_file():
+def read_agy_account_email(home: Path, *, explicit_home: bool = True) -> str:
+    """Extract the active Google Antigravity (`agy`) signed-in email in `<1ms` without subprocesses.
+
+    Compares modification timestamps across unified OAuth token JSONs, Antigravity Desktop
+    `app_storage.json` (`agy.onboarding.lastLoginUsername` paired with `credential-user-scope`),
+    `agy_accounts_ledger.json` (`activeEmail`), and `agy` CLI logs so switching accounts in the
+    Desktop app is detected immediately even while CLI worker subprocesses are paused.
+    """
+    candidates: list[tuple[int, int, str]] = []
+
+    token_paths = (
+        home / ".gemini/jetski-standalone-oauth-token-unified",
+        home / ".gemini/antigravity-cli/antigravity-oauth-token-unified",
+        home / ".gemini/antigravity/antigravity-oauth-token-unified",
+    )
+    for token_path in token_paths:
+        if not token_path.is_file():
+            continue
         with suppress(OSError):
-            jetski_mtime = jetski_path.stat().st_mtime_ns
-        jetski_data = read_json_dict(jetski_path)
-        for key in ("id_token_email", "email", "user_email"):
-            if "@" in (candidate := str(jetski_data.get(key) or "").strip()):
-                jetski_email = candidate
-                break
+            mtime_ns = token_path.stat().st_mtime_ns
+            token_data = read_json_dict(token_path)
+            for key in ("id_token_email", "email", "user_email"):
+                if "@" in (candidate := str(token_data.get(key) or "").strip()):
+                    candidates.append((mtime_ns, 3, candidate))
+                    break
+
+    desktop_home: Path | None = home if explicit_home else None
+    for desktop_dir in agy_desktop_state_dirs(desktop_home):
+        app_storage = desktop_dir / "app_storage.json"
+        if not app_storage.is_file():
+            continue
+        with suppress(OSError):
+            mtime_ns = app_storage.stat().st_mtime_ns
+            cred_scope = desktop_dir / "credential-user-scope"
+            if cred_scope.is_file() and cred_scope.stat().st_size > 0:
+                mtime_ns = max(mtime_ns, cred_scope.stat().st_mtime_ns)
+            storage_data = read_json_dict(app_storage)
+            login_email = str(storage_data.get("agy.onboarding.lastLoginUsername") or "").strip()
+            if "@" in login_email:
+                candidates.append((mtime_ns, 4, login_email))
+
+    ledger_path = home / ".gemini/antigravity/agy_accounts_ledger.json"
+    if ledger_path.is_file():
+        with suppress(OSError):
+            mtime_ns = ledger_path.stat().st_mtime_ns
+            active_email = str(read_json_dict(ledger_path).get("activeEmail") or "").strip()
+            if "@" in active_email:
+                candidates.append((mtime_ns, 2, active_email))
+
     for log_path in collect_agy_cli_logs(home):
         try:
-            if jetski_email and jetski_mtime > log_path.stat().st_mtime_ns:
-                return jetski_email
+            log_mtime_ns = log_path.stat().st_mtime_ns
             excerpt = read_log_head_and_tail(log_path)
         except OSError:
             continue
@@ -335,11 +434,17 @@ def read_agy_account_email(home: Path) -> str:
         logged_out = excerpt.rfind("You are not logged into Antigravity")
         if not matches:
             if logged_out >= 0:
-                return ""
+                candidates.append((log_mtime_ns, 1, ""))
+                break
             continue
-        return "" if logged_out > matches[-1].end() else matches[-1].group(1)
-    if jetski_email:
-        return jetski_email
+        log_email = "" if logged_out > matches[-1].end() else matches[-1].group(1)
+        candidates.append((log_mtime_ns, 1, log_email))
+        break
+
+    if candidates:
+        candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
+        return candidates[0][2]
+
     for subdir in ("antigravity-cli", "antigravity"):
         pbtxt = home / ".gemini" / subdir / "antigravity_state.pbtxt"
         if pbtxt.is_file():

@@ -498,7 +498,10 @@ class LeadCheckerPoolWorkflow[
         checker_group = self.workgroups.workgroups_by_name.get(self.checker_workgroup_name)
         checker_running = bool(
             checker_group is not None
-            and any(member.state == AgentState.RUNNING for member in checker_group.agents.values())
+            and any(
+                member.state == AgentState.RUNNING
+                for member in tuple(checker_group.agents.values())
+            )
         )
         meta: dict[str, object] = {}
         if pending_ids:
@@ -602,9 +605,11 @@ class LeadCheckerPoolWorkflow[
                 await self.apply_saved_task_quotas(self.task.current_task)
                 self.was_activated = True
                 self.active_event.set()
+                self.request_workspace_reclamation()
             elif self.config.task is not None:
                 self.was_activated = True
                 self.active_event.set()
+                self.request_workspace_reclamation()
 
         self.subflow_tasks.create_task(self.watch_stop_requests())
         self.subflow_tasks.create_task(self.watch_resume_requests())
@@ -1363,6 +1368,15 @@ class LeadCheckerPoolWorkflow[
             steer=True,
         )
 
+    def live_protected_workspace_ids(self) -> set[str]:
+        """Protect active or observed candidate checkouts during background workspace reclamation."""
+        protected = super().live_protected_workspace_ids()
+        for attr_name in ("active_candidate_id", "observing_candidate_id"):
+            raw_val = getattr(self.checkpoint, attr_name, None)
+            if isinstance(raw_val, str) and raw_val.strip():
+                protected.add(raw_val.strip())
+        return protected
+
     async def notify_task_revision_updated(
         self,
         revision: TaskRevision,
@@ -1373,7 +1387,7 @@ class LeadCheckerPoolWorkflow[
         await self.apply_saved_task_quotas(revision)
         for wg_name in dict.fromkeys((self.lead_workgroup_name, self.checker_workgroup_name)):
             if (group := self.workgroups.workgroups_by_name.get(wg_name)) is not None:
-                for member in list(group.agents.values()):
+                for member in tuple(group.agents.values()):
                     await member.retire_if_over_quota()
         if previous is not None and self.same_task_requirements(previous, revision):
             self.save_checkpoint()
@@ -1459,8 +1473,8 @@ class LeadCheckerPoolWorkflow[
         retired_records: dict[str, list[str]] = {
             name: list(paths) for name, paths in self.checkpoint.retired_records.items()
         }
-        for group in self.workgroups.values():
-            for name, paths in group.retired_records.items():
+        for group in tuple(self.workgroups.values()):
+            for name, paths in tuple(group.retired_records.items()):
                 if paths:
                     existing_paths = retired_records.get(name, [])
                     retired_records[name] = list(

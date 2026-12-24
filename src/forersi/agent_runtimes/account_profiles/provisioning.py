@@ -32,6 +32,7 @@ from .inspection import (
     ISOLATED_PROFILE_HARNESSES,
     PI_AMBIENT_KEY_ENV_VARS,
     SIGNED_OUT_PROFILE_ID,
+    agy_oauth_state_paths,
     default_harness_config_dir,
     find_claude_cli,
     read_json_dict,
@@ -95,14 +96,27 @@ def is_known_local_claude_profile(profile_path: str | Path, *, home: Path | None
 def active_account_profile_stamp(
     harness_key: str, *, home: Path | None = None
 ) -> tuple[str, int, int]:
-    """Return `(profile_id, generation, mtime_ns)` in `<0.05ms` via cached `stat()` on `active.json`."""
-    _ = home
+    """Return `(profile_id, generation, mtime_ns)` in `<0.1ms` via cached `stat()` checks."""
     normalized = normalize_budget_harness_key(harness_key)
+    if normalized == "antigravity" and home is not None:
+        latest_ns = 0
+        for path in agy_oauth_state_paths(home):
+            with suppress(OSError):
+                if path.exists():
+                    latest_ns = max(latest_ns, path.stat().st_mtime_ns)
+        return ("default", 1 if latest_ns > 0 else 0, latest_ns)
     marker = harness_profiles_root(normalized) / ACTIVE_MARKER_FILENAME
     try:
         file_stat = marker.stat()
     except OSError:
         PROFILE_STAMP_CACHE.pop(marker, None)
+        if normalized == "antigravity":
+            latest_ns = 0
+            for path in agy_oauth_state_paths(home):
+                with suppress(OSError):
+                    if path.exists():
+                        latest_ns = max(latest_ns, path.stat().st_mtime_ns)
+            return ("default", 1 if latest_ns > 0 else 0, latest_ns)
         return ("default", 0, 0)
     signature = (file_stat.st_mtime_ns, file_stat.st_size)
     if (cached := PROFILE_STAMP_CACHE.get(marker)) and cached[:2] == signature:
@@ -121,12 +135,18 @@ def active_account_profile_stamp(
         if isinstance(raw_updated, int | float) and not isinstance(raw_updated, bool)
         else file_stat.st_mtime_ns
     )
+    if normalized == "antigravity":
+        for path in agy_oauth_state_paths(home):
+            with suppress(OSError):
+                if path.exists():
+                    stamp_ns = max(stamp_ns, path.stat().st_mtime_ns)
     if raw_id not in ("default", SIGNED_OUT_PROFILE_ID) and not is_promoted_profile_dir(
         isolated_profiles_directory(normalized) / raw_id
     ):
         raw_id = "default"
     stamp = (raw_id, generation, stamp_ns)
-    PROFILE_STAMP_CACHE[marker] = (*signature, stamp)
+    if normalized != "antigravity":
+        PROFILE_STAMP_CACHE[marker] = (*signature, stamp)
     return stamp
 
 

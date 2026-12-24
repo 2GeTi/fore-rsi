@@ -110,6 +110,7 @@ class ExplorationPool:
         self.read_only = read_only
         self.elapsed_clock = elapsed_clock
         self.on_update: Callable[[], None] | None = None
+        self.on_settled: Callable[[], None] | None = None
         self.cache_lock = threading.RLock()
         self.cached_token: tuple[object, ...] | None = None
         self.cached_all_items: tuple[ExplorationItem, ...] = ()
@@ -408,6 +409,12 @@ class ExplorationPool:
         exploration.active_work_seconds = item.active_work_seconds
         exploration.active_work_started_at_seconds = item.active_work_started_at_seconds
         exploration.evaluation_step = item.evaluation_step
+        is_settled_insert = (
+            item.status in SETTLED_EXPLORATION_STATUSES and not item.cleanup_pending
+        )
+        if is_settled_insert and self.on_settled is not None:
+            with logger.catch(message="Exploration settled but settlement notification failed"):
+                self.on_settled()
         return exploration_id
 
     def update(
@@ -514,6 +521,14 @@ class ExplorationPool:
             if record_entry:
                 append_record_file(directory / EXPLORATION_RECORD_FILENAME, record_entry, undo)
             self.append_parent_followups(exploration_id, directory, parents, undo)
+        became_reclaimable = (
+            updated.status in SETTLED_EXPLORATION_STATUSES
+            and not updated.cleanup_pending
+            and (item.status not in SETTLED_EXPLORATION_STATUSES or item.cleanup_pending)
+        )
+        if became_reclaimable and self.on_settled is not None:
+            with logger.catch(message="Exploration settled but settlement notification failed"):
+                self.on_settled()
         return updated
 
     def _reset_experiment_round(
@@ -838,6 +853,14 @@ class ExplorationPool:
                 undo,
             )
             sync_progress_file(directory, item, updated, undo)
+        became_reclaimable = (
+            updated.status in SETTLED_EXPLORATION_STATUSES
+            and not updated.cleanup_pending
+            and (item.status not in SETTLED_EXPLORATION_STATUSES or item.cleanup_pending)
+        )
+        if became_reclaimable and self.on_settled is not None:
+            with logger.catch(message="Exploration settled but settlement notification failed"):
+                self.on_settled()
         return affected_conditions
 
     def _settle_candidate_timing_and_spans(

@@ -70,12 +70,12 @@ class Workgroup:
 
     def member[AgentT: BaseAgent](self, role: type[AgentT]) -> AgentT:
         """Return the active member of `role` in a workgroup with one instance per role."""
-        (member,) = (agent for agent in self.agents.values() if isinstance(agent, role))
+        (member,) = (agent for agent in tuple(self.agents.values()) if isinstance(agent, role))
         return member
 
     def members_of_role[AgentT: BaseAgent](self, role: type[AgentT]) -> list[AgentT]:
         """Return active and dormant members of `role` currently registered in this workgroup."""
-        return [agent for agent in self.agents.values() if isinstance(agent, role)]
+        return [agent for agent in tuple(self.agents.values()) if isinstance(agent, role)]
 
     def peek_saved_member_name(self, role_prefix: str) -> str | None:
         """Return the earliest unused saved member name matching `role_prefix` without removing it."""
@@ -246,16 +246,17 @@ class Workgroup:
 
     def has_active_members(self, roles: Sequence[type[BaseAgent]] = ()) -> bool:
         """Return whether every required role (or existing member) is live and non-dormant."""
+        agents_snapshot = tuple(self.agents.values())
         if roles:
             return all(
                 any(
                     isinstance(agent, role) and not agent.state.is_terminal
-                    for agent in self.agents.values()
+                    for agent in agents_snapshot
                 )
                 for role in roles
             )
-        return bool(self.agents) and all(
-            not agent.state.is_terminal for agent in self.agents.values()
+        return bool(agents_snapshot) and all(
+            not agent.state.is_terminal for agent in agents_snapshot
         )
 
     async def reactivate_members(self, workflow: BaseWorkflow) -> bool:
@@ -319,7 +320,7 @@ class Workgroup:
 
     async def discard_failed_members(self) -> list[BaseAgent]:
         """Close and remove any `FAILED` members, assigning seat-preserving successor names."""
-        failed = [agent for agent in self.agents.values() if agent.state == AgentState.FAILED]
+        failed = [agent for agent in tuple(self.agents.values()) if agent.state == AgentState.FAILED]
         if not failed:
             return []
         successor_by_role: dict[str, str] = {}
@@ -443,13 +444,13 @@ class Workgroups(Mapping[str, Workgroup]):
     def snapshot_pending_inboxes(self) -> dict[str, list[InboxNoticeCheckpoint]]:
         """Snapshot unread notices across saved workgroup buffers and live agents for checkpointing."""
         combined_by_member: dict[str, list[InboxMessage]] = {}
-        for group in self.values():
-            for agent_name, saved_entries in group.saved_inboxes.items():
+        for group in tuple(self.values()):
+            for agent_name, saved_entries in tuple(group.saved_inboxes.items()):
                 valid_saved = [entry for entry in saved_entries if entry.get("message")]
                 if valid_saved:
                     key = f"{group.workgroup_name}/{agent_name}"
                     combined_by_member.setdefault(key, []).extend(valid_saved)
-            for agent_name, agent in group.agents.items():
+            for agent_name, agent in tuple(group.agents.items()):
                 valid_live = [entry for entry in agent.pending_inbox() if entry.get("message")]
                 if valid_live:
                     key = f"{group.workgroup_name}/{agent_name}"
@@ -507,9 +508,9 @@ class Workgroups(Mapping[str, Workgroup]):
 
     def clear_pending_inboxes(self) -> None:
         """Clear saved and live unread agent inbox buffers when a workflow concludes."""
-        for group in self.values():
+        for group in tuple(self.values()):
             group.saved_inboxes.clear()
-            for agent in group.agents.values():
+            for agent in tuple(group.agents.values()):
                 agent.clear_pending_inbox()
 
 

@@ -32,8 +32,9 @@ from jinja2 import TemplateError
 from loguru import logger
 from mcp.server.mcpserver.exceptions import ToolError
 
+from forersi.agent_runtimes import canonical_harness_name
 from forersi.agent_runtimes.tool_mcp import AgentTool
-from forersi.config import WorkflowConfig
+from forersi.config import AgentConfig, WorkflowConfig
 from forersi.reporting import (
     BASELINE_ID,
     comparable_groups,
@@ -452,7 +453,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                 change_waiter = asyncio.create_task(self._pool_tasks_changed.wait())
                 try:
                     done, _ = await asyncio.wait(
-                        {*self._pool_tasks, stop_waiter, change_waiter},
+                        {*tuple(self._pool_tasks), stop_waiter, change_waiter},
                         return_when=asyncio.FIRST_COMPLETED,
                     )
                 finally:
@@ -825,7 +826,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         specs: list[tuple[str, str, str, str, str | None, tuple[str, ...]]] = []
         seen: set[tuple[str, str]] = set()
         if self.explorers.slots:
-            for slot in self.explorers.slots:
+            for slot in tuple(self.explorers.slots):
                 if slot.agent is not None:
                     if slot.agent.state in (AgentState.RETIRED, AgentState.FAILED):
                         continue
@@ -1041,7 +1042,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                 "interrupted": bool(lease.interrupted),
                 "evaluation_mode": lease.evaluation_mode,
             }
-            for eid, lease in self.experiments.active_leases.items()
+            for eid, lease in tuple(self.experiments.active_leases.items())
         ]
         items_by_id = {it.exploration_id: it for it in items if it.exploration_id}
         ordered_queued_ids = self.experiments._ordered_queued_ids()
@@ -1239,6 +1240,131 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
     # State mutations, checkpointing, Watchdog actions, and `.workflow-switch`
     # ------------------------------------------------------------------
 
+    def live_protected_workspace_ids(self) -> set[str]:
+        """Protect bound Explorer slots, active experiment leases, and in-flight promotion hooks."""
+        protected = super().live_protected_workspace_ids()
+        for slot in tuple(self.explorers.slots):
+            if slot.active_item_id:
+                protected.add(slot.active_item_id)
+        protected.update(tuple(self.experiments.active_leases.keys()))
+        protected.update(tuple(self.promotion_hooks.in_flight_tasks.keys()))
+        return protected
+
+    def resolve_saved_member_agent_config(
+        self,
+        role_name: str,
+        agent_name: str,
+        *,
+        preferred_harness: str | None = None,
+    ) -> AgentConfig | None:
+        """Resolve atomic `(harness, model, effort)` for unspawned slot/worker seats and retired members."""
+        base_cfg = super().resolve_saved_member_agent_config(
+            role_name,
+            agent_name,
+            preferred_harness=preferred_harness,
+        )
+        if preferred_harness is not None:
+            return base_cfg
+        if role_name == ExplorerAgent.role_name:
+            matched_slot = next(
+                (
+                    s
+                    for s in tuple(self.explorers.slots)
+                    if (s.saved_agent_name or f"explorer-{s.slot_index + 1}") == agent_name
+                ),
+                None,
+            )
+            role_quotas = self.agent_scheduler.quotas.get(ExplorerAgent, {})
+            has_configured_quotas = any(s[1] is not None for s in tuple(role_quotas))
+            if matched_slot is not None or has_configured_quotas:
+                pref_settings = (
+                    matched_slot.preferred_settings if matched_slot is not None else None
+                )
+                if (
+                    pref_settings is None
+                    and matched_slot is not None
+                    and matched_slot.active_item_id
+                ):
+                    with suppress(FileNotFoundError):
+                        bound_item = self.exploration_pool.get(matched_slot.active_item_id)
+                        if bound_item.explorer_model:
+                            pref_settings = next(
+                                (
+                                    settings
+                                    for settings, lim in tuple(role_quotas.items())
+                                    if lim != 0 and settings[1] == bound_item.explorer_model
+                                ),
+                                None,
+                            )
+                if pref_settings is None and base_cfg is not None:
+                    pref_settings = (
+                        canonical_harness_name(base_cfg.harness),
+                        base_cfg.model,
+                        base_cfg.effort,
+                    )
+                chosen_settings = (
+                    pref_settings
+                    if (
+                        pref_settings is not None
+                        and role_quotas.get(pref_settings, 0) != 0
+                        and not self.agent_scheduler.is_pair_exhausted(
+                            pref_settings[0], pref_settings[1]
+                        )
+                    )
+                    else next(
+                        (
+                            settings
+                            for settings, lim in tuple(role_quotas.items())
+                            if lim != 0
+                            and not self.agent_scheduler.is_pair_exhausted(settings[0], settings[1])
+                        ),
+                        pref_settings,
+                    )
+                )
+                if chosen_settings is not None and chosen_settings[1] is not None:
+                    pref_profile = (
+                        matched_slot.preferred_profile if matched_slot is not None else None
+                    )
+                    return AgentConfig(
+                        harness=chosen_settings[0],
+                        model=chosen_settings[1],
+                        effort=chosen_settings[2],
+                        max_subagents=base_cfg.max_subagents if base_cfg is not None else None,
+                        auto_compact_tokens=self.agent_scheduler.auto_compact_tokens,
+                        specialty=(
+                            pref_profile[0]
+                            if pref_profile is not None
+                            else (base_cfg.specialty if base_cfg is not None else "")
+                        ),
+                        skills=(
+                            pref_profile[1]
+                            if pref_profile is not None
+                            else (base_cfg.skills if base_cfg is not None else ())
+                        ),
+                    )
+        elif role_name == ExperimenterAgent.role_name:
+            role_quotas = self.agent_scheduler.quotas.get(ExperimenterAgent, {})
+            chosen_exp = next(
+                (
+                    settings
+                    for settings, lim in tuple(role_quotas.items())
+                    if lim != 0
+                    and not self.agent_scheduler.is_pair_exhausted(settings[0], settings[1])
+                ),
+                None,
+            )
+            if chosen_exp is not None:
+                return AgentConfig(
+                    harness=chosen_exp[0],
+                    model=chosen_exp[1],
+                    effort=chosen_exp[2],
+                    max_subagents=base_cfg.max_subagents if base_cfg is not None else None,
+                    auto_compact_tokens=self.agent_scheduler.auto_compact_tokens,
+                    specialty=base_cfg.specialty if base_cfg is not None else "",
+                    skills=base_cfg.skills if base_cfg is not None else (),
+                )
+        return base_cfg
+
     def save_checkpoint(self) -> None:
         """Atomically persist `<session>/runtime/workflow/checkpoint.json`."""
         if self.standby or self.storage_abandoned:
@@ -1247,8 +1373,8 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         retired_records: dict[str, list[str]] = {
             name: list(paths) for name, paths in self.checkpoint.retired_records.items()
         }
-        for group in self.workgroups.values():
-            for name, paths in group.retired_records.items():
+        for group in tuple(self.workgroups.values()):
+            for name, paths in tuple(group.retired_records.items()):
                 if paths:
                     retired_records[name] = list(
                         dict.fromkeys((*retired_records.get(name, ()), *(str(p) for p in paths)))
@@ -1312,7 +1438,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         for direction in cleaned:
             if direction not in self.checkpoint.requested_directions:
                 self.checkpoint.requested_directions.append(direction)
-        for slot in self.explorers.slots:
+        for slot in tuple(self.explorers.slots):
             slot.no_viable_direction_parked = False
         _ = source_summary
         self.explorers.wake_all()
@@ -1570,15 +1696,17 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         steers: Mapping[str, str],
         *,
         sender: str,
+        preempt: bool = True,
     ) -> list[str]:
-        """Deliver out-of-band `preempt_and_steer` factual updates to healthy in-flight workers."""
+        """Deliver `Watchdog` guidance via queued `inbox` (default) or urgent `preempt_and_steer`."""
         delivered: list[str] = []
         woke_explorer = False
         woke_experimenter = False
         members = (
-            *self.agent_scheduler.active_agents,
-            *self.agent_scheduler.dormant_agents,
+            *tuple(self.agent_scheduler.active_agents),
+            *tuple(self.agent_scheduler.dormant_agents),
         )
+        root_wf = self.team_root_workflow()
         for raw_target, text in steers.items():
             target = raw_target.strip().strip("\"'`").strip()
             member = next(
@@ -1591,12 +1719,49 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                 None,
             )
             if member is not None:
-                await member.preempt_and_steer(text, sender=sender)
-                delivered.append(member.get_full_name())
+                full_name = member.get_full_name()
+                if preempt:
+                    await member.preempt_and_steer(text, sender=sender)
+                    delivered.append(full_name)
+                else:
+                    root_wf.shared_docs.append_message(
+                        sender=sender,
+                        scope="member",
+                        audience=full_name,
+                        message=text,
+                    )
+                    if await self.deliver_agent_notice(
+                        member,
+                        text,
+                        sender=sender,
+                        steer=False,
+                        recipient=full_name,
+                    ):
+                        delivered.append(full_name)
                 if member.role_name == ExplorerAgent.role_name:
                     woke_explorer = True
                 elif member.role_name == ExperimenterAgent.role_name:
                     woke_experimenter = True
+                continue
+
+            slot = self._match_watchdog_explorer_slot(target)
+            if slot is not None:
+                saved_short = slot.saved_agent_name or f"explorer-{slot.slot_index + 1}"
+                full_name = f"{EXPLORERS_WORKGROUP_NAME}/{saved_short}"
+                root_wf.shared_docs.append_message(
+                    sender=sender,
+                    scope="member",
+                    audience=full_name,
+                    message=text,
+                )
+                exp_group = self.workgroups.ensure(EXPLORERS_WORKGROUP_NAME)
+                exp_group.stash_saved_inbox(
+                    saved_short,
+                    [{"sender": sender, "message": text, "recipient": full_name}],
+                )
+                self.save_checkpoint()
+                delivered.append(full_name)
+                woke_explorer = True
         if woke_explorer:
             self.explorers.wake_all()
         if woke_experimenter:
@@ -1611,7 +1776,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         if not clean:
             return None
         item_token = clean.lstrip("#") if clean.startswith("#") else ""
-        for slot in self.explorers.slots:
+        for slot in tuple(self.explorers.slots):
             if slot.agent is not None and clean in (
                 slot.agent.get_full_name(),
                 slot.agent.agent_name,
@@ -1947,8 +2112,8 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             (
                 m
                 for m in (
-                    *self.agent_scheduler.active_agents,
-                    *self.agent_scheduler.dormant_agents,
+                    *tuple(self.agent_scheduler.active_agents),
+                    *tuple(self.agent_scheduler.dormant_agents),
                 )
                 if m.role_name == ExperimenterAgent.role_name
                 and m.role_name in self.watchdog_preemptable_role_names
@@ -2320,7 +2485,10 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                 else None
             )
         self.explorer_quota_cap = cap
-        for member in (*self.agent_scheduler.active_agents, *self.agent_scheduler.dormant_agents):
+        for member in (
+            *tuple(self.agent_scheduler.active_agents),
+            *tuple(self.agent_scheduler.dormant_agents),
+        ):
             member.agent_runtime.skill_directories = member.mounted_skill_directories()
             member.sync_extra_role_tools(self.extra_role_tools(member))
             if isinstance(member, ExperimenterAgent) or (

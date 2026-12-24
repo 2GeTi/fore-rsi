@@ -335,7 +335,10 @@ def _current_default_profile_identity(
     """Return a normalized non-empty identity/fingerprint for the live `default` login, or `''`."""
     resolved_home = (home or Path.home()).expanduser()
     if normalized_harness == "antigravity":
-        return read_agy_account_email(resolved_home).strip().lower()
+        return read_agy_account_email(
+            resolved_home,
+            explicit_home=(home is not None),
+        ).strip().lower()
     if normalized_harness in ("codex", "claude", "pi"):
         default_dir = default_harness_config_dir(normalized_harness, home=resolved_home)
         info = inspect_profile_directory(

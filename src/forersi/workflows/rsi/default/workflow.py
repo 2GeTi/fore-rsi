@@ -27,7 +27,7 @@ from forersi.config import WorkflowConfig
 from forersi.reporting import BASELINE_ID
 from forersi.sessions.manager import stop_session
 from forersi.utils.paths import prune_covered_directories, write_private_text
-from forersi.workflow_runtimes.base_agent import BaseAgent
+from forersi.workflow_runtimes.base_agent import AgentState, BaseAgent
 from forersi.workflow_runtimes.base_workflow import BaseWorkflow
 from forersi.workflow_runtimes.exploration_pool import ExplorationItem
 from forersi.workflow_runtimes.lead_checker_workflow import (
@@ -1229,13 +1229,15 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
         steers: Mapping[str, str],
         *,
         sender: str,
+        preempt: bool = True,
     ) -> list[str]:
-        """Deliver objective outer `Watchdog` preemption notices to live `Supervisor` members."""
+        """Deliver outer `Watchdog` guidance via queued `inbox` or urgent `preempt_and_steer`."""
         delivered: list[str] = []
         woke_sleeping_supervisor = False
         group = self.workgroups.workgroups_by_name.get(self.lead_workgroup_name)
         if group is None:
             return delivered
+        root_wf = self.team_root_workflow()
         for raw_target, text in steers.items():
             target = raw_target.strip().strip("\"'`").strip()
             member = next(
@@ -1248,10 +1250,29 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
                 None,
             )
             if member is not None:
-                steered_in_turn = await member.preempt_and_steer(text, sender=sender)
-                delivered.append(member.get_full_name())
-                if not steered_in_turn:
-                    woke_sleeping_supervisor = True
+                full_name = member.get_full_name()
+                if preempt:
+                    steered_in_turn = await member.preempt_and_steer(text, sender=sender)
+                    delivered.append(full_name)
+                    if not steered_in_turn:
+                        woke_sleeping_supervisor = True
+                else:
+                    root_wf.shared_docs.append_message(
+                        sender=sender,
+                        scope="member",
+                        audience=full_name,
+                        message=text,
+                    )
+                    if await self.deliver_agent_notice(
+                        member,
+                        text,
+                        sender=sender,
+                        steer=False,
+                        recipient=full_name,
+                    ):
+                        delivered.append(full_name)
+                        if member.state != AgentState.RUNNING:
+                            woke_sleeping_supervisor = True
         if woke_sleeping_supervisor:
             self.operator_interrupt.set()
         return delivered

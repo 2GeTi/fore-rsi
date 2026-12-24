@@ -28,6 +28,7 @@ from forersi.agent_runtimes.account_profiles import (
     probe_and_configure_session_api_keys,
     probe_session_api_key_pool,
 )
+from forersi.agent_runtimes.account_profiles.inspection import agy_oauth_state_paths
 from forersi.agent_runtimes.authentication import (
     AUTH_PROBE_CACHE_FILENAME,
     CANCELLED_SIGN_IN,
@@ -388,15 +389,7 @@ def default_agy_installed_path() -> Path:
 
 def local_agy_oauth_state_paths(home: Path | None = None) -> tuple[Path, ...]:
     """Return watched local Antigravity desktop and CLI OAuth state files."""
-    gemini_dir = (home or Path.home()).expanduser() / ".gemini"
-    agy_dir = gemini_dir / "antigravity-cli"
-    return (
-        agy_dir / "settings.json",
-        agy_dir / "antigravity_state.pbtxt",
-        agy_dir / "jetski_state.pbtxt",
-        gemini_dir / "antigravity" / "antigravity_state.pbtxt",
-        gemini_dir / "jetski-standalone-oauth-token-unified",
-    )
+    return agy_oauth_state_paths(home)
 
 
 def latest_local_agy_oauth_mtime(home: Path | None = None) -> float:

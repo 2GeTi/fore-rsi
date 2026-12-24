@@ -79,7 +79,10 @@ def inspect_local_harness_account(
     """Inspect CLI installation and credential state for `profile_id` (or active profile) in `<3ms`."""
     normalized = normalize_budget_harness_key(harness_key)
     if normalized == "antigravity":
-        return inspect_antigravity_account(home=home, state_directory=user_state_dir())[0]
+        state_dir = (
+            (home.expanduser() / ".local/state/forersi") if home is not None else user_state_dir()
+        )
+        return inspect_antigravity_account(home=home, state_directory=state_dir)[0]
     cli_installed = resolve_harness_cli_installed(normalized, home=home)
     effective_id = resolve_effective_profile_id(normalized, profile_id, home)
     if effective_id == SIGNED_OUT_PROFILE_ID:
@@ -115,7 +118,10 @@ def account_key(harness: str, *, profile_id: str | None = None, home: Path | Non
     """Return a SHA-256 cache digest for the active or specified profile's OAuth credentials."""
     normalized = normalize_budget_harness_key(harness)
     if normalized == "antigravity":
-        seed = inspect_antigravity_account(home=home, state_directory=user_state_dir())[1]
+        state_dir = (
+            (home.expanduser() / ".local/state/forersi") if home is not None else user_state_dir()
+        )
+        seed = inspect_antigravity_account(home=home, state_directory=state_dir)[1]
         return sha256(seed.encode()).hexdigest() if seed else ""
     if normalized not in ("codex", "claude") or not resolve_harness_cli_installed(
         normalized, home=home

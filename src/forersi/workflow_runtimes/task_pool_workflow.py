@@ -19,6 +19,7 @@ import json
 import os
 import re
 import sqlite3
+import subprocess
 import time
 from collections.abc import Awaitable, Callable, Collection, Coroutine, Mapping, Sequence
 from contextlib import suppress
@@ -246,10 +247,14 @@ class TaskPoolWorkflow(BaseWorkflow):
         self.report_outcome: str | None = None
         self.cached_standby_targets: tuple[tuple[CanonicalHarness, str, str], ...] | None = None
         self._watchdog_quota_overrides: tuple[int, dict[str, int | Literal["unlimited"]]] = (0, {})
+        self._workspace_reclaim_dirty = False
+        self._workspace_reclaim_task: asyncio.Task[None] | None = None
         self._event_loop: asyncio.AbstractEventLoop | None = None
         with suppress(RuntimeError):
             self._event_loop = asyncio.get_running_loop()
         self.exploration_pool.on_update = self.request_report_refresh
+        if self.owns_exploration_pool and not self.exploration_pool.read_only:
+            self.exploration_pool.on_settled = self.request_workspace_reclamation
         self.knowledge_base.on_update = self.request_report_refresh
 
     async def start_coordinator_or_standby(
@@ -937,6 +942,7 @@ class TaskPoolWorkflow(BaseWorkflow):
             await self.coordinator.set_state(AgentState.READY)
         self.was_activated = True
         self.active_event.set()
+        self.request_workspace_reclamation()
         self.save_checkpoint()
         self.publish_agent_states()
         await sync_workflow_sidebar_panes(self)
@@ -1000,12 +1006,79 @@ class TaskPoolWorkflow(BaseWorkflow):
         return mode
 
     async def close_workflow(self) -> None:
-        """Close `Task` submission intake and wake pooled background monitors on shutdown."""
+        """Close `Task` submission intake, drain single-flight workspace reclamation, and wake monitors."""
         self.task.close_submissions()
         self.stop_requested.set()
         self.coordinator_wake_event.set()
         self.active_event.set()
         self.report_requested.set()
+        self._workspace_reclaim_dirty = False
+        if self._workspace_reclaim_task is not None and not self._workspace_reclaim_task.done():
+            await asyncio.gather(self._workspace_reclaim_task, return_exceptions=True)
+        self._workspace_reclaim_task = None
+
+    def live_protected_workspace_ids(self) -> set[str]:
+        """Return candidate IDs whose checkouts are actively bound to runtime tasks or hooks."""
+        protected: set[str] = set()
+        pending_closeout = getattr(self, "pending_closeout_candidate_id", None)
+        if callable(pending_closeout) and (cid := pending_closeout()):
+            protected.add(str(cid))
+        return protected
+
+    def request_workspace_reclamation(self) -> None:
+        """Schedule single-flight coalesced background reclamation of settled workspaces (thread-safe)."""
+        if not self.owns_exploration_pool or self.exploration_pool.read_only:
+            return
+        self._workspace_reclaim_dirty = True
+        try:
+            running_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            running_loop = None
+        if running_loop is not None:
+            self._event_loop = running_loop
+            self._ensure_workspace_reclaim_task(running_loop)
+            return
+        loop = self._event_loop
+        if loop is not None and not loop.is_closed():
+            with suppress(RuntimeError):
+                loop.call_soon_threadsafe(self._ensure_workspace_reclaim_task, loop)
+
+    def _ensure_workspace_reclaim_task(self, loop: asyncio.AbstractEventLoop) -> None:
+        """Spawn at most one background `_drain_workspace_reclamation` coroutine while active."""
+        if self.shutting_down or self.standby or self.storage_abandoned:
+            return
+        if self._workspace_reclaim_task is None or self._workspace_reclaim_task.done():
+            self._workspace_reclaim_task = loop.create_task(
+                self._drain_workspace_reclamation(),
+                name="reclaim-retired-workspaces",
+            )
+
+    async def _drain_workspace_reclamation(self) -> None:
+        """Archive `workspace.patch` and reclaim eligible retired/historical checkouts off the event loop."""
+        while (
+            self._workspace_reclaim_dirty
+            and not self.shutting_down
+            and not self.standby
+            and not self.storage_abandoned
+        ):
+            self._workspace_reclaim_dirty = False
+            protected = frozenset(self.live_protected_workspace_ids())
+            reclaim_call = asyncio.create_task(
+                asyncio.to_thread(
+                    reclaim_retired_workspaces,
+                    self.exploration_pool,
+                    self.workspaces_directory,
+                    protected_parent_ids=protected,
+                    shared_cache=self.shared_cache,
+                )
+            )
+            try:
+                await asyncio.shield(reclaim_call)
+            except asyncio.CancelledError:
+                await asyncio.gather(reclaim_call, return_exceptions=True)
+                raise
+            except (OSError, sqlite3.Error, ValueError, subprocess.SubprocessError) as error:
+                logger.warning("Background retired-workspace reclamation skipped: {}", error)
 
     async def watch_stop_requests(self) -> None:
         """Watch `<session>/runtime/.stop-request`, external task revisions, coupled budgets, and events."""

@@ -459,7 +459,7 @@ class BaseWorkflow(ABC):
                 self.publish_agent_states(paused_all=True)
             if self.workgroups:
                 results = await asyncio.gather(
-                    *(workgroup.close_members() for workgroup in self.workgroups.values()),
+                    *(workgroup.close_members() for workgroup in tuple(self.workgroups.values())),
                     return_exceptions=True,
                 )
                 for result in results:
@@ -743,20 +743,73 @@ class BaseWorkflow(ABC):
         self,
         role_name: str,
         agent_name: str,
+        *,
+        preferred_harness: str | None = None,
     ) -> AgentConfig | None:
-        """Resolve slice-accurate `AgentConfig` (including `specialty` and `skills`) for a saved member."""
+        """Resolve slice-accurate `AgentConfig` (with atomic `(harness, model, effort)`) for a saved member."""
         task_store = getattr(self, "task", None)
         existing_revision = (
             getattr(task_store, "current_task", None) if task_store is not None else None
         )
         if existing_revision is None:
             return None
+        default_harness = self.config.harness_or_default
+        canonical_default = canonical_harness_name(default_harness)
+        target_canonical = (
+            canonical_harness_name(preferred_harness)
+            if preferred_harness and preferred_harness.strip()
+            else None
+        )
         saved_team = existing_revision.task_submission.agent_team
         eff_fn = getattr(self, "effective_team_roles", None)
         role_map = eff_fn(saved_team.roles) if callable(eff_fn) else saved_team.roles
-        allocations = [a for a in role_map.get(role_name, ()) if a.quota != 0]
+        raw_role_allocs = list(role_map.get(role_name, ()))
+        allocations = [a for a in raw_role_allocs if a.quota != 0]
+        if target_canonical is not None:
+            matching_nonzero = [
+                a
+                for a in allocations
+                if canonical_harness_name(a.harness or canonical_default) == target_canonical
+            ]
+            if matching_nonzero:
+                allocations = matching_nonzero
+            else:
+                matching_any_role = [
+                    a
+                    for a in raw_role_allocs
+                    if canonical_harness_name(a.harness or canonical_default) == target_canonical
+                ]
+                if matching_any_role:
+                    allocations = matching_any_role
+                else:
+                    donor_match = next(
+                        (
+                            a
+                            for donor_allocs in role_map.values()
+                            for a in donor_allocs
+                            if canonical_harness_name(a.harness or canonical_default)
+                            == target_canonical
+                        ),
+                        None,
+                    )
+                    if donor_match is not None:
+                        return AgentConfig(
+                            harness=donor_match.harness or target_canonical,
+                            model=donor_match.model,
+                            effort=donor_match.effort,
+                            max_subagents=donor_match.max_subagents,
+                            auto_compact_tokens=saved_team.effective_auto_compact_tokens,
+                        )
+                    return None
         if not allocations:
-            return self.saved_standby_role_configs().get(role_name)
+            fallback_cfg = self.saved_standby_role_configs().get(role_name)
+            if (
+                fallback_cfg is not None
+                and target_canonical is not None
+                and canonical_harness_name(fallback_cfg.harness) != target_canonical
+            ):
+                return None
+            return fallback_cfg
         from forersi.agent_runtimes.usage_store import parse_member_seat_and_generation
 
         _, seat_num, _ = parse_member_seat_and_generation(agent_name)
@@ -775,7 +828,7 @@ class BaseWorkflow(ABC):
             else:
                 chosen = allocations[-1]
         return AgentConfig(
-            harness=chosen.harness or self.config.harness_or_default,
+            harness=chosen.harness or default_harness,
             model=chosen.model,
             effort=chosen.effort,
             max_subagents=chosen.max_subagents,
@@ -1469,11 +1522,11 @@ class BaseWorkflow(ABC):
         message: str,
         *,
         sender: BaseAgent | str | None = None,
-        steer: bool = True,
+        steer: bool = False,
         coalesce_key: str | None = None,
         recipient: str | None = None,
     ) -> bool:
-        """Deliver `message` via bounded mid-turn `steer` when `agent` is `RUNNING`, else via `inbox`."""
+        """Queue `message` into `agent`'s inbox by default, or steer mid-turn only when `steer=True`."""
         from forersi.workflow_runtimes.base_agent import AgentState, BaseAgent
         from forersi.workflow_runtimes.step_tools import format_direct_speaker_note
         from forersi.workflow_runtimes.turn_errors import TURN_RUNTIME_EXCEPTIONS
@@ -1573,7 +1626,7 @@ class BaseWorkflow(ABC):
         def iter_searchable_groups() -> list[tuple[BaseWorkflow, Workgroup]]:
             pairs: list[tuple[BaseWorkflow, Workgroup]] = []
             for owner_wf in team_workflows:
-                for candidate_group in owner_wf.workgroups.values():
+                for candidate_group in tuple(owner_wf.workgroups.values()):
                     if (
                         owner_wf is not root_wf
                         and candidate_group.workgroup_name == owner_wf.config.GLOBAL_WORKGROUP_NAME
@@ -1628,7 +1681,10 @@ class BaseWorkflow(ABC):
                     (owner_wf, candidate_group)
                     for owner_wf, candidate_group in searchable_groups
                     if candidate_group.workgroup_name.lower() == lowered
-                    or any(a.role_name.lower() == lowered for a in candidate_group.agents.values())
+                    or any(
+                        a.role_name.lower() == lowered
+                        for a in tuple(candidate_group.agents.values())
+                    )
                 ]
                 if len(matched_workgroups) == 1:
                     matched_pair = matched_workgroups[0]
@@ -1646,12 +1702,12 @@ class BaseWorkflow(ABC):
                 )
             matched_wf, matched_group = matched_pair
             if matched_group.workgroup_name == "checkers" or any(
-                a.role_name == "Checker" for a in matched_group.agents.values()
+                a.role_name == "Checker" for a in tuple(matched_group.agents.values())
             ):
                 raise ValueError("Independent Checker workgroups do not accept team messages.")
             if (
                 matched_group.workgroup_name == matched_wf.config.GLOBAL_WORKGROUP_NAME
-                and all(is_entry_or_coordinator(a) for a in matched_group.agents.values())
+                and all(is_entry_or_coordinator(a) for a in tuple(matched_group.agents.values()))
                 and not matched_wf.saved_workgroup_member_names(matched_group.workgroup_name)
             ):
                 raise ValueError(
@@ -1696,7 +1752,7 @@ class BaseWorkflow(ABC):
             matches = [
                 (owner_wf, member)
                 for owner_wf, candidate_group in searchable_groups
-                for member in candidate_group.agents.values()
+                for member in tuple(candidate_group.agents.values())
                 if member.agent_name == raw_member
             ]
             if len(matches) > 1:
@@ -1724,6 +1780,7 @@ class BaseWorkflow(ABC):
                 raise ValueError("The user-facing entry pane does not accept peer team messages.")
             if target_agent.role_name == "Checker":
                 raise ValueError("Independent Checker agents do not accept team messages.")
+            effective_urgent = bool(urgent) and is_orchestration_or_oversight(sender)
             resolved_audience = target_agent.get_full_name()
             channel_path = root_wf.shared_docs.append_message(
                 sender=sender_id,
@@ -1735,12 +1792,15 @@ class BaseWorkflow(ABC):
                 target_agent,
                 clean_msg,
                 sender=sender,
-                steer=urgent,
+                steer=effective_urgent,
                 recipient=resolved_audience,
             ):
                 delivered_to.append(resolved_audience)
                 if target_wf is not self:
-                    target_wf.notify_team_message_received(direct=True, urgent=urgent)
+                    target_wf.notify_team_message_received(
+                        direct=True,
+                        urgent=effective_urgent,
+                    )
             return {
                 "scope": scope,
                 "audience": resolved_audience,
@@ -1864,36 +1924,93 @@ class BaseWorkflow(ABC):
         return True
 
     async def reconcile_live_quota_recovery(self) -> bool:
-        """Restore recovered primary model quotas and clear `QUOTA_EXHAUSTED` badges on live members."""
+        """Restore recovered primary model quotas, reload switched entry credentials, and clear `QUOTA_EXHAUSTED` badges."""
         if self.standby or self.shutting_down:
             return False
-        has_exhausted_member = any(
-            agent.state == AgentState.QUOTA_EXHAUSTED
-            for group in self.workgroups.values()
-            for agent in group.agents.values()
+        workgroups_snapshot = tuple(self.workgroups.values())
+        live_agents = tuple(
+            agent
+            for group in workgroups_snapshot
+            for agent in tuple(group.agents.values())
+            if not agent.agent_runtime.closed
         )
-        if not self.agent_scheduler.exhausted_models and not has_exhausted_member:
+        has_exhausted_member = any(
+            agent.state == AgentState.QUOTA_EXHAUSTED for agent in live_agents
+        )
+        has_pending_cred_reload = any(
+            agent.agent_runtime.sync_profile_reload_if_needed() for agent in live_agents
+        )
+        has_subworkflow_work = any(
+            not child.shutting_down
+            and not child.storage_abandoned
+            and (
+                child.agent_scheduler.has_depleted_quota_shift
+                or any(
+                    a.state == AgentState.QUOTA_EXHAUSTED
+                    for g in tuple(child.workgroups.values())
+                    for a in tuple(g.agents.values())
+                )
+            )
+            for child in tuple(self.active_subworkflows.values())
+        )
+        if (
+            not self.agent_scheduler.has_depleted_quota_shift
+            and not has_exhausted_member
+            and not has_pending_cred_reload
+            and not has_subworkflow_work
+        ):
             return False
+
         scheduler_recovered = await self.agent_scheduler.reconcile_quota_recovery()
         badge_recovered = False
-        for group in self.workgroups.values():
-            for agent in list(group.agents.values()):
-                if agent.state != AgentState.QUOTA_EXHAUSTED or agent.agent_runtime.closed:
+        reloaded_idle_pane = False
+        for group in tuple(self.workgroups.values()):
+            for agent in tuple(group.agents.values()):
+                runtime = agent.agent_runtime
+                if runtime.closed:
                     continue
-                cfg = agent.agent_runtime.agent_config
-                if not self.agent_scheduler.is_pair_exhausted(
+                cfg = runtime.agent_config
+                pair_healthy = not self.agent_scheduler.is_pair_exhausted(
                     canonical_harness_name(cfg.harness),
                     cfg.model,
-                ):
-                    agent.agent_runtime.sync_profile_reload_if_needed()
-                    is_entry_or_coord = (
-                        agent.agent_runtime.is_entry_pane or agent.role_name == "Coordinator"
-                    )
+                )
+                reload_needed = runtime.sync_profile_reload_if_needed()
+                is_entry_or_coord = runtime.is_entry_pane or agent.role_name == "Coordinator"
+                if agent.state == AgentState.QUOTA_EXHAUSTED and pair_healthy:
                     await agent.set_state(
                         AgentState.READY if is_entry_or_coord else agent.idle_state
                     )
                     badge_recovered = True
-        if scheduler_recovered or badge_recovered:
+                if (
+                    reload_needed
+                    and pair_healthy
+                    and is_entry_or_coord
+                    and not runtime.dormant
+                    and not runtime.headless_active
+                    and not runtime.is_operator_turn_busy()
+                    and not agent.foreground_turn_lock.locked()
+                ):
+                    latest_in = await runtime.latest_operator_input_unix_ms()
+                    recently_typing = (
+                        latest_in is not None and (time.time() * 1000.0 - float(latest_in)) < 5000.0
+                    )
+                    if not recently_typing:
+                        with suppress(OSError, RuntimeError, ValueError):
+                            if await runtime.reconnect(
+                                initial_state=self.effective_sidebar_state(agent)
+                            ):
+                                reloaded_idle_pane = True
+
+        subworkflow_recovered = False
+        for child in tuple(self.active_subworkflows.values()):
+            if child.shutting_down or child.storage_abandoned:
+                continue
+            synced = await child.agent_scheduler.sync_exhaustion_from(self.agent_scheduler)
+            child_rec = await child.reconcile_live_quota_recovery()
+            if synced or child_rec:
+                subworkflow_recovered = True
+
+        if scheduler_recovered or badge_recovered or reloaded_idle_pane or subworkflow_recovered:
             self.publish_agent_states()
             await sync_workflow_sidebar_panes(self, include_live_panes=True)
             return True
@@ -2279,8 +2396,8 @@ class BaseWorkflow(ABC):
         headline = str(leaf).strip() or type(leaf).__name__
         tool_errors = [
             agent.last_unexpected_tool_error
-            for group in self.workgroups.values()
-            for agent in group.agents.values()
+            for group in tuple(self.workgroups.values())
+            for agent in tuple(group.agents.values())
             if agent.last_unexpected_tool_error
         ]
         if tool_errors and tool_errors[-1] not in headline:

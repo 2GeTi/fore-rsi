@@ -17,7 +17,7 @@ from forersi.config import WorkflowConfig
 from forersi.reporting import BASELINE_ID
 from forersi.utils.paths import prune_covered_directories
 from forersi.workflow_runtimes.agent_scheduler import AgentAllocation
-from forersi.workflow_runtimes.base_agent import BaseAgent
+from forersi.workflow_runtimes.base_agent import AgentState, BaseAgent
 from forersi.workflow_runtimes.lead_checker_workflow import LeadCheckerPoolWorkflow
 from forersi.workflow_runtimes.task import (
     TaskRevision,
@@ -390,13 +390,15 @@ class ForersiMaintainWorkflow(
         steers: Mapping[str, str],
         *,
         sender: str,
+        preempt: bool = True,
     ) -> list[str]:
-        """Deliver objective `Watchdog` preemption notices to live `Maintainer` members."""
+        """Deliver `Watchdog` guidance via queued `inbox` or urgent `preempt_and_steer`."""
         delivered: list[str] = []
         woke_sleeping_maintainer = False
         group = self.workgroups.workgroups_by_name.get(self.lead_workgroup_name)
         if group is None:
             return delivered
+        root_wf = self.team_root_workflow()
         for raw_target, text in steers.items():
             target = raw_target.strip().strip("\"'`").strip()
             member = next(
@@ -409,10 +411,29 @@ class ForersiMaintainWorkflow(
                 None,
             )
             if member is not None:
-                steered_in_turn = await member.preempt_and_steer(text, sender=sender)
-                delivered.append(member.get_full_name())
-                if not steered_in_turn:
-                    woke_sleeping_maintainer = True
+                full_name = member.get_full_name()
+                if preempt:
+                    steered_in_turn = await member.preempt_and_steer(text, sender=sender)
+                    delivered.append(full_name)
+                    if not steered_in_turn:
+                        woke_sleeping_maintainer = True
+                else:
+                    root_wf.shared_docs.append_message(
+                        sender=sender,
+                        scope="member",
+                        audience=full_name,
+                        message=text,
+                    )
+                    if await self.deliver_agent_notice(
+                        member,
+                        text,
+                        sender=sender,
+                        steer=False,
+                        recipient=full_name,
+                    ):
+                        delivered.append(full_name)
+                        if member.state != AgentState.RUNNING:
+                            woke_sleeping_maintainer = True
         if woke_sleeping_maintainer:
             self.operator_interrupt.set()
         return delivered

@@ -417,8 +417,10 @@ async def send_team_message(
     exclusively (`target="<workgroup>/<agent>"` or unambiguous `"<agent>"`), keeping routine
     progress, falsifications, promotions, and evaluation pre-syncs at zero chat messages (write
     shared technical truth to `record.md`, `shared/target_profile.md`, or
-    `shared/experiment_runbook.md` instead). Leave `urgent=False` unless that single running
-    recipient needs immediate mid-turn notice.
+    `shared/experiment_runbook.md` instead). Peer worker notes always queue cleanly into the
+    recipient's `inbox` for the next step/turn boundary without interrupting active tool execution;
+    orchestration/oversight roles must also leave `urgent=False` unless an immediate mid-turn stop
+    is required to prevent a hard constraint violation or wasted expensive evaluation.
     """
     from mcp.server.mcpserver.exceptions import ToolError
 

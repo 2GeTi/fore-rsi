@@ -166,7 +166,9 @@ class AgentScheduler:
             name: () for name in self.companion_role_names
         }
         self.default_harness: CanonicalHarness = canonical_harness_name(default_harness)
-        self.entry_roles: set[type[BaseAgent]] = set()
+        self.entry_roles: set[type[BaseAgent]] = {
+            role for role in self.role_classes.values() if role.role_name == "Coordinator"
+        }
         self.agent_name_counters: Counter[str] = Counter()
         self.quotas: dict[type[BaseAgent], dict[ModelSettings, Quota]] = {
             role: {(self.default_harness, None, None): 1} for role in self.role_classes.values()
@@ -189,6 +191,8 @@ class AgentScheduler:
         self.quota_tracked_pairs: set[tuple[CanonicalHarness, str | None]] = set()
         self.exhausted_reasons: dict[tuple[CanonicalHarness, str | None], str] = {}
         self.exhausted_harnesses: dict[CanonicalHarness, str] = {}
+        self._synced_parent_models: set[tuple[CanonicalHarness, str | None]] = set()
+        self._synced_parent_harnesses: set[CanonicalHarness] = set()
         self.quota_changed = asyncio.Event()
         self.on_capacity_change: Callable[[], None] | None = None
         self.waiting_requests: deque[AgentCreationRequest] = deque()
@@ -723,16 +727,18 @@ class AgentScheduler:
             prior_harnesses = dict(self.exhausted_harnesses)
             stale_models = {
                 pair
-                for pair in self.exhausted_models
+                for pair in tuple(self.exhausted_models)
                 if pair in refreshed_models or pair not in configured_models
             }
             self.exhausted_models -= stale_models
             self.quota_tracked_pairs -= stale_models
+            self._synced_parent_models -= stale_models
             for rh, rm in stale_models:
                 self.exhausted_reasons.pop((rh, rm), None)
-            for rh in list(self.exhausted_harnesses):
+            for rh in tuple(self.exhausted_harnesses):
                 if any(h == rh for h, _ in refreshed_models) or rh not in configured_harnesses:
                     self.exhausted_harnesses.pop(rh, None)
+                    self._synced_parent_harnesses.discard(rh)
             normalized_profiles = {
                 slot_key: tuple(profs) for slot_key, profs in updated_profiles.items()
             }
@@ -762,7 +768,7 @@ class AgentScheduler:
             self.subagent_limits = dict(updated_subagents)
             self.allocation_profiles = dict(normalized_profiles)
             self.transfer_depleted_role_quotas()
-            for member, slot in (*self.active_agents.items(), *self.dormant_agents.items()):
+            for member, slot in (*tuple(self.active_agents.items()), *tuple(self.dormant_agents.items())):
                 if slot[0] not in self.entry_roles or slot[0].role_name in role_allocations:
                     cfg = member.agent_runtime.agent_config
                     new_cap = self.subagent_limits.get(slot, AgentConfig.DEFAULT_MAX_SUBAGENTS)
@@ -862,18 +868,22 @@ class AgentScheduler:
         standby_donors: list[ModelSettings] = []
         seen: set[ModelSettings] = set()
         quotas_table = source_quotas if source_quotas is not None else self._declared_quotas
-        for donor_role, donor_quotas in quotas_table.items():
+        for donor_role, donor_quotas in tuple(quotas_table.items()):
             if donor_role in self.entry_roles:
                 continue
-            for settings, limit in donor_quotas.items():
-                if settings in seen or self.is_pair_exhausted(settings[0], settings[1]):
+            for settings, limit in tuple(donor_quotas.items()):
+                if (
+                    settings[1] is None
+                    or settings in seen
+                    or self.is_pair_exhausted(settings[0], settings[1])
+                ):
                     continue
                 seen.add(settings)
                 if limit != 0:
                     active_donors.append(settings)
                 else:
                     standby_donors.append(settings)
-        for allocs in self.companion_allocations.values():
+        for allocs in tuple(self.companion_allocations.values()):
             for alloc in allocs:
                 norm_harness = (
                     canonical_harness_name(alloc.harness)
@@ -1010,9 +1020,17 @@ class AgentScheduler:
         self.allocation_profiles = effective_profiles
         return quotas_mutated
 
+    @property
+    def has_depleted_quota_shift(self) -> bool:
+        """Return whether any model is tracked exhausted or `quotas` still differs from `_declared_quotas`."""
+        return bool(
+            self.exhausted_models
+            or (self._declared_quotas and self.quotas != self._declared_quotas)
+        )
+
     async def reconcile_quota_recovery(self) -> bool:
         """Sweep tracked exhausted models and restore primary baseline quotas once accounts/resets recover."""
-        if not self.exhausted_models:
+        if not self.has_depleted_quota_shift:
             return False
         async with self.scheduler_condition:
             prior_exhausted = set(self.exhausted_models)
@@ -1037,7 +1055,7 @@ class AgentScheduler:
         if not profiles:
             return "", ()
         active_counts: Counter[tuple[str, tuple[str, ...]]] = Counter()
-        for member, occupied_slot in self.active_agents.items():
+        for member, occupied_slot in tuple(self.active_agents.items()):
             if occupied_slot == slot_key:
                 active_counts[member.specialty, member.agent_runtime.agent_config.skills] += 1
         if preferred_profile is not None:
@@ -1211,8 +1229,8 @@ class AgentScheduler:
             self.exhausted_models.add(exhausted_pair)
             if current_profile_id != SIGNED_OUT_PROFILE_ID:
                 self.quota_tracked_pairs.add(exhausted_pair)
-                for role_quotas in self.quotas.values():
-                    for slot_harness, slot_model, _ in role_quotas:
+                for role_quotas in tuple(self.quotas.values()):
+                    for slot_harness, slot_model, _ in tuple(role_quotas):
                         sibling_pair = (slot_harness, slot_model)
                         if (
                             slot_harness != exhausted_harness
@@ -1249,19 +1267,21 @@ class AgentScheduler:
         extra_agent: BaseAgent | None = None,
         extra_reason: str | None = None,
     ) -> bool:
-        """Merge depleted models, harnesses, and reasons from `source` and transfer standbys.
+        """Reconcile depleted models, harnesses, and reasons with `source` and project quotas.
 
         Reads immutable snapshots from `source` before acquiring `self.scheduler_condition` so
-        bidirectional sync between parent and attached sidecar schedulers can never deadlock.
-        Returns True when any exhaustion set, reason, or role quota changed.
+        bidirectional sync between parent and attached sidecar schedulers never deadlocks or
+        mutates a set while iterating it, and clears previously-synced parent exhaustion flags
+        immediately when `source` recovers after an account switch or budget update.
         """
+        source_exhausted_snapshot = tuple(source.exhausted_models)
         src_models = {
-            pair for pair in source.exhausted_models if source.is_pair_exhausted(pair[0], pair[1])
+            pair for pair in source_exhausted_snapshot if source.is_pair_exhausted(pair[0], pair[1])
         }
         src_tracked = set(source.quota_tracked_pairs) & src_models
         src_harnesses = dict(source.exhausted_harnesses)
         src_reasons = {
-            pair: r for pair, r in source.exhausted_reasons.items() if pair in src_models
+            pair: r for pair, r in tuple(source.exhausted_reasons.items()) if pair in src_models
         }
         if extra_agent is not None:
             cfg = extra_agent.agent_runtime.agent_config
@@ -1276,8 +1296,10 @@ class AgentScheduler:
             not src_models
             and not src_harnesses
             and not src_reasons
-            and not self.exhausted_models
+            and not self.has_depleted_quota_shift
             and not self.exhausted_harnesses
+            and not self._synced_parent_models
+            and not self._synced_parent_harnesses
         ):
             return False
 
@@ -1285,6 +1307,19 @@ class AgentScheduler:
             prior_models = set(self.exhausted_models)
             prior_harnesses = dict(self.exhausted_harnesses)
             prior_reasons = dict(self.exhausted_reasons)
+
+            cleared_parent_models = self._synced_parent_models - src_models
+            if cleared_parent_models:
+                self.exhausted_models -= cleared_parent_models
+                self.quota_tracked_pairs -= cleared_parent_models
+                for cleared_pair in cleared_parent_models:
+                    self.exhausted_reasons.pop(cleared_pair, None)
+            cleared_parent_harnesses = self._synced_parent_harnesses - set(src_harnesses)
+            for cleared_harness in cleared_parent_harnesses:
+                self.exhausted_harnesses.pop(cleared_harness, None)
+
+            self._synced_parent_models = set(src_models)
+            self._synced_parent_harnesses = set(src_harnesses)
             self.quota_tracked_pairs.update(src_tracked)
             self.exhausted_models.update(src_models)
             self.exhausted_harnesses.update(src_harnesses)
@@ -1308,10 +1343,10 @@ class AgentScheduler:
             return []
         healthy_active: list[str] = []
         seen_healthy: set[str] = set()
-        for role, rq in self.quotas.items():
+        for role, rq in tuple(self.quotas.items()):
             if role in self.entry_roles:
                 continue
-            for settings, lim in rq.items():
+            for settings, lim in tuple(rq.items()):
                 if lim == 0 or self.is_pair_exhausted(settings[0], settings[1]):
                     continue
                 badge = "agy" if settings[0] == "antigravity" else settings[0]
@@ -1320,23 +1355,32 @@ class AgentScheduler:
                     seen_healthy.add(label)
                     healthy_active.append(label)
 
+        exhausted_models_snap = tuple(self.exhausted_models)
+        exhausted_harnesses_snap = dict(self.exhausted_harnesses)
+        exhausted_reasons_snap = dict(self.exhausted_reasons)
+        if not exhausted_harnesses_snap and not exhausted_models_snap:
+            return []
+
         affected_harnesses = list(
             dict.fromkeys(
                 [
-                    *self.exhausted_harnesses.keys(),
+                    *exhausted_harnesses_snap.keys(),
                     *(
                         h
-                        for h, _ in sorted(self.exhausted_models, key=lambda p: (p[0], p[1] or ""))
+                        for h, _ in sorted(
+                            exhausted_models_snap,
+                            key=lambda p: (p[0], p[1] or ""),
+                        )
                     ),
                 ]
             )
         )
         notices: list[dict[str, object]] = []
         for hk in affected_harnesses:
-            models = sorted({m for h, m in self.exhausted_models if h == hk and m})
+            models = sorted({m for h, m in exhausted_models_snap if h == hk and m})
             reasons = [
-                *([self.exhausted_harnesses[hk]] if hk in self.exhausted_harnesses else []),
-                *(r for (h, _), r in self.exhausted_reasons.items() if h == hk and r),
+                *([exhausted_harnesses_snap[hk]] if hk in exhausted_harnesses_snap else []),
+                *(r for (h, _), r in exhausted_reasons_snap.items() if h == hk and r),
             ]
             reset_hint: str | None = None
             for r_txt in reasons:
@@ -1346,7 +1390,7 @@ class AgentScheduler:
             notices.append(
                 {
                     "harness": hk,
-                    "whole_harness": hk in self.exhausted_harnesses,
+                    "whole_harness": hk in exhausted_harnesses_snap,
                     "models": models,
                     "reset_hint": reset_hint,
                     "active_fallbacks": healthy_active,
@@ -1373,7 +1417,7 @@ class AgentScheduler:
                 required_family is None
                 or infer_model_family(settings[0], settings[1]) == required_family
             )
-            for settings, limit in self.quotas.get(role, {}).items()
+            for settings, limit in tuple(self.quotas.get(role, {}).items())
         )
 
     def has_healthy_quota(
@@ -1390,10 +1434,10 @@ class AgentScheduler:
 
     def is_role_elastic(self, role: type[BaseAgent]) -> bool:
         """Return whether `role` has any healthy allocation expanding above its base `quota`."""
-        role_quotas = self.quotas.get(role, {})
-        has_slot_caps = any((role, s) in self.slot_max_capacities for s in role_quotas)
+        role_quotas = tuple(self.quotas.get(role, {}).items())
+        has_slot_caps = any((role, s) in self.slot_max_capacities for s, _ in role_quotas)
         if has_slot_caps:
-            for settings, limit in role_quotas.items():
+            for settings, limit in role_quotas:
                 if self.is_pair_exhausted(settings[0], settings[1]) or limit == 0:
                     continue
                 cap = self.slot_max_capacities.get((role, settings), limit)
@@ -1429,10 +1473,10 @@ class AgentScheduler:
                 max(0, int(quota_val) * 2) if self.is_role_elastic(role) else max(0, int(quota_val))
             )
         if base_quota is None:
-            role_quotas = self.quotas.get(role, {})
-            if any((role, s) in self.slot_max_capacities for s in role_quotas):
+            role_quotas = tuple(self.quotas.get(role, {}).items())
+            if any((role, s) in self.slot_max_capacities for s, _ in role_quotas):
                 total_cap = 0
-                for slot_settings, limit in role_quotas.items():
+                for slot_settings, limit in role_quotas:
                     if self.is_pair_exhausted(slot_settings[0], slot_settings[1]):
                         continue
                     slot_cap = self.slot_max_capacities.get((role, slot_settings), limit)
@@ -1454,7 +1498,7 @@ class AgentScheduler:
         limits: list[int] = []
         for member_role, count in Counter(roles).items():
             total = 0
-            for settings, limit in self.quotas[member_role].items():
+            for settings, limit in tuple(self.quotas[member_role].items()):
                 if self.is_pair_exhausted(settings[0], settings[1]):
                     continue
                 if limit == "unlimited":
@@ -1519,7 +1563,7 @@ class AgentScheduler:
         most_released = 0
         for group in reversed(idle_groups):
             excess = 0
-            for member in group.agents.values():
+            for member in tuple(group.agents.values()):
                 if member.state == AgentState.FAILED:
                     return group
                 slot = self.active_agents.get(member)
@@ -1553,12 +1597,20 @@ class AgentScheduler:
                 if pref_settings is not None
                 else None
             )
+            pin_to_healthy_preferred = (
+                pref_settings is not None
+                and request.preferred_exclude_family is None
+                and role_quotas.get(pref_settings, 0) != 0
+                and not self.is_pair_exhausted(pref_settings[0], pref_settings[1])
+            )
             best_settings: ModelSettings | None = None
             best_key: tuple[int, int, int, int, float, int, int] | None = None
-            for slot_idx, (settings, limit) in enumerate(role_quotas.items()):
+            for slot_idx, (settings, limit) in enumerate(tuple(role_quotas.items())):
                 if self.is_pair_exhausted(settings[0], settings[1]):
                     continue
                 if request.settings is not None and request.settings != settings:
+                    continue
+                if pin_to_healthy_preferred and settings != pref_settings:
                     continue
                 if (
                     request.required_family is not None

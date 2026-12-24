@@ -2520,7 +2520,7 @@ class ExplorerPoolDriver:
 
         # Pass 1: retire excess slots first, then highest-index eligible over-quota slots.
         ordered_slots = sorted(
-            self.slots,
+            tuple(self.slots),
             key=lambda s: (is_eligible(s), -s.slot_index),
         )
         for slot in ordered_slots:
@@ -2552,9 +2552,20 @@ class ExplorerPoolDriver:
         # Pass 2: spawn replacements only for eligible slots once all over-quota agents are freed.
         if workspace_id is not None:
             for slot in sorted(slots_to_replace, key=lambda s: s.slot_index):
-                if not self.workflow.agent_scheduler.has_healthy_quota((ExplorerAgent,)):
-                    break
-                await self.ensure_slot_agent(slot, workspace_id, park_idle=True)
+                locked_family = self._locked_slot_model_family(slot)
+                if not self.workflow.agent_scheduler.has_healthy_quota(
+                    (ExplorerAgent,),
+                    required_family=locked_family,
+                ):
+                    continue
+                try:
+                    await self.ensure_slot_agent(slot, workspace_id, park_idle=True)
+                except AgentQuotaExhaustedError as quota_err:
+                    logger.warning(
+                        "Deferred idle Explorer replacement on slot #{} until quota recovers: {}",
+                        slot.slot_index,
+                        quota_err,
+                    )
 
     async def handle_explorer_quota_failover(
         self,

@@ -93,7 +93,13 @@ from forersi.workflows.principles import resolve_principle_paths
 if TYPE_CHECKING:
     from .workflow import SidecarWatchdogWorkflow
 
-type WatchdogActionKind = Literal["observe", "preempt_steer", "kick_respawn", "repair_pool"]
+type WatchdogActionKind = Literal[
+    "observe",
+    "queue_steer",
+    "preempt_steer",
+    "kick_respawn",
+    "repair_pool",
+]
 type WatchdogHorizonMode = Literal["tight", "normal", "relaxed"]
 type WatchdogKickDisposition = Literal["preserve_node", "reset_and_retire"]
 
@@ -309,10 +315,21 @@ class WatchdogDecision(BaseModel):
     steers: dict[SingleLineText, RequiredText] = Field(
         default_factory=dict,
         description=(
-            "For `preempt_steer`: map `<workgroup>/<agent>` (or `<agent>`) to direct, candid "
+            "For `queue_steer` (queued for the recipient's next step/turn boundary without "
+            "interrupting running tools) or `preempt_steer` (immediate mid-turn interruption for "
+            "urgent stop-loss only): map `<workgroup>/<agent>` (or `<agent>`) to direct, candid "
             "feedback written like a real tech lead — point out the concrete file, log, or "
             "behavior you noticed and the straightest course correction, without bureaucratic "
             "headers or code-block patch recipes."
+        ),
+    )
+    queued_steers: dict[SingleLineText, RequiredText] = Field(
+        default_factory=dict,
+        description=(
+            "Optional non-interrupting tech-lead notes queued into `<workgroup>/<agent>`'s inbox "
+            "(and `shared/messages/direct/`) for delivery at the next step/turn boundary without "
+            "aborting in-flight tool execution; may be used on `queue_steer` or alongside "
+            "`observe`, `preempt_steer`, `kick_respawn`, or `repair_pool`."
         ),
     )
     kick_target_member: SingleLineText | None = Field(
@@ -387,10 +404,10 @@ class WatchdogDecision(BaseModel):
         ),
     )
 
-    @field_validator("steers", mode="before")
+    @field_validator("steers", "queued_steers", mode="before")
     @classmethod
     def normalize_steers_mapping(cls, raw_steers: object) -> object:
-        """Normalize member keys in `steers` by stripping outer whitespace, quotes, and backticks."""
+        """Normalize member keys in `steers` / `queued_steers` by stripping outer whitespace, quotes, and backticks."""
         if raw_steers is None:
             return {}
         if not isinstance(raw_steers, Mapping):
@@ -556,6 +573,7 @@ class AuditorAgent(BaseAgent):
         *,
         stated_principles: list[str] | None = None,
         steers: dict[str, str] | None = None,
+        queued_steers: dict[str, str] | None = None,
         kick_target_member: str | None = None,
         kick_requires_restudy: bool = False,
         kick_disposition: WatchdogKickDisposition = "reset_and_retire",
@@ -580,6 +598,7 @@ class AuditorAgent(BaseAgent):
                 corruption_self_and_peer_check=corruption_self_and_peer_check,
                 stated_principles=stated_principles or [],
                 steers=steers or {},
+                queued_steers=queued_steers or {},
                 kick_target_member=kick_target_member,
                 kick_requires_restudy=kick_requires_restudy,
                 kick_disposition=kick_disposition,
@@ -613,6 +632,7 @@ class AuditorAgent(BaseAgent):
             if (
                 decision.action != "observe"
                 or decision.steers
+                or decision.queued_steers
                 or decision.kick_target_member is not None
                 or decision.intent_ambiguity_notice
                 or decision.upstream_graduation_note
@@ -635,21 +655,36 @@ class AuditorAgent(BaseAgent):
 
         alias_map: dict[str, str] | None = None
         valid_members: list[str] | None = None
-        if decision.steers or decision.kick_target_member is not None:
+        if decision.steers or decision.queued_steers or decision.kick_target_member is not None:
             alias_map, valid_members = resolve_steerable_target_members(self.workflow)
 
-        if decision.steers and alias_map is not None and valid_members is not None:
+        if (
+            (decision.steers or decision.queued_steers)
+            and alias_map is not None
+            and valid_members is not None
+        ):
+            allowed = ", ".join(f"`{name}`" for name in valid_members) or "(none active)"
             canonical_steers: dict[str, str] = {}
             for target_key, steer_message in decision.steers.items():
                 canonical = alias_map.get(target_key)
                 if canonical is None:
-                    allowed = ", ".join(f"`{name}`" for name in valid_members) or "(none active)"
                     raise ToolError(
                         f"`steers` target `{target_key}` is not a preemptable active member of the "
                         f"monitored session. Valid preemptable members: {allowed}."
                     )
                 canonical_steers[canonical] = steer_message
-            decision = decision.model_copy(update={"steers": canonical_steers})
+            canonical_queued: dict[str, str] = {}
+            for target_key, steer_message in decision.queued_steers.items():
+                canonical = alias_map.get(target_key)
+                if canonical is None:
+                    raise ToolError(
+                        f"`queued_steers` target `{target_key}` is not a preemptable active member "
+                        f"of the monitored session. Valid preemptable members: {allowed}."
+                    )
+                canonical_queued[canonical] = steer_message
+            decision = decision.model_copy(
+                update={"steers": canonical_steers, "queued_steers": canonical_queued}
+            )
 
         if (
             decision.kick_target_member is not None
@@ -674,6 +709,10 @@ class AuditorAgent(BaseAgent):
                 raise ToolError(
                     "`action='kick_respawn'` requires a concise `summary` stating the primary-evidence reason."
                 )
+        elif decision.action == "queue_steer" and not (decision.steers or decision.queued_steers):
+            raise ToolError(
+                "`action='queue_steer'` requires at least one entry in `steers` or `queued_steers`."
+            )
         elif decision.action == "preempt_steer" and not decision.steers:
             raise ToolError("`action='preempt_steer'` requires at least one entry in `steers`.")
         elif decision.action == "repair_pool":
@@ -726,7 +765,9 @@ class AuditorAgent(BaseAgent):
             )
 
         self.pending_decision = decision
-        self.turn_recorded_intervention = decision.action != "observe"
+        self.turn_recorded_intervention = decision.action != "observe" or bool(
+            decision.queued_steers
+        )
         return {"recorded": True, "action": decision.action}
 
 
@@ -748,7 +789,7 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
             --> ensure_lead_member() + maybe_rotate_watchdog_causally()
             --> render natural on-disk situational briefing & reconciliation (`auditor/review.j2`)
             --> request_submission(submit_watchdog_audit)
-                --> apply_watchdog_decision (observe | preempt_steer | kick_respawn | repair_pool)
+                --> apply_watchdog_decision (observe | queue_steer | preempt_steer | kick_respawn | repair_pool)
                 --> persist dynamic `next_check_at_epoch` & `expected_delta_evidence` (keep KV cache)
     """
     standalone_one_shot = workflow.attached_parent is None
@@ -1796,6 +1837,27 @@ async def apply_watchdog_decision(
         applied_meta["upstream_graduation_path"] = str(grad_path)
         report_lines.append(f"- Upstream graduation recorded (`{grad_path}`): {cleaned_graduation}")
 
+    async def _invoke_parent_steers(
+        payload: Mapping[str, str],
+        *,
+        preempt: bool,
+    ) -> list[str]:
+        if not payload or parent is None:
+            return []
+        steer_hook = getattr(parent, "execute_watchdog_steers", None)
+        if not callable(steer_hook):
+            return []
+        kwargs: dict[str, object] = {"sender": auditor.get_full_name()}
+        with suppress(TypeError, ValueError):
+            if "preempt" in inspect.signature(steer_hook).parameters:
+                kwargs["preempt"] = preempt
+        return await steer_hook(payload, **kwargs)
+
+    queued_payload: dict[str, str] = {}
+    if decision.action == "queue_steer":
+        queued_payload.update(decision.steers)
+    queued_payload.update(decision.queued_steers)
+
     if decision.action == "observe":
         active_ids = [eid for p in pulses for eid in p.item_ids if eid and eid != BASELINE_ID]
         for eid in active_ids:
@@ -1803,16 +1865,10 @@ async def apply_watchdog_decision(
                 workflow.checkpoint.observed_node_ids.append(eid)
 
     elif decision.action == "preempt_steer" and parent is not None:
-        steered_targets: list[str] = []
-        steer_hook = getattr(parent, "execute_watchdog_steers", None)
-        if callable(steer_hook):
-            steered_targets = await steer_hook(
-                decision.steers,
-                sender=auditor.get_full_name(),
-            )
+        steered_targets = await _invoke_parent_steers(decision.steers, preempt=True)
         applied_meta["steered_members"] = steered_targets
         for target_member, steer_text in decision.steers.items():
-            report_lines.append(f"- Steered `{target_member}`: {steer_text}")
+            report_lines.append(f"- Preempt-steered `{target_member}`: {steer_text}")
 
     elif decision.action == "kick_respawn" and parent is not None:
         assert decision.kick_target_member is not None and decision.kick_briefing is not None
@@ -1851,8 +1907,17 @@ async def apply_watchdog_decision(
             applied_meta["pool_repair"] = repaired
             report_lines.append(f"- Pool integrity repair: {repaired}")
 
+    if queued_payload and parent is not None:
+        queued_targets = await _invoke_parent_steers(queued_payload, preempt=False)
+        applied_meta["queued_steered_members"] = queued_targets
+        for target_member, steer_text in queued_payload.items():
+            report_lines.append(f"- Queued step-boundary note for `{target_member}`: {steer_text}")
+
     is_intervention = (
-        decision.action != "observe" or bool(cleaned_ambiguity) or bool(cleaned_graduation)
+        decision.action != "observe"
+        or bool(queued_payload)
+        or bool(cleaned_ambiguity)
+        or bool(cleaned_graduation)
     )
     should_publish = (
         parent is None or is_intervention or bool(cleaned_summary) or bool(cleaned_check)
@@ -1885,7 +1950,7 @@ async def apply_watchdog_decision(
         return reports.publish(
             draft_path,
             draft_path,
-            is_intervention=(decision.action != "observe"),
+            is_intervention=(decision.action != "observe" or bool(queued_payload)),
         )
 
     published_path = await asyncio.to_thread(publish_report_sync)
@@ -1994,8 +2059,8 @@ def resolve_steerable_target_members(
     preemptable_roles = resolve_preemptable_target_roles(workflow, target_dir)
     if parent is not None:
         members = (
-            *parent.agent_scheduler.active_agents,
-            *parent.agent_scheduler.dormant_agents,
+            *tuple(parent.agent_scheduler.active_agents),
+            *tuple(parent.agent_scheduler.dormant_agents),
         )
         for member in members:
             if (
@@ -2258,7 +2323,7 @@ def _update_snoozed_member_steps(
                     list(matched.item_ids),
                 )
 
-    intervened = set(decision.steers)
+    intervened = set(decision.steers) if decision.action == "preempt_steer" else set()
     if decision.kick_target_member:
         intervened.add(decision.kick_target_member)
     for target in intervened:
