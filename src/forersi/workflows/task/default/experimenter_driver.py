@@ -89,9 +89,13 @@ class ExperimentLeaseTable:
         self._worker_tasks: dict[int, asyncio.Task[None]] = {}
         self._live_worker_agents: dict[int, ExperimenterAgent] = {}
         self._pending_handoff_by_worker: dict[int, str] = {}
-        self._agent_lock = asyncio.Lock()
+        self._worker_locks: dict[int, asyncio.Lock] = {}
         self._proactive_infra_agent: ExperimenterAgent | None = None
         self._proactive_infra_preempted: bool = False
+
+    def _worker_lock(self, worker_index: int) -> asyncio.Lock:
+        """Return the per-worker agent lifecycle lock so one waiting worker never blocks peer retirements."""
+        return self._worker_locks.setdefault(worker_index, asyncio.Lock())
 
     async def run_experimenter_worker(
         self,
@@ -137,8 +141,18 @@ class ExperimentLeaseTable:
                 and state != ExperimenterStep.STUDY_ENVIRONMENT
             ):
                 if agent is not None and self.workflow.agent_scheduler.is_agent_over_quota(agent):
-                    await self._retire_worker_agent_if_over_quota(worker_index, agent)
-                    agent = None
+                    async with self._worker_lock(worker_index):
+                        retired, _, _ = await self._retire_worker_agent_if_over_quota(
+                            worker_index,
+                            agent,
+                            preserve_seat=False,
+                        )
+                        if retired:
+                            while self.saved_agent_names and not self.saved_agent_names[-1]:
+                                self.saved_agent_names.pop()
+                            self.workflow.save_checkpoint()
+                            self.workflow.publish_agent_states()
+                            agent = None
                 await self.workflow.wait_for_first_signal(
                     wake_signal.wait(),
                     self.workflow.stop_requested.wait(),
@@ -1592,7 +1606,7 @@ class ExperimentLeaseTable:
         reason = check_boundary_rotation_due(agent)
         if reason is None:
             return agent
-        async with self._agent_lock:
+        async with self._worker_lock(worker_index):
             if agent.state in (AgentState.RETIRED, AgentState.FAILED):
                 return None
             prior_short = agent.agent_name
@@ -1626,8 +1640,13 @@ class ExperimentLeaseTable:
         *,
         park_idle: bool = False,
     ) -> ExperimenterAgent:
-        """Return a live quota-eligible `ExperimenterAgent` for `worker_index`, preserving active leases."""
-        async with self._agent_lock:
+        """Return a live quota-eligible `ExperimenterAgent` for `worker_index`, preserving active leases.
+
+        Serialized per-worker via `self._worker_lock(worker_index)` so a worker awaiting
+        `agent_scheduler.create_agent()` after a downward quota revision never blocks peer workers
+        from retiring over-quota agents and freeing scheduler capacity.
+        """
+        async with self._worker_lock(worker_index):
             group = self.workflow.workgroups.ensure(EXPERIMENTERS_WORKGROUP_NAME)
             await group.reactivate_members(self.workflow)
             active = self._live_worker_agents.get(worker_index, current)
@@ -1699,11 +1718,24 @@ class ExperimentLeaseTable:
             return created
 
     async def rotate_over_quota_idle_agents(self) -> None:
-        """Immediately retire idle over-quota `Experimenter` workers and spawn replacements without killing active leases."""
+        """Retire all idle over-quota `Experimenter` workers first, then spawn eligible replacements.
+
+        Two-pass ordering retires excess workers (`worker_index >= desired_workers`) before
+        highest-index eligible workers so downward quota cuts release scheduler slots without
+        needlessly cycling kept workers or blocking before excess workers retire.
+        """
         max_exp = self.workflow.authorized_experimenter_slots()
         desired_workers = min(max_exp, max(1, len(self.resource_units))) if max_exp > 0 else 0
         workspace_id = self.workflow.active_pool_workspace_id
-        for w_idx, current_agent in list(self._live_worker_agents.items()):
+        workers_to_replace: list[int] = []
+        retired_any = False
+
+        # Pass 1: retire excess workers first, then highest-index eligible over-quota workers.
+        ordered_workers = sorted(
+            self._live_worker_agents.items(),
+            key=lambda pair: (pair[0] < desired_workers, -pair[0]),
+        )
+        for w_idx, current_agent in ordered_workers:
             if current_agent.state in (AgentState.RETIRED, AgentState.FAILED):
                 self._live_worker_agents.pop(w_idx, None)
                 continue
@@ -1714,29 +1746,36 @@ class ExperimentLeaseTable:
                 or current_agent.agent_runtime.turn_active
             ):
                 continue
-            if (
-                workspace_id is not None
-                and w_idx < desired_workers
-                and self.workflow.agent_scheduler.has_healthy_quota((ExperimenterAgent,))
-            ):
+            async with self._worker_lock(w_idx):
+                if self._live_worker_agents.get(w_idx) is not current_agent:
+                    continue
+                preserve_seat = w_idx < desired_workers
+                retired, _, _ = await self._retire_worker_agent_if_over_quota(
+                    w_idx,
+                    current_agent,
+                    preserve_seat=preserve_seat,
+                )
+                if retired:
+                    retired_any = True
+                    if workspace_id is not None and preserve_seat:
+                        workers_to_replace.append(w_idx)
+        if retired_any:
+            while self.saved_agent_names and not self.saved_agent_names[-1]:
+                self.saved_agent_names.pop()
+            self.workflow.save_checkpoint()
+            self.workflow.publish_agent_states()
+
+        # Pass 2: spawn replacements only for eligible workers once all over-quota slots are freed.
+        if workspace_id is not None:
+            for w_idx in sorted(workers_to_replace):
+                if not self.workflow.agent_scheduler.has_healthy_quota((ExperimenterAgent,)):
+                    break
                 await self.ensure_worker_agent(
                     w_idx,
                     workspace_id,
-                    current_agent,
+                    None,
                     park_idle=True,
                 )
-            else:
-                async with self._agent_lock:
-                    retired, _, _ = await self._retire_worker_agent_if_over_quota(
-                        w_idx,
-                        current_agent,
-                        preserve_seat=(w_idx < desired_workers),
-                    )
-                    if retired:
-                        while self.saved_agent_names and not self.saved_agent_names[-1]:
-                            self.saved_agent_names.pop()
-                        self.workflow.save_checkpoint()
-                        self.workflow.publish_agent_states()
         self.notify_queue()
 
     async def handle_experimenter_quota_failover(

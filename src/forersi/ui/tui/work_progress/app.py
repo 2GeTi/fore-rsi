@@ -10,9 +10,10 @@ import os
 import sqlite3
 import subprocess
 import time
+from collections.abc import Coroutine
 from contextlib import suppress
 from pathlib import Path
-from typing import ClassVar, Literal
+from typing import Any, ClassVar, Literal
 
 from rich.text import Text
 from rich.theme import Theme
@@ -23,6 +24,7 @@ from textual.containers import Horizontal, Vertical
 from textual.css.query import NoMatches, WrongType
 from textual.dom import DOMNode
 from textual.screen import ModalScreen
+from textual.timer import Timer
 from textual.widgets import Button, Static, Tab, Tabs
 
 from forersi.agent_runtimes.usage import SessionUsageSummary
@@ -226,6 +228,10 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
 
         self.refresh_lock = asyncio.Lock()
         self.refresh_pending = False
+        self._refresh_timer: Timer | None = None
+        self._controls_timer: Timer | None = None
+        self._deferred_refresh_timer: Timer | None = None
+        self._background_tasks: set[asyncio.Task[object]] = set()
         self.last_data_signature: object = None
         self.reset_viewed_session_state()
 
@@ -638,19 +644,48 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             self.redraw()
         if self.graph.display:
             self.graph.focus()
-        self.set_interval(1.0, self.refresh_items)
-        self.set_interval(0.4, self.poll_ui_controls)
+        # Invariant: retain strong Timer references on `self` because Textual stores timers in a
+        # `WeakSet` and Python's `asyncio.create_task` + `StreamReaderProtocol` keep weak refs;
+        # otherwise cyclic GC can destroy `refresh_items` mid-RPC (`herdr.sock`) and freeze the UI.
+        self._refresh_timer = self.set_interval(1.0, self.refresh_items)
+        self._controls_timer = self.set_interval(0.4, self.poll_ui_controls)
         self.call_after_refresh(self.mark_graph_tabs_ready)
         self.call_after_refresh(self.apply_split)
         self.call_after_refresh(self.graph.center_initial_viewport)
+
+    def _spawn_background_task(self, coro: Coroutine[Any, Any, object]) -> asyncio.Task[object]:
+        """Track a fire-and-forget UI task on `self._background_tasks` so GC cannot cancel it early."""
+        task: asyncio.Task[object] = asyncio.create_task(coro)
+        self._background_tasks.add(task)
+        task.add_done_callback(self._background_tasks.discard)
+        return task
+
+    def _schedule_refresh(self, delay: float) -> None:
+        """Schedule a strongly referenced one-shot `refresh_items` wake after `delay` seconds."""
+        if self._deferred_refresh_timer is not None:
+            self._deferred_refresh_timer.stop()
+        self._deferred_refresh_timer = self.set_timer(delay, self.refresh_items)
 
     def mark_graph_tabs_ready(self) -> None:
         """Enable user click tracking on `#graph-tabs` once Textual's initial mount settles."""
         self.graph_tabs_ready = True
 
     async def on_unmount(self) -> None:
-        """Clear Kitty chart overlays, stop focus listeners, and close the SQLite change generator."""
+        """Clear Kitty chart overlays, stop timers/tasks and focus listeners, and close SQLite."""
         self.refresh_pending = False
+        for timer in (self._deferred_refresh_timer, self._refresh_timer, self._controls_timer):
+            if timer is not None:
+                timer.stop()
+        self._deferred_refresh_timer = None
+        self._refresh_timer = None
+        self._controls_timer = None
+        pending_tasks = tuple(self._background_tasks)
+        for task in pending_tasks:
+            if not task.done():
+                task.cancel()
+        if pending_tasks:
+            await asyncio.gather(*pending_tasks, return_exceptions=True)
+        self._background_tasks.clear()
         await self.inner_panes.close()
         force_hide = inside_forersi_pane()
         if hasattr(self, "charts_view"):
@@ -895,7 +930,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             and inside_forersi_pane()
         ):
             self.auto_resumed_quota_sigs.add(snapshot.root_workflow_signature)
-            self.call_later(lambda: asyncio.create_task(self.action_resume_session()))
+            self.call_later(lambda: self._spawn_background_task(self.action_resume_session()))
 
         if (
             self.stopping_mode == "pause" and self.root_workflow_state != WorkflowState.RUNNING
@@ -1390,7 +1425,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         if outcome.switch_session_dir is not None:
             switch_dir = outcome.switch_session_dir
             self.call_later(
-                lambda: asyncio.create_task(self.action_open_budget_settings(switch_dir))
+                lambda: self._spawn_background_task(self.action_open_budget_settings(switch_dir))
             )
             return
         if not outcome.saved:
@@ -1471,7 +1506,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         self.notify(self.tr("Resuming workflow…"))
         self.last_pause_toast_at = 0.0
         if await resume_child_session(resolved_target):
-            self.set_timer(0.8, self.refresh_items)
+            self._schedule_refresh(0.8)
 
     async def action_resume_viewed_session(self) -> None:
         """Resume a stopped session, or confirm in-place Coordinator refresh when live and degraded."""
@@ -1563,7 +1598,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
                 root_workflow_state=self.root_workflow_state,
                 root_standby_live=self.root_standby_live,
             )
-            self.set_timer(0.3, self.refresh_items)
+            self._schedule_refresh(0.3)
         except (OSError, sqlite3.Error, ValueError, RuntimeError) as exc:
             self.stopping_mode = None
             await self.sync_sidebar_resume_metadata()
@@ -1581,7 +1616,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
                 self.root_session_directory,
                 root_standby_live=self.root_standby_live,
             )
-            self.set_timer(delay, self.refresh_items)
+            self._schedule_refresh(delay)
         except (OSError, subprocess.SubprocessError, ValueError, RuntimeError) as exc:
             self.notify(str(exc), severity="error")
         finally:

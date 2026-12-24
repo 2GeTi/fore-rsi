@@ -899,6 +899,14 @@ class TaskPoolWorkflow(BaseWorkflow):
         self.after_operator_stop(finish_task=finish_task)
         return mode
 
+    async def close_workflow(self) -> None:
+        """Close `Task` submission intake and wake pooled background monitors on shutdown."""
+        self.task.close_submissions()
+        self.stop_requested.set()
+        self.coordinator_wake_event.set()
+        self.active_event.set()
+        self.report_requested.set()
+
     async def watch_stop_requests(self) -> None:
         """Watch `<session>/runtime/.stop-request`, external task revisions, coupled budgets, and events."""
         request_file = WorkflowRunner.stop_request_path(self.session_directory)

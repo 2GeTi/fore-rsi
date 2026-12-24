@@ -550,8 +550,8 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         return WorkflowState.STOPPED if task_stop.cause == "operator" else None
 
     async def close_workflow(self) -> None:
-        """Close `Task` submission intake and drain background overlay and promotion-hook tasks."""
-        self.task.close_submissions()
+        """Close `Task` submission intake, wake pool monitors, and drain overlay/hook tasks."""
+        await super().close_workflow()
         if self.overlay_resync_task is not None and not self.overlay_resync_task.done():
             self.overlay_resync_task.cancel()
             await asyncio.gather(self.overlay_resync_task, return_exceptions=True)

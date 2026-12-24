@@ -138,6 +138,7 @@ class ProgressChartsView(Static):
         self.rendering_keys: set[tuple[Path, ComparisonKey, ResolvedXAxis, bool, float | None]] = (
             set()
         )
+        self._render_tasks: set[asyncio.Task[None]] = set()
         self._meta_cache: dict[tuple[object, ...], ChartSessionMeta] = {}
         self._png_pair_cache: dict[
             tuple[Path, ComparisonKey, ResolvedXAxis, bool, float | None],
@@ -604,7 +605,12 @@ class ProgressChartsView(Static):
                 if self.is_mounted and self._is_charts_tab_active():
                     self.refresh()
 
-        app.call_later(lambda: asyncio.create_task(worker()))
+        def _start_worker() -> None:
+            task = asyncio.create_task(worker())
+            self._render_tasks.add(task)
+            task.add_done_callback(self._render_tasks.discard)
+
+        app.call_later(_start_worker)
 
     def prewarm_selected_chart(self) -> None:
         """Pre-render the active or primary metric's inline PNG pair off-thread so tab switch is instant."""

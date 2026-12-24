@@ -122,7 +122,11 @@ class ExplorerPoolDriver:
         self.last_all_parked_restudy_pool_count: int = -1
         self.has_published_blocker: bool = False
         self._slot_tasks: dict[int, asyncio.Task[None]] = {}
-        self._agent_lock = asyncio.Lock()
+        self._slot_locks: dict[int, asyncio.Lock] = {}
+
+    def _slot_lock(self, slot_index: int) -> asyncio.Lock:
+        """Return the per-slot agent lifecycle lock so one waiting slot never blocks peer retirements."""
+        return self._slot_locks.setdefault(slot_index, asyncio.Lock())
 
     async def run_slot_loop(self, slot: ExplorerSlot, workspace_id: str) -> None:
         """Drive `slot` across `EXPLORER_STATE_GRAPH` with elastic zero-token sleep and clean kick resets.
@@ -182,7 +186,7 @@ class ExplorerPoolDriver:
                 if slot.agent is not None and self.workflow.agent_scheduler.is_agent_over_quota(
                     slot.agent
                 ):
-                    async with self._agent_lock:
+                    async with self._slot_lock(slot.slot_index):
                         await self._retire_slot_agent_if_over_quota(
                             slot,
                             record_draft=record_draft,
@@ -1958,7 +1962,7 @@ class ExplorerPoolDriver:
         record_draft: Path | None = None,
         spec_draft: Path | None = None,
     ) -> bool:
-        """Retire idle over-quota `slot.agent` under `self._agent_lock`, preserving in-flight Turn-1 state."""
+        """Retire idle over-quota `slot.agent` under `self._slot_lock(slot.slot_index)`, preserving Turn-1 state."""
         agent = slot.agent
         if agent is None or agent.state in (AgentState.RETIRED, AgentState.FAILED):
             return False
@@ -2010,7 +2014,7 @@ class ExplorerPoolDriver:
         reason = check_boundary_rotation_due(agent)
         if reason is None:
             return False
-        async with self._agent_lock:
+        async with self._slot_lock(slot.slot_index):
             if slot.agent is not agent or agent.state in (AgentState.RETIRED, AgentState.FAILED):
                 return False
             if slot.active_item_id is not None:
@@ -2030,8 +2034,13 @@ class ExplorerPoolDriver:
         *,
         park_idle: bool = False,
     ) -> ExplorerAgent:
-        """Ensure one live quota-eligible `ExplorerAgent` bound to `slot`."""
-        async with self._agent_lock:
+        """Ensure one live quota-eligible `ExplorerAgent` bound to `slot`.
+
+        Serialized per-slot via `self._slot_lock(slot.slot_index)` rather than a pool-wide lock so
+        a slot awaiting `agent_scheduler.create_agent()` after a downward quota revision never
+        blocks peer slots from retiring over-quota agents and releasing scheduler capacity.
+        """
+        async with self._slot_lock(slot.slot_index):
             group = self.workflow.workgroups.ensure(EXPLORERS_WORKGROUP_NAME)
             await group.reactivate_members(self.workflow)
             existing = slot.agent
@@ -2070,10 +2079,31 @@ class ExplorerPoolDriver:
             return created
 
     async def rotate_over_quota_idle_agents(self) -> None:
-        """Immediately retire idle over-quota `Explorer` slot agents and spawn replacements on the new backend."""
+        """Retire all idle over-quota `Explorer` agents first, then spawn eligible replacements.
+
+        Two-pass ordering retires non-eligible excess slots before eligible slots (highest index
+        first) so downward quota cuts drop occupancy without needlessly cycling kept low-index
+        slots or blocking behind `create_agent()` before peer excess slots release capacity.
+        """
         desired = self.desired_active_slots()
         workspace_id = self.workflow.active_pool_workspace_id
-        for slot in list(self.slots):
+        slots_to_replace: list[ExplorerSlot] = []
+        retired_any = False
+
+        def is_eligible(slot: ExplorerSlot) -> bool:
+            return (
+                slot.active_item_id is not None
+                or slot.slot_index < desired
+                or self.primary_study_owner_slot == slot.slot_index
+                or self.baseline_claim_owner_slot == slot.slot_index
+            )
+
+        # Pass 1: retire excess slots first, then highest-index eligible over-quota slots.
+        ordered_slots = sorted(
+            self.slots,
+            key=lambda s: (is_eligible(s), -s.slot_index),
+        )
+        for slot in ordered_slots:
             agent = slot.agent
             if agent is None or agent.state in (AgentState.RETIRED, AgentState.FAILED):
                 continue
@@ -2081,22 +2111,20 @@ class ExplorerPoolDriver:
                 continue
             if agent.foreground_turn_lock.locked() or agent.agent_runtime.turn_active:
                 continue
-            should_replace = (
-                workspace_id is not None
-                and (
-                    slot.active_item_id is not None
-                    or slot.slot_index < desired
-                    or self.primary_study_owner_slot == slot.slot_index
-                    or self.baseline_claim_owner_slot == slot.slot_index
-                )
-                and self.workflow.agent_scheduler.has_healthy_quota((ExplorerAgent,))
-            )
-            if should_replace:
-                assert workspace_id is not None
+            async with self._slot_lock(slot.slot_index):
+                if await self._retire_slot_agent_if_over_quota(slot):
+                    retired_any = True
+                    if workspace_id is not None and is_eligible(slot):
+                        slots_to_replace.append(slot)
+        if retired_any:
+            self.workflow.publish_agent_states()
+
+        # Pass 2: spawn replacements only for eligible slots once all over-quota agents are freed.
+        if workspace_id is not None:
+            for slot in sorted(slots_to_replace, key=lambda s: s.slot_index):
+                if not self.workflow.agent_scheduler.has_healthy_quota((ExplorerAgent,)):
+                    break
                 await self.ensure_slot_agent(slot, workspace_id, park_idle=True)
-            else:
-                async with self._agent_lock:
-                    await self._retire_slot_agent_if_over_quota(slot)
 
     async def handle_explorer_quota_failover(
         self,

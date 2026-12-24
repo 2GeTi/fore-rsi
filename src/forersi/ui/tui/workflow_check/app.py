@@ -16,6 +16,7 @@ from textual import events, on
 from textual.app import App, ComposeResult
 from textual.binding import Binding, BindingType
 from textual.containers import Horizontal, Vertical, VerticalScroll
+from textual.timer import Timer
 from textual.widgets import ContentSwitcher, Static, Tab, Tabs
 
 from forersi.config import Config, UiLanguage, read_ui_language, ui_language_path
@@ -205,6 +206,7 @@ class WorkflowCheckApp(App[int], inherit_bindings=False):
         self.phase: WalkthroughPhase = "skipped_violations" if bundle.violations else "running"
         self.started_monotonic: float = time.monotonic()
         self.cognitive_task: asyncio.Task[None] | None = None
+        self._stopwatch_timer: Timer | None = None
         self.cognitive_result: WorkflowCognitiveCheckResult | None = None
         self.cognitive_error: str | None = None
         self.cancelled_by_user: bool = False
@@ -238,7 +240,7 @@ class WorkflowCheckApp(App[int], inherit_bindings=False):
         """Render initial static views immediately and start background cognitive walkthrough."""
         self.sync_responsive_mode(self.size.width)
         self.refresh_all_surfaces()
-        self.set_interval(1.0, self.tick_stopwatch)
+        self._stopwatch_timer = self.set_interval(1.0, self.tick_stopwatch)
         if not self.bundle.violations:
             self.start_walkthrough_task()
 

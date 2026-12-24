@@ -706,13 +706,9 @@ class LeadCheckerPoolWorkflow[
         if self.was_activated and not self.standby and not self.storage_abandoned:
             self.exploration_pool.clear_open_active_work_spans()
             self.save_checkpoint()
-        self.task.close_submissions()
-        self.stop_requested.set()
-        self.coordinator_wake_event.set()
+        await super().close_workflow()
         self.closeout_verdict_event.set()
-        self.active_event.set()
         self.operator_interrupt.set()
-        self.report_requested.set()
 
     # ------------------------------------------------------------------
     # Team member provisioning (cross-vendor family preference) & failover
