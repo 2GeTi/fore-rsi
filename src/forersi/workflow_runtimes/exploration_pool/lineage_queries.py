@@ -28,6 +28,7 @@ from forersi.workflow_runtimes.metric_comparisons import (
     Observation,
     comparable_groups,
     comparison_baseline,
+    compute_ancestors_map,
     evaluate_landmark_gaps,
     format_improvement_percent,
     group_measurements,
@@ -53,6 +54,8 @@ __all__ = [
     "is_genuine_external_reference",
     "is_multi_parent_synthesis",
     "is_zero_hardware_local_retirement",
+    "item_settlement_order_key",
+    "map_superseded_parents",
     "measure_self_retire_escalation",
     "summarize_research_grounding",
     "summarize_synthesis_cadence",
@@ -832,6 +835,51 @@ def format_synthesis_cadence_summary(items: Sequence[ExplorationItem]) -> str:
     return f"{active_clause}; {spacing_clause}{overlap_clause}"
 
 
+def map_superseded_parents(items: Sequence[ExplorationItem]) -> dict[str, str]:
+    """Map each unsettled candidate to its parents that already have newer `mature` descendants.
+
+    A non-`#0` parent counts as superseded when some `mature` node outside the candidate's own
+    lineage descends from it; the note names the latest such descendant in settlement order
+    (`superseded parent #13 -> mature #47`). Promotions on sibling branches never mark a candidate
+    anchored on the newest trunk, and `#0` is skipped because every node descends from it.
+    Called by the `Experimenter` queue menus and the `Watchdog`/`Coordinator` queue backlog line.
+    """
+    ancestors_by_id = compute_ancestors_map(items)
+    mature_newest_first = [
+        (mature_id, ancestors_by_id.get(mature_id, frozenset()))
+        for _, item in sorted(
+            enumerate(items),
+            key=lambda entry: item_settlement_order_key(entry[0], entry[1]),
+            reverse=True,
+        )
+        if item.status == "mature" and (mature_id := item.exploration_id) not in (None, BASELINE_ID)
+    ]
+    notes: dict[str, str] = {}
+    for item in items:
+        candidate_id = item.exploration_id
+        if not candidate_id or item.status not in ACTIVE_EXPLORATION_STATUSES:
+            continue
+        lineage = ancestors_by_id.get(candidate_id, frozenset())
+        clauses = [
+            f"superseded parent #{parent_id} -> mature #{newest_id}"
+            for parent_id in _unique_parent_ids(item)
+            if parent_id != BASELINE_ID
+            and (
+                newest_id := next(
+                    (
+                        mature_id
+                        for mature_id, mature_ancestors in mature_newest_first
+                        if parent_id in mature_ancestors and mature_id not in lineage
+                    ),
+                    None,
+                )
+            )
+        ]
+        if clauses:
+            notes[candidate_id] = ", ".join(clauses)
+    return notes
+
+
 def compute_settled_since_primary_advance(
     items: Sequence[ExplorationItem],
     *,
@@ -1145,7 +1193,12 @@ def collect_workspace_code_footprint(
 
 
 def item_settlement_order_key(index: int, item: ExplorationItem) -> tuple[int, float, int]:
-    """Return a deterministic `(tier, timestamp_or_step, pool_index)` settlement order key."""
+    """Return a deterministic `(tier, timestamp_or_step, pool_index)` settlement order key.
+
+    Imported `--reference` nodes (`reused_from`) settled in an earlier session and rank oldest.
+    """
+    if item.reused_from is not None:
+        return (-1, float(index), index)
     if item.completed_at_seconds is not None:
         return (0, float(item.completed_at_seconds), index)
     if item.measured_at_seconds is not None:

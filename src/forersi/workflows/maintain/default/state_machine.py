@@ -194,6 +194,7 @@ def build_maintain_blind_check_header(
     base_header = build_zero_prose_telemetry_header(
         workflow.session_directory,
         candidate_ids=candidate_ids,
+        include_spend=False,
     )
     orphan_summary = (
         format_human_list(orphan_new_files, empty="none", code=True) if orphan_new_files else "none"

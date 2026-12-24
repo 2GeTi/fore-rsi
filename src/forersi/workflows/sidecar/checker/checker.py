@@ -336,6 +336,7 @@ class CheckerAgent(BaseAgent):
             else build_zero_prose_telemetry_header(
                 target_dir,
                 candidate_ids=[s.exploration_id for s in specs],
+                include_spend=False,
             )
         )
         ref_frame_items = collect_shared_reference_frame_paths(target_dir)
@@ -435,6 +436,7 @@ class CheckerAgent(BaseAgent):
             build_zero_prose_telemetry_header,
             target_dir,
             candidate_ids=[s.exploration_id for s in specs],
+            include_spend=False,
         )
         prompt = self.build_publication_verification_prompt(
             specs,
@@ -480,7 +482,9 @@ class CheckerAgent(BaseAgent):
         standards = ", ".join(
             f"`{p}`" for p in resolve_principle_paths(("eval", "code_review", "oversight"))
         )
-        telemetry_hdr = await asyncio.to_thread(build_zero_prose_telemetry_header, target_dir)
+        telemetry_hdr = await asyncio.to_thread(
+            build_zero_prose_telemetry_header, target_dir, include_spend=False
+        )
         prompt = self.workflow.render_role_prompt(
             "checker/verify_reference_adoption.j2",
             {
