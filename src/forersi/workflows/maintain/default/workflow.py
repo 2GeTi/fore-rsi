@@ -60,6 +60,7 @@ class ForersiMaintainWorkflow(
 
     workflow_name = "forersi-maintain"
     prompts_dirs: ClassVar[tuple[Path, ...]] = (PROMPTS_DIR,)
+    knowledge_bases: ClassVar[tuple[str | Path, ...]] = ("forersi-maintain",)
     knowledge_base_dirs: ClassVar[tuple[Path, ...]] = (KNOWLEDGE_BASE_DIR,)
     agent_roles: ClassVar[Mapping[str, type[BaseAgent]]] = {
         CoordinatorAgent.role_name: CoordinatorAgent,
@@ -648,7 +649,9 @@ class ForersiMaintainWorkflow(
         usage_snapshot = self.collect_usage() if require_priced else None
 
         for raw_wd in effective_roles.get("Watchdog", ()):
-            candidate = raw_wd.model_copy(update={"quota": 1, "specialty": "", "skills": ()})
+            candidate = raw_wd.model_copy(
+                update={"quota": 1, "specialty": "", "skills": (), "knowledge_bases": ()}
+            )
             pair = (
                 canonical_harness_name(candidate.harness)
                 if candidate.harness is not None
@@ -669,7 +672,9 @@ class ForersiMaintainWorkflow(
         for donor_role in (CheckerAgent.role_name, MaintainerAgent.role_name):
             for alloc in effective_roles.get(donor_role, ()):
                 if alloc.quota != 0:
-                    return alloc.model_copy(update={"quota": 1, "specialty": "", "skills": ()})
+                    return alloc.model_copy(
+                        update={"quota": 1, "specialty": "", "skills": (), "knowledge_bases": ()}
+                    )
         return None
 
     async def _retire_kicked_candidate(

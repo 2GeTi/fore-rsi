@@ -433,6 +433,7 @@ class CheckerAgent(BaseAgent):
 
     role_name = "Checker"
     mounts_session_skills = False
+    mounts_session_knowledge_bases = False
     activity_kind = "reviewing"
     step_models = (BlindTechnicalReview, MaintenanceCheckDecision)
 

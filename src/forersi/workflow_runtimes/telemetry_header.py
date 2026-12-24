@@ -47,6 +47,10 @@ from forersi.workflow_runtimes.experiment_report import EXPERIMENT_REPORT_FILENA
 from forersi.workflow_runtimes.exploration_pool import ExplorationItem, ExplorationPool
 from forersi.workflow_runtimes.inflight_pulse import MemberInFlightPulse
 from forersi.workflow_runtimes.knowledge_base import KnowledgeBase
+from forersi.workflow_runtimes.knowledge_bases import (
+    load_snapshotted_session_knowledge_bases,
+    session_knowledge_bases_root,
+)
 from forersi.workflow_runtimes.metric_comparisons import (
     BASELINE_ID,
     AnchorDelta,
@@ -112,6 +116,8 @@ class _SessionTelemetryContext:
     last_hardware_busy_epoch: float | None = None
     session_skills_dir: Path | None = None
     session_skill_slugs: tuple[str, ...] = ()
+    session_knowledge_bases_dir: Path | None = None
+    session_knowledge_base_slugs: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -284,8 +290,12 @@ def build_zero_prose_telemetry_header(
             age_s = step_age_seconds(e)
             age_lbl = f"{age_s}s in step" if age_s is not None else "running"
             m_skills, _ = _resolve_member_skills(ctx, m)
+            m_kbs = _resolve_member_knowledge_bases(ctx, m)
             sk_lbl = f", skills: {', '.join(f'`{s}`' for s in m_skills)}" if m_skills else ""
-            unpulsed.append(f"`{m}` on `{e.get('step') or 'active_turn'}` ({age_lbl}{sk_lbl})")
+            kb_lbl = f", knowledge_bases: {', '.join(f'`{kb}`' for kb in m_kbs)}" if m_kbs else ""
+            unpulsed.append(
+                f"`{m}` on `{e.get('step') or 'active_turn'}` ({age_lbl}{sk_lbl}{kb_lbl})"
+            )
     unsettled_txt = f"; active unsettled steps: {'; '.join(unpulsed)}" if unpulsed else ""
     eval_dur_txt = f" ({full_eval_clause})" if show_eval else ""
     lines.append(
@@ -307,6 +317,12 @@ def build_zero_prose_telemetry_header(
         skills_list_txt = ", ".join(f"`{s}`" for s in ctx.session_skill_slugs)
         skills_anchor_txt = (
             f", snapshotted session skills in `{ctx.session_skills_dir}` ({skills_list_txt})"
+        )
+    if ctx.session_knowledge_bases_dir is not None and ctx.session_knowledge_base_slugs:
+        kbs_list_txt = ", ".join(f"`{kb}`" for kb in ctx.session_knowledge_base_slugs)
+        skills_anchor_txt += (
+            f", snapshotted session knowledge bases in `{ctx.session_knowledge_bases_dir}` "
+            f"({kbs_list_txt})"
         )
     distinct_files: set[str] = set()
     recent_list: list[str] = []
@@ -520,11 +536,17 @@ def build_zero_prose_telemetry_header(
             deg = " (3+ context compactions)" if p.compaction_events >= 3 else ""
             its = ", ".join(f"`#{i}`" for i in p.item_ids) if p.item_ids else "none"
             p_skills, p_spec = _resolve_member_skills(ctx, p.member, pulse=p)
+            p_kbs = _resolve_member_knowledge_bases(ctx, p.member, pulse=p)
             spec_clause = f"; specialty: {p_spec!r}" if p_spec else ""
             skills_clause = (
                 f"; mounted skills: {', '.join(f'`{s}`' for s in p_skills)}"
                 if p_skills
                 else ("; mounted skills: none" if ctx.session_skill_slugs else "")
+            )
+            kbs_clause = (
+                f"; mounted knowledge_bases: {', '.join(f'`{kb}`' for kb in p_kbs)}"
+                if p_kbs
+                else ("; mounted knowledge_bases: none" if ctx.session_knowledge_base_slugs else "")
             )
             tx = (
                 f"; live transcript (`session.jsonl`): `{p.transcript_path}`"
@@ -552,7 +574,7 @@ def build_zero_prose_telemetry_header(
                     f"({run_n} with running detached PID, {idle_n} idle{idle_tag})"
                 )
             lines.append(
-                f"- `{p.member}` is `{p.state}` on step `{p.step}` (items: {its}{spec_clause}{skills_clause}){deg}: "
+                f"- `{p.member}` is `{p.state}` on step `{p.step}` (items: {its}{spec_clause}{skills_clause}{kbs_clause}){deg}: "
                 f"{age_txt}this turn {p.turn_tool_calls} tool call(s) "
                 f"(reads={p.turn_read_calls}{slice_txt}, writes={p.turn_write_calls}, execs={p.turn_exec_calls}); "
                 f"conversation total {p.tool_calls_total} tool call(s) / {p.call_count} LLM call(s), "
@@ -589,15 +611,24 @@ def build_global_situation_snapshot(workflow: TaskPoolWorkflow) -> str:
             reason = " ".join((it.branch_stop_reason or "falsified or retired").split())[:140]
             retired.append(f"- `#{it.exploration_id}` ({it.name}): {reason}")
 
-    kb = KnowledgeBase(sdir, builtin_roots=workflow.knowledge_base_dirs)
+    kb = KnowledgeBase(
+        sdir,
+        builtin_roots=(workflow.effective_knowledge_base_roots() or workflow.knowledge_base_dirs),
+    )
     kb_n = len(kb.list_session("knowledge")) + len(kb.list_session("meta-knowledge"))
+    mounted_pkg_clause = (
+        f"; {len(ctx.session_knowledge_base_slugs)} mounted knowledge package(s) "
+        f"({', '.join(f'`{slug}`' for slug in ctx.session_knowledge_base_slugs)})"
+        if ctx.session_knowledge_base_slugs
+        else ""
+    )
     counts_txt = (
         ", ".join(f"{v} {k}" for k, v in sorted(counts.items())) or "no nodes registered yet"
     )
     lines = [
         "Current session snapshot on disk:",
         f"- Runtime and budgets: {_format_budget_and_spend_summary(ctx, own_first=False)}.",
-        f"- Exploration tree: {counts_txt}; {kb_n} session knowledge article(s); {len(WatchdogReports(sdir).list())} Watchdog review(s) logged.",
+        f"- Exploration tree: {counts_txt}; {kb_n} session knowledge article(s){mounted_pkg_clause}; {len(WatchdogReports(sdir).list())} Watchdog review(s) logged.",
     ]
     if ctx.uses_experimenter or any(
         it.measurements or it.prior_stage_evaluations for it in ctx.items
@@ -638,14 +669,20 @@ def build_global_situation_snapshot(workflow: TaskPoolWorkflow) -> str:
                 else "none"
             )
             m_skills, m_spec = _resolve_member_skills(ctx, m)
+            m_kbs = _resolve_member_knowledge_bases(ctx, m)
             spec_tag = f", specialty {m_spec!r}" if m_spec else ""
             sk_tag = (
                 f", skills: {', '.join(f'`{s}`' for s in m_skills)}"
                 if m_skills
                 else (", skills: none" if ctx.session_skill_slugs else "")
             )
+            kb_tag = (
+                f", knowledge_bases: {', '.join(f'`{kb}`' for kb in m_kbs)}"
+                if m_kbs
+                else (", knowledge_bases: none" if ctx.session_knowledge_base_slugs else "")
+            )
             agent_lines.append(
-                f"- `{m}` ({e.get('role')}{spec_tag}): `{e.get('state')}` at step `{e.get('step') or 'idle'}` (items: {its}{sk_tag})"
+                f"- `{m}` ({e.get('role')}{spec_tag}): `{e.get('state')}` at step `{e.get('step') or 'idle'}` (items: {its}{sk_tag}{kb_tag})"
             )
     if agent_lines:
         lines.extend(["\nLive team members and what each slot is doing:", *agent_lines])
@@ -959,6 +996,9 @@ def _load_session_telemetry_context(
     snap_skills = load_snapshotted_session_skills(resolved)
     skills_dir = (session_skills_root(resolved) / "skills").resolve() if snap_skills else None
     skill_slugs = tuple(s.slug for s in snap_skills)
+    snap_kbs = load_snapshotted_session_knowledge_bases(resolved)
+    kbs_dir = session_knowledge_bases_root(resolved).resolve() if snap_kbs else None
+    kb_slugs = tuple(kb.slug for kb in snap_kbs)
     return _SessionTelemetryContext(
         resolved,
         pool,
@@ -981,6 +1021,8 @@ def _load_session_telemetry_context(
         last_hw_busy,
         skills_dir,
         skill_slugs,
+        kbs_dir,
+        kb_slugs,
     )
 
 
@@ -1184,10 +1226,42 @@ def _resolve_member_skills(
     return ctx.session_skill_slugs, spec
 
 
+def _resolve_member_knowledge_bases(
+    ctx: _SessionTelemetryContext,
+    member_key: str,
+    *,
+    pulse: MemberInFlightPulse | None = None,
+) -> tuple[str, ...]:
+    """Resolve `mounted_knowledge_bases` slugs for `member_key` from pulse or `agent_states.json`."""
+    clean_key = member_key.strip()
+    entry = ctx.agent_states.get(clean_key)
+    if entry is None and clean_key:
+        short = clean_key.rsplit("/", 1)[-1]
+        entry = next(
+            (e for k, e in ctx.agent_states.items() if k.rsplit("/", 1)[-1] == short),
+            None,
+        )
+    if pulse is not None and pulse.mounted_knowledge_bases:
+        return pulse.mounted_knowledge_bases
+    if (
+        entry is not None
+        and "knowledge_bases" in entry
+        and isinstance(raw_kbs := entry.get("knowledge_bases"), list)
+    ):
+        return tuple(str(kb).strip() for kb in raw_kbs if str(kb).strip())
+    role_val = (pulse.role if pulse is not None and pulse.role else None) or (
+        str(entry.get("role") or "") if entry is not None else ""
+    )
+    if role_val == "Checker":
+        return ()
+    return ctx.session_knowledge_base_slugs
+
+
 def _build_skills_and_diagnostic_artifacts_line(ctx: _SessionTelemetryContext) -> str:
     """Reconcile per-role mounted skills against on-disk `shared/` diagnostic and acceleration artifacts."""
     shared_dir = ctx.session_dir / SHARED_DIR_NAME
     snap_skills = load_snapshotted_session_skills(ctx.session_dir)
+    snap_kbs = load_snapshotted_session_knowledge_bases(ctx.session_dir)
     standard_shared_docs = {
         "operator_intent.md",
         "decision_ledger.md",
@@ -1212,12 +1286,14 @@ def _build_skills_and_diagnostic_artifacts_line(ctx: _SessionTelemetryContext) -
                 age_s = max(0, round(now_epoch - st.st_mtime))
                 artifact_entries.append((rel, st.st_size, age_s))
 
-    if not snap_skills and not artifact_entries:
+    if not snap_skills and not snap_kbs and not artifact_entries:
         return ""
 
     role_mounts: dict[str, set[str]] = {}
     role_has_unfiltered: dict[str, bool] = {}
-    for m_key, m_entry in ctx.agent_states.items():
+    role_kb_mounts: dict[str, set[str]] = {}
+    role_seat_kb_mounts: dict[str, list[tuple[str, tuple[str, ...]]]] = {}
+    for m_key, m_entry in sorted(ctx.agent_states.items()):
         if m_entry.get("state") == "retired":
             continue
         role_name = str(m_entry.get("role") or "").strip()
@@ -1228,25 +1304,41 @@ def _build_skills_and_diagnostic_artifacts_line(ctx: _SessionTelemetryContext) -
         bucket.update(m_skills)
         if m_skills and set(m_skills) == set(ctx.session_skill_slugs):
             role_has_unfiltered[role_name] = True
+        if snap_kbs:
+            m_kbs = _resolve_member_knowledge_bases(ctx, m_key)
+            role_kb_mounts.setdefault(role_name, set()).update(m_kbs)
+            seat_short = m_key.rsplit("/", 1)[-1]
+            role_seat_kb_mounts.setdefault(role_name, []).append((seat_short, m_kbs))
 
-    if not role_mounts and snap_skills:
+    if (not role_mounts and snap_skills) or (not role_kb_mounts and snap_kbs):
         rev = task_state.read_latest_task_revision(ctx.session_dir)
         team = rev.get("agent_team") if isinstance(rev, Mapping) else None
         roles = team.get("roles") if isinstance(team, Mapping) else None
         if isinstance(roles, Mapping):
+            need_skills = not role_mounts and bool(snap_skills)
+            need_kbs = not role_kb_mounts and bool(snap_kbs)
             for role_name, allocs in roles.items():
                 if role_name in ("Coordinator", "Checker") or not isinstance(allocs, list):
                     continue
-                bucket = role_mounts.setdefault(str(role_name), set())
+                r_key = str(role_name)
+                sk_bucket = role_mounts.setdefault(r_key, set()) if need_skills else None
+                kb_bucket = role_kb_mounts.setdefault(r_key, set()) if need_kbs else None
                 for alloc in allocs:
                     if not isinstance(alloc, Mapping) or alloc.get("quota") == 0:
                         continue
-                    raw_sk = alloc.get("skills")
-                    if isinstance(raw_sk, list) and raw_sk:
-                        bucket.update(str(s).strip() for s in raw_sk if str(s).strip())
-                    else:
-                        bucket.update(ctx.session_skill_slugs)
-                        role_has_unfiltered[str(role_name)] = True
+                    if sk_bucket is not None:
+                        raw_sk = alloc.get("skills")
+                        if isinstance(raw_sk, list) and raw_sk:
+                            sk_bucket.update(str(s).strip() for s in raw_sk if str(s).strip())
+                        else:
+                            sk_bucket.update(ctx.session_skill_slugs)
+                            role_has_unfiltered[r_key] = True
+                    if kb_bucket is not None:
+                        raw_kb = alloc.get("knowledge_bases")
+                        if isinstance(raw_kb, list) and raw_kb:
+                            kb_bucket.update(str(k).strip() for k in raw_kb if str(k).strip())
+                        else:
+                            kb_bucket.update(ctx.session_knowledge_base_slugs)
 
     role_parts: list[str] = []
     for role_name in sorted(role_mounts):
@@ -1273,6 +1365,41 @@ def _build_skills_and_diagnostic_artifacts_line(ctx: _SessionTelemetryContext) -
         clauses.append("role skill mounts: " + "; ".join(role_parts))
     elif snap_skills:
         clauses.append(f"{len(snap_skills)} session skill(s) snapshotted")
+    if snap_kbs:
+        if role_kb_mounts:
+            all_kb_set = set(ctx.session_knowledge_base_slugs)
+            kb_role_parts: list[str] = []
+            for r_name in sorted(role_kb_mounts):
+                seat_rows = role_seat_kb_mounts.get(r_name, [])
+                distinct_sets = {frozenset(kbs) for _, kbs in seat_rows}
+                if len(seat_rows) > 1 and len(distinct_sets) > 1:
+                    seat_bits: list[str] = []
+                    for seat_name, seat_kbs in seat_rows[:6]:
+                        if all_kb_set and set(seat_kbs) == all_kb_set and len(seat_kbs) > 2:
+                            seat_bits.append(f"`{seat_name}`=all {len(seat_kbs)}")
+                        elif seat_kbs:
+                            seat_bits.append(
+                                f"`{seat_name}`=[{', '.join(f'`{k}`' for k in seat_kbs)}]"
+                            )
+                        else:
+                            seat_bits.append(f"`{seat_name}`=none")
+                    if len(seat_rows) > 6:
+                        seat_bits.append(f"+{len(seat_rows) - 6} more")
+                    kb_role_parts.append(f"{r_name} (sharded: {', '.join(seat_bits)})")
+                else:
+                    kb_role_parts.append(
+                        f"{r_name}: "
+                        + (
+                            ", ".join(f"`{kb}`" for kb in sorted(role_kb_mounts[r_name]))
+                            if role_kb_mounts[r_name]
+                            else "none"
+                        )
+                    )
+            clauses.append("role knowledge_base mounts: " + "; ".join(kb_role_parts))
+        else:
+            clauses.append(
+                "snapshotted knowledge_bases: " + ", ".join(f"`{kb.slug}`" for kb in snap_kbs)
+            )
     if art_parts:
         clauses.append("on-disk `shared/` diagnostic/harness artifacts: " + ", ".join(art_parts))
     elif snap_skills:
@@ -1912,16 +2039,18 @@ def _build_inspected_nodes_lines(
             )
         )
         node_skills_txt = ""
-        if owner_member or ctx.session_skill_slugs:
+        if owner_member or ctx.session_skill_slugs or ctx.session_knowledge_base_slugs:
             n_skills, n_spec = _resolve_member_skills(ctx, owner_member, pulse=bound_pulse)
+            n_kbs = _resolve_member_knowledge_bases(ctx, owner_member, pulse=bound_pulse)
             owner_tag = f", owner `{owner_member}`" if owner_member else ""
             spec_tag = f" ({n_spec})" if n_spec else ""
+            node_skills_txt = f"{owner_tag}{spec_tag}"
             if n_skills:
-                node_skills_txt = f"{owner_tag}{spec_tag}, mounted skills: " + ", ".join(
-                    f"`{s}`" for s in n_skills
+                node_skills_txt += ", mounted skills: " + ", ".join(f"`{s}`" for s in n_skills)
+            if n_kbs:
+                node_skills_txt += ", mounted knowledge_bases: " + ", ".join(
+                    f"`{kb}`" for kb in n_kbs
                 )
-            elif owner_tag:
-                node_skills_txt = f"{owner_tag}{spec_tag}"
         adopted_txt = ""
         if show_eval_pool or item.adopted_conditions:
             ac_list = (

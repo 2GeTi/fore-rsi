@@ -411,6 +411,7 @@ class ExplorerAgent(BaseAgent):
                         "role_name": self.role_name,
                         "member_specialty": self.specialty,
                         "mounted_skills": self.mounted_skills(),
+                        **self.seat_prompt_knowledge_context(self.workflow.knowledge_base),
                     },
                     exploration_id=exploration_id,
                 ),
@@ -1673,6 +1674,7 @@ class ExperimenterAgent(BaseAgent):
                         **role_context,
                         "member_specialty": self.specialty,
                         "mounted_skills": self.mounted_skills(),
+                        **self.seat_prompt_knowledge_context(self.workflow.knowledge_base),
                     },
                 ),
             ]

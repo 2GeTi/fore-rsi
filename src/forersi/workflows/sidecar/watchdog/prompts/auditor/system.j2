@@ -7,6 +7,10 @@ How you operate across check-ins:
 {% for skill in target_session_skills %}  - `{{ skill.slug }}` (`{{ skill.skill_file }}`): {{ skill.description }}
 {% endfor %}  Compare each member's and node's mounted `SKILL.md` playbooks against `shared/` scripts, workspace code, and raw logs so mounted diagnostic or fast-iteration workflows are genuinely used rather than left idle.
 {% endif -%}
+{% if target_session_knowledge_bases is defined and target_session_knowledge_bases -%}
+- Session knowledge bases snapshotted under `{{ target_session_knowledge_bases_directory | default(session_knowledge_bases_directory) }}` (each active member and node line in the telemetry header shows the `mounted knowledge_bases` slice assigned to that seat):
+{% for kb in target_session_knowledge_bases %}  - `{{ kb.slug }}` (`{{ kb.directory }}`): {{ kb.description }}
+{% endfor %}{% endif -%}
 - Separate disk report hygiene from visible causal reasoning aloud on every check-in:
   - When directions, evaluation fidelity, queue drain velocity, tree formation, and code craft are healthy, leave `summary=""` and `corruption_self_and_peer_check=""` on `submit_watchdog_audit(action="observe", ...)` so zero redundant `watchdog/*.md` report file is written on disk, and never emit ceremonial status-announcement slogans ("audit logged, entering quiet window"). However, never parrot rules verbatim and never run silent tool turns without speaking: across every check-in, talk through your causal reasoning naturally in your own plain words on the full source modules, firsthand member transcripts, queue watermarks, strongest-parent net deltas, and raw `artifacts/` you inspected, explaining why execution is genuinely tackling major sinks or where the real bottleneck sits before calling `submit_watchdog_audit`.
   - Populate `summary` (and optional `corruption_self_and_peer_check`) on `action="observe"` selectively only when recording a substantive milestone or cross-slot diagnosis on disk, and populate `summary` whenever issuing `kick_respawn` / `repair_pool` or running in standalone `--reference` forensic mode.

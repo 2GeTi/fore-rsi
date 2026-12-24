@@ -21,6 +21,11 @@ from forersi.workflow_runtimes import HandoffSection
 from forersi.workflow_runtimes.base_agent import AgentState, BaseAgent
 from forersi.workflow_runtimes.exploration_pool import EXPLORATIONS_DIR_NAME
 from forersi.workflow_runtimes.knowledge_base import KnowledgeBase
+from forersi.workflow_runtimes.knowledge_bases import (
+    SnapshottedKnowledgeBase,
+    load_snapshotted_session_knowledge_bases,
+    session_knowledge_bases_root,
+)
 from forersi.workflow_runtimes.lead_checker_workflow import LeadCheckerPoolWorkflow
 from forersi.workflow_runtimes.metric_comparisons import FRONTIER_BRIEF_FILENAME
 from forersi.workflow_runtimes.pool_handoff import (
@@ -335,6 +340,33 @@ class SidecarWatchdogWorkflow(
                 )
         return None, ()
 
+    def target_session_knowledge_bases(
+        self,
+        target_dir: Path | None = None,
+        *,
+        inner_dir: Path | None = None,
+    ) -> tuple[Path | None, tuple[SnapshottedKnowledgeBase, ...]]:
+        """Return `(knowledge_bases_directory, snapshotted_knowledge_bases)` mounted on the target session."""
+        resolved_target = (
+            target_dir or self.resolve_target_session_dir() or self.session_directory
+        ).resolve()
+        parent = self.attached_parent
+        if (
+            parent is not None
+            and parent.session_directory.resolve() == resolved_target
+            and parent.session_knowledge_bases
+        ):
+            return (
+                parent.session_knowledge_bases_root.resolve(),
+                parent.session_knowledge_bases,
+            )
+        for candidate_root in (resolved_target, inner_dir):
+            if candidate_root is None or not candidate_root.is_dir():
+                continue
+            if loaded := load_snapshotted_session_knowledge_bases(candidate_root):
+                return session_knowledge_bases_root(candidate_root).resolve(), loaded
+        return None, ()
+
     def extra_prompt_context(self) -> dict[str, Any]:
         """Expose target-session paths, mounted skills, and inherited parent overlay prompt variables."""
         parent = self.attached_parent
@@ -347,6 +379,7 @@ class SidecarWatchdogWorkflow(
         target_root = (self.resolve_target_session_dir() or self.session_directory).resolve()
         inner_dir = self.resolve_managed_inner_session_dir(target_root)
         skills_dir, target_skills = self.target_session_skills(target_root, inner_dir=inner_dir)
+        kbs_dir, target_kbs = self.target_session_knowledge_bases(target_root, inner_dir=inner_dir)
         intent_path = operator_intent_file_path(target_root)
         local_intent = operator_intent_file_path(self.session_directory)
         local_intent_path = (
@@ -379,6 +412,8 @@ class SidecarWatchdogWorkflow(
             "frontier_brief_path": (target_root / "explorations" / "frontier_brief.md").resolve(),
             "target_session_skills": target_skills,
             "target_session_skills_directory": skills_dir,
+            "target_session_knowledge_bases": target_kbs,
+            "target_session_knowledge_bases_directory": kbs_dir,
             "active_wake_policy_summary": format_active_wake_policy_summary(
                 self.checkpoint.wake_policy,
                 snoozed_member_steps=self.checkpoint.snoozed_member_steps,

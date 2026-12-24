@@ -458,6 +458,23 @@ class SupervisorAgent(BaseAgent):
                 resolved_outer_skills = resolve_skill_specs(outer_skill_dirs)
                 if resolved_outer_skills:
                     snapshot_session_skills(inner_dir, resolved_outer_skills, additive=True)
+        extra_outer_kbs = [
+            kb
+            for kb in self.workflow.session_knowledge_bases
+            if kb.slug != "rsi-default" and kb.name != "rsi-default"
+        ]
+        if extra_outer_kbs:
+            from forersi.workflow_runtimes.knowledge_bases import (
+                resolve_knowledge_base_specs,
+                snapshot_session_knowledge_bases,
+            )
+
+            with suppress(OSError, ValueError):
+                resolved_outer_kbs = resolve_knowledge_base_specs(
+                    [kb.directory for kb in extra_outer_kbs]
+                )
+                if resolved_outer_kbs:
+                    snapshot_session_knowledge_bases(inner_dir, resolved_outer_kbs, additive=True)
 
         inner_rev_path: str | None = None
         if has_explicit_submission:
@@ -1055,6 +1072,7 @@ class CheckerAgent(BaseAgent):
 
     role_name = "Checker"
     mounts_session_skills = False
+    mounts_session_knowledge_bases = False
     allows_team_messaging = False
     activity_kind = "reviewing"
     pass1_tools = ExpectedToolCalls(

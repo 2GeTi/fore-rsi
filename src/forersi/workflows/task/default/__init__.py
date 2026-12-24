@@ -6,8 +6,10 @@
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from forersi.workflow_runtimes.knowledge_bases import resolve_builtin_knowledge_base_dir
+
 PROMPTS_DIR = Path(__file__).with_name("prompts")
-KNOWLEDGE_BASE_DIR = Path(__file__).with_name("knowledge_base")
+KNOWLEDGE_BASE_DIR = resolve_builtin_knowledge_base_dir("task-default")
 
 if TYPE_CHECKING:
     from .workflow import TaskDefaultWorkflow

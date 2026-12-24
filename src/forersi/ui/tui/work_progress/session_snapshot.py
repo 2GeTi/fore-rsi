@@ -36,6 +36,7 @@ from forersi.workflow_runtimes.knowledge_base import (
     META_KNOWLEDGE_KIND,
     KnowledgeBase,
     KnowledgeEntry,
+    discover_persisted_session_knowledge_roots,
 )
 from forersi.workflow_runtimes.quota_recovery import read_saved_paused_at_epoch
 from forersi.workflow_runtimes.run_state import WorkflowState
@@ -260,8 +261,11 @@ class SessionPollCache:
         task_goal, task_budgets = self.read_task_metadata()
         task_stop = read_task_stop(self.session_directory)
         has_task_report = self.task_report_path.is_file()
-        knowledge_entries = tuple(self.knowledge_base.list_session(KNOWLEDGE_KIND))
-        meta_knowledge_entries = tuple(self.knowledge_base.list_session(META_KNOWLEDGE_KIND))
+        self.knowledge_base.builtin_roots = discover_persisted_session_knowledge_roots(
+            self.session_directory
+        )
+        knowledge_entries = tuple(self.knowledge_base.list_all(KNOWLEDGE_KIND))
+        meta_knowledge_entries = tuple(self.knowledge_base.list_all(META_KNOWLEDGE_KIND))
         shared_entries = tuple(self.shared_docs.list_entries())
         team_snapshot = self.read_team_snapshot(report_paths, raw_ckpt=raw_ckpt)
 

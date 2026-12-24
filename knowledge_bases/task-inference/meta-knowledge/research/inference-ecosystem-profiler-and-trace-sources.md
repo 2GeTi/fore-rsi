@@ -44,7 +44,7 @@ Always check commit hashes, GPU architecture targets (`SM80` vs `SM90` vs `SM100
 
 ## Boundaries and Exceptions
 
-When running inside a task with a pinned local engine checkout or offline cluster network, inspect the already-installed package versions (`pip list`, `git rev-parse HEAD`) and built-in `task/inference/knowledge_base/knowledge/` index first before fetching external repositories. Never upgrade global shared environment packages in place during an experiment if doing so mutates baseline `#0` reproducibility; test candidate library builds inside isolated worktrees or `PYTHONPATH` overlays.
+When running inside a task with a pinned local engine checkout or offline cluster network, inspect the already-installed package versions (`pip list`, `git rev-parse HEAD`) and the snapshotted `task-inference` knowledge index (`knowledge/index.md`) first before fetching external repositories. Never upgrade global shared environment packages in place during an experiment if doing so mutates baseline `#0` reproducibility; test candidate library builds inside isolated worktrees or `PYTHONPATH` overlays.
 
 ## Examples and References
 

@@ -71,6 +71,7 @@ def build_member_state_entry(
     effort: str | None = None,
     specialty: str | None = None,
     skills: Sequence[str] = (),
+    knowledge_bases: Sequence[str] = (),
     active_subagents: int = 0,
     max_subagents: int = AgentConfig.DEFAULT_MAX_SUBAGENTS,
     native_session_id: str | None = None,
@@ -86,6 +87,7 @@ def build_member_state_entry(
         specialty.strip() if isinstance(specialty, str) and specialty.strip() else None
     )
     clean_skills = list(dict.fromkeys(str(s).strip() for s in skills if str(s).strip()))
+    clean_kbs = list(dict.fromkeys(str(kb).strip() for kb in knowledge_bases if str(kb).strip()))
     return {
         "workgroup": workgroup,
         "agent": agent_name,
@@ -102,6 +104,7 @@ def build_member_state_entry(
         "effort": effort,
         "specialty": clean_specialty,
         "skills": clean_skills,
+        "knowledge_bases": clean_kbs,
         "active_subagents": 0 if paused_all else active_subagents,
         "max_subagents": max_subagents,
         "native_session_id": native_session_id,
@@ -151,6 +154,7 @@ def build_live_member_state_entry(
         effort=effort,
         specialty=agent.specialty or None,
         skills=[s.slug for s in agent.mounted_skills()],
+        knowledge_bases=[kb.slug for kb in agent.mounted_knowledge_bases()],
         active_subagents=agent.active_subagent_count(),
         max_subagents=agent.effective_max_subagents(),
         native_session_id=runtime.native_session_id(),
@@ -287,6 +291,28 @@ def build_saved_member_state_entry(
             for skill in workflow.session_skills
             if not requested or skill.slug in requested or skill.name in requested
         ]
+    mounts_kbs = (
+        role_cls.mounts_session_knowledge_bases
+        if role_cls is not None
+        else (role_name != "Checker")
+    )
+    saved_kbs: list[str] = []
+    if mounts_kbs and workflow.session_knowledge_bases:
+        requested_kbs = (
+            set(role_cfg.knowledge_bases)
+            if (role_cfg is not None and role_cfg.knowledge_bases)
+            else set()
+        )
+        requested_kbs_lower = {item.lower() for item in requested_kbs}
+        saved_kbs = [
+            kb.slug
+            for kb in workflow.session_knowledge_bases
+            if not requested_kbs
+            or kb.slug in requested_kbs
+            or kb.name in requested_kbs
+            or kb.slug.lower() in requested_kbs_lower
+            or kb.name.lower() in requested_kbs_lower
+        ]
     transcript_files = list_saved_member_transcript_files(
         workflow.session_directory, workgroup, agent_name
     )
@@ -308,6 +334,7 @@ def build_saved_member_state_entry(
         effort=effort_val,
         specialty=generic_role_cfg.specialty if generic_role_cfg is not None else None,
         skills=saved_skills,
+        knowledge_bases=saved_kbs,
         max_subagents=max_subagents,
         transcript_path=str(transcript_files[-1]) if transcript_files else None,
         paused_all=paused_all,
@@ -680,6 +707,10 @@ def _project_team_member_listing(
     mounted_skills = (
         [str(s) for s in raw_skills if str(s).strip()] if isinstance(raw_skills, list) else []
     )
+    raw_kbs = entry.get("knowledge_bases")
+    mounted_kbs = (
+        [str(kb) for kb in raw_kbs if str(kb).strip()] if isinstance(raw_kbs, list) else []
+    )
     projected: dict[str, object] = {
         "member": f"{wg_val}/{ag_val}",
         "workgroup": wg_val,
@@ -689,6 +720,7 @@ def _project_team_member_listing(
         "model": entry.get("model"),
         "specialty": entry.get("specialty"),
         "skills": mounted_skills,
+        "knowledge_bases": mounted_kbs,
         "state": state_val,
         "active_step": entry.get("step"),
         "active_node_ids": active_nodes,

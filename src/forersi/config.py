@@ -51,6 +51,7 @@ class AgentConfig:
     auto_compact_tokens: int = AUTO_COMPACT_TOKENS
     specialty: str = ""
     skills: tuple[str, ...] = ()
+    knowledge_bases: tuple[str, ...] = ()
 
 
 @dataclass
@@ -91,6 +92,11 @@ class WorkflowConfig:
     skills: Annotated[
         tuple[str, ...],
         arg(name="skill", prefix_name=False, help_behavior_hint=""),
+    ] = ()
+    # Optional read-only knowledge base package name(s), category folder(s), or directory path(s) snapshotted into the session.
+    knowledge_bases: Annotated[
+        tuple[str, ...],
+        arg(name="knowledge-base", prefix_name=False, help_behavior_hint=""),
     ] = ()
     # Agent CLI backend: pi, codex, claude, or agy.
     harness: Annotated[str | None, arg(prefix_name=False, help_behavior_hint="(default: pi)")] = (
@@ -140,6 +146,18 @@ class WorkflowConfig:
                 if cleaned and cleaned not in normalized_skills:
                     normalized_skills.append(cleaned)
         self.skills = tuple(normalized_skills)
+        normalized_kbs: list[str] = []
+        for entry in self.knowledge_bases:
+            parts = (
+                (entry,)
+                if "," not in entry or Path(entry).expanduser().exists()
+                else entry.split(",")
+            )
+            for part in parts:
+                cleaned = part.strip()
+                if cleaned and cleaned not in normalized_kbs:
+                    normalized_kbs.append(cleaned)
+        self.knowledge_bases = tuple(normalized_kbs)
 
     @property
     def harness_or_default(self) -> str:

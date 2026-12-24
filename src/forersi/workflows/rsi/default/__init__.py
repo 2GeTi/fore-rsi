@@ -6,14 +6,14 @@
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from forersi.workflow_runtimes.knowledge_base import KNOWLEDGE_BASE_DIR_NAME
+from forersi.workflow_runtimes.knowledge_bases import resolve_builtin_knowledge_base_dir
 
 if TYPE_CHECKING:
     from .workflow import RsiDefaultWorkflow
 
 PACKAGE_DIR = Path(__file__).resolve().parent
 PROMPTS_DIR = (PACKAGE_DIR / "prompts").resolve()
-KNOWLEDGE_BASE_DIR = (PACKAGE_DIR / KNOWLEDGE_BASE_DIR_NAME).resolve()
+KNOWLEDGE_BASE_DIR = resolve_builtin_knowledge_base_dir("rsi-default")
 
 __all__ = [
     "KNOWLEDGE_BASE_DIR",

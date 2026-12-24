@@ -47,6 +47,7 @@ class TaskInferenceWorkflow(TaskDefaultWorkflow):
     workflow_name = "task-inference"
     skills: ClassVar[tuple[str | Path, ...]] = ("inference",)
     prompts_dirs: ClassVar[tuple[Path, ...]] = (PROMPTS_DIR, DEFAULT_PROMPTS_DIR)
+    knowledge_bases: ClassVar[tuple[str | Path, ...]] = ("task-inference", "task-default")
     knowledge_base_dirs: ClassVar[tuple[Path, ...]] = (
         KNOWLEDGE_BASE_DIR,
         DEFAULT_KNOWLEDGE_BASE_DIR,
@@ -59,8 +60,16 @@ class TaskInferenceWorkflow(TaskDefaultWorkflow):
 
     def extra_prompt_context(self) -> dict[str, object]:
         """Expose session `target_profile.md` and persistent inference compiler cache paths."""
+        snap_inf = next(
+            (
+                kb.directory
+                for kb in self.session_knowledge_bases
+                if kb.slug == "task-inference" or kb.name == "task-inference"
+            ),
+            KNOWLEDGE_BASE_DIR.resolve(),
+        )
         return {
             **super().extra_prompt_context(),
             "inference_cache_dir": self.inference_cache_directory,
-            "inference_kb_dir": KNOWLEDGE_BASE_DIR.resolve(),
+            "inference_kb_dir": snap_inf,
         }

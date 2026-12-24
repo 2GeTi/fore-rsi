@@ -220,6 +220,9 @@ class KernelTaskWorkflow(TaskDefaultWorkflow):
         PACKAGE_DIR / "prompts",
         *TaskDefaultWorkflow.prompts_dirs,
     )
+    knowledge_bases: ClassVar[tuple[str | Path, ...]] = (
+        *TaskDefaultWorkflow.knowledge_bases,
+    )
     knowledge_base_dirs: ClassVar[tuple[Path, ...]] = (
         PACKAGE_DIR / "knowledge_base",
         *TaskDefaultWorkflow.knowledge_base_dirs,
@@ -244,7 +247,7 @@ class KernelTaskWorkflow(TaskDefaultWorkflow):
 
 放在 `PACKAGE_DIR / "prompts"` 下的模板可以通过 `{% extends "task-default/explorer/exploration.j2" %}` 按需覆盖指定模板块。内置现场简报会在首屏对比前沿 `mature` 节点相对 `#0` 的累计净增删行数、最大修改模块体量变化以及各活跃槽位的实时增删行数与未跟踪文件数，支持等价减法梳理分支（`adopted_conditions=[]`）抑制多代膨胀。每个探索节点还会记录方法家族、外部一手引用，以及通过 `reusable_contributions` 留下的可复用资产（无论节点最终晋升或退役，也无需局限于专门的基础设施节点，涵盖 C/CUDA/Rust 重写、不同数学或算法写法、解耦模块、数据管线与诊断脚本路径），并在 `explorations/frontier_brief.md` 的全量历史中直接展示。基类的四个阶段提交钩子默认已校验父节点锚点、评测资源释放状态、`"valid"` 测量对应的非空 `artifacts/` 目录以及采纳工况的有效测量支撑。在子类中覆盖提交钩子时，先调用 `super()` 再对不合规提交抛出 `WorkflowValidationError`，即可让智能体在同一轮内修正重试；未捕获的运行期异常（包括 `json.JSONDecodeError` 等意外 `ValueError` 解析报错）则会在 1 ms 内把在线热切换的工作流回滚到上一版已验证快照。
 
-如果某个 `BaseWorkflow` 子类需要默认携带可选技能，可在类属性 `skills` 中声明技能短名或相对目录，也可在单次运行时通过 `--skill` 传入。ForeRSI 按显式路径、项目私有 `local/skills/`、用户配置目录与随包公共 `skills/` 的顺序解析目标，将技能物理快照至 `<session>/runtime/skills/`，并在 `--reference` 接力会话与托管内层会话中自动继承已有快照。编排团队时，Coordinator 可按角色与分组点名分配可发现的技能，把评测、常驻环境复用或热加载以及性能诊断技能挂载给管理评测资源单元的 `Experimenter`，并为专项探索分组挂载对应子集。现场简报首屏会并列展示各角色已挂载技能、`shared/` 下的诊断产物文件以及全场环境热复用与冷重启次数，方便主理人和巡检角色核对产物是否落盘；独立盲审 `Checker` 与 `forersi check` 只读走查始终不挂载任务技能。当进程内挂载巡检或盲审子工作流时，`send_team_message` 原生支持向子工作流成员收发消息，挂载态子工作流也会自动继承父工作流通过 `extra_role_tools` 提供的只读检查工具。
+如果某个 `BaseWorkflow` 子类需要默认携带可选技能或只读知识包，可在类属性 `skills` 与 `knowledge_bases` 中声明短名或相对目录（同时保留 `knowledge_base_dirs` 供包内 `knowledge_base/` 覆盖目录使用），也可在单次运行时通过 `--skill` 与 `--knowledge-base` 传入。ForeRSI 按显式路径、项目私有 `local/skills/` 与 `local/knowledge_bases/`、项目公共目录、用户配置目录及随包内置目录的五级顺序解析目标，将它们物理快照至 `<session>/runtime/skills/` 与 `<session>/runtime/knowledge_bases/`，并在 `--reference` 接力会话（以及托管内层会话的技能和额外非 `rsi-default` 知识包）中自动继承已有快照。编排团队时，Coordinator 可通过 `submit_task` 动态增挂可发现知识包，并按角色与分组点名分配 `skills` 和 `knowledge_bases` 子集，把评测、常驻环境复用或热加载以及性能诊断技能挂载给管理评测资源单元的 `Experimenter`，同时让专项探索分组只聚焦对应的技能与知识包索引（在 `-2`、`-3` 席位轮换时自动继承）。现场简报首屏会并列展示各角色已挂载的技能与知识包、`shared/` 下的诊断产物文件以及全场环境热复用与冷重启次数，方便主理人和巡检角色核对产物是否落盘；独立盲审 `Checker` 与 `forersi check` 只读走查始终不挂载任务技能与可选知识包。当进程内挂载巡检或盲审子工作流时，`send_team_message` 原生支持向子工作流成员收发消息，挂载态子工作流也会自动继承父工作流通过 `extra_role_tools` 提供的只读检查工具。
 
 如果任务需要在盲审通过之后再更新全局最佳产物，可以在 `<session>/shared/on_mature_promoted.py` 放置发布脚本，或在 `TaskDefaultWorkflow` 子类中覆盖 `async def on_mature_promoted(self, item: ExplorationItem) -> Path | None`。节点通过 `Checker` 盲审并在 `lineage.sqlite3` 中提交为 `mature` 后，默认实现会以会话目录为工作目录执行 `python <session>/shared/on_mature_promoted.py --session-dir <session_dir> --exploration-id <id> --workspace <workspace>`（同时传入环境变量 `FRSI_SESSION_DIR`、`FRSI_EXPLORATION_ID`、`FRSI_WORKSPACE` 与 `FRSI_ADOPTED_CONDITIONS`），并将标准输出与错误写入 `<session>/runtime/hooks/on_mature_promoted-<id>.log`。常规中途晋级会在后台串行执行该脚本，不阻塞 `Explorer` 槽位继续探索；带 `finish` 结项的最终晋级则会在会话写入结束状态前同步等待脚本跑完。当探索池中已经存在采纳了评测工况的 `mature` 领跑节点时，仅作为基础铺垫晋级的纯垫脚石节点（`adopted_conditions=[]`）会跳过该全局交付导出，避免覆盖当前最高分领跑者的交付产物；无标量工况的开放任务则每次晋级都会照常触发。脚本返回非零退出码时不会回滚 `mature` 状态，而是记录日志并通知 `Watchdog` 与 `Experimenter`。更多可覆盖方法可直接查看 `src/forersi/workflows/task/default/workflow.py` 中的 `TaskDefaultWorkflow` 类定义。
 

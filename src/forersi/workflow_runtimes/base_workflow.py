@@ -44,6 +44,17 @@ from forersi.utils.paths import (
 )
 from forersi.workflow_runtimes.activity_log import ActivityRecord, append_activity_record
 from forersi.workflow_runtimes.base_agent import AgentState
+from forersi.workflow_runtimes.knowledge_bases import (
+    ResolvedKnowledgeBase,
+    SnapshottedKnowledgeBase,
+    discover_available_knowledge_bases,
+    is_knowledge_tree_leaf_dir,
+    load_snapshotted_session_knowledge_bases,
+    resolve_builtin_knowledge_base_dir,
+    resolve_knowledge_base_specs,
+    session_knowledge_bases_root,
+    snapshot_session_knowledge_bases,
+)
 from forersi.workflow_runtimes.member_state_snapshot import (
     list_workflow_team_members,
     publish_workflow_agent_states,
@@ -226,6 +237,7 @@ class BaseWorkflow(ABC):
     watchdog_preemptable_role_names: ClassVar[frozenset[str]] = frozenset()
     workflow_package_dir: ClassVar[Path | None] = None
     prompts_dirs: ClassVar[tuple[Path, ...]] = ()
+    knowledge_bases: ClassVar[tuple[str | Path, ...]] = ()
     knowledge_base_dirs: ClassVar[tuple[Path, ...]] = ()
     skills: ClassVar[tuple[str | Path, ...]] = ()
     # Opening a saved session runs `run_workflow` in standby only when the workflow keeps its
@@ -255,6 +267,15 @@ class BaseWorkflow(ABC):
         self.workflow_runtime_directory = (
             self.runtime_directory / WorkflowConfig.WORKFLOW_RUNTIME_DIR_NAME
         )
+        saved_record = read_session_workflow_record(self.session_directory)
+        raw_saved_wd = saved_record.get("working_directory") if saved_record is not None else None
+        self.working_directory: Path = (
+            Path(raw_saved_wd).expanduser().resolve()
+            if isinstance(raw_saved_wd, str)
+            and raw_saved_wd.strip()
+            and Path(raw_saved_wd).expanduser().is_dir()
+            else Path.cwd().resolve()
+        )
         (
             self.session_uuid,
             self.agent_working_directory,
@@ -262,8 +283,8 @@ class BaseWorkflow(ABC):
         ) = resolve_session_agent_working_directory(
             self.session_directory,
             binds_launch_repository_cwd=self.binds_launch_repository_cwd,
-            launch_working_directory=Path.cwd().resolve(),
-            record=read_session_workflow_record(self.session_directory),
+            launch_working_directory=self.working_directory,
+            record=saved_record,
         )
         self.cache_directory = (
             cache_directory.resolve()
@@ -276,6 +297,12 @@ class BaseWorkflow(ABC):
         self.reference_sessions: tuple[ReferenceSession, ...] = ()
         self.session_skills_root: Path = session_skills_root(self.session_directory)
         self.session_skills: tuple[SnapshottedSkill, ...] = ()
+        self.session_knowledge_bases_root: Path = session_knowledge_bases_root(
+            self.session_directory
+        )
+        self.session_knowledge_bases: tuple[SnapshottedKnowledgeBase, ...] = ()
+        self.custom_knowledge_base_dirs: tuple[Path, ...] = ()
+        self._unsnapshotted_custom_kb_dirs: tuple[Path, ...] = ()
         from forersi.agent_runtimes.tool_mcp import ToolMcpHost
         from forersi.workflow_runtimes.agent_scheduler import AgentScheduler
         from forersi.workflow_runtimes.workgroup import Workgroups
@@ -289,6 +316,7 @@ class BaseWorkflow(ABC):
             default_elastic_slots=config.elastic_slots,
         )
         self._initialize_session_skills()
+        self._initialize_session_knowledge_bases()
         self.workgroups: Workgroups = Workgroups(self)
         self.terminal_session_name: str = self.session_directory.name
         self.subworkflow_pane_prefix: str | None = None
@@ -395,12 +423,142 @@ class BaseWorkflow(ABC):
             *(skill.name.lower() for skill in self.session_skills),
             *(str(Path(skill.source_directory).resolve()) for skill in self.session_skills),
         }
-        search_wd = self.context_scope_root or Path.cwd().resolve()
-        discovered = discover_available_skills(search_wd)
+        discovered = discover_available_skills(self.working_directory)
         return tuple(
             item
             for item in discovered
             if item.slug.lower() not in mounted_keys
+            and item.name.lower() not in mounted_keys
+            and str(item.source_directory.resolve()) not in mounted_keys
+        )
+
+    def _initialize_session_knowledge_bases(self) -> None:
+        """Resolve `cls.knowledge_bases`, custom `cls.knowledge_base_dirs`, and `config.knowledge_bases` into `<session>/runtime/knowledge_bases/`."""
+        has_existing = self.session_knowledge_bases_root.is_dir() and any(
+            self.session_knowledge_bases_root.iterdir()
+        )
+        declared_specs_resolved: list[ResolvedKnowledgeBase] = []
+        if self.knowledge_bases:
+            declared_specs_resolved.extend(
+                resolve_knowledge_base_specs(
+                    self.knowledge_bases,
+                    working_directory=self._workflow_skill_base_dir(),
+                )
+            )
+        default_builtin_dirs = {
+            resolve_builtin_knowledge_base_dir(item.name).resolve()
+            for item in declared_specs_resolved
+        } | {item.source_directory.resolve() for item in declared_specs_resolved}
+
+        custom_dirs: list[Path] = []
+        custom_resolved: list[ResolvedKnowledgeBase] = []
+        unsnapshotted_custom: list[Path] = []
+        for raw_dir in self.knowledge_base_dirs:
+            resolved_dir = Path(raw_dir).expanduser().resolve()
+            if resolved_dir in default_builtin_dirs or resolved_dir in custom_dirs:
+                continue
+            custom_dirs.append(resolved_dir)
+            if is_knowledge_tree_leaf_dir(resolved_dir):
+                try:
+                    custom_resolved.extend(
+                        resolve_knowledge_base_specs(
+                            (resolved_dir,),
+                            working_directory=self._workflow_skill_base_dir(),
+                        )
+                    )
+                except ValueError:
+                    unsnapshotted_custom.append(resolved_dir)
+            elif resolved_dir.is_dir():
+                unsnapshotted_custom.append(resolved_dir)
+        self.custom_knowledge_base_dirs = tuple(custom_dirs)
+        self._unsnapshotted_custom_kb_dirs = tuple(unsnapshotted_custom)
+
+        cli_resolved: list[ResolvedKnowledgeBase] = []
+        if self.config.knowledge_bases:
+            cli_resolved.extend(
+                resolve_knowledge_base_specs(
+                    self.config.knowledge_bases,
+                    working_directory=Path.cwd().resolve(),
+                )
+            )
+
+        resolved_list = [*custom_resolved, *declared_specs_resolved, *cli_resolved]
+        if resolved_list:
+            self.session_knowledge_bases = snapshot_session_knowledge_bases(
+                self.session_directory,
+                resolved_list,
+                additive=has_existing,
+            )
+        elif has_existing:
+            self.session_knowledge_bases = load_snapshotted_session_knowledge_bases(
+                self.session_directory
+            )
+        else:
+            self.session_knowledge_bases = ()
+        self._sync_scheduler_available_knowledge_bases()
+
+    def effective_knowledge_base_roots(self) -> tuple[Path, ...]:
+        """Return ordered read-only `KnowledgeBase.builtin_roots` backed by session snapshots and custom overlays."""
+        return tuple(
+            dict.fromkeys(
+                (
+                    *(kb.directory for kb in self.session_knowledge_bases),
+                    *self._unsnapshotted_custom_kb_dirs,
+                )
+            )
+        )
+
+    def refresh_session_knowledge_bases(
+        self,
+        extra_specs: Sequence[str | Path] = (),
+        *,
+        working_directory: Path | None = None,
+    ) -> tuple[SnapshottedKnowledgeBase, ...]:
+        """Additively snapshot `extra_specs` into `<session>/runtime/knowledge_bases/` and refresh live views."""
+        if extra_specs:
+            resolved_extra = resolve_knowledge_base_specs(
+                extra_specs,
+                working_directory=working_directory or self._workflow_skill_base_dir(),
+            )
+            self.session_knowledge_bases = snapshot_session_knowledge_bases(
+                self.session_directory,
+                resolved_extra,
+                additive=True,
+            )
+            self._sync_scheduler_available_knowledge_bases()
+            self.on_session_knowledge_bases_refreshed()
+        return self.session_knowledge_bases
+
+    def on_session_knowledge_bases_refreshed(self) -> None:
+        """Optional hook invoked after `refresh_session_knowledge_bases` updates session snapshots."""
+
+    def _sync_scheduler_available_knowledge_bases(self) -> None:
+        """Publish active session knowledge package slugs and names to `self.agent_scheduler`."""
+        self.agent_scheduler.available_session_knowledge_base_names = frozenset(
+            {
+                *(kb.slug for kb in self.session_knowledge_bases),
+                *(kb.name for kb in self.session_knowledge_bases),
+            }
+        )
+
+    def discoverable_optional_knowledge_bases(self) -> tuple[ResolvedKnowledgeBase, ...]:
+        """Return valid optional knowledge packages in `local/knowledge_bases/` and `knowledge_bases/` not yet snapshotted onto this session."""
+        mounted_keys = {
+            *(kb.slug.lower() for kb in self.session_knowledge_bases),
+            *(kb.name.lower() for kb in self.session_knowledge_bases),
+            *(
+                str(Path(kb.source_directory).resolve())
+                for kb in self.session_knowledge_bases
+                if kb.source_directory
+            ),
+        }
+        layer_dedicated_builtins = frozenset({"rsi-default", "forersi-maintain"})
+        discovered = discover_available_knowledge_bases(working_directory=self.working_directory)
+        return tuple(
+            item
+            for item in discovered
+            if not (item.origin == "builtin" and item.slug.lower() in layer_dedicated_builtins)
+            and item.slug.lower() not in mounted_keys
             and item.name.lower() not in mounted_keys
             and str(item.source_directory.resolve()) not in mounted_keys
         )
@@ -531,7 +689,7 @@ class BaseWorkflow(ABC):
         )
 
     def bind_reference_sessions(self, reference_sessions: Sequence[ReferenceSession]) -> None:
-        """Bind read-only prior sessions supplied via `--reference` and inherit their snapshotted skills."""
+        """Bind read-only prior sessions supplied via `--reference` and inherit their snapshotted skills and knowledge bases."""
         self.reference_sessions = tuple(reference_sessions)
         existing_keys = {
             *(skill.slug.lower() for skill in self.session_skills),
@@ -551,6 +709,46 @@ class BaseWorkflow(ABC):
         if inherited_dirs:
             with suppress(OSError, ValueError):
                 self.refresh_session_skills(inherited_dirs)
+
+        existing_kb_keys = {
+            *(kb.slug.lower() for kb in self.session_knowledge_bases),
+            *(kb.name.lower() for kb in self.session_knowledge_bases),
+            *(
+                str(Path(kb.source_directory).resolve())
+                for kb in self.session_knowledge_bases
+                if kb.source_directory
+            ),
+        }
+        inherited_kbs: list[ResolvedKnowledgeBase] = []
+        for ref in self.reference_sessions:
+            for snap_kb in load_snapshotted_session_knowledge_bases(ref.directory):
+                if (
+                    is_knowledge_tree_leaf_dir(snap_kb.directory)
+                    and snap_kb.slug.lower() not in existing_kb_keys
+                    and snap_kb.name.lower() not in existing_kb_keys
+                ):
+                    existing_kb_keys.add(snap_kb.slug.lower())
+                    existing_kb_keys.add(snap_kb.name.lower())
+                    inherited_kbs.append(
+                        ResolvedKnowledgeBase(
+                            slug=snap_kb.slug,
+                            name=snap_kb.name,
+                            description=snap_kb.description,
+                            domain_count=snap_kb.domain_count,
+                            meta_count=snap_kb.meta_count,
+                            source_directory=snap_kb.directory,
+                            origin=snap_kb.origin,
+                        )
+                    )
+        if inherited_kbs:
+            with suppress(OSError, ValueError):
+                self.session_knowledge_bases = snapshot_session_knowledge_bases(
+                    self.session_directory,
+                    inherited_kbs,
+                    additive=True,
+                )
+                self._sync_scheduler_available_knowledge_bases()
+                self.on_session_knowledge_bases_refreshed()
 
     def has_progress_charts(self) -> bool:
         """Return whether this workflow produces or proxies numeric benchmark progress charts."""
@@ -736,6 +934,7 @@ class BaseWorkflow(ABC):
                 auto_compact_tokens=saved_team.effective_auto_compact_tokens,
                 specialty=chosen.specialty,
                 skills=chosen.skills,
+                knowledge_bases=chosen.knowledge_bases,
             )
         return configs
 
@@ -746,7 +945,7 @@ class BaseWorkflow(ABC):
         *,
         preferred_harness: str | None = None,
     ) -> AgentConfig | None:
-        """Resolve slice-accurate `AgentConfig` (with atomic `(harness, model, effort)`) for a saved member."""
+        """Resolve slice-accurate `AgentConfig` (with atomic `(harness, model, effort)`, `specialty`, `skills`, and `knowledge_bases`) for a saved member."""
         task_store = getattr(self, "task", None)
         existing_revision = (
             getattr(task_store, "current_task", None) if task_store is not None else None
@@ -835,6 +1034,7 @@ class BaseWorkflow(ABC):
             auto_compact_tokens=saved_team.effective_auto_compact_tokens,
             specialty=chosen.specialty,
             skills=chosen.skills,
+            knowledge_bases=chosen.knowledge_bases,
         )
 
     async def should_exit_unattached_standby(self, *, is_active: bool) -> bool:
@@ -955,7 +1155,10 @@ class BaseWorkflow(ABC):
             ACTIVE_EXPLORATION_STATUSES,
             ExplorationPool,
         )
-        from forersi.workflow_runtimes.knowledge_base import KnowledgeBase
+        from forersi.workflow_runtimes.knowledge_base import (
+            KnowledgeBase,
+            discover_persisted_session_knowledge_roots,
+        )
         from forersi.workflow_runtimes.task import Task
         from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
         from forersi.workflow_runtimes.workspace_reclamation import (
@@ -1001,7 +1204,8 @@ class BaseWorkflow(ABC):
                     record["state"] = WorkflowState.STOPPED.value
                     record["stop_reason"] = stop.reason
                     write_private_text(record_path, json.dumps(record, indent=2) + "\n")
-            builtin_roots = tuple(getattr(cls, "knowledge_base_dirs", ()))
+            persisted_roots = discover_persisted_session_knowledge_roots(session_directory)
+            builtin_roots = persisted_roots or tuple(getattr(cls, "knowledge_base_dirs", ()))
             assert task.current_task is not None
             cls.render_session_report(
                 pool,

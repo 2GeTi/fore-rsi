@@ -53,6 +53,7 @@ if TYPE_CHECKING:
 __all__ = [
     "AgentAllocation",
     "AgentScheduler",
+    "AllocationProfileTuple",
     "ModelSettings",
     "Quota",
     "Slot",
@@ -63,6 +64,9 @@ __all__ = [
 type Quota = int | Literal["unlimited"]
 type ModelSettings = tuple[CanonicalHarness, str | None, ReasoningEffort | None]
 type Slot = tuple[type[BaseAgent], ModelSettings]
+type AllocationProfileTuple = (
+    tuple[str, tuple[str, ...]] | tuple[str, tuple[str, ...], tuple[str, ...]]
+)
 
 
 class AgentAllocation(BaseModel):
@@ -113,15 +117,24 @@ class AgentAllocation(BaseModel):
             "of this allocation; leave empty to mount all session skills."
         ),
     )
+    knowledge_bases: tuple[str, ...] = Field(
+        default=(),
+        description=(
+            "Optional subset of session or discoverable knowledge-base package slugs or names "
+            "mounted specifically onto members of this allocation (alongside the shared writable "
+            "`<session>/knowledge_base/`); leave empty to mount all session knowledge bases."
+        ),
+    )
 
 
 @dataclass(frozen=True, slots=True)
 class RoleAllocationProfile:
-    """Per-allocation `(quota, specialty, skills)` shard metadata within a `(role, settings)` slot."""
+    """Per-allocation `(quota, specialty, skills, knowledge_bases)` shard metadata within a `(role, settings)` slot."""
 
     quota: Quota
     specialty: str = ""
     skills: tuple[str, ...] = ()
+    knowledge_bases: tuple[str, ...] = ()
 
 
 @dataclass(eq=False)
@@ -181,6 +194,7 @@ class AgentScheduler:
         self.allocation_profiles: dict[Slot, tuple[RoleAllocationProfile, ...]] = {}
         self._declared_allocation_profiles: dict[Slot, tuple[RoleAllocationProfile, ...]] = {}
         self.available_session_skill_names: frozenset[str] = frozenset()
+        self.available_session_knowledge_base_names: frozenset[str] = frozenset()
         self.default_elastic_slots: bool = default_elastic_slots
         self.team_elastic_slots: bool | None = None
         self.role_elastic_slots: dict[type[BaseAgent], bool] = {}
@@ -214,7 +228,7 @@ class AgentScheduler:
         initial_state: AgentState | None = None,
         saved_agent_name: str | None = None,
         preferred_settings: ModelSettings | None = None,
-        preferred_profile: tuple[str, tuple[str, ...]] | None = None,
+        preferred_profile: AllocationProfileTuple | None = None,
         preferred_exclude_family: str | None = None,
         required_family: str | None = None,
         allow_over_quota: bool = False,
@@ -391,10 +405,12 @@ class AgentScheduler:
                     slot_max_subagents = agent_config.max_subagents
                 else:
                     slot_max_subagents = AgentConfig.DEFAULT_MAX_SUBAGENTS
-                chosen_specialty, chosen_skills = self._select_allocation_profile(
-                    slot_key,
-                    agent_config=agent_config,
-                    preferred_profile=preferred_profile,
+                chosen_specialty, chosen_skills, chosen_knowledge_bases = (
+                    self._select_allocation_profile(
+                        slot_key,
+                        agent_config=agent_config,
+                        preferred_profile=preferred_profile,
+                    )
                 )
                 config = replace(
                     agent_config or workflow.default_agent_config,
@@ -405,6 +421,7 @@ class AgentScheduler:
                     auto_compact_tokens=self.auto_compact_tokens,
                     specialty=chosen_specialty,
                     skills=chosen_skills,
+                    knowledge_bases=chosen_knowledge_bases,
                 )
                 role_prefix = agent_class.role_name.lower()
                 role_saved = workgroup.saved_agent_names.get(agent_class.role_name)
@@ -653,6 +670,33 @@ class AgentScheduler:
                             f"Unknown skill(s) {unknown_skills} in role {name!r} allocation; "
                             f"available session skills: {sorted(self.available_session_skill_names)}."
                         )
+                clean_kbs = tuple(
+                    dict.fromkeys(
+                        kb.strip() for kb in allocation.knowledge_bases if kb and kb.strip()
+                    )
+                )
+                if clean_kbs:
+                    available_kbs_lower = {
+                        item.lower() for item in self.available_session_knowledge_base_names
+                    }
+                    if not available_kbs_lower:
+                        raise ValueError(
+                            f"Role {name!r} allocation requested knowledge_bases {list(clean_kbs)}, "
+                            "but no session knowledge bases are mounted (pass --knowledge-base, "
+                            "extra_knowledge_bases, or leave knowledge_bases empty)."
+                        )
+                    unknown_kbs = [
+                        kb
+                        for kb in clean_kbs
+                        if kb not in self.available_session_knowledge_base_names
+                        and kb.lower() not in available_kbs_lower
+                    ]
+                    if unknown_kbs:
+                        raise ValueError(
+                            f"Unknown knowledge_base(s) {unknown_kbs} in role {name!r} allocation; "
+                            "available session knowledge bases: "
+                            f"{sorted(self.available_session_knowledge_base_names)}."
+                        )
                 if allocation.elastic_slots is not None:
                     saw_explicit_elastic = True
                     alloc_elastic = bool(allocation.elastic_slots)
@@ -688,6 +732,7 @@ class AgentScheduler:
                             quota=allocation.quota,
                             specialty=allocation.specialty.strip(),
                             skills=clean_skills,
+                            knowledge_bases=clean_kbs,
                         )
                     )
                 if allocation.max_subagents is not None:
@@ -768,7 +813,10 @@ class AgentScheduler:
             self.subagent_limits = dict(updated_subagents)
             self.allocation_profiles = dict(normalized_profiles)
             self.transfer_depleted_role_quotas()
-            for member, slot in (*tuple(self.active_agents.items()), *tuple(self.dormant_agents.items())):
+            for member, slot in (
+                *tuple(self.active_agents.items()),
+                *tuple(self.dormant_agents.items()),
+            ):
                 if slot[0] not in self.entry_roles or slot[0].role_name in role_allocations:
                     cfg = member.agent_runtime.agent_config
                     new_cap = self.subagent_limits.get(slot, AgentConfig.DEFAULT_MAX_SUBAGENTS)
@@ -1046,24 +1094,36 @@ class AgentScheduler:
         slot_key: Slot,
         *,
         agent_config: AgentConfig | None,
-        preferred_profile: tuple[str, tuple[str, ...]] | None = None,
-    ) -> tuple[str, tuple[str, ...]]:
-        """Choose `(specialty, skills)` for the next member launched on `slot_key`."""
-        if agent_config is not None and (agent_config.specialty or agent_config.skills):
-            return agent_config.specialty.strip(), agent_config.skills
+        preferred_profile: AllocationProfileTuple | None = None,
+    ) -> tuple[str, tuple[str, ...], tuple[str, ...]]:
+        """Choose `(specialty, skills, knowledge_bases)` for the next member launched on `slot_key`."""
+        if agent_config is not None and (
+            agent_config.specialty or agent_config.skills or agent_config.knowledge_bases
+        ):
+            return (
+                agent_config.specialty.strip(),
+                agent_config.skills,
+                agent_config.knowledge_bases,
+            )
         profiles = self.allocation_profiles.get(slot_key, ())
         if not profiles:
-            return "", ()
-        active_counts: Counter[tuple[str, tuple[str, ...]]] = Counter()
+            return "", (), ()
+        active_counts: Counter[tuple[str, tuple[str, ...], tuple[str, ...]]] = Counter()
         for member, occupied_slot in tuple(self.active_agents.items()):
             if occupied_slot == slot_key:
-                active_counts[member.specialty, member.agent_runtime.agent_config.skills] += 1
+                cfg = member.agent_runtime.agent_config
+                active_counts[member.specialty, cfg.skills, cfg.knowledge_bases] += 1
         if preferred_profile is not None:
-            pref_sig = (preferred_profile[0].strip(), tuple(preferred_profile[1]))
+            pref_kbs = tuple(preferred_profile[2]) if len(preferred_profile) >= 3 else ()
+            pref_sig = (
+                preferred_profile[0].strip(),
+                tuple(preferred_profile[1]),
+                pref_kbs,
+            )
             total_for_pref: Quota = 0
             saw_pref = False
             for profile in profiles:
-                if (profile.specialty, profile.skills) == pref_sig:
+                if (profile.specialty, profile.skills, profile.knowledge_bases) == pref_sig:
                     saw_pref = True
                     if profile.quota == "unlimited" or total_for_pref == "unlimited":
                         total_for_pref = "unlimited"
@@ -1076,13 +1136,13 @@ class AgentScheduler:
                 return pref_sig
         remaining = dict(active_counts)
         for profile in profiles:
-            sig = (profile.specialty, profile.skills)
+            sig = (profile.specialty, profile.skills, profile.knowledge_bases)
             used = remaining.get(sig, 0)
             if profile.quota == "unlimited" or used < profile.quota:
-                return profile.specialty, profile.skills
+                return profile.specialty, profile.skills, profile.knowledge_bases
             remaining[sig] = used - profile.quota
         fallback = profiles[-1]
-        return fallback.specialty, fallback.skills
+        return fallback.specialty, fallback.skills, fallback.knowledge_bases
 
     async def report_harness_exhausted(self, harness_name: str, reason: str) -> bool:
         """Mark all slots on `harness_name` budget-depleted and fail over quotas to healthy harnesses."""

@@ -50,7 +50,7 @@ python3 "$HOT_DIR/sglang_hot_hook.py" rollback --url http://127.0.0.1:30000
 
 Pre-compile custom C++ extensions on CPU (`CUDA_VISIBLE_DEVICES=""`) under a unique module name on `PYTHONPATH` before `apply` so workers load the `.so` in `<0.05 s`.
 
-In multi-node disaggregated serving (`Prefill + Decode`), mount the hot-reload hook (`FORERSI_SGLANG_HOT_HOOK=1` or `ForeRSIHotWorkerExtension`) across every role node (`Prefill` and `Decode` workers alike) at initial server startup and attach an idle auto-exit TTL daemon so idle accelerators release automatically after the campaign ends. Scope per-trial `cleanup_command` scripts strictly to stopping that trial's benchmark client driver and releasing per-trial locks while keeping healthy resident servers warm across `screen` candidates; restart the resident cluster only when an edit requires `cold_restart_required: true` (launch topology or compiled startup bindings), after a device fault, or when running final `"valid"` clean-restart promotion verification.
+In multi-node disaggregated serving (`Prefill + Decode`), mount the hot-reload hook (`FORERSI_SGLANG_HOT_HOOK=1` or `ForeRSIHotWorkerExtension`) across every role node (`Prefill` and `Decode` workers alike) at initial server startup and attach an idle auto-exit TTL daemon so idle accelerators release automatically after the campaign ends. Scope per-trial `cleanup_command` scripts strictly to stopping that trial's benchmark client driver and releasing per-trial locks while keeping healthy resident servers warm across compatible `screen` and `valid` runs; restart the resident cluster (`execution_mode="cold_start"`) only when an edit triggers `cold_restart_required: true` (`state_drift`, multi-swap allocator fragmentation warnings, or changes to launch topology, communicator groups, non-resizable static pools, or FX-inlined subgraphs) or after a sticky device fault.
 
 ## 4. vLLM / vLLM-Ascend workflow and sleep-wake memory yield
 
@@ -65,7 +65,7 @@ python3 "$HOT_DIR/vllm_hot_extension.py" apply --url http://127.0.0.1:8000 \
 python3 "$HOT_DIR/vllm_hot_extension.py" rollback --url http://127.0.0.1:8000
 ```
 
-When all cards on a node are occupied by a resident server and you temporarily need 1 card for an isolated benchmark without killing the server, yield and restore HBM via SGLang `POST /release_memory_occupation` + `POST /resume_memory_occupation` or vLLM `POST /sleep?level=1` + `POST /wake_up` (`2-4 s` round-trip). When extra cards are free, keep weights permanently resident in HBM for maximum parallel velocity. Confirm final promoted `valid` winners on a clean cached server start.
+When all cards on a node are occupied by a resident server and you temporarily need 1 card for an isolated benchmark without killing the server, yield and restore HBM via SGLang `POST /release_memory_occupation` + `POST /resume_memory_occupation` or vLLM `POST /sleep?level=1` + `POST /wake_up` (`2-4 s` round-trip). When extra cards are free, keep weights permanently resident in HBM for maximum parallel velocity, running full-workload `valid` promotions directly via `warm_reuse` (after flushing KV, prefix, and recurrent state on zero-edit `screen` winners) or `hot_reload` whenever launch flags, static buffer topologies, `ProcessStateGuard` (`state_drift == []`, `dead_symbols == []`, non-empty recaptured graphs), and dual-state KL parity checks hold clean.
 
 ## Platform-specific notes
 

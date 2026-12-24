@@ -120,28 +120,44 @@ def local_shared_build_env(project_root: Path) -> dict[str, str]:
     return overrides
 
 
-def collect_packaged_skills_data_files(project_root: Path) -> list[tuple[str, list[str]]]:
-    """Collect relative files under `skills/` grouped by target directory under `share/forersi/skills`."""
-    skills_root = project_root / "skills"
-    if not skills_root.is_dir():
+def collect_packaged_tree_data_files(
+    project_root: Path,
+    source_subdir: str,
+    install_prefix: str,
+) -> list[tuple[str, list[str]]]:
+    """Collect relative files under `source_subdir/` grouped by target directory under `install_prefix`."""
+    tree_root = project_root / source_subdir
+    if not tree_root.is_dir():
         return []
     grouped: dict[str, list[str]] = {}
-    for file_path in sorted(skills_root.rglob("*")):
+    for file_path in sorted(tree_root.rglob("*")):
         if (
             not file_path.is_file()
             or file_path.is_symlink()
             or file_path.name.startswith(".")
             or file_path.name.endswith((".pyc", ".pyo", ".local.md"))
-            or "__pycache__" in file_path.relative_to(skills_root).parts
+            or "__pycache__" in file_path.relative_to(tree_root).parts
         ):
             continue
         rel_file = file_path.relative_to(project_root).as_posix()
-        rel_parent = file_path.parent.relative_to(skills_root).as_posix()
-        install_dir = (
-            "share/forersi/skills" if rel_parent == "." else f"share/forersi/skills/{rel_parent}"
-        )
+        rel_parent = file_path.parent.relative_to(tree_root).as_posix()
+        install_dir = install_prefix if rel_parent == "." else f"{install_prefix}/{rel_parent}"
         grouped.setdefault(install_dir, []).append(rel_file)
     return list(grouped.items())
+
+
+def collect_packaged_skills_data_files(project_root: Path) -> list[tuple[str, list[str]]]:
+    """Collect relative files under `skills/` grouped by target directory under `share/forersi/skills`."""
+    return collect_packaged_tree_data_files(project_root, "skills", "share/forersi/skills")
+
+
+def collect_packaged_knowledge_bases_data_files(project_root: Path) -> list[tuple[str, list[str]]]:
+    """Collect relative files under `knowledge_bases/` grouped under `share/forersi/knowledge_bases`."""
+    return collect_packaged_tree_data_files(
+        project_root,
+        "knowledge_bases",
+        "share/forersi/knowledge_bases",
+    )
 
 
 root = Path(__file__).parent
@@ -187,6 +203,7 @@ setup(
             ],
         ),
         *collect_packaged_skills_data_files(root),
+        *collect_packaged_knowledge_bases_data_files(root),
     ],
     rust_extensions=[
         RustExtension(

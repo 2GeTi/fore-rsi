@@ -74,7 +74,10 @@ from forersi.workflow_runtimes.exploration_pool import (
     EXPLORATIONS_DIR_NAME,
     ExplorationPool,
 )
-from forersi.workflow_runtimes.knowledge_base import KnowledgeBase
+from forersi.workflow_runtimes.knowledge_base import (
+    KnowledgeBase,
+    discover_persisted_session_knowledge_roots,
+)
 from forersi.workflow_runtimes.member_state_snapshot import sync_workflow_sidebar_panes
 from forersi.workflow_runtimes.metric_comparisons import FRONTIER_BRIEF_FILENAME
 from forersi.workflow_runtimes.oversight_spend import (
@@ -132,6 +135,7 @@ SCHEDULING_TASK_FIELDS: dict[str, Any] = {
         "cost_budget": True,
         "harness_budgets": True,
     },
+    "extra_knowledge_bases": True,
 }
 DECISION_LEDGER_FILENAME = "decision_ledger.md"
 OPERATOR_INTENT_STATE_FILENAME = ".operator-intent-revision.json"
@@ -225,7 +229,7 @@ class TaskPoolWorkflow(BaseWorkflow):
         ).resolve()
         self.knowledge_base = KnowledgeBase(
             self.session_directory,
-            builtin_roots=self.knowledge_base_dirs,
+            builtin_roots=(self.effective_knowledge_base_roots() or self.knowledge_base_dirs),
         )
         self.coordinator: Any = None
         self.coordinator_wake_event = asyncio.Event()
@@ -256,6 +260,25 @@ class TaskPoolWorkflow(BaseWorkflow):
         if self.owns_exploration_pool and not self.exploration_pool.read_only:
             self.exploration_pool.on_settled = self.request_workspace_reclamation
         self.knowledge_base.on_update = self.request_report_refresh
+
+    def on_session_knowledge_bases_refreshed(self) -> None:
+        """Refresh `self.knowledge_base.builtin_roots`, `runtime/workflow.json`, and `report.md` after dynamic knowledge-base snapshotting."""
+        if hasattr(self, "knowledge_base"):
+            self.knowledge_base.builtin_roots = (
+                self.effective_knowledge_base_roots() or self.knowledge_base_dirs
+            )
+        record_path = (
+            WorkflowRunner.runtime_directory(self.session_directory)
+            / WorkflowConfig.SESSION_RECORD_NAME
+        )
+        if record_path.is_file():
+            with suppress(OSError, UnicodeError, json.JSONDecodeError):
+                record = json.loads(record_path.read_text(encoding="utf-8"))
+                if isinstance(record, dict):
+                    record["knowledge_bases"] = [kb.slug for kb in self.session_knowledge_bases]
+                    write_private_text(record_path, json.dumps(record, indent=2) + "\n")
+        if hasattr(self, "report_requested"):
+            self.request_report_refresh()
 
     async def start_coordinator_or_standby(
         self,
@@ -572,7 +595,9 @@ class TaskPoolWorkflow(BaseWorkflow):
         if not allocations:
             donor = next((a for group in roles.values() for a in group if a.quota != 0), None)
             roles[role] = [
-                donor.model_copy(update={"quota": quota, "specialty": "", "skills": ()})
+                donor.model_copy(
+                    update={"quota": quota, "specialty": "", "skills": (), "knowledge_bases": ()}
+                )
                 if donor is not None
                 else AgentAllocation(
                     model=self.config.entry_model or "gpt-5.4",
@@ -912,11 +937,21 @@ class TaskPoolWorkflow(BaseWorkflow):
             "session_skills_directory": (
                 (self.session_skills_root / "skills").resolve() if self.session_skills else None
             ),
+            "session_knowledge_bases": self.session_knowledge_bases,
+            "session_knowledge_bases_directory": (
+                self.session_knowledge_bases_root.resolve()
+                if self.session_knowledge_bases
+                else None
+            ),
             **self.extra_prompt_context(),
         }
         if template.startswith("coordinator/"):
             merged.setdefault("global_situation_snapshot", self.global_situation_snapshot())
             merged.setdefault("discoverable_skills", self.discoverable_optional_skills())
+            merged.setdefault(
+                "discoverable_knowledge_bases",
+                self.discoverable_optional_knowledge_bases(),
+            )
         if context:
             merged.update(context)
         return render_prompt_from_dirs(template, self.prompts_dirs, merged)
@@ -1379,7 +1414,7 @@ class TaskPoolWorkflow(BaseWorkflow):
         background publisher is active or during shutdown/finalization, flushes `publish_task_report`
         synchronously.
         """
-        kb_dirty = self.knowledge_base.session_signature() != self.last_published_kb_sig
+        kb_dirty = self.knowledge_base.combined_signature() != self.last_published_kb_sig
         report_missing = not self.overview_report_path.is_file()
         is_dirty = self.task.current_task is not None and (
             self.report_requested.is_set()
@@ -1596,7 +1631,7 @@ class TaskPoolWorkflow(BaseWorkflow):
                         save_session_usage(self.session_directory, merged_summary)
                 await self.refresh_frontier_brief(outcome=effective_outcome)
                 self.report_flushed_seq = max(self.report_flushed_seq, captured_seq)
-                self.last_published_kb_sig = self.knowledge_base.session_signature()
+                self.last_published_kb_sig = self.knowledge_base.combined_signature()
                 self.notify_usage_listeners(merged_summary)
                 return True
 
@@ -1624,11 +1659,15 @@ class TaskPoolWorkflow(BaseWorkflow):
             pool,
             (session_directory / cls.WORKSPACES_DIR_NAME).resolve(),
         )
+        persisted_roots = discover_persisted_session_knowledge_roots(session_directory)
         cls.render_session_report(
             pool,
             goal,
             outcome=stop_reason,
-            knowledge_base=KnowledgeBase(session_directory, builtin_roots=cls.knowledge_base_dirs),
+            knowledge_base=KnowledgeBase(
+                session_directory,
+                builtin_roots=persisted_roots or cls.knowledge_base_dirs,
+            ),
         )
 
     @staticmethod
@@ -2402,7 +2441,44 @@ async def commit_coordinator_task_submission(
         try:
             workflow.refresh_session_skills(
                 missing_skills,
-                working_directory=workflow.context_scope_root or Path.cwd().resolve(),
+                working_directory=workflow.working_directory,
+            )
+        except ValueError as error:
+            raise ToolError(f"Task declaration was not accepted: {error}") from error
+
+    explicit_extra_kbs = [
+        cleaned
+        for raw_kb in task_submission.extra_knowledge_bases
+        if raw_kb and (cleaned := raw_kb.strip())
+    ]
+    alloc_kb_specs = [
+        cleaned
+        for allocs in effective_roles.values()
+        for alloc in allocs
+        for raw_kb in alloc.knowledge_bases
+        if raw_kb and (cleaned := raw_kb.strip())
+    ]
+    available_kbs_lower = {
+        item.lower() for item in workflow.agent_scheduler.available_session_knowledge_base_names
+    }
+    kbs_to_snapshot = list(
+        dict.fromkeys(
+            [
+                *explicit_extra_kbs,
+                *(
+                    spec
+                    for spec in alloc_kb_specs
+                    if spec not in workflow.agent_scheduler.available_session_knowledge_base_names
+                    and spec.lower() not in available_kbs_lower
+                ),
+            ]
+        )
+    )
+    if kbs_to_snapshot:
+        try:
+            workflow.refresh_session_knowledge_bases(
+                kbs_to_snapshot,
+                working_directory=workflow.working_directory,
             )
         except ValueError as error:
             raise ToolError(f"Task declaration was not accepted: {error}") from error

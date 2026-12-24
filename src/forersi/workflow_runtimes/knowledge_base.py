@@ -20,9 +20,11 @@ Agents create, edit, merge, and delete `<session>/knowledge_base/<kind>/<categor
 can promote high-value entries straight into built-in baselines.
 """
 
+import json
 import re
 import shutil
 from collections.abc import Callable, Sequence
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -40,7 +42,9 @@ __all__ = [
     "KnowledgeBase",
     "KnowledgeEntry",
     "KnowledgeKind",
+    "discover_persisted_session_knowledge_roots",
     "import_reference_knowledge",
+    "infer_knowledge_package_name",
     "knowledge_template_path",
     "validate_knowledge_markdown",
     "validate_knowledge_tree",
@@ -125,11 +129,18 @@ class KnowledgeEntry:
     summary: str
     path: Path
     source: Literal["session", "builtin"]
+    package_name: str = ""
 
     @property
     def relative_path(self) -> str:
         """Return `<category>/<slug>.md` relative to its `<kind>/` directory."""
         return f"{self.category}/{self.slug}.md"
+
+    @property
+    def unique_key(self) -> str:
+        """Return a collision-free disclosure key across session and multi-package entries."""
+        scope = f"{self.source}:{self.package_name}" if self.package_name else self.source
+        return f"{scope}:{self.kind}/{self.relative_path}"
 
     @property
     def assets_directory(self) -> Path:
@@ -176,13 +187,18 @@ class KnowledgeBase:
         self,
         session_directory: Path,
         *,
-        builtin_roots: Sequence[Path] = (),
+        builtin_roots: Sequence[Path] | None = None,
         on_update: Callable[[], None] | None = None,
     ) -> None:
-        """Bind `<session_directory>/knowledge_base` and optional read-only `builtin_roots`."""
+        """Bind `<session_directory>/knowledge_base` and read-only `builtin_roots` (auto-discovered from `<session>/runtime/knowledge_bases/` when `None`)."""
         self.session_directory = session_directory.resolve()
         self.directory = self.session_directory / KNOWLEDGE_BASE_DIR_NAME
-        self.builtin_roots = tuple(dict.fromkeys(Path(root).resolve() for root in builtin_roots))
+        resolved_roots = (
+            discover_persisted_session_knowledge_roots(self.session_directory)
+            if builtin_roots is None
+            else builtin_roots
+        )
+        self.builtin_roots = tuple(dict.fromkeys(Path(root).resolve() for root in resolved_roots))
         self.on_update = on_update
 
     def kind_directory(self, kind: KnowledgeKind) -> Path:
@@ -227,6 +243,23 @@ class KnowledgeBase:
                 self.kind_directory(META_KNOWLEDGE_KIND), prefix=META_KNOWLEDGE_KIND
             ),
         )
+
+    def combined_signature(self) -> tuple[tuple[str, int, int], ...]:
+        """Return a deterministic signature covering `<session>/knowledge_base/` and mounted `builtin_roots`."""
+        rows: list[tuple[str, int, int]] = list(self.session_signature())
+        for root in self.builtin_roots:
+            pkg = infer_knowledge_package_name(root)
+            for kind in KNOWLEDGE_KINDS:
+                index_file = root / kind / INDEX_FILENAME
+                try:
+                    if not index_file.is_symlink() and index_file.is_file():
+                        st = index_file.stat()
+                        rows.append(
+                            (f"builtin:{pkg}:{kind}/{INDEX_FILENAME}", st.st_mtime_ns, st.st_size)
+                        )
+                except OSError:
+                    continue
+        return tuple(rows)
 
     def record(
         self,
@@ -347,6 +380,19 @@ class KnowledgeBase:
                     seen.add(entry.relative_path)
                     entries.append(entry)
         return entries
+
+    def list_all(self, kind: KnowledgeKind) -> list[KnowledgeEntry]:
+        """Return session entries followed by mounted built-in/snapshotted entries for `kind`."""
+        validate_kind(kind)
+        session_entries = self.list_session(kind)
+        seen_paths = {entry.path for entry in session_entries}
+        combined = list(session_entries)
+        for root in self.builtin_roots:
+            for entry in read_indexed_entries(root / kind, kind, source="builtin"):
+                if entry.path not in seen_paths:
+                    seen_paths.add(entry.path)
+                    combined.append(entry)
+        return combined
 
 
 def knowledge_template_path(
@@ -897,6 +943,7 @@ def read_indexed_entries(
     entries: list[KnowledgeEntry] = []
     seen_relpaths: set[str] = set()
     category_headings: dict[str, str] = {}
+    pkg_name = infer_knowledge_package_name(resolved_dir.parent) if source == "builtin" else ""
     if not index_path.is_symlink() and index_path.is_file():
         try:
             raw_index = index_path.read_text(encoding="utf-8")
@@ -950,6 +997,7 @@ def read_indexed_entries(
                     summary=clean_summary,
                     path=strict_target,
                     source=source,
+                    package_name=pkg_name,
                 )
             )
 
@@ -1064,6 +1112,70 @@ def is_unfilled_placeholder(text: str) -> bool:
 def compact_char_count(text: str) -> int:
     """Count non-whitespace characters in `text`."""
     return len("".join(text.split()))
+
+
+def infer_knowledge_package_name(kb_root: Path) -> str:
+    """Infer a concise package label for a read-only knowledge tree root."""
+    resolved = kb_root.resolve()
+    if resolved.name != KNOWLEDGE_BASE_DIR_NAME:
+        return resolved.name
+    parent_name = resolved.parent.name
+    return (
+        parent_name
+        if parent_name and parent_name != "portable_workflow"
+        else KNOWLEDGE_BASE_DIR_NAME
+    )
+
+
+def discover_persisted_session_knowledge_roots(session_directory: Path) -> tuple[Path, ...]:
+    """Discover read-only knowledge roots persisted inside `session_directory` without mutating disk."""
+    from forersi.config import WorkflowConfig
+    from forersi.workflow_runtimes.knowledge_bases import (
+        is_knowledge_tree_leaf_dir,
+        load_snapshotted_session_knowledge_bases,
+    )
+
+    session_root = session_directory.expanduser().resolve()
+    runtime_dir = session_root / WorkflowConfig.RUNTIME_DIR_NAME
+    roots: list[Path] = []
+    seen: set[Path] = set()
+
+    def add_if_valid(candidate: Path) -> None:
+        with suppress(OSError):
+            resolved = candidate.expanduser().resolve()
+            if resolved not in seen and is_knowledge_tree_leaf_dir(resolved):
+                seen.add(resolved)
+                roots.append(resolved)
+
+    # 1. Highest priority: active `.workflow-switch` candidate overlay `knowledge_base/`.
+    active_wf_file = runtime_dir / "active_workflow.json"
+    if active_wf_file.is_file():
+        with suppress(OSError, UnicodeError, json.JSONDecodeError):
+            active_payload = json.loads(active_wf_file.read_text(encoding="utf-8"))
+            if isinstance(active_payload, dict) and active_payload.get("status") == "active":
+                wf_dir = str(active_payload.get("workflow_dir") or "").strip()
+                if wf_dir:
+                    add_if_valid(Path(wf_dir) / KNOWLEDGE_BASE_DIR_NAME)
+    add_if_valid(runtime_dir / "portable_active_workflow" / KNOWLEDGE_BASE_DIR_NAME)
+
+    # 2. Custom workflow package `knowledge_base_dirs` recorded in `runtime/workflow.json` or portable copy.
+    add_if_valid(runtime_dir / "portable_workflow" / KNOWLEDGE_BASE_DIR_NAME)
+    wf_record_file = runtime_dir / WorkflowConfig.SESSION_RECORD_NAME
+    if wf_record_file.is_file():
+        with suppress(OSError, UnicodeError, json.JSONDecodeError):
+            wf_record = json.loads(wf_record_file.read_text(encoding="utf-8"))
+            if isinstance(wf_record, dict):
+                raw_dirs = wf_record.get("knowledge_base_dirs")
+                if isinstance(raw_dirs, list):
+                    for raw_entry in raw_dirs:
+                        if isinstance(raw_entry, str) and raw_entry.strip():
+                            add_if_valid(Path(raw_entry))
+
+    # 3. Session-snapshotted knowledge packages under `<session>/runtime/knowledge_bases/<slug>/`.
+    for snap in load_snapshotted_session_knowledge_bases(session_root):
+        add_if_valid(snap.directory)
+
+    return tuple(roots)
 
 
 def import_reference_knowledge(reference_dir: Path, dest_kb: KnowledgeBase) -> int:

@@ -35,9 +35,14 @@ from forersi.utils.prompt_renderer import (
 )
 from forersi.workflow_runtimes.agent_scheduler import AgentAllocation
 from forersi.workflow_runtimes.base_workflow import BaseWorkflow
+from forersi.workflow_runtimes.knowledge_bases import (
+    ResolvedKnowledgeBase,
+    resolve_knowledge_base_specs,
+)
+from forersi.workflow_runtimes.knowledge_trees import validate_knowledge_tree
 from forersi.workflow_runtimes.loader import load_workflow_class_from_directory
 from forersi.workflow_runtimes.session_snapshots import snapshot_active_workflow_overlay
-from forersi.workflow_runtimes.skills import resolve_skill_specs
+from forersi.workflow_runtimes.skills import ResolvedSkill, resolve_skill_specs
 from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 from forersi.workflows.sidecar.checker import PROMPTS_DIR as SIDECAR_CHECKER_PROMPTS_DIR
 from forersi.workflows.sidecar.watchdog import PROMPTS_DIR as SIDECAR_WATCHDOG_PROMPTS_DIR
@@ -92,6 +97,8 @@ class WorkflowOverlay:
     delegate: TaskDefaultWorkflow
     prompts_dirs: tuple[Path, ...]
     knowledge_base_dirs: tuple[Path, ...]
+    resolved_extra_knowledge_bases: tuple[ResolvedKnowledgeBase, ...] = ()
+    resolved_extra_skills: tuple[ResolvedSkill, ...] = ()
 
 
 def compile_workflow_overlay(
@@ -132,8 +139,27 @@ def compile_workflow_overlay(
     delegate.__dict__ = host_workflow.__dict__
     resolved_dir = candidate_dir.expanduser().resolve()
     declared_skills = getattr(workflow_type, "skills", ())
-    if declared_skills:
+    resolved_declared_skills = (
         resolve_skill_specs(declared_skills, working_directory=resolved_dir)
+        if declared_skills
+        else ()
+    )
+    declared_kbs = getattr(workflow_type, "knowledge_bases", ())
+    base_kbs = set(getattr(type(host_workflow), "knowledge_bases", ()))
+    extra_declared_kbs = tuple(kb for kb in declared_kbs if kb not in base_kbs)
+    resolved_declared_kbs = (
+        resolve_knowledge_base_specs(declared_kbs, working_directory=resolved_dir)
+        if declared_kbs
+        else ()
+    )
+    resolved_extra_kbs = (
+        resolve_knowledge_base_specs(extra_declared_kbs, working_directory=resolved_dir)
+        if extra_declared_kbs
+        else ()
+    )
+    candidate_kb_root = resolved_dir / "knowledge_base"
+    if candidate_kb_root.is_dir():
+        validate_knowledge_tree(candidate_kb_root)
 
     extra_prompts = tuple(
         Path(p).resolve()
@@ -141,10 +167,31 @@ def compile_workflow_overlay(
         if Path(p).resolve() not in host_workflow.base_prompts_dirs
     )
     merged_prompts = tuple(dict.fromkeys((*extra_prompts, *host_workflow.base_prompts_dirs)))
-    extra_kb = tuple(
+    snap_sources = {
+        Path(kb.source_directory).resolve()
+        for kb in host_workflow.session_knowledge_bases
+        if kb.source_directory
+    }
+    extra_declared_sources = {kb.source_directory.resolve() for kb in resolved_extra_kbs}
+    candidate_kb_candidates: list[Path] = []
+    if candidate_kb_root.is_dir():
+        candidate_kb_candidates.append(candidate_kb_root.resolve())
+    candidate_kb_candidates.extend(
         Path(p).resolve()
         for p in getattr(workflow_type, "knowledge_base_dirs", ())
-        if Path(p).resolve() not in host_workflow.base_knowledge_roots
+        if Path(p).resolve() not in extra_declared_sources
+    )
+    candidate_kb_candidates.extend(
+        kb.source_directory.resolve()
+        for kb in resolved_declared_kbs
+        if kb.source_directory.resolve() not in extra_declared_sources
+    )
+    extra_kb = tuple(
+        dict.fromkeys(
+            p
+            for p in candidate_kb_candidates
+            if p not in host_workflow.base_knowledge_roots and p not in snap_sources
+        )
     )
     merged_kb = tuple(dict.fromkeys((*extra_kb, *host_workflow.base_knowledge_roots)))
     overlay = WorkflowOverlay(
@@ -153,6 +200,8 @@ def compile_workflow_overlay(
         delegate=delegate,
         prompts_dirs=merged_prompts,
         knowledge_base_dirs=merged_kb,
+        resolved_extra_knowledge_bases=resolved_extra_kbs,
+        resolved_extra_skills=resolved_declared_skills,
     )
 
     overlay_ctx = dict(host_workflow.extra_prompt_context())

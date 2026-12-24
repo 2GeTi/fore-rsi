@@ -53,6 +53,9 @@ from forersi.workflow_runtimes.exploration_pool import (
     ExplorationPool,
     ExplorationSubmission,
 )
+from forersi.workflow_runtimes.knowledge_bases import (
+    snapshot_session_knowledge_bases,
+)
 from forersi.workflow_runtimes.loader import (
     append_workflow_transition_history,
     archive_prior_session_workflow,
@@ -74,6 +77,7 @@ from forersi.workflow_runtimes.session_location import (
     resolve_local_workflow_spec_dir,
 )
 from forersi.workflow_runtimes.shared_docs import NETWORK_REACHABILITY_ENV_VAR
+from forersi.workflow_runtimes.skills import snapshot_session_skills
 from forersi.workflow_runtimes.task import Task, TaskRevision, TaskStop
 from forersi.workflow_runtimes.task_pool_workflow import (
     SESSION_RECOVERY_COALESCE_KEY,
@@ -197,6 +201,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         MAX_MATURE_PROMOTION_HOOK_TIMEOUT_SECONDS
     )
     prompts_dirs: ClassVar[tuple[Path, ...]] = (PROMPTS_DIR,)
+    knowledge_bases: ClassVar[tuple[str | Path, ...]] = ("task-default",)
     knowledge_base_dirs: ClassVar[tuple[Path, ...]] = (KNOWLEDGE_BASE_DIR,)
     uses_resident_coordinator: ClassVar[bool] = True
     explorer_quota_cap: int | None = None
@@ -246,15 +251,9 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                 for p in getattr(cls, "prompts_dirs", ())
             )
         ) or (PROMPTS_DIR.resolve(),)
-        self.base_knowledge_roots = tuple(
-            dict.fromkeys(
-                Path(p).resolve()
-                for cls in type(self).__mro__
-                if issubclass(cls, TaskDefaultWorkflow)
-                and cls.__module__.startswith("forersi.workflows.")
-                for p in getattr(cls, "knowledge_base_dirs", ())
-            )
-        ) or tuple(Path(p).resolve() for p in self.knowledge_base_dirs)
+        self.base_knowledge_roots = self.effective_knowledge_base_roots() or tuple(
+            Path(p).resolve() for p in self.knowledge_base_dirs
+        )
 
         self.explorer_quota_cap: int | None = type(self).explorer_quota_cap
         self.host_workflow: TaskDefaultWorkflow = self
@@ -2298,6 +2297,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                             compile_workflow_overlay(self, prev_dir.resolve())
                         )
 
+        self._snapshot_overlay_packages(overlay)
         self.active_overlay = overlay
         self.apply_active_overlay_assets()
 
@@ -2391,6 +2391,8 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                 --> [on subsequent hook/template fault]: rollback_overlay() in <1ms to fallback stack
         """
         overlay = await asyncio.to_thread(compile_workflow_overlay, self, candidate_dir)
+        if overlay.resolved_extra_knowledge_bases or overlay.resolved_extra_skills:
+            await asyncio.to_thread(self._snapshot_overlay_packages, overlay)
         switched_at = round(self.task.elapsed_seconds, 3)
         with suppress(OSError):
             await asyncio.to_thread(
@@ -2467,6 +2469,35 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                             )
             await asyncio.sleep(WorkflowConfig.STOP_POLL_INTERVAL_SECONDS)
 
+    def on_session_knowledge_bases_refreshed(self) -> None:
+        """Sync `base_knowledge_roots`, active overlay assets, idle worker prompts, and `report.md`."""
+        self.base_knowledge_roots = self.effective_knowledge_base_roots() or tuple(
+            Path(p).resolve() for p in self.knowledge_base_dirs
+        )
+        super().on_session_knowledge_bases_refreshed()
+        if hasattr(self, "explorers"):
+            self.apply_active_overlay_assets()
+
+    def _snapshot_overlay_packages(self, overlay: WorkflowOverlay) -> None:
+        """Materialize pre-resolved overlay `knowledge_bases` and `skills` into session snapshots."""
+        if overlay.resolved_extra_knowledge_bases:
+            self.session_knowledge_bases = snapshot_session_knowledge_bases(
+                self.session_directory,
+                overlay.resolved_extra_knowledge_bases,
+                additive=True,
+            )
+            self._sync_scheduler_available_knowledge_bases()
+            self.base_knowledge_roots = (
+                self.effective_knowledge_base_roots() or self.base_knowledge_roots
+            )
+        if overlay.resolved_extra_skills:
+            self.session_skills = snapshot_session_skills(
+                self.session_directory,
+                overlay.resolved_extra_skills,
+                additive=True,
+            )
+            self._sync_scheduler_available_skills()
+
     def apply_active_overlay_assets(self) -> None:
         """Sync `knowledge_base.builtin_roots`, `explorer_quota_cap`, extra tools, and system prompts."""
         overlay = self.active_overlay
@@ -2474,10 +2505,9 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             self.knowledge_base.builtin_roots = self.base_knowledge_roots
             cap = type(self).explorer_quota_cap
         else:
-            self.knowledge_base.builtin_roots = overlay.knowledge_base_dirs
-            overlay_skills = getattr(overlay.workflow_cls, "skills", ())
-            if overlay_skills:
-                self.refresh_session_skills(overlay_skills, working_directory=overlay.package_dir)
+            self.knowledge_base.builtin_roots = tuple(
+                dict.fromkeys((*overlay.knowledge_base_dirs, *self.base_knowledge_roots))
+            )
             raw_cap = getattr(overlay.workflow_cls, "explorer_quota_cap", None)
             cap = (
                 raw_cap
@@ -2934,6 +2964,12 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             "session_skills_directory": (
                 (self.session_skills_root / "skills").resolve() if self.session_skills else None
             ),
+            "session_knowledge_bases": self.session_knowledge_bases,
+            "session_knowledge_bases_directory": (
+                self.session_knowledge_bases_root.resolve()
+                if self.session_knowledge_bases
+                else None
+            ),
             "pace_telemetry": self.pace_telemetry(),
             "has_experimenter": self.has_team_experimenter(),
         }
@@ -2968,6 +3004,10 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         if template.startswith("coordinator/"):
             merged.setdefault("global_situation_snapshot", self.global_situation_snapshot())
             merged.setdefault("discoverable_skills", self.discoverable_optional_skills())
+            merged.setdefault(
+                "discoverable_knowledge_bases",
+                self.discoverable_optional_knowledge_bases(),
+            )
         if overlay is not None:
             try:
                 return render_prompt_from_dirs(template, overlay.prompts_dirs, merged)

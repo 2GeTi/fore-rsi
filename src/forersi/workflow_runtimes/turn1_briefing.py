@@ -865,6 +865,10 @@ def extract_probe_and_cache_anchors(agent: BaseAgent) -> tuple[str, ...]:
         repos = getattr(cache, "repos_dir", None)
         if lit is not None or repos is not None:
             anchors.append(f"- Cache anchors: literature=`{lit}`, repos=`{repos}`")
+    mounted_kbs = agent.mounted_knowledge_bases()
+    if mounted_kbs:
+        kb_items = ", ".join(f"`{kb.slug}` (`{kb.directory}`)" for kb in mounted_kbs)
+        anchors.append(f"- Mounted seat knowledge bases: {kb_items}")
 
     cmd_re = re.compile(
         r"`([^`\n]{6,160})`|(?:^|\n)\s*(?:\$\s*)?((?:pytest|uv run|python|bash|mpirun|cargo|bench|eval|\./)[^\n]{2,140})",

@@ -646,6 +646,7 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Task knowledge": "任务知识库",
     "Domain knowledge": "领域知识",
     "Meta-knowledge": "元知识",
+    "Session entry": "本场新增",
     "+{count} files": "+{count} 个文件",
     "Companion files ({count})": "配套文件（{count}）",
     "No knowledge entries yet": "暂无知识条目",

@@ -18,6 +18,7 @@ from forersi.utils.process import BACKGROUND_PROCESS_FLAGS
 from forersi.workflow_runtimes.base_workflow import BaseWorkflow
 from forersi.workflow_runtimes.hygiene import EXCLUDED_WALK_DIRECTORIES
 from forersi.workflow_runtimes.knowledge_base import KNOWLEDGE_BASE_DIR_NAME
+from forersi.workflow_runtimes.knowledge_bases import resolve_knowledge_base_specs
 from forersi.workflow_runtimes.loader import (
     collect_workflow_files,
     discover_builtin_workflows,
@@ -183,9 +184,28 @@ def collect_inherited_overlay_entries(
                 entries.append((rel, file_path.read_bytes()))
 
     kb_prefix = f"{KNOWLEDGE_BASE_DIR_NAME}/"
-    for attr_name, prefix in (("prompts_dirs", "prompts/"), ("knowledge_base_dirs", kb_prefix)):
-        for raw_dir in getattr(loaded_class, attr_name, ()):
-            scan_tree(Path(raw_dir).resolve(), prefix)
+    scanned_dirs: set[tuple[str, Path]] = set()
+    for raw_dir in getattr(loaded_class, "prompts_dirs", ()):
+        resolved_prompt_dir = Path(raw_dir).resolve()
+        if ("prompts/", resolved_prompt_dir) not in scanned_dirs:
+            scanned_dirs.add(("prompts/", resolved_prompt_dir))
+            scan_tree(resolved_prompt_dir, "prompts/")
+    inherited_kb_dirs: list[Path] = [
+        Path(raw_dir).resolve() for raw_dir in getattr(loaded_class, "knowledge_base_dirs", ())
+    ]
+    if declared_kbs := getattr(loaded_class, "knowledge_bases", ()):
+        with suppress(OSError, ValueError):
+            inherited_kb_dirs.extend(
+                kb.source_directory.resolve()
+                for kb in resolve_knowledge_base_specs(
+                    declared_kbs,
+                    working_directory=candidate_root,
+                )
+            )
+    for resolved_kb_dir in inherited_kb_dirs:
+        if (kb_prefix, resolved_kb_dir) not in scanned_dirs:
+            scanned_dirs.add((kb_prefix, resolved_kb_dir))
+            scan_tree(resolved_kb_dir, kb_prefix)
     if any(cls.__module__.startswith("forersi.workflows.task.") for cls in loaded_class.__mro__):
         builtins = discover_builtin_workflows()
         for sidecar_name, subdir in (

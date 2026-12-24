@@ -403,7 +403,7 @@ class ProgressDetails(Vertical):
                     ),
                 )
                 for entry in (*self.app.knowledge_entries, *self.app.meta_knowledge_entries)
-                if (key := f"{entry.kind}/{entry.relative_path}") in self.expanded_knowledge_keys
+                if (key := entry.unique_key) in self.expanded_knowledge_keys
             )
             sig = (
                 lang,
@@ -602,15 +602,25 @@ class ProgressDetails(Vertical):
         for idx, entry in enumerate(entries):
             if idx > 0:
                 parts.append(Text(""))
-            entry_key = f"{entry.kind}/{entry.relative_path}"
+            entry_key = entry.unique_key
             expanded = entry_key in self.expanded_knowledge_keys
             assets = entry.list_asset_files()
             files_tag = self.app.tr("+{count} files").format(count=len(assets)) if assets else ""
+            pkg_tag = (
+                entry.package_name
+                if entry.source == "builtin" and entry.package_name
+                else (self.app.tr("Session entry") if entry.source == "session" else "")
+            )
+            badge_bits: list[str] = []
+            if pkg_tag:
+                badge_bits.append(pkg_tag)
             if show_category_badge:
-                cat_label = localize_knowledge_category(entry.category_title, self.app.language)
-                badge = f"{cat_label} · {files_tag}" if files_tag else cat_label
-            else:
-                badge = files_tag
+                badge_bits.append(
+                    localize_knowledge_category(entry.category_title, self.app.language)
+                )
+            if files_tag:
+                badge_bits.append(files_tag)
+            badge = " · ".join(badge_bits)
             parts.append(
                 self.collapsible_header(
                     entry.title,
@@ -1102,7 +1112,7 @@ class ProgressDetails(Vertical):
         all_entries = (*self.app.knowledge_entries, *self.app.meta_knowledge_entries)
         updated = False
         for entry in all_entries:
-            entry_key = f"{entry.kind}/{entry.relative_path}"
+            entry_key = entry.unique_key
             if entry_key not in self.expanded_knowledge_keys:
                 continue
             entry_root = entry.path.parent.parent.resolve()

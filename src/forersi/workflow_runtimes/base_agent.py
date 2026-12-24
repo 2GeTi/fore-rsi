@@ -90,6 +90,8 @@ from forersi.workflow_runtimes.working_register import (
 
 if TYPE_CHECKING:
     from forersi.workflow_runtimes.base_workflow import BaseWorkflow
+    from forersi.workflow_runtimes.knowledge_base import KnowledgeBase
+    from forersi.workflow_runtimes.knowledge_bases import SnapshottedKnowledgeBase
     from forersi.workflow_runtimes.skills import SnapshottedSkill
     from forersi.workflow_runtimes.workgroup import Workgroup
 
@@ -162,6 +164,7 @@ class BaseAgent:
     activity_kind: ClassVar[RoleActivityKind] = "working"
     operator_chat_owned: ClassVar[bool] = False
     mounts_session_skills: ClassVar[bool] = True
+    mounts_session_knowledge_bases: ClassVar[bool] = True
     allows_team_messaging: ClassVar[bool] = True
     turn_timeout_seconds: ClassVar[float | None] = None
     turn_timeout_retry_limit: ClassVar[int] = 1
@@ -193,6 +196,7 @@ class BaseAgent:
         self.workflow_config = workflow.config
         self.specialty: str = agent_config.specialty.strip()
         self._allocated_skill_names: tuple[str, ...] = agent_config.skills
+        self._allocated_knowledge_base_names: tuple[str, ...] = agent_config.knowledge_bases
         self.system_prompt: str | None = None
         self.model_verified = False
         self.state = AgentState.READY
@@ -350,6 +354,82 @@ class BaseAgent:
     def mounted_skill_directories(self) -> tuple[Path, ...]:
         """Return physical `<session>/runtime/skills/skills/<slug>` directories mounted onto this member."""
         return tuple(skill.directory for skill in self.mounted_skills())
+
+    def mounted_knowledge_bases(self) -> tuple["SnapshottedKnowledgeBase", ...]:
+        """Return session knowledge packages mounted onto this member (empty when `mounts_session_knowledge_bases` is `False`)."""
+        if not self.mounts_session_knowledge_bases:
+            return ()
+        all_kbs = self.base_workflow.session_knowledge_bases
+        if not all_kbs:
+            return ()
+        requested = (
+            self.agent_runtime.agent_config.knowledge_bases
+            if hasattr(self, "agent_runtime")
+            else self._allocated_knowledge_base_names
+        )
+        if not requested:
+            return all_kbs
+        requested_exact = set(requested)
+        requested_lower = {item.lower() for item in requested}
+        return tuple(
+            kb
+            for kb in all_kbs
+            if kb.slug in requested_exact
+            or kb.name in requested_exact
+            or kb.slug.lower() in requested_lower
+            or kb.name.lower() in requested_lower
+        )
+
+    def mounted_knowledge_base_directories(self) -> tuple[Path, ...]:
+        """Return physical `<session>/runtime/knowledge_bases/<slug>` directories mounted onto this member."""
+        return tuple(kb.directory for kb in self.mounted_knowledge_bases())
+
+    def seat_knowledge_base(self, base_kb: "KnowledgeBase") -> "KnowledgeBase":
+        """Return a `KnowledgeBase` view scoped to this member's allocated `knowledge_bases` plus `<session>/knowledge_base/`."""
+        from forersi.workflow_runtimes.knowledge_base import KnowledgeBase
+
+        if not self.mounts_session_knowledge_bases:
+            return KnowledgeBase(base_kb.session_directory, builtin_roots=())
+        requested = (
+            self.agent_runtime.agent_config.knowledge_bases
+            if hasattr(self, "agent_runtime")
+            else self._allocated_knowledge_base_names
+        )
+        if not requested:
+            return base_kb
+        snap_root = self.base_workflow.session_knowledge_bases_root.resolve()
+        overlay_roots = tuple(
+            root for root in base_kb.builtin_roots if root.resolve().parent != snap_root
+        )
+        return KnowledgeBase(
+            base_kb.session_directory,
+            builtin_roots=(*overlay_roots, *self.mounted_knowledge_base_directories()),
+        )
+
+    def seat_prompt_knowledge_context(self, base_kb: "KnowledgeBase") -> dict[str, Any]:
+        """Build per-seat `knowledge_base` and `mounted_knowledge_bases` prompt variables."""
+        mounted_kbs = self.mounted_knowledge_bases()
+        scoped_kb = self.seat_knowledge_base(base_kb)
+        out: dict[str, Any] = {
+            "knowledge_base": scoped_kb,
+            "mounted_knowledge_bases": mounted_kbs,
+        }
+        requested = (
+            self.agent_runtime.agent_config.knowledge_bases
+            if hasattr(self, "agent_runtime")
+            else self._allocated_knowledge_base_names
+        )
+        if not self.mounts_session_knowledge_bases or requested:
+            inf_dir = next(
+                (
+                    kb.directory
+                    for kb in mounted_kbs
+                    if kb.slug == "task-inference" or kb.name == "task-inference"
+                ),
+                None,
+            )
+            out["inference_kb_dir"] = inf_dir
+        return out
 
     def active_subagent_count(self) -> int:
         """Return total live ephemeral + native CLI subagents running under this member."""

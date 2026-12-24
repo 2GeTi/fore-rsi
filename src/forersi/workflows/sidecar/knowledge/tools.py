@@ -426,6 +426,7 @@ class CheckerAgent(BaseAgent):
 
     role_name = "Checker"
     mounts_session_skills = False
+    mounts_session_knowledge_bases = False
     allows_team_messaging = False
     turn_timeout_seconds = UNATTENDED_KNOWLEDGE_CHECK_TIMEOUT_SECONDS
     turn_timeout_retry_limit = 0
@@ -982,18 +983,36 @@ def effective_sync_target_dir(
 
 
 def resolve_sync_target_path(raw_target: str) -> Path:
-    """Validate an optional formal `knowledge_base/` write-back target directory path."""
+    """Validate an optional formal `knowledge_base/` or `knowledge_bases/<pkg>` write-back target path."""
+    from forersi.workflow_runtimes.knowledge_bases import (
+        PUBLIC_KNOWLEDGE_BASES_DIR_NAME,
+        is_knowledge_tree_leaf_dir,
+        resolve_knowledge_base_specs,
+    )
+
     cleaned = raw_target.strip()
     if not cleaned:
         raise ToolError("`sync_target_dir` must not be blank when supplied.")
-    target = Path(cleaned).expanduser().resolve()
+    candidate = Path(cleaned).expanduser()
+    if not candidate.exists() and "/" not in cleaned and "\\" not in cleaned:
+        with suppress(ValueError):
+            resolved_pkgs = resolve_knowledge_base_specs((cleaned,))
+            if len(resolved_pkgs) == 1:
+                return resolved_pkgs[0].source_directory
+    target = candidate.resolve()
     if target.is_file():
         raise ToolError(f"`sync_target_dir` must be a directory path, not a file: {target}")
     if (target / "workflow.py").is_file() and target.name != KNOWLEDGE_BASE_DIR_NAME:
         target = (target / KNOWLEDGE_BASE_DIR_NAME).resolve()
-    if target.name != KNOWLEDGE_BASE_DIR_NAME:
+    is_named_package_target = (
+        target.name == KNOWLEDGE_BASE_DIR_NAME
+        or is_knowledge_tree_leaf_dir(target)
+        or PUBLIC_KNOWLEDGE_BASES_DIR_NAME in target.parent.parts
+    )
+    if not is_named_package_target:
         raise ToolError(
-            f"`sync_target_dir` must point to a `{KNOWLEDGE_BASE_DIR_NAME}` directory "
+            f"`sync_target_dir` must point to a `{KNOWLEDGE_BASE_DIR_NAME}` directory, an existing "
+            f"knowledge package, or a package under `{PUBLIC_KNOWLEDGE_BASES_DIR_NAME}/` "
             f"(or a workflow directory containing `workflow.py`), got `{target}`."
         )
     if not target.parent.is_dir():

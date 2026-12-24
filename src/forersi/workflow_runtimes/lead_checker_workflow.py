@@ -32,6 +32,7 @@ from forersi.utils.paths import write_private_text
 from forersi.utils.prompt_renderer import merge_prompts
 from forersi.workflow_runtimes.agent_scheduler import (
     AgentAllocation,
+    AllocationProfileTuple,
     ModelSettings,
     infer_model_family,
 )
@@ -156,9 +157,7 @@ class LeadCheckerPoolWorkflow[
         self.operator_interrupt = asyncio.Event()
         self.closeout_verdict_event = asyncio.Event()
         self._last_closeout_verdict: tuple[bool, str] | None = None
-        self._preferred_role_settings: dict[
-            str, tuple[ModelSettings, tuple[str, tuple[str, ...]]]
-        ] = {}
+        self._preferred_role_settings: dict[str, tuple[ModelSettings, AllocationProfileTuple]] = {}
 
     def has_owned_exploration_pool(self) -> bool:
         """Return `True` when this workflow owns its local session `ExplorationPool` and reports."""
@@ -474,7 +473,9 @@ class LeadCheckerPoolWorkflow[
                 None,
             )
             if donor is not None:
-                fallback = donor.model_copy(update={"quota": 1, "specialty": "", "skills": ()})
+                fallback = donor.model_copy(
+                    update={"quota": 1, "specialty": "", "skills": (), "knowledge_bases": ()}
+                )
             else:
                 allocation_kwargs: dict[str, object] = {
                     "model": self.config.entry_model or "gpt-5.4",
@@ -824,7 +825,7 @@ class LeadCheckerPoolWorkflow[
         )
         pref_entry = self._preferred_role_settings.get(role_cls.role_name)
         pref_settings: ModelSettings | None = pref_entry[0] if pref_entry is not None else None
-        pref_profile: tuple[str, tuple[str, ...]] | None = (
+        pref_profile: AllocationProfileTuple | None = (
             pref_entry[1] if pref_entry is not None else None
         )
         if (pref_settings is None or pref_profile is None) and effective_saved_name:
@@ -839,8 +840,14 @@ class LeadCheckerPoolWorkflow[
                         saved_cfg.model,
                         saved_cfg.effort,
                     )
-                if pref_profile is None and (saved_cfg.specialty or saved_cfg.skills):
-                    pref_profile = (saved_cfg.specialty, saved_cfg.skills)
+                if pref_profile is None and (
+                    saved_cfg.specialty or saved_cfg.skills or saved_cfg.knowledge_bases
+                ):
+                    pref_profile = (
+                        saved_cfg.specialty,
+                        saved_cfg.skills,
+                        saved_cfg.knowledge_bases,
+                    )
         return await self.agent_scheduler.create_agent(
             agent_class=role_cls,
             workgroup=group,

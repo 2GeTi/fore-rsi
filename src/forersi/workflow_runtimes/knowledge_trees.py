@@ -171,10 +171,17 @@ def mirror_knowledge_tree(source_kb_dir: Path, target_kb_dir: Path) -> Path:
 
 
 def resolve_source_knowledge_dir(source: str) -> Path:
-    """Resolve a built-in workflow name, workflow directory, session directory, or `knowledge_base/` path."""
+    """Resolve a knowledge package name, built-in workflow name, workflow/session directory, or `knowledge_base/` path."""
+    from forersi.workflow_runtimes.knowledge_bases import (
+        load_snapshotted_session_knowledge_bases,
+        resolve_knowledge_base_specs,
+    )
+
     cleaned = source.strip()
     if not cleaned:
-        raise ValueError("`source` must be a non-empty workflow name or directory path.")
+        raise ValueError(
+            "`source` must be a non-empty knowledge base or workflow name or directory path."
+        )
 
     candidate_path = Path(cleaned).expanduser()
     if candidate_path.is_dir():
@@ -188,17 +195,46 @@ def resolve_source_knowledge_dir(source: str) -> Path:
             resolved / META_KNOWLEDGE_KIND / INDEX_FILENAME
         ).is_file():
             return resolved
+        snapshotted = load_snapshotted_session_knowledge_bases(resolved)
+        if snapshotted:
+            return snapshotted[0].directory.resolve()
         if (resolved / "workflow.py").is_file():
             wf_cls = load_workflow_class(str(resolved))
+            declared_specs = getattr(wf_cls, "knowledge_bases", ())
+            if declared_specs:
+                resolved_kbs = resolve_knowledge_base_specs(
+                    declared_specs, working_directory=resolved
+                )
+                if resolved_kbs:
+                    return resolved_kbs[0].source_directory.resolve()
             if wf_cls.knowledge_base_dirs:
                 return Path(wf_cls.knowledge_base_dirs[0]).resolve()
         raise ValueError(
-            f"Directory {resolved} does not contain a `{KNOWLEDGE_BASE_DIR_NAME}/` tree."
+            f"Directory {resolved} does not contain a `{KNOWLEDGE_BASE_DIR_NAME}/` or knowledge package tree."
+        )
+
+    try:
+        resolved_specs = resolve_knowledge_base_specs((cleaned,))
+    except ValueError:
+        resolved_specs = ()
+    if len(resolved_specs) == 1:
+        return resolved_specs[0].source_directory.resolve()
+    if len(resolved_specs) > 1:
+        names = ", ".join(f"`{kb.slug}`" for kb in resolved_specs)
+        raise ValueError(
+            f"`source` category {cleaned!r} contains multiple knowledge packages ({names}); specify one package."
         )
 
     wf_cls = load_workflow_class(cleaned)
+    declared_specs = getattr(wf_cls, "knowledge_bases", ())
+    if declared_specs:
+        resolved_kbs = resolve_knowledge_base_specs(declared_specs)
+        if resolved_kbs:
+            return resolved_kbs[0].source_directory.resolve()
     if not wf_cls.knowledge_base_dirs:
-        raise ValueError(f"Workflow {cleaned!r} does not define any `knowledge_base_dirs`.")
+        raise ValueError(
+            f"Workflow {cleaned!r} does not define any `knowledge_bases` or `knowledge_base_dirs`."
+        )
     kb_dir = Path(wf_cls.knowledge_base_dirs[0]).resolve()
     if not kb_dir.is_dir():
         raise ValueError(f"Knowledge base directory for {cleaned!r} does not exist: {kb_dir}")

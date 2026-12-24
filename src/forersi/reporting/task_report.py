@@ -223,10 +223,10 @@ def write_task_report(
             combined_usage=eff_budget.combined_usage if eff_budget.is_coupled else None,
         )
         knowledge_entries = format_knowledge_report_entries(
-            directory, resolved_kb.list_session(KNOWLEDGE_KIND)
+            directory, resolved_kb.list_all(KNOWLEDGE_KIND)
         )
         meta_knowledge_entries = format_knowledge_report_entries(
-            directory, resolved_kb.list_session(META_KNOWLEDGE_KIND)
+            directory, resolved_kb.list_all(META_KNOWLEDGE_KIND)
         )
         watchdog_paths = WatchdogReports(directory).list()
         latest_watchdog = (
@@ -1027,16 +1027,25 @@ def format_knowledge_report_entries(
     session_directory: Path,
     entries: list[KnowledgeEntry],
 ) -> list[dict[str, str]]:
-    """Build relative Markdown link descriptors for session `knowledge_base/` entries."""
-    return [
-        {
-            "title": entry.title,
-            "category_title": entry.category_title,
-            "summary": compact_report_cell(entry.summary, max_chars=220),
-            "url": quote(entry.path.relative_to(session_directory).as_posix()),
-        }
-        for entry in entries
-    ]
+    """Build relative Markdown link descriptors for session and mounted `knowledge_base` entries."""
+    resolved_session = session_directory.resolve()
+    rows: list[dict[str, str]] = []
+    for entry in entries:
+        resolved_entry = entry.path.resolve()
+        try:
+            rel_posix = resolved_entry.relative_to(resolved_session).as_posix()
+        except ValueError:
+            rel_posix = Path(os.path.relpath(resolved_entry, resolved_session)).as_posix()
+        rows.append(
+            {
+                "title": entry.title,
+                "category_title": entry.category_title,
+                "package_name": entry.package_name if entry.source == "builtin" else "",
+                "summary": compact_report_cell(entry.summary, max_chars=220),
+                "url": quote(rel_posix),
+            }
+        )
+    return rows
 
 
 def escape_markdown_cell(text: str) -> str:

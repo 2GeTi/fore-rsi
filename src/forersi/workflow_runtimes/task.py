@@ -314,6 +314,14 @@ class TaskSubmission(BaseModel):
             "plotted on progress charts for comparison context (never treated as a stop cap)."
         ),
     )
+    extra_knowledge_bases: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Optional additional knowledge-base package names, category folders, or paths from "
+            "`local/knowledge_bases/` or `knowledge_bases/` to snapshot and mount dynamically onto "
+            "the session."
+        ),
+    )
     task_comments: list[str]
 
 

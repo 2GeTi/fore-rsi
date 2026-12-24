@@ -7,7 +7,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 [English](guide.md) | 简体中文
 
-本指南按实际上手顺序说明如何选对工作流、编写可复现的任务书、挂载自定义或私有技能、配置四个 CLI 后端、管理后台会话与弹性并发，以及阅读 `Work progress` 与 `report.md`。
+本指南按实际上手顺序说明如何选对工作流、编写可复现的任务书、挂载自定义或私有技能与知识包、配置四个 CLI 后端、管理后台会话与弹性并发，以及阅读 `Work progress` 与 `report.md`。
 
 - 初次安装与示例试跑：见[快速开始](../README_zh.md#快速开始)
 - 命令语法、参数默认值、退出码与目录结构：见 [CLI 参考](cli_zh.md)
@@ -185,6 +185,52 @@ forersi resume --session serving-opt --skill ./new-trace-skill --detach
 - Experimenter（1 槽位）：仅挂载 `cache-compile-and-warm-load`、
   `hot-reload-live-server` 与 `priv-cluster-runner`
 - Checker（1 槽位，跨家族模型）与 Watchdog（1 槽位）
+```
+
+## 挂载自定义与私有知识包
+
+启动时在命令行传入 `--knowledge-base`，ForeRSI 会将对应只读知识包物理快照至 `<session>/runtime/knowledge_bases/`，与单场会话运行期可写产出的 `<output-dir>/<session>/knowledge_base/` 清晰分开。Coordinator 在解析任务书时也会自动发现 `local/knowledge_bases/` 与 `knowledge_bases/` 下尚未挂载的可选知识包按需快照，`--reference` 接力会话则自动继承前序快照。内置工作流通过 `BaseWorkflow.knowledge_bases` 默认挂载配套知识包（`task-default` 挂载 `task-default`，`task-inference` 挂载 `task-inference` 与 `task-default`）。
+
+ForeRSI 按以下五级顺序查找 `--knowledge-base` 目标（双分支 `knowledge/index.md` 与 `meta-knowledge/index.md` 五段式结构说明见[知识包目录](../knowledge_bases/README_zh.md)）：
+
+| 存放位置 | Git 跟踪策略 | 典型用途 |
+| --- | --- | --- |
+| 显式路径（`./my-kb` 或 `/abs/path/to/kbs`） | 由调用方管理 | 直接挂载本地知识包目录，或传入父级分类目录自动展开其下全部叶子知识包 |
+| `local/knowledge_bases/` | 已由 `.gitignore` 忽略 | 在项目工作区内放置内部芯片参数、私有架构总结与调优经验，避免误提交（同名优先覆盖公共与内置包） |
+| 项目 `knowledge_bases/` | 由调用方管理 | 在自有项目仓库内共享团队公共知识包 |
+| `~/.config/forersi/knowledge_bases/`（Windows 为 `%APPDATA%\forersi\knowledge_bases`） | 仓库外部 | 在同一台机器的多个项目间复用个人或团队私有知识包 |
+| 随包内置 `knowledge_bases/` | 随仓库或安装包发行 | ForeRSI 内置的 `task-default`、`task-inference`、`rsi-default` 与 `forersi-maintain` 四套知识包 |
+
+启动时可按包名或目录路径同时挂载多个知识包，也可在 `forersi resume` 恢复时向已有会话增量追加：
+
+```bash
+forersi --session serving-opt \
+  --workflow task-inference \
+  --task my-task.md \
+  --knowledge-base sm90-serving \
+  --knowledge-base ./project-kb \
+  --detach
+```
+
+```bash
+forersi resume --session serving-opt --knowledge-base ./new-comm-kb --detach
+```
+
+### 按角色与 Explorer 分组差异化挂载知识包
+
+与技能分流对称，Coordinator 支持将已快照的知识包按探索席位差异化分配（独立盲审 `Checker` 与 `forersi check` 只读走查始终不挂载可选知识包）：
+
+- 未限定范围的席位默认全挂：角色或某组 `Explorer` 未指定知识包列表时，可读取当前会话挂载的全部知识包索引与 `<session>/knowledge_base/`。
+- 指定知识包列表的席位聚焦对应子集：为某组 `Explorer` 点名列出知识包名称后，该席位在首轮简报与各执行步骤只看到所分配知识包的索引加本场可写的 `<session>/knowledge_base/`，避免其他大型无关知识包分散注意力，并在上下文达到水位轮换至 `-2`、`-3` 继任席位时完整继承绑定。
+
+在 `my-task.md` 的团队分工小节与技能一并写明即可：
+
+```markdown
+## 团队分工
+- Explorer（共 3 槽位）：
+    - 1 名第一性原理槽位：仅挂载 `task-default` 知识包
+    - 1 名算子专项槽位：挂载 `task-inference` 与 `sm90-serving` 知识包
+    - 1 名全局综合槽位：挂载会话全部知识包
 ```
 
 ## 配置 Agent 后端

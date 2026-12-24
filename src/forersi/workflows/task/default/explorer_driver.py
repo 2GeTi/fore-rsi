@@ -681,6 +681,7 @@ class ExplorerPoolDriver:
             "feedback": slot.feedback,
             "member_specialty": agent.specialty,
             "mounted_skills": agent.mounted_skills(),
+            **agent.seat_prompt_knowledge_context(self.workflow.knowledge_base),
             "comparison_catalog": self.workflow.comparison_catalog_summary(),
             "compaction_reanchor_due": compaction_reanchor_due,
             "replenish_full_principles": replenish_due,
@@ -2369,7 +2370,7 @@ class ExplorerPoolDriver:
                 if prior_slot is not None
                 else (canonical_harness_name(cfg.harness), cfg.model, cfg.effort)
             )
-            slot.preferred_profile = (agent.specialty, cfg.skills)
+            slot.preferred_profile = (agent.specialty, cfg.skills, cfg.knowledge_bases)
             if slot.active_item_id is not None:
                 slot.preserve_existing_drafts_once = True
             successor_name = await retire_agent_onto_successor_seat(agent, reason=reason)
@@ -2383,7 +2384,10 @@ class ExplorerPoolDriver:
     def _resolve_slot_preferred_settings(
         self,
         slot: ExplorerSlot,
-    ) -> tuple[Any, tuple[str, tuple[str, ...]] | None]:
+    ) -> tuple[
+        Any,
+        tuple[str, tuple[str, ...]] | tuple[str, tuple[str, ...], tuple[str, ...]] | None,
+    ]:
         """Resolve `(preferred_settings, preferred_profile)` across seat rotations and checkpoint resume."""
         pref_settings = slot.preferred_settings
         pref_profile = slot.preferred_profile
@@ -2414,8 +2418,14 @@ class ExplorerPoolDriver:
                         saved_cfg.model,
                         saved_cfg.effort,
                     )
-                if pref_profile is None and (saved_cfg.specialty or saved_cfg.skills):
-                    pref_profile = (saved_cfg.specialty, saved_cfg.skills)
+                if pref_profile is None and (
+                    saved_cfg.specialty or saved_cfg.skills or saved_cfg.knowledge_bases
+                ):
+                    pref_profile = (
+                        saved_cfg.specialty,
+                        saved_cfg.skills,
+                        saved_cfg.knowledge_bases,
+                    )
         return pref_settings, pref_profile
 
     async def ensure_slot_agent(
@@ -2764,10 +2774,16 @@ def _collect_peer_slot_activities(
             else (peer.saved_agent_name or f"explorer-{peer.slot_index + 1}")
         )
         skills_tag = ""
-        if peer.agent is not None and peer.agent.agent_runtime.agent_config.skills:
-            mounted = [s.slug for s in peer.agent.mounted_skills()]
-            if mounted:
-                skills_tag = f", skills: {', '.join(mounted)}"
+        if peer.agent is not None:
+            peer_cfg = peer.agent.agent_runtime.agent_config
+            if peer_cfg.skills:
+                mounted = [s.slug for s in peer.agent.mounted_skills()]
+                if mounted:
+                    skills_tag += f", skills: {', '.join(mounted)}"
+            if peer_cfg.knowledge_bases:
+                mounted_kbs = [kb.slug for kb in peer.agent.mounted_knowledge_bases()]
+                if mounted_kbs:
+                    skills_tag += f", knowledge_bases: {', '.join(mounted_kbs)}"
         if peer.active_item_id and peer.active_item_id in items_by_id:
             active_it = items_by_id[peer.active_item_id]
             fam_txt = (

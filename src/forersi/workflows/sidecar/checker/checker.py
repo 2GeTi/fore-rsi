@@ -262,6 +262,7 @@ class CheckerAgent(BaseAgent):
 
     role_name = "Checker"
     mounts_session_skills = False
+    mounts_session_knowledge_bases = False
     allows_team_messaging = False
     turn_timeout_seconds = UNATTENDED_CHECKER_TURN_TIMEOUT_SECONDS
     turn_timeout_retry_limit = 0

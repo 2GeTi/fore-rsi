@@ -21,7 +21,7 @@ from forersi.reporting import BASELINE_ID
 from forersi.reporting.frontier_lineage import rank_mature_frontier_nodes
 from forersi.utils.paths import write_private_text
 from forersi.utils.prompt_renderer import merge_prompts
-from forersi.workflow_runtimes.agent_scheduler import ModelSettings
+from forersi.workflow_runtimes.agent_scheduler import AllocationProfileTuple, ModelSettings
 from forersi.workflow_runtimes.base_agent import AgentState
 from forersi.workflow_runtimes.experiment_report import (
     EXPERIMENT_REPORT_FILENAME,
@@ -103,7 +103,7 @@ class ExperimentLeaseTable:
         self._live_worker_agents: dict[int, ExperimenterAgent] = {}
         self._pending_handoff_by_worker: dict[int, str] = {}
         self._preferred_worker_settings: dict[
-            int, tuple[ModelSettings, tuple[str, tuple[str, ...]]]
+            int, tuple[ModelSettings, AllocationProfileTuple]
         ] = {}
         self._worker_locks: dict[int, asyncio.Lock] = {}
         self._proactive_infra_agent: ExperimenterAgent | None = None
@@ -1283,6 +1283,10 @@ class ExperimentLeaseTable:
         enriched = dict(context)
         enriched.setdefault("member_specialty", agent.specialty)
         enriched.setdefault("mounted_skills", agent.mounted_skills())
+        for kb_key, kb_val in agent.seat_prompt_knowledge_context(
+            self.workflow.knowledge_base
+        ).items():
+            enriched.setdefault(kb_key, kb_val)
         enriched.setdefault("compaction_reanchor_due", compacted_now)
         enriched.setdefault(
             "principle_reanchor_paths",
@@ -2279,7 +2283,7 @@ class ExperimentLeaseTable:
             )
             self._preferred_worker_settings[worker_index] = (
                 prior_settings,
-                (agent.specialty, cfg.skills),
+                (agent.specialty, cfg.skills, cfg.knowledge_bases),
             )
             has_owned = any(lease.owner == prior_short for lease in self.active_leases.values())
             briefing = self._build_lease_handoff_briefing(agent) if has_owned else None
@@ -2505,7 +2509,7 @@ class ExperimentLeaseTable:
             target_w_idx = 0 if matched_worker_idx is None else matched_worker_idx
             self._preferred_worker_settings[target_w_idx] = (
                 prior_settings,
-                (agent.specialty, cfg.skills),
+                (agent.specialty, cfg.skills, cfg.knowledge_bases),
             )
             for lease in self.active_leases.values():
                 if lease.owner == prior_short:

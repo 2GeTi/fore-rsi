@@ -137,6 +137,7 @@ class MemberInFlightPulse:
     role: str | None = None
     specialty: str | None = None
     mounted_skills: tuple[str, ...] = ()
+    mounted_knowledge_bases: tuple[str, ...] = ()
     state: str = "unknown"
     step: str | None = None
     turn_started_at_seconds: float | None = None
@@ -203,6 +204,7 @@ class MemberInFlightPulse:
         """Serialize this pulse snapshot for `target_context` JSON artifacts."""
         data = asdict(self)
         data["mounted_skills"] = list(self.mounted_skills)
+        data["mounted_knowledge_bases"] = list(self.mounted_knowledge_bases)
         data["item_ids"] = list(self.item_ids)
         data["leased_units"] = list(self.leased_units)
         data["running_leased_units"] = list(self.running_leased_units)
@@ -357,6 +359,12 @@ class InFlightPulseMonitor:
                 if isinstance(raw_skills, list | tuple)
                 else ()
             )
+            raw_kbs = row.get("knowledge_bases")
+            mounted_kbs = (
+                tuple(dict.fromkeys(str(kb).strip() for kb in raw_kbs if str(kb).strip()))
+                if isinstance(raw_kbs, list | tuple)
+                else ()
+            )
             raw_specialty = row.get("specialty")
             specialty = (
                 raw_specialty.strip()
@@ -408,6 +416,7 @@ class InFlightPulseMonitor:
                     role=raw_role,
                     specialty=specialty,
                     mounted_skills=mounted_skills,
+                    mounted_knowledge_bases=mounted_kbs,
                     state=str(row.get("state") or "running"),
                     step=str(row["step"]) if row.get("step") else None,
                     turn_started_at_seconds=turn_started,

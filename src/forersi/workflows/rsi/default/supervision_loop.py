@@ -1033,6 +1033,14 @@ def build_inner_launch_defaults(workflow: RsiDefaultWorkflow) -> dict[str, objec
     skill_paths = [str(skill.directory) for skill in workflow.session_skills]
     for skill_path in skill_paths:
         cli_tokens.extend(["--skill", skill_path])
+    extra_outer_kbs = [
+        kb
+        for kb in workflow.session_knowledge_bases
+        if kb.slug != "rsi-default" and kb.name != "rsi-default"
+    ]
+    kb_paths = [str(kb.directory) for kb in extra_outer_kbs]
+    for kb_path in kb_paths:
+        cli_tokens.extend(["--knowledge-base", kb_path])
     defaults: dict[str, object] = {
         "workflow": workflow_target,
         "output_dir": output_dir,
@@ -1046,6 +1054,8 @@ def build_inner_launch_defaults(workflow: RsiDefaultWorkflow) -> dict[str, objec
     }
     if skill_paths:
         defaults["skills"] = [skill.slug for skill in workflow.session_skills]
+    if kb_paths:
+        defaults["knowledge_bases"] = [kb.slug for kb in extra_outer_kbs]
     return defaults
 
 
