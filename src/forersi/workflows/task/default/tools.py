@@ -84,7 +84,7 @@ from .reference_adoption import (
     format_adoption_plan_for_review,
     plan_reference_adoption,
 )
-from .state_machine import ExplorerSlot, ExplorerStep, PendingConclusionSubmission
+from .state_machine import ExperimenterStep, ExplorerSlot, ExplorerStep, PendingConclusionSubmission
 
 if TYPE_CHECKING:
     from .workflow import TaskDefaultWorkflow
@@ -1616,14 +1616,10 @@ class ExperimenterAgent(BaseAgent):
                 f"Write `{self.workflow.runbook_path}` on disk before calling `complete_environment_study`."
             )
         if resource_units is not None:
-            clean = {
-                k.strip(): v.strip() for k, v in resource_units.items() if k.strip() and v.strip()
-            }
-            if not clean:
-                raise ToolError(
-                    "`resource_units` must contain at least one non-empty unit ID and description when supplied."
-                )
-            self.workflow.experiments.update_resource_units(clean)
+            try:
+                self.workflow.experiments.update_resource_units(resource_units)
+            except ValueError as error:
+                raise ToolError(str(error)) from error
         self.completed_infra_ready = bool(infra_ready)
         self.workflow.experiments.runbook_ready = True
         self.workflow.explorers.wake_all()
@@ -1641,12 +1637,12 @@ class ExperimenterAgent(BaseAgent):
         reason: str = "",
     ) -> dict[str, object]:
         """Update live assignable `experiment_resources.units` discovered on execution hosts."""
-        clean = {k.strip(): v.strip() for k, v in resource_units.items() if k.strip() and v.strip()}
-        if not clean:
-            raise ToolError("`resource_units` must contain at least one unit ID and description.")
+        try:
+            self.workflow.experiments.update_resource_units(resource_units)
+        except ValueError as error:
+            raise ToolError(str(error)) from error
         if self.workflow.runbook_path.is_file():
             self.workflow.experiments.runbook_ready = True
-        self.workflow.experiments.update_resource_units(clean)
         return {"units": list(self.workflow.experiments.resource_units), "reason": reason.strip()}
 
     async def claim_experiment(
@@ -1655,7 +1651,17 @@ class ExperimenterAgent(BaseAgent):
         resource_ids: list[str] | None = None,
         reason: str = "",
     ) -> dict[str, object]:
-        """Atomically lease free `resource_ids` and claim a `queued_for_experiment` node."""
+        """Claim a queued node during an experiment run or check without ending the turn."""
+        calls = self.active_step_calls
+        if calls is None or calls.expected.step not in (
+            ExperimenterStep.RUN_EXPERIMENT,
+            ExperimenterStep.CHECK_EXPERIMENTS,
+        ):
+            raise ToolError(
+                "`claim_experiment` is only available during active experiment measurement turns; "
+                "finish this environment or maintenance turn first and claim queued runs on the "
+                "next measurement turn."
+            )
         try:
             lease = self.workflow.experiments.claim_units(
                 exploration_id.strip(),
@@ -1732,12 +1738,14 @@ class ExperimenterAgent(BaseAgent):
         )
         remote_units = find_units_requiring_cleanup_command(
             prospective_units,
-            self.workflow.experiments.resource_units,
+            lease.unit_descriptions
+            if lease is not None
+            else self.workflow.experiments.resource_units,
             experiment_commands=effective_commands,
         )
         if remote_units and not effective_cleanup:
             raise ToolError(
-                f"Leased cross-host/cloud unit(s) {remote_units} require a non-empty "
+                f"Remote or unidentified unit(s) {remote_units} require a non-empty "
                 "`cleanup_command` in `track_experiment` (for example `colab-pool -a <acct> "
                 "stop -s <job>` or `ssh <host> 'kill -TERM -<pgid>'`) so interrupted, "
                 "invalidated, or paused runs tear down remote compute cleanly."

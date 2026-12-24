@@ -78,6 +78,7 @@ class InterruptedRunCheckpoint(BaseModel):
 
     owner: str | None = None
     units: list[str] = Field(default_factory=list)
+    unit_descriptions: dict[str, str] = Field(default_factory=dict)
     pid: int | None = None
     note: str = ""
     cleanup_command: str = ""

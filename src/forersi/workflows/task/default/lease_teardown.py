@@ -311,7 +311,7 @@ def find_units_requiring_cleanup_command(
     *,
     experiment_commands: Iterable[str] = (),
 ) -> list[str]:
-    """Return leased `unit_ids` spanning remote SSH, cluster, or cloud pools that require `cleanup_command`."""
+    """Require cleanup for remote hosts and restored leases whose hosts are unknown."""
     normalized_units = [u.strip() for u in unit_ids if u and u.strip()]
     if not normalized_units:
         return []
@@ -322,7 +322,11 @@ def find_units_requiring_cleanup_command(
     commands_cross_host = any(OFF_BOX_COMMAND_RE.search(cmd) for cmd in experiment_commands if cmd)
     flagged: list[str] = []
     for uid in normalized_units:
-        desc = str(resource_units.get(uid, ""))
+        # Checkpoints retain the cleanup command but not withdrawn host descriptions.
+        if uid not in resource_units:
+            flagged.append(uid)
+            continue
+        desc = resource_units[uid]
         combined = f"{uid} {desc}"
         if (
             CLOUD_POOL_UNIT_RE.search(combined)

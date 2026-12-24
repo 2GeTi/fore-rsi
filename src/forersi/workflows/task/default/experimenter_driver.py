@@ -589,7 +589,10 @@ class ExperimentLeaseTable:
                         if eid not in due_ids
                     ]
                     your_resources = {
-                        uid: self.resource_units.get(uid, "")
+                        uid: self.active_leases[eid].unit_descriptions.get(
+                            uid,
+                            self.resource_units.get(uid, "Withdrawn unit (host unknown)"),
+                        )
                         for eid in live_owned_ids
                         for uid in self.active_leases[eid].units
                     }
@@ -765,6 +768,7 @@ class ExperimentLeaseTable:
             eid: InterruptedRunCheckpoint(
                 owner=lease.owner or None,
                 units=list(lease.units),
+                unit_descriptions=dict(lease.unit_descriptions),
                 pid=lease.pid,
                 note=lease.note,
                 cleanup_command=lease.cleanup_command,
@@ -969,34 +973,43 @@ class ExperimentLeaseTable:
                     self._configured_units_for_revision(recorded_rev) != configured_now
                 )
 
+        # Only the current inventory grants capacity. Active leases independently
+        # reserve their IDs in free_units(), even if a unit is registered again.
+        self.resource_units = configured_now
         if explicitly_changed:
             self.workflow.checkpoint.experiment_resource_units = {}
             self.workflow.checkpoint.experiment_resource_units_revision = 0
-            self.resource_units = self._merge_active_leased_units(configured_now)
-            return
-
-        if saved_dynamic:
-            merged = self._merge_active_leased_units(saved_dynamic)
-            self.resource_units = merged
-            self.workflow.checkpoint.experiment_resource_units = dict(merged)
+        elif saved_dynamic:
+            self.resource_units = saved_dynamic
+            self.workflow.checkpoint.experiment_resource_units = dict(saved_dynamic)
             self.workflow.checkpoint.experiment_resource_units_revision = rev.revision_number
-            return
 
-        self.resource_units = self._merge_active_leased_units(configured_now)
+    @staticmethod
+    def normalize_resource_units(units: Mapping[str, str]) -> dict[str, str]:
+        """Validate and trim a non-empty `{unit_id: description}` capacity mapping."""
+        if not units:
+            raise ValueError("`resource_units` must contain at least one unit ID and description.")
+        cleaned: dict[str, str] = {}
+        for raw_id, raw_desc in units.items():
+            unit_id = str(raw_id).strip()
+            description = str(raw_desc).strip()
+            if not unit_id or not description:
+                raise ValueError(
+                    "`resource_units` keys and descriptions must all be non-empty strings."
+                )
+            if unit_id in cleaned:
+                raise ValueError(
+                    f"`resource_units` contains duplicate unit ID {unit_id!r} after trimming whitespace."
+                )
+            cleaned[unit_id] = description
+        return cleaned
 
     def update_resource_units(self, units: Mapping[str, str]) -> None:
         """Persist dynamically registered `resource_units`, grow authorized workers, and wake `Experimenter` + `Explorer` pools."""
-        cleaned = {
-            str(k).strip(): str(v).strip()
-            for k, v in units.items()
-            if str(k).strip() and str(v).strip()
-        }
-        if not cleaned:
-            return
-        merged = self._merge_active_leased_units(cleaned)
-        self.resource_units = merged
+        cleaned = self.normalize_resource_units(units)
+        self.resource_units = cleaned
         rev = self.workflow.task.current_task
-        self.workflow.checkpoint.experiment_resource_units = dict(merged)
+        self.workflow.checkpoint.experiment_resource_units = dict(cleaned)
         self.workflow.checkpoint.experiment_resource_units_revision = (
             rev.revision_number if rev is not None else 1
         )
@@ -1040,6 +1053,7 @@ class ExperimentLeaseTable:
             self.last_infra_frontier_id and self.workflow.checkpoint.proactive_infra_ready
         )
         self.saved_agent_names = list(self.workflow.checkpoint.experimenter_pool_agents)
+        self.sync_units_from_revision()
         for eid, saved in self.workflow.checkpoint.interrupted_runs.items():
             with suppress(FileNotFoundError):
                 item = self.workflow.exploration_pool.get(eid)
@@ -1058,6 +1072,15 @@ class ExperimentLeaseTable:
                         item_id=eid,
                         owner=saved.owner or "",
                         units=tuple(saved.units),
+                        unit_descriptions={
+                            uid: (
+                                saved.unit_descriptions[uid]
+                                if uid in saved.unit_descriptions
+                                else self.resource_units[uid]
+                            )
+                            for uid in saved.units
+                            if uid in saved.unit_descriptions or uid in self.resource_units
+                        },
                         evaluation_mode=saved.evaluation_mode or "full",
                         pid=saved.pid,
                         note=saved.note,
@@ -1070,7 +1093,6 @@ class ExperimentLeaseTable:
                         experiment_commands=tuple(saved.experiment_commands),
                         estimated_seconds=saved.estimated_seconds,
                     )
-        self.sync_units_from_revision()
         for item in self.workflow.exploration_pool.list():
             eid = item.exploration_id
             if not eid:
@@ -1096,14 +1118,6 @@ class ExperimentLeaseTable:
         configured = dict(revision.task_submission.constraints.resources.experiment_resources.units)
         cleaned = {str(k).strip(): str(v).strip() for k, v in configured.items() if str(k).strip()}
         return cleaned or {"default": "Shared execution slot"}
-
-    def _merge_active_leased_units(self, base_units: Mapping[str, str]) -> dict[str, str]:
-        """Preserve any unit IDs currently held by in-flight `active_leases`."""
-        merged = dict(base_units)
-        for lease in self.active_leases.values():
-            for uid in lease.units:
-                merged.setdefault(uid, self.resource_units.get(uid, "Active leased unit"))
-        return merged
 
     def notify_queue(self) -> None:
         """Wake sleeping `Experimenter` workers immediately when queue, unit, or inbox state changes."""
@@ -1183,23 +1197,55 @@ class ExperimentLeaseTable:
     ) -> ActiveExperimentLease:
         """Atomically lease free hardware units onto `exploration_id` for `owner`."""
         eid = exploration_id.strip()
+        requested: list[str] = []
+        if resource_ids:
+            requested = [str(u).strip() for u in resource_ids]
+            if any(not u for u in requested) or len(set(requested)) != len(requested):
+                raise ValueError("Explicit `resource_ids` must be non-empty and distinct.")
+
+        available = self.free_units()
         if existing := self.active_leases.get(eid):
-            if existing.owner == owner:
+            if existing.owner != owner:
+                raise ValueError(f"Item `#{eid}` is already leased by `{existing.owner}`.")
+            if not requested or tuple(requested) == existing.units:
                 return existing
-            raise ValueError(f"Item `#{eid}` is already leased by `{existing.owner}`.")
+            unknown = [
+                u for u in requested if u not in self.resource_units and u not in existing.units
+            ]
+            if unknown:
+                raise ValueError(
+                    f"Unknown resource unit ID(s) {unknown} "
+                    f"(configured units: {list(self.resource_units)})."
+                )
+            extra_units = [u for u in requested if u not in existing.units]
+            busy = [u for u in extra_units if u not in available]
+            if busy:
+                raise ValueError(
+                    f"Requested unit(s) {busy} are currently leased (free: {available})."
+                )
+            if extra_units:
+                existing.units = (*existing.units, *extra_units)
+                for uid in extra_units:
+                    existing.unit_descriptions[uid] = self.resource_units[uid]
+                self.workflow.publish_agent_states()
+            return existing
 
         item = self.workflow.exploration_pool.get(eid)
         if item.status not in ("queued_for_experiment", "experimenting"):
             raise ValueError(f"Item `#{eid}` is `{item.status}`, not `queued_for_experiment`.")
 
-        available = self.free_units()
         needed = max(1, min(int(item.required_units or 1), len(self.resource_units)))
-        if resource_ids:
-            requested = [u.strip() for u in resource_ids if u.strip()]
+        if requested:
+            unknown = [u for u in requested if u not in self.resource_units]
+            if unknown:
+                raise ValueError(
+                    f"Unknown resource unit ID(s) {unknown} "
+                    f"(configured units: {list(self.resource_units)})."
+                )
             busy = [u for u in requested if u not in available]
             if busy:
                 raise ValueError(
-                    f"Requested unit(s) {busy} are not currently free (free: {available})."
+                    f"Requested unit(s) {busy} are currently leased (free: {available})."
                 )
             chosen_units = tuple(requested)
         else:
@@ -1219,6 +1265,7 @@ class ExperimentLeaseTable:
             item_id=eid,
             owner=owner,
             units=chosen_units,
+            unit_descriptions={uid: self.resource_units[uid] for uid in chosen_units},
             evaluation_mode=mode,
             note=note,
             due_at_monotonic=now_mono + 15.0,

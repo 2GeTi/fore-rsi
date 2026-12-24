@@ -332,6 +332,8 @@ class ActiveExperimentLease:
     started_at_epoch: float | None = None
     experiment_commands: tuple[str, ...] = ()
     estimated_seconds: int | None = None
+    # The host description can change or disappear while this run is active.
+    unit_descriptions: dict[str, str] = field(default_factory=dict)
 
     def elapsed_seconds(
         self,
