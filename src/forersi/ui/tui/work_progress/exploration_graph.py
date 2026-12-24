@@ -1041,6 +1041,14 @@ class ExplorationGraph(VirtualizedCardCanvas[RenderedCard]):
         value_style, delta_style = gain_tier_styles(
             gain_tier(primary_gain, base_gain), is_reference=is_reference
         )
+        show_baseline_delta = base_gain is not None and anchor_id not in ("", BASELINE_ID)
+        baseline_delta_style = (
+            gain_tier_styles(gain_tier(base_gain, base_gain), is_reference=is_reference)[1]
+            .removeprefix("bold ")
+            .strip()
+            if show_baseline_delta
+            else "dim"
+        )
         row = CardMetricRow(
             condition=condition,
             metric=metric,
@@ -1054,11 +1062,12 @@ class ExplorationGraph(VirtualizedCardCanvas[RenderedCard]):
             anchor_id=anchor_id,
             baseline_delta=(
                 format_card_delta(measurement.direction, base_gain)
-                if base_gain is not None and anchor_id not in ("", BASELINE_ID)
+                if show_baseline_delta and base_gain is not None
                 else ""
             ),
             value_style=value_style,
             delta_style=delta_style,
+            baseline_delta_style=baseline_delta_style,
         )
         return row, primary_gain
 

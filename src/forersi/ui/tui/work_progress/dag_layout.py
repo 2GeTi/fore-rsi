@@ -167,10 +167,10 @@ class CardMetricRow:
     """One measured metric line on an exploration card, styled but not yet column-aligned.
 
     `delta` is the net change that colors the row (vs the strongest measured parent, else `#0`)
-    and `anchor_id` names what it compares against; `baseline_delta` is the quiet cumulative
-    change vs `#0`, filled only when `anchor_id` is a non-`#0` parent so `#0` never prints twice.
-    `value_style` colors the condition, metric, and value while `delta_style` colors the signed
-    net delta on its own semantic channel.
+    and `anchor_id` names what it compares against; `baseline_delta` is the cumulative change vs
+    `#0`, filled only when `anchor_id` is a non-`#0` parent so `#0` never prints twice.
+    `value_style` colors the condition, metric, and value, `delta_style` colors the signed net
+    delta, and `baseline_delta_style` colors the cumulative `#0` delta on the same semantic scale.
     """
 
     condition: str
@@ -182,6 +182,7 @@ class CardMetricRow:
     baseline_delta: str
     value_style: str
     delta_style: str
+    baseline_delta_style: str = "dim"
 
 
 @dataclass(slots=True)
@@ -993,7 +994,7 @@ def layout_card_rows(
     """Align one card's metric rows into `<label>  <value>  <delta> #anchor  <cumulative> #0` columns.
 
     Called by `ExplorationGraph.card_body_rows` once per card so the 1-3 rows share column
-    widths. Anchor IDs appear only when some row compares against a non-`#0` node, and the dim
+    widths. Anchor IDs appear only when some row compares against a non-`#0` node, and the
     right-aligned cumulative `#0` column only on rows whose anchor is such a parent (other rows
     leave it blank). When rows overflow `inner_width`, columns shrink in readability order
     (`CARD_ROW_FIT_STEPS`: gaps, the cumulative column, significant figures, units, anchors) and
@@ -1059,11 +1060,10 @@ def layout_card_rows(
             line.append(f" {pad_cells(anchor, anchor_width)}", style="dim")
         if baseline_column_width and row.baseline_delta:
             line.append(
-                " " * gap
-                + pad_cells(row.baseline_delta, baseline_delta_width, right=True)
-                + baseline_suffix,
-                style="dim",
+                " " * gap + pad_cells(row.baseline_delta, baseline_delta_width, right=True),
+                style=row.baseline_delta_style,
             )
+            line.append(baseline_suffix, style="dim")
         line.rstrip()
         aligned.append(line)
     laid_out = iter(aligned)
@@ -1080,7 +1080,8 @@ def format_compact_metric_row(row: CardMetricRow) -> Text:
     if row.anchor_id not in ("", BASELINE_ID):
         line.append(f" #{row.anchor_id}", style="dim")
         if row.baseline_delta:
-            line.append(f"  {row.baseline_delta} #{BASELINE_ID}", style="dim")
+            line.append(f"  {row.baseline_delta}", style=row.baseline_delta_style)
+            line.append(f" #{BASELINE_ID}", style="dim")
     return line
 
 
