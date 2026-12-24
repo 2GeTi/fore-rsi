@@ -1312,8 +1312,16 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
             eid = raw_id.strip().lstrip("#")
             if eid and eid != BASELINE_ID:
                 with suppress(FileNotFoundError):
-                    self.exploration_pool.update(eid, measurements=[])
+                    self.exploration_pool.invalidate_measurements(
+                        eid,
+                        f"Watchdog invalidated measurements: {reason}",
+                    )
                     invalidated.append(eid)
+                    if (
+                        self.checkpoint.observing_candidate_id == eid
+                        and self.exploration_pool.get(eid).status != "mature"
+                    ):
+                        self.checkpoint.observing_candidate_id = None
         for raw_id in demote_mature_node_ids:
             eid = raw_id.strip().lstrip("#")
             if eid and eid != BASELINE_ID:
@@ -1323,6 +1331,7 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
                         self.exploration_pool.update(
                             eid,
                             status="retired",
+                            adopted_conditions=[],
                             branch_stop_reason=f"Demoted by Watchdog: {reason}",
                         )
                         demoted.append(eid)

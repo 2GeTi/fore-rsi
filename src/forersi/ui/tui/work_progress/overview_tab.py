@@ -1228,7 +1228,11 @@ def format_overview_item_summary(
     preferred_note = (
         (item.experiment_summary or item.analysis_summary or "")
         if status in ("experimenting", "queued_for_experiment")
-        else (item.analysis_summary or item.experiment_summary or "")
+        else (
+            (item.branch_stop_reason or item.analysis_summary or item.experiment_summary or "")
+            if muted
+            else (item.analysis_summary or item.experiment_summary or "")
+        )
     )
     localized_note = localize_system_summary(
         preferred_note,

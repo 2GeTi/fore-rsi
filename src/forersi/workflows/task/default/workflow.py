@@ -2014,7 +2014,10 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                         eid,
                         invalidation_reason=reason,
                     )
-                    self.exploration_pool.update(eid, measurements=[])
+                    self.exploration_pool.invalidate_measurements(
+                        eid,
+                        f"Watchdog invalidated measurements: {reason}",
+                    )
                     invalidated.append(eid)
         for raw_id in demote_mature_node_ids:
             eid = raw_id.strip().lstrip("#")
@@ -2025,6 +2028,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                         self.exploration_pool.update(
                             eid,
                             status="retired",
+                            adopted_conditions=[],
                             branch_stop_reason=f"Demoted by Watchdog: {reason}",
                         )
                         demoted.append(eid)

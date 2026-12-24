@@ -359,6 +359,11 @@ def build_report_exploration_rows(
         location = pool.item_directory(exploration_id, item.name).relative_to(directory)
         progress_url = quote((location / PROGRESS_FILENAME).as_posix())
         node_dur = item.node_duration_seconds(active_seconds)
+        raw_conclusion = (
+            (item.branch_stop_reason or item.analysis_summary)
+            if item.status in ("retired", "rejected")
+            else (item.analysis_summary or item.branch_stop_reason)
+        )
         explorations.append(
             {
                 "id": exploration_id,
@@ -388,9 +393,7 @@ def build_report_exploration_rows(
                     experiment_outcome(item, is_zh=is_zh, paused=paused), max_chars=200
                 ),
                 "analysis": (
-                    compact_report_cell(item.analysis_summary, max_chars=220)
-                    if item.analysis_summary
-                    else None
+                    compact_report_cell(raw_conclusion, max_chars=220) if raw_conclusion else None
                 ),
                 "adopted_conditions": item.adopted_conditions,
                 "is_baseline": exploration_id == BASELINE_ID,

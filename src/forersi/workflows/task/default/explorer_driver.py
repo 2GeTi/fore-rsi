@@ -1539,18 +1539,27 @@ class ExplorerPoolDriver:
                     patch_path,
                 )
 
-        pool_updates: dict[str, Any] = {
-            "status": "retired",
-            "branch_stop_reason": f"Blind Checker rejected ({verdict.rejection_kind}): {verdict.reason}",
-            "analysis_summary": pending.analysis_summary,
-            "checker_name": checker_name,
-            "checker_model": checker_model,
-        }
-        if pending.reusable_contributions is not None:
-            pool_updates["reusable_contributions"] = list(pending.reusable_contributions)
         if verdict.invalidate_measurements:
-            pool_updates["measurements"] = []
-        self.workflow.exploration_pool.update(eid, pool_updates)
+            self.workflow.exploration_pool.invalidate_measurements(
+                eid,
+                f"Blind Checker invalidated measurements ({verdict.rejection_kind}): {verdict.reason}",
+                retire=True,
+                pending_analysis_summary=pending.analysis_summary,
+                pending_reusable_contributions=pending.reusable_contributions,
+                checker_name=checker_name,
+                checker_model=checker_model,
+            )
+        else:
+            pool_updates: dict[str, Any] = {
+                "status": "retired",
+                "branch_stop_reason": f"Blind Checker rejected ({verdict.rejection_kind}): {verdict.reason}",
+                "analysis_summary": pending.analysis_summary,
+                "checker_name": checker_name,
+                "checker_model": checker_model,
+            }
+            if pending.reusable_contributions is not None:
+                pool_updates["reusable_contributions"] = list(pending.reusable_contributions)
+            self.workflow.exploration_pool.update(eid, pool_updates)
         append_decision_ledger_entry(
             self.workflow.session_directory,
             candidate_id=eid,

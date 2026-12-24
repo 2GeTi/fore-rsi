@@ -712,8 +712,8 @@ def format_mature_node_bullet(
 
 
 def _format_settled_node_summary(item: ExplorationItem) -> str:
-    """Prioritize causal `analysis_summary` / `branch_stop_reason` while retaining concise experiment context."""
-    causal_note = (item.analysis_summary or item.branch_stop_reason or "").strip()
+    """Prioritize `branch_stop_reason` over unaccepted `analysis_summary` on settled `retired`/`rejected` nodes."""
+    causal_note = (item.branch_stop_reason or item.analysis_summary or "").strip()
     exp_note = (item.experiment_summary or "").strip()
     if causal_note:
         if exp_note and exp_note not in causal_note and len(exp_note) <= 96:

@@ -487,9 +487,7 @@ class ForersiMaintainWorkflow(
                     chosen_base = parent_wt or base_repo
                     if chosen_base is not None:
                         base_ws = str(chosen_base)
-                    attempts_dir = (
-                        self.exploration_pool.item_directory(cid, cand.name) / "attempts"
-                    )
+                    attempts_dir = self.exploration_pool.item_directory(cid, cand.name) / "attempts"
                     seq = (
                         len(list(attempts_dir.glob("attempt-*.patch"))) + 1
                         if attempts_dir.is_dir()
@@ -638,8 +636,16 @@ class ForersiMaintainWorkflow(
             eid = raw_id.strip().lstrip("#")
             if eid and eid != BASELINE_ID:
                 with suppress(FileNotFoundError):
-                    self.exploration_pool.update(eid, measurements=[])
+                    self.exploration_pool.invalidate_measurements(
+                        eid,
+                        f"Watchdog invalidated measurements: {reason}",
+                    )
                     invalidated.append(eid)
+                    if (
+                        self.checkpoint.active_candidate_id == eid
+                        and self.exploration_pool.get(eid).status != "mature"
+                    ):
+                        self.checkpoint.active_candidate_id = None
         for raw_id in demote_mature_node_ids:
             eid = raw_id.strip().lstrip("#")
             if eid and eid != BASELINE_ID:
@@ -649,6 +655,7 @@ class ForersiMaintainWorkflow(
                         self.exploration_pool.update(
                             eid,
                             status="retired",
+                            adopted_conditions=[],
                             branch_stop_reason=f"Demoted by Watchdog: {reason}",
                         )
                         demoted.append(eid)
