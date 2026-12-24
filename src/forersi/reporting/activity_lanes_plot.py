@@ -901,6 +901,10 @@ def _build_lane_legend_entries(
     if not all_spans:
         return [], []
     fg = [sp for sp in all_spans if not sp.is_background_compute]
+    intervention_total = max(
+        sum(lane.intervention_count for lane in timeline.lanes),
+        sum(1 for sp in fg if sp.is_intervention),
+    )
     retired_outcomes = ("retired", "rejected")
     settled_outcomes = ("mature", "retired", "rejected")
     solid_specs = (
@@ -949,7 +953,13 @@ def _build_lane_legend_entries(
             "定期巡检",
             "Routine check",
         ),
-        (any(s.is_intervention for s in fg), _COLOR_INTERVENTION, 0.95, "巡检干预", "Intervention"),
+        (
+            intervention_total > 0,
+            _COLOR_INTERVENTION,
+            0.95,
+            f"巡检干预 {intervention_total} 次",
+            f"{intervention_total} {'intervention' if intervention_total == 1 else 'interventions'}",
+        ),
     )
     handles: list[Any] = []
     labels: list[str] = []
@@ -1045,7 +1055,12 @@ def _resolve_span_color_and_alpha(span: ActivitySpan, pal: ChartPalette) -> tupl
 
 
 def _format_lane_right_columns(lane: ActivityLane, *, is_zh: bool) -> tuple[str, str]:
-    """Format natural human `(activity_summary, cost_text)` columns with zero middle dots."""
+    """Format the `(active_time, cost_text)` right-gutter columns shared by every lane kind.
+
+    Oversight lanes report active time like every other lane; their intervention count lives in
+    the legend (`巡检干预 9 次`) and the orange bars, so one long `checks, interventions` phrase no
+    longer widens the whole right gutter and squeezes the score curve.
+    """
     if lane.is_configured_idle:
         return ("未运行" if is_zh else "Never ran", "$0")
 
@@ -1060,19 +1075,6 @@ def _format_lane_right_columns(lane: ActivityLane, *, is_zh: bool) -> tuple[str,
         cost_str = f"${cost:.2f}"
     else:
         cost_str = f"${cost:.3f}"
-
-    if lane.kind == "oversight":
-        n_checks = max(1, lane.pulse_count)
-        if is_zh:
-            summary = f"巡检 {n_checks} 次"
-            if lane.intervention_count > 0:
-                summary = f"{summary}，干预 {lane.intervention_count} 次"
-        else:
-            summary = f"{n_checks} {'check' if n_checks == 1 else 'checks'}"
-            if lane.intervention_count > 0:
-                iv_word = "intervention" if lane.intervention_count == 1 else "interventions"
-                summary = f"{summary}, {lane.intervention_count} {iv_word}"
-        return (summary, cost_str)
 
     summary = (
         _format_human_duration(lane.active_work_seconds, is_zh=is_zh)

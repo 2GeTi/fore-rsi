@@ -123,7 +123,6 @@ class ActivityLane:
     turns: int = 0
     cost_usd: float = 0.0
     has_cost: bool = False
-    pulse_count: int = 0
     intervention_count: int = 0
     is_configured_idle: bool = False
 
@@ -156,7 +155,6 @@ class _MemberTimelineBuilder:
     kind: RoleActivityKind
     spans: list[ActivitySpan] = field(default_factory=list)
     usage: TokenUsage = field(default_factory=TokenUsage)
-    recorded_pulses: int = 0
     recorded_interventions: int = 0
     is_configured_idle: bool = False
 
@@ -472,7 +470,6 @@ def _extract_session_lanes(
             )
             p0, p1 = project_time(float(turn_start)), project_time(own_end)
             if p1 > p0:
-                b.recorded_pulses += 1
                 b.spans.append(ActivitySpan(p0, p1, b.kind, node_id=first_nid))
 
     has_structured_activity = bool(inputs.records) or has_live_inflight
@@ -541,7 +538,6 @@ def _extract_session_lanes(
             p0, p1 = project_time(rec.start_seconds), project_time(rec.end_seconds)
             if p1 > p0:
                 nid = rec.node_ids[0] if rec.node_ids else None
-                b.recorded_pulses += 1
                 if rec.is_intervention:
                     b.recorded_interventions += 1
                 b.spans.append(
@@ -630,7 +626,6 @@ def _extract_session_lanes(
                 turns=b.usage.turns,
                 cost_usd=b.usage.cost_usd,
                 has_cost=b.usage.has_cost,
-                pulse_count=max(b.recorded_pulses, len(fg_spans)),
                 intervention_count=max(b.recorded_interventions, recorded_iv),
                 is_configured_idle=b.is_configured_idle,
             )
@@ -638,8 +633,9 @@ def _extract_session_lanes(
 
     if not any(bool(ln.spans) for ln in lanes):
         return []
-    lanes.sort(key=_lane_display_sort_key)
-    return lanes
+    seat_lanes = _merge_seat_generations(lanes)
+    seat_lanes.sort(key=_lane_display_sort_key)
+    return seat_lanes
 
 
 def _collect_structured_records(session_dir: Path) -> tuple[ActivityRecord, ...]:
@@ -817,6 +813,49 @@ def _read_configured_roles_from_task(session_dir: Path) -> list[str]:
     ]
 
 
+def _merge_seat_generations(lanes: Sequence[ActivityLane]) -> list[ActivityLane]:
+    """Fold rotated generations of one seat (`watchdog-1`, `watchdog-1-2`, ...) into one lane.
+
+    Called by `_extract_session_lanes` before sorting. Seat rotation retires a conversation right
+    as its successor starts, so generations of one seat take turns on the timeline; one lane per
+    generation left most of every row empty and pushed the score curve into a short strip. The
+    merged lane keeps the seat name (`watchdog-1`, or the bare `coordinator` for seatless roles)
+    and sums active work, spend, and interventions across generations.
+    """
+    bare_names = {(lane.lane_id.rsplit("/", 1)[0], lane.label) for lane in lanes}
+    seats: dict[tuple[str, str, int], list[ActivityLane]] = {}
+    for lane in lanes:
+        workgroup_key = lane.lane_id.rsplit("/", 1)[0]
+        stem, seat, generation = parse_member_seat_and_generation(lane.label)
+        if generation == 1 and seat > 0 and (workgroup_key, stem) in bare_names:
+            # `coordinator-2` is the second generation of the seatless `coordinator`.
+            seat = 0
+        seats.setdefault((workgroup_key, stem, seat), []).append(lane)
+
+    merged: list[ActivityLane] = []
+    for (_, stem, seat), generations in seats.items():
+        if len(generations) == 1:
+            merged.append(generations[0])
+            continue
+        first = generations[0]
+        background = [sp for ln in generations for sp in ln.spans if sp.is_background_compute]
+        foreground = [sp for ln in generations for sp in ln.spans if not sp.is_background_compute]
+        merged.append(
+            replace(
+                first,
+                label=f"{stem}-{seat}" if seat > 0 else stem,
+                spans=(*_flatten_spans(background), *_flatten_spans(foreground)),
+                active_work_seconds=round(sum(ln.active_work_seconds for ln in generations), 1),
+                turns=sum(ln.turns for ln in generations),
+                cost_usd=sum(ln.cost_usd for ln in generations),
+                has_cost=any(ln.has_cost for ln in generations),
+                intervention_count=sum(ln.intervention_count for ln in generations),
+                is_configured_idle=False,
+            )
+        )
+    return merged
+
+
 def _flatten_spans(spans: Sequence[ActivitySpan]) -> tuple[ActivitySpan, ...]:
     """Merge or clip spans via a sorted 1D sweep onto a strictly non-overlapping track."""
 
@@ -967,7 +1006,6 @@ def _bound_lane_pool_count(
             turns=sum(ln.turns for ln in folded_tail),
             cost_usd=sum(ln.cost_usd for ln in folded_tail),
             has_cost=any(ln.has_cost for ln in folded_tail),
-            pulse_count=sum(ln.pulse_count for ln in folded_tail),
             intervention_count=sum(ln.intervention_count for ln in folded_tail),
         )
         by_role[largest_key] = [*kept_ordered, folded_lane]
