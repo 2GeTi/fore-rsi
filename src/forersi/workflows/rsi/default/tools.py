@@ -335,6 +335,7 @@ class SupervisorAgent(BaseAgent):
         self.current_review: EvidenceAndDynamicsReview | None = None
         self.pending_turn_decision: SupervisionTurnDecision | None = None
         self.active_candidate_id: str | None = None
+        self.awaiting_blind_check: bool = False
 
         tools = [
             register_agent_tool(self.prepare_managed_inner_session),
@@ -363,6 +364,14 @@ class SupervisorAgent(BaseAgent):
         """Expose the active candidate workflow ID for `agent_states.json` and per-node usage."""
         return (self.active_candidate_id,) if self.active_candidate_id else ()
 
+    def has_inflight_external_wait(self) -> bool:
+        """Return `True` while waiting at zero tokens on a live running inner session or blind review."""
+        return (
+            self.awaiting_blind_check
+            or bool(self.workflow.checkpoint.pending_closeout_due)
+            or self.workflow.has_live_running_inner_session()
+        )
+
     async def prepare_managed_inner_session(
         self,
         target_inner_session: str,
@@ -379,10 +388,10 @@ class SupervisorAgent(BaseAgent):
         budget source of truth. When `inner_task_submission` or `submission_file` is supplied,
         publishes that complete inner `TaskSubmission` into `revision_1.json` so the inner
         `Coordinator` skips `PARSE_TASK` at zero LLM tokens. When a distinct inner `--task`
-        Markdown file is used (`inner_task_file` or declared in the outer charter) without
+        Markdown file is used (`inner_task_file` or declared in the outer task requirements) without
         `inner_task_submission`, links `parent_outer_session.json` without pre-seeding
         `revision_1.json` so `forersi run --detach --task <inner_task.md>` parses its own task
-        charter cleanly instead of being shadowed by outer meta-supervision defaults.
+        requirements cleanly instead of being shadowed by outer meta-supervision defaults.
         """
         outer_rev = self.workflow.task.current_task
         if outer_rev is None:
@@ -1178,7 +1187,7 @@ _INNER_TASK_FLAG_RE = re.compile(
 
 
 def _detect_distinct_inner_task_file(workflow: RsiDefaultWorkflow) -> Path | None:
-    """Return a distinct `--task <path>` declared inside the outer RSI charter, if any."""
+    """Return a distinct `--task <path>` declared inside the outer RSI task requirements, if any."""
     outer_task = workflow.config.task.resolve() if workflow.config.task is not None else None
     texts: list[str] = []
     if outer_task is not None and outer_task.is_file():

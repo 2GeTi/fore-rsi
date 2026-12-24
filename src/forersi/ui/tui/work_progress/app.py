@@ -10,9 +10,10 @@ import os
 import sqlite3
 import subprocess
 import time
+from collections.abc import Coroutine
 from contextlib import suppress
 from pathlib import Path
-from typing import ClassVar, Literal
+from typing import Any, ClassVar, Literal
 
 from rich.text import Text
 from rich.theme import Theme
@@ -23,6 +24,7 @@ from textual.containers import Horizontal, Vertical
 from textual.css.query import NoMatches, WrongType
 from textual.dom import DOMNode
 from textual.screen import ModalScreen
+from textual.timer import Timer
 from textual.widgets import Button, Static, Tab, Tabs
 
 from forersi.agent_runtimes.usage import SessionUsageSummary
@@ -127,6 +129,10 @@ from .subworkflow_sessions import (
     NodeInnerSession,
     file_stat_signature,
 )
+from .team_snapshot import (
+    PAUSED_PANE_STATES,
+    TERMINAL_PANE_STATES,
+)
 from .work_progress_runtime import (
     progress_runtime_stamp_path,
     resolve_active_progress_runtime,
@@ -222,6 +228,10 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
 
         self.refresh_lock = asyncio.Lock()
         self.refresh_pending = False
+        self._refresh_timer: Timer | None = None
+        self._controls_timer: Timer | None = None
+        self._deferred_refresh_timer: Timer | None = None
+        self._background_tasks: set[asyncio.Task[object]] = set()
         self.last_data_signature: object = None
         self.reset_viewed_session_state()
 
@@ -352,13 +362,46 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             return self.tr("Stopped")
         return None if self.show_live_progress else self.tr("Paused")
 
+    def live_exploring_subphase(
+        self,
+        item: ExplorationItem | None,
+    ) -> Literal["blind_check", "waiting"] | None:
+        """Project live `AgentTeamSnapshot` review/wait sub-phases onto `"exploring"` pool nodes."""
+        if (
+            item is None
+            or not item.exploration_id
+            or item.status != "exploring"
+            or not self.show_live_progress
+            or item.branch_stop_reason
+        ):
+            return None
+        eid = item.exploration_id
+        for member in self.team_snapshot.members:
+            if eid not in member.item_ids:
+                continue
+            if member.slot_stage == "blind_check" or member.step == "blind_check":
+                return "blind_check"
+            if member.state == "waiting":
+                return "waiting"
+            if member.state in ("running", "queued"):
+                return None
+        if eid in self.team_snapshot.pending_conclusion_ids:
+            return "waiting"
+        return None
+
     def exploration_status_label(
         self,
         status: DisplayStatus,
         item: ExplorationItem | None = None,
     ) -> str:
         """Label the saved phase and qualify it when an item or session is inactive."""
-        phase = self.status_phase_label(status)
+        subphase = self.live_exploring_subphase(item) if status == "exploring" else None
+        if subphase == "blind_check":
+            phase = self.tr("Awaiting review")
+        elif subphase == "waiting":
+            phase = self.tr("Waiting")
+        else:
+            phase = self.status_phase_label(status)
         if lifecycle := self.inactive_exploration_label(status, item):
             return self.tr("{phase} ({state})").format(phase=phase, state=lifecycle)
         return phase
@@ -506,7 +549,8 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
                 member.workgroup == "global"
                 and member.role == "Coordinator"
                 and member.rotation_recommended
-                and member.state not in ("running", "queued", "paused", "retired", "failed")
+                and member.state
+                not in ({"running", "queued"} | PAUSED_PANE_STATES | TERMINAL_PANE_STATES)
             ):
                 return member
         return None
@@ -600,19 +644,48 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             self.redraw()
         if self.graph.display:
             self.graph.focus()
-        self.set_interval(1.0, self.refresh_items)
-        self.set_interval(0.4, self.poll_ui_controls)
+        # Invariant: retain strong Timer references on `self` because Textual stores timers in a
+        # `WeakSet` and Python's `asyncio.create_task` + `StreamReaderProtocol` keep weak refs;
+        # otherwise cyclic GC can destroy `refresh_items` mid-RPC (`herdr.sock`) and freeze the UI.
+        self._refresh_timer = self.set_interval(1.0, self.refresh_items)
+        self._controls_timer = self.set_interval(0.4, self.poll_ui_controls)
         self.call_after_refresh(self.mark_graph_tabs_ready)
         self.call_after_refresh(self.apply_split)
         self.call_after_refresh(self.graph.center_initial_viewport)
+
+    def _spawn_background_task(self, coro: Coroutine[Any, Any, object]) -> asyncio.Task[object]:
+        """Track a fire-and-forget UI task on `self._background_tasks` so GC cannot cancel it early."""
+        task: asyncio.Task[object] = asyncio.create_task(coro)
+        self._background_tasks.add(task)
+        task.add_done_callback(self._background_tasks.discard)
+        return task
+
+    def _schedule_refresh(self, delay: float) -> None:
+        """Schedule a strongly referenced one-shot `refresh_items` wake after `delay` seconds."""
+        if self._deferred_refresh_timer is not None:
+            self._deferred_refresh_timer.stop()
+        self._deferred_refresh_timer = self.set_timer(delay, self.refresh_items)
 
     def mark_graph_tabs_ready(self) -> None:
         """Enable user click tracking on `#graph-tabs` once Textual's initial mount settles."""
         self.graph_tabs_ready = True
 
     async def on_unmount(self) -> None:
-        """Clear Kitty chart overlays, stop focus listeners, and close the SQLite change generator."""
+        """Clear Kitty chart overlays, stop timers/tasks and focus listeners, and close SQLite."""
         self.refresh_pending = False
+        for timer in (self._deferred_refresh_timer, self._refresh_timer, self._controls_timer):
+            if timer is not None:
+                timer.stop()
+        self._deferred_refresh_timer = None
+        self._refresh_timer = None
+        self._controls_timer = None
+        pending_tasks = tuple(self._background_tasks)
+        for task in pending_tasks:
+            if not task.done():
+                task.cancel()
+        if pending_tasks:
+            await asyncio.gather(*pending_tasks, return_exceptions=True)
+        self._background_tasks.clear()
         await self.inner_panes.close()
         force_hide = inside_forersi_pane()
         if hasattr(self, "charts_view"):
@@ -857,7 +930,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             and inside_forersi_pane()
         ):
             self.auto_resumed_quota_sigs.add(snapshot.root_workflow_signature)
-            self.call_later(lambda: asyncio.create_task(self.action_resume_session()))
+            self.call_later(lambda: self._spawn_background_task(self.action_resume_session()))
 
         if (
             self.stopping_mode == "pause" and self.root_workflow_state != WorkflowState.RUNNING
@@ -894,6 +967,12 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
 
         if changed or (self.selected is None and (self.items or self.report_paths)):
             self.redraw()
+            if (
+                snapshot.pool_changed
+                and self.active_graph_mode != "charts"
+                and hasattr(self.charts_view, "prewarm_selected_chart")
+            ):
+                self.charts_view.prewarm_selected_chart()
         elif clock_changed:
             self.update_cost_badge()
             if self.details_visible and self.details.tab == "cost-tab":
@@ -928,7 +1007,11 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             old_id = selection.exploration_id if isinstance(selection, ExplorationItem) else None
             selection = next((item for item in visible if item.exploration_id == old_id), None)
             if selection is None:
-                selection = visible[0] if visible else next(iter(self.report_paths), None)
+                selection = (
+                    visible[0]
+                    if visible
+                    else (self.report_paths[-1] if self.report_paths else None)
+                )
         if not nodes_equal(selection, self.selected):
             self.details.reset_node_state()
         self.selected = selection
@@ -1221,6 +1304,8 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
 
     async def poll_ui_controls(self) -> None:
         """Coalesce language sync, host theme sync, SSH client mode, and sidebar request-file checks."""
+        if self.check_stamp_reload():
+            return
         self.sync_language()
         await self.sync_client_theme()
         ssh_now = client_ssh_active(self.root_session_directory)
@@ -1340,7 +1425,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         if outcome.switch_session_dir is not None:
             switch_dir = outcome.switch_session_dir
             self.call_later(
-                lambda: asyncio.create_task(self.action_open_budget_settings(switch_dir))
+                lambda: self._spawn_background_task(self.action_open_budget_settings(switch_dir))
             )
             return
         if not outcome.saved:
@@ -1421,7 +1506,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         self.notify(self.tr("Resuming workflow…"))
         self.last_pause_toast_at = 0.0
         if await resume_child_session(resolved_target):
-            self.set_timer(0.8, self.refresh_items)
+            self._schedule_refresh(0.8)
 
     async def action_resume_viewed_session(self) -> None:
         """Resume a stopped session, or confirm in-place Coordinator refresh when live and degraded."""
@@ -1513,7 +1598,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
                 root_workflow_state=self.root_workflow_state,
                 root_standby_live=self.root_standby_live,
             )
-            self.set_timer(0.3, self.refresh_items)
+            self._schedule_refresh(0.3)
         except (OSError, sqlite3.Error, ValueError, RuntimeError) as exc:
             self.stopping_mode = None
             await self.sync_sidebar_resume_metadata()
@@ -1531,7 +1616,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
                 self.root_session_directory,
                 root_standby_live=self.root_standby_live,
             )
-            self.set_timer(delay, self.refresh_items)
+            self._schedule_refresh(delay)
         except (OSError, subprocess.SubprocessError, ValueError, RuntimeError) as exc:
             self.notify(str(exc), severity="error")
         finally:
@@ -1620,8 +1705,11 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
 
     def sync_tab_labels(self) -> None:
         """Synchronize tab labels for `self.language`."""
+        graph_label = (
+            "Oversight steps" if (not self.items and self.report_paths) else "Exploration graph"
+        )
         for tab_id, label in (
-            ("exploration-graph-tab", "Exploration graph"),
+            ("exploration-graph-tab", graph_label),
             ("team-graph-tab", "Agent team"),
             ("charts-graph-tab", "Progress charts"),
             ("overview-tab", "Overview"),

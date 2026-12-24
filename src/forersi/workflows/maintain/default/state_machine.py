@@ -241,7 +241,7 @@ def build_slice_relay_turn1_briefing(
         facts.append(
             VerifiedFact(
                 source=str(intent_file),
-                fact="Complete original user charter, steering updates, and unmet acceptance targets (`shared/operator_intent.md`).",
+                fact="Complete user task requirements, notes, and unmet acceptance targets (`shared/operator_intent.md`).",
             )
         )
     if summary_of_evidence.strip():
@@ -288,11 +288,10 @@ def build_slice_relay_turn1_briefing(
         default_topics=("code_style", "code_review"),
     )
     principles = [
-        "Proactively inspect firsthand raw content (complete target/caller source modules `<= 800` "
-        "lines in parallel, `git log -S/-L`, and raw probe/process outputs rather than summaries "
-        "or counters), re-read full primary principle and code/doc style files without waiting for "
-        "external reminders, and explicitly state the governing principles aloud in your slice and "
-        "settlement summaries.",
+        "Inspect firsthand raw content (complete target/caller source modules `<= 800` lines in "
+        "parallel, `git log -S/-L`, and raw probe/process outputs rather than summaries or "
+        "counters) and re-read full primary principle and code/doc style files when touching "
+        "sensitive surfaces.",
         "Stand on proven upstream specs, current official framework tutorials, and flagship open-source designs rather than reinventing "
         "rough wheels from memory; keep modules cohesive and single-owner with PEP 8 `_name` private internals paired with `__all__`, without shallow single-caller "
         "micro-helpers, compatibility shims, fallback stacks, or single-line code-golf "

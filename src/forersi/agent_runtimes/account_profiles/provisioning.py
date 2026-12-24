@@ -60,9 +60,10 @@ CLAUDE_SECRET_SETTINGS_KEYS: frozenset[str] = frozenset(
     {"apiKeyHelper", "awsAuthRefresh", "gcpAuthRefresh"}
 )
 HARNESS_AMBIENT_API_KEYS: dict[str, tuple[str, ...]] = {
-    "codex": ("OPENAI_API_KEY",),
-    "claude": tuple(CLAUDE_SECRET_ENV_KEYS),
-    "pi": PI_AMBIENT_KEY_ENV_VARS,
+    "antigravity": ("GEMINI_API_KEY", "GEMINI_API_KEYS"),
+    "codex": ("OPENAI_API_KEY", "OPENAI_API_KEYS"),
+    "claude": (*CLAUDE_SECRET_ENV_KEYS, "ANTHROPIC_API_KEYS"),
+    "pi": (*PI_AMBIENT_KEY_ENV_VARS, "PI_API_KEYS"),
 }
 PROFILE_STAMP_CACHE: dict[Path, tuple[int, int, tuple[str, int, int]]] = {}
 

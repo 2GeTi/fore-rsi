@@ -23,6 +23,8 @@ from contextlib import suppress
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 
+import psutil
+
 from forersi.agent_runtimes.saved_transcript import list_saved_member_transcript_files
 from forersi.agent_runtimes.usage import collect_session_usage
 from forersi.agent_runtimes.usage_store import MemberUsage, stat_sig
@@ -109,6 +111,15 @@ PRINCIPLE_REANCHOR_TOKENS = (
     "blind_review.md",
 )
 EXIT_CODE_RE = re.compile(r"(?:exit[ _-]?code|returncode)\s*[:=]\s*(-?\d+)", re.IGNORECASE)
+_PASSIVE_CHURN_EXEMPT_STEPS = frozenset(
+    {
+        "await_experiment",
+        "check_experiments",
+        "blind_check",
+    }
+)
+_HARD_EMERGENCY_ERROR_STREAK = 10
+_HARD_EMERGENCY_REPEATED_SIGNATURE_STREAK = 8
 
 
 @dataclass(frozen=True, slots=True)
@@ -117,8 +128,11 @@ class MemberInFlightPulse:
 
     member: str
     role: str | None = None
+    specialty: str | None = None
+    mounted_skills: tuple[str, ...] = ()
     state: str = "unknown"
     step: str | None = None
+    turn_started_at_seconds: float | None = None
     item_ids: tuple[str, ...] = ()
     transcript_path: str | None = None
     transcript_bytes: int = 0
@@ -127,6 +141,12 @@ class MemberInFlightPulse:
     latest_prompt_tokens: int = 0
     compaction_events: int = 0
     call_count: int = 0
+    turn_tool_calls: int = 0
+    turn_read_calls: int = 0
+    turn_write_calls: int = 0
+    turn_exec_calls: int = 0
+    turn_file_slice_reads: int = 0
+    turn_micro_slice_reads: int = 0
     tool_calls_total: int = 0
     read_calls: int = 0
     write_calls: int = 0
@@ -136,6 +156,9 @@ class MemberInFlightPulse:
     external_fetch_commands: int = 0
     file_slice_reads: int = 0
     micro_slice_reads: int = 0
+    leased_units: tuple[str, ...] = ()
+    running_leased_units: tuple[str, ...] = ()
+    idle_leased_units: tuple[str, ...] = ()
     visual_assets_generated: int = 0
     visual_asset_reads: int = 0
     principle_read_count: int = 0
@@ -160,12 +183,26 @@ class MemberInFlightPulse:
             else 0.0
         )
 
+    @property
+    def turn_micro_slice_ratio(self) -> float:
+        """Share of current-turn explicit slice reads inspecting at most 120 lines."""
+        return (
+            round(self.turn_micro_slice_reads / self.turn_file_slice_reads, 3)
+            if self.turn_file_slice_reads
+            else 0.0
+        )
+
     def to_dict(self) -> dict[str, object]:
         """Serialize this pulse snapshot for `target_context` JSON artifacts."""
         data = asdict(self)
+        data["mounted_skills"] = list(self.mounted_skills)
         data["item_ids"] = list(self.item_ids)
+        data["leased_units"] = list(self.leased_units)
+        data["running_leased_units"] = list(self.running_leased_units)
+        data["idle_leased_units"] = list(self.idle_leased_units)
         data["active_cost_usd"] = round(self.active_cost_usd, 6)
         data["micro_slice_ratio"] = self.micro_slice_ratio
+        data["turn_micro_slice_ratio"] = self.turn_micro_slice_ratio
         return data
 
 
@@ -177,19 +214,30 @@ class InFlightWakeCriteria:
     min_repeated_error_signature_streak: int = 6
     min_unprobed_writes: int = 6
     min_unprobed_added_lines: int = 240
-    step_churn_tool_calls: int = 24
+    step_churn_tool_calls: int = 40
+    max_turn_micro_slice_reads: int = 16
+    min_idle_lease_turn_calls: int = 14
+    min_idle_lease_micro_slice_reads: int = 10
     min_workspace_growth_added_lines: int = 200
     min_workspace_untracked_files: int = 4
 
 
 @dataclass(slots=True)
 class TranscriptIncrementalCursor:
-    """Per-file incremental `seek()` cursor and accumulated tool/error counters."""
+    """Per-file incremental `seek()` cursor with decoupled current-turn and cumulative counters."""
 
     inode: int = 0
     mtime_ns: int = 0
     offset: int = 0
     file_size: int = 0
+    turn_index: int = 0
+    in_turn_preamble: bool = False
+    turn_tool_calls: int = 0
+    turn_read_calls: int = 0
+    turn_write_calls: int = 0
+    turn_exec_calls: int = 0
+    turn_file_slice_reads: int = 0
+    turn_micro_slice_reads: int = 0
     tool_calls_total: int = 0
     read_calls: int = 0
     write_calls: int = 0
@@ -222,9 +270,12 @@ class MemberWakeWatermark:
     error_streak_watermark: int = 0
     unprobed_writes_watermark: int = 0
     unprobed_lines_watermark: int = 0
-    step_anchor: tuple[str, tuple[str, ...]] = ("", ())
-    step_baseline_tool_calls: int = 0
-    step_churn_watermark: int = 0
+    turn_anchor: tuple[str, tuple[str, ...], float | None] = ("", (), None)
+    last_turn_tool_calls: int = 0
+    turn_churn_watermark: int = 0
+    turn_micro_slice_watermark: int = 0
+    idle_lease_calls_watermark: int = 0
+    idle_lease_slices_watermark: int = 0
     workspace_path: str = ""
     workspace_growth_lines_watermark: int = 0
     workspace_untracked_watermark: int = 0
@@ -270,6 +321,7 @@ class InFlightPulseMonitor:
         if not active_rows:
             return ()
 
+        leases_by_owner = _read_live_leases_by_owner(resolved_session)
         resolved_items = (
             list(items) if items is not None else read_pool_items_safe(resolved_session)
         )
@@ -284,12 +336,37 @@ class InFlightPulseMonitor:
             member_name = str(row.get("member") or "").strip()
             if not member_name:
                 continue
+            raw_turn_started = row.get("turn_started_at_seconds")
+            turn_started = (
+                float(raw_turn_started)
+                if isinstance(raw_turn_started, int | float)
+                and not isinstance(raw_turn_started, bool)
+                else None
+            )
             raw_ids = row.get("item_ids")
             item_ids = (
                 tuple(str(cid) for cid in raw_ids if str(cid).strip())
                 if isinstance(raw_ids, (list, tuple))
                 else ()
             )
+            raw_skills = row.get("skills")
+            mounted_skills = (
+                tuple(dict.fromkeys(str(s).strip() for s in raw_skills if str(s).strip()))
+                if isinstance(raw_skills, list | tuple)
+                else ()
+            )
+            raw_specialty = row.get("specialty")
+            specialty = (
+                raw_specialty.strip()
+                if isinstance(raw_specialty, str) and raw_specialty.strip()
+                else None
+            )
+            short_name = member_name.rsplit("/", 1)[-1]
+            running_units, idle_units = leases_by_owner.get(
+                member_name,
+                leases_by_owner.get(short_name, ((), ())),
+            )
+            all_leased_units = tuple(dict.fromkeys((*running_units, *idle_units)))
             member_usage = members_by_name.get(member_name)
             prompt_trace = member_usage.active_prompt_trace if member_usage is not None else None
             compactions_now = prompt_trace.compaction_events if prompt_trace is not None else 0
@@ -318,8 +395,11 @@ class InFlightPulseMonitor:
                 MemberInFlightPulse(
                     member=member_name,
                     role=str(row["role"]) if row.get("role") else None,
+                    specialty=specialty,
+                    mounted_skills=mounted_skills,
                     state=str(row.get("state") or "running"),
                     step=str(row["step"]) if row.get("step") else None,
+                    turn_started_at_seconds=turn_started,
                     item_ids=item_ids,
                     transcript_path=str(tx_path) if tx_path is not None else None,
                     transcript_bytes=cursor.file_size if cursor is not None else 0,
@@ -336,6 +416,16 @@ class InFlightPulseMonitor:
                         prompt_trace.compaction_events if prompt_trace is not None else 0
                     ),
                     call_count=prompt_trace.call_count if prompt_trace is not None else 0,
+                    turn_tool_calls=cursor.turn_tool_calls if cursor is not None else 0,
+                    turn_read_calls=cursor.turn_read_calls if cursor is not None else 0,
+                    turn_write_calls=cursor.turn_write_calls if cursor is not None else 0,
+                    turn_exec_calls=cursor.turn_exec_calls if cursor is not None else 0,
+                    turn_file_slice_reads=(
+                        cursor.turn_file_slice_reads if cursor is not None else 0
+                    ),
+                    turn_micro_slice_reads=(
+                        cursor.turn_micro_slice_reads if cursor is not None else 0
+                    ),
                     tool_calls_total=cursor.tool_calls_total if cursor is not None else 0,
                     read_calls=cursor.read_calls if cursor is not None else 0,
                     write_calls=cursor.write_calls if cursor is not None else 0,
@@ -349,6 +439,9 @@ class InFlightPulseMonitor:
                     ),
                     file_slice_reads=cursor.file_slice_reads if cursor is not None else 0,
                     micro_slice_reads=cursor.micro_slice_reads if cursor is not None else 0,
+                    leased_units=all_leased_units,
+                    running_leased_units=running_units,
+                    idle_leased_units=idle_units,
                     visual_assets_generated=(
                         cursor.visual_assets_generated if cursor is not None else 0
                     ),
@@ -401,19 +494,26 @@ class InFlightPulseMonitor:
             for pulse in pulses:
                 key = (session_key, pulse.member)
                 tx = pulse.transcript_path or ""
-                step_anchor = ((pulse.step or "").strip().lower(), pulse.item_ids)
+                turn_anchor = (
+                    (pulse.step or "").strip().lower(),
+                    pulse.item_ids,
+                    pulse.turn_started_at_seconds,
+                )
                 ws = pulse.workspace_path or ""
                 prior = self.wake_watermarks.get(key)
                 same_tx = prior is not None and prior.transcript_path == tx
-                same_step = same_tx and prior is not None and prior.step_anchor == step_anchor
+                same_turn = (
+                    same_tx
+                    and prior is not None
+                    and prior.turn_anchor == turn_anchor
+                    and pulse.turn_tool_calls >= prior.last_turn_tool_calls
+                )
                 same_ws = bool(ws) and prior is not None and prior.workspace_path == ws
                 self.wake_watermarks[key] = MemberWakeWatermark(
                     transcript_path=tx,
                     compaction_events=pulse.compaction_events,
                     alerted_compaction_count=(
-                        prior.alerted_compaction_count
-                        if same_tx and prior is not None
-                        else 0
+                        prior.alerted_compaction_count if same_tx and prior is not None else 0
                     ),
                     error_streak_watermark=max(
                         pulse.consecutive_tool_error_streak,
@@ -423,16 +523,19 @@ class InFlightPulseMonitor:
                     unprobed_lines_watermark=(
                         pulse.workspace_added_lines if pulse.writes_since_last_exec > 0 else 0
                     ),
-                    step_anchor=step_anchor,
-                    step_baseline_tool_calls=(
-                        prior.step_baseline_tool_calls
-                        if same_step and prior is not None
-                        else (pulse.tool_calls_total if prior is not None else 0)
+                    turn_anchor=turn_anchor,
+                    last_turn_tool_calls=pulse.turn_tool_calls,
+                    turn_churn_watermark=(
+                        prior.turn_churn_watermark if same_turn and prior is not None else 0
                     ),
-                    step_churn_watermark=(
-                        prior.step_churn_watermark
-                        if same_step and prior is not None
-                        else 0
+                    turn_micro_slice_watermark=(
+                        prior.turn_micro_slice_watermark if same_turn and prior is not None else 0
+                    ),
+                    idle_lease_calls_watermark=(
+                        prior.idle_lease_calls_watermark if same_turn and prior is not None else 0
+                    ),
+                    idle_lease_slices_watermark=(
+                        prior.idle_lease_slices_watermark if same_turn and prior is not None else 0
                     ),
                     workspace_path=ws,
                     workspace_growth_lines_watermark=(
@@ -441,9 +544,7 @@ class InFlightPulseMonitor:
                         else 0
                     ),
                     workspace_untracked_watermark=(
-                        prior.workspace_untracked_watermark
-                        if same_ws and prior is not None
-                        else 0
+                        prior.workspace_untracked_watermark if same_ws and prior is not None else 0
                     ),
                 )
 
@@ -452,23 +553,25 @@ class InFlightPulseMonitor:
         session_key: str,
         pulses: Sequence[MemberInFlightPulse],
         *,
+        criteria: InFlightWakeCriteria | None = None,
         exempt_edit_roles: frozenset[str] | set[str] = frozenset(),
+        suppress_routine_members: frozenset[str] | set[str] = frozenset(),
     ) -> list[str]:
         """Return watermark-debounced mid-turn supervisor wakeup reasons for `pulses`."""
         signals: list[str] = []
-        criteria = self.criteria
+        active_criteria = criteria or self.criteria
         with self.lock:
             for pulse in pulses:
                 key = (session_key, pulse.member)
                 watermark = self.wake_watermarks.get(key)
                 transcript_key = pulse.transcript_path or ""
                 step_key = (pulse.step or "").strip().lower()
-                step_anchor = (step_key, pulse.item_ids)
+                turn_anchor = (step_key, pulse.item_ids, pulse.turn_started_at_seconds)
                 workspace_key = pulse.workspace_path or ""
                 if watermark is None or watermark.transcript_path != transcript_key:
                     watermark = MemberWakeWatermark(
                         transcript_path=transcript_key,
-                        step_anchor=step_anchor,
+                        turn_anchor=turn_anchor,
                         workspace_path=workspace_key,
                         workspace_growth_lines_watermark=(
                             watermark.workspace_growth_lines_watermark
@@ -491,32 +594,43 @@ class InFlightPulseMonitor:
                     )
                     self.wake_watermarks[key] = watermark
                 else:
-                    if watermark.step_anchor != step_anchor:
-                        watermark.step_anchor = step_anchor
-                        watermark.step_baseline_tool_calls = pulse.tool_calls_total
-                        watermark.step_churn_watermark = 0
-                    elif pulse.tool_calls_total < watermark.step_baseline_tool_calls:
-                        watermark.step_baseline_tool_calls = 0
-                        watermark.step_churn_watermark = 0
+                    if (
+                        watermark.turn_anchor != turn_anchor
+                        or pulse.turn_tool_calls < watermark.last_turn_tool_calls
+                    ):
+                        watermark.turn_anchor = turn_anchor
+                        watermark.turn_churn_watermark = 0
+                        watermark.turn_micro_slice_watermark = 0
+                        watermark.idle_lease_calls_watermark = 0
+                        watermark.idle_lease_slices_watermark = 0
                     if watermark.workspace_path != workspace_key:
                         watermark.workspace_path = workspace_key
                         watermark.workspace_growth_lines_watermark = 0
                         watermark.workspace_untracked_watermark = 0
+                watermark.last_turn_tool_calls = pulse.turn_tool_calls
 
                 compaction_advanced = pulse.compaction_events > watermark.compaction_events
                 if compaction_advanced:
                     watermark.compaction_events = pulse.compaction_events
 
+                routine_suppressed = pulse.member in suppress_routine_members
                 streak = max(
                     pulse.consecutive_tool_error_streak,
                     pulse.repeated_error_signature_streak,
                 )
                 if pulse.compaction_events > watermark.alerted_compaction_count:
                     high_water_refilled = pulse.latest_prompt_tokens >= 435_000
+                    unprobed_compaction_floor = (
+                        active_criteria.min_unprobed_writes
+                        if active_criteria.min_unprobed_writes > 0
+                        else 6
+                    )
                     if pulse.compaction_events >= 3 and (
                         high_water_refilled
-                        or pulse.compaction_events >= 4
-                        or pulse.writes_since_last_exec >= criteria.min_unprobed_writes
+                        or (
+                            not routine_suppressed
+                            and pulse.writes_since_last_exec >= unprobed_compaction_floor
+                        )
                     ):
                         watermark.alerted_compaction_count = pulse.compaction_events
                         signals.append(
@@ -528,11 +642,27 @@ class InFlightPulseMonitor:
                 if streak == 0:
                     watermark.error_streak_watermark = 0
                 else:
+                    sig_floor = (
+                        _HARD_EMERGENCY_REPEATED_SIGNATURE_STREAK
+                        if routine_suppressed
+                        or active_criteria.min_repeated_error_signature_streak <= 0
+                        else min(
+                            active_criteria.min_repeated_error_signature_streak,
+                            _HARD_EMERGENCY_REPEATED_SIGNATURE_STREAK,
+                        )
+                    )
+                    err_floor = (
+                        _HARD_EMERGENCY_ERROR_STREAK
+                        if routine_suppressed or active_criteria.min_error_streak <= 0
+                        else min(
+                            active_criteria.min_error_streak,
+                            _HARD_EMERGENCY_ERROR_STREAK,
+                        )
+                    )
                     effective_error_floor = (
-                        criteria.min_repeated_error_signature_streak
-                        if pulse.repeated_error_signature_streak
-                        >= criteria.min_repeated_error_signature_streak
-                        else criteria.min_error_streak
+                        sig_floor
+                        if pulse.repeated_error_signature_streak >= sig_floor
+                        else err_floor
                     )
                     next_error_target = max(
                         effective_error_floor,
@@ -545,17 +675,22 @@ class InFlightPulseMonitor:
                         )
 
                 role_name = (pulse.role or "").strip()
+                is_coordinator = (
+                    role_name.lower() == "coordinator"
+                    or pulse.member == "global/coordinator"
+                    or pulse.member.endswith("/coordinator")
+                )
                 is_edit_exempt = bool(role_name and role_name in exempt_edit_roles)
-                if pulse.writes_since_last_exec == 0 or is_edit_exempt:
+                if pulse.writes_since_last_exec == 0 or is_edit_exempt or is_coordinator:
                     watermark.unprobed_writes_watermark = 0
                     watermark.unprobed_lines_watermark = 0
-                else:
+                elif not routine_suppressed and active_criteria.min_unprobed_writes > 0:
                     writes_target = max(
-                        criteria.min_unprobed_writes,
+                        active_criteria.min_unprobed_writes,
                         watermark.unprobed_writes_watermark * 2,
                     )
                     lines_target = max(
-                        criteria.min_unprobed_added_lines,
+                        active_criteria.min_unprobed_added_lines,
                         watermark.unprobed_lines_watermark * 2,
                     )
                     if (
@@ -571,77 +706,148 @@ class InFlightPulseMonitor:
                         )
 
                 if (
-                    criteria.step_churn_tool_calls > 0
+                    not routine_suppressed
+                    and active_criteria.step_churn_tool_calls > 0
                     and not is_edit_exempt
+                    and not is_coordinator
                     and pulse.state == "running"
-                    and step_key not in ("await_experiment", "blind_check")
+                    and step_key not in _PASSIVE_CHURN_EXEMPT_STEPS
                 ):
-                    step_tool_calls = max(
-                        0,
-                        pulse.tool_calls_total - watermark.step_baseline_tool_calls,
-                    )
-                    churn_stride = criteria.step_churn_tool_calls
+                    turn_calls = pulse.turn_tool_calls
+                    churn_stride = active_criteria.step_churn_tool_calls
                     next_churn_target = (
-                        watermark.step_churn_watermark + churn_stride
-                        if watermark.step_churn_watermark > 0
+                        watermark.turn_churn_watermark + churn_stride
+                        if watermark.turn_churn_watermark > 0
                         else churn_stride
                     )
-                    if step_tool_calls >= next_churn_target:
-                        watermark.step_churn_watermark = (
-                            step_tool_calls // churn_stride
-                        ) * churn_stride
+                    if turn_calls >= next_churn_target:
+                        watermark.turn_churn_watermark = (turn_calls // churn_stride) * churn_stride
                         signals.append(
                             f"inflight_step_churn_checkpoint({pulse.member},"
                             f"step={pulse.step or 'active'},"
-                            f"step_tool_calls={step_tool_calls},"
-                            f"calls={pulse.call_count})"
+                            f"turn_tool_calls={turn_calls},"
+                            f"turn_reads={pulse.turn_read_calls},"
+                            f"turn_micro_slices={pulse.turn_micro_slice_reads},"
+                            f"total_tool_calls={pulse.tool_calls_total})"
                         )
 
-                if workspace_key and not is_edit_exempt:
+                if (
+                    not routine_suppressed
+                    and active_criteria.max_turn_micro_slice_reads > 0
+                    and not is_edit_exempt
+                    and not is_coordinator
+                    and pulse.state == "running"
+                    and step_key not in _PASSIVE_CHURN_EXEMPT_STEPS
+                ):
+                    turn_slices = pulse.turn_micro_slice_reads
+                    slice_stride = active_criteria.max_turn_micro_slice_reads
+                    next_slice_churn_target = (
+                        watermark.turn_micro_slice_watermark + slice_stride
+                        if watermark.turn_micro_slice_watermark > 0
+                        else slice_stride
+                    )
+                    if turn_slices >= next_slice_churn_target:
+                        watermark.turn_micro_slice_watermark = (
+                            turn_slices // slice_stride
+                        ) * slice_stride
+                        signals.append(
+                            f"inflight_micro_slice_churn({pulse.member},"
+                            f"step={pulse.step or 'active'},"
+                            f"turn_micro_slices={turn_slices},"
+                            f"turn_file_slices={pulse.turn_file_slice_reads},"
+                            f"turn_reads={pulse.turn_read_calls})"
+                        )
+
+                if (
+                    pulse.idle_leased_units
+                    and not is_edit_exempt
+                    and not is_coordinator
+                    and pulse.state == "running"
+                ):
+                    idle_slice_stride = max(1, active_criteria.min_idle_lease_micro_slice_reads)
+                    idle_call_stride = max(1, active_criteria.min_idle_lease_turn_calls)
+                    next_slice_target = (
+                        watermark.idle_lease_slices_watermark + idle_slice_stride
+                        if watermark.idle_lease_slices_watermark > 0
+                        else idle_slice_stride
+                    )
+                    next_call_target = (
+                        watermark.idle_lease_calls_watermark + idle_call_stride
+                        if watermark.idle_lease_calls_watermark > 0
+                        else idle_call_stride
+                    )
+                    crossed_slices = (
+                        active_criteria.min_idle_lease_micro_slice_reads > 0
+                        and pulse.turn_micro_slice_reads >= next_slice_target
+                    )
+                    crossed_calls = (
+                        active_criteria.min_idle_lease_turn_calls > 0
+                        and pulse.turn_tool_calls >= next_call_target
+                        and pulse.turn_read_calls > pulse.turn_exec_calls
+                    )
+                    if crossed_slices or crossed_calls:
+                        if crossed_slices:
+                            watermark.idle_lease_slices_watermark = (
+                                pulse.turn_micro_slice_reads // idle_slice_stride
+                            ) * idle_slice_stride
+                        if crossed_calls:
+                            watermark.idle_lease_calls_watermark = (
+                                pulse.turn_tool_calls // idle_call_stride
+                            ) * idle_call_stride
+                        signals.append(
+                            f"inflight_idle_lease_churn({pulse.member},"
+                            f"step={pulse.step or 'active'},"
+                            f"idle_units={list(pulse.idle_leased_units)},"
+                            f"turn_tool_calls={pulse.turn_tool_calls},"
+                            f"turn_reads={pulse.turn_read_calls},"
+                            f"turn_micro_slices={pulse.turn_micro_slice_reads})"
+                        )
+
+                if workspace_key and not is_edit_exempt and not is_coordinator:
                     if pulse.workspace_added_lines == 0:
                         watermark.workspace_growth_lines_watermark = 0
                     if pulse.workspace_untracked_files == 0:
                         watermark.workspace_untracked_watermark = 0
-
-                    growth_lines_target = (
-                        max(
-                            criteria.min_workspace_growth_added_lines,
-                            watermark.workspace_growth_lines_watermark * 2,
-                        )
-                        if criteria.min_workspace_growth_added_lines > 0
-                        else 0
-                    )
-                    untracked_target = (
-                        max(
-                            criteria.min_workspace_untracked_files,
-                            watermark.workspace_untracked_watermark * 2,
-                        )
-                        if criteria.min_workspace_untracked_files > 0
-                        else 0
-                    )
-                    crossed_growth_lines = (
-                        growth_lines_target > 0
-                        and pulse.workspace_added_lines >= growth_lines_target
-                    )
-                    crossed_untracked = (
-                        untracked_target > 0
-                        and pulse.workspace_untracked_files >= untracked_target
-                    )
-                    if crossed_growth_lines or crossed_untracked:
-                        if crossed_growth_lines:
-                            watermark.workspace_growth_lines_watermark = (
-                                pulse.workspace_added_lines
+                    if not routine_suppressed:
+                        growth_lines_target = (
+                            max(
+                                active_criteria.min_workspace_growth_added_lines,
+                                watermark.workspace_growth_lines_watermark * 2,
                             )
-                        if crossed_untracked:
-                            watermark.workspace_untracked_watermark = (
-                                pulse.workspace_untracked_files
-                            )
-                        signals.append(
-                            f"inflight_workspace_growth_review({pulse.member},"
-                            f"added_lines={pulse.workspace_added_lines},"
-                            f"untracked_files={pulse.workspace_untracked_files},"
-                            f"files_changed={pulse.workspace_files_changed})"
+                            if active_criteria.min_workspace_growth_added_lines > 0
+                            else 0
                         )
+                        untracked_target = (
+                            max(
+                                active_criteria.min_workspace_untracked_files,
+                                watermark.workspace_untracked_watermark * 2,
+                            )
+                            if active_criteria.min_workspace_untracked_files > 0
+                            else 0
+                        )
+                        crossed_growth_lines = (
+                            growth_lines_target > 0
+                            and pulse.workspace_added_lines >= growth_lines_target
+                        )
+                        crossed_untracked = (
+                            untracked_target > 0
+                            and pulse.workspace_untracked_files >= untracked_target
+                        )
+                        if crossed_growth_lines or crossed_untracked:
+                            if crossed_growth_lines:
+                                watermark.workspace_growth_lines_watermark = (
+                                    pulse.workspace_added_lines
+                                )
+                            if crossed_untracked:
+                                watermark.workspace_untracked_watermark = (
+                                    pulse.workspace_untracked_files
+                                )
+                            signals.append(
+                                f"inflight_workspace_growth_review({pulse.member},"
+                                f"added_lines={pulse.workspace_added_lines},"
+                                f"untracked_files={pulse.workspace_untracked_files},"
+                                f"files_changed={pulse.workspace_files_changed})"
+                            )
         return signals
 
     def advance_transcript_cursor(
@@ -787,6 +993,20 @@ class InFlightPulseMonitor:
         return result
 
 
+def _reset_cursor_turn_counters(cursor: TranscriptIncrementalCursor) -> None:
+    """Start a fresh single-turn tool counter window on a new root user prompt."""
+    if cursor.in_turn_preamble:
+        return
+    cursor.turn_index += 1
+    cursor.in_turn_preamble = True
+    cursor.turn_tool_calls = 0
+    cursor.turn_read_calls = 0
+    cursor.turn_write_calls = 0
+    cursor.turn_exec_calls = 0
+    cursor.turn_file_slice_reads = 0
+    cursor.turn_micro_slice_reads = 0
+
+
 def apply_pulse_jsonl_record(
     cursor: TranscriptIncrementalCursor,
     record: Mapping[str, object],
@@ -795,27 +1015,36 @@ def apply_pulse_jsonl_record(
 ) -> None:
     """Update `cursor` tool-call and error counters from one Pi, Claude, Codex, or AGY JSONL row."""
     row_type = str(record.get("type") or "")
+    is_sidechain = bool(
+        record.get("isSidechain")
+        or record.get("parent_tool_use_id")
+        or record.get("parentToolUseID")
+        or record.get("isMeta")
+    )
 
     # 1. Claude Code & Pi `message` records (`tool_use` / `toolCall` and `tool_result` / `toolResult`).
     msg = record.get("message")
     if isinstance(msg, Mapping):
         role = str(msg.get("role") or row_type)
         content = msg.get("content")
-        if role == "assistant" and isinstance(content, list):
-            for block in content:
-                if not isinstance(block, Mapping):
-                    continue
-                btype = str(block.get("type") or "")
-                if btype in ("tool_use", "server_tool_use", "toolCall"):
-                    tool_name = str(block.get("name") or "").strip()
-                    call_id = str(block.get("id") or "").strip()
-                    record_tool_invocation(
-                        cursor,
-                        tool_name,
-                        call_id,
-                        tool_input=block.get("input") or block.get("arguments"),
-                        current_compactions=current_compactions,
-                    )
+        if role == "assistant":
+            if not is_sidechain:
+                cursor.in_turn_preamble = False
+            if isinstance(content, list):
+                for block in content:
+                    if not isinstance(block, Mapping):
+                        continue
+                    btype = str(block.get("type") or "")
+                    if btype in ("tool_use", "server_tool_use", "toolCall"):
+                        tool_name = str(block.get("name") or "").strip()
+                        call_id = str(block.get("id") or "").strip()
+                        record_tool_invocation(
+                            cursor,
+                            tool_name,
+                            call_id,
+                            tool_input=block.get("input") or block.get("arguments"),
+                            current_compactions=current_compactions,
+                        )
         elif role == "toolResult":
             call_id = str(msg.get("toolCallId") or "").strip()
             tool_name = str(msg.get("toolName") or cursor.open_tools.pop(call_id, "")).strip()
@@ -826,26 +1055,48 @@ def apply_pulse_jsonl_record(
                 is_error=is_err,
                 detail=extract_text_preview(content),
             )
-        elif role == "user" and isinstance(content, list):
-            for block in content:
-                if not isinstance(block, Mapping):
-                    continue
-                if str(block.get("type") or "") in ("tool_result", "mcp_tool_result"):
-                    call_id = str(block.get("tool_use_id") or "").strip()
-                    tool_name = cursor.open_tools.pop(call_id, "tool")
-                    is_err = bool(block.get("is_error"))
-                    record_tool_outcome(
-                        cursor,
-                        tool_name=tool_name,
-                        is_error=is_err,
-                        detail=extract_text_preview(block.get("content")),
-                    )
+        elif role == "user":
+            if isinstance(content, str):
+                if not is_sidechain and content.strip():
+                    _reset_cursor_turn_counters(cursor)
+            elif isinstance(content, list):
+                has_tool_result = False
+                has_user_prompt = False
+                for block in content:
+                    if isinstance(block, str) and block.strip():
+                        has_user_prompt = True
+                        continue
+                    if not isinstance(block, Mapping):
+                        continue
+                    btype = str(block.get("type") or "")
+                    if btype in ("tool_result", "mcp_tool_result", "toolResult"):
+                        has_tool_result = True
+                        if btype in ("tool_result", "mcp_tool_result"):
+                            call_id = str(block.get("tool_use_id") or "").strip()
+                            tool_name = cursor.open_tools.pop(call_id, "tool")
+                            is_err = bool(block.get("is_error"))
+                            record_tool_outcome(
+                                cursor,
+                                tool_name=tool_name,
+                                is_error=is_err,
+                                detail=extract_text_preview(block.get("content")),
+                            )
+                    elif str(block.get("text") or "").strip():
+                        has_user_prompt = True
+                if not is_sidechain and has_user_prompt and not has_tool_result:
+                    _reset_cursor_turn_counters(cursor)
         return
 
-    # 2. Codex rollout `response_item` records (`function_call` / `function_call_output`).
+    # 2. Codex rollout `response_item` & `event_msg` records.
     if row_type == "response_item" and isinstance(payload := record.get("payload"), Mapping):
         ptype = str(payload.get("type") or "")
-        if ptype in ("function_call", "custom_tool_call"):
+        if ptype == "message":
+            prole = str(payload.get("role") or "")
+            if prole == "user" and not is_sidechain:
+                _reset_cursor_turn_counters(cursor)
+            elif prole in ("assistant", "agent") and not is_sidechain:
+                cursor.in_turn_preamble = False
+        elif ptype in ("function_call", "custom_tool_call"):
             tool_name = str(payload.get("name") or "").strip()
             call_id = str(payload.get("call_id") or payload.get("id") or "").strip()
             record_tool_invocation(
@@ -870,9 +1121,21 @@ def apply_pulse_jsonl_record(
                 detail=output_text,
             )
         return
+    if row_type == "event_msg" and isinstance(ev_payload := record.get("payload"), Mapping):
+        ev_type = str(ev_payload.get("type") or "")
+        if ev_type == "user_message" and not is_sidechain:
+            _reset_cursor_turn_counters(cursor)
+        elif ev_type == "agent_message" and not is_sidechain:
+            cursor.in_turn_preamble = False
+        return
 
-    # 3. Antigravity `transcript.jsonl` (`PLANNER_RESPONSE.tool_calls` + `GENERIC` tool outputs).
+    # 3. Antigravity `transcript.jsonl` (`USER_INPUT`, `PLANNER_RESPONSE.tool_calls`, `GENERIC`).
+    if row_type == "USER_INPUT":
+        if not is_sidechain:
+            _reset_cursor_turn_counters(cursor)
+        return
     if row_type == "PLANNER_RESPONSE":
+        cursor.in_turn_preamble = False
         raw_calls = record.get("tool_calls")
         if isinstance(raw_calls, list):
             for idx, call in enumerate(raw_calls):
@@ -932,12 +1195,27 @@ def apply_pulse_jsonl_record(
         )
 
 
+def _unwrap_tool_arg_str(raw: object) -> str:
+    """Decode a plain or JSON-quoted string tool argument (as persisted in `agy` transcripts)."""
+    if raw is None:
+        return ""
+    if not isinstance(raw, str):
+        return str(raw).strip()
+    stripped = raw.strip()
+    if len(stripped) >= 2 and stripped[0] == '"' and stripped[-1] == '"':
+        with suppress(json.JSONDecodeError):
+            decoded = json.loads(stripped)
+            if isinstance(decoded, str):
+                return decoded.strip()
+    return stripped
+
+
 def coerce_tool_args(raw: object) -> dict[str, object]:
     """Decode JSON-string or mapping tool arguments into a normalized dict."""
     if isinstance(raw, Mapping):
         return {str(k): v for k, v in raw.items()}
     if isinstance(raw, str):
-        stripped = raw.strip()
+        stripped = _unwrap_tool_arg_str(raw)
         if stripped.startswith("{"):
             with suppress(json.JSONDecodeError):
                 loaded = json.loads(stripped)
@@ -954,8 +1232,10 @@ def coerce_int_arg(args: Mapping[str, object], *keys: str) -> int | None:
             continue
         if isinstance(val, int):
             return val
-        if isinstance(val, str) and val.strip().lstrip("-").isdigit():
-            return int(val.strip())
+        if isinstance(val, str):
+            unwrapped = _unwrap_tool_arg_str(val)
+            if unwrapped.lstrip("-").isdigit():
+                return int(unwrapped)
     return None
 
 
@@ -971,14 +1251,32 @@ def record_tool_invocation(
     normalized = tool_name.strip().lower()
     if not normalized:
         return
+    cursor.in_turn_preamble = False
+    args = coerce_tool_args(tool_input)
+    open_label = normalized
+    if normalized in ("call_mcp_tool", "mcp_tool"):
+        inner_tool = _unwrap_tool_arg_str(args.get("ToolName") or args.get("tool_name")).lower()
+        inner_leaf = inner_tool.split("__")[-1].rsplit(".", 1)[-1].rsplit(":", 1)[-1]
+        if inner_leaf:
+            open_label = f"{normalized}:{inner_leaf}"
     if call_id:
-        cursor.open_tools[call_id] = normalized
+        cursor.open_tools[call_id] = open_label
         if len(cursor.open_tools) > 256:
             oldest = next(iter(cursor.open_tools))
             cursor.open_tools.pop(oldest, None)
     cursor.tool_calls_total += 1
+    cursor.turn_tool_calls += 1
     cursor.calls_since_principle_read += 1
-    args = coerce_tool_args(tool_input)
+    if normalized in ("call_mcp_tool", "mcp_tool"):
+        cursor.mcp_calls += 1
+        inner_tool = _unwrap_tool_arg_str(args.get("ToolName") or args.get("tool_name")).lower()
+        inner_leaf = inner_tool.split("__")[-1].rsplit(".", 1)[-1].rsplit(":", 1)[-1]
+        _ = coerce_tool_args(
+            args.get("Arguments") if "Arguments" in args else args.get("arguments")
+        )
+        if inner_leaf in EXTERNAL_RESEARCH_TOOL_TOKENS:
+            cursor.external_research_calls += 1
+        return
     mcp_leaf = normalized.split("__")[-1].rsplit(".", 1)[-1].rsplit(":", 1)[-1]
     if normalized.startswith(("mcp__", "mcp_", "forersi:", "forersi/", "submit_")):
         cursor.mcp_calls += 1
@@ -990,9 +1288,10 @@ def record_tool_invocation(
         cursor.external_research_calls += 1
     elif leaf in EXEC_TOOL_TOKENS:
         cursor.exec_calls += 1
+        cursor.turn_exec_calls += 1
         cursor.writes_since_last_exec = 0
         cmd = " ".join(
-            str(args.get(k) or "")
+            _unwrap_tool_arg_str(args.get(k))
             for k in ("command", "cmd", "CommandLine", "script")
             if args.get(k)
         )
@@ -1017,8 +1316,9 @@ def record_tool_invocation(
             cursor.visual_assets_generated += 1
     elif leaf in WRITE_TOOL_TOKENS:
         cursor.write_calls += 1
+        cursor.turn_write_calls += 1
         cursor.writes_since_last_exec += 1
-        target_path = str(
+        target_path = _unwrap_tool_arg_str(
             args.get("Path")
             or args.get("path")
             or args.get("file_path")
@@ -1029,7 +1329,8 @@ def record_tool_invocation(
             cursor.visual_assets_generated += 1
     elif leaf in READ_TOOL_TOKENS:
         cursor.read_calls += 1
-        target_path = str(
+        cursor.turn_read_calls += 1
+        target_path = _unwrap_tool_arg_str(
             args.get("Path")
             or args.get("path")
             or args.get("file_path")
@@ -1054,8 +1355,10 @@ def record_tool_invocation(
                 span = limit
             if span is not None:
                 cursor.file_slice_reads += 1
+                cursor.turn_file_slice_reads += 1
                 if span <= 120:
                     cursor.micro_slice_reads += 1
+                    cursor.turn_micro_slice_reads += 1
 
 
 def record_tool_outcome(
@@ -1119,13 +1422,71 @@ def read_agent_state_rows(session_dir: Path) -> list[dict[str, object]]:
                         {
                             "member": f"{wg}/{ag}",
                             "role": entry.get("role"),
+                            "specialty": entry.get("specialty"),
+                            "skills": entry.get("skills") or [],
                             "state": entry.get("state"),
                             "step": entry.get("step"),
+                            "turn_started_at_seconds": entry.get("turn_started_at_seconds"),
                             "item_ids": entry.get("item_ids") or [],
                             "transcript_path": entry.get("transcript_path"),
                         }
                     )
     return rows
+
+
+def _is_live_pid(raw_pid: object) -> bool:
+    """Return `True` when `raw_pid` is a positive OS process ID alive right now."""
+    if isinstance(raw_pid, bool) or not isinstance(raw_pid, int) or raw_pid <= 0:
+        return False
+    with suppress(OSError, ValueError):
+        return psutil.pid_exists(raw_pid)
+    return False
+
+
+def _read_live_leases_by_owner(
+    session_dir: Path,
+) -> dict[str, tuple[tuple[str, ...], tuple[str, ...]]]:
+    """Map owner identity to `(running_leased_units, idle_leased_units)` from `agent_states.json` or `checkpoint.json`."""
+    raw_leases: list[Mapping[str, object]] = []
+    states_file = session_dir / "runtime" / "agent_states.json"
+    if states_file.is_file():
+        with suppress(OSError, UnicodeError, json.JSONDecodeError):
+            payload = json.loads(states_file.read_text(encoding="utf-8"))
+            if isinstance(payload, Mapping) and isinstance(
+                hl := payload.get("hardware_leases"), list
+            ):
+                raw_leases = [row for row in hl if isinstance(row, Mapping)]
+    if not raw_leases:
+        ckpt_file = session_dir / "runtime" / "workflow" / "checkpoint.json"
+        if ckpt_file.is_file():
+            with suppress(OSError, UnicodeError, json.JSONDecodeError):
+                ckpt = json.loads(ckpt_file.read_text(encoding="utf-8"))
+                if isinstance(ckpt, Mapping) and isinstance(
+                    ir := ckpt.get("interrupted_runs"), Mapping
+                ):
+                    raw_leases = [row for row in ir.values() if isinstance(row, Mapping)]
+
+    grouped: dict[str, tuple[list[str], list[str]]] = {}
+    for row in raw_leases:
+        owner = str(row.get("owner") or "").strip()
+        raw_units = row.get("units")
+        units = (
+            [str(u).strip() for u in raw_units if str(u).strip()]
+            if isinstance(raw_units, list | tuple)
+            else []
+        )
+        if not owner or not units:
+            continue
+        pid = row.get("pid")
+        pid_alive = _is_live_pid(pid) if pid is not None else bool(row.get("pid_running"))
+        keys = {owner, owner.rsplit("/", 1)[-1]}
+        for key in keys:
+            running_list, idle_list = grouped.setdefault(key, ([], []))
+            target_list = running_list if pid_alive else idle_list
+            for unit in units:
+                if unit not in target_list:
+                    target_list.append(unit)
+    return {key: (tuple(run_u), tuple(idle_u)) for key, (run_u, idle_u) in grouped.items()}
 
 
 def read_pool_items_safe(session_dir: Path) -> list[ExplorationItem]:

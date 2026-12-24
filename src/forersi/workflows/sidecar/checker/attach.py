@@ -42,6 +42,7 @@ if TYPE_CHECKING:
     from forersi.workflow_runtimes.base_workflow import BaseWorkflow
     from forersi.workflow_runtimes.subworkflows import SubworkflowResult
     from forersi.workflow_runtimes.task_pool_workflow import TaskPoolWorkflow
+    from forersi.workflow_runtimes.workgroup import Workgroup
 
 __all__ = [
     "ATTACHED_SIDECAR_NAME",
@@ -282,6 +283,28 @@ class AttachedCheckerSidecar:
                         sub_wf.task.publish_task(new_sub)
                     self.synced_revision_number = active_rev.revision_number
             await sub_wf.agent_scheduler.sync_exhaustion_from(self.parent.agent_scheduler)
+            if (
+                group := sub_wf.workgroups.workgroups_by_name.get(sub_wf.checker_workgroup_name)
+            ) is not None:
+                async with self.pool_condition:
+                    idle_members = [
+                        m
+                        for m in list(group.members_of_role(CheckerAgent))
+                        if m not in self.busy_checkers
+                    ]
+                for member in idle_members:
+                    prior_name = member.agent_name
+                    if await member.retire_if_over_quota():
+                        max_cap = sub_wf.agent_scheduler.max_concurrent_role(CheckerAgent)
+                        live_count = sum(
+                            1
+                            for m in group.members_of_role(CheckerAgent)
+                            if m.state not in (AgentState.RETIRED, AgentState.FAILED)
+                        )
+                        if max_cap == "unlimited" or live_count < max(1, int(max_cap)):
+                            next_name = group.allocate_successor_member_name(prior_name)
+                            if next_name not in group.saved_member_names:
+                                group.saved_member_names.append(next_name)
 
     async def acquire_checker(self, *, author: BaseAgent | None = None) -> CheckerAgent:
         """Lease a cross-family `CheckerAgent` up to active `Checker` quota."""
@@ -292,14 +315,32 @@ class AttachedCheckerSidecar:
             author_family = infer_model_family(canonical_harness_name(cfg.harness), cfg.model)
 
         group = sub_wf.workgroups.ensure(sub_wf.checker_workgroup_name)
-        await group.reactivate_members(sub_wf)
         while True:
+            await group.reactivate_members(sub_wf)
+            async with self.pool_condition:
+                idle_candidates = [
+                    m
+                    for m in list(group.members_of_role(CheckerAgent))
+                    if m not in self.busy_checkers
+                    and not m.state.is_terminal
+                    and m.state != AgentState.RUNNING
+                ]
+            for member in idle_candidates:
+                prior_name = member.agent_name
+                if await member.retire_if_over_quota():
+                    max_cap = sub_wf.agent_scheduler.max_concurrent_role(CheckerAgent)
+                    live_count = sum(
+                        1 for m in group.members_of_role(CheckerAgent) if not m.state.is_terminal
+                    )
+                    if max_cap == "unlimited" or live_count < max(1, int(max_cap)):
+                        next_name = group.allocate_successor_member_name(prior_name)
+                        if next_name not in group.saved_member_names:
+                            group.saved_member_names.append(next_name)
             async with self.pool_condition:
                 candidates = [
                     m
                     for m in group.members_of_role(CheckerAgent)
-                    if m not in self.busy_checkers
-                    and m.state not in (AgentState.RETIRED, AgentState.FAILED, AgentState.RUNNING)
+                    if m not in self.busy_checkers and m.state.is_dispatchable_idle
                 ]
                 if candidates:
                     chosen = next(
@@ -390,10 +431,24 @@ class AttachedCheckerSidecar:
                     raise
                 await asyncio.sleep(2.0)
             except AgentQuotaExhaustedError as quota_err:
-                await sub_wf.agent_scheduler.report_quota_exhausted(checker, reason=str(quota_err))
-                await self.parent.agent_scheduler.sync_exhaustion_from(sub_wf.agent_scheduler)
-                await checker.workgroup.discard_member(checker)
-                if not sub_wf.agent_scheduler.has_healthy_quota((CheckerAgent,)):
+
+                def assign_checker_successor(
+                    prior_name: str = checker.agent_name,
+                    checker_group: Workgroup = checker.workgroup,
+                ) -> None:
+                    next_name = checker_group.allocate_successor_member_name(prior_name)
+                    if next_name not in checker_group.saved_member_names:
+                        checker_group.saved_member_names.append(next_name)
+                    if sub_wf.checkpoint.checker_name == prior_name:
+                        sub_wf.checkpoint.checker_name = next_name
+
+                if not await sub_wf.resolve_quota_exhaustion(
+                    checker,
+                    quota_err,
+                    required_roles=(CheckerAgent,),
+                    sync_target_scheduler=self.parent.agent_scheduler,
+                    before_replace=assign_checker_successor,
+                ):
                     raise
             finally:
                 await self.release_checker(checker)

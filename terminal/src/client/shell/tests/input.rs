@@ -1185,7 +1185,7 @@ fn fore_rsi_confirms_live_ctrl_c_and_locks_window_topology() {
     assert_eq!(confirmed.exit, Some(crate::client::ClientExit::StopSession));
 
     // Standby, ready, retired, and failed states exit on a single Ctrl+C, whereas active
-    // `queued` / `running` / `sleeping` / `pausing` states on a live agent require two presses.
+    // `queued` / `running` / `waiting` / `sleeping` / `pausing` states on a live agent require two presses.
     let make_progress_config = || {
         let mut progress_config = ClientShellConfig::from_config(&Config::default());
         progress_config.fore_rsi = true;
@@ -1193,7 +1193,7 @@ fn fore_rsi_confirms_live_ctrl_c_and_locks_window_topology() {
         progress_config.fore_rsi_progress = true;
         progress_config
     };
-    for immediate_state in ["paused", "ready", "retired", "failed"] {
+    for immediate_state in ["paused", "quota_exhausted", "ready", "retired", "failed"] {
         let mut immediate_snap = snap.clone();
         immediate_snap.panes[1]
             .tokens
@@ -1212,7 +1212,7 @@ fn fore_rsi_confirms_live_ctrl_c_and_locks_window_topology() {
         );
     }
 
-    for active_state in ["queued", "running", "sleeping", "pausing"] {
+    for active_state in ["queued", "running", "waiting", "sleeping", "pausing"] {
         let mut active_snap = snap.clone();
         active_snap.panes[1]
             .tokens
@@ -1348,7 +1348,7 @@ fn fore_rsi_sidebar_footer_actions_and_bilingual_chrome() {
             "experimenters",
             "5",
             "experimenter-2",
-            "ready",
+            "waiting",
             false,
         ));
         snap.panes.push(make_member(
@@ -1380,7 +1380,7 @@ fn fore_rsi_sidebar_footer_actions_and_bilingual_chrome() {
             "designers",
             "7",
             "designer-1",
-            "sleeping",
+            "waiting",
             false,
         ));
 
@@ -1486,6 +1486,13 @@ fn fore_rsi_sidebar_footer_actions_and_bilingual_chrome() {
         let en_text = en_rows.join("\n");
         assert!(en_text.contains("global"));
         assert!(en_text.contains("coordinator  running"));
+        assert!(en_text.contains("○ designer-1  waiting"), "{en_text}");
+        let en_buf = en_frame.to_ratatui_buffer().expect("english buffer");
+        let designer_row = en_rows
+            .iter()
+            .position(|row| row.contains("designer-1  waiting"))
+            .expect("designer-1 row") as u16;
+        assert_eq!(en_buf[(2, designer_row)].fg, state.config.palette.teal);
         assert!(en_text.contains("[EN/中]"), "{en_text}");
         assert!(en_text.contains("[detach]"), "{en_text}");
         assert!(en_text.contains("[menu]"), "{en_text}");
@@ -1531,7 +1538,15 @@ fn fore_rsi_sidebar_footer_actions_and_bilingual_chrome() {
         }
 
         let zh_frame = state.compose(106, 30).expect("compose chinese menu").frame;
-        let zh_text = rendered_lines(&zh_frame).join("\n");
+        let zh_rows = rendered_lines(&zh_frame);
+        let zh_text = zh_rows.join("\n");
+        let zh_buf = zh_frame.to_ratatui_buffer().expect("chinese buffer");
+        let watchdog_row = zh_rows
+            .iter()
+            .position(|row| row.contains("watchdog-1  休眠"))
+            .expect("watchdog-1 row") as u16;
+        assert_eq!(zh_buf[(2, watchdog_row)].fg, state.config.palette.mauve);
+        assert_eq!(zh_buf[(5, watchdog_row)].fg, state.config.palette.mauve);
         assert!(zh_text.contains("◈ 工作进展"), "{zh_text}");
         assert!(zh_text.contains("全局"), "{zh_text}");
         assert!(zh_text.contains("coordinator  运行中"), "{zh_text}");
@@ -1540,13 +1555,13 @@ fn fore_rsi_sidebar_footer_actions_and_bilingual_chrome() {
         assert!(zh_text.contains("监督池"), "{zh_text}");
         assert!(zh_text.contains("supervisor-1  运行中"), "{zh_text}");
         assert!(zh_text.contains("设计池"), "{zh_text}");
-        assert!(zh_text.contains("designer-1  休眠"), "{zh_text}");
+        assert!(zh_text.contains("○ designer-1  等待中"), "{zh_text}");
         assert!(zh_text.contains("实验池"), "{zh_text}");
         let exp1_pos = zh_text
             .find("experimenter-1  休眠")
             .expect("experimenter-1 row");
         let exp2_pos = zh_text
-            .find("experimenter-2  就绪")
+            .find("experimenter-2 等待中")
             .expect("experimenter-2 row");
         assert!(exp1_pos < exp2_pos, "{zh_text}");
         assert!(zh_text.contains("探索池"), "{zh_text}");
@@ -1569,6 +1584,10 @@ fn fore_rsi_sidebar_footer_actions_and_bilingual_chrome() {
         assert!(zh_wide_text.contains("[EN/中文]"), "{zh_wide_text}");
         assert!(zh_wide_text.contains("[后台运行]"), "{zh_wide_text}");
         assert!(zh_wide_text.contains("[菜单]"), "{zh_wide_text}");
+        assert!(
+            zh_wide_text.contains("experimenter-2  等待中"),
+            "{zh_wide_text}"
+        );
         state.sidebar_width = 26;
         state.sidebar_width_manual = false;
 
@@ -1654,6 +1673,10 @@ fn fore_rsi_sidebar_footer_actions_and_bilingual_chrome() {
         assert!(focused_zh_text.contains("◉ 工作进展"), "{focused_zh_text}");
         assert!(
             focused_zh_text.contains("|| 当前状态：已暂停"),
+            "{focused_zh_text}"
+        );
+        assert!(
+            focused_zh_text.contains("experimenter-2 暂停"),
             "{focused_zh_text}"
         );
         assert!(
@@ -1862,8 +1885,32 @@ fn fore_rsi_sidebar_footer_actions_and_bilingual_chrome() {
         old_member
             .tokens
             .push(("forersi_inner_session".into(), "inner-old".into()));
+        let mut old_member_8 = make_member(
+            "pane_old_exp_8",
+            "explorers",
+            "3",
+            "explorer-8",
+            "quota_exhausted",
+            false,
+        );
+        old_member_8
+            .tokens
+            .push(("forersi_inner_session".into(), "inner-old".into()));
+        let mut old_member_7_2 = make_member(
+            "pane_old_exp_7_2",
+            "explorers",
+            "3",
+            "explorer-7-2",
+            "sleeping",
+            false,
+        );
+        old_member_7_2
+            .tokens
+            .push(("forersi_inner_session".into(), "inner-old".into()));
         rsi_snap.panes.push(inner_member);
         rsi_snap.panes.push(old_member);
+        rsi_snap.panes.push(old_member_8);
+        rsi_snap.panes.push(old_member_7_2);
         let mut rsi_surface = surface();
         rsi_surface.projection_revision = 5;
         state.set_snapshot(Box::new(rsi_snap));
@@ -1922,13 +1969,24 @@ fn fore_rsi_sidebar_footer_actions_and_bilingual_chrome() {
             modifiers: KeyModifiers::empty(),
         })]);
         let expanded_old_frame = state
-            .compose(106, 44)
+            .compose(106, 48)
             .expect("compose expanded old inner")
             .frame;
         let expanded_old_text = rendered_lines(&expanded_old_frame).join("\n");
+        let pos_7 = expanded_old_text
+            .find("explorer-7  已退役")
+            .expect("explorer-7 retired row");
+        let pos_7_2 = expanded_old_text
+            .find("explorer-7-2 休眠")
+            .or_else(|| expanded_old_text.find("explorer-7-2  休眠"))
+            .expect("explorer-7-2 successor row");
+        let pos_8 = expanded_old_text
+            .find("explorer-8 额度耗尽")
+            .or_else(|| expanded_old_text.find("explorer-8  额度耗尽"))
+            .expect("explorer-8 quota_exhausted row");
         assert!(
-            expanded_old_text.contains("explorer-7  已结束"),
-            "{expanded_old_text}"
+            pos_7 < pos_7_2 && pos_7_2 < pos_8,
+            "expected explorer-7-2 directly below explorer-7 and above explorer-8:\n{expanded_old_text}"
         );
 
         // Clicking the top outer `◈ 工作进展` writes `root\n` and restores top `◉ 工作进展`.

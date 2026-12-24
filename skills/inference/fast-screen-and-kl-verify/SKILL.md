@@ -1,22 +1,22 @@
 ---
 name: fast-screen-and-kl-verify
-description: Screen candidate serving builds in 2 seconds for token-probability and KL consistency across flushed and prefix-cached states, apply short-plus-long context and SLA-first goodput evaluation rules, and abort trailing multi-minute traffic sweeps early without statistical false rejections.
+description: Screen candidate serving builds in 2 seconds for token-probability and KL consistency across flushed and prefix-cached states, eliminate non-improving variants early via anytime-valid confidence sequences, and decouple remote SSH multi-stage benchmarks inside detached tmux or setsid sessions.
 ---
 
-# Two-Second KL and State Parity Gates, Multi-Context Screening, and Early Stopping
+# Two-Second KL Parity Gates, Progressive Fast Screening, and Detached Remote `tmux` Execution
 
-Use `scripts/fast_eval_gates.py` right after `hot-reload-live-server` (or a trimmed-bucket screening boot) and during long traffic sweeps so broken state reuse, low-precision logit drift, and clear throughput regressions get caught in seconds rather than burning 20 minutes of multi-device time.
+Use `scripts/fast_eval_gates.py` alongside `replay-layer-in-seconds` and `hot-reload-live-server` so candidate verification runs in seconds rather than multi-minute cold restarts, and host remote SSH multi-stage benchmarks inside detached `tmux` or `setsid` sessions decoupled from local polling.
 
 ## 1. Separate batch-invariance noise from state-reuse bugs in 2 seconds
 
 Task accuracy suites such as `GSM8K` are insensitive to a handful of corrupted tokens and take minutes to run; teacher-forced logprob and `k3` KL checks (`exp(logr) - 1 - logr`) catch state bugs in `~2 s`. Two independent conditions govern whether prefill and decode (or baseline and candidate) match:
 
-1. Condition 1 (operator batch-invariance): a token's output must not drift excessively when GEMM tile sizes, attention splits, or collective trees switch between `M=N` prefill/verify batches and `M=1` decode steps. Note MoE discrete amplification: Top-K routing over near-tied gate scores turns a `1e-5` gate GEMM tile difference into a flipped expert selection and a `0.1+` KL spike on individual tokens even when every expert kernel is sound. Do not apply dense-model `1e-4` KL cutoffs blindly to production MoE numerics; self-calibrate against the unmodified `#0` binary's single-vs-batched concurrency noise floor (`calibrate`).
+1. Condition 1 (operator batch-invariance): a token's output must not drift excessively when GEMM tile sizes, attention splits, or collective trees switch between `M=N` prefill/verify batches and `M = 1` decode steps. Note MoE discrete amplification: Top-K routing over near-tied gate scores turns a `1e-5` gate GEMM tile difference into a flipped expert selection and a `0.1+` KL spike on individual tokens even when every expert kernel is sound. Do not apply dense-model `1e-4` KL cutoffs blindly to production MoE numerics; self-calibrate against the unmodified `#0` binary's single-vs-batched concurrency noise floor (`calibrate`).
 2. Condition 2 (functional state equivalence): decode or restored prefix state at position `t` must compute the exact same function as a fresh recomputed prefill (identical KV blocks, Mamba/KDA/GDN conv and recurrent checkpoints, and SWA eviction windows). Float noise never picks a code path: if `--cache-mode flush` passes cleanly while `--cache-mode prefill_hit` diverges, the fault is 100% in prefix/state restoration rather than kernel arithmetic.
 
-Speculative decoding rule (`DFlash2`, `DSpine2`, `EAGLE`, `MTP`): block verification runs `M = block_size` target tokens per step instead of `M = 1`, so deterministic greedy token hashes can legitimately flip at near-tie positions relative to a non-speculative baseline. Never auto-reject speculative decoding on a greedy hash mismatch alone; verify lossless target distribution alignment via `--mode kernel` (`mean_dp`, `p95_dp`, `k3_kl_max`) plus reference accuracy gates (`NIAH`, `GSM8K`, or `GPQA`).
+Speculative decoding rule (`DFlash2`, `DSpine2`, `EAGLE`, `MTP`, `NextN`): block verification runs `M = block_size` target tokens per step instead of `M = 1`, so deterministic greedy token hashes can legitimately flip at near-tie positions relative to a non-speculative baseline. Never auto-reject speculative decoding on a greedy hash mismatch alone; verify lossless target distribution alignment via `--mode kernel` (`mean_dp`, `p95_dp`, `k3_kl_max`) plus reference accuracy gates (`NIAH`, `GSM8K`, or `GPQA`).
 
-## 2. Two-second fidelity gate and anytime-valid stream early stopping
+## 2. Two-second fidelity gate and anytime-valid early-stopping screen
 
 ```bash
 GATE_SCRIPT="<session>/runtime/skills/skills/fast-screen-and-kl-verify/scripts/fast_eval_gates.py"
@@ -26,7 +26,7 @@ python3 "$GATE_SCRIPT" calibrate --engine sglang --url http://127.0.0.1:30000 \
   --model-path "$MODEL_PATH" --prompt-lengths 128,1024,4096 \
   --out /path/to/shared/golden_ref.json
 
-# 2) Screen every candidate in ~2s before starting traffic benchmarks:
+# 2) Screen every hot-reloaded candidate in ~2s before sending benchmark traffic:
 #    Use --mode exact for scheduler/routing/host edits; --mode kernel for low-precision/speculative edits
 python3 "$GATE_SCRIPT" verify --engine sglang --url http://127.0.0.1:30000 \
   --golden /path/to/shared/golden_ref.json --mode kernel --cache-mode flush
@@ -35,20 +35,42 @@ python3 "$GATE_SCRIPT" verify --engine sglang --url http://127.0.0.1:30000 \
 python3 "$GATE_SCRIPT" verify --engine sglang --url http://127.0.0.1:30000 \
   --golden /path/to/shared/golden_ref.json --mode kernel --cache-mode prefill_hit
 
-# 3) Mid-benchmark paired early stopping (Ville's inequality BettingConfidenceSequence):
+# 3) Stream 5s steady-state throughput/TPOT blocks and abort non-improving candidates early:
 python3 "$GATE_SCRIPT" check-stream \
   --candidate "191.2,193.0,190.4,192.1,191.6" \
   --reference "242.5,243.1,241.8,242.9,242.2" \
   --horizon 12 --min-gain-ratio 1.0 --alpha 0.05
-# Exit code 2 (verdict == "ABORT_LOSER") -> terminate trailing run immediately and free accelerators!
+# Exit code 2 (verdict == "ABORT_LOSER") -> stop client immediately, hot-rollback server, and free cards!
 ```
 
-## 3. Multi-context L2 screening and SLA-first goodput discipline
+## 3. Decouple remote SSH multi-stage runs in native `tmux` / `setsid` sessions
 
-1. Cover both short and long input contexts in screening probes (for example `1k` and `8k-16k`, or the task's short and long buckets) with enough generated tokens to reach steady-state decode and cross any sliding-window boundary. Never select or prune a candidate from a single short-context probe alone.
-2. Flush prefix caches (`POST /flush_cache` on SGLang, `POST /reset_prefix_cache` on vLLM) before every concurrency and context-length sweep so prior trials never leak cache hits into the next measurement.
-3. Apply SLA / goodput gates before raw peak throughput: retain and formally test a candidate (such as an admission cap or speculative block width) that brings TTFT and TPOT inside the binding SLA even if its unconstrained concurrency or raw peak tok/s is lower than a parent that violates the SLA.
-4. Keep fast screens (`status="reference"`) strictly separate from final promotions (`status="valid"`): confirm every winning configuration on a clean cached server start running 100% of `#0`'s workload with zero failed or truncated requests.
+Direct `ssh host "run_eval.sh"` pipes die with `rc=255` whenever local Wi-Fi, VPN, or SSH multiplex sockets blip mid-sweep. Run remote multi-stage drivers inside a detached named `tmux` (or `setsid`) session that writes an atomic `status.json`, and let your local tracker poll and reconnect on `rc=255`:
+
+```bash
+# 1) Launch detached on remote host (atomic status.json + run.log survives any SSH drop):
+ssh -o BatchMode=yes user@gpu-head "mkdir -p /tmp/frsi_node7 && rm -f /tmp/frsi_node7/status.json && \
+  tmux new-session -d -s frsi-node7 'bash -c \"trap '\''rc=\$?; printf \"{\\\"state\\\":\\\"done\\\",\\\"rc\\\":%d}\\n\" \$rc > /tmp/frsi_node7/status.json.tmp && mv -f /tmp/frsi_node7/status.json.tmp /tmp/frsi_node7/status.json'\'' EXIT; \
+  echo \$\$ > /tmp/frsi_node7/pid; /path/to/run_screen.sh --workspace /path/to/ws7 > /tmp/frsi_node7/run.log 2>&1\"'"
+
+# 2) Local polling loop ignores transient ssh rc=255 blips and reads status.json on reconnect:
+while true; do
+  st="$(ssh -o ConnectTimeout=8 user@gpu-head 'cat /tmp/frsi_node7/status.json 2>/dev/null' || true)"
+  [[ "$st" == *'"state":"done"'* ]] && break
+  sleep 5
+done
+
+# 3) Pass explicit remote tmux + process-group teardown as `track_experiment`'s `cleanup_command`
+#    (scoped to the per-trial driver/client so healthy resident warm servers stay alive):
+# ssh -o BatchMode=yes user@gpu-head 'tmux kill-session -t frsi-node7 2>/dev/null || true'
+```
+
+## 4. Reference-baseline alignment, multi-context screening, and SLA-first goodput
+
+1. Anchor every fast-screen condition on `#0` under an identical condition key: whenever you introduce a reduced-request or steady-state `status="reference"` screen condition, run that exact screen once on `#0` (`record_baseline_reference_measurements`) and reuse the identical condition name across all candidates.
+2. Cover both short and long input contexts in multi-stage screens with enough generated tokens to reach steady-state decode and cross any sliding-window boundary, and flush prefix caches (`POST /flush_cache` on SGLang, `POST /reset_prefix_cache` on vLLM) before every concurrency and context sweep.
+3. Pre-capture active device-graph batch buckets during server warmup before starting timed traffic so lazy mid-benchmark graph capture never injects multi-second spikes into steady-state TPOT/TTFT windows.
+4. Apply SLA / goodput gates before raw peak throughput, and keep fast screens (`status="reference"`) separate from final promotions (`status="valid"`): confirm every winning configuration on a clean cached server start running 100% of `#0`'s workload with zero failed or truncated requests.
 
 ## Engine and platform notes
 

@@ -33,6 +33,10 @@ from forersi.workflow_runtimes.session_monitor import (
     resolve_monitored_session_target,
 )
 from forersi.workflow_runtimes.shared_docs import SharedDocs
+from forersi.workflow_runtimes.skills import (
+    SnapshottedSkill,
+    load_snapshotted_session_skills,
+)
 from forersi.workflow_runtimes.subworkflows import (
     read_persisted_session_references,
     resolve_enclosing_parent_session_dir,
@@ -52,6 +56,7 @@ from .checkpoint import (
 from .watchdog_loop import (
     AuditorAgent,
     CoordinatorAgent,
+    format_active_wake_policy_summary,
     resolve_target_task_declaration_path,
     run_watchdog_loop,
 )
@@ -103,6 +108,7 @@ class SidecarWatchdogWorkflow(
         self.target_monitor = SessionMonitor(resolve_session_sibling_root(self.session_directory))
         self.alerted_zero_probe_keys: set[tuple[str, str]] = set()
         self.cached_target_reset_origins: tuple[Path, frozenset[str]] | None = None
+        self._cached_target_shared_docs: tuple[Path, SharedDocs] | None = None
 
     def after_checkpoint_restored(self) -> None:
         """Restore Coordinator state and align cold-start + hardware-settled watermarks on resume."""
@@ -230,7 +236,7 @@ class SidecarWatchdogWorkflow(
         return prune_covered_directories(dirs)
 
     def compaction_reanchor_paths(self, agent: BaseAgent) -> tuple[Path, ...]:
-        """Prioritize monitored `<target_session>` (and managed inner) charter and frontier files."""
+        """Prioritize monitored `<target_session>` (and managed inner) requirements and frontier files."""
         base_paths = list(super().compaction_reanchor_paths(agent))
         priority: list[Path] = []
         target_dir = self.resolve_target_session_dir()
@@ -255,7 +261,7 @@ class SidecarWatchdogWorkflow(
         return tuple(priority)
 
     def handoff_sections(self, agent: BaseAgent) -> tuple[HandoffSection, ...]:
-        """Include monitored `<target_session>` operator charter and decision ledger lines."""
+        """Include monitored `<target_session>` task requirements and decision ledger lines."""
         sections = list(super().handoff_sections(agent))
         target_dir = self.resolve_target_session_dir()
         if target_dir is not None and target_dir != self.session_directory.resolve():
@@ -274,11 +280,15 @@ class SidecarWatchdogWorkflow(
         if self.attached_parent is not None:
             return self.attached_parent.shared_docs
         target_dir = self.resolve_target_session_dir()
-        return (
-            SharedDocs(target_dir)
-            if target_dir and target_dir != self.session_directory.resolve()
-            else self.shared_docs
-        )
+        if not target_dir or target_dir.resolve() == self.session_directory.resolve():
+            return self.shared_docs
+        resolved_target = target_dir.resolve()
+        if (
+            self._cached_target_shared_docs is None
+            or self._cached_target_shared_docs[0] != resolved_target
+        ):
+            self._cached_target_shared_docs = (resolved_target, SharedDocs(resolved_target))
+        return self._cached_target_shared_docs[1]
 
     def target_knowledge_base(self) -> KnowledgeBase:
         """Return `KnowledgeBase` bound to the monitored target session."""
@@ -291,8 +301,37 @@ class SidecarWatchdogWorkflow(
             else self.knowledge_base
         )
 
+    def target_session_skills(
+        self,
+        target_dir: Path | None = None,
+        *,
+        inner_dir: Path | None = None,
+    ) -> tuple[Path | None, tuple[SnapshottedSkill, ...]]:
+        """Return `(skills_directory, snapshotted_skills)` mounted on the monitored target session."""
+        resolved_target = (
+            target_dir or self.resolve_target_session_dir() or self.session_directory
+        ).resolve()
+        parent = self.attached_parent
+        if (
+            parent is not None
+            and parent.session_directory.resolve() == resolved_target
+            and parent.session_skills
+        ):
+            return (parent.session_skills_root / "skills").resolve(), parent.session_skills
+        for candidate_root in (resolved_target, inner_dir):
+            if candidate_root is None or not candidate_root.is_dir():
+                continue
+            if loaded := load_snapshotted_session_skills(candidate_root):
+                return (
+                    (
+                        candidate_root / WorkflowConfig.RUNTIME_DIR_NAME / "skills" / "skills"
+                    ).resolve(),
+                    loaded,
+                )
+        return None, ()
+
     def extra_prompt_context(self) -> dict[str, Any]:
-        """Expose target-session paths and inherited parent overlay prompt variables."""
+        """Expose target-session paths, mounted skills, and inherited parent overlay prompt variables."""
         parent = self.attached_parent
         inherited: dict[str, Any] = {}
         if parent is not None:
@@ -302,6 +341,7 @@ class SidecarWatchdogWorkflow(
                 inherited.update(raw)
         target_root = (self.resolve_target_session_dir() or self.session_directory).resolve()
         inner_dir = self.resolve_managed_inner_session_dir(target_root)
+        skills_dir, target_skills = self.target_session_skills(target_root, inner_dir=inner_dir)
         intent_path = operator_intent_file_path(target_root)
         local_intent = operator_intent_file_path(self.session_directory)
         local_intent_path = (
@@ -328,7 +368,16 @@ class SidecarWatchdogWorkflow(
             "knowledge_base": self.target_knowledge_base(),
             "target_profile_path": (target_root / "shared" / "target_profile.md").resolve(),
             "runbook_path": (target_root / "shared" / "experiment_runbook.md").resolve(),
+            "upstream_graduation_path": (
+                target_root / "shared" / "upstream_graduation.md"
+            ).resolve(),
             "frontier_brief_path": (target_root / "explorations" / "frontier_brief.md").resolve(),
+            "target_session_skills": target_skills,
+            "target_session_skills_directory": skills_dir,
+            "active_wake_policy_summary": format_active_wake_policy_summary(
+                self.checkpoint.wake_policy,
+                snoozed_member_steps=self.checkpoint.snoozed_member_steps,
+            ),
         }
 
     # ------------------------------------------------------------------
@@ -388,6 +437,7 @@ class SidecarWatchdogWorkflow(
                     member.refresh_system_prompt()
 
         if parent_revision.revision_number != self.synced_parent_revision:
+            had_synced_revision = self.synced_parent_revision >= 0
             new_submission = build_watchdog_sidecar_submission(parent, parent_revision)
             if new_submission is None:
                 self.request_operator_stop("Watchdog disabled on parent session")
@@ -404,8 +454,16 @@ class SidecarWatchdogWorkflow(
             ):
                 self.task.publish_task(new_submission)
             self.synced_parent_revision = parent_revision.revision_number
+            if (
+                had_synced_revision
+                and "task_revision_updated" not in self.checkpoint.pending_wake_reasons
+            ):
+                self.checkpoint.pending_wake_reasons.append("task_revision_updated")
 
         await self.agent_scheduler.sync_exhaustion_from(parent.agent_scheduler)
+        if (group := self.workgroups.workgroups_by_name.get(self.lead_workgroup_name)) is not None:
+            for member in list(group.agents.values()):
+                await member.retire_if_over_quota()
 
     def render_role_prompt(
         self,

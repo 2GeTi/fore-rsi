@@ -8,6 +8,8 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import sys
+from asyncio import CancelledError
 from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from pathlib import Path
@@ -49,6 +51,7 @@ from forersi.workflow_runtimes.quota_recovery import (
     stop_detached_recovery_helpers,
 )
 from forersi.workflow_runtimes.run_state import WorkflowState
+from forersi.workflow_runtimes.session_location import read_session_workflow_record
 from forersi.workflow_runtimes.session_monitor import (
     SessionMonitor,
     collect_target_accessible_directories,
@@ -65,6 +68,7 @@ from forersi.workflow_runtimes.task_pool_workflow import (
 )
 from forersi.workflow_runtimes.task_state import read_latest_task_revision, read_task_stop
 from forersi.workflow_runtimes.turn1_briefing import KickDirective, Turn1Briefing
+from forersi.workflow_runtimes.turn_errors import first_recoverable_fault
 from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 from forersi.workflows.sidecar.watchdog.attach import run_attached_watchdog_sidecar
 
@@ -156,24 +160,137 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
                 await watchdog_task
 
     async def after_lead_subflow(self) -> None:
-        """Stop managed detached inner sessions on terminal conclusion and write graduation handoff."""
+        """Pause or stop managed detached inner sessions on exit and write graduation handoff."""
+        active_exc = sys.exc_info()[1]
+        is_recoverable_fault = (
+            active_exc is not None and first_recoverable_fault(active_exc) is not None
+        )
+        cancelled_hard_stop = isinstance(active_exc, CancelledError) and not self.standby
+        recorded_stop = self.task.recorded_stop
+        is_resumable_pause = (
+            not self.lead_subflow_concluded
+            and not cancelled_hard_stop
+            and (
+                is_recoverable_fault
+                or self.operator_pause_reason is not None
+                or (recorded_stop is not None and recorded_stop.is_budget_limit)
+            )
+            and (recorded_stop is None or recorded_stop.is_budget_limit)
+        )
         if self.lead_subflow_concluded or self.task.should_stop or self.stop_requested.is_set():
-            await self.stop_managed_inner_sessions()
+            await self.stop_managed_inner_sessions(pause_only=is_resumable_pause)
         if not self.storage_abandoned and not self.exploration_pool.is_empty():
             await asyncio.to_thread(self.write_upstream_graduation_handoff)
 
     @classmethod
-    def finalize_paused_session_stop(cls, session_directory: Path, reason: str) -> None:
+    def _iter_saved_managed_inner_directories(
+        cls,
+        session_directory: Path,
+        saved_checkpoint: RsiCheckpoint | None = None,
+    ) -> tuple[Path, ...]:
+        """Resolve non-reference `managed_inner_sessions` directories recorded on `session_directory`."""
+        checkpoint = saved_checkpoint
+        if checkpoint is None:
+            with suppress(OSError, ValueError, KeyError, TypeError):
+                checkpoint = cast(
+                    "RsiCheckpoint",
+                    load_pool_checkpoint(session_directory, cls.checkpoint_cls),
+                )
+        if checkpoint is None or not checkpoint.managed_inner_sessions:
+            return ()
+        resolved_outer = session_directory.resolve()
+        readonly_refs: set[Path] = set()
+        outer_record = read_session_workflow_record(resolved_outer)
+        raw_refs = outer_record.get("references") if isinstance(outer_record, Mapping) else None
+        if isinstance(raw_refs, list):
+            for entry in raw_refs:
+                if isinstance(entry, str) and entry.strip():
+                    with suppress(OSError, ValueError):
+                        _, _, ref_dir = resolve_monitored_session_target(
+                            resolved_outer.parent, entry
+                        )
+                        readonly_refs.add(ref_dir.resolve())
+                    continue
+                raw_dir = entry.get("directory") if isinstance(entry, Mapping) else None
+                if isinstance(raw_dir, str) and raw_dir.strip():
+                    with suppress(OSError):
+                        readonly_refs.add(Path(raw_dir).expanduser().resolve())
+        output_root = resolved_outer.parent
+        found: list[Path] = []
+        for raw_ref in checkpoint.managed_inner_sessions:
+            with suppress(OSError, ValueError, RuntimeError):
+                _, _, inner_dir = resolve_monitored_session_target(output_root, raw_ref)
+                resolved_inner = inner_dir.resolve()
+                if (
+                    resolved_inner.is_dir()
+                    and resolved_inner != resolved_outer
+                    and resolved_inner not in readonly_refs
+                    and resolved_inner not in found
+                ):
+                    found.append(resolved_inner)
+        return tuple(found)
+
+    @classmethod
+    async def cleanup_stopped_session_resources(
+        cls,
+        session_directory: Path,
+        *,
+        reason: str,
+        retire: bool = False,
+    ) -> None:
+        """Cascade explicit stop/delete resource teardown across managed non-reference inner sessions."""
+        await super().cleanup_stopped_session_resources(
+            session_directory,
+            reason=reason,
+            retire=retire,
+        )
+        for resolved_inner in cls._iter_saved_managed_inner_directories(session_directory):
+            stop_detached_recovery_helpers(resolved_inner)
+            inner_session = WorkflowRunner.read_workflow_session(resolved_inner)
+            if inner_session is None:
+                continue
+            inner_state = str(inner_session.get("state") or "").strip().lower()
+            if inner_state == WorkflowState.COMPLETED.value:
+                continue
+            if inner_state == WorkflowState.RUNNING.value or bool(
+                inner_session.get("standby_live")
+            ):
+                stopped_via_manager = False
+                with suppress(OSError, ValueError, RuntimeError):
+                    await stop_session(
+                        resolved_inner.name,
+                        resolved_inner.parent,
+                        honor_binding=False,
+                    )
+                    stopped_via_manager = True
+                if not stopped_via_manager:
+                    with suppress(OSError, ValueError, RuntimeError):
+                        await WorkflowRunner.stop_workflow_session(
+                            resolved_inner.name,
+                            resolved_inner.parent,
+                            best_effort=True,
+                            teardown_leases=False,
+                        )
+            inner_cls = WorkflowRunner.resolve_saved_workflow_class(resolved_inner, inner_session)
+            target_cls = BaseWorkflow if issubclass(inner_cls, RsiDefaultWorkflow) else inner_cls
+            await target_cls.cleanup_stopped_session_resources(
+                resolved_inner,
+                reason=reason,
+                retire=retire,
+            )
+
+    @classmethod
+    async def finalize_paused_session_stop(cls, session_directory: Path, reason: str) -> None:
         """Finalize a paused `rsi-default` session offline and cascade terminal stop to managed paused inner sessions.
 
         Cascade flow:
             load saved `RsiCheckpoint` (`managed_inner_sessions`)
-                --> `super().finalize_paused_session_stop` on outer session
+                --> `await super().finalize_paused_session_stop` on outer session
                 --> for each managed inner session:
                     +-- stop detached quota/guardian recovery helpers
                     +-- live or standby inner host --> write `finish` to `<inner>/runtime/.stop-request`
                     +-- paused non-completed inner session without terminal `TaskStop`
-                        --> load inner workflow class --> `inner_cls.finalize_paused_session_stop`
+                        --> resolve inner workflow class --> `await inner_cls.finalize_paused_session_stop`
         """
         saved_checkpoint: RsiCheckpoint | None = None
         with suppress(OSError, ValueError, KeyError, TypeError):
@@ -181,24 +298,11 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
                 "RsiCheckpoint",
                 load_pool_checkpoint(session_directory, cls.checkpoint_cls),
             )
-        super().finalize_paused_session_stop(session_directory, reason)
-        if saved_checkpoint is None or not saved_checkpoint.managed_inner_sessions:
-            return
-
-        resolved_outer = session_directory.resolve()
-        output_root = resolved_outer.parent
-        seen_inner: set[Path] = set()
-        for raw_ref in saved_checkpoint.managed_inner_sessions:
+        await super().finalize_paused_session_stop(session_directory, reason)
+        for resolved_inner in cls._iter_saved_managed_inner_directories(
+            session_directory, saved_checkpoint
+        ):
             with suppress(OSError, ValueError, RuntimeError):
-                _, _, inner_dir = resolve_monitored_session_target(output_root, raw_ref)
-                resolved_inner = inner_dir.resolve()
-                if (
-                    resolved_inner == resolved_outer
-                    or resolved_inner in seen_inner
-                    or not resolved_inner.is_dir()
-                ):
-                    continue
-                seen_inner.add(resolved_inner)
                 stop_detached_recovery_helpers(resolved_inner)
                 inner_session = WorkflowRunner.read_workflow_session(resolved_inner)
                 if inner_session is None:
@@ -218,26 +322,13 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
                 if existing_stop is not None and not existing_stop.is_budget_limit:
                     WorkflowRunner.stop_request_path(resolved_inner).unlink(missing_ok=True)
                     continue
-                inner_wf_name = WorkflowRunner.infer_saved_workflow_name(
+                inner_cls = WorkflowRunner.resolve_saved_workflow_class(
                     resolved_inner, inner_session
                 )
-                inner_spec = str(inner_session.get("workflow_spec") or inner_wf_name)
-                try:
-                    inner_cls: type[BaseWorkflow] = load_workflow_class(inner_spec)
-                except (
-                    ImportError,
-                    AttributeError,
-                    OSError,
-                    ValueError,
-                    TypeError,
-                    RuntimeError,
-                    SyntaxError,
-                ):
-                    inner_cls = BaseWorkflow
                 if issubclass(inner_cls, RsiDefaultWorkflow):
-                    BaseWorkflow.finalize_paused_session_stop(resolved_inner, reason)
+                    await BaseWorkflow.finalize_paused_session_stop(resolved_inner, reason)
                 else:
-                    inner_cls.finalize_paused_session_stop(resolved_inner, reason)
+                    await inner_cls.finalize_paused_session_stop(resolved_inner, reason)
                 WorkflowRunner.stop_request_path(resolved_inner).unlink(missing_ok=True)
 
     # ------------------------------------------------------------------
@@ -395,6 +486,37 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
                     return resolved
         return None
 
+    def lead_saved_idle_state(self) -> str:
+        """Surface `'waiting'` while a managed inner session is actively running, else `'sleeping'`."""
+        return "waiting" if self.has_live_running_inner_session() else "sleeping"
+
+    def has_live_running_inner_session(self) -> bool:
+        """Return `True` when the active or any managed inner session is currently `RUNNING`."""
+        output_root = self.session_directory.parent.resolve()
+        outer_resolved = self.session_directory.resolve()
+        seen: set[Path] = set()
+        for raw_ref in (
+            self.checkpoint.active_inner_session or "",
+            *self.checkpoint.managed_inner_sessions,
+        ):
+            cleaned = raw_ref.strip()
+            if not cleaned:
+                continue
+            with suppress(OSError, ValueError):
+                _, _, inner_dir = resolve_monitored_session_target(output_root, cleaned)
+                resolved = inner_dir.resolve()
+                if not resolved.is_dir() or resolved == outer_resolved or resolved in seen:
+                    continue
+                seen.add(resolved)
+                session = WorkflowRunner.read_workflow_session(resolved)
+                if (
+                    session is not None
+                    and str(session.get("state") or "").strip().lower()
+                    == WorkflowState.RUNNING.value
+                ):
+                    return True
+        return False
+
     def workflow_accessible_directories(self) -> tuple[Path, ...]:
         """Grant read access to managed and active inner session directories."""
         base_dirs = list(super().workflow_accessible_directories())
@@ -539,10 +661,16 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
     def reference_session_directories(self) -> frozenset[Path]:
         """Return resolved read-only `--reference` source directories attached to this session."""
         resolved_refs: set[Path] = {ref.directory.resolve() for ref in self.reference_sessions}
-        session_record = WorkflowRunner.read_workflow_session(self.session_directory)
+        session_record = read_session_workflow_record(self.session_directory)
         raw_refs = session_record.get("references") if isinstance(session_record, Mapping) else None
         if isinstance(raw_refs, list):
+            output_root = self.session_directory.parent.resolve()
             for entry in raw_refs:
+                if isinstance(entry, str) and entry.strip():
+                    with suppress(OSError, ValueError):
+                        _, _, ref_dir = resolve_monitored_session_target(output_root, entry)
+                        resolved_refs.add(ref_dir.resolve())
+                    continue
                 raw_dir = entry.get("directory") if isinstance(entry, Mapping) else None
                 if isinstance(raw_dir, str) and raw_dir.strip():
                     with suppress(OSError):
@@ -618,7 +746,7 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
                             kind="intent_notice",
                             source="outer-rsi/coordinator",
                             summary=(
-                                f"Outer operator charter synced into `{inner_intent_path.resolve()}`. "
+                                f"Outer task requirements synced into `{inner_intent_path.resolve()}`. "
                                 f"Re-read `{inner_intent_path.resolve()}` in full and align running work:\n"
                                 f"{latest_preview}"
                             ),
@@ -629,10 +757,12 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
                 existing_inner = inner_intent_path.read_text(encoding="utf-8")
                 inner_preamble, inner_parsed = split_operator_intent_document(existing_inner)
                 existing_bodies = {" ".join(body.split()) for _, _, body in inner_parsed}
-                existing_charter_sources = {
-                    src
-                    for _, src, _ in inner_parsed
-                    if src.startswith("Coordinator expanded task charter (revision #")
+                revision_prefixes = (
+                    "Task requirements (revision #",
+                    "Coordinator expanded task charter (revision #",
+                )
+                existing_revision_sources = {
+                    src for _, src, _ in inner_parsed if src.startswith(revision_prefixes)
                 }
                 missing_blocks: list[str] = []
                 for full_block, outer_source, outer_body in outer_parsed:
@@ -640,8 +770,8 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
                     if norm_body in existing_bodies:
                         continue
                     if (
-                        outer_source.startswith("Coordinator expanded task charter (revision #")
-                        and outer_source in existing_charter_sources
+                        outer_source.startswith(revision_prefixes)
+                        and outer_source in existing_revision_sources
                     ):
                         continue
                     missing_blocks.append(full_block)
@@ -663,7 +793,7 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
                         kind="intent_notice",
                         source="outer-rsi/coordinator",
                         summary=(
-                            f"Outer operator intent updated in `{inner_intent_path.resolve()}`. "
+                            f"Outer task requirements updated in `{inner_intent_path.resolve()}`. "
                             f"Re-read `{inner_intent_path.resolve()}` in full and align running work "
                             f"and active verification checks:\n{latest_preview}"
                         ),
@@ -687,7 +817,7 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
         self.sync_outer_operator_intent_to_inner()
 
     async def notify_task_revision_updated(self, revision: TaskRevision) -> None:
-        """Sync updated outer task charter intent to managed inner sessions and wake `Supervisor`."""
+        """Sync updated outer task requirements to managed inner sessions and wake `Supervisor`."""
         self.sync_outer_operator_intent_to_inner()
         await super().notify_task_revision_updated(revision)
 
@@ -1003,14 +1133,49 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
                     resumed.append(resolved_inner.name)
         return resumed
 
-    async def stop_managed_inner_sessions(self) -> None:
-        """Stop still-running detached inner sessions when outer RSI concludes or stops."""
+    async def stop_managed_inner_sessions(self, *, pause_only: bool = False) -> None:
+        """Pause (`pause_only=True`) or terminally stop detached managed inner sessions."""
+        readonly_refs = self.reference_session_directories()
         for ref in tuple(self.checkpoint.managed_inner_sessions):
             with suppress(OSError, ValueError, RuntimeError):
                 snap = self.inner_monitor.snapshot(ref)
-                if snap is not None and snap.exists and snap.state == WorkflowState.RUNNING.value:
-                    await stop_session(
-                        snap.session_name, Path(snap.session_directory).resolve().parent
+                if snap is None or not snap.exists:
+                    continue
+                inner_dir = Path(snap.session_directory).resolve()
+                if inner_dir == self.session_directory.resolve() or inner_dir in readonly_refs:
+                    continue
+                if pause_only:
+                    if snap.state != WorkflowState.RUNNING.value:
+                        continue
+                    write_private_text(WorkflowRunner.stop_request_path(inner_dir), "pause\n")
+                    deadline = monotonic() + 15.0
+                    while monotonic() < deadline:
+                        current = WorkflowRunner.read_workflow_session(inner_dir)
+                        if (
+                            current is None
+                            or str(current.get("state") or "").strip().lower()
+                            != WorkflowState.RUNNING.value
+                        ):
+                            break
+                        await asyncio.sleep(0.15)
+                    else:
+                        await WorkflowRunner.stop_workflow_session(
+                            snap.session_name,
+                            inner_dir.parent,
+                            best_effort=True,
+                            teardown_leases=False,
+                        )
+                    continue
+                if snap.state == WorkflowState.RUNNING.value:
+                    await stop_session(snap.session_name, inner_dir.parent)
+                elif snap.state != WorkflowState.COMPLETED.value:
+                    inner_cls = WorkflowRunner.resolve_saved_workflow_class(inner_dir)
+                    target_cls = (
+                        BaseWorkflow if issubclass(inner_cls, RsiDefaultWorkflow) else inner_cls
+                    )
+                    await target_cls.cleanup_stopped_session_resources(
+                        inner_dir,
+                        reason=f"Outer RSI session {self.session_directory.name!r} concluded",
                     )
 
     # ------------------------------------------------------------------

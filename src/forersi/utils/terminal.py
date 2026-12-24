@@ -61,6 +61,10 @@ class TerminalRpcConnection:
         self.reader = reader
         self.writer = writer
 
+    def is_usable(self) -> bool:
+        """Return `True` while neither peer EOF nor local writer closure has occurred."""
+        return not self.reader.at_eof() and not self.writer.is_closing()
+
     async def request(
         self,
         method: str,
@@ -90,13 +94,10 @@ class TerminalRpcConnection:
         result = parsed.get("result")
         return result if isinstance(result, dict) else {}
 
-    async def close(self) -> None:
-        """Close the underlying socket stream without raising on already-closed peers."""
-        try:
+    def close(self) -> None:
+        """Schedule immediate closure of the local Unix control socket without suspending."""
+        if not self.writer.is_closing():
             self.writer.close()
-            await self.writer.wait_closed()
-        except OSError:
-            pass
 
 
 RPC_POOLS: WeakKeyDictionary[asyncio.AbstractEventLoop, dict[str, deque[TerminalRpcConnection]]] = (
@@ -130,7 +131,13 @@ async def call_terminal_rpc(
     loop_pools = RPC_POOLS.setdefault(loop, {})
     pool = loop_pools.setdefault(session, deque())
     for _ in range(2):
-        conn = pool.popleft() if pool else None
+        conn: TerminalRpcConnection | None = None
+        while pool:
+            candidate = pool.popleft()
+            if candidate.is_usable():
+                conn = candidate
+                break
+            candidate.close()
         reused = conn is not None
         if conn is None:
             try:
@@ -140,23 +147,23 @@ async def call_terminal_rpc(
         try:
             result = await conn.request(method, params)
         except subprocess.CalledProcessError:
-            if len(pool) < MAX_IDLE_RPC_CONNECTIONS and not conn.reader.at_eof():
+            if len(pool) < MAX_IDLE_RPC_CONNECTIONS and conn.is_usable():
                 pool.append(conn)
             else:
-                await conn.close()
+                conn.close()
             raise
         except (OSError, ValueError, RuntimeError):
-            await conn.close()
+            conn.close()
             if reused:
                 continue
             return None
         except BaseException:
-            await conn.close()
+            conn.close()
             raise
-        if len(pool) < MAX_IDLE_RPC_CONNECTIONS and not conn.reader.at_eof():
+        if len(pool) < MAX_IDLE_RPC_CONNECTIONS and conn.is_usable():
             pool.append(conn)
         else:
-            await conn.close()
+            conn.close()
         return result
     return None
 
@@ -194,7 +201,7 @@ async def subscribe_terminal_events(
             if isinstance(parsed, dict) and "event" in parsed:
                 yield parsed
     finally:
-        await conn.close()
+        conn.close()
 
 
 async def list_terminal_panes(session: str) -> list[dict[str, object]] | None:
@@ -283,12 +290,15 @@ async def run_terminal(
     )
     try:
         stdout, stderr = await process.communicate()
-    except BaseException:
+    except (Exception, asyncio.CancelledError):
         # Control subcommands never own interactive TTY state; kill and drain pipes before propagating.
         if process.returncode is None:
             process.kill()
         await process.communicate()
         raise
+    finally:
+        if process.returncode is None:
+            process.kill()
 
     result = subprocess.CompletedProcess(
         command,
@@ -446,7 +456,8 @@ async def close_terminal_rpc_session(session: str) -> None:
     loop_pools = RPC_POOLS.get(loop)
     pool = loop_pools.pop(session, None) if loop_pools is not None else None
     if pool:
-        await asyncio.gather(*(conn.close() for conn in pool), return_exceptions=True)
+        for conn in pool:
+            conn.close()
 
 
 def socket_path_fits_unix_limit(socket_path: Path) -> bool:
@@ -497,6 +508,6 @@ async def open_keepalive_rpc_connection(socket_path: Path) -> TerminalRpcConnect
         if pong.get("type") != "pong":
             raise ValueError(f"Unexpected terminal ping response: {pong!r}")
     except BaseException:
-        await conn.close()
+        conn.close()
         raise
     return conn

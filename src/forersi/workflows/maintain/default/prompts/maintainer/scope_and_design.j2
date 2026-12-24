@@ -3,8 +3,8 @@ SPDX-License-Identifier: Apache-2.0
 SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 #}
 
-Let's start Stage 1 (`SCOPE_AND_DESIGN`) for task revision {{ revision }} (`{{ task_file }}`). Genuine design here verifies the whole surrounding subsystem, studies the target framework's official tutorial first, and freezes net-subtractive slices with `<3s` real-data probes, whereas planning another local patch onto a crowded module is fake compliance. We are waking up now because {{ (wake_reasons | default([])) | human_wake_reasons }}.
-{% if operator_intent_exists is defined and operator_intent_exists %}- Operator task charter on disk: `{{ operator_intent_path }}`
+Let's scope and design our plan for task revision {{ revision }} (`{{ task_file }}`). Genuine design here verifies the whole surrounding subsystem, studies the target framework's official tutorial first, and freezes net-subtractive slices with `<3s` real-data probes, whereas planning another local patch onto a crowded module is fake compliance. We are waking up now because {{ (wake_reasons | default([])) | human_wake_reasons }}.
+{% if operator_intent_exists is defined and operator_intent_exists %}- Task requirements on disk: `{{ operator_intent_path }}`
 {% endif %}{% if coordinator_transcript_paths is defined and coordinator_transcript_paths %}- Coordinator transcript(s): {% for p in coordinator_transcript_paths %}`{{ p }}`{% if not loop.last %}, {% endif %}{% endfor %}
 {% endif %}- Repository root: `{{ repository_root }}` (remote GitHub PR actions {{ "allowed" if (allow_remote_pr_actions | default(false)) else "disabled, keep work local" }}){% if shared_directory is defined and shared_directory %}; session scratch for optional `<100`-line read-only prototypes: `{{ shared_directory }}`{% endif %}
 {% if graduation_paths is defined and graduation_paths %}- Upstream graduation handoffs from `--reference` sessions to inspect directly: {{ graduation_paths | human_list(code=true) }}
@@ -12,7 +12,6 @@ Let's start Stage 1 (`SCOPE_AND_DESIGN`) for task revision {{ revision }} (`{{ t
 {% endif %}{% if pool_items is defined and pool_items %}- Existing candidates in our pool:
 {% for item in pool_items %}  - `#{{ item.exploration_id }}` ({{ item.name }}, status `{{ item.status }}`){% if item.code_workspace_path %} at `{{ item.code_workspace_path }}`{% endif %}
 {% endfor %}{% endif %}{% if feedback is defined and feedback %}
-Feedback or rework notes to address from a blank sheet:
 {{ feedback }}
 {% endif %}
 {% include "principles/periodic_principles_refresh.j2" %}
@@ -21,4 +20,4 @@ How to scope and design this cleanly before touching code:
 - Verify from primary evidence that the problem actually exists today and belongs at this layer (preferring upstream dissolution or zero-code closure when primary evidence disproves the premise), state the positive user outcome and the most tempting superficial-compliance shortcut upfront so we never drift into patch-on-patch compliance, and weigh benefits and unintended drawbacks across diverse user environments, resource budgets, and concurrency modes.
 - Classify scope (`small_local` vs `major_structural`). On `major_structural` changes in `evolve` mode, read complete authoritative specs, papers, or flagship open-source implementations (`external_primary_references`), compare at least two routes honestly in `route_tradeoffs` (benefits, drawbacks, failure boundaries, hedging design), and optionally run a `<100`-line read-only prototype in `{{ shared_directory | default("shared/") }}`.
 - Freeze `planned_slices` (`slice_id`, `target_modules`, `<3s` `fast_probe_command`, `expected_net_direction`), `superseded_paths_to_delete`, and `verification_plan`: make sure every `<3s` `fast_probe_command` exercises real on-disk session stores, transcripts, or subprocesses and unpacks actual output behavior rather than empty `import` checks, without planning or adding isolated unit tests to `tests/`. For pure read-only `audit` or `review_pr` tasks that require zero repository code edits, you may set `requires_new_worktree_execution=false` (with `planned_slices=[]`) to proceed directly to report settlement without allocating a dummy code worktree.
-- In this same assistant response, speak your full design reasoning openly in visible prose (zero sentence caps or rigid templates), covering the user's complete original intent and unmet targets from `{{ task_file }}` and `shared/operator_intent.md`, verified technical facts alongside open gaps, and the governing principles and firsthand modules/history inspected, and invoke `{{ step_tool }}` at the end of the turn (passing a concise `causal_and_asset_audit.rationale`).
+- Explain your design reasoning candidly in your reply (focusing on the real bottleneck, affected sibling surfaces, and verified modules/history facts versus open gaps), and invoke `{{ step_tool }}` at the end of this same turn (passing a concise `causal_and_asset_audit.rationale`).

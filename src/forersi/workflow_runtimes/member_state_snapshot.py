@@ -1,0 +1,597 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
+
+"""Single-owner member state snapshot assembly, `agent_states.json` publishing, and pane badge sync."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import sqlite3
+from collections.abc import Mapping, Sequence
+from contextlib import suppress
+from subprocess import CalledProcessError
+from typing import TYPE_CHECKING
+
+from forersi.agent_runtimes.base_runtime import (
+    PAUSED_PANE_STATES,
+    TERMINAL_PANE_STATES,
+)
+from forersi.config import AgentConfig
+from forersi.utils.paths import write_private_text
+from forersi.workflow_runtimes.turn1_briefing import should_rotate_conversation
+
+if TYPE_CHECKING:
+    from forersi.workflow_runtimes.base_agent import BaseAgent
+    from forersi.workflow_runtimes.base_workflow import BaseWorkflow
+
+__all__ = [
+    "build_live_member_state_entry",
+    "build_member_state_entry",
+    "build_saved_member_state_entry",
+    "list_workflow_team_members",
+    "publish_workflow_agent_states",
+    "resolve_effective_member_state",
+    "sync_workflow_sidebar_panes",
+]
+
+
+def resolve_effective_member_state(workflow: BaseWorkflow, agent: BaseAgent) -> str:
+    """Return `agent`'s published state, reflecting live resting wait/sleep and auth requirements."""
+    raw = agent.state.value
+    if workflow.shutting_down or raw in TERMINAL_PANE_STATES or raw == "quota_exhausted":
+        return raw
+    is_entry_or_coord = agent.agent_runtime.is_entry_pane or agent.role_name == "Coordinator"
+    if workflow.auth_required_harnesses and is_entry_or_coord:
+        return "auth_required"
+    if raw in PAUSED_PANE_STATES:
+        return raw
+    if is_entry_or_coord:
+        return "ready" if raw in ("sleeping", "waiting") else raw
+    if agent.active_step_name is not None:
+        return "running" if raw == "ready" else raw
+    if raw in ("sleeping", "waiting") or (raw == "ready" and agent.has_inflight_external_wait()):
+        return agent.idle_state.value
+    return raw
+
+
+def build_member_state_entry(
+    *,
+    workgroup: str,
+    agent_name: str,
+    role_name: str,
+    activity_kind: str,
+    harness_name: str,
+    state: str,
+    step: str | None = None,
+    turn_started_at_seconds: float | None = None,
+    item_ids: Sequence[str] = (),
+    model: str | None = None,
+    effort: str | None = None,
+    specialty: str | None = None,
+    skills: Sequence[str] = (),
+    active_subagents: int = 0,
+    max_subagents: int = AgentConfig.DEFAULT_MAX_SUBAGENTS,
+    native_session_id: str | None = None,
+    transcript_path: str | None = None,
+    compaction_events: int = 0,
+    rotation_recommended: bool = False,
+    paused_all: bool = False,
+) -> dict[str, object]:
+    """Construct one canonical `agent_states.json` member entry dictionary."""
+    preserved_on_pause = TERMINAL_PANE_STATES | {"quota_exhausted"}
+    effective_state = "paused" if (paused_all and state not in preserved_on_pause) else state
+    clean_specialty = (
+        specialty.strip() if isinstance(specialty, str) and specialty.strip() else None
+    )
+    clean_skills = list(dict.fromkeys(str(s).strip() for s in skills if str(s).strip()))
+    return {
+        "workgroup": workgroup,
+        "agent": agent_name,
+        "role": role_name,
+        "activity_kind": activity_kind,
+        "harness": harness_name,
+        "state": effective_state,
+        "step": None if paused_all else step,
+        "turn_started_at_seconds": (
+            turn_started_at_seconds if (not paused_all and effective_state == "running") else None
+        ),
+        "item_ids": [] if paused_all else [nid for nid in item_ids if nid],
+        "model": model,
+        "effort": effort,
+        "specialty": clean_specialty,
+        "skills": clean_skills,
+        "active_subagents": 0 if paused_all else active_subagents,
+        "max_subagents": max_subagents,
+        "native_session_id": native_session_id,
+        "transcript_path": transcript_path,
+        "compaction_events": compaction_events,
+        "rotation_recommended": False if paused_all else rotation_recommended,
+    }
+
+
+def build_live_member_state_entry(
+    workflow: BaseWorkflow,
+    agent: BaseAgent,
+    *,
+    paused_all: bool = False,
+) -> dict[str, object]:
+    """Build one canonical `agent_states.json` member entry from a live `BaseAgent`."""
+    runtime = agent.agent_runtime
+    model, effort = runtime.model_selection()
+    files = runtime.conversation_files()
+    state_val = resolve_effective_member_state(workflow, agent)
+    rotation_due = (not paused_all) and (
+        should_rotate_conversation(
+            compaction_events=agent.observed_compaction_events,
+            latest_prompt_tokens=agent.last_observed_prompt_tokens,
+            auto_compact_tokens=runtime.effective_auto_compact_tokens(),
+            call_count=agent.observed_call_count,
+        )
+        is not None
+    )
+    tracker = agent.active_turn_work
+    turn_started = (
+        round(float(tracker.activity_slice_start), 3)
+        if (not paused_all and tracker is not None and tracker.attempt_active)
+        else None
+    )
+    return build_member_state_entry(
+        workgroup=agent.workgroup.workgroup_name,
+        agent_name=agent.agent_name,
+        role_name=agent.role_name,
+        activity_kind=agent.activity_kind,
+        harness_name=runtime.harness_name,
+        state=state_val,
+        step=agent.active_step_name,
+        turn_started_at_seconds=turn_started,
+        item_ids=agent.active_usage_node_ids(),
+        model=model,
+        effort=effort,
+        specialty=agent.specialty or None,
+        skills=[s.slug for s in agent.mounted_skills()],
+        active_subagents=agent.active_subagent_count(),
+        max_subagents=agent.effective_max_subagents(),
+        native_session_id=runtime.native_session_id(),
+        transcript_path=str(files[-1]) if files else None,
+        compaction_events=agent.observed_compaction_events,
+        rotation_recommended=rotation_due,
+        paused_all=paused_all,
+    )
+
+
+def build_saved_member_state_entry(
+    workflow: BaseWorkflow,
+    *,
+    workgroup: str,
+    agent_name: str,
+    role_name: str,
+    state: str,
+    step: str | None = None,
+    item_ids: Sequence[str] = (),
+    paused_all: bool = False,
+) -> dict[str, object]:
+    """Build one canonical `agent_states.json` member entry for an uninstantiated saved member."""
+    from forersi.agent_runtimes import (
+        find_saved_member_harnesses,
+        get_agent_runtime_class,
+    )
+    from forersi.agent_runtimes.saved_transcript import list_saved_member_transcript_files
+
+    role_cfg = workflow.resolve_saved_member_agent_config(role_name, agent_name)
+    if role_cfg is None:
+        role_cfg = workflow.saved_standby_role_configs().get(role_name)
+    saved_harnesses = find_saved_member_harnesses(workflow.session_directory, workgroup, agent_name)
+    raw_harness = (
+        saved_harnesses[0]
+        if saved_harnesses
+        else (
+            (role_cfg.harness if role_cfg is not None else None)
+            or workflow.default_agent_config.harness
+        )
+    )
+    harness_name = get_agent_runtime_class(raw_harness).harness_name
+    role_cls = workflow.agent_roles.get(role_name)
+    activity_kind = (
+        role_cls.activity_kind
+        if role_cls is not None
+        else workflow.declared_role_activity_kinds().get(role_name, "execution")
+    )
+    mounts_skills = (
+        role_cls.mounts_session_skills if role_cls is not None else (role_name != "Checker")
+    )
+    saved_skills: list[str] = []
+    if mounts_skills and workflow.session_skills:
+        requested = set(role_cfg.skills) if (role_cfg is not None and role_cfg.skills) else set()
+        saved_skills = [
+            skill.slug
+            for skill in workflow.session_skills
+            if not requested or skill.slug in requested or skill.name in requested
+        ]
+    transcript_files = list_saved_member_transcript_files(
+        workflow.session_directory, workgroup, agent_name
+    )
+    max_subagents = (
+        role_cfg.max_subagents
+        if (role_cfg is not None and role_cfg.max_subagents is not None)
+        else AgentConfig.DEFAULT_MAX_SUBAGENTS
+    )
+    return build_member_state_entry(
+        workgroup=workgroup,
+        agent_name=agent_name,
+        role_name=role_name,
+        activity_kind=activity_kind,
+        harness_name=harness_name,
+        state=state,
+        step=step,
+        item_ids=item_ids,
+        model=role_cfg.model if role_cfg is not None else None,
+        effort=role_cfg.effort if role_cfg is not None else None,
+        specialty=role_cfg.specialty if role_cfg is not None else None,
+        skills=saved_skills,
+        max_subagents=max_subagents,
+        transcript_path=str(transcript_files[-1]) if transcript_files else None,
+        paused_all=paused_all,
+    )
+
+
+def list_workflow_team_members(
+    workflow: BaseWorkflow,
+    *,
+    caller: BaseAgent | None = None,
+    role: str | None = None,
+    workgroup: str | None = None,
+    node_id: str | None = None,
+    include_retired: bool = False,
+) -> list[dict[str, object]]:
+    """Project live and uninstantiated saved members into `list_team_members` entries."""
+    role_filter = role.strip().lower() if role and role.strip() else None
+    workgroup_filter = workgroup.strip() if workgroup and workgroup.strip() else None
+    node_filter = node_id.strip() if node_id and node_id.strip() else None
+    include_self = caller is not None
+    listed_members: list[dict[str, object]] = []
+    seen_pairs: set[tuple[str, str]] = set()
+
+    for group in workflow.workgroups.values():
+        if workgroup_filter is not None and group.workgroup_name != workgroup_filter:
+            continue
+        for agent in group.agents.values():
+            live_entry = build_live_member_state_entry(workflow, agent)
+            if live_entry.get("state") == "auth_required":
+                live_entry["state"] = agent.state.value
+            projected = _project_team_member_listing(
+                live_entry,
+                role_filter=role_filter,
+                workgroup_filter=workgroup_filter,
+                node_filter=node_filter,
+                include_retired=include_retired,
+                include_self=include_self,
+                is_self=(agent is caller),
+            )
+            if projected is not None:
+                seen_pairs.add((group.workgroup_name, agent.agent_name))
+                listed_members.append(projected)
+
+    for saved_entry in workflow.uninstantiated_member_state_entries(paused_all=workflow.standby):
+        wg_val = str(saved_entry.get("workgroup") or "")
+        ag_val = str(saved_entry.get("agent") or "")
+        if not wg_val or not ag_val or (wg_val, ag_val) in seen_pairs:
+            continue
+        projected = _project_team_member_listing(
+            saved_entry,
+            role_filter=role_filter,
+            workgroup_filter=workgroup_filter,
+            node_filter=node_filter,
+            include_retired=include_retired,
+            include_self=include_self,
+            is_self=False,
+        )
+        if projected is not None:
+            seen_pairs.add((wg_val, ag_val))
+            listed_members.append(projected)
+
+    return listed_members
+
+
+def publish_workflow_agent_states(
+    workflow: BaseWorkflow,
+    *,
+    paused_all: bool = False,
+) -> None:
+    """Persist `<session>/runtime/agent_states.json` and reconcile drifted resting worker badges."""
+    if workflow.storage_abandoned or (workflow.shutting_down and not paused_all):
+        return
+    from forersi.workflow_runtimes.base_agent import AgentState
+
+    states_file = workflow.runtime_directory / "agent_states.json"
+    members: list[dict[str, object]] = []
+    pane_badge_updates: list[tuple[BaseAgent, str]] = []
+    for group in workflow.workgroups.values():
+        for agent in group.agents.values():
+            if not paused_all and not workflow.shutting_down:
+                runtime = agent.agent_runtime
+                is_entry_or_coord = runtime.is_entry_pane or agent.role_name == "Coordinator"
+                is_resting_worker = (
+                    not is_entry_or_coord
+                    and agent.active_step_name is None
+                    and not agent.foreground_turn_lock.locked()
+                    and not runtime.turn_active
+                )
+                if is_resting_worker and (
+                    agent.state in (AgentState.SLEEPING, AgentState.WAITING)
+                    or (agent.state == AgentState.READY and agent.has_inflight_external_wait())
+                ):
+                    desired_idle = agent.idle_state
+                    if agent.state != desired_idle:
+                        agent.state = desired_idle
+                        effective_now = resolve_effective_member_state(workflow, agent)
+                        if (
+                            not runtime.closed
+                            and runtime.pane_id is not None
+                            and runtime.current_pane_state != effective_now
+                        ):
+                            pane_badge_updates.append((agent, effective_now))
+            members.append(
+                build_live_member_state_entry(
+                    workflow,
+                    agent,
+                    paused_all=paused_all,
+                )
+            )
+
+    if pane_badge_updates and not workflow.shutting_down:
+        _schedule_pane_badge_updates(workflow, pane_badge_updates)
+
+    live_keys = {(str(m["workgroup"]), str(m["agent"])) for m in members}
+    for extra_entry in workflow.uninstantiated_member_state_entries(
+        paused_all=paused_all or workflow.standby
+    ):
+        extra_key = (
+            str(extra_entry.get("workgroup") or ""),
+            str(extra_entry.get("agent") or ""),
+        )
+        if extra_key[0] and extra_key[1] and extra_key not in live_keys:
+            live_keys.add(extra_key)
+            members.append(extra_entry)
+
+    if workflow.standby and states_file.is_file():
+        with suppress(OSError, UnicodeError, json.JSONDecodeError):
+            existing = json.loads(states_file.read_text(encoding="utf-8"))
+            raw_members = existing.get("members") if isinstance(existing, dict) else None
+            if isinstance(raw_members, list):
+                for entry in raw_members:
+                    if (
+                        isinstance(entry, dict)
+                        and (entry.get("workgroup"), entry.get("agent")) not in live_keys
+                    ):
+                        if paused_all and entry.get("state") not in (
+                            TERMINAL_PANE_STATES | {"quota_exhausted"}
+                        ):
+                            entry["state"] = "paused"
+                        if paused_all:
+                            entry["turn_started_at_seconds"] = None
+                        members.append(entry)
+
+    if paused_all and not members:
+        if not states_file.is_file():
+            return
+        with suppress(OSError, UnicodeError, json.JSONDecodeError):
+            existing = json.loads(states_file.read_text(encoding="utf-8"))
+            raw_members = existing.get("members") if isinstance(existing, dict) else None
+            if isinstance(raw_members, list) and raw_members:
+                for entry in raw_members:
+                    if isinstance(entry, dict):
+                        if entry.get("state") not in (TERMINAL_PANE_STATES | {"quota_exhausted"}):
+                            entry["state"] = "paused"
+                        entry["step"] = None
+                        entry["turn_started_at_seconds"] = None
+                        entry["item_ids"] = []
+                        entry["active_subagents"] = 0
+                paused_payload = (
+                    json.dumps(
+                        {
+                            "members": raw_members,
+                            "role_activity_kinds": workflow.declared_role_activity_kinds(),
+                        },
+                        ensure_ascii=False,
+                    )
+                    + "\n"
+                )
+                write_private_text(states_file, paused_payload)
+                st = states_file.stat()
+                workflow.last_published_states_entry = (
+                    (st.st_mtime_ns, st.st_size),
+                    paused_payload,
+                )
+        return
+
+    payload_obj: dict[str, object] = {
+        "members": members,
+        "role_activity_kinds": workflow.declared_role_activity_kinds(),
+    }
+    if not paused_all:
+        if workflow.auth_required_harnesses:
+            payload_obj["auth_required_harnesses"] = sorted(workflow.auth_required_harnesses)
+        if quota_notices := workflow.agent_scheduler.quota_notices_snapshot():
+            payload_obj["quota_notices"] = quota_notices
+        with suppress(OSError, sqlite3.Error, ValueError, RuntimeError):
+            for key, val in workflow.team_graph_metadata().items():
+                if key != "members" and val:
+                    payload_obj[key] = val
+
+    payload = json.dumps(payload_obj, ensure_ascii=False) + "\n"
+    try:
+        current_stat = states_file.stat()
+        current_signature: tuple[int, int] | None = (
+            current_stat.st_mtime_ns,
+            current_stat.st_size,
+        )
+    except OSError:
+        current_signature = None
+    if (
+        not paused_all
+        and workflow.last_published_states_entry is not None
+        and current_signature is not None
+        and workflow.last_published_states_entry == (current_signature, payload)
+    ):
+        return
+    with suppress(OSError):
+        workflow.runtime_directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        write_private_text(states_file, payload)
+        new_st = states_file.stat()
+        workflow.last_published_states_entry = ((new_st.st_mtime_ns, new_st.st_size), payload)
+
+
+async def sync_workflow_sidebar_panes(
+    workflow: BaseWorkflow,
+    *,
+    include_live_panes: bool = False,
+) -> None:
+    """Synchronize terminal sidebar `forersi_state` badges for live and uninstantiated saved panes."""
+    if include_live_panes:
+        for group in workflow.workgroups.values():
+            for agent in list(group.agents.values()):
+                if agent.agent_runtime.pane_id is None or workflow.shutting_down:
+                    continue
+                await agent.agent_runtime.publish_agent_state_to_pane(
+                    resolve_effective_member_state(workflow, agent)
+                )
+
+    if not workflow.active_workspace_id or workflow.shutting_down:
+        return
+    if workflow.standby:
+        raw_states = {pair: "paused" for pair in workflow.paused_checkpoint_members()}
+    else:
+        raw_states = dict(workflow.saved_live_member_states())
+    if not raw_states:
+        return
+
+    from forersi.agent_runtimes.base_runtime import (
+        AGENT_STATE_METADATA_KEY,
+        member_pane_key,
+    )
+
+    desired_by_key: dict[str, str] = {}
+    for (wg_name, ag_name), desired_state in raw_states.items():
+        group = workflow.workgroups.workgroups_by_name.get(wg_name)
+        if group is not None and ag_name in group.agents:
+            continue
+        base_key = member_pane_key(wg_name, ag_name)
+        pane_key = (
+            f"forersi.inner.{workflow.subworkflow_pane_prefix}.{base_key}"
+            if workflow.subworkflow_pane_prefix
+            else base_key
+        )
+        desired_by_key[pane_key] = desired_state
+    if not desired_by_key:
+        return
+
+    from forersi.utils.terminal import list_terminal_panes, report_terminal_metadata
+
+    with suppress(OSError, ValueError, RuntimeError, CalledProcessError):
+        panes = await list_terminal_panes(workflow.terminal_session_name)
+        if not panes:
+            return
+        updates = []
+        for pane in panes:
+            managed_key = pane.get("managed_key")
+            pane_id = pane.get("pane_id")
+            if not isinstance(managed_key, str) or not isinstance(pane_id, str) or not pane_id:
+                continue
+            target_state = desired_by_key.get(managed_key)
+            if not target_state:
+                continue
+            tokens = pane.get("tokens")
+            current_state = (
+                tokens.get(AGENT_STATE_METADATA_KEY) if isinstance(tokens, Mapping) else None
+            )
+            if current_state == target_state:
+                continue
+            updates.append(
+                report_terminal_metadata(
+                    workflow.terminal_session_name,
+                    "pane",
+                    pane_id,
+                    {AGENT_STATE_METADATA_KEY: target_state},
+                )
+            )
+        if updates:
+            await asyncio.gather(*updates, return_exceptions=True)
+
+
+def _project_team_member_listing(
+    entry: Mapping[str, object],
+    *,
+    role_filter: str | None,
+    workgroup_filter: str | None,
+    node_filter: str | None,
+    include_retired: bool,
+    include_self: bool,
+    is_self: bool,
+) -> dict[str, object] | None:
+    """Filter and project one canonical member-state entry into `list_team_members` schema."""
+    wg_val = str(entry.get("workgroup") or "")
+    ag_val = str(entry.get("agent") or "")
+    role_val = str(entry.get("role") or "")
+    state_val = str(entry.get("state") or "")
+    if not wg_val or not ag_val:
+        return None
+    if not include_retired and state_val == "retired":
+        return None
+    if workgroup_filter is not None and wg_val != workgroup_filter:
+        return None
+    if role_filter is not None and role_val.lower() != role_filter:
+        return None
+    raw_nodes = entry.get("item_ids")
+    active_nodes = [str(nid) for nid in raw_nodes if nid] if isinstance(raw_nodes, list) else []
+    if node_filter is not None and node_filter not in active_nodes:
+        return None
+    raw_skills = entry.get("skills")
+    mounted_skills = (
+        [str(s) for s in raw_skills if str(s).strip()] if isinstance(raw_skills, list) else []
+    )
+    projected: dict[str, object] = {
+        "member": f"{wg_val}/{ag_val}",
+        "workgroup": wg_val,
+        "agent": ag_val,
+        "role": role_val,
+        "harness": entry.get("harness"),
+        "model": entry.get("model"),
+        "specialty": entry.get("specialty"),
+        "skills": mounted_skills,
+        "state": state_val,
+        "active_step": entry.get("step"),
+        "active_node_ids": active_nodes,
+        "active_subagents": entry.get("active_subagents", 0),
+        "max_subagents": entry.get("max_subagents"),
+        "native_session_id": entry.get("native_session_id"),
+        "transcript_path": entry.get("transcript_path"),
+    }
+    if include_self:
+        projected["is_self"] = is_self
+    return projected
+
+
+def _schedule_pane_badge_updates(
+    workflow: BaseWorkflow,
+    updates: Sequence[tuple[BaseAgent, str]],
+) -> None:
+    """Push changed resting sidebar badges on the running loop without blocking synchronous callers."""
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return
+
+    async def _apply() -> None:
+        for agent, desired_state in updates:
+            if workflow.shutting_down or agent.agent_runtime.closed:
+                continue
+            if agent.agent_runtime.pane_id is None:
+                continue
+            if agent.active_step_name is not None or agent.agent_runtime.turn_active:
+                continue
+            await agent.agent_runtime.publish_agent_state_to_pane(desired_state)
+
+    task = loop.create_task(_apply())
+    workflow.auth_badge_sync_tasks.add(task)
+    task.add_done_callback(workflow.auth_badge_sync_tasks.discard)

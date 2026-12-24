@@ -11,8 +11,9 @@ from __future__ import annotations
 
 import threading
 from collections import OrderedDict
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from contextlib import suppress
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -37,15 +38,38 @@ if TYPE_CHECKING:
     from forersi.workflow_runtimes.task_state import ReferenceLandmark
 
 __all__ = [
+    "MAX_INFLIGHT_SYNTHESIS_NODES",
+    "MIN_NON_MERGE_NODES_BETWEEN_SYNTHESES",
+    "SynthesisCadenceSummary",
     "build_comparison_catalog",
     "collect_workspace_code_footprint",
     "compute_settled_since_primary_advance",
     "count_trailing_local_self_retirements",
     "count_trailing_zero_hardware_retirements",
+    "format_synthesis_cadence_summary",
+    "is_multi_parent_synthesis",
     "is_zero_hardware_local_retirement",
     "measure_self_retire_escalation",
+    "summarize_synthesis_cadence",
     "validate_and_select_parent_anchors",
 ]
+
+MAX_INFLIGHT_SYNTHESIS_NODES = 2
+MIN_NON_MERGE_NODES_BETWEEN_SYNTHESES = 3
+
+
+@dataclass(frozen=True, slots=True)
+class SynthesisCadenceSummary:
+    """Typed search-tree multi-parent synthesis occupancy, spacing, and subset-overlap snapshot."""
+
+    active_merge_count: int
+    max_inflight_merges: int
+    active_merges: tuple[tuple[str, tuple[str, ...], str], ...]
+    last_merge_id: str | None
+    non_merge_nodes_since_last_merge: int
+    min_non_merge_spacing: int
+    subset_overlaps: tuple[str, ...]
+
 
 FOOTPRINT_SKIP_DIRS = frozenset(
     {
@@ -437,6 +461,165 @@ def count_trailing_zero_hardware_retirements(items: Sequence[ExplorationItem]) -
         else:
             break
     return streak
+
+
+def _unique_parent_ids(item: ExplorationItem) -> tuple[str, ...]:
+    """Return deduplicated non-empty parent exploration IDs preserving order."""
+    return tuple(
+        dict.fromkeys(
+            cleaned
+            for raw in item.parent_exploration_ids
+            if isinstance(raw, str) and (cleaned := raw.strip().lstrip("#"))
+        )
+    )
+
+
+def _is_settled_mature_or_baseline_parent(
+    parent_id: str,
+    items_by_id: Mapping[str, ExplorationItem],
+) -> bool:
+    """Return `True` when `parent_id` is a `mature` node or settled `#0` baseline anchor."""
+    parent_item = items_by_id.get(parent_id)
+    if parent_item is None:
+        return False
+    return parent_item.status == "mature" or (
+        parent_id == BASELINE_ID and parent_item.status in ("mature", "retired")
+    )
+
+
+def is_multi_parent_synthesis(
+    raw_parent_ids: Sequence[str],
+    items_by_id: Mapping[str, ExplorationItem],
+) -> bool:
+    """Return `True` when `raw_parent_ids` merges `>= 2` settled `mature` (or `#0` baseline) branches.
+
+    Single-anchor continuations pairing one `mature`/`#0` anchor with `retired` or imported
+    non-mature `--reference` snapshots (`['0', '2']` or `['12', '10']` where `#2`/`#10` is
+    `retired`) represent single-trunk inheritance plus historical salvage rather than a
+    multi-parent frontier synthesis.
+    """
+    unique_parents = dict.fromkeys(
+        cleaned
+        for raw in raw_parent_ids
+        if isinstance(raw, str) and (cleaned := raw.strip().lstrip("#"))
+    )
+    mature_anchor_count = sum(
+        1 for pid in unique_parents if _is_settled_mature_or_baseline_parent(pid, items_by_id)
+    )
+    return mature_anchor_count >= 2
+
+
+def _is_superseded_zero_hw_draft(item: ExplorationItem) -> bool:
+    """Return `True` when `item` was retired pre-hardware purely via queue supersession."""
+    if not is_zero_hardware_local_retirement(item):
+        return False
+    reason = (item.branch_stop_reason or "").strip()
+    return reason.startswith(SUPERSEDED_STOP_PREFIX) or "superseded" in reason.lower()
+
+
+def summarize_synthesis_cadence(items: Sequence[ExplorationItem]) -> SynthesisCadenceSummary:
+    """Measure live multi-parent synthesis occupancy, non-merge node spacing, and subset-merge overlaps."""
+    items_by_id = {eid: item for item in items if (eid := (item.exploration_id or "").strip())}
+    active_merges: list[tuple[str, tuple[str, ...], str]] = []
+    mature_merges: list[tuple[str, tuple[str, ...]]] = []
+    counted_session_nodes: list[tuple[str, bool]] = []
+
+    for item in items:
+        eid = (item.exploration_id or "").strip()
+        if not eid or eid == BASELINE_ID:
+            continue
+        parents = _unique_parent_ids(item)
+        is_merge = is_multi_parent_synthesis(parents, items_by_id)
+        if item.status in ACTIVE_EXPLORATION_STATUSES and is_merge:
+            active_merges.append((eid, parents, item.status))
+        elif item.status == "mature" and is_merge:
+            mature_merges.append((eid, parents))
+
+        if (
+            item.reused_from is not None
+            or item.status == "rejected"
+            or _is_superseded_zero_hw_draft(item)
+        ):
+            continue
+        counted_session_nodes.append((eid, is_merge))
+
+    last_merge_id: str | None = None
+    non_merge_since_last = 0
+    for eid, is_merge in counted_session_nodes:
+        if is_merge:
+            last_merge_id = eid
+            non_merge_since_last = 0
+        else:
+            non_merge_since_last += 1
+
+    subset_overlaps: list[str] = []
+    reference_merges: list[tuple[int, str, set[str], str]] = [
+        *((idx, mid, set(mparents), "mature") for idx, (mid, mparents) in enumerate(mature_merges)),
+        *(
+            (len(mature_merges) + idx, aid, set(aparents), astatus)
+            for idx, (aid, aparents, astatus) in enumerate(active_merges)
+        ),
+    ]
+    for a_idx, (aid, aparents, _) in enumerate(active_merges):
+        aset = set(aparents)
+        a_rank = len(mature_merges) + a_idx
+        for b_rank, bid, bset, bstatus in reference_merges:
+            if bid == aid:
+                continue
+            if aset < bset or (aset == bset and b_rank < a_rank):
+                a_txt = "+".join(f"#{p}" for p in aparents)
+                b_txt = "+".join(f"#{p}" for p in sorted(bset, key=lambda x: (len(x), x)))
+                subset_overlaps.append(
+                    f"`#{aid}` ({a_txt}) covered by `#{bid}` ({b_txt}, `{bstatus}`)"
+                )
+                break
+
+    return SynthesisCadenceSummary(
+        active_merge_count=len(active_merges),
+        max_inflight_merges=MAX_INFLIGHT_SYNTHESIS_NODES,
+        active_merges=tuple(active_merges),
+        last_merge_id=last_merge_id,
+        non_merge_nodes_since_last_merge=non_merge_since_last,
+        min_non_merge_spacing=MIN_NON_MERGE_NODES_BETWEEN_SYNTHESES,
+        subset_overlaps=tuple(subset_overlaps),
+    )
+
+
+def format_synthesis_cadence_summary(items: Sequence[ExplorationItem]) -> str:
+    """Format in-flight multi-parent merge occupancy, spacing since last merge, and subset overlaps."""
+    info = summarize_synthesis_cadence(items)
+    act_n = info.active_merge_count
+    max_n = info.max_inflight_merges
+    if info.active_merges:
+        tags = ", ".join(
+            f"`#{eid}` ({'+'.join('#' + p for p in parents)}, `{status}`)"
+            for eid, parents, status in info.active_merges
+        )
+        over = " [over <=2 cap]" if act_n > max_n else ""
+        active_clause = f"{act_n}/{max_n} max in-flight multi-parent merge(s){over} ({tags})"
+    else:
+        active_clause = f"0/{max_n} max in-flight multi-parent merges"
+
+    gap_n = info.non_merge_nodes_since_last_merge
+    if info.last_merge_id:
+        spacing_state = (
+            "ready for next orthogonal merge when >=2 complementary `mature` wins exist"
+            if gap_n >= info.min_non_merge_spacing
+            else "keep >2 non-merge exploration nodes between merges"
+        )
+        spacing_clause = (
+            f"{gap_n} non-merge exploration node(s) since last merge `#{info.last_merge_id}` "
+            f"({spacing_state})"
+        )
+    else:
+        spacing_clause = f"0 multi-parent merges opened yet across {gap_n} non-merge node(s)"
+
+    overlap_clause = (
+        f"; subset/duplicate merge overlap: {'; '.join(info.subset_overlaps)}"
+        if info.subset_overlaps
+        else ""
+    )
+    return f"{active_clause}; {spacing_clause}{overlap_clause}"
 
 
 def compute_settled_since_primary_advance(

@@ -35,7 +35,6 @@ from forersi.utils.terminal import (
 )
 from forersi.workflow_runtimes.base_workflow import BaseWorkflow
 from forersi.workflow_runtimes.exploration_pool import SessionProgress, format_seconds
-from forersi.workflow_runtimes.loader import load_workflow_class
 from forersi.workflow_runtimes.quota_recovery import (
     effective_quota_auto_resume_enabled,
     quota_auto_resume_due_signature,
@@ -407,20 +406,8 @@ async def terminate_root_session(
     if root_workflow_state == WorkflowState.RUNNING or root_standby_live:
         write_private_text(WorkflowRunner.stop_request_path(root_session_directory), "finish\n")
         return
-    saved_record = WorkflowRunner.read_workflow_session(root_session_directory)
-    inferred_wf_name = WorkflowRunner.infer_saved_workflow_name(
-        root_session_directory, saved_record
-    )
-    wf_spec = str((saved_record or {}).get("workflow_spec") or inferred_wf_name)
-    try:
-        wf_cls: type[BaseWorkflow] = load_workflow_class(wf_spec)
-    except (ImportError, OSError, ValueError, TypeError, RuntimeError):
-        wf_cls = BaseWorkflow
-    await asyncio.to_thread(
-        wf_cls.finalize_paused_session_stop,
-        root_session_directory,
-        "Stopped from UI",
-    )
+    wf_cls = WorkflowRunner.resolve_saved_workflow_class(root_session_directory)
+    await wf_cls.finalize_paused_session_stop(root_session_directory, "Stopped from UI")
 
 
 async def build_budget_settings_modal(
@@ -641,15 +628,18 @@ def render_masthead_cost_badge(
     task_budgets: TaskBudgets,
     language: UiLanguage,
 ) -> None:
-    """Render the clickable `#session-cost` pill and role-breakdown tooltip in `#masthead`."""
+    """Render the clickable `#session-cost` pill (cost/tokens + active runtime/time budget) in `#masthead`."""
     tot = usage_summary.total
+    active_sec = float(usage_summary.active_seconds or 0.0)
     has_token_or_cost_cap = (
         task_budgets.cost_budget is not None or task_budgets.token_budget is not None
     )
+    has_runtime_or_time_cap = active_sec >= 1.0 or task_budgets.time_budget is not None
     if (
         tot.total_tokens <= 0
         and usage_summary.experiment_seconds <= 0
         and not has_token_or_cost_cap
+        and not has_runtime_or_time_cap
     ):
         badge_widget.display = False
         return
@@ -657,6 +647,7 @@ def render_masthead_cost_badge(
     click = {"@click": "app.show_cost"}
     badge = Text(no_wrap=True)
     badge.append("[", Style(color=COLOR_BLUE, dim=True, meta=click))
+    wrote_primary = False
     if tot.has_cost or task_budgets.cost_budget is not None:
         cost_str = format_usd(tot.cost_usd, partial=bool(usage_summary.unpriced_models))
         badge.append(cost_str, Style(color=COLOR_GREEN, bold=True, meta=click))
@@ -665,6 +656,7 @@ def render_masthead_cost_badge(
                 f" / {format_usd(task_budgets.cost_budget)}",
                 Style(dim=True, meta=click),
             )
+        wrote_primary = True
     elif tot.total_tokens > 0 or task_budgets.token_budget is not None:
         tok_text = format_token_count(tot.total_tokens)
         if task_budgets.token_budget is not None:
@@ -673,11 +665,26 @@ def render_masthead_cost_badge(
             translate("{tokens} tok", language).format(tokens=tok_text),
             Style(color=COLOR_SKY, bold=True, meta=click),
         )
-    else:
+        wrote_primary = True
+    elif not has_runtime_or_time_cap:
         badge.append(
             f"{translate('Experiment compute', language)} {format_seconds(usage_summary.experiment_seconds)}",
             Style(color=COLOR_AMBER, meta=click),
         )
+        wrote_primary = True
+
+    if has_runtime_or_time_cap:
+        if wrote_primary:
+            badge.append("  ", Style(dim=True, meta=click))
+        badge.append(
+            format_seconds(round(active_sec)),
+            Style(color=COLOR_SKY, bold=True, meta=click),
+        )
+        if task_budgets.time_budget is not None:
+            badge.append(
+                f" / {format_seconds(round(task_budgets.time_budget))}",
+                Style(dim=True, meta=click),
+            )
     badge.append("]", Style(color=COLOR_BLUE, dim=True, meta=click))
     badge_widget.update(badge)
 

@@ -99,27 +99,31 @@ QUOTA_EXHAUSTED_RE = re.compile(
     r"|\ballowance[_ ](?:reached|exhausted|exceeded)\b"
     r"|\b(?:tokens|requests|usage|allowance) per (?:month|week|day)\b"
     r"|exhausted your capacity"
-    r"|(?:daily|weekly|monthly) (?:spend |usage )?limit"
+    r"|(?:daily|weekly|monthly|project)\s+(?:spend(?:ing)?\s+|usage\s+)?(?:cap|limit|quota)\b"
+    r"|\bspend(?:ing)?\s+cap\b"
     r"|payment required"
     r"|\b(?:http|status)[_ =:]*402\b",
     re.IGNORECASE,
 )
 GENERIC_QUOTA_EXCEEDED_RE = re.compile(
     r"\bquota(?:[_ ]limit)?[_ ](?:exceeded|reached|exhausted)\b"
-    r"|resource[_ ]exhausted[^\n]{0,120}\bquota\b",
+    r"|resource[_ ]exhausted[^\n]{0,120}\b(?:quota|spend(?:ing)?\s+cap)\b",
     re.IGNORECASE,
 )
 BURST_RATE_LIMIT_RE = re.compile(
     r"per[\s_-]*(?:min(?:ute)?|sec(?:ond)?)\b"
     r"|(?:permodel|tokens|requests)per(?:model)?per(?:minute|second)\b"
     r"|(?:requests?|reqs?|tokens?)\s*(?:per|/)\s*(?:min(?:ute)?|sec(?:ond)?|m|s)\b"
+    r"|\bspend(?:ing)?[- ]based\s+rate\s+limit\b"
+    r"|\bspending\s+rate\s+has\s+exceeded\b"
     r"|(?<![.\w/-])(?:rpm|tpm|rps|tps)\b",
     re.IGNORECASE,
 )
 HARD_QUOTA_OR_BILLING_RE = re.compile(
     r"per[\s_-]*(?:day|week|month)\b"
     r"|per(?:model)?perday\b"
-    r"|(?:daily|weekly|monthly)\s+(?:spend\s+|usage\s+)?(?:quota|limit|allowance)\b"
+    r"|(?:daily|weekly|monthly|project)\s+(?:spend(?:ing)?\s+|usage\s+)?(?:cap|quota|limit|allowance)\b"
+    r"|\bspend(?:ing)?\s+cap\b"
     r"|billing_hard_limit"
     r"|credit balance is too low"
     r"|insufficient credits"
@@ -130,8 +134,9 @@ HARD_QUOTA_OR_BILLING_RE = re.compile(
     re.IGNORECASE,
 )
 INVALID_API_KEY_RE = re.compile(
-    r"invalid[_ ]api[_ ]key"
-    r"|api[_ ]key[_ ](?:not[_ ]valid|invalid)"
+    r"invalid[_ -]?(?:x-)?api[_ -]?key"
+    r"|incorrect\s+api\s+key"
+    r"|api[_ ]key[_ ](?:not[_ ]valid|invalid|expired)"
     r"|no\s+api\s+key\s+found\s+for\b",
     re.IGNORECASE,
 )

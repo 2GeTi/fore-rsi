@@ -106,6 +106,7 @@ class SidecarCheckerWorkflow(
         self.attached_ready = asyncio.Event()
         self.attached_close_event = asyncio.Event()
         self._steering_lock = asyncio.Lock()
+        self._cached_target_shared_docs: tuple[Path, SharedDocs] | None = None
 
     async def run_lead_subflow(self, workspace_id: str) -> None:
         """Serve resident attached parent reviews, or run standalone `--reference` blind verification."""
@@ -246,12 +247,15 @@ class SidecarCheckerWorkflow(
         """Return `SharedDocs` bound to the target session."""
         if self.attached_parent is not None:
             return self.attached_parent.shared_docs
-        target_root = self.resolve_target_session_dir()
-        return (
-            SharedDocs(target_root)
-            if target_root != self.session_directory.resolve()
-            else self.shared_docs
-        )
+        target_root = self.resolve_target_session_dir().resolve()
+        if target_root == self.session_directory.resolve():
+            return self.shared_docs
+        if (
+            self._cached_target_shared_docs is None
+            or self._cached_target_shared_docs[0] != target_root
+        ):
+            self._cached_target_shared_docs = (target_root, SharedDocs(target_root))
+        return self._cached_target_shared_docs[1]
 
     def extra_prompt_context(self) -> dict[str, Any]:
         """Expose target-session paths and inherited parent overlay prompt variables."""
@@ -424,20 +428,20 @@ class SidecarCheckerWorkflow(
     ) -> None:
         """Persist `steer_checker` intent under `_steering_lock` and wake or steer `Checker` slots."""
         cleaned = note.strip()
-        message_parts = [f"The user sent a new steering note: {cleaned}"]
+        message_parts = [cleaned]
         if interpreted_intent and interpreted_intent.strip():
-            message_parts.append(f"Interpreted intent: {interpreted_intent.strip()}")
+            message_parts.append(interpreted_intent.strip())
         if expanded_checks:
             clean_checks = [check.strip() for check in expanded_checks if check and check.strip()]
             if clean_checks:
-                message_parts.append("Expanded checks: " + "; ".join(clean_checks))
+                message_parts.append("Make sure we cover: " + "; ".join(clean_checks))
         async with self._steering_lock:
             self.checkpoint.steering_revision += 1
             self.checkpoint.pending_cycle_state.clear()
             await asyncio.to_thread(
                 record_operator_intent,
                 self.session_directory,
-                source="Operator steering (`Coordinator`)",
+                source="User note (`Coordinator`)",
                 note=cleaned,
                 interpreted_intent=interpreted_intent,
                 expanded_checks=expanded_checks,
@@ -516,9 +520,7 @@ class SidecarCheckerWorkflow(
         """Clear `consumed_feedback` blocks under `_steering_lock` without clobbering newer steers."""
         if not consumed_feedback:
             return
-        consumed_blocks = {
-            part.strip() for part in consumed_feedback.split("\n\n") if part.strip()
-        }
+        consumed_blocks = {part.strip() for part in consumed_feedback.split("\n\n") if part.strip()}
         if not consumed_blocks:
             return
         async with self._steering_lock:

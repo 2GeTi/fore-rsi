@@ -105,6 +105,8 @@ class TaskDefaultWorkflowCheckpoint(BaseModel):
     network_reachability: str = ""
     last_impasse_restudy_settled_count: int = 0
     suggested_orthogonal_tracks: int = 0
+    last_infra_frontier_id: str | None = None
+    proactive_infra_ready: bool = False
     requested_directions: list[str] = Field(default_factory=list)
     experimenter_pool_agents: list[str] = Field(default_factory=list)
     experiment_resource_units: dict[str, str] = Field(default_factory=dict)
@@ -157,7 +159,7 @@ def load_checkpoint(session_directory: Path) -> TaskDefaultWorkflowCheckpoint:
             checkpoint.agent_name_counters["coordinator"] = max(
                 checkpoint.agent_name_counters.get("coordinator", 0), 1
             )
-        elif match := re.fullmatch(r"([a-z0-9_]+)-(\d+)", agent_name):
+        elif match := re.fullmatch(r"([a-z0-9_]+)-(\d+)(?:-\d+)?", agent_name):
             role_prefix, index = match[1], int(match[2])
             checkpoint.agent_name_counters[role_prefix] = max(
                 checkpoint.agent_name_counters.get(role_prefix, 0), index

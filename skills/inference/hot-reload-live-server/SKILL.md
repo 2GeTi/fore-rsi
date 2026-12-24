@@ -27,12 +27,14 @@ Use `scripts/sglang_hot_hook.py`, `scripts/vllm_hot_extension.py`, and `scripts/
 HOT_DIR="<session>/runtime/skills/skills/hot-reload-live-server/scripts"
 python3 "$HOT_DIR/sglang_hot_hook.py" install-hook --hook-dir /path/to/shared/sglang_hook
 
-# Launch resident server once (weights stay resident in HBM across dozens of trials)
+# Launch resident server once with --admin-api-key (SGLang classifies /set_internal_state as admin_force and returns HTTP 403 without it)
+export SGLANG_ADMIN_API_KEY="${SGLANG_ADMIN_API_KEY:-forersi-local-hot-admin}"
 PYTHONPATH="/path/to/shared/sglang_hook:/path/to/plugin/pythonpath:/path/to/sglang/python:${PYTHONPATH:-}" \
 FORERSI_SGLANG_HOT_HOOK=1 \
-  python3 -m sglang.launch_server --model-path "$MODEL_PATH" --tp-size 8 --port 30000
+  python3 -m sglang.launch_server --model-path "$MODEL_PATH" --tp-size 8 --port 30000 \
+  --admin-api-key "$SGLANG_ADMIN_API_KEY"
 
-# 1) Live out-of-graph scheduler policy toggle (<0.1s)
+# 1) Live out-of-graph scheduler policy toggle (<0.1s; sglang_hot_hook.py reads SGLANG_ADMIN_API_KEY automatically)
 python3 "$HOT_DIR/sglang_hot_hook.py" policy --url http://127.0.0.1:30000 \
   --updates-json '{"chunked_prefill_size": 8192}'
 
@@ -47,6 +49,8 @@ python3 "$HOT_DIR/sglang_hot_hook.py" rollback --url http://127.0.0.1:30000
 ```
 
 Pre-compile custom C++ extensions on CPU (`CUDA_VISIBLE_DEVICES=""`) under a unique module name on `PYTHONPATH` before `apply` so workers load the `.so` in `<0.05 s`.
+
+In multi-node disaggregated serving (`Prefill + Decode`), mount the hot-reload hook (`FORERSI_SGLANG_HOT_HOOK=1` or `ForeRSIHotWorkerExtension`) across every role node (`Prefill` and `Decode` workers alike) at initial server startup and attach an idle auto-exit TTL daemon so idle accelerators release automatically after the campaign ends. Scope per-trial `cleanup_command` scripts strictly to stopping that trial's benchmark client driver and releasing per-trial locks while keeping healthy resident servers warm across `screen` candidates; restart the resident cluster only when an edit requires `cold_restart_required: true` (launch topology or compiled startup bindings), after a device fault, or when running final `"valid"` clean-restart promotion verification.
 
 ## 4. vLLM / vLLM-Ascend workflow and sleep-wake memory yield
 

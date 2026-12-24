@@ -199,10 +199,10 @@ Launch `forersi` interactively once to follow guided terminal sign-in for any un
 
 | `--harness` | Interactive sign-in | Headless API or token variables | Profile directory override |
 | --- | --- | --- | --- |
-| `pi` | Built-in provider selector (subscription OAuth such as Google AI Ultra or ChatGPT Codex, plus API keys) | `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `DEEPSEEK_API_KEY`, `OPENROUTER_API_KEY`, `MOONSHOT_API_KEY`, `GEMINI_API_KEY`, `GOOGLE_API_KEY`, `XAI_API_KEY`, `MISTRAL_API_KEY`, `GROQ_API_KEY` | `PI_CODING_AGENT_DIR` |
-| `codex` | Browser login, device code, or API key | `OPENAI_API_KEY`, or run `codex login --with-api-key` | `CODEX_HOME` |
-| `claude` | Claude subscription or Console OAuth | `ANTHROPIC_API_KEY` or `CLAUDE_CODE_OAUTH_TOKEN` | `CLAUDE_CONFIG_DIR` |
-| `agy` | Antigravity sign-in or Gemini API key | `GEMINI_API_KEY`, or set `AGY_ADC_AUTH=true` with `gcloud` ADC | Default user config |
+| `pi` | Built-in provider selector (subscription OAuth such as Google AI Ultra or ChatGPT Codex, plus API keys) | `PI_API_KEYS` (`provider:key` pool), or single-provider `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `DEEPSEEK_API_KEY`, `OPENROUTER_API_KEY`, `MOONSHOT_API_KEY`, `GEMINI_API_KEY`, `GOOGLE_API_KEY`, `XAI_API_KEY`, `MISTRAL_API_KEY`, `GROQ_API_KEY` | `PI_CODING_AGENT_DIR` |
+| `codex` | Browser login, device code, or API key | `OPENAI_API_KEY`, `OPENAI_API_KEYS`, or `codex login --with-api-key` | `CODEX_HOME` |
+| `claude` | Claude subscription or Console OAuth | `ANTHROPIC_API_KEY`, `ANTHROPIC_API_KEYS`, or `CLAUDE_CODE_OAUTH_TOKEN` | `CLAUDE_CONFIG_DIR` |
+| `agy` | Antigravity sign-in or Gemini API key | `GEMINI_API_KEY`, `GEMINI_API_KEYS`, or `AGY_ADC_AUTH=true` with `gcloud` ADC | Default user config |
 
 When a model name exists on both a Pi subscription plan and an API-key catalog, prefix it with the provider ID, such as `google-ai-ultra/gemini-4-carbon` or `openai-codex/gpt-5.4`. Passing `provider/model` on `pi` routes pre-launch authentication directly to that subscription provider without ambiguity.
 
@@ -254,10 +254,16 @@ ForeRSI tracks session spend separately from provider account balances so you ca
 
 In a running or resumable local session, focus `Work progress` and press `b` to open the Accounts & Budgets panel (completed root sessions and `--ssh` mirrors skip local balance queries):
 
-- Directory-isolated profiles: Clicking add-account under Codex, Claude Code, or Pi runs native CLI login inside an isolated profile directory without touching global credentials on the host. Profiles activate only after login succeeds, so cancelling with `Ctrl+C` leaves your active account intact, and running agents pick up account switches between turns without losing chat history.
-- Antigravity account switch: Desktop login uses a single OS Keychain session; clicking switch runs `agy acp --login` in place.
+- Directory-isolated profiles: Clicking add-account under Codex, Claude Code, or Pi runs native CLI login inside an isolated profile directory without touching host-wide credentials. Profiles activate only after login finishes, and running agents pick up account switches between turns while keeping their chat history.
+- Antigravity OS Keychain login: Desktop Antigravity keeps a single OS Keychain session, so clicking switch runs `agy acp --login` in place and refreshes running members on their next turn.
 - Subscription windows and API balances: Displays rolling remaining percentages and reset timestamps for Codex, Claude Code, and Antigravity, plus live API balances for Pi when standard DeepSeek, OpenRouter, or Moonshot keys are active.
 - Cached queries: Readings cache locally for 5 minutes with zero background polling while closed; click the refresh button inside the panel to re-query immediately.
+
+Every backend row in Accounts & Budgets also includes an `[API Key]` toggle for session-scoped pay-as-you-go key pools (`<session>/runtime/harnesses/<agy|codex|claude|pi>/api_keys.json`, permissions `0600`):
+
+- Explicit authorization only: ForeRSI never falls back automatically from an exhausted OAuth subscription to a paid API key pool. Paid keys take effect only when you enter and apply them for that session (or pass `GEMINI_API_KEYS`, `OPENAI_API_KEYS`, `ANTHROPIC_API_KEYS`, or `PI_API_KEYS` on the command line), and clicking `[Use OAuth]` or `[Use Account]` switches the session back to local subscription or profile credentials on the next turn.
+- Deterministic slot pinning: When you supply multiple comma- or space-separated keys (on `pi`, prefix keys with the provider name when needed, such as `deepseek:sk-...`), each member slot binds deterministically to one key across turns. That keeps per-member prompt caches warm while multiplying per-key request and spend-rate ceilings.
+- 1-token generation check and cap quarantine: Applying keys or starting a session runs a concurrent 1-token generation check against each key rather than a quota-exempt model list check. Keys rejected with `401` (invalid key) or `403` (billing or permission denied) block the update with per-key diagnostics, while keys hitting a `429` monthly spending cap alongside healthy keys are quarantined into `disabled_keys` automatically so active slots use only verified keys.
 
 ### Run detached, reattach, and use elastic slots
 
@@ -289,16 +295,18 @@ While attached to a workspace, the left sidebar footer provides session lifecycl
 
 | Control or alert button | Action |
 | --- | --- |
-| `[|| Pause]` / `[▶ Resume]` | Pause all active members at a clean checkpoint, or resume execution |
-| `[■ Terminate]` | Finalize the session and write the closing report |
+| `[|| Pause]` / `[▶ Resume]` | Pause new agent turns at a clean checkpoint while keeping healthy background experiments alive for seamless pickup on resume |
+| `[■ Terminate]` | Stop all active and background experiment processes, finalize the session, and write the closing report |
 | `[detach]` | Close the terminal viewer while keeping the workflow running in the background |
 | `[+2h & Resume]`, `[+$80 & Resume]`, `[+500M & Resume]` | Extend a reached runtime, USD, or token budget cap and resume in one click |
 | `[Sign in / Switch]` | Re-authenticate or switch to another saved account when sign-in expires or hits a cap |
 | `[○ Auto-resume]` | Wait for a provider-reported quota reset timestamp and resume automatically (matches `--auto-resume-on-quota-reset`) |
 
+Pausing a session via `[|| Pause]` (or when a budget or API quota limit pauses execution) halts new LLM turns without running `cleanup_command` against healthy background benchmarks; on resume, `Experimenter` inspects the live PIDs and `artifacts/` outputs directly so long multi-GPU runs are never wasted. Running `forersi stop`, `forersi delete`, double `Ctrl+C`, or `[■ Terminate]` terminates local and remote experiment processes immediately so shared accelerators never leak.
+
 When a session pauses after reaching its active runtime, USD (default `$80`), or token budget cap, reopen `forersi --session nightly-run` and click one of the `+Resume` buttons in the top bar (or press `b` to set custom limits in Accounts & Budgets and resume); alternatively, run `forersi resume --session nightly-run` and ask the Coordinator in chat to raise the budget (note that CLI `--budget` applies only to `forersi check`).
 
-When Codex, Claude Code, or Pi hits a quota allowance or an expired OAuth grant on an isolated profile, ForeRSI rotates to the next healthy saved account on that backend before shifting slots to fallback models. Auto-resume defaults to off; when enabled via `--auto-resume-on-quota-reset` or the panel toggle, ForeRSI also recovers active members automatically after unexpected host process kills, while respecting manual pauses and `forersi stop`.
+When Codex, Claude Code, or Pi hits a quota allowance or an expired OAuth grant on an isolated profile, ForeRSI rotates to the next healthy saved account on that backend before shifting slots to fallback models. If no healthy backup account or fallback model remains, the session pauses in place while keeping each member's original name, conversation history, and active leases intact so resuming after an account switch or quota reset continues directly in the same member slots. Auto-resume defaults to off; when enabled via `--auto-resume-on-quota-reset` or the panel toggle, ForeRSI also recovers active members automatically after unexpected host process kills, while respecting manual pauses and `forersi stop`.
 
 When launched interactively on a desktop terminal without inline Kitty PNG support, ForeRSI hands off automatically to Ghostty, Kitty, or WezTerm if installed (WezTerm on Windows) for smooth mouse support and inline charts. Export `FORERSI_HOST_TERMINAL=current` to stay in your current terminal.
 
@@ -387,7 +395,7 @@ Attach to any active or saved session to explore the live `Work progress` canvas
 
 ### Work progress workspace
 
-The left sidebar lists every agent pane, lifecycle controls, the Accounts & Budgets button, and active or saved inner sessions. Click any entry to switch panes; selecting the Coordinator of a live child session or `--ssh` remote session connects directly to its native interactive CLI.
+The left sidebar lists every agent pane, lifecycle controls, the Accounts & Budgets button, and active or saved inner sessions, while the top-right masthead badge displays cumulative spend alongside active runtime and any configured USD, token, or time budget caps. Both the sidebar and `Work progress` Agent team cards distinguish `running` (executing an LLM turn), `waiting` (0-token event wait on an in-flight background experiment, queued evaluation, blind `Checker` review, or live inner session), and `sleeping` (truly idle with no pending downstream work). Exploration cards and benchmark tables render full-workload `"valid"` gains in green and fast-screen `"reference"` gains in amber (ordered uniformly by `#0`'s condition sequence) so multi-tier screening progress stands out clearly without obscuring unmodified guard checks. Click any sidebar entry to switch panes; selecting a dormant or background member opens a foldable conversation history from Turn 1 with single-line speaker attribution, and selecting the Coordinator of a live child session or `--ssh` remote session connects directly to its native interactive CLI.
 
 Keyboard shortcuts when `Work progress` is focused:
 
@@ -402,7 +410,7 @@ Keyboard shortcuts when `Work progress` is focused:
 | `Esc` or `Backspace` | Return from an inner session view to its parent session |
 | `Ctrl+B` then `q` | Detach back to your shell while keeping active agents running |
 
-Inside Progress charts, the default active-runtime view pairs the score curve with time-aligned member activity lanes underneath, showing which member worked on each node, benchmark compute windows, configured roles that stayed idle, Watchdog checks and interventions, offline pause boundaries, and outer-plus-inner lanes on two-layer workflow runs. You can also switch the X-axis across evaluation step, USD cost, LLM calls, total tokens, or experiment compute time, and click the PNG button to open a high-resolution chart in your OS viewer. On terminals without Kitty graphics (such as macOS Terminal.app or iTerm2), click any metric column header in the Overview benchmark table to open its PNG chart directly.
+Inside Progress charts, the default active-runtime view pairs the score curve (with an aligned upper-right key-metric summary rail on widescreen viewports) with time-aligned member activity lanes underneath, showing which member worked on each node, benchmark compute windows, configured roles that stayed idle, Watchdog checks and interventions, offline pause boundaries, and outer-plus-inner lanes on two-layer workflow runs. You can also switch the X-axis across evaluation step, USD cost, LLM calls, total tokens, or experiment compute time, and click the PNG button to open a high-resolution chart in your OS viewer. On terminals without Kitty graphics (such as macOS Terminal.app or iTerm2), click any metric row in the Overview benchmark table to open its PNG chart directly.
 
 ### Live report.md and charts
 

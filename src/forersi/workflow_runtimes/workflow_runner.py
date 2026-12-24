@@ -562,6 +562,49 @@ class WorkflowRunner:
                             return "sidecar-watchdog"
         return WorkflowConfig.LEGACY_SAVED_WORKFLOW_FALLBACK
 
+    @classmethod
+    def resolve_saved_workflow_class(
+        cls,
+        session_directory: Path,
+        record: Mapping[str, object] | None = None,
+    ) -> type["BaseWorkflow"]:
+        """Resolve the concrete `BaseWorkflow` subclass recorded for `session_directory`."""
+        from forersi.workflow_runtimes.base_workflow import BaseWorkflow
+        from forersi.workflow_runtimes.loader import load_workflow_class
+
+        effective_record = record
+        if effective_record is None:
+            with suppress(OSError, UnicodeError, json.JSONDecodeError, TypeError, ValueError):
+                effective_record = cls.read_workflow_session(session_directory)
+        workflow_name = cls.infer_saved_workflow_name(session_directory, effective_record)
+        raw_spec = str(
+            (effective_record.get("workflow_spec") if isinstance(effective_record, Mapping) else "")
+            or workflow_name
+        ).strip()
+        session_root = (
+            session_directory.resolve() if session_directory.exists() else session_directory
+        )
+        spec = rebase_workflow_spec(
+            raw_spec,
+            fallback_workflow_name=workflow_name,
+            session_root=session_root,
+            output_root=resolve_session_sibling_root(session_root),
+        )
+        for candidate_spec in dict.fromkeys((spec, workflow_name)):
+            if not candidate_spec:
+                continue
+            with suppress(
+                ImportError,
+                AttributeError,
+                OSError,
+                ValueError,
+                TypeError,
+                RuntimeError,
+                SyntaxError,
+            ):
+                return load_workflow_class(candidate_spec)
+        return BaseWorkflow
+
     @staticmethod
     def validate_saved_session_directory(session_directory: Path) -> None:
         """Validate `runtime/workflow.json`, harness name, stores, and resumable workflow checkpoint."""
@@ -1102,6 +1145,7 @@ class WorkflowRunner:
         *,
         best_effort: bool = False,
         allow_relocated_record: bool = False,
+        teardown_leases: bool = True,
     ) -> WorkflowState | None:
         """Signal a running or standby workflow host to stop and wait until its cleanup finishes.
 
@@ -1176,6 +1220,12 @@ class WorkflowRunner:
         standby_created_at = record.get("standby_created_at")
         has_standby = WorkflowRunner.has_valid_process_identity(standby_pid, standby_created_at)
         if state not in (WorkflowState.RUNNING, WorkflowState.UNKNOWN) and not has_standby:
+            if not best_effort and teardown_leases:
+                workflow_cls = WorkflowRunner.resolve_saved_workflow_class(session_dir, record)
+                await workflow_cls.cleanup_stopped_session_resources(
+                    session_dir,
+                    reason=f"Explicit stop on paused session {session_name!r}",
+                )
             return state
 
         targets: list[tuple[int, float]] = []
@@ -1301,6 +1351,12 @@ class WorkflowRunner:
         for stop_marker in stop_markers:
             with suppress(OSError):
                 stop_marker.unlink(missing_ok=True)
+        if not best_effort and teardown_leases:
+            workflow_cls = WorkflowRunner.resolve_saved_workflow_class(session_dir, final_record)
+            await workflow_cls.cleanup_stopped_session_resources(
+                session_dir,
+                reason=f"Session {session_name!r} stopped via CLI",
+            )
         return final_state
 
     @staticmethod
@@ -1399,6 +1455,12 @@ class WorkflowRunner:
                 cache_root=cache_root,
             )
         for target_dir in cleanup_targets:
+            target_cls = WorkflowRunner.resolve_saved_workflow_class(target_dir)
+            await target_cls.cleanup_stopped_session_resources(
+                target_dir,
+                reason=f"Session {session_name!r} deleted",
+                retire=True,
+            )
             for runtime_class in runtime_classes:
                 await runtime_class.remove_workflow_storage(target_dir)
         cleanup_session_agent_working_directories(session_dir)

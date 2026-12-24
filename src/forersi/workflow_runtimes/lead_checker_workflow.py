@@ -43,6 +43,7 @@ from forersi.workflow_runtimes.exploration_pool import (
     ExplorationItem,
     ExplorationPool,
 )
+from forersi.workflow_runtimes.member_state_snapshot import build_saved_member_state_entry
 from forersi.workflow_runtimes.run_state import WorkflowState
 from forersi.workflow_runtimes.session_location import rebase_session_internal_path
 from forersi.workflow_runtimes.step_tools import StepModelValidator
@@ -59,11 +60,10 @@ from forersi.workflow_runtimes.telemetry_header import write_workflow_telemetry_
 from forersi.workflow_runtimes.turn1_briefing import (
     HandoffSection,
     Turn1Briefing,
-    should_rotate_conversation,
-    write_pending_turn1_briefing,
+    check_boundary_rotation_due,
+    retire_agent_onto_successor_seat,
 )
 from forersi.workflow_runtimes.turn_errors import (
-    TURN_RUNTIME_EXCEPTIONS,
     AgentQuotaExhaustedError,
     AgentTransientTurnError,
     AgentTurnError,
@@ -230,13 +230,9 @@ class LeadCheckerPoolWorkflow[
         cleaned = [d.strip() for d in directions if d and d.strip()]
         if not cleaned:
             return
-        bullet_block = "\n".join(f"- {d}" for d in cleaned)
-        header = (
-            f"Coordinator follow-up ({source_summary}):\n"
-            if source_summary
-            else "Coordinator follow-up:\n"
-        )
-        combined = f"{header}{bullet_block}"
+        bullet_block = cleaned[0] if len(cleaned) == 1 else "\n".join(f"- {d}" for d in cleaned)
+        lead_in = f"{source_summary.strip().rstrip('.')}:" if source_summary.strip() else ""
+        combined = f"{lead_in}\n{bullet_block}" if lead_in else bullet_block
         existing = (self.checkpoint.pending_feedback or "").strip()
         self.checkpoint.pending_feedback = (
             f"{existing}\n\n{combined}".strip() if existing else combined
@@ -290,8 +286,8 @@ class LeadCheckerPoolWorkflow[
             cleaned_dirs = [d.strip() for d in followup_directions if d and d.strip()]
             dir_text = "\n".join(f"- {d}" for d in cleaned_dirs) if cleaned_dirs else f"- {summary}"
             feedback_text = (
-                f"Coordinator rejected premature closeout during `VERIFY_CLOSEOUT`:\n"
-                f"{summary}\nRequired deliverables / follow-up before closeout:\n{dir_text}"
+                f"Hold off on closing out the session yet — {summary}\n"
+                f"Please finish these items before closing out:\n{dir_text}"
             )
             append_decision_ledger_entry(
                 self.session_directory,
@@ -395,7 +391,7 @@ class LeadCheckerPoolWorkflow[
             ) from error
 
     @classmethod
-    def finalize_paused_session_stop(cls, session_directory: Path, reason: str) -> None:
+    async def finalize_paused_session_stop(cls, session_directory: Path, reason: str) -> None:
         """Finalize an already-paused session offline when terminated from `forersi stop` or the UI."""
         task = Task(session_directory, auto_start_clock=False)
         if task.current_task is None:
@@ -417,8 +413,11 @@ class LeadCheckerPoolWorkflow[
                         status="retired",
                         branch_stop_reason=stop.reason,
                     )
-            with suppress(OSError):
-                reclaim_retired_workspaces(pool, session_directory / "workspaces")
+        await cls.cleanup_stopped_session_resources(
+            session_directory,
+            reason=f"Workflow finalized (operator): {stop.reason}",
+            retire=True,
+        )
         saved_checkpoint = load_pool_checkpoint(session_directory, cls.checkpoint_cls)
         save_pool_checkpoint(
             session_directory,
@@ -432,7 +431,8 @@ class LeadCheckerPoolWorkflow[
                 }
             ),
         )
-        cls.finalize_stopped_pool_artifacts(
+        await asyncio.to_thread(
+            cls.finalize_stopped_pool_artifacts,
             session_directory,
             pool,
             task.current_task.task_submission.goal,
@@ -465,18 +465,11 @@ class LeadCheckerPoolWorkflow[
             normalized[lead_role] = [checker_allocations[0].model_copy(update={"quota": 1})]
         elif not lead_allocations and not checker_allocations:
             donor = next(
-                (
-                    alloc
-                    for allocs in normalized.values()
-                    for alloc in allocs
-                    if alloc.quota != 0
-                ),
+                (alloc for allocs in normalized.values() for alloc in allocs if alloc.quota != 0),
                 None,
             )
             if donor is not None:
-                fallback = donor.model_copy(
-                    update={"quota": 1, "specialty": "", "skills": ()}
-                )
+                fallback = donor.model_copy(update={"quota": 1, "specialty": "", "skills": ()})
             else:
                 allocation_kwargs: dict[str, object] = {
                     "model": self.config.entry_model or "gpt-5.4",
@@ -713,13 +706,9 @@ class LeadCheckerPoolWorkflow[
         if self.was_activated and not self.standby and not self.storage_abandoned:
             self.exploration_pool.clear_open_active_work_spans()
             self.save_checkpoint()
-        self.task.close_submissions()
-        self.stop_requested.set()
-        self.coordinator_wake_event.set()
+        await super().close_workflow()
         self.closeout_verdict_event.set()
-        self.active_event.set()
         self.operator_interrupt.set()
-        self.report_requested.set()
 
     # ------------------------------------------------------------------
     # Team member provisioning (cross-vendor family preference) & failover
@@ -774,12 +763,43 @@ class LeadCheckerPoolWorkflow[
     ) -> RoleMemberT:
         """Ensure one live quota-eligible `role_cls` member in `workgroup_name` (preferring cross-family)."""
         group = self.workgroups.ensure(workgroup_name)
+        prior_names = [m.agent_name for m in group.members_of_role(role_cls)]
         await group.reactivate_members(self)
-        if group.agents and not self.agent_scheduler.can_reuse_workgroup(group):
+        for existing_member in list(group.members_of_role(role_cls)):
+            await existing_member.retire_if_over_quota()
+        if (
+            group.agents
+            and not self.agent_scheduler.can_reuse_workgroup(group)
+            and self.agent_scheduler.has_healthy_role_quota(role_cls)
+        ):
             await group.close_members()
         existing = group.members_of_role(role_cls)
         if existing:
             return existing[0]
+        retired_short = {
+            full_key.partition("/")[2] or full_key for full_key in group.retired_records
+        }
+        group_saved = group.saved_agent_names.get(role_cls.role_name)
+        effective_saved_name = saved_name
+        if (
+            group_saved
+            and group_saved not in group.agents
+            and group_saved not in retired_short
+            and (
+                effective_saved_name is None
+                or effective_saved_name in prior_names
+                or effective_saved_name in retired_short
+            )
+        ):
+            effective_saved_name = group_saved
+        elif (prior_names or (effective_saved_name and effective_saved_name in retired_short)) and (
+            effective_saved_name is None
+            or effective_saved_name in prior_names
+            or effective_saved_name in retired_short
+        ):
+            seed_name = effective_saved_name or prior_names[-1]
+            effective_saved_name = group.allocate_successor_member_name(seed_name)
+            group.saved_agent_names[role_cls.role_name] = effective_saved_name
         peer_family = (
             None
             if role_cls is peer_cls and workgroup_name == peer_workgroup_name
@@ -791,7 +811,7 @@ class LeadCheckerPoolWorkflow[
             workflow=self,
             workspace_id=workspace_id,
             is_entry_agent=False,
-            saved_agent_name=saved_name,
+            saved_agent_name=effective_saved_name,
             preferred_exclude_family=peer_family,
         )
 
@@ -827,15 +847,34 @@ class LeadCheckerPoolWorkflow[
         *,
         required_roles: tuple[type[BaseAgent], ...],
     ) -> bool:
-        """Mark the exhausted agent's model depleted and return `True` when a healthy fallback exists."""
+        """Mark the exhausted agent's model depleted; replace only when healthy backup quota exists."""
         exhausted_agent = error.agent
-        if exhausted_agent is not None:
-            await self.agent_scheduler.report_quota_exhausted(exhausted_agent, reason=str(error))
-            await exhausted_agent.workgroup.discard_member(exhausted_agent)
-        if self.agent_scheduler.has_healthy_quota(required_roles):
+
+        def assign_successor_role_name() -> None:
+            if exhausted_agent is None:
+                return
+            prior_name = exhausted_agent.agent_name
+            successor_name = exhausted_agent.workgroup.allocate_successor_member_name(prior_name)
+            if self.saved_lead_agent_name == prior_name:
+                setattr(self.checkpoint, self.lead_checkpoint_field, successor_name)
+                exhausted_agent.workgroup.saved_agent_names[exhausted_agent.role_name] = (
+                    successor_name
+                )
+            if self.checkpoint.checker_name == prior_name:
+                self.checkpoint.checker_name = successor_name
+                exhausted_agent.workgroup.saved_agent_names[exhausted_agent.role_name] = (
+                    successor_name
+                )
+
+        replaced = await self.resolve_quota_exhaustion(
+            exhausted_agent,
+            error,
+            required_roles=required_roles,
+            before_replace=assign_successor_role_name,
+        )
+        if replaced:
             logger.warning("Failing over after model quota exhaustion: {}", error)
-            return True
-        return False
+        return replaced
 
     async def run_resilient_checker_turn[VerdictT](
         self,
@@ -877,6 +916,63 @@ class LeadCheckerPoolWorkflow[
     # ------------------------------------------------------------------
     # Standby, operator steering, stop handling, and checkpoint helpers
     # ------------------------------------------------------------------
+
+    def lead_saved_idle_state(self) -> str:
+        """Return the running idle state (`'waiting'` or `'sleeping'`) for an uninstantiated lead member."""
+        return "sleeping"
+
+    def saved_live_member_states(self) -> dict[tuple[str, str], str]:
+        """Return `(workgroup_name, agent_name) -> state` for active checkpointed members on resume."""
+        if self.prior_state == WorkflowState.COMPLETED and not self.active_event.is_set():
+            return {}
+        states: dict[tuple[str, str], str] = {}
+        if self.checkpoint.coordinator_name:
+            states[self.config.GLOBAL_WORKGROUP_NAME, self.checkpoint.coordinator_name] = "ready"
+        if lead_name := self.saved_lead_agent_name:
+            states[self.lead_workgroup_name, lead_name] = self.lead_saved_idle_state()
+        if self.checkpoint.checker_name:
+            states[self.checker_workgroup_name, self.checkpoint.checker_name] = "sleeping"
+        return states
+
+    def uninstantiated_member_state_entries(
+        self,
+        *,
+        paused_all: bool = False,
+    ) -> Sequence[dict[str, object]]:
+        """Return `agent_states.json` member entries for saved lead/checker members not yet spawned."""
+        if self.prior_state == WorkflowState.COMPLETED and not self.active_event.is_set():
+            return ()
+        entries: list[dict[str, object]] = []
+        if lead_name := self.saved_lead_agent_name:
+            lead_group = self.workgroups.workgroups_by_name.get(self.lead_workgroup_name)
+            if lead_group is None or lead_name not in lead_group.agents:
+                obs_cid = getattr(self.checkpoint, "observing_candidate_id", None)
+                item_ids = (str(obs_cid),) if isinstance(obs_cid, str) and obs_cid else ()
+                entries.append(
+                    build_saved_member_state_entry(
+                        self,
+                        workgroup=self.lead_workgroup_name,
+                        agent_name=lead_name,
+                        role_name=self.lead_role_cls.role_name,
+                        state=self.lead_saved_idle_state(),
+                        item_ids=item_ids,
+                        paused_all=paused_all,
+                    )
+                )
+        if checker_name := self.checkpoint.checker_name:
+            checker_group = self.workgroups.workgroups_by_name.get(self.checker_workgroup_name)
+            if checker_group is None or checker_name not in checker_group.agents:
+                entries.append(
+                    build_saved_member_state_entry(
+                        self,
+                        workgroup=self.checker_workgroup_name,
+                        agent_name=checker_name,
+                        role_name=self.checker_role_cls.role_name,
+                        state="sleeping",
+                        paused_all=paused_all,
+                    )
+                )
+        return entries
 
     def paused_checkpoint_members(self) -> set[tuple[str, str]]:
         """Return `(workgroup_name, agent_name)` pairs active at pause when not `COMPLETED`."""
@@ -957,41 +1053,27 @@ class LeadCheckerPoolWorkflow[
                         return False
         effective_reason = relay_reason
         if not force_relay:
-            if (
-                agent.last_observed_prompt_tokens == 0
-                and agent.observed_compaction_events == 0
-                and agent.observed_call_count == 0
-                and agent.agent_runtime.has_saved_conversation()
-            ):
-                self.hydrate_member_prompt_trace(agent)
-            detected_reason = should_rotate_conversation(
-                compaction_events=agent.observed_compaction_events,
-                latest_prompt_tokens=agent.last_observed_prompt_tokens,
-                auto_compact_tokens=agent.agent_runtime.effective_auto_compact_tokens(),
-                call_count=agent.observed_call_count,
-            )
+            detected_reason = check_boundary_rotation_due(agent)
             if detected_reason is None:
                 return False
             effective_reason = effective_reason or detected_reason
-            if relay_briefing is None:
-                return await agent.rotate_conversation_if_needed()
 
-        reset_ok = False
-        with suppress(*TURN_RUNTIME_EXCEPTIONS):
-            reset_ok = await agent.reset_conversation()
-        if not reset_ok and (force_relay and not agent.agent_runtime.has_saved_conversation()):
-            reset_ok = True
-        if not reset_ok:
-            return False
-        write_pending_turn1_briefing(
-            self.workflow_runtime_directory,
-            agent.get_full_name(),
-            kind="boundary",
+        prior_name = agent.agent_name
+        role_name = agent.role_name
+        workgroup = agent.workgroup
+        successor_name = await retire_agent_onto_successor_seat(
+            agent,
             reason=effective_reason or f"compactions={agent.observed_compaction_events}",
-            role=agent.role_name,
-            planned=True,
             briefing=relay_briefing,
         )
+        if (
+            role_name == self.lead_role_cls.role_name
+            and self.saved_lead_agent_name in (None, prior_name)
+        ):
+            self.set_saved_lead_agent_name(successor_name)
+        workgroup.saved_agent_names[role_name] = successor_name
+        self.save_checkpoint()
+        self.publish_agent_states()
         return True
 
     async def activate_from_coordinator(self) -> None:
@@ -1180,19 +1262,19 @@ class LeadCheckerPoolWorkflow[
         self.checkpoint.pending_cycle_state.clear()
         record_operator_intent(
             self.session_directory,
-            source="Operator steering (`Coordinator`)",
+            source="User note (`Coordinator`)",
             note=cleaned,
             interpreted_intent=interpreted_intent,
             expanded_checks=expanded_checks,
         )
         self.save_checkpoint()
-        message_parts = [f"The user sent a new steering note: {cleaned}"]
+        message_parts = [cleaned]
         if interpreted_intent and interpreted_intent.strip():
-            message_parts.append(f"Interpreted intent: {interpreted_intent.strip()}")
+            message_parts.append(interpreted_intent.strip())
         if expanded_checks:
             clean_checks = [check.strip() for check in expanded_checks if check and check.strip()]
             if clean_checks:
-                message_parts.append("Expanded checks: " + "; ".join(clean_checks))
+                message_parts.append("Make sure we cover: " + "; ".join(clean_checks))
         await self.wake_lead_member(
             "operator_steering",
             "\n".join(message_parts),
@@ -1200,8 +1282,12 @@ class LeadCheckerPoolWorkflow[
         )
 
     async def notify_task_revision_updated(self, revision: TaskRevision) -> None:
-        """Apply updated role quotas and queue a `task_revision_updated` wakeup for `lead_role_cls`."""
+        """Apply updated role quotas, retire idle over-quota members, and queue a wakeup for `lead_role_cls`."""
         await self.apply_saved_task_quotas(revision)
+        for wg_name in dict.fromkeys((self.lead_workgroup_name, self.checker_workgroup_name)):
+            if (group := self.workgroups.workgroups_by_name.get(wg_name)) is not None:
+                for member in list(group.agents.values()):
+                    await member.retire_if_over_quota()
         message = (
             f"Task revision {revision.revision_number} was just updated. "
             f"Please read `{revision.revision_file_path.resolve()}` for the updated requirements and budgets."
@@ -1361,13 +1447,6 @@ class ResumableCycleSession:
             / workflow.config.WORKFLOW_RUNTIME_DIR_NAME
             / "cycle_state_card.md"
         ).resolve()
-        self.user_header = workflow.render_role_prompt(
-            "common/user.j2",
-            {
-                "viewer_workgroup": agent.workgroup.workgroup_name,
-                "viewer_member": agent.get_full_name(),
-            },
-        )
         self.header_emitted = False
 
     def read_carryover_items(self) -> list[str]:
@@ -1483,7 +1562,14 @@ class ResumableCycleSession:
         if self.header_emitted:
             return rendered_step
         self.header_emitted = True
-        return merge_prompts([self.user_header, rendered_step])
+        user_header = self.workflow.render_role_prompt(
+            "common/user.j2",
+            {
+                "viewer_workgroup": self.agent.workgroup.workgroup_name,
+                "viewer_member": self.agent.get_full_name(),
+            },
+        )
+        return merge_prompts([user_header, rendered_step])
 
 
 def pool_checkpoint_path(session_directory: Path) -> Path:

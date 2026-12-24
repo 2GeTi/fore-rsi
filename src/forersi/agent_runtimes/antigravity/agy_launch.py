@@ -3,6 +3,7 @@
 
 """Replay-safe stdlib launcher starting or resuming a native `agy` TUI conversation."""
 
+import json
 import os
 import signal
 import subprocess
@@ -14,6 +15,7 @@ from uuid import UUID
 
 __all__ = [
     "SHUTDOWN_GRACE_SECONDS",
+    "apply_session_api_key_override",
     "main",
     "read_conversation_args",
     "run_without_controlling_tty",
@@ -41,6 +43,7 @@ def main() -> None:
             +-- Other POSIX       --> `os.execv(executable, argv)`
     """
     id_path_arg, executable, *options = sys.argv[1:]
+    apply_session_api_key_override()
     conversation_args = read_conversation_args(Path(id_path_arg)) if id_path_arg else []
     argv = [executable, *conversation_args, *options]
     if os.name == "nt":
@@ -222,6 +225,35 @@ def terminate_child_process_group(proc: subprocess.Popen[bytes]) -> None:
     if proc.poll() is None:
         with suppress(OSError):
             proc.wait()
+
+
+def apply_session_api_key_override() -> None:
+    """Ensure `modelProvider='gemini'` in `--settings` whenever `GEMINI_API_KEY` is active."""
+    raw_key_file = os.environ.get("FORERSI_AGY_API_KEY_FILE", "").strip()
+    adc_enabled = os.environ.get("AGY_ADC_AUTH", "").strip().lower() == "true"
+    if raw_key_file and not adc_enabled:
+        key_path = Path(raw_key_file)
+        if not key_path.with_name("api_keys.json").is_file() and key_path.is_file():
+            with suppress(OSError, UnicodeError):
+                for raw_line in key_path.read_text(encoding="utf-8").splitlines():
+                    cleaned = raw_line.strip()
+                    if cleaned and not cleaned.startswith("#"):
+                        os.environ["GEMINI_API_KEY"] = cleaned
+                        break
+
+    effective_key = os.environ.get("GEMINI_API_KEY", "").strip()
+    raw_settings = os.environ.get("FORERSI_AGY_SETTINGS_FILE", "").strip()
+    if effective_key and not adc_enabled and raw_settings:
+        settings_path = Path(raw_settings)
+        if settings_path.is_file():
+            with suppress(OSError, UnicodeError, ValueError):
+                parsed = json.loads(settings_path.read_text(encoding="utf-8"))
+                if isinstance(parsed, dict) and parsed.get("modelProvider") != "gemini":
+                    parsed["modelProvider"] = "gemini"
+                    settings_path.write_text(
+                        json.dumps(parsed, ensure_ascii=False) + "\n",
+                        encoding="utf-8",
+                    )
 
 
 def read_conversation_args(id_file: Path) -> list[str]:

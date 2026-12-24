@@ -120,6 +120,7 @@ impl ClientShellState {
                 layout.pane_surface,
                 kitty_active,
                 sidebar_light,
+                self.graphics_cell_size,
             ));
         }
         self.graphics.encode_output_with_chrome(

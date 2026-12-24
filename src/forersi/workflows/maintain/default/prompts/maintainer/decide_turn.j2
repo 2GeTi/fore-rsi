@@ -3,14 +3,14 @@ SPDX-License-Identifier: Apache-2.0
 SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 #}
 
-Let's wrap up Stage 3 (`SETTLE_TURN`, mode `{{ mode | default("evolve") }}`, scope `{{ scope | default("major_structural") }}`).
+Let's review what landed and wrap up this maintenance cycle (mode `{{ mode | default("evolve") }}`, scope `{{ scope | default("major_structural") }}`).
 - Active candidate: `{{ ("#" ~ active_candidate_id) if (active_candidate_id is defined and active_candidate_id) else "none" }}` at worktree `{{ (active_worktree_path | default(none)) or "(none)" }}`
 - Slice progress: completed {{ (completed_slice_ids | default([])) | human_list(empty="none", code=true) }}; remaining {{ (remaining_slice_ids | default([])) | human_list(empty="none", code=true) }}
 - Local verification passed: {{ "yes" if (local_verification_passed | default(false)) else "no" }}; unresolved defects logged: {{ (unresolved_defects | default([])) | length }}; optional review note path: `{{ review_path }}`
 {% if stop_conditions is defined and stop_conditions %}- Declared whole-task stop conditions: {{ stop_conditions | human_list(code=true) }}
 {% endif %}
 {% include "principles/periodic_principles_refresh.j2" %}
-In this same assistant response, speak your full settlement reasoning openly in visible prose (zero sentence caps or rigid templates), covering the user's complete original requirements and unmet acceptance targets, confirmed changes and verification results alongside any remaining follow-ups, and the governing principles applied plus the complete post-edit modules, callers/consumers, rendered prompts, full doc chapters, and `<3s` real-data probe outputs you checked beyond `git diff`, and invoke `{{ tool }}` at the end of the turn (passing a concise `analysis_summary`):
+Explain candidly in your reply what was delivered and verified across complete post-edit modules, callers/consumers, rendered prompts, full doc chapters, and `<3s` real-data probe outputs beyond `git diff`, plus any remaining follow-ups, then invoke `{{ tool }}` at the end of this same turn (passing a concise `analysis_summary`):
 - `promote_candidate`: hand `#{{ (active_candidate_id | default("1")) }}` to fresh 2-pass blind `Checker` verification once all slices are verified and zero temporary probe files or added unit-test bloat remain (set `finalize_session=true` if this candidate completes the whole task);
 - `continue_iteration`: keep iterating if any defect, remaining slice, or failing check needs another pass;
 - `retire_candidate`: archive the diff patch and discard a falsified candidate worktree;

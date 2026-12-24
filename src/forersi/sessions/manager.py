@@ -438,6 +438,7 @@ async def stop_workflow_and_terminal(
     *,
     best_effort: bool = False,
     allow_relocated_record: bool = False,
+    teardown_leases: bool = True,
 ) -> WorkflowState | None:
     """Stop the workflow host first so agent panes close cleanly before stopping the terminal server."""
     workflow_state = await WorkflowRunner.stop_workflow_session(
@@ -445,6 +446,7 @@ async def stop_workflow_and_terminal(
         output_dir,
         best_effort=best_effort,
         allow_relocated_record=allow_relocated_record,
+        teardown_leases=teardown_leases,
     )
     current = await find_terminal_session(name) if session is not None else None
     if current is not None and (current["running"] or current.get("connection_error") is not None):

@@ -709,12 +709,14 @@ def format_reference_comparison_cell(
     control = next((c for c in result.parents if c.exploration_id == pid), None)
     if control is not None:
         ref_value = control.value
-        ref_status = "valid"
+        ref_status = "reference" if result.status == "reference" else "valid"
     elif pid == BASELINE_ID:
         baseline = app.baselines.get(key)
         if baseline is not None:
             ref_value = baseline.value
-            ref_status = "valid"
+            ref_status = (
+                "reference" if baseline.source.measurement.status == "reference" else "valid"
+            )
             if baseline.source.exploration_id != BASELINE_ID:
                 ref_note = f"#{baseline.source.exploration_id}"
         elif (base_item := items_by_id.get(BASELINE_ID)) is not None and any(
@@ -746,15 +748,34 @@ def format_reference_comparison_cell(
         return Text(app.tr("Failed"), style=f"dim {COLOR_ROSE}", no_wrap=True)
     assert ref_value is not None
     ref_str = format_overview_number(ref_value)
-    if ref_status == "reference":
-        return Text(f"({ref_str})", style=COLOR_AMBER, no_wrap=True)
     if ref_note:
         ref_str = f"{ref_str}·{ref_note}"
 
-    gain = relative_improvement_percent(result, ref_value)
+    is_reference_pair = result.status == "reference" or ref_status == "reference"
+    gain = relative_improvement_percent(
+        result,
+        ref_value,
+        allow_reference=is_reference_pair,
+    )
     if gain is None:
-        return Text(f"({ref_str})", style="dim", no_wrap=True)
+        return Text(
+            f"({ref_str})",
+            style=COLOR_AMBER if is_reference_pair else "dim",
+            no_wrap=True,
+        )
     gain_label = format_improvement_percent(gain)
+    if is_reference_pair:
+        ref_gain_style = (
+            f"bold {COLOR_AMBER}"
+            if gain > 0.05
+            else (COLOR_LAVENDER if gain < -0.05 else COLOR_AMBER)
+        )
+        ref_base_style = f"dim {COLOR_LAVENDER}" if gain < -0.05 else f"dim {COLOR_AMBER}"
+        return Text.assemble(
+            (gain_label, ref_gain_style),
+            (f" ({ref_str})", ref_base_style),
+            no_wrap=True,
+        )
     if gain > 0.05:
         has_non_base_parent = any(p != BASELINE_ID for p in item.parent_exploration_ids)
         if pid == BASELINE_ID and has_non_base_parent:

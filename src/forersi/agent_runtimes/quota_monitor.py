@@ -348,10 +348,10 @@ async def query_account_windows(
         finally:
             await server.close()
     if harness == "antigravity":
-        from forersi.agent_runtimes.antigravity.runtime import AntigravityAgentRuntime
+        from forersi.agent_runtimes.antigravity.auth_gate import default_agy_installed_path
 
         executable = await asyncio.to_thread(
-            find_installed_cli, "agy", AntigravityAgentRuntime.default_installed_path()
+            find_installed_cli, "agy", default_agy_installed_path()
         )
         arguments: tuple[str, ...] = ("usage", "--json")
     elif harness == "claude":

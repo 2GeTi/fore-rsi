@@ -97,7 +97,10 @@ async def delegate_subagent(
         if effective_effort is None:
             effective_effort = caller_cfg.effort
     short_harness = runtime_class.harness_name
-    if not await runtime_class.ensure_ephemeral_standby(model=clean_model):
+    if not await runtime_class.ensure_ephemeral_standby(
+        model=clean_model,
+        session_dir=caller.base_workflow.session_directory,
+    ):
         if any(
             member.agent_runtime.harness_name == short_harness
             for workgroup in caller.base_workflow.workgroups.values()

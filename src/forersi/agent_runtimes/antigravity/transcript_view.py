@@ -12,8 +12,13 @@ from pathlib import Path
 from forersi.agent_runtimes.saved_transcript import (
     encode_dormant_fold_marker,
     format_transcript_markdown_ansi,
+    format_transcript_user_turn,
+    format_transient_continuation_notice,
+    is_transient_continuation_prompt,
     read_tail_lines,
 )
+from forersi.agent_runtimes.turn_attribution import TurnAttributionIndex
+from forersi.config import read_ui_language, ui_language_path
 from forersi.utils.math_text import clean_inline_latex
 
 from .acp import decode_transcript_arg, extract_user_request, format_tool_label
@@ -34,7 +39,7 @@ __all__ = [
 ]
 
 
-DORMANT_TRANSCRIPT_TAIL_BYTES = 4_194_304
+DORMANT_TRANSCRIPT_TAIL_BYTES = 32_000_000
 
 
 def strip_generic_timestamps(raw_output: str) -> list[str]:
@@ -53,6 +58,22 @@ def strip_generic_timestamps(raw_output: str) -> list[str]:
     return body
 
 
+def _flush_transient_retries(
+    count: int,
+    blocks: list[str],
+    tool_group: list[str],
+    *,
+    is_zh: bool,
+) -> int:
+    """Flush accumulated transient disconnect retries into `blocks` and return `0`."""
+    if count > 0:
+        if tool_group:
+            blocks.append("\n".join(tool_group))
+            tool_group.clear()
+        blocks.append(format_transient_continuation_notice(count, is_zh=is_zh))
+    return 0
+
+
 def format_native_transcript(
     conversation_id: str,
     *,
@@ -61,8 +82,11 @@ def format_native_transcript(
     member_stem: str | None = None,
     max_bytes: int | None = DORMANT_TRANSCRIPT_TAIL_BYTES,
     fold_id_start: int = 1,
+    attribution: TurnAttributionIndex | None = None,
+    is_zh: bool | None = None,
 ) -> str:
     """Reconstruct chronological user prompts, expandable thoughts, tool calls/outputs, and responses."""
+    resolved_zh = read_ui_language(ui_language_path()) == "zh" if is_zh is None else is_zh
     tp = find_agy_transcript(conversation_id, agy_dir=agy_dir, member_stem=member_stem)
     candidates: list[Path] = []
     if tp is not None:
@@ -73,6 +97,14 @@ def format_native_transcript(
             candidates.append(full_tp)
         candidates.append(tp)
     fold_id = max(1, fold_id_start)
+
+    def next_fold(detail_lines: list[str]) -> str:
+        nonlocal fold_id
+        marker = encode_dormant_fold_marker(fold_id, detail_lines)
+        if marker:
+            fold_id += 1
+        return marker
+
     for transcript_path in candidates:
         if not transcript_path.is_file():
             continue
@@ -96,6 +128,8 @@ def format_native_transcript(
         if truncated:
             blocks.append("\x1b[2m… (earlier conversation turns omitted)\x1b[0m")
         tool_group: list[str] = []
+        pending_transient_retries = 0
+
         idx = 0
         total_entries = len(entries)
         while idx < total_entries:
@@ -108,30 +142,22 @@ def format_native_transcript(
                     if tool_group:
                         blocks.append("\n".join(tool_group))
                         tool_group.clear()
-                    full_lines = [ln.rstrip() for ln in prompt.splitlines()]
-                    prompt_lines = [ln.strip() for ln in full_lines if ln.strip()]
-                    if prompt_lines:
-                        head_line = next(
-                            (
-                                ln.lstrip("# ").strip()
-                                for ln in prompt_lines
-                                if not ln.startswith("Read only the primary files")
-                                and not ln.startswith("Read only the task declaration")
-                            ),
-                            prompt_lines[0],
-                        )
-                        head = head_line[:140]
-                        extra = (
-                            f" \x1b[2m(+{len(prompt_lines) - 1} lines)\x1b[0m"
-                            if len(prompt_lines) > 1
-                            else ""
-                        )
-                        marker = ""
-                        if len(prompt_lines) > 1 or len(head_line) > 140:
-                            marker = encode_dormant_fold_marker(fold_id, full_lines)
-                            if marker:
-                                fold_id += 1
-                        blocks.append(f"{marker}\x1b[1;36m❯ {head}\x1b[0m{extra}")
+                    if is_transient_continuation_prompt(prompt):
+                        pending_transient_retries += 1
+                        continue
+                    pending_transient_retries = _flush_transient_retries(
+                        pending_transient_retries,
+                        blocks,
+                        tool_group,
+                        is_zh=resolved_zh,
+                    )
+                    if rendered_user := format_transcript_user_turn(
+                        prompt,
+                        attribution=attribution,
+                        make_fold=next_fold,
+                        is_zh=resolved_zh,
+                    ):
+                        blocks.append(rendered_user)
             elif entry_type == "PLANNER_RESPONSE":
                 raw_thinking = entry.get("thinking")
                 raw_content = entry.get("content")
@@ -139,16 +165,21 @@ def format_native_transcript(
                 if isinstance(raw_thinking, str) and (
                     thought := extract_thinking_headline(raw_thinking)
                 ):
+                    pending_transient_retries = _flush_transient_retries(
+                        pending_transient_retries,
+                        blocks,
+                        tool_group,
+                        is_zh=resolved_zh,
+                    )
                     thought_lines = [
                         clean_inline_latex(ln.rstrip()) for ln in raw_thinking.strip().splitlines()
                     ]
                     non_empty_thoughts = [ln for ln in thought_lines if ln.strip()]
                     marker = ""
                     if len(non_empty_thoughts) > 1 or len(raw_thinking.strip()) > 120:
-                        marker = encode_dormant_fold_marker(fold_id, thought_lines)
-                        if marker:
-                            fold_id += 1
-                    tool_group.append(f"{marker}  \x1b[2;3m· {thought}\x1b[0m")
+                        marker = next_fold(thought_lines)
+                    lead = "  " if marker else ""
+                    tool_group.append(f"{marker}{lead}\x1b[2;3m· {thought}\x1b[0m")
 
                 tool_calls = entry.get("tool_calls")
                 valid_calls = (
@@ -166,16 +197,25 @@ def format_native_transcript(
                     bullet = format_transcript_tool_call(call, server_name=server_name)
                     if not bullet:
                         continue
+                    pending_transient_retries = _flush_transient_retries(
+                        pending_transient_retries,
+                        blocks,
+                        tool_group,
+                        is_zh=resolved_zh,
+                    )
                     raw_out = generic_outputs[call_idx] if call_idx < len(generic_outputs) else ""
                     detail_lines = format_tool_call_detail_lines(call, raw_out)
-                    marker = ""
-                    if detail_lines:
-                        marker = encode_dormant_fold_marker(fold_id, detail_lines)
-                        if marker:
-                            fold_id += 1
-                    tool_group.append(f"{marker}{bullet}")
+                    marker = next_fold(detail_lines) if detail_lines else ""
+                    rendered_bullet = bullet if marker else bullet.removeprefix("  ")
+                    tool_group.append(f"{marker}{rendered_bullet}")
 
                 if has_content:
+                    pending_transient_retries = _flush_transient_retries(
+                        pending_transient_retries,
+                        blocks,
+                        tool_group,
+                        is_zh=resolved_zh,
+                    )
                     if tool_group:
                         blocks.append("\n".join(tool_group))
                         tool_group.clear()
@@ -184,6 +224,12 @@ def format_native_transcript(
         if tool_group:
             blocks.append("\n".join(tool_group))
             tool_group.clear()
+        pending_transient_retries = _flush_transient_retries(
+            pending_transient_retries,
+            blocks,
+            tool_group,
+            is_zh=resolved_zh,
+        )
         if blocks:
             return "\n\n".join(blocks)
     return ""

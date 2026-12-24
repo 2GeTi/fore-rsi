@@ -26,6 +26,7 @@ import os
 import sys
 import time
 import traceback
+import urllib.error
 import urllib.request
 from collections.abc import Iterator, Sequence
 from pathlib import Path
@@ -137,7 +138,12 @@ def main(argv: list[str] | None = None) -> int:
         p = sub.add_parser(name)
         p.add_argument("--url", default="http://127.0.0.1:30000")
         p.add_argument("--scratch-dir", type=Path, default=default_scratch)
-        p.add_argument("--admin-key", default=os.environ.get("SGLANG_ADMIN_API_KEY", ""))
+        p.add_argument(
+            "--admin-key",
+            "--admin-api-key",
+            dest="admin_key",
+            default=os.environ.get("SGLANG_ADMIN_API_KEY", ""),
+        )
         if name == "rollback":
             p.add_argument("--all", action="store_true")
 
@@ -148,7 +154,12 @@ def main(argv: list[str] | None = None) -> int:
     )
     p_pol.add_argument("--recapture-graphs", action="store_true")
     p_pol.add_argument("--scratch-dir", type=Path, default=default_scratch)
-    p_pol.add_argument("--admin-key", default=os.environ.get("SGLANG_ADMIN_API_KEY", ""))
+    p_pol.add_argument(
+        "--admin-key",
+        "--admin-api-key",
+        dest="admin_key",
+        default=os.environ.get("SGLANG_ADMIN_API_KEY", ""),
+    )
 
     p_app = sub.add_parser("apply", help="Hot-rebind modified .py files from --candidate-dir")
     p_app.add_argument("--url", default="http://127.0.0.1:30000")
@@ -173,7 +184,12 @@ def main(argv: list[str] | None = None) -> int:
     )
     p_app.add_argument("--no-recapture", action="store_true")
     p_app.add_argument("--scratch-dir", type=Path, default=default_scratch)
-    p_app.add_argument("--admin-key", default=os.environ.get("SGLANG_ADMIN_API_KEY", ""))
+    p_app.add_argument(
+        "--admin-key",
+        "--admin-api-key",
+        dest="admin_key",
+        default=os.environ.get("SGLANG_ADMIN_API_KEY", ""),
+    )
 
     args = parser.parse_args(argv)
     if args.cmd == "install-hook":
@@ -914,8 +930,29 @@ def send_sglang_command(
     )
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     try:
-        with opener.open(req, timeout=timeout) as resp:
-            http_reply = json.loads(resp.read().decode("utf-8"))
+        try:
+            with opener.open(req, timeout=timeout) as resp:
+                http_reply = json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as err:
+            detail = err.read().decode("utf-8", errors="replace").strip()[:400]
+            if err.code == 401:
+                hint = (
+                    "HTTP 401 Unauthorized on /set_internal_state: pass --admin-api-key "
+                    "(or export SGLANG_ADMIN_API_KEY) matching sglang.launch_server --admin-api-key."
+                )
+            elif err.code == 403:
+                hint = (
+                    "HTTP 403 Forbidden on /set_internal_state: SGLang classifies /set_internal_state "
+                    "as admin_force; launch sglang.launch_server with --admin-api-key \"$SGLANG_ADMIN_API_KEY\" "
+                    "and export SGLANG_ADMIN_API_KEY for sglang_hot_hook.py."
+                )
+            else:
+                hint = f"HTTP {err.code} on /set_internal_state"
+            return {
+                "ok": False,
+                "http_status": err.code,
+                "error": f"{hint} ({detail})" if detail else hint,
+            }
         status = (
             json.loads(status_file.read_text(encoding="utf-8"))
             if status_file.is_file()

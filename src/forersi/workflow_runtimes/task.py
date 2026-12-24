@@ -1049,7 +1049,10 @@ async def check_team_backends_ready(
             except (OSError, CalledProcessError, RuntimeError) as error:
                 return f"could not install or locate {target_harness!r} CLI: {error}"
             installed_harnesses.add(target_harness)
-        if not await runtime_class.can_open_standby(model=model):
+        if not await runtime_class.can_open_standby(
+            model=model,
+            session_dir=workflow.session_directory,
+        ):
             workflow.set_harness_auth_required(runtime_class.harness_name, True)
             return (
                 f"{target_harness!r} credentials (or workspace trust) are missing for model {model!r}. "

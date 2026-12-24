@@ -27,6 +27,7 @@ from forersi.agent_runtimes.account_profiles import (
     ISOLATED_PROFILE_HARNESSES,
     SavedAccountProfile,
     active_account_profile_stamp,
+    describe_session_auth,
     format_compact_eta_seconds,
     inspect_local_harness_account,
     list_account_profiles,
@@ -106,7 +107,7 @@ class SavedProfileButton(Button):
                 if future
                 else (" · 耗尽" if is_zh else " · quota out")
             )
-        label = bracket_button_label(f"⇄ {mask_email_short(profile.label)}{suffix}")
+        label = bracket_button_label(f"⇄ {mask_email_short(profile.label, max_len=24)}{suffix}")
         super().__init__(label, classes="quick-btn")
         self.column_width = label.cell_len + 3
         self.profile = profile
@@ -247,7 +248,38 @@ def probe_harness_account_status(
             color = "#64748b"
         return HarnessAccountStatus(normalized, provider_title, badge, color, False, False)
     snapshot = inspect_local_harness_account(normalized)
-    if not snapshot.cli_installed and not snapshot.signed_in:
+    session_auth = describe_session_auth(normalized, session_directory)
+    has_session_keys = session_auth.mode == "api_key" and bool(session_auth.all_keys)
+    healthy_session_keys = session_auth.healthy_keys if has_session_keys else ()
+    explicit_oauth = session_auth.mode == "oauth"
+
+    if has_session_keys and not healthy_session_keys:
+        total_keys = len(session_auth.all_keys)
+        if is_zh:
+            capped_badge = (
+                f"! API Key (0/{total_keys} 把可用，需更换)"
+                if total_keys > 1
+                else "! API Key 限流或失效，需更换"
+            )
+        else:
+            capped_badge = (
+                f"! API key (0/{total_keys} usable, replace)"
+                if total_keys > 1
+                else "! API key capped/invalid, replace"
+            )
+        return HarnessAccountStatus(
+            normalized,
+            provider_title,
+            capped_badge,
+            COLOR_AMBER,
+            snapshot.cli_installed,
+            False,
+        )
+
+    effective_signed_in = bool(healthy_session_keys) or (
+        snapshot.has_oauth if explicit_oauth else snapshot.signed_in
+    )
+    if not snapshot.cli_installed and not effective_signed_in:
         return HarnessAccountStatus(
             normalized,
             provider_title,
@@ -256,9 +288,9 @@ def probe_harness_account_status(
             False,
             False,
         )
-    if snapshot.signed_in:
+    if effective_signed_in:
         effective_notice = quota_notice
-        if effective_notice is not None:
+        if effective_notice is not None and not healthy_session_keys:
             _, profile_generation, _ = active_account_profile_stamp(normalized)
             if normalized in ISOLATED_PROFILE_HARNESSES:
                 profiles = list_account_profiles(normalized)
@@ -284,13 +316,40 @@ def probe_harness_account_status(
                     for m in notice_models
                 ):
                     effective_notice = None
-        api_only = normalized != "pi" and snapshot.has_api_key and not snapshot.has_oauth
-        base = (
-            ("✓ API Key" if api_only else "✓ 已登录")
-            if is_zh
-            else ("✓ API key" if api_only else "✓ Signed in")
-        )
-        email_suffix = f" ({mask_email_short(snapshot.identity)})" if snapshot.identity else ""
+        if healthy_session_keys:
+            healthy_count = len(healthy_session_keys)
+            total_count = len(session_auth.all_keys)
+            if total_count > 1 and healthy_count < total_count:
+                base = (
+                    f"✓ API Key ({healthy_count}/{total_count} 把按槽位分流)"
+                    if is_zh
+                    else f"✓ API key ({healthy_count}/{total_count} slot-pinned)"
+                )
+            elif healthy_count > 1:
+                base = (
+                    f"✓ API Key ({healthy_count} 把按槽位分流)"
+                    if is_zh
+                    else f"✓ API key ({healthy_count} slot-pinned)"
+                )
+            else:
+                base = "✓ API Key" if is_zh else "✓ API key"
+            email_suffix = ""
+        elif explicit_oauth and normalized == "antigravity":
+            base = "✓ OAuth 订阅" if is_zh else "✓ OAuth"
+            email_suffix = f" ({mask_email_short(snapshot.identity)})" if snapshot.identity else ""
+        else:
+            api_only = (
+                not explicit_oauth
+                and normalized != "pi"
+                and snapshot.has_api_key
+                and not snapshot.has_oauth
+            )
+            base = (
+                ("✓ API Key" if api_only else "✓ 已登录")
+                if is_zh
+                else ("✓ API key" if api_only else "✓ Signed in")
+            )
+            email_suffix = f" ({mask_email_short(snapshot.identity)})" if snapshot.identity else ""
         if effective_notice is None and not effective_paused:
             badge, color = f"{base}{email_suffix}", COLOR_GREEN
         elif (
@@ -302,7 +361,7 @@ def probe_harness_account_status(
             tag = "部分限流，已接力" if is_zh else "partial quota, failover active"
             detail = (
                 f" ({mask_email_short(snapshot.identity)} · {tag})"
-                if snapshot.identity
+                if (snapshot.identity and not healthy_session_keys)
                 else f" ({tag})"
             )
             badge, color = f"{base}{detail}", COLOR_GREEN
@@ -484,17 +543,20 @@ async def run_login_flow(
     return return_code
 
 
-def mask_email_short(email: str) -> str:
-    """Format account email without hiding distinguishing prefixes (`<= 34` chars shown in full)."""
+def mask_email_short(email: str, *, max_len: int = 34) -> str:
+    """Format account email without hiding distinguishing prefixes (`<= max_len` chars shown in full)."""
     cleaned = email.strip()
-    if len(cleaned) <= 34:
+    if len(cleaned) <= max_len:
         return cleaned
     if "@" not in cleaned:
-        return cleaned[:31] + "…"
+        return cleaned[: max(4, max_len - 3)] + "…"
     local_part, domain_part = cleaned.split("@", 1)
-    keep_length = max(8, 33 - len(domain_part) - 2)
+    keep_length = max(6, max_len - 1 - len(domain_part) - 2)
     prefix = local_part[:keep_length] + "…" if len(local_part) > keep_length else local_part
-    return f"{prefix}@{domain_part}"
+    candidate = f"{prefix}@{domain_part}"
+    if len(candidate) > max_len:
+        return candidate[: max(4, max_len - 1)] + "…"
+    return candidate
 
 
 async def dispatch_pane_action(

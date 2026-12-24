@@ -8,7 +8,7 @@ comparable `(condition, metric, unit, direction)` series on open editorial axes 
 sapphire-cyan vertical gradient fills and external reference lines:
   1. `<stem>-milestones.{png,svg}` (`<stem>-time-milestones.{png,svg}`) — Monotonic milestone
      curve with raw metric Y-values, top-right borderless legend, crowned peak record beacon,
-     gliding photonic comet, and two-tier score + mechanism shorthand callouts.
+     gliding photonic comet, and two-tier score + node callouts.
   2. `<stem>-search.{png,svg}`     (`<stem>-step-search.{png,svg}`)     — Candidate trial scatter
      with Pareto step-frontier, top-right borderless legend, crowned peak record beacon, gliding
      photonic comet, and collision-free frontier callouts.
@@ -106,6 +106,7 @@ def render_progress_charts(
     animate: bool = True,
     dpi: int = 240,
     wide_layout: bool = False,
+    viewport_aspect: float | None = None,
     cache_directory: Path | None = None,
 ) -> tuple[str, str]:
     """Render `<stem>-milestones.{png,svg}` and `<stem>-search.{png,svg}` into `directory`.
@@ -147,6 +148,7 @@ def render_progress_charts(
         animate=animate,
         dpi=dpi,
         wide_layout=wide_layout,
+        viewport_aspect=viewport_aspect,
         cache_directory=cache_directory,
     )
 
@@ -199,6 +201,7 @@ def are_cached_progress_charts_fresh(
     x_axis: ResolvedXAxis,
     dpi: int,
     wide_layout: bool = True,
+    viewport_aspect: float | None = None,
 ) -> tuple[Path | None, Path | None, bool]:
     """Check whether `(milestones.png, search.png)` in `cache_directory` match `.chart-manifest.json`."""
     milestones_name = f"{stem}-milestones.png"
@@ -229,6 +232,7 @@ def are_cached_progress_charts_fresh(
         animate=False,
         dpi=dpi,
         wide_layout=wide_layout,
+        viewport_aspect=viewport_aspect,
     )
     manifest = read_disk_chart_manifest(cache_directory)
     fresh = manifest.get(milestones_name) == chart_cache_key_digest(m_key) and manifest.get(
@@ -253,6 +257,7 @@ def build_chart_pair_keys(
     animate: bool,
     dpi: int,
     wide_layout: bool,
+    viewport_aspect: float | None = None,
 ) -> tuple[ChartSessionMeta, tuple[object, ...], tuple[object, ...]]:
     """Compute `(render_meta, milestones_key, search_key)` shared by rendering and freshness checks."""
     base_sig = build_chart_series_key(
@@ -266,12 +271,17 @@ def build_chart_pair_keys(
         if quantized_active_sec is not None and meta.active_seconds != quantized_active_sec
         else meta
     )
+    aspect_tag = (
+        f"-ar{viewport_aspect:.2f}"
+        if (wide_layout and viewport_aspect is not None and viewport_aspect > 0)
+        else ""
+    )
     mode_tag = (
         f"{'kinetic' if animate else 'static'}-{dpi}-"
-        f"{'svg' if write_svg else 'nosvg'}{'-wide' if wide_layout else ''}"
+        f"{'svg' if write_svg else 'nosvg'}{'-wide' if wide_layout else ''}{aspect_tag}"
     )
     milestones_key = (
-        f"milestones-{mode_tag}-v24",
+        f"milestones-{mode_tag}-v27",
         milestones_stem if write_svg else "",
         milestones_axis,
         base_sig,
@@ -284,7 +294,7 @@ def build_chart_pair_keys(
         ),
     )
     search_key = (
-        f"search-{mode_tag}-v24",
+        f"search-{mode_tag}-v27",
         search_stem if write_svg else "",
         search_axis,
         base_sig,
@@ -316,6 +326,7 @@ def render_chart_pair(
     animate: bool = True,
     dpi: int = 240,
     wide_layout: bool = False,
+    viewport_aspect: float | None = None,
     cache_directory: Path | None = None,
 ) -> tuple[str, str]:
     """Render or serve from LRU/disk cache one `(milestones, search)` PNG + optional SVG pair."""
@@ -336,6 +347,7 @@ def render_chart_pair(
         animate=animate,
         dpi=dpi,
         wide_layout=wide_layout,
+        viewport_aspect=viewport_aspect,
     )
 
     from matplotlib import rc_context
@@ -390,6 +402,7 @@ def render_chart_pair(
                         write_svg=write_svg,
                         dpi=dpi,
                         wide_layout=wide_layout,
+                        viewport_aspect=viewport_aspect,
                     )
                 if cached_search is None:
                     s_encoder = render_search_chart(
@@ -405,6 +418,7 @@ def render_chart_pair(
                         write_svg=write_svg,
                         dpi=dpi,
                         wide_layout=wide_layout,
+                        viewport_aspect=viewport_aspect,
                     )
 
     for png_path, cache_key, cached, encoder in (
@@ -442,6 +456,7 @@ def render_milestones_chart(
     write_svg: bool = True,
     dpi: int = 240,
     wide_layout: bool = False,
+    viewport_aspect: float | None = None,
 ) -> Callable[[], tuple[bytes, bytes]]:
     """Render a static high-DPI PNG + optional animated SVG milestone curve."""
     stops = select_milestone_chain(observations, baseline, baseline_index, scale, meta)
@@ -461,6 +476,7 @@ def render_milestones_chart(
         dpi=dpi,
         timeline=active_timeline,
         wide_layout=wide_layout,
+        viewport_aspect=viewport_aspect,
     )
     if not stops:
         draw_empty_notice(
@@ -551,6 +567,28 @@ def render_milestones_chart(
             lanes_axis,
             [(xs[i], ys[i]) for i in sorted(annotated_indices) if i > 0],
         )
+        if wide_layout:
+            attach_score_right_summary_rail(
+                axis,
+                scale=scale,
+                direction=direction,
+                baseline_val=scale.baseline_y,
+                best_val=max(ys) if direction == "higher" else min(ys),
+                best_id=stops[
+                    max(range(len(ys)), key=lambda i: ys[i])
+                    if direction == "higher"
+                    else min(range(len(ys)), key=lambda i: ys[i])
+                ].exploration_id,
+                visible_refs=visible_refs,
+                valid_count=sum(
+                    1
+                    for r in observations
+                    if r.stage is None
+                    and r.measurement.status == "valid"
+                    and r.measurement.value is not None
+                ),
+                is_zh=meta.is_zh,
+            )
 
     renderer, ref_line_ys, ref_boxes = capture_chart_backdrop(
         canvas,
@@ -561,6 +599,7 @@ def render_milestones_chart(
         x_right=x_right,
         direction=direction,
         lanes_axis=lanes_axis,
+        curve_points=list(zip(xs, ys, strict=True)),
     )
 
     if len(xs) >= 2:
@@ -644,6 +683,7 @@ def render_search_chart(
     write_svg: bool = True,
     dpi: int = 240,
     wide_layout: bool = False,
+    viewport_aspect: float | None = None,
 ) -> Callable[[], tuple[bytes, bytes]]:
     """Render a static high-DPI PNG + optional animated SVG search trajectory figure."""
     from matplotlib.ticker import MaxNLocator
@@ -675,6 +715,7 @@ def render_search_chart(
         dpi=dpi,
         timeline=active_timeline,
         wide_layout=wide_layout,
+        viewport_aspect=viewport_aspect,
     )
     if not has_numeric:
         draw_empty_notice(
@@ -790,6 +831,23 @@ def render_search_chart(
             x_label=x_label,
             is_zh=meta.is_zh,
         )
+        if wide_layout and frontier_steps:
+            best_step = (
+                max(frontier_steps, key=lambda s: s.y)
+                if direction == "higher"
+                else min(frontier_steps, key=lambda s: s.y)
+            )
+            attach_score_right_summary_rail(
+                axis,
+                scale=scale,
+                direction=direction,
+                baseline_val=scale.baseline_y,
+                best_val=best_step.raw_value,
+                best_id=best_step.exploration_id,
+                visible_refs=visible_refs,
+                valid_count=len(valid_rows),
+                is_zh=meta.is_zh,
+            )
 
     renderer, ref_line_ys, ref_boxes = capture_chart_backdrop(
         canvas,
@@ -800,6 +858,7 @@ def render_search_chart(
         x_right=x_right,
         direction=direction,
         lanes_axis=lanes_axis,
+        curve_points=list(zip(step_xs, step_ys, strict=True)),
     )
 
     if len(step_xs) >= 2:
@@ -1021,6 +1080,109 @@ def configure_continuous_x_axis(axis: Axes, x_axis: ResolvedXAxis) -> None:
     )
 
 
+def attach_score_right_summary_rail(
+    axis: Axes,
+    *,
+    scale: ChartScale,
+    direction: str,
+    baseline_val: float | None,
+    best_val: float,
+    best_id: str,
+    visible_refs: Sequence[tuple[str, float]],
+    valid_count: int,
+    is_zh: bool,
+) -> None:
+    """Fill the upper-right gutter above `lanes_axis` with an aligned key-metric summary rail."""
+    pal = axis_chart_palette(axis)
+    rows: list[tuple[str, str, str, int]] = []
+    best_tag = f"#{best_id}" if best_id else ""
+    best_lbl = f"最优 {best_tag}".strip() if is_zh else f"Best {best_tag}".strip()
+    rows.append((best_lbl, scale.badge_text(best_val), pal.curve_blue, FONT_SEMIBOLD))
+
+    if baseline_val is not None and abs(baseline_val) > 1e-12 and best_id != BASELINE_ID:
+        gain_pct = (
+            ((best_val - baseline_val) if direction == "higher" else (baseline_val - best_val))
+            / abs(baseline_val)
+            * 100.0
+        )
+        if abs(gain_pct) >= 0.05:
+            sign = "+" if gain_pct > 0 else ""
+            gain_col = "#16a34a" if gain_pct > 0 else pal.intervention_text
+            rows.append(
+                (
+                    "较基线" if is_zh else "vs #0",
+                    f"{sign}{gain_pct:.1f}%",
+                    gain_col,
+                    FONT_SEMIBOLD,
+                )
+            )
+
+    if visible_refs:
+        ref_val = visible_refs[0][1]
+        rows.append(
+            (
+                "参考线" if is_zh else "Target",
+                scale.badge_text(ref_val),
+                pal.ref_text,
+                500,
+            )
+        )
+
+    if baseline_val is not None:
+        rows.append(
+            (
+                "基线 #0" if is_zh else "Base #0",
+                scale.badge_text(baseline_val),
+                pal.ink_secondary,
+                400,
+            )
+        )
+
+    if valid_count > 0:
+        rows.append(
+            (
+                "有效点" if is_zh else "Valid",
+                f"{valid_count}",
+                pal.ink_muted,
+                400,
+            )
+        )
+
+    n = len(rows)
+    top_y = 0.88
+    step_y = min(0.18, 0.74 / max(1, n - 1)) if n > 1 else 0.0
+    for idx, (lbl, val_txt, col, weight) in enumerate(rows):
+        ry = top_y - idx * step_y
+        lbl_artist = axis.text(
+            1.004,
+            ry,
+            lbl,
+            transform=axis.transAxes,
+            ha="left",
+            va="center",
+            fontsize=8.35,
+            fontweight=500 if weight >= FONT_SEMIBOLD else 400,
+            color=pal.ink_secondary if weight < FONT_SEMIBOLD else col,
+            clip_on=False,
+            zorder=4.5,
+        )
+        lbl_artist.set_gid(f"forersi-score-rail-lbl-{idx}")
+        val_artist = axis.text(
+            1.245,
+            ry,
+            val_txt,
+            transform=axis.transAxes,
+            ha="right",
+            va="center",
+            fontsize=8.45,
+            fontweight=weight,
+            color=col,
+            clip_on=False,
+            zorder=4.5,
+        )
+        val_artist.set_gid(f"forersi-score-rail-val-{idx}")
+
+
 def capture_chart_backdrop(
     canvas: FigureCanvasAgg,
     axis: Axes,
@@ -1031,6 +1193,7 @@ def capture_chart_backdrop(
     x_right: float,
     direction: str,
     lanes_axis: Axes | None = None,
+    curve_points: Sequence[tuple[float, float]] = (),
 ) -> tuple[RendererBase, list[float], list[Bbox]]:
     """Fit gutters, draw external reference lines, and return `(renderer, ref_ys, ref_boxes)`."""
     renderer = fit_chart_gutters(canvas, axis, lanes_axis)
@@ -1042,6 +1205,7 @@ def capture_chart_backdrop(
         x_left=x_left,
         x_right=x_right,
         direction=direction,
+        curve_points=curve_points,
     )
     if ref_line_ys:
         canvas.draw()
@@ -1259,8 +1423,9 @@ def draw_external_reference_lines(
     x_left: float,
     x_right: float,
     direction: str,
+    curve_points: Sequence[tuple[float, float]] = (),
 ) -> tuple[list[float], list[Bbox]]:
-    """Draw up to 3 pixel-spaced external reference dashed lines with right-aligned inline labels."""
+    """Draw up to 3 pixel-spaced external reference dashed lines anchored on the less-crowded side."""
     if not visible_refs:
         return [], []
 
@@ -1283,7 +1448,13 @@ def draw_external_reference_lines(
     min_ref_gap_px = max(28.0, 16.5 * pt_to_px)
     chosen_ys_px: list[float] = []
     label_boxes: list[Bbox] = []
-    label_x = x_right - (x_right - x_left) * 0.010
+    x_mid = 0.5 * (x_left + x_right)
+    right_label_x = x_right - (x_right - x_left) * 0.010
+    left_label_x = x_left + (x_right - x_left) * 0.012
+    curve_px_pts = [
+        (float(px), float(py)) for px, py in (axis.transData.transform(pt) for pt in curve_points)
+    ]
+    mid_px_x = float(axis.transData.transform((x_mid, 0.0))[0])
 
     fig_w_in = float(axis.figure.bbox.width) / max(1.0, float(axis.figure.dpi))
     max_ref_units = 46.0 if fig_w_in >= 11.0 else 34.0
@@ -1305,12 +1476,26 @@ def draw_external_reference_lines(
             zorder=1.95,
         )
         short_lbl = format_reference_landmark_label(label, max_units=max_ref_units)
+        place_left = False
+        if len(curve_px_pts) >= 2:
+            right_clearance = min(
+                (abs(cpy - py) for cpx, cpy in curve_px_pts if cpx >= mid_px_x),
+                default=9999.0,
+            )
+            left_clearance = min(
+                (abs(cpy - py) for cpx, cpy in curve_px_pts if cpx <= mid_px_x),
+                default=9999.0,
+            )
+            if right_clearance < (26.0 * pt_to_px) and left_clearance > right_clearance + (
+                12.0 * pt_to_px
+            ):
+                place_left = True
         txt = axis.annotate(
             f"{short_lbl}  {scale.badge_text(raw_val)}",
-            xy=(label_x, raw_val),
+            xy=(left_label_x if place_left else right_label_x, raw_val),
             xytext=(0.0, 2.5),
             textcoords="offset points",
-            ha="right",
+            ha="left" if place_left else "right",
             va="bottom",
             fontsize=8.1,
             fontweight=500,

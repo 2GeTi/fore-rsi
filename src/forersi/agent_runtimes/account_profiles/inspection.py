@@ -179,10 +179,10 @@ def resolve_harness_cli_installed(harness_key: str, *, home: Path | None = None)
     normalized = normalize_budget_harness_key(harness_key)
     resolved_home = (home or Path.home()).expanduser()
     if normalized == "antigravity":
-        from forersi.agent_runtimes.antigravity.runtime import AntigravityAgentRuntime
+        from forersi.agent_runtimes.antigravity.auth_gate import default_agy_installed_path
 
         fallback = resolved_home / ".local/bin" / ("agy.cmd" if os.name == "nt" else "agy")
-        target = AntigravityAgentRuntime.default_installed_path() if home is None else fallback
+        target = default_agy_installed_path() if home is None else fallback
         return find_installed_cli("agy", target) is not None
     if normalized == "codex":
         from forersi.agent_runtimes.codex.runtime import CodexAgentRuntime
@@ -294,7 +294,9 @@ def inspect_antigravity_account(
         or any(path.is_file() for path in state_files)
     )
     has_api_key = bool(
-        os.environ.get("AGY_ADC_AUTH", "").lower() == "true" or os.environ.get("GEMINI_API_KEY")
+        os.environ.get("AGY_ADC_AUTH", "").lower() == "true"
+        or os.environ.get("GEMINI_API_KEY", "").strip()
+        or os.environ.get("GEMINI_API_KEYS", "").strip()
     )
     quota_seed = agy_email.strip() if (cli_installed and has_oauth) else ""
     if cli_installed and has_oauth and not quota_seed:

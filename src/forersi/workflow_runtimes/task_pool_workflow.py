@@ -74,6 +74,7 @@ from forersi.workflow_runtimes.exploration_pool import (
     ExplorationPool,
 )
 from forersi.workflow_runtimes.knowledge_base import KnowledgeBase
+from forersi.workflow_runtimes.member_state_snapshot import sync_workflow_sidebar_panes
 from forersi.workflow_runtimes.metric_comparisons import FRONTIER_BRIEF_FILENAME
 from forersi.workflow_runtimes.oversight_spend import (
     read_parent_outer_session_dir,
@@ -116,7 +117,7 @@ from forersi.workflow_runtimes.workspace_reclamation import reclaim_retired_work
 CoordinatorT = TypeVar("CoordinatorT", bound="BaseAgent")
 
 OPERATOR_INTENT_FILENAME = "operator_intent.md"
-SESSION_RECOVERY_PREFIX = "Picking back up from an earlier session"
+SESSION_RECOVERY_COALESCE_KEY = "session_recovery"
 SCHEDULING_TASK_FIELDS: dict[str, Any] = {
     "agent_team": {
         "roles",
@@ -171,7 +172,7 @@ SubmissionFileInput = Annotated[
     Field(
         description=(
             "Path (relative to the session directory or absolute) to a UTF-8 JSON file containing "
-            "the `TaskSubmission` object. Recommended for detailed, CJK, or shell-quoted charters "
+            "the `TaskSubmission` object. Recommended for detailed, CJK, or shell-quoted task specs "
             "(especially on `agy`) so large nested payloads are never dropped in transit."
         )
     ),
@@ -300,11 +301,16 @@ class TaskPoolWorkflow(BaseWorkflow):
                 initial_state=None,
             )
             if self.resume:
+                live_states = self.saved_live_member_states()
+                fallback_state = (
+                    "retired" if (live_states or self.paused_checkpoint_members()) else "sleeping"
+                )
                 await mount_saved_member_panes(
                     self.terminal_session_name,
                     self.session_directory,
                     workspace_id,
-                    default_state="sleeping",
+                    member_states=live_states,
+                    default_state=fallback_state,
                     role_configs=self.saved_standby_role_configs(),
                     skip_members=(
                         (
@@ -318,8 +324,11 @@ class TaskPoolWorkflow(BaseWorkflow):
         self.workgroups.global_workgroup.saved_agent_names[coordinator_class.role_name] = (
             coordinator.agent_name
         )
-        if not self.standby:
+        if self.standby:
+            self.publish_agent_states(paused_all=True)
+        else:
             self.save_checkpoint()
+            self.publish_agent_states()
         return coordinator
 
     async def focus_work_progress_if_viewing_key(self, managed_key: str) -> None:
@@ -445,6 +454,12 @@ class TaskPoolWorkflow(BaseWorkflow):
         fast_candidates: list[tuple[CanonicalHarness, str, str]] = []
         for hk, lead_m, pool_m in STANDBY_HARNESS_MODELS:
             installed, has_creds = has_fast_local_harness_credentials(hk)
+            if hk == "antigravity" and installed and not has_creds:
+                from forersi.agent_runtimes.antigravity.runtime import AntigravityAgentRuntime
+
+                has_creds = bool(
+                    AntigravityAgentRuntime.session_gemini_api_keys(self.session_directory)
+                )
             if installed and has_creds:
                 fast_candidates.append((hk, lead_m, pool_m))
 
@@ -455,9 +470,17 @@ class TaskPoolWorkflow(BaseWorkflow):
             rt_cls = get_agent_runtime_class(hk)
             try:
                 async with asyncio.timeout(5.0):
-                    lead_ok = await rt_cls.can_open_standby(model=lead_m)
+                    lead_ok = await rt_cls.can_open_standby(
+                        model=lead_m,
+                        session_dir=self.session_directory,
+                    )
                     pool_ok = (
-                        lead_ok if pool_m == lead_m else await rt_cls.can_open_standby(model=pool_m)
+                        lead_ok
+                        if pool_m == lead_m
+                        else await rt_cls.can_open_standby(
+                            model=pool_m,
+                            session_dir=self.session_directory,
+                        )
                     )
                 if lead_ok and pool_ok:
                     return candidate
@@ -664,7 +687,7 @@ class TaskPoolWorkflow(BaseWorkflow):
         return {"approved": approved, "summary": summary}
 
     def notify_intent_ambiguity(self, note: str, *, source: str = "sidecar-watchdog") -> None:
-        """Deliver a non-blocking charter ambiguity or shared-constraint escalation to `Coordinator`."""
+        """Deliver a non-blocking task-requirement ambiguity or shared-constraint escalation to `Coordinator`."""
         cleaned = note.strip()
         if not cleaned or self.shutting_down:
             return
@@ -673,15 +696,59 @@ class TaskPoolWorkflow(BaseWorkflow):
             self.emit_coordinator_event(
                 kind="escalation_request",
                 source=source,
-                summary=f"Charter or shared-constraint escalation flagged by `{source}`:\n{cleaned}",
+                summary=cleaned,
                 coalesce_key=f"ambiguity:{source}:{digest}",
             )
             return
         if self.coordinator is not None:
             self.coordinator.deliver_inbox_message(
-                f"Heads-up from `{source}` about a charter ambiguity or shared constraint mismatch:\n{cleaned}",
+                cleaned,
                 sender=source,
             )
+
+    def record_upstream_graduation_note(
+        self,
+        note: str,
+        *,
+        source: str = "sidecar-watchdog",
+        review_number: int | None = None,
+        inspected_paths: Sequence[str] = (),
+    ) -> Path:
+        """Append a deduplicated workflow/harness/runtime gap to `<session>/shared/upstream_graduation.md`."""
+        handoff_path = (self.shared_directory / "upstream_graduation.md").resolve()
+        handoff_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        cleaned = note.strip()
+        if not cleaned:
+            return handoff_path
+        existing = (
+            handoff_path.read_text(encoding="utf-8", errors="replace")
+            if handoff_path.is_file()
+            else ""
+        )
+        if " ".join(cleaned.split()) not in " ".join(existing.split()):
+            stamp = datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%SZ")
+            header = (
+                "# Upstream Graduation Handoff\n\n"
+                f"- Session: `{self.session_directory.resolve()}`\n\n"
+                "## Verified Workflow, Harness, and Runtime Gaps\n"
+            )
+            base = existing.rstrip() if existing.strip() else header.rstrip()
+            rev_tag = f" check-in #{review_number}" if review_number is not None else ""
+            evidence = ", ".join(f"`{p}`" for p in list(inspected_paths)[:6] if str(p).strip())
+            lines = [f"\n\n### [{stamp}] `{source}`{rev_tag}", cleaned]
+            if evidence:
+                lines.append(f"- Primary evidence: {evidence}")
+            write_private_text(handoff_path, base + "\n".join(lines) + "\n")
+        if not self.shutting_down:
+            digest = hashlib.sha256(" ".join(cleaned.split()).encode("utf-8")).hexdigest()[:12]
+            self.emit_coordinator_event(
+                kind="intent_notice",
+                source=source,
+                summary=f"Recorded upstream graduation note in `{handoff_path}`: {cleaned}",
+                coalesce_key=f"upstream_graduation:{digest}",
+                relay_to_team=False,
+            )
+        return handoff_path
 
     async def relay_operator_intent_update(
         self,
@@ -763,11 +830,16 @@ class TaskPoolWorkflow(BaseWorkflow):
             self.resume = True
         if self.on_resumed is not None:
             self.on_resumed()
-        if self.coordinator is not None and self.coordinator.state == AgentState.PAUSED:
+        if self.coordinator is not None and self.coordinator.state in (
+            AgentState.PAUSED,
+            AgentState.QUOTA_EXHAUSTED,
+        ):
             await self.coordinator.set_state(AgentState.READY)
         self.was_activated = True
         self.active_event.set()
         self.save_checkpoint()
+        self.publish_agent_states()
+        await sync_workflow_sidebar_panes(self)
 
     async def wait_until_active(self) -> None:
         """Block until `active_event` or `stop_requested` fires."""
@@ -826,6 +898,14 @@ class TaskPoolWorkflow(BaseWorkflow):
         self.report_requested.set()
         self.after_operator_stop(finish_task=finish_task)
         return mode
+
+    async def close_workflow(self) -> None:
+        """Close `Task` submission intake and wake pooled background monitors on shutdown."""
+        self.task.close_submissions()
+        self.stop_requested.set()
+        self.coordinator_wake_event.set()
+        self.active_event.set()
+        self.report_requested.set()
 
     async def watch_stop_requests(self) -> None:
         """Watch `<session>/runtime/.stop-request`, external task revisions, coupled budgets, and events."""
@@ -888,7 +968,10 @@ class TaskPoolWorkflow(BaseWorkflow):
                                 "with `submit_task`."
                             )
                     if self.coordinator is not None:
-                        if self.coordinator.state == AgentState.PAUSED:
+                        if self.coordinator.state in (
+                            AgentState.PAUSED,
+                            AgentState.QUOTA_EXHAUSTED,
+                        ):
                             await self.coordinator.set_state(AgentState.READY)
                         await self.coordinator.agent_runtime.activate_for_viewer()
                         terminal_id = self.coordinator.agent_runtime.terminal_id
@@ -915,36 +998,19 @@ class TaskPoolWorkflow(BaseWorkflow):
         default_completion_reason: str = "Prior workflow run finished.",
         idle_resume_actions: str = "call `resume_workflow` or `submit_task` to continue.",
     ) -> str:
-        """Build a concise `[Session recovery]` summary orienting the resumed `Coordinator`."""
-        items = self.exploration_pool.list()
-        counts: dict[str, int] = {}
-        for item in items:
-            counts[item.status] = counts.get(item.status, 0) + 1
-        summary = (
-            ", ".join(f"{status}={count}" for status, count in sorted(counts.items())) or "empty"
-        )
+        """Build a concise natural recovery note orienting the resumed `Coordinator`."""
         revision = self.task.current_task
-        rev_text = (
-            f"task revision {revision.revision_number} ({revision.revision_file_path.resolve()})"
+        rev_clause = (
+            f" on task revision {revision.revision_number} (`{revision.revision_file_path.resolve()}`)"
             if revision is not None
-            else "no accepted task yet"
+            else " before any task submission was accepted"
         )
-        elapsed = f"{self.task.elapsed_seconds:.1f}s"
-        usage_note = ""
-        if self.task.used_tokens > 0:
-            cost_suffix = (
-                f" ({format_usd(self.task.used_cost_usd)})" if self.task.used_cost_usd > 0 else ""
-            )
-            usage_note = (
-                f"; accumulated usage: {format_token_count(self.task.used_tokens)} tokens"
-                f"{cost_suffix}"
-            )
         recorded_stop = self.task.recorded_stop
         reason = (
             recorded_stop.reason
             if recorded_stop is not None
             else (self.stop_reason or default_completion_reason)
-        )
+        ).rstrip(".")
         if recorded_stop is None:
             next_action = idle_resume_actions
         elif recorded_stop.cause == "operator":
@@ -962,20 +1028,19 @@ class TaskPoolWorkflow(BaseWorkflow):
                 "call `submit_task` with updated `stop_conditions` or budgets to continue."
             )
         if self.standby:
-            mode = (
-                f"Session is paused in standby ({reason}). Team execution remains paused until "
-                f"the user confirms how to proceed; once confirmed, {next_action}"
+            return (
+                f"We are paused in standby{rev_clause} ({reason}). "
+                "Team execution stays paused until the user confirms how they would like to "
+                f"proceed; once confirmed, {next_action}"
             )
-        elif needs_operator_update:
-            mode = (
-                f"Session resumed in interactive mode ({reason}). Wait for the user's "
-                f"instructions, then {next_action}"
+        if needs_operator_update:
+            return (
+                f"This session previously stopped{rev_clause} ({reason}). "
+                f"Wait for the user's instructions, then {next_action}"
             )
-        else:
-            mode = "Session resumed; in-flight workgroups and tasks are continuing."
         return (
-            f"{SESSION_RECOVERY_PREFIX}. Prior state: {self.prior_state or 'unknown'}; {rev_text}; "
-            f"accumulated active runtime: {elapsed}{usage_note}; pool items: {summary}. {mode}"
+            f"Session resumed{rev_clause}; in-flight workgroups and tasks are "
+            "continuing where they left off."
         )
 
     async def prompt_coordinator_for_resume_decision(self) -> None:
@@ -992,7 +1057,7 @@ class TaskPoolWorkflow(BaseWorkflow):
         coordinator.inbox = [
             entry
             for entry in coordinator.inbox
-            if not str(entry.get("message", "")).startswith(SESSION_RECOVERY_PREFIX)
+            if entry.get("coalesce_key") != SESSION_RECOVERY_COALESCE_KEY
         ]
         notice = self.build_resume_notice(needs_operator_update=True)
         prompt = (
@@ -1500,7 +1565,7 @@ class BaseCoordinatorAgent(BaseAgent):
                 invariant_note=clarified,
             )
             await self.workflow.relay_operator_intent_update(
-                f"Coordinator escalation clarification:\n{clarified}",
+                clarified,
                 sender=self.get_full_name(),
             )
         if cleaned_directions:
@@ -1557,7 +1622,7 @@ class BaseCoordinatorAgent(BaseAgent):
                     source_summary=cleaned_summary,
                 )
             await self.workflow.relay_operator_intent_update(
-                f"Coordinator checkpoint guidance:\n{cleaned_summary}",
+                cleaned_summary,
                 sender=self.get_full_name(),
             )
         write_coordinator_register(
@@ -1693,7 +1758,7 @@ class BaseCoordinatorAgent(BaseAgent):
             verified.append(
                 VerifiedFact(
                     source=str(intent_file),
-                    fact="Authoritative live operator charter and active task revisions.",
+                    fact="Live task requirements and active user notes.",
                 )
             )
         ledger_file = shared_dir / "decision_ledger.md"
@@ -1798,7 +1863,7 @@ class BaseCoordinatorAgent(BaseAgent):
             / "submission.json"
         ).resolve()
         submission_file_hint = (
-            "For detailed, CJK, or shell-quoted charters (especially on `agy`), write the "
+            "For detailed, CJK, or shell-quoted task specs (especially on `agy`), write the "
             f"`TaskSubmission` JSON object directly to `{submission_path}` via `write_file` "
             "and call `submit_task(submission_file=...)` instead of nesting the entire payload inline."
         )
@@ -1858,7 +1923,11 @@ class BaseCoordinatorAgent(BaseAgent):
         await scheduler.report_quota_exhausted(self, reason=str(quota_errors[0]))
         if scheduler.is_pair_exhausted(harness, agent_config.model):
             return False
-        if self.state == AgentState.FAILED:
+        if self.state in (
+            AgentState.FAILED,
+            AgentState.PAUSED,
+            AgentState.QUOTA_EXHAUSTED,
+        ):
             await self.set_state(self.idle_state)
         reconnected = await self.refresh_tools_if_needed()
         if (
@@ -2178,11 +2247,10 @@ def record_operator_intent(
     target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     stamp = datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%SZ")
     header = (
-        "# Operator Intent & Extrapolated Verification Ledger\n\n"
-        "Durable log of operator-to-Coordinator remarks, interpreted underlying motivations, and "
-        "expanded symmetric/sibling acceptance checks. Users often speak concisely by pointing at "
-        "one visible symptom; `Coordinator`, `Supervisor`, `Watchdog`, and blind `Checker` expand "
-        "and re-verify every entry across all subsequent turns and milestone promotions."
+        "# Task Requirements & Verification Notes\n\n"
+        "Durable log of user requests, underlying goals, and expanded acceptance checks across "
+        "sibling surfaces. `Coordinator`, `Supervisor`, `Watchdog`, and blind `Checker` keep "
+        "every requirement verified against primary on-disk evidence across revisions."
     )
     existing = ""
     if target.is_file():
@@ -2197,18 +2265,17 @@ def record_operator_intent(
     clean_checks = [
         item.strip() for item in (expanded_checks or ()) if isinstance(item, str) and item.strip()
     ]
-    sections: list[str] = [f"### Verbatim operator input\n\n{cleaned}"]
+    sections: list[str] = [f"### User request\n\n{cleaned}"]
     if clean_intent:
-        sections.append(f"### Interpreted underlying intent\n\n{clean_intent}")
+        sections.append(f"### Underlying goal & context\n\n{clean_intent}")
     if clean_checks:
         bullets = "\n".join(f"- {chk}" for chk in clean_checks)
-        sections.append(f"### Expanded symmetric & sibling checks\n\n{bullets}")
+        sections.append(f"### Expanded checks\n\n{bullets}")
     if not clean_intent or not clean_checks:
         sections.append(
-            "### Required downstream expansion\n\n"
-            "- Infer the deeper quality bar and root tension behind this concise operator remark, "
-            "expand it in place across all sibling surfaces and symmetric lifecycle states, and "
-            "re-verify every item against primary evidence on subsequent turns."
+            "### Follow-up checks\n\n"
+            "- Carry this requirement across affected sibling surfaces and lifecycle states, and "
+            "verify against primary on-disk evidence."
         )
     joined_sections = "\n\n".join(sections).strip()
     normalized_body = " ".join(joined_sections.split())
@@ -2218,11 +2285,13 @@ def record_operator_intent(
     if any(" ".join(prev_body.split()) == normalized_body for _, _, prev_body in existing_blocks):
         return target
 
-    is_charter_revision = clean_source.startswith("Coordinator expanded task charter (revision #")
+    is_task_revision = clean_source.startswith(
+        ("Task requirements (revision #", "Coordinator expanded task charter (revision #")
+    )
     kept_blocks: list[str] = []
     replaced = False
     for full_block, prev_source, _ in existing_blocks:
-        if is_charter_revision and prev_source == clean_source:
+        if is_task_revision and prev_source == clean_source:
             if not replaced:
                 kept_blocks.append(new_block)
                 replaced = True
@@ -2314,6 +2383,18 @@ def format_task_comments(raw_comments: Sequence[str] | str | None) -> str:
     return "\n".join(f"- {line}" for line in lines)
 
 
+def _raw_comment_items(raw_comments: Sequence[str] | str | None) -> list[str]:
+    """Return non-empty stripped comment items preserving exact verbatim user wording."""
+    if isinstance(raw_comments, str):
+        cleaned = raw_comments.strip()
+        return [cleaned] if cleaned else []
+    if not raw_comments:
+        return []
+    return [
+        comment.strip() for comment in raw_comments if isinstance(comment, str) and comment.strip()
+    ]
+
+
 def record_task_submission_intent(
     session_directory: Path,
     previous: TaskRevision | None,
@@ -2321,9 +2402,19 @@ def record_task_submission_intent(
     *,
     task_file: Path | None = None,
 ) -> None:
-    """Persist verbatim task charter, operator comments, and revision deltas into `shared/operator_intent.md`."""
+    """Persist verbatim task requirements, user notes, and revision deltas into `shared/operator_intent.md`.
+
+    Preserves 100% of historical user wording untouched while omitting verbatim duplicates of
+    already-recorded `Original task file`, `goal`, or cumulative `task_comments` items across revisions.
+    """
+    intent_path = operator_intent_file_path(session_directory)
+    existing_text = ""
+    if intent_path.is_file():
+        with suppress(OSError, UnicodeDecodeError):
+            existing_text = intent_path.read_text(encoding="utf-8", errors="replace")
+
     submission = current.task_submission
-    comments = format_task_comments(submission.task_comments)
+    current_comment_items = _raw_comment_items(submission.task_comments)
     if previous is None:
         raw_parts: list[str] = []
         if task_file is not None and task_file.expanduser().is_file():
@@ -2331,40 +2422,56 @@ def record_task_submission_intent(
                 raw_task_text = (
                     task_file.expanduser().read_text(encoding="utf-8", errors="replace").strip()
                 )
-                if raw_task_text:
+                if raw_task_text and raw_task_text not in existing_text:
                     raw_parts.append(f"Original task file (`{task_file.name}`):\n{raw_task_text}")
         goal_text = submission.goal.strip()
-        if goal_text:
+        if goal_text and goal_text not in existing_text:
             raw_parts.append(f"Goal:\n{goal_text}")
+        new_initial_comments = [c for c in current_comment_items if c not in existing_text]
+        comments = format_task_comments(new_initial_comments)
         interpreted_parts: list[str] = []
         if comments:
             interpreted_parts.append(comments)
         if submission.constraints.stop_conditions:
-            interpreted_parts.append(
-                f"Stop conditions: {list(submission.constraints.stop_conditions)}"
-            )
+            stop_line = f"Stop conditions: {list(submission.constraints.stop_conditions)}"
+            if stop_line not in existing_text:
+                interpreted_parts.append(stop_line)
         if submission.constraints.common_constraints:
-            interpreted_parts.append(
-                f"Common invariants: {dict(submission.constraints.common_constraints)}"
-            )
+            common_line = f"Common invariants: {dict(submission.constraints.common_constraints)}"
+            if common_line not in existing_text:
+                interpreted_parts.append(common_line)
         if raw_parts or interpreted_parts:
             record_operator_intent(
                 session_directory,
-                source=f"Coordinator expanded task charter (revision #{current.revision_number})",
-                note="\n\n".join(raw_parts) if raw_parts else goal_text,
+                source=f"Task requirements (revision #{current.revision_number})",
+                note="\n\n".join(raw_parts) if raw_parts else (goal_text or comments),
                 interpreted_intent="\n".join(interpreted_parts) if interpreted_parts else None,
             )
         return
+
     previous_submission = previous.task_submission
-    previous_comments = format_task_comments(previous_submission.task_comments)
+    prior_comment_set = set(_raw_comment_items(previous_submission.task_comments))
+    added_comment_items = [
+        item
+        for item in current_comment_items
+        if item not in prior_comment_set and item not in existing_text
+    ]
     deltas: list[str] = []
-    if submission.goal.strip() != previous_submission.goal.strip():
-        deltas.append(f"- Updated `goal`: {submission.goal.strip()}")
-    if comments and comments != previous_comments:
-        deltas.append(f"Operator `task_comments`:\n{comments}")
+    goal_now = submission.goal.strip()
+    if goal_now and goal_now != previous_submission.goal.strip() and goal_now not in existing_text:
+        deltas.append(f"- Updated `goal`: {goal_now}")
+    if added_comment_items:
+        deltas.append(f"Task notes (`task_comments`):\n{format_task_comments(added_comment_items)}")
     if submission.constraints.stop_conditions != previous_submission.constraints.stop_conditions:
         deltas.append(
             f"- Updated `stop_conditions`: {list(submission.constraints.stop_conditions)}"
+        )
+    if (
+        submission.constraints.common_constraints
+        != previous_submission.constraints.common_constraints
+    ):
+        deltas.append(
+            f"- Updated `common_constraints`: {dict(submission.constraints.common_constraints)}"
         )
     if deltas:
         record_operator_intent(

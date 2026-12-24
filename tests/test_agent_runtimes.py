@@ -257,7 +257,8 @@ async def test_base_agent_out_of_band_preempt_and_kick_across_live_clis(
                 assert len(calls) == 2
                 assert calls[1]["cid"] == first_cid
                 assert calls[1]["is_resume"] is True
-                assert "228 KiB" in calls[1]["prompt"]
+                assert calls[1]["prompt"].startswith("Calibrated H100 SRAM tile limit is 228 KiB.")
+                assert "sidecar-watchdog/auditor-1:" not in calls[1]["prompt"]
 
                 owned_tx = (
                     claude_session_directory(agent.agent_runtime.get_agent_file_path(""))
@@ -413,7 +414,7 @@ def stage_controllable_claude_cli(bin_dir: Path, log_file: Path) -> Path:
         f"log_p = pathlib.Path({json.dumps(str(log_file))})\n"
         "prev = json.loads(log_p.read_text(encoding='utf-8')) if log_p.is_file() else []\n"
         "prev.append({'cid': cid, 'is_resume': is_resume, 'prompt': prompt})\n"
-        "if 'PRE_INIT_WAIT' in prompt and 'Urgent update from' not in prompt:\n"
+        "if 'PRE_INIT_WAIT' in prompt and 'Early pre-init calibration fact.' not in prompt:\n"
         "    write_private_text(log_p, json.dumps(prev))\n"
         "    time.sleep(30)\n"
         "print(json.dumps({'type': 'system', 'subtype': 'init', 'model': 'claude-sonnet-4-6'}), flush=True)\n"
@@ -421,7 +422,7 @@ def stage_controllable_claude_cli(bin_dir: Path, log_file: Path) -> Path:
         "    f.write(json.dumps({'type':'assistant','uuid':f'u-{len(prev)}','sessionId':cid,'message':{'id':f'm-{len(prev)}','role':'assistant','model':'claude-sonnet-4-6','content':[{'type':'tool_use','id':f'toolu-{len(prev)}','name':'Bash','input':{}}],'usage':{'input_tokens':500,'output_tokens':100}}}) + '\\n')\n"
         "    f.flush()\n"
         "write_private_text(log_p, json.dumps(prev))\n"
-        "if 'SLOW_WAIT' in prompt and 'Urgent update from' not in prompt and 'Fresh restart after a mid-turn reset' not in prompt:\n"
+        "if 'SLOW_WAIT' in prompt and '228 KiB' not in prompt and 'Fresh restart after a mid-turn reset' not in prompt:\n"
         "    time.sleep(30)\n"
         "addr_raw = os.environ.get('FORERSI_MCP_ADDRESS_FILE', '').strip()\n"
         "if not addr_raw and (mcp_raw := flag('--mcp-config')):\n"

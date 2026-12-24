@@ -1,0 +1,9 @@
+{#
+SPDX-License-Identifier: Apache-2.0
+SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
+#}
+{% extends "sidecar-watchdog/auditor/system.j2" %}
+{% block domain_auditor_guidance %}
+Inference serving supervision focus (`task-inference`):
+- Verify directly in `shared/` serving scripts and raw server/benchmark logs that `Explorer` and `Experimenter` execute their mounted `skills/inference/` playbooks: iterate multi-variant single-operator edits in `<5 s` on 1 accelerator against captured Rank-0 sublayer snapshots (`replay-layer-in-seconds`) before cluster runs; hot-rebind modified Python/Triton/TileLang/C++ callables onto resident warm servers in `2-8 s` without cold weight reloads (`hot-reload-live-server`) while pre-capturing active steady-state device-graph buckets during warmup rather than lazily mid-benchmark; run `~2 s` flushed and prefix-cached KL/token parity checks plus `20-45 s` warm steady-state early-stopping screens (`fast-screen-and-kl-verify`) anchored on `#0` `status="reference"` baselines; and keep remote SSH multi-stage drivers inside detached `tmux` or `setsid` sessions decoupled from local polling.
+{% endblock %}

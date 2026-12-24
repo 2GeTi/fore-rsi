@@ -10,7 +10,14 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
-from forersi.agent_runtimes.usage_store import infer_role_name
+from forersi.agent_runtimes.base_runtime import (
+    PAUSED_PANE_STATES,
+    TERMINAL_PANE_STATES,
+)
+from forersi.agent_runtimes.usage_store import (
+    infer_role_name,
+    parse_member_seat_and_generation,
+)
 
 from .canvas_view import LINE_DOWN, LINE_LEFT, LINE_RIGHT, LINE_UP
 
@@ -18,6 +25,8 @@ if TYPE_CHECKING:
     from forersi.workflow_runtimes.exploration_pool import ExplorationItem
 
 __all__ = [
+    "PAUSED_PANE_STATES",
+    "TERMINAL_PANE_STATES",
     "AgentMemberSnapshot",
     "AgentTeamSnapshot",
     "QuotaNoticeSnapshot",
@@ -189,8 +198,9 @@ def build_agent_team_snapshot(
                 if not isinstance(entry, Mapping):
                     continue
                 ex = str(entry.get("explorer_name") or "")
-                if not ex or entry.get("dormant") is True:
+                if not ex:
                     continue
+                is_dormant_entry = entry.get("dormant") is True
                 awaiting_id = (
                     str(entry["awaiting_experiment_id"])
                     if entry.get("awaiting_experiment_id") is not None
@@ -203,8 +213,11 @@ def build_agent_team_snapshot(
                     if awaiting_id is not None
                     else (str(entry["item_id"]) if entry.get("item_id") is not None else None)
                 )
+                if is_dormant_entry and item_id is None:
+                    continue
                 slot_meta[ex] = (stage, item_id)
-                saved_members["explorers", ex] = ("Explorer", "paused")
+                if not is_dormant_entry or item_id is not None:
+                    saved_members["explorers", ex] = ("Explorer", "paused")
         if isinstance(ready_list := raw_checkpoint.get("pending_conclusion_items"), list):
             for raw_id in ready_list:
                 if raw_id is not None and str(raw_id) and str(raw_id) not in pending_conclusion_ids:
@@ -428,12 +441,27 @@ def build_agent_team_snapshot(
             saved_item_ids = exp_item_ids or ((fallback_cid,) if fallback_cid is not None else ())
             is_resource_pool = wg == "experimenters" or bool(units)
             inherited_model, inherited_effort = wg_uniform_models.get(wg, (None, None))
+            live_member_state = (
+                (
+                    "waiting"
+                    if (
+                        bool(exp_item_ids)
+                        or (
+                            slot_item_id is not None
+                            and stage in ("await_experiment", "blind_check")
+                        )
+                    )
+                    else "sleeping"
+                )
+                if live_default is not None
+                else fallback_state
+            )
             members.append(
                 AgentMemberSnapshot(
                     workgroup=wg,
                     agent=ag,
                     role=role,
-                    state=live_default or fallback_state,
+                    state=live_member_state,
                     model=inherited_model,
                     effort=inherited_effort,
                     item_ids=saved_item_ids,
@@ -558,12 +586,14 @@ def count_working_members(
 
 
 def effective_member_state(raw_state: str, *, live: bool, completed: bool) -> str:
-    """Prevent non-running sessions from showing resident members as `retired` (`Finished`)."""
+    """Resolve member state across live, paused (preserving quota exhaustion & retired slots), and completed runs."""
     if live:
         return raw_state
     if raw_state == "failed":
         return "failed"
-    if completed and raw_state == "retired":
+    if not completed and raw_state == "quota_exhausted":
+        return "quota_exhausted"
+    if raw_state == "retired":
         return "retired"
     return "paused"
 
@@ -589,12 +619,10 @@ def infer_order_workgroup(
     return non_global[0] if non_global else None
 
 
-def member_number_key(name: str) -> tuple[int, str]:
-    """Sort `explorer-2` / `experimenter-2` numerically by trailing `-<N>` suffix."""
-    head, sep, tail = name.rpartition("-")
-    if sep and tail.isdecimal():
-        return (int(tail), head)
-    return (0, name)
+def member_number_key(name: str) -> tuple[int, int, str]:
+    """Sort `explorer-9`, `explorer-9-2`, `explorer-10` by `(seat, generation, prefix)`."""
+    prefix, seat, generation = parse_member_seat_and_generation(name)
+    return (seat, generation, prefix)
 
 
 def route_bus_wire(

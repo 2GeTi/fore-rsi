@@ -30,6 +30,7 @@ from forersi.workflow_runtimes.exploration_pool import (
 
 from .canvas_view import BakedCometBox, bake_comet_box, node_midpoint, padded_card_line
 from .i18n import (
+    COLOR_AMBER,
     COLOR_GREEN,
     COLOR_LAVENDER,
     COLOR_LIME,
@@ -49,6 +50,7 @@ __all__ = [
     "COLUMN_STEP",
     "GUTTER_WIDTH",
     "INNER_WIDTH",
+    "MAX_BASELINE_CARD_METRIC_ROWS",
     "MAX_CARD_METRIC_ROWS",
     "MAX_ELASTIC_BOX_WIDTH",
     "ROW_GAP",
@@ -83,6 +85,7 @@ INNER_WIDTH = BOX_WIDTH - 4
 MAX_ELASTIC_BOX_WIDTH = 54
 CARD_HEIGHT = 5
 MAX_CARD_METRIC_ROWS = 3
+MAX_BASELINE_CARD_METRIC_ROWS = 8
 WATCHDOG_BOX_WIDTH = 20
 WATCHDOG_CARD_HEIGHT = 3
 WATCHDOG_GUTTER_WIDTH = 5
@@ -474,13 +477,27 @@ def select_lead_measurement(
     """Return the condition's primary metric following `#0` `baselines` declaration order."""
     if baselines:
         baseline_rank = {key: idx for idx, key in enumerate(baselines)}
-        return min(
-            enumerate(measurements),
-            key=lambda pair: (
-                baseline_rank.get(comparison_key(pair[1]), len(baseline_rank)),
-                pair[0],
-            ),
-        )[1]
+        compact_metric_rank: dict[tuple[str, str], int] = {}
+        headline_metric_rank: dict[str, int] = {}
+        seen_conditions: set[str] = set()
+        for idx, key in enumerate(baselines):
+            cond_key = compact_condition_label(key[0]) or key[0]
+            metric_low = key[1].strip().lower()
+            compact_metric_rank.setdefault((cond_key, metric_low), idx)
+            if cond_key not in seen_conditions:
+                seen_conditions.add(cond_key)
+                headline_metric_rank.setdefault(metric_low, idx)
+
+        def rank_key(pair: tuple[int, ExperimentMetricResult]) -> tuple[int, int, int, int]:
+            pos, m = pair
+            exact = baseline_rank.get(comparison_key(m), len(baseline_rank))
+            cond_k = compact_condition_label(m.condition) or m.condition
+            metric_k = m.metric.strip().lower()
+            by_cond_metric = compact_metric_rank.get((cond_k, metric_k), len(baseline_rank))
+            by_headline = headline_metric_rank.get(metric_k, len(baseline_rank))
+            return (exact, by_cond_metric, by_headline, pos)
+
+        return min(enumerate(measurements), key=rank_key)[1]
     return measurements[0]
 
 
@@ -490,9 +507,11 @@ def select_card_measurements(
     *,
     is_baseline: bool,
     max_rows: int = MAX_CARD_METRIC_ROWS,
+    allow_reference: bool = False,
+    condition_priority: Mapping[str, tuple[int, int]] | None = None,
 ) -> list[ExperimentMetricResult]:
     """Select `1..max_rows` card metrics preserving `#0` primary metric order and top movers."""
-    if not measurements:
+    if not measurements or max_rows <= 0:
         return []
     baseline_rank = {key: idx for idx, key in enumerate(baselines)}
     condition_rank: dict[str, int] = {}
@@ -511,26 +530,81 @@ def select_card_measurements(
     )
 
     if len(ordered_conditions) >= 2:
-        chosen: list[ExperimentMetricResult] = []
-        for _, (_, cond_ms) in ordered_conditions[:max_rows]:
+        candidates_per_cond: list[tuple[int, float | None, ExperimentMetricResult]] = []
+        for cond_order, (_, (_, cond_ms)) in enumerate(ordered_conditions):
             lead = select_lead_measurement(cond_ms, baselines)
             if is_baseline or not baselines:
-                chosen.append(lead)
+                candidates_per_cond.append((cond_order, None, lead))
                 continue
             scored = [
                 (gain, m)
                 for m in cond_ms
-                if (gain := improvement_percent(m, baselines.get(comparison_key(m)))) is not None
+                if (
+                    gain := improvement_percent(
+                        m,
+                        baselines.get(comparison_key(m)),
+                        allow_reference=allow_reference,
+                    )
+                )
+                is not None
             ]
             if not scored:
-                chosen.append(lead)
+                candidates_per_cond.append((cond_order, None, lead))
                 continue
-            lead_gain = improvement_percent(lead, baselines.get(comparison_key(lead)))
-            if lead_gain is not None and abs(lead_gain) >= 0.5:
-                chosen.append(lead)
+            lead_gain = improvement_percent(
+                lead,
+                baselines.get(comparison_key(lead)),
+                allow_reference=allow_reference,
+            )
+            if lead.value is not None:
+                candidates_per_cond.append((cond_order, lead_gain, lead))
             else:
-                chosen.append(max(scored, key=lambda pair: pair[0])[1])
-        return chosen
+                best_gain, best_m = max(
+                    scored,
+                    key=lambda pair: (pair[0] > 0.05, abs(pair[0]), pair[0]),
+                )
+                candidates_per_cond.append((cond_order, best_gain, best_m))
+
+        if is_baseline and len(candidates_per_cond) > max_rows and condition_priority:
+            top_base = sorted(
+                candidates_per_cond,
+                key=lambda entry: (
+                    *condition_priority.get(
+                        compact_condition_label(entry[2].condition) or entry[2].condition,
+                        (0, 0),
+                    ),
+                    -entry[0],
+                ),
+                reverse=True,
+            )[:max_rows]
+            top_base.sort(key=lambda entry: entry[0])
+            return [m for _, _, m in top_base]
+
+        if is_baseline or not baselines or len(candidates_per_cond) <= max_rows:
+            return [m for _, _, m in candidates_per_cond[:max_rows]]
+
+        moving = [
+            entry for entry in candidates_per_cond if entry[1] is not None and abs(entry[1]) > 0.05
+        ]
+        unscored = [entry for entry in candidates_per_cond if entry[1] is None]
+        flat = [
+            entry for entry in candidates_per_cond if entry[1] is not None and abs(entry[1]) <= 0.05
+        ]
+        if len(moving) >= max_rows:
+            top_moving = sorted(
+                moving,
+                key=lambda entry: (
+                    (entry[1] or 0.0) > 0.05,
+                    abs(entry[1] or 0.0),
+                    -entry[0],
+                ),
+                reverse=True,
+            )[:max_rows]
+            top_moving.sort(key=lambda entry: entry[0])
+            return [m for _, _, m in top_moving]
+        picked = [*moving, *unscored, *flat][:max_rows]
+        picked.sort(key=lambda entry: entry[0])
+        return [m for _, _, m in picked]
 
     only_group = ordered_conditions[0][1][1]
     canonical_group = sorted(
@@ -545,16 +619,35 @@ def select_card_measurements(
     scored_single = [
         (gain, m)
         for m in ordered_ms
-        if (gain := improvement_percent(m, baselines.get(comparison_key(m)))) is not None
+        if (
+            gain := improvement_percent(
+                m,
+                baselines.get(comparison_key(m)),
+                allow_reference=allow_reference,
+            )
+        )
+        is not None
     ]
     if not scored_single:
         return [lead]
-    ordered: list[ExperimentMetricResult] = [lead]
+    lead_gain_single = improvement_percent(
+        lead,
+        baselines.get(comparison_key(lead)),
+        allow_reference=allow_reference,
+    )
     rest = sorted(
         (pair for pair in scored_single if pair[1] is not lead),
-        key=lambda pair: pair[0],
+        key=lambda pair: (pair[0] > 0.05, abs(pair[0]), pair[0]),
         reverse=True,
     )
+    if (
+        lead_gain_single is not None
+        and abs(lead_gain_single) <= 0.05
+        and any(abs(g) > 0.05 for g, _ in rest)
+    ):
+        ordered = [m for _, m in rest[:max_rows]]
+        return ordered
+    ordered = [lead]
     for _, m in rest:
         if len(ordered) >= max_rows:
             break
@@ -600,12 +693,51 @@ def count_default_body_rows(item: ExplorationItem | None) -> int:
     if item is None:
         return 1
     valid = [m for m in item.measurements if m.status == "valid" and m.value is not None]
-    if valid:
-        return len(select_card_measurements(valid, {}, is_baseline=True))
     ref = [m for m in item.measurements if m.status == "reference" and m.value is not None]
-    if ref:
-        return len(select_card_measurements(ref, {}, is_baseline=True, max_rows=2))
-    return 1
+    is_base = item.exploration_id == "0"
+    if is_base:
+        valid_count = (
+            len(select_card_measurements(valid, {}, is_baseline=True, max_rows=5)) if valid else 0
+        )
+        valid_headline_metrics = {m.metric for m in valid}
+        primary_ref = [m for m in ref if m.metric in valid_headline_metrics] if valid else ref
+        ref_count = (
+            len(
+                select_card_measurements(
+                    primary_ref or ref,
+                    {},
+                    is_baseline=True,
+                    max_rows=max(0, MAX_BASELINE_CARD_METRIC_ROWS - valid_count),
+                    allow_reference=True,
+                )
+            )
+            if ref
+            else 0
+        )
+        total_base = valid_count + ref_count
+        return total_base if total_base > 0 else 1
+    valid_count = len(select_card_measurements(valid, {}, is_baseline=True)) if valid else 0
+    if valid_count >= MAX_CARD_METRIC_ROWS or not ref:
+        return valid_count if valid_count > 0 else 1
+    valid_conds = {compact_condition_label(m.condition) or m.condition for m in valid}
+    distinct_ref = [
+        m for m in ref if (compact_condition_label(m.condition) or m.condition) not in valid_conds
+    ]
+    ref_count = (
+        len(
+            select_card_measurements(
+                distinct_ref or ref,
+                {},
+                is_baseline=True,
+                max_rows=MAX_CARD_METRIC_ROWS - min(valid_count, 1),
+                allow_reference=True,
+            )
+        )
+        if (distinct_ref or not valid)
+        else 0
+    )
+    total = min(MAX_CARD_METRIC_ROWS, valid_count + ref_count)
+    return total if total > 0 else 1
 
 
 def format_status_with_duration(
@@ -748,6 +880,8 @@ def abbreviate_metric_name(metric: str, language: UiLanguage) -> str:
         en_stem = "mem"
     elif stem_set & {"accuracy", "acc"}:
         zh_stem, en_stem = "准确率", "acc"
+    elif stem_tokens in (["accept", "length"], ["acceptance", "length"]):
+        zh_stem, en_stem = "接受步长", "acc_len"
     elif "speedup" in stem_set:
         zh_stem, en_stem = "加速比", "speedup"
     elif stem_tokens in (["runtime"], ["duration"], ["elapsed"], ["wall", "time"], ["time"]):
@@ -853,24 +987,33 @@ def format_scored_metric_row(
     gain: float,
     *,
     tier: GainTier | None = None,
+    is_reference: bool = False,
     multi_condition: bool,
     language: UiLanguage,
     inner_width: int = INNER_WIDTH,
 ) -> tuple[str, str]:
-    """Build `<cond> <metric> <value unit> (<change>)` differentiating parent vs baseline-only gains."""
-    resolved_tier: GainTier = (
-        tier
-        if tier is not None
-        else ("parent" if gain > 0.05 else ("regressed" if gain < -0.05 else "neutral"))
-    )
-    if resolved_tier == "parent":
-        style = f"bold {COLOR_GREEN}"
-    elif resolved_tier in ("baseline_only", "parent_only"):
-        style = COLOR_LIME
-    elif resolved_tier == "regressed":
-        style = COLOR_ROSE
+    """Build `<cond> <metric> <value unit> (<change>)` with 4-color valid (green/red) vs ref (amber/lavender) semantics."""
+    if is_reference or measurement.status == "reference":
+        if gain > 0.05:
+            style = f"bold {COLOR_AMBER}"
+        elif gain < -0.05:
+            style = COLOR_LAVENDER
+        else:
+            style = COLOR_AMBER
     else:
-        style = "dim"
+        resolved_tier: GainTier = (
+            tier
+            if tier is not None
+            else ("parent" if gain > 0.05 else ("regressed" if gain < -0.05 else "neutral"))
+        )
+        if resolved_tier == "parent":
+            style = f"bold {COLOR_GREEN}"
+        elif resolved_tier in ("baseline_only", "parent_only"):
+            style = COLOR_LIME
+        elif resolved_tier == "regressed":
+            style = COLOR_ROSE
+        else:
+            style = COLOR_GREEN
 
     if gain > 0.05:
         change = (
@@ -918,8 +1061,9 @@ def format_unscored_card_footer(
     multi_condition: bool,
     language: UiLanguage,
     inner_width: int = INNER_WIDTH,
+    parenthesized_tag: str = "",
 ) -> str:
-    """Build a baseline or unscored valid footer (`C=16 输出吞吐 64.8 tok/s · 12项`) within `inner_width`."""
+    """Build a baseline or unscored footer (`C=16 输出吞吐 64.8 tok/s · 12项`) within `inner_width`."""
     full_tag, short_metric = format_metric_tag(
         measurement, multi_condition=multi_condition, language=language
     )
@@ -927,6 +1071,19 @@ def format_unscored_card_footer(
     val_compact = format_card_metric(measurement.value, measurement.unit, sig_figs=3)
     num_full = format_card_metric(measurement.value, "", sig_figs=4)
     num_compact = format_card_metric(measurement.value, "", sig_figs=3)
+    if parenthesized_tag:
+        return fit_card_candidates(
+            (
+                f"{full_tag} {val_full} {parenthesized_tag}",
+                f"{full_tag} {val_compact} {parenthesized_tag}",
+                f"{full_tag} {val_compact}{parenthesized_tag}",
+                f"{short_metric} {val_compact} {parenthesized_tag}",
+                f"{full_tag} {num_full} {parenthesized_tag}",
+                f"{short_metric} {num_compact} {parenthesized_tag}",
+            ),
+            inner_width=inner_width,
+            preserve_suffix=parenthesized_tag,
+        )
     if total_count <= 1:
         return fit_card_candidates(
             (

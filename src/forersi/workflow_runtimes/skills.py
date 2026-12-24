@@ -355,20 +355,42 @@ def snapshot_session_skills(
     skills_container = root / "skills"
     skills_container.mkdir(mode=0o700, parents=True, exist_ok=True)
 
-    merged_by_slug: dict[str, SnapshottedSkill] = {item.slug: item for item in existing}
-    slug_by_source: dict[str, str] = {item.source_directory: item.slug for item in existing}
+    merged_by_slug: dict[str, SnapshottedSkill] = {}
+    slug_by_source: dict[str, str] = {}
+    slug_by_name: dict[str, str] = {}
+    stale_duplicate_dirs: list[Path] = []
+    for item in existing:
+        norm_existing_name = _sanitize_skill_slug(item.name or item.slug).lower()
+        canonical_slug = slug_by_name.get(norm_existing_name)
+        if canonical_slug is not None and canonical_slug != item.slug:
+            base_prefix = f"{canonical_slug}-"
+            if item.slug.startswith(base_prefix) and item.slug[len(base_prefix) :].isdecimal():
+                stale_duplicate_dirs.append(item.directory)
+                continue
+        merged_by_slug[item.slug] = item
+        slug_by_source[item.source_directory] = item.slug
+        if norm_existing_name:
+            slug_by_name.setdefault(norm_existing_name, item.slug)
+    for stale_dir in stale_duplicate_dirs:
+        if stale_dir.exists() and not stale_dir.is_symlink():
+            remove_directory_tree(stale_dir, ignore_errors=True)
 
     for skill in resolved_skills:
         source_str = str(skill.source_directory.resolve())
+        norm_skill_name = _sanitize_skill_slug(skill.name or skill.slug).lower()
         if source_str in slug_by_source:
             target_slug = slug_by_source[source_str]
+        elif norm_skill_name and norm_skill_name in slug_by_name:
+            target_slug = slug_by_name[norm_skill_name]
         elif skill.slug not in merged_by_slug:
             target_slug = skill.slug
         else:
             existing_item = merged_by_slug[skill.slug]
+            norm_existing = _sanitize_skill_slug(existing_item.name or existing_item.slug).lower()
             if (
                 existing_item.source_directory == source_str
                 or skill.source_directory.resolve() == existing_item.directory.resolve()
+                or norm_existing == norm_skill_name
             ):
                 target_slug = skill.slug
             else:
@@ -390,6 +412,8 @@ def snapshot_session_skills(
         )
         merged_by_slug[target_slug] = snapshotted
         slug_by_source[source_str] = target_slug
+        if norm_skill_name:
+            slug_by_name[norm_skill_name] = target_slug
 
     if not additive:
         active_slugs = set(merged_by_slug)
@@ -508,8 +532,10 @@ def stage_merged_codex_home(
     real_codex_home: Path,
     temp_root: Path,
     skill_directories: Sequence[Path],
+    *,
+    isolate_skills: bool = True,
 ) -> Path:
-    """Create a `<3ms` temporary `CODEX_HOME` merging user auth/config/skills with `skill_directories`."""
+    """Create or refresh a `<3ms` `CODEX_HOME` binding user auth/config with exact seat `skill_directories`."""
     resolved_dirs = tuple(
         dict.fromkeys(
             Path(d).expanduser().resolve()
@@ -530,24 +556,27 @@ def stage_merged_codex_home(
                     or entry.name.endswith(".lock")
                 ):
                     continue
-                _symlink_or_copy_entry(entry, merged_home / entry.name)
+                dest = merged_home / entry.name
+                if not dest.exists() and not dest.is_symlink():
+                    _symlink_or_copy_entry(entry, dest)
 
     merged_skills = merged_home / "skills"
+    if merged_skills.exists() or merged_skills.is_symlink():
+        if merged_skills.is_symlink() or merged_skills.is_file():
+            merged_skills.unlink(missing_ok=True)
+        else:
+            remove_directory_tree(merged_skills, ignore_errors=True)
     merged_skills.mkdir(mode=0o700, parents=True, exist_ok=True)
-    source_skills = source_home / "skills"
-    if source_skills.is_dir():
-        with suppress(OSError):
-            for entry in source_skills.iterdir():
-                _symlink_or_copy_entry(entry, merged_skills / entry.name)
+    if not isolate_skills:
+        source_skills = source_home / "skills"
+        if source_skills.is_dir():
+            with suppress(OSError):
+                for entry in source_skills.iterdir():
+                    _symlink_or_copy_entry(entry, merged_skills / entry.name)
 
-    for idx, skill_dir in enumerate(resolved_dirs, start=1):
-        slug = _sanitize_skill_slug(skill_dir.name)
-        mount_name = (
-            f"forersi-{slug}"
-            if not (merged_skills / f"forersi-{slug}").exists()
-            else f"forersi-{idx}-{slug}"
-        )
-        _symlink_or_copy_entry(skill_dir, merged_skills / mount_name)
+    used_slugs = _assign_unique_skill_slugs(resolved_dirs) if resolved_dirs else ()
+    for skill_dir, slug in zip(resolved_dirs, used_slugs, strict=True):
+        _symlink_or_copy_entry(skill_dir, merged_skills / slug)
 
     return merged_home
 

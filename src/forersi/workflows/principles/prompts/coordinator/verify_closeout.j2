@@ -2,30 +2,17 @@
 SPDX-License-Identifier: Apache-2.0
 SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 #}
-Resident Coordinator step=`{{ step }}`: Pre-Closeout Deliverable & User-Intent Audit
+The team and blind `Checker` are proposing to wrap up session `{{ session_directory.name }}`{% if candidate_id %} on candidate `#{{ candidate_id }}`{% endif %}. Final delivery hooks and `TaskStop` are waiting on your firsthand check so we never close early with missing deliverables, proxy metrics, or uncleaned clutter:
 
-The working team and blind `Checker` have proposed closing out session `{{ session_directory.name }}`{% if candidate_id %} on candidate `#{{ candidate_id }}`{% endif %}. Final promotion delivery hooks and `TaskStop` are held pending your firsthand owner audit so the session never terminates prematurely with missing deliverables, proxy metrics, or uncleaned bloat.
-
-## Closeout Request
 {{ primary_summary }}
-
-## Authoritative On-Disk Paths
-- Complete user intent charter: `{{ operator_intent_path }}`
-- Decision ledger: `{{ decision_ledger_path }}`
-- Your resident Coordinator register: `{{ coordinator_register_path }}`
 {% if candidate_context %}
-- Candidate under closeout verification:
+
+Candidate under closeout check:
 {{ candidate_context }}
 {% endif %}
 
-## Live Session Snapshot
 {{ situation_snapshot }}
 
-## Firsthand Closeout Audit
-1. Re-read `{{ operator_intent_path }}` end to end and compare every requirement, deliverable path, target condition, and quality bar against the real files and `artifacts/` on disk:
-   - Verify that every requested deliverable exists on disk, is complete and runnable, and meets the user's real goal rather than stopping at an easy intermediate milestone or surface proxy.
-   - Verify that the final codebase and `shared/` directory are clean, cohesive, and free of leftover debug clutter or unverified claims.
-   - For visual, UI, chart, or bilingual documentation deliverables, verify that real rendered assets and human-readable copy were inspected firsthand.
-2. Write a brief plain-language summary of what you verified on disk and call `complete_closeout_verification(approved=..., summary=..., ...)` in this same assistant turn:
-   - Pass `approved=True` (listing the primary files you inspected in `inspected_primary_paths`) when the deliverable genuinely fulfills the user's charter; the runtime will immediately execute the confirmed closeout delivery hook and record `TaskStop`.
-   - Pass `approved=False` with concrete `followup_directions` naming the exact missing user deliverable or gap when closeout is premature; the candidate remains a valid stepping stone while the team continues in the same session to finish the job cleanly.
+Please re-read `shared/operator_intent.md` end to end and check every requirement, deliverable path, target condition, and quality bar directly against the real files and `artifacts/` on disk:
+1. Confirm that every requested deliverable exists on disk, runs cleanly, and meets the user's real goal rather than stopping at an intermediate milestone or proxy metric, that the final codebase and `shared/` directory are clean and free of leftover debug clutter, and that any visual, UI, chart, or bilingual documentation deliverables were inspected firsthand as real rendered assets and natural human prose.
+2. Share a brief plain-language summary of what you verified on disk and call `complete_closeout_verification(approved=..., summary=..., ...)` in this same turn: pass `approved=True` with `inspected_primary_paths` when the deliverable genuinely fulfills the user's request, or pass `approved=False` with concrete `followup_directions` naming the exact missing deliverable or gap so the team finishes the job cleanly in this session.

@@ -19,7 +19,7 @@ import secrets
 import shutil
 import threading
 from collections import OrderedDict, defaultdict
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -57,7 +57,9 @@ __all__ = [
     "lookup_cached_member",
     "merge_codex_rollout_files",
     "mirror_transcript_file",
+    "next_seat_member_name",
     "normalize_harness_usage_map",
+    "parse_member_seat_and_generation",
     "parse_usage_map",
     "read_checkpoint_retired_records",
     "sort_usage_map",
@@ -68,7 +70,7 @@ __all__ = [
 ]
 
 MEMBER_ENTRY_RE = re.compile(r"^member-([0-9a-f]+)-([0-9a-f]+)(?:\.(.+))?$")
-AGENT_NUMBER_SUFFIX_RE = re.compile(r"-(\d+)$")
+AGENT_NUMBER_SUFFIX_RE = re.compile(r"-(\d+)(?:-(\d+))?$")
 COMPACTION_PEAK_FLOOR_TOKENS = 60_000
 COMPACTION_DROP_RATIO = 0.65
 MIRROR_PREFIX_CHECK_BYTES = 4096
@@ -909,6 +911,39 @@ def decode_member_entry(filename: str) -> tuple[str, str, str | None] | None:
     except ValueError:
         return None
     return (workgroup, agent, match[3])
+
+
+def parse_member_seat_and_generation(agent_name: str) -> tuple[str, int, int]:
+    """Parse `agent_name` into `(role_prefix, seat_number, generation)` (`explorer-9-2` -> `('explorer', 9, 2)`)."""
+    cleaned = agent_name.strip()
+    parts = cleaned.split("-")
+    if len(parts) >= 3 and parts[-2].isdecimal() and parts[-1].isdecimal():
+        prefix = "-".join(parts[:-2])
+        if prefix:
+            return (prefix, int(parts[-2]), int(parts[-1]))
+    if len(parts) >= 2 and parts[-1].isdecimal():
+        prefix = "-".join(parts[:-1])
+        if prefix:
+            return (prefix, int(parts[-1]), 1)
+    return (cleaned, 0, 1)
+
+
+def next_seat_member_name(
+    prior_name: str,
+    occupied_names: Collection[str] = (),
+) -> str:
+    """Allocate the next generation name inheriting `prior_name`'s seat (`explorer-9` -> `explorer-9-2`)."""
+    prefix, seat, gen = parse_member_seat_and_generation(prior_name)
+    occupied = set(occupied_names)
+    occupied.add(prior_name.strip())
+    next_gen = max(2, gen + 1)
+    if seat > 0:
+        while (candidate := f"{prefix}-{seat}-{next_gen}") in occupied:
+            next_gen += 1
+        return candidate
+    while (candidate := f"{prefix}-{next_gen}") in occupied:
+        next_gen += 1
+    return candidate
 
 
 def infer_role_name(agent_name: str, role_lookup: Mapping[str, str]) -> str:

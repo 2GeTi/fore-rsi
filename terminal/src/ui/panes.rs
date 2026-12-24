@@ -1647,7 +1647,18 @@ fn apply_ansi_sgr(mut style: Style, params: &str) -> Style {
             2 => style = style.add_modifier(Modifier::DIM),
             3 => style = style.add_modifier(Modifier::ITALIC),
             4 => style = style.add_modifier(Modifier::UNDERLINED),
+            5 => style = style.add_modifier(Modifier::SLOW_BLINK),
+            6 => style = style.add_modifier(Modifier::RAPID_BLINK),
+            7 => style = style.add_modifier(Modifier::REVERSED),
+            8 => style = style.add_modifier(Modifier::HIDDEN),
+            9 => style = style.add_modifier(Modifier::CROSSED_OUT),
             22 => style = style.remove_modifier(Modifier::BOLD | Modifier::DIM),
+            23 => style = style.remove_modifier(Modifier::ITALIC),
+            24 => style = style.remove_modifier(Modifier::UNDERLINED),
+            25 => style = style.remove_modifier(Modifier::SLOW_BLINK | Modifier::RAPID_BLINK),
+            27 => style = style.remove_modifier(Modifier::REVERSED),
+            28 => style = style.remove_modifier(Modifier::HIDDEN),
+            29 => style = style.remove_modifier(Modifier::CROSSED_OUT),
             30 => style.fg = Some(Color::Black),
             31 => style.fg = Some(Color::Red),
             32 => style.fg = Some(Color::Green),
@@ -1669,6 +1680,27 @@ fn apply_ansi_sgr(mut style: Style, params: &str) -> Style {
                 idx += 4;
             }
             39 => style.fg = Some(Color::Reset),
+            40 => style.bg = Some(Color::Black),
+            41 => style.bg = Some(Color::Red),
+            42 => style.bg = Some(Color::Green),
+            43 => style.bg = Some(Color::Yellow),
+            44 => style.bg = Some(Color::Blue),
+            45 => style.bg = Some(Color::Magenta),
+            46 => style.bg = Some(Color::Cyan),
+            47 => style.bg = Some(Color::Gray),
+            48 if idx + 2 < codes.len() && codes[idx + 1] == 5 => {
+                style.bg = Some(Color::Indexed(codes[idx + 2] as u8));
+                idx += 2;
+            }
+            48 if idx + 4 < codes.len() && codes[idx + 1] == 2 => {
+                style.bg = Some(Color::Rgb(
+                    codes[idx + 2] as u8,
+                    codes[idx + 3] as u8,
+                    codes[idx + 4] as u8,
+                ));
+                idx += 4;
+            }
+            49 => style.bg = Some(Color::Reset),
             90 => style.fg = Some(Color::DarkGray),
             91 => style.fg = Some(Color::LightRed),
             92 => style.fg = Some(Color::LightGreen),
@@ -1677,6 +1709,14 @@ fn apply_ansi_sgr(mut style: Style, params: &str) -> Style {
             95 => style.fg = Some(Color::LightMagenta),
             96 => style.fg = Some(Color::LightCyan),
             97 => style.fg = Some(Color::White),
+            100 => style.bg = Some(Color::DarkGray),
+            101 => style.bg = Some(Color::LightRed),
+            102 => style.bg = Some(Color::LightGreen),
+            103 => style.bg = Some(Color::LightYellow),
+            104 => style.bg = Some(Color::LightBlue),
+            105 => style.bg = Some(Color::LightMagenta),
+            106 => style.bg = Some(Color::LightCyan),
+            107 => style.bg = Some(Color::White),
             _ => {}
         }
         idx += 1;

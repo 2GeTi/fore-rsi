@@ -33,10 +33,12 @@ from forersi.workflow_runtimes.exploration_pool import (
     ExplorationItem,
     ExplorationPool,
     compute_settled_since_primary_advance,
+    format_synthesis_cadence_summary,
     is_zero_hardware_local_retirement,
     measure_self_retire_escalation,
 )
 from forersi.workflow_runtimes.knowledge_base import validate_knowledge_tree
+from forersi.workflow_runtimes.member_state_snapshot import sync_workflow_sidebar_panes
 from forersi.workflow_runtimes.session_monitor import (
     count_settled_candidates_behind_external_reference,
     read_active_explorer_slot_count,
@@ -57,7 +59,9 @@ from forersi.workflow_runtimes.turn1_briefing import (
     KickDirective,
     Turn1Briefing,
     VerifiedFact,
+    check_boundary_rotation_due,
     rebind_pending_turn1_briefing,
+    retire_agent_onto_successor_seat,
     write_pending_turn1_briefing,
 )
 from forersi.workflow_runtimes.turn_errors import (
@@ -118,6 +122,11 @@ class ExplorerPoolDriver:
         self.last_all_parked_restudy_pool_count: int = -1
         self.has_published_blocker: bool = False
         self._slot_tasks: dict[int, asyncio.Task[None]] = {}
+        self._slot_locks: dict[int, asyncio.Lock] = {}
+
+    def _slot_lock(self, slot_index: int) -> asyncio.Lock:
+        """Return the per-slot agent lifecycle lock so one waiting slot never blocks peer retirements."""
+        return self._slot_locks.setdefault(slot_index, asyncio.Lock())
 
     async def run_slot_loop(self, slot: ExplorerSlot, workspace_id: str) -> None:
         """Drive `slot` across `EXPLORER_STATE_GRAPH` with elastic zero-token sleep and clean kick resets.
@@ -174,6 +183,18 @@ class ExplorerPoolDriver:
                 )
             )
             if should_sleep:
+                if slot.agent is not None and self.workflow.agent_scheduler.is_agent_over_quota(
+                    slot.agent
+                ):
+                    async with self._slot_lock(slot.slot_index):
+                        await self._retire_slot_agent_if_over_quota(
+                            slot,
+                            record_draft=record_draft,
+                            spec_draft=spec_draft,
+                        )
+                self.workflow.publish_agent_states()
+                if slot.agent is None:
+                    await sync_workflow_sidebar_panes(self.workflow)
                 async with self.wake_condition:
                     await self.workflow.wait_for_first_signal(
                         self.wake_condition.wait(),
@@ -184,6 +205,19 @@ class ExplorerPoolDriver:
 
             if slot.state == ExplorerStep.AWAIT_EXPERIMENT:
                 assert slot.active_item_id is not None
+                if slot.agent is not None:
+                    slot.agent.step_next_state = None
+                elif not slot.saved_agent_name:
+                    with suppress(FileNotFoundError):
+                        bound_item = self.workflow.exploration_pool.get(slot.active_item_id)
+                        slot.saved_agent_name = (
+                            bound_item.explorer_name or f"explorer-{slot.slot_index + 1}"
+                        )
+                    if not slot.saved_agent_name:
+                        slot.saved_agent_name = f"explorer-{slot.slot_index + 1}"
+                self.workflow.publish_agent_states()
+                if slot.agent is None:
+                    await sync_workflow_sidebar_panes(self.workflow)
                 await self.workflow.experiments.wait_until_measured(slot.active_item_id)
                 if self.workflow.should_stop_execution():
                     return
@@ -233,7 +267,7 @@ class ExplorerPoolDriver:
                 slot.state = next_step
                 self.workflow.save_checkpoint()
                 if slot.agent is not None:
-                    await slot.agent.rotate_conversation_if_needed()
+                    await self._rotate_slot_agent_if_needed(slot, slot.agent)
                 continue
 
             agent = await self.ensure_slot_agent(slot, workspace_id)
@@ -248,9 +282,11 @@ class ExplorerPoolDriver:
                 spec_draft.unlink(missing_ok=True)
 
             if slot.state == ExplorerStep.BLIND_CHECK:
+                self.workflow.publish_agent_states()
                 await self.execute_blind_check_step(slot, agent)
                 self.workflow.save_checkpoint()
-                await agent.rotate_conversation_if_needed()
+                self.workflow.publish_agent_states()
+                await self._rotate_slot_agent_if_needed(slot, agent)
                 continue
 
             spec = EXPLORER_STATE_GRAPH.get(slot.state)
@@ -301,6 +337,8 @@ class ExplorerPoolDriver:
                 ):
                     self.primary_study_owner_slot = None
                     self.wake_all()
+                elif next_state in (ExplorerStep.AWAIT_EXPERIMENT, ExplorerStep.BLIND_CHECK):
+                    self.wake_all()
                 self.workflow.save_checkpoint()
                 if agent.post_submission_quota_error is not None:
                     post_quota_err = agent.post_submission_quota_error
@@ -314,7 +352,7 @@ class ExplorerPoolDriver:
                     )
                     continue
                 if next_state != ExplorerStep.BLIND_CHECK:
-                    await agent.rotate_conversation_if_needed()
+                    await self._rotate_slot_agent_if_needed(slot, agent)
 
             except AgentKickedTurnError as kick:
                 self.apply_in_flight_kick_reset(slot, kick)
@@ -390,6 +428,13 @@ class ExplorerPoolDriver:
             1 if (self.primary_study_owner_slot is not None and not foundation_study) else 0
         )
         in_flight_bound = sum(1 for s in self.slots if s.active_item_id is not None)
+        passive_waiting = sum(1 for s in self.slots if s.is_waiting_externally)
+        raw_base_quota = self.workflow.agent_scheduler.max_concurrent_role(ExplorerAgent)
+        base_quota = (
+            max_slots
+            if raw_base_quota == "unlimited"
+            else max(1, min(max_slots, int(raw_base_quota)))
+        )
         return compute_desired_active_explorers(
             authorized_max_slots=max_slots,
             foundation_ready=foundation_ready,
@@ -397,10 +442,11 @@ class ExplorerPoolDriver:
             suggested_orthogonal_tracks=self.workflow.checkpoint.suggested_orthogonal_tracks,
             requested_directions_count=len(self.workflow.checkpoint.requested_directions),
             total_experiment_units=len(self.workflow.experiments.resource_units),
-            queued_experiments_count=len(self.workflow.experiments.fifo_queue),
             in_flight_bound_slots=in_flight_bound,
             parallel_cold_start_baseline=parallel_cold_start,
             mid_run_study_slots=mid_run_study_slots,
+            base_role_quota=base_quota,
+            passive_waiting_slots=passive_waiting,
         )
 
     def live_focuses(self) -> tuple[str, ...]:
@@ -416,13 +462,21 @@ class ExplorerPoolDriver:
                 if slot.agent is not None
                 else (slot.saved_agent_name or f"explorer-{slot.slot_index + 1}")
             )
+            is_spawned = (
+                (
+                    slot.agent is not None
+                    and slot.agent.state not in (AgentState.RETIRED, AgentState.FAILED)
+                )
+                or bool(slot.saved_agent_name)
+                or (slot.active_item_id is not None)
+            )
             out.append(
                 ExplorerSlotCheckpoint(
                     explorer_name=name,
                     step_state=str(slot.state),
                     item_id=slot.active_item_id,
                     prose_fix_used=slot.prose_fix_used,
-                    dormant=(slot.agent is None or slot.agent.state != AgentState.RUNNING),
+                    dormant=not is_spawned,
                     latest_working_mode_reflection=slot.latest_working_mode_reflection,
                 )
             )
@@ -480,6 +534,8 @@ class ExplorerPoolDriver:
             "record_draft_path": record_draft,
             "spec_draft_path": spec_draft,
             "feedback": slot.feedback,
+            "member_specialty": agent.specialty,
+            "mounted_skills": agent.mounted_skills(),
             "comparison_catalog": self.workflow.comparison_catalog_summary(),
             "compaction_reanchor_due": compaction_reanchor_due,
             "replenish_full_principles": replenish_due,
@@ -554,6 +610,7 @@ class ExplorerPoolDriver:
                         pool_items_all,
                         viewer_slot_index=slot.slot_index,
                     ),
+                    "synthesis_cadence_summary": format_synthesis_cadence_summary(pool_items_all),
                     "suggested_direction": slot.suggested_direction,
                     "research_corpus_path": self.workflow.research_corpus_path,
                     "untested_corpus_leads": resolved_leads,
@@ -800,11 +857,9 @@ class ExplorerPoolDriver:
                 VerifiedFact(
                     source=str(intent_path.resolve()),
                     fact=(
-                        f"Authoritative single-owner operator charter & active steering updates "
-                        f"(`shared/operator_intent.md`, sha256=`{digest}`, {size_bytes:,} bytes). "
-                        f"Open and read `{intent_path.resolve()}` in full on Turn 1 before selecting "
-                        "or implementing a direction, and state the user's complete original "
-                        "requirements, underlying motivation, and unmet acceptance targets aloud."
+                        f"Task requirements & user notes (`shared/operator_intent.md`, "
+                        f"sha256=`{digest}`, {size_bytes:,} bytes). Read `{intent_path.resolve()}` "
+                        "in full on Turn 1 before selecting or implementing a direction."
                     ),
                 )
             )
@@ -895,7 +950,7 @@ class ExplorerPoolDriver:
                 "`target_profile.md`, and a `<5-15s` capability probe aligned with `#0`."
             ),
             applicable_principles=(
-                "Proactively inspect firsthand raw content beyond `git diff` (`git diff` only locates changed files; read complete post-edit target source modules plus upstream callers and downstream consumers end to end, complete rendered prompts/docs, and raw `artifacts/` step-by-step or sample-by-sample behavior distributions and raw execution logs rather than diff hunks, summaries, or counters), re-read primary principle and code/doc style files in full without waiting for external reminders, and explicitly state the governing principles aloud in your output and `working_mode_reflection`.",
+                "Inspect firsthand raw content beyond `git diff` (`git diff` only locates changed files; read complete post-edit target source modules plus upstream callers and downstream consumers end to end, complete rendered prompts/docs, and raw `artifacts/` step-by-step or sample-by-sample behavior distributions and raw execution logs rather than diff hunks, summaries, or counters), and re-read relevant principle and code/doc style files in full.",
                 "Stand on the strongest permissible external floor (`cache/repos/`, solvers, or reference assets) by reading full core modules to reproduce, warm-start, or absorb at parity before layering original mechanisms; on open problems with no external floor, redesign the dominant bottleneck rather than micro-tuning weak baselines.",
                 "Separate wiring smoke checks from `<5-15s` bottleneck capability probes that test real headroom and intermediate physical observables on representative hard sub-problems; retire low-headroom or disproved premises immediately via `has_experiment=false, disproof_summary=...`.",
                 "Train and optimize thoroughly along the convergence trajectory to the expected target level (stopping early only when the asymptote plateaus far below target), open raw `artifacts/` directly after every run to dissect behavior distributions and loss breakdowns, and keep single-owner deep modules free of shallow single-caller micro-helpers, wrapper glue, or newly added unit tests.",
@@ -983,10 +1038,15 @@ class ExplorerPoolDriver:
                     self.baseline_claim_owner_slot = idx
                 else:
                     step = ExplorerStep.SELECT_DIRECTION
+            restored_saved_name = (
+                None
+                if (saved.dormant and item_id is None)
+                else (saved.explorer_name or f"explorer-{idx + 1}")
+            )
             self.slots.append(
                 ExplorerSlot(
                     slot_index=idx,
-                    saved_agent_name=saved.explorer_name,
+                    saved_agent_name=restored_saved_name,
                     state=step,
                     study_mode=restored_study_mode,  # type: ignore[arg-type]
                     active_item_id=item_id,
@@ -1016,10 +1076,16 @@ class ExplorerPoolDriver:
                 if free_slot is not None:
                     free_slot.active_item_id = eid
                     free_slot.state = step
+                    if not free_slot.saved_agent_name:
+                        free_slot.saved_agent_name = (
+                            item.explorer_name or f"explorer-{free_slot.slot_index + 1}"
+                        )
                 else:
+                    next_idx = len(self.slots)
                     self.slots.append(
                         ExplorerSlot(
-                            slot_index=len(self.slots),
+                            slot_index=next_idx,
+                            saved_agent_name=(item.explorer_name or f"explorer-{next_idx + 1}"),
                             state=step,
                             active_item_id=eid,
                         )
@@ -1151,7 +1217,7 @@ class ExplorerPoolDriver:
                     "`restudy_impasse`; inspect `shared/decision_ledger.md`, "
                     "`shared/experiment_runbook.md`, and recent raw `artifacts/` to verify "
                     "whether evaluation budgets, hardware concurrency, baseline floor, or "
-                    "charter constraints are blocking further progress."
+                    "task constraints are blocking further progress."
                 ),
             )
         return ExplorerStep.SELECT_DIRECTION
@@ -1525,6 +1591,72 @@ class ExplorerPoolDriver:
         slot.state = next_step
         self.wake_all()
 
+    async def fast_promote_unmodified_baseline(
+        self,
+        slot: ExplorerSlot,
+        item: ExplorationItem,
+        *,
+        analysis_summary: str,
+        reusable_contributions: Sequence[str] | None = None,
+    ) -> ExplorerStep:
+        """Promote an unmodified `#0` baseline measured by `Experimenter` directly to `mature`."""
+        prior_status = item.status
+        mature_updates: dict[str, Any] = {
+            "status": "mature",
+            "adopted_conditions": [],
+            "analysis_summary": analysis_summary,
+            "checker_name": None,
+            "checker_model": None,
+        }
+        if reusable_contributions is not None:
+            mature_updates["reusable_contributions"] = list(reusable_contributions)
+        self.workflow.exploration_pool.update(BASELINE_ID, mature_updates)
+        append_decision_ledger_entry(
+            self.workflow.session_directory,
+            candidate_id=BASELINE_ID,
+            title=item.name,
+            outcome="mature",
+            rationale=(
+                f"Unmodified baseline `#0` measured with valid metrics by "
+                f"`{item.experimenter_name}` and fast-promoted directly without independent "
+                f"Checker blind review: {analysis_summary}"
+            ),
+        )
+        self.workflow.checkpoint.baseline_settled = True
+        self.workflow.refresh_baseline_profile_calibration()
+        promoted_item = self.workflow.exploration_pool.get(BASELINE_ID)
+        await self.workflow.promotion_hooks.schedule_or_await(
+            promoted_item,
+            prior_status=prior_status,
+            wait=False,
+        )
+        if self.workflow.is_resident_coordinator_enabled():
+            self.workflow.emit_coordinator_event(
+                kind="checkpoint_review",
+                source="baseline-fast-track",
+                candidate_id=BASELINE_ID,
+                coalesce_key="stage_checkpoint",
+                summary=f"Baseline `#0` (`{item.name}`) settled as `mature`: {analysis_summary}",
+            )
+        slot.active_item_id = None
+        slot.pending_conclusion = None
+        slot.prose_fix_used = False
+        slot.feedback = None
+        needs_fallback_calibration = (
+            not self.workflow.checkpoint.target_profile_baseline_calibrated
+            and self.primary_study_owner_slot in (None, slot.slot_index)
+        )
+        next_step = (
+            ExplorerStep.STUDY_PRIMARY
+            if needs_fallback_calibration
+            else ExplorerStep.SELECT_DIRECTION
+        )
+        if next_step == ExplorerStep.STUDY_PRIMARY:
+            slot.study_mode = "calibrate_baseline"
+            self.primary_study_owner_slot = slot.slot_index
+        self.wake_all()
+        return next_step
+
     async def settle_retired_candidate(
         self,
         slot: ExplorerSlot,
@@ -1823,39 +1955,176 @@ class ExplorerPoolDriver:
             slot.live_focus = None
             slot.feedback = None
 
+    async def _retire_slot_agent_if_over_quota(
+        self,
+        slot: ExplorerSlot,
+        *,
+        record_draft: Path | None = None,
+        spec_draft: Path | None = None,
+    ) -> bool:
+        """Retire idle over-quota `slot.agent` under `self._slot_lock(slot.slot_index)`, preserving Turn-1 state."""
+        agent = slot.agent
+        if agent is None or agent.state in (AgentState.RETIRED, AgentState.FAILED):
+            return False
+        if (
+            agent.foreground_turn_lock.locked()
+            or agent.agent_runtime.turn_active
+            or not self.workflow.agent_scheduler.is_agent_over_quota(agent)
+        ):
+            return False
+        prior_full_name = agent.get_full_name()
+        draft_dir = self.workflow.workflow_runtime_directory / "drafts" / f"slot-{slot.slot_index}"
+        rec_path = record_draft or (draft_dir / "record_draft.md")
+        spc_path = spec_draft or (draft_dir / "spec_draft.md")
+        failover_briefing: Turn1Briefing | None = None
+        if slot.active_item_id is not None:
+            slot.preserve_existing_drafts_once = True
+            failover_briefing = await asyncio.to_thread(
+                self.build_quota_failover_briefing,
+                slot,
+                prior_member=prior_full_name,
+                reason="Live backend/model allocation switch",
+                record_draft=rec_path,
+                spec_draft=spc_path,
+            )
+        if not await agent.retire_if_over_quota():
+            return False
+        if failover_briefing is not None:
+            write_pending_turn1_briefing(
+                self.workflow.workflow_runtime_directory,
+                prior_full_name,
+                kind="boundary",
+                reason=f"Live backend/model switch from {prior_full_name}",
+                role=agent.role_name,
+                slot_reserved=True,
+                briefing=failover_briefing,
+            )
+            slot.pending_failover_briefing_member = prior_full_name
+        slot.agent = None
+        slot.saved_agent_name = agent.workgroup.allocate_successor_member_name(agent.agent_name)
+        self.workflow.save_checkpoint()
+        return True
+
+    async def _rotate_slot_agent_if_needed(
+        self,
+        slot: ExplorerSlot,
+        agent: ExplorerAgent,
+    ) -> bool:
+        """Retire a watermark-degraded `ExplorerAgent` into `RETIRED` and advance `slot` onto `explorer-N-2`."""
+        reason = check_boundary_rotation_due(agent)
+        if reason is None:
+            return False
+        async with self._slot_lock(slot.slot_index):
+            if slot.agent is not agent or agent.state in (AgentState.RETIRED, AgentState.FAILED):
+                return False
+            if slot.active_item_id is not None:
+                slot.preserve_existing_drafts_once = True
+            successor_name = await retire_agent_onto_successor_seat(agent, reason=reason)
+            slot.agent = None
+            slot.saved_agent_name = successor_name
+            slot.pending_failover_briefing_member = None
+            self.workflow.save_checkpoint()
+            self.workflow.publish_agent_states()
+            return True
+
     async def ensure_slot_agent(
         self,
         slot: ExplorerSlot,
         workspace_id: str,
+        *,
+        park_idle: bool = False,
     ) -> ExplorerAgent:
-        """Ensure one live quota-eligible `ExplorerAgent` bound to `slot`."""
-        group = self.workflow.workgroups.ensure(EXPLORERS_WORKGROUP_NAME)
-        await group.reactivate_members(self.workflow)
-        if slot.agent is not None and slot.agent.state not in (
-            AgentState.RETIRED,
-            AgentState.FAILED,
-        ):
-            return slot.agent
-        created = await self.workflow.agent_scheduler.create_agent(
-            agent_class=ExplorerAgent,
-            workgroup=group,
-            workflow=self.workflow,
-            workspace_id=workspace_id,
-            is_entry_agent=False,
-            saved_agent_name=slot.saved_agent_name,
-        )
-        if slot.pending_failover_briefing_member:
-            rebind_pending_turn1_briefing(
-                self.workflow.workflow_runtime_directory,
-                slot.pending_failover_briefing_member,
-                created.get_full_name(),
+        """Ensure one live quota-eligible `ExplorerAgent` bound to `slot`.
+
+        Serialized per-slot via `self._slot_lock(slot.slot_index)` rather than a pool-wide lock so
+        a slot awaiting `agent_scheduler.create_agent()` after a downward quota revision never
+        blocks peer slots from retiring over-quota agents and releasing scheduler capacity.
+        """
+        async with self._slot_lock(slot.slot_index):
+            group = self.workflow.workgroups.ensure(EXPLORERS_WORKGROUP_NAME)
+            await group.reactivate_members(self.workflow)
+            existing = slot.agent
+            if (
+                existing is not None
+                and existing.state not in (AgentState.RETIRED, AgentState.FAILED)
+                and not await self._retire_slot_agent_if_over_quota(slot)
+            ):
+                return existing
+            initial_state = (
+                AgentState.WAITING
+                if slot.is_waiting_externally
+                else (AgentState.SLEEPING if park_idle else None)
             )
-            slot.pending_failover_briefing_member = None
-        slot.agent = created
-        slot.saved_agent_name = created.agent_name
-        created.bound_slot = slot
-        self.workflow.save_checkpoint()
-        return created
+            created = await self.workflow.agent_scheduler.create_agent(
+                agent_class=ExplorerAgent,
+                workgroup=group,
+                workflow=self.workflow,
+                workspace_id=workspace_id,
+                is_entry_agent=False,
+                initial_state=initial_state,
+                saved_agent_name=slot.saved_agent_name,
+            )
+            if slot.pending_failover_briefing_member:
+                rebind_pending_turn1_briefing(
+                    self.workflow.workflow_runtime_directory,
+                    slot.pending_failover_briefing_member,
+                    created.get_full_name(),
+                )
+                slot.pending_failover_briefing_member = None
+            slot.agent = created
+            slot.saved_agent_name = created.agent_name
+            created.bound_slot = slot
+            self.workflow.save_checkpoint()
+            self.workflow.publish_agent_states()
+            return created
+
+    async def rotate_over_quota_idle_agents(self) -> None:
+        """Retire all idle over-quota `Explorer` agents first, then spawn eligible replacements.
+
+        Two-pass ordering retires non-eligible excess slots before eligible slots (highest index
+        first) so downward quota cuts drop occupancy without needlessly cycling kept low-index
+        slots or blocking behind `create_agent()` before peer excess slots release capacity.
+        """
+        desired = self.desired_active_slots()
+        workspace_id = self.workflow.active_pool_workspace_id
+        slots_to_replace: list[ExplorerSlot] = []
+        retired_any = False
+
+        def is_eligible(slot: ExplorerSlot) -> bool:
+            return (
+                slot.active_item_id is not None
+                or slot.slot_index < desired
+                or self.primary_study_owner_slot == slot.slot_index
+                or self.baseline_claim_owner_slot == slot.slot_index
+            )
+
+        # Pass 1: retire excess slots first, then highest-index eligible over-quota slots.
+        ordered_slots = sorted(
+            self.slots,
+            key=lambda s: (is_eligible(s), -s.slot_index),
+        )
+        for slot in ordered_slots:
+            agent = slot.agent
+            if agent is None or agent.state in (AgentState.RETIRED, AgentState.FAILED):
+                continue
+            if not self.workflow.agent_scheduler.is_agent_over_quota(agent):
+                continue
+            if agent.foreground_turn_lock.locked() or agent.agent_runtime.turn_active:
+                continue
+            async with self._slot_lock(slot.slot_index):
+                if await self._retire_slot_agent_if_over_quota(slot):
+                    retired_any = True
+                    if workspace_id is not None and is_eligible(slot):
+                        slots_to_replace.append(slot)
+        if retired_any:
+            self.workflow.publish_agent_states()
+
+        # Pass 2: spawn replacements only for eligible slots once all over-quota agents are freed.
+        if workspace_id is not None:
+            for slot in sorted(slots_to_replace, key=lambda s: s.slot_index):
+                if not self.workflow.agent_scheduler.has_healthy_quota((ExplorerAgent,)):
+                    break
+                await self.ensure_slot_agent(slot, workspace_id, park_idle=True)
 
     async def handle_explorer_quota_failover(
         self,
@@ -1866,38 +2135,48 @@ class ExplorerPoolDriver:
         record_draft: Path | None = None,
         spec_draft: Path | None = None,
     ) -> None:
-        """Report quota depletion on `agent`, preserve drafts/briefing, and fail over onto backup quota."""
+        """Report quota depletion on `agent`; fail over onto backup quota or pause `agent` in place."""
         prior_full_name = agent.get_full_name()
-        await self.workflow.agent_scheduler.report_quota_exhausted(agent, reason=str(error))
-        if slot.active_item_id is not None:
-            slot.preserve_existing_drafts_once = True
-            failover_briefing = await asyncio.to_thread(
-                self.build_quota_failover_briefing,
-                slot,
-                prior_member=prior_full_name,
-                reason=str(error),
-                record_draft=record_draft,
-                spec_draft=spec_draft,
-            )
-            write_pending_turn1_briefing(
-                self.workflow.workflow_runtime_directory,
-                prior_full_name,
-                kind="boundary",
-                reason=f"Quota failover from {prior_full_name}: {error}",
-                role=agent.role_name,
-                slot_reserved=True,
-                briefing=failover_briefing,
-            )
-            slot.pending_failover_briefing_member = prior_full_name
-        await agent.workgroup.discard_member(agent)
-        slot.agent = None
-        slot.saved_agent_name = None
-        self.workflow.save_checkpoint()
-        if not self.workflow.agent_scheduler.has_healthy_quota((ExplorerAgent,)):
+
+        def preserve_slot_on_pause() -> None:
+            if slot.active_item_id is not None:
+                slot.preserve_existing_drafts_once = True
             if self.primary_study_owner_slot == slot.slot_index:
                 self.primary_study_owner_slot = None
             if self.baseline_claim_owner_slot == slot.slot_index:
                 self.baseline_claim_owner_slot = None
+
+        async def handoff_slot_before_replace() -> None:
+            if slot.active_item_id is not None:
+                slot.preserve_existing_drafts_once = True
+                failover_briefing = await asyncio.to_thread(
+                    self.build_quota_failover_briefing,
+                    slot,
+                    prior_member=prior_full_name,
+                    reason=str(error),
+                    record_draft=record_draft,
+                    spec_draft=spec_draft,
+                )
+                write_pending_turn1_briefing(
+                    self.workflow.workflow_runtime_directory,
+                    prior_full_name,
+                    kind="boundary",
+                    reason=f"Quota failover from {prior_full_name}: {error}",
+                    role=agent.role_name,
+                    slot_reserved=True,
+                    briefing=failover_briefing,
+                )
+                slot.pending_failover_briefing_member = prior_full_name
+            slot.agent = None
+            slot.saved_agent_name = agent.workgroup.allocate_successor_member_name(agent.agent_name)
+
+        if not await self.workflow.resolve_quota_exhaustion(
+            agent,
+            error,
+            required_roles=(ExplorerAgent,),
+            on_pause=preserve_slot_on_pause,
+            before_replace=handoff_slot_before_replace,
+        ):
             raise error
 
 
@@ -2026,7 +2305,7 @@ def _collect_peer_slot_activities(
     *,
     viewer_slot_index: int,
 ) -> list[str]:
-    """Summarize active peer Explorer slots' in-flight nodes, mechanism families, or live focuses."""
+    """Summarize active peer Explorer slots' in-flight nodes, parent sets, skills, or live focuses."""
     items_by_id = {it.exploration_id: it for it in pool_items if it.exploration_id is not None}
     activities: list[str] = []
     for peer in slots:
@@ -2037,18 +2316,25 @@ def _collect_peer_slot_activities(
             if peer.agent is not None
             else (peer.saved_agent_name or f"explorer-{peer.slot_index + 1}")
         )
+        skills_tag = ""
+        if peer.agent is not None and peer.agent.agent_runtime.agent_config.skills:
+            mounted = [s.slug for s in peer.agent.mounted_skills()]
+            if mounted:
+                skills_tag = f", skills: {', '.join(mounted)}"
         if peer.active_item_id and peer.active_item_id in items_by_id:
             active_it = items_by_id[peer.active_item_id]
             fam_txt = (
                 f", family `{active_it.mechanism_family}`" if active_it.mechanism_family else ""
             )
-            parents_txt = ", ".join(f"#{pid}" for pid in active_it.parent_exploration_ids) or "root"
+            unique_parents = list(dict.fromkeys(active_it.parent_exploration_ids))
+            parents_txt = ", ".join(f"#{pid}" for pid in unique_parents) or "root"
+            merge_tag = " [multi-parent merge]" if len(unique_parents) > 1 else ""
             activities.append(
                 f"`{label}` on `#{peer.active_item_id}` ({active_it.name}{fam_txt}, "
-                f"parents: {parents_txt}, step `{peer.state}`)"
+                f"parents: {parents_txt}{merge_tag}, step `{peer.state}`{skills_tag})"
             )
         elif peer.live_focus:
-            activities.append(f"`{label}` selecting direction: {peer.live_focus}")
+            activities.append(f"`{label}` selecting direction{skills_tag}: {peer.live_focus}")
     return activities
 
 

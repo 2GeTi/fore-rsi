@@ -23,6 +23,7 @@ from forersi.reporting import (
     format_improvement_percent,
     improvement_percent,
 )
+from forersi.workflow_runtimes.experiment_report import ExperimentMetricResult
 from forersi.workflow_runtimes.exploration_pool import (
     ExplorationItem,
     format_compact_duration,
@@ -47,6 +48,7 @@ from .dag_layout import (
     CANVAS_PAD_Y,
     CARD_HEIGHT,
     GUTTER_WIDTH,
+    MAX_BASELINE_CARD_METRIC_ROWS,
     MAX_ELASTIC_BOX_WIDTH,
     ROW_GAP,
     STATUS_GLYPHS,
@@ -200,19 +202,29 @@ class ExplorationGraph(VirtualizedCardCanvas[RenderedCard]):
 
         # Single-pass per-node header metadata `(status, color, glyph, raw_label, status_label)`.
         node_headers: dict[str, tuple[DisplayStatus | None, str, str, str, str]] = {}
+        node_subphases: dict[str, str | None] = {}
         for key in base_positions:
             if not isinstance(key, str):
                 continue
             item = by_id.get(key)
             status = statuses.get(key)
+            subphase = self.app.live_exploring_subphase(item) if status == "exploring" else None
+            node_subphases[key] = subphase
             if status is not None:
-                color = resolve_node_display_color(
-                    item,
-                    status,
-                    baselines=self.app.baselines,
-                    items_by_id=by_id,
-                )
-                glyph = STATUS_GLYPHS.get(status, "◦")
+                if subphase == "blind_check":
+                    color = COLOR_SKY
+                    glyph = STATUS_GLYPHS.get("experimenting", "●")
+                elif subphase == "waiting":
+                    color = COLOR_AMBER
+                    glyph = STATUS_GLYPHS.get("queued_for_experiment", "◦")
+                else:
+                    color = resolve_node_display_color(
+                        item,
+                        status,
+                        baselines=self.app.baselines,
+                        items_by_id=by_id,
+                    )
+                    glyph = STATUS_GLYPHS.get(status, "◦")
                 raw_label = self.app.exploration_status_label(status, item)
             else:
                 color = "default"
@@ -418,6 +430,7 @@ class ExplorationGraph(VirtualizedCardCanvas[RenderedCard]):
                 and item is not None
                 and not item.branch_stop_reason
                 and status in ACTIVE_STATUSES
+                and node_subphases.get(key) != "waiting"
             )
             muted = status == "retired"
             lineage_tag, lineage_style = self.lineage_badge(
@@ -868,6 +881,9 @@ class ExplorationGraph(VirtualizedCardCanvas[RenderedCard]):
         valid_measured = [
             m for m in item.measurements if m.status == "valid" and m.value is not None
         ]
+        reference_measured = [
+            m for m in item.measurements if m.status == "reference" and m.value is not None
+        ]
         if valid_measured:
             chosen = select_card_measurements(
                 valid_measured, self.app.baselines, is_baseline=False, max_rows=1
@@ -875,7 +891,7 @@ class ExplorationGraph(VirtualizedCardCanvas[RenderedCard]):
             if chosen:
                 lead = chosen[0]
                 gain = improvement_percent(lead, self.app.baselines.get(comparison_key(lead)))
-                if gain is not None:
+                if gain is not None and abs(gain) > 0.05:
                     if gain > 0.05:
                         delta = (
                             f"↓{format_improvement_percent(abs(gain)).lstrip('+')}"
@@ -883,18 +899,49 @@ class ExplorationGraph(VirtualizedCardCanvas[RenderedCard]):
                             else format_improvement_percent(gain)
                         )
                         return (left, delta, f"bold {COLOR_GREEN}")
-                    if gain < -0.05:
-                        delta = (
-                            f"↑{format_improvement_percent(abs(gain)).lstrip('+')}"
-                            if lead.direction == "lower"
-                            else format_improvement_percent(gain)
-                        )
-                        return (left, delta, COLOR_ROSE)
-                    return (left, "0%", "dim")
-                return (left, format_card_metric(lead.value, lead.unit, sig_figs=3), COLOR_SKY)
+                    delta = (
+                        f"↑{format_improvement_percent(abs(gain)).lstrip('+')}"
+                        if lead.direction == "lower"
+                        else format_improvement_percent(gain)
+                    )
+                    return (left, delta, COLOR_ROSE)
+                if not reference_measured:
+                    if gain is not None:
+                        return (left, "0%", "dim")
+                    return (left, format_card_metric(lead.value, lead.unit, sig_figs=3), COLOR_SKY)
 
-        if any(m.status == "reference" and m.value is not None for m in item.measurements):
-            return (left, self.app.tr("Screen"), COLOR_SKY)
+        if reference_measured:
+            chosen_ref = select_card_measurements(
+                reference_measured,
+                self.app.baselines,
+                is_baseline=False,
+                max_rows=1,
+                allow_reference=True,
+            )
+            if chosen_ref:
+                ref_lead = chosen_ref[0]
+                ref_gain = improvement_percent(
+                    ref_lead,
+                    self.app.baselines.get(comparison_key(ref_lead)),
+                    allow_reference=True,
+                )
+                if ref_gain is not None and abs(ref_gain) > 0.05:
+                    delta = (
+                        f"↓{format_improvement_percent(abs(ref_gain)).lstrip('+')}"
+                        if ref_lead.direction == "lower"
+                        else format_improvement_percent(ref_gain)
+                    )
+                    return (
+                        left,
+                        delta,
+                        f"bold {COLOR_AMBER}" if ref_gain > 0.05 else COLOR_AMBER,
+                    )
+                return (
+                    left,
+                    format_card_metric(ref_lead.value, ref_lead.unit, sig_figs=3),
+                    COLOR_AMBER,
+                )
+            return (left, self.app.tr("Screen"), COLOR_AMBER)
         if any(m.status == "failed" for m in item.measurements):
             return (left, self.app.tr("Failed"), COLOR_ROSE)
         if len(item.parent_exploration_ids) >= 2:
@@ -979,88 +1026,241 @@ class ExplorationGraph(VirtualizedCardCanvas[RenderedCard]):
         multi_condition = self.has_multiple_conditions(item)
         is_baseline = item.exploration_id == BASELINE_ID
 
-        if valid_measured:
+        if valid_measured or reference_measured:
             items_by_id = {
                 it.exploration_id: it for it in self.app.items if it.exploration_id is not None
             }
-            chosen = select_card_measurements(
-                valid_measured,
-                self.app.baselines,
-                is_baseline=is_baseline,
-            )
-            rows: list[tuple[str, str]] = []
-            for measurement in chosen:
-                gain = (
-                    None
-                    if is_baseline
-                    else improvement_percent(
-                        measurement, self.app.baselines.get(comparison_key(measurement))
+            condition_rank: dict[str, int] = {}
+            for idx, key in enumerate(self.app.baselines):
+                cond_key = compact_condition_label(key[0]) or key[0]
+                condition_rank.setdefault(cond_key, idx)
+
+            def measurement_order_key(
+                measurement: ExperimentMetricResult, seq: int
+            ) -> tuple[int, int]:
+                cond_key = compact_condition_label(measurement.condition) or measurement.condition
+                return (condition_rank.get(cond_key, len(condition_rank)), seq)
+
+            condition_priority: dict[str, tuple[int, int]] = {}
+            if is_baseline and len(condition_rank) > 3:
+                pos_nodes: dict[str, set[str]] = defaultdict(set)
+                moved_nodes: dict[str, set[str]] = defaultdict(set)
+                for other in self.app.items:
+                    oid = other.exploration_id
+                    if not oid or oid == BASELINE_ID:
+                        continue
+                    for om in other.measurements:
+                        ck = compact_condition_label(om.condition) or om.condition
+                        if om.status == "reference" and om.value is not None:
+                            moved_nodes[ck].add(oid)
+                        elif om.status == "valid" and om.value is not None:
+                            og = improvement_percent(om, self.app.baselines.get(comparison_key(om)))
+                            if og is not None and abs(og) > 0.05:
+                                moved_nodes[ck].add(oid)
+                                if og > 0.05:
+                                    pos_nodes[ck].add(oid)
+                condition_priority = {
+                    ck: (len(pos_nodes[ck]), len(moved_nodes[ck])) for ck in condition_rank
+                }
+
+            if is_baseline:
+                official_tag = "(正式)" if language == "zh" else "(official)"
+                ref_tag = "(参考)" if language == "zh" else "(ref)"
+                baseline_rows: list[tuple[str, str]] = []
+                if valid_measured:
+                    chosen_base_valid = select_card_measurements(
+                        valid_measured,
+                        self.app.baselines,
+                        is_baseline=True,
+                        max_rows=5,
+                        condition_priority=condition_priority or None,
                     )
+                    for measurement in chosen_base_valid:
+                        baseline_rows.append(
+                            (
+                                format_unscored_card_footer(
+                                    measurement,
+                                    total_count=1,
+                                    multi_condition=multi_condition,
+                                    language=language,
+                                    inner_width=inner_width,
+                                    parenthesized_tag=official_tag,
+                                ),
+                                COLOR_GREEN,
+                            )
+                        )
+                if reference_measured and len(baseline_rows) < MAX_BASELINE_CARD_METRIC_ROWS:
+                    valid_headline_metrics = {m.metric for m in valid_measured}
+                    primary_base_refs = [
+                        m for m in reference_measured if m.metric in valid_headline_metrics
+                    ]
+                    chosen_base_ref = select_card_measurements(
+                        primary_base_refs or reference_measured,
+                        self.app.baselines,
+                        is_baseline=True,
+                        max_rows=MAX_BASELINE_CARD_METRIC_ROWS - len(baseline_rows),
+                        allow_reference=True,
+                    )
+                    for measurement in chosen_base_ref:
+                        baseline_rows.append(
+                            (
+                                format_unscored_card_footer(
+                                    measurement,
+                                    total_count=1,
+                                    multi_condition=multi_condition,
+                                    language=language,
+                                    inner_width=inner_width,
+                                    parenthesized_tag=ref_tag,
+                                ),
+                                COLOR_AMBER,
+                            )
+                        )
+                if baseline_rows:
+                    return tuple(baseline_rows)
+
+            moving_valid_rows: list[tuple[tuple[int, int], tuple[str, str]]] = []
+            flat_valid_rows: list[tuple[tuple[int, int], tuple[str, str]]] = []
+            row_seq = 0
+            if valid_measured:
+                chosen = select_card_measurements(
+                    valid_measured,
+                    self.app.baselines,
+                    is_baseline=is_baseline,
+                    condition_priority=condition_priority or None,
                 )
-                tier: GainTier = (
-                    "neutral"
-                    if is_baseline
-                    else classify_measurement_gain(
-                        item,
-                        measurement,
-                        baselines=self.app.baselines,
-                        items_by_id=items_by_id,
-                    )
-                )
-                if gain is None and not is_baseline:
-                    p_gains = measurement_parent_gains(
-                        item,
-                        measurement,
-                        baselines=self.app.baselines,
-                        items_by_id=items_by_id,
-                    )
-                    if p_gains:
-                        gain = min(p_gains)
-                if gain is not None:
-                    text, style = format_scored_metric_row(
-                        measurement,
-                        gain,
-                        tier=tier,
-                        multi_condition=multi_condition,
-                        language=language,
-                        inner_width=inner_width,
-                    )
-                    rows.append((text, style))
-                else:
-                    rows.append(
-                        (
-                            format_unscored_card_footer(
-                                measurement,
-                                total_count=1,
-                                multi_condition=multi_condition,
-                                language=language,
-                                inner_width=inner_width,
-                            ),
-                            COLOR_SKY,
+                for measurement in chosen:
+                    order_k = measurement_order_key(measurement, row_seq)
+                    row_seq += 1
+                    gain = (
+                        None
+                        if is_baseline
+                        else improvement_percent(
+                            measurement, self.app.baselines.get(comparison_key(measurement))
                         )
                     )
-            return tuple(rows)
+                    tier: GainTier = (
+                        "neutral"
+                        if is_baseline
+                        else classify_measurement_gain(
+                            item,
+                            measurement,
+                            baselines=self.app.baselines,
+                            items_by_id=items_by_id,
+                        )
+                    )
+                    if gain is None and not is_baseline:
+                        p_gains = measurement_parent_gains(
+                            item,
+                            measurement,
+                            baselines=self.app.baselines,
+                            items_by_id=items_by_id,
+                        )
+                        if p_gains:
+                            gain = min(p_gains)
+                    if gain is not None:
+                        row_pair = format_scored_metric_row(
+                            measurement,
+                            gain,
+                            tier=tier,
+                            multi_condition=multi_condition,
+                            language=language,
+                            inner_width=inner_width,
+                        )
+                        if not is_baseline and abs(gain) <= 0.05:
+                            flat_valid_rows.append((order_k, row_pair))
+                        else:
+                            moving_valid_rows.append((order_k, row_pair))
+                    else:
+                        moving_valid_rows.append(
+                            (
+                                order_k,
+                                (
+                                    format_unscored_card_footer(
+                                        measurement,
+                                        total_count=1,
+                                        multi_condition=multi_condition,
+                                        language=language,
+                                        inner_width=inner_width,
+                                    ),
+                                    COLOR_SKY,
+                                ),
+                            )
+                        )
 
-        if reference_measured:
-            chosen_ref = select_card_measurements(
-                reference_measured,
-                {},
-                is_baseline=True,
-                max_rows=2,
-            )
-            return tuple(
-                (
-                    format_unscored_card_footer(
-                        measurement,
-                        total_count=1,
-                        multi_condition=multi_condition,
-                        language=language,
-                        inner_width=inner_width,
-                    ),
-                    COLOR_SKY,
-                )
-                for measurement in chosen_ref
-            )
+            ref_rows: list[tuple[tuple[int, int], tuple[str, str]]] = []
+            if reference_measured and not is_baseline and len(moving_valid_rows) < 3:
+                valid_conds = {
+                    compact_condition_label(m.condition) or m.condition for m in valid_measured
+                }
+                distinct_refs = [
+                    m
+                    for m in reference_measured
+                    if (compact_condition_label(m.condition) or m.condition) not in valid_conds
+                ]
+                candidate_refs = distinct_refs if valid_measured else reference_measured
+                ref_budget = 3 - len(moving_valid_rows) - (1 if flat_valid_rows else 0)
+                if ref_budget <= 0 and not moving_valid_rows:
+                    ref_budget = 2
+                if candidate_refs and ref_budget > 0:
+                    chosen_ref = select_card_measurements(
+                        candidate_refs,
+                        self.app.baselines,
+                        is_baseline=False,
+                        max_rows=ref_budget,
+                        allow_reference=True,
+                    )
+                    for measurement in chosen_ref:
+                        order_k = measurement_order_key(measurement, row_seq)
+                        row_seq += 1
+                        ref_gain = improvement_percent(
+                            measurement,
+                            self.app.baselines.get(comparison_key(measurement)),
+                            allow_reference=True,
+                        )
+                        if ref_gain is None:
+                            p_ref_gains = measurement_parent_gains(
+                                item,
+                                measurement,
+                                baselines=self.app.baselines,
+                                items_by_id=items_by_id,
+                                allow_reference=True,
+                            )
+                            if p_ref_gains:
+                                ref_gain = min(p_ref_gains)
+                        if ref_gain is not None:
+                            ref_rows.append(
+                                (
+                                    order_k,
+                                    format_scored_metric_row(
+                                        measurement,
+                                        ref_gain,
+                                        is_reference=True,
+                                        multi_condition=multi_condition,
+                                        language=language,
+                                        inner_width=inner_width,
+                                    ),
+                                )
+                            )
+                        else:
+                            ref_rows.append(
+                                (
+                                    order_k,
+                                    (
+                                        format_unscored_card_footer(
+                                            measurement,
+                                            total_count=1,
+                                            multi_condition=multi_condition,
+                                            language=language,
+                                            inner_width=inner_width,
+                                        ),
+                                        COLOR_AMBER,
+                                    ),
+                                )
+                            )
+            picked_rows = [*moving_valid_rows, *ref_rows, *flat_valid_rows][:3]
+            if picked_rows:
+                picked_rows.sort(key=lambda pair: pair[0])
+                return tuple(row for _, row in picked_rows)
 
         if failed_count:
             if status in ("pending_confirmation", "approved", "exploring"):

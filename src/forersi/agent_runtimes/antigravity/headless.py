@@ -26,6 +26,7 @@ from .auth_gate import (
     invalidate_agy_headless_auth,
     is_agy_session_auth_error,
 )
+from .customizations import resolve_agy_model_args, sanitize_composer_prompt
 from .ephemeral import format_agy_stream_user_input
 from .native_status import RUNNER_DIR_ENV
 
@@ -88,9 +89,10 @@ async def run_agy_headless_turn_loop(runtime: AntigravityAgentRuntime) -> None:
                 cancel_check=lambda: runtime.closed or runtime.completed_step_cancelled,
                 on_auth_state_change=lambda ok: runtime.notify_auth_required(not ok),
             )
+            runtime.active_process_started_wall = time.time()
             process, job = await spawn_headless_tree(
                 command,
-                cwd=runtime.agent_working_directory,
+                cwd=runtime.effective_working_directory(),
                 env=env,
                 stdin_mode=asyncio.subprocess.PIPE,
                 stdout_mode=asyncio.subprocess.PIPE,
@@ -216,15 +218,17 @@ def build_agy_headless_command(
     prompt: str,
 ) -> tuple[list[str], dict[str, str], str]:
     """Build `agy --input-format stream-json --output-format stream-json`, env, and `stdin` payload."""
-    # Break import cycle with `.runtime`.
-    from .runtime import resolve_agy_model_args, sanitize_composer_prompt
-
     runtime.prepare_member_customizations(system_prompt=runtime.effective_system_prompt())
+    runtime.acknowledge_profile_reload()
     conv_id = runtime.native_session_id()
     safe_prompt = sanitize_composer_prompt(prompt)
     add_dir_args: list[str] = []
     for directory in dict.fromkeys(
-        (*runtime.accessible_directories(), runtime.member_workspace.resolve())
+        (
+            *runtime.accessible_directories(),
+            runtime.agent_working_directory,
+            runtime.member_workspace.resolve(),
+        )
     ):
         add_dir_args.extend(["--add-dir", str(directory)])
     command = [
@@ -240,13 +244,16 @@ def build_agy_headless_command(
         str(runtime.settings_file.resolve()),
         *resolve_agy_model_args(runtime.agent_config.model, runtime.agent_config.effort),
     ]
-    env = {
-        **runtime.agy_environment(
-            model=runtime.agent_config.model,
-            auto_compact_tokens=runtime.agent_config.auto_compact_tokens,
-        ),
-        **runtime.launch_environment(),
-    }
+    env = runtime.agy_environment(
+        model=runtime.agent_config.model,
+        auto_compact_tokens=runtime.agent_config.auto_compact_tokens,
+    )
+    env.pop("GEMINI_API_KEYS", None)
+    for env_key, env_value in runtime.launch_environment().items():
+        if env_value is None:
+            env.pop(env_key, None)
+        else:
+            env[env_key] = env_value
     if os.name == "nt" and (runner_dir := env.get(RUNNER_DIR_ENV, "").strip()):
         current_path = env.get("PATH", "")
         existing = {os.path.normcase(entry) for entry in current_path.split(os.pathsep) if entry}

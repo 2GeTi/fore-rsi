@@ -33,6 +33,8 @@ __all__ = [
     "build_step_submission_tool",
     "coalesce_inbox_messages",
     "format_bounded_inbox_notes",
+    "format_direct_speaker_note",
+    "is_direct_oversight_sender",
     "list_team_members",
     "send_team_message",
     "step_model_tool_name",
@@ -131,12 +133,62 @@ def coalesce_inbox_messages(
     return coalesced
 
 
+_DIRECT_SYSTEM_SENDERS = frozenset({"", "workflow", "operator", "system", "host"})
+_DIRECT_OVERSIGHT_ROLE_PREFIXES = (
+    "coordinator",
+    "watchdog",
+    "auditor",
+    "supervisor",
+    "checker",
+)
+
+
+def is_direct_oversight_sender(sender: str) -> bool:
+    """Return `True` when `sender` is workflow/operator or an oversight/coordination role."""
+    raw = sender.strip().lower()
+    short = raw.rsplit("/", 1)[-1].strip()
+    if short in _DIRECT_SYSTEM_SENDERS:
+        return True
+    if raw.startswith(("sidecar-watchdog", "sidecar-checker")):
+        return True
+    return any(
+        short == prefix or short.startswith(f"{prefix}-")
+        for prefix in _DIRECT_OVERSIGHT_ROLE_PREFIXES
+    )
+
+
+def format_direct_speaker_note(
+    sender: str,
+    message: str,
+    *,
+    multi_speaker: bool = False,
+) -> str:
+    """Format `message` without path prefixes, tagging short peer names only across mixed batches."""
+    cleaned = message.strip()
+    if not cleaned:
+        return ""
+    raw_sender = sender.strip()
+    short_name = raw_sender.rsplit("/", 1)[-1].strip()
+    for candidate_prefix in (raw_sender, short_name):
+        if candidate_prefix:
+            for sep in (":\n", ": "):
+                tag = f"{candidate_prefix}{sep}"
+                if cleaned.startswith(tag):
+                    cleaned = cleaned[len(tag) :].lstrip()
+                    break
+    if not multi_speaker or is_direct_oversight_sender(raw_sender) or not short_name:
+        return cleaned
+    if short_name.lower() in cleaned[:48].lower():
+        return cleaned
+    return f"{short_name}: {cleaned}"
+
+
 def format_bounded_inbox_notes(
     pending: Sequence[InboxMessage],
     *,
     max_bytes: int,
 ) -> str:
-    """Format `pending` notices as natural conversational bullet notes within `max_bytes` UTF-8."""
+    """Format `pending` notices directly in human prose within `max_bytes` UTF-8."""
     public_entries = [
         (str(entry["sender"]).strip() or "workflow", str(entry["message"]).strip())
         for entry in pending
@@ -149,13 +201,21 @@ def format_bounded_inbox_notes(
         rows: list[str] = []
         if omitted_count > 0:
             rows.append(
-                f"- ({omitted_count} earlier note(s) omitted to keep this turn concise; check "
-                "`shared/messages/` and on-disk ledgers for full history.)"
+                f"({omitted_count} earlier message(s) omitted — see `shared/messages/` for full history.)"
             )
+        distinct_speakers = {
+            sender.rsplit("/", 1)[-1].strip().lower() for sender, _ in items if sender.strip()
+        }
+        multi_speaker = len(distinct_speakers) > 1
         for sender, msg in items:
-            indented = "\n  ".join(line.rstrip() for line in msg.splitlines())
-            rows.append(f"- From `{sender}`: {indented}")
-        return "\n".join(rows)
+            formatted = format_direct_speaker_note(
+                sender,
+                msg,
+                multi_speaker=multi_speaker,
+            )
+            if formatted:
+                rows.append(formatted)
+        return "\n\n".join(rows)
 
     full_text = render_entries(public_entries)
     if len(full_text.encode("utf-8")) <= max_bytes:
@@ -212,9 +272,7 @@ def build_step_retry_prompt(
     error_prefix = ""
     if calls is not None and calls.tool_errors:
         last_tool, last_error = calls.tool_errors[-1]
-        error_prefix = (
-            f"Quick heads-up: your previous `{last_tool}` submission was rejected ({last_error}). "
-        )
+        error_prefix = f"Your previous `{last_tool}` call returned an error ({last_error}). "
     return (
         f"{error_prefix}Your visible analysis is already in context: call {tool_clause} "
         f"directly now to complete step `{expected.step}` without repeating prior file reads, "

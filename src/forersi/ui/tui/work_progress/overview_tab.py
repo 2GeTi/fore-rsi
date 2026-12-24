@@ -23,6 +23,7 @@ from forersi.reporting import (
     improvement_percent,
     relative_improvement_percent,
 )
+from forersi.reporting.chart_layout import localize_metric_identifier
 from forersi.workflow_runtimes.exploration_pool import format_seconds
 
 from .detail_widgets import (
@@ -35,7 +36,6 @@ from .detail_widgets import (
     clean_inline_latex,
     display_cell_len,
     format_action_button,
-    format_metric_column_header,
     format_overview_number,
     split_balanced_chunks,
     strip_markdown_inline,
@@ -47,6 +47,7 @@ from .i18n import (
     COLOR_AMBER,
     COLOR_BLUE,
     COLOR_GREEN,
+    COLOR_LAVENDER,
     COLOR_LIME,
     COLOR_ROSE,
     COLOR_SKY,
@@ -598,11 +599,12 @@ def render_overview_measurements(
     active_conditions: list[tuple[str, list[tuple[ComparisonKey, list[Observation]]]]],
     items: list[ExplorationItem],
 ) -> list[RenderableType]:
-    """Render all measured branches per condition without folding, using status and lineage colors."""
+    """Render condition-grouped benchmark tables with metrics as rows and nodes as columns."""
     app = details.app
     blocks: list[RenderableType] = []
     single_condition = len(active_conditions) == 1
     avail_width = details.available_content_width()
+    is_zh = app.language == "zh"
     charts_view = getattr(app, "charts_view", None)
     active_kind = charts_view.chart_kind if charts_view is not None else "milestones"
     bench_heading, bench_expanded = details.collapsible_section_heading(
@@ -639,6 +641,63 @@ def render_overview_measurements(
         legend_line.append_text(legend)
         blocks.append(legend_line)
 
+    # Lock shared metric, `#0` baseline, and candidate column widths across conditions so
+    # vertical columns align cleanly across conditions without horizontal layout shift.
+    max_metric_cells = max(
+        (
+            display_cell_len(_format_overview_metric_label(key, is_zh=is_zh).plain)
+            for _, cond_series in active_conditions
+            for key, _ in cond_series
+        ),
+        default=18,
+    )
+    metric_col_cap = 28 if avail_width < 96 else 36
+    metric_col_width = min(metric_col_cap, max(18, max_metric_cells))
+
+    baseline_label_cells = max(
+        display_cell_len(f"#{BASELINE_ID}"),
+        display_cell_len(app.tr("Baseline")),
+    )
+    max_baseline_val_cells = max(
+        (
+            display_cell_len(
+                format_overview_metric_cell(
+                    details,
+                    BASELINE_ID,
+                    key,
+                    next((o for o in observations if o.exploration_id == BASELINE_ID), None),
+                ).plain
+            )
+            for _, cond_series in active_conditions
+            for key, observations in cond_series
+        ),
+        default=baseline_label_cells,
+    )
+    baseline_col_width = min(20, max(10, baseline_label_cells, max_baseline_val_cells))
+
+    max_cand_val_cells = max(
+        (
+            display_cell_len(
+                format_overview_metric_cell(
+                    details,
+                    obs.exploration_id,
+                    key,
+                    obs,
+                ).plain
+            )
+            for _, cond_series in active_conditions
+            for key, observations in cond_series
+            for obs in observations
+            if obs.exploration_id != BASELINE_ID
+        ),
+        default=14,
+    )
+    cand_col_min_width = min(22, max(14, max_cand_val_cells))
+    cand_col_slot = cand_col_min_width + 2  # +2 for `padding=(0, 1)` inter-column gap
+
+    items_by_id = {it.exploration_id: it for it in items if it.exploration_id is not None}
+    table_budget = max(44, avail_width - 2)  # -2 for `MaxWidthBlock(..., indent="  ")`
+
     for cond_idx, (condition, series) in enumerate(active_conditions):
         if cond_idx > 0:
             blocks.append(Text(""))
@@ -655,128 +714,111 @@ def render_overview_measurements(
                 continue
 
         measured_ids = {obs.exploration_id for _, observations in series for obs in observations}
-        row_items = [
+        node_items = [
             item
             for item in items
             if item.exploration_id == BASELINE_ID or item.exploration_id in measured_ids
         ]
-
-        max_node_cells = max(
-            (
-                display_cell_len(
-                    f"#{it.exploration_id or ''} "
-                    f"{app.tr('Baseline') if it.exploration_id == BASELINE_ID else ' '.join(it.name.split())}".strip()
-                )
-                for it in row_items
-            ),
-            default=16,
+        baseline_item = next(
+            (item for item in node_items if item.exploration_id == BASELINE_ID),
+            None,
         )
-        node_col_width = min(36, max(16, max_node_cells))
-        max_metric_cols = max(2, (avail_width - node_col_width - 4) // 22)
-        chunks = split_balanced_chunks(series, max_metric_cols)
-        cols_per_row = len(chunks[0]) if chunks else 1
-        for chunk_idx, chunk in enumerate(chunks):
+        candidate_items = [item for item in node_items if item.exploration_id != BASELINE_ID]
+
+        # Precompute per-metric lookup maps and global best gain before horizontal node chunking.
+        metric_rows: list[tuple[ComparisonKey, Text, dict[str, Observation], float | None]] = []
+        for key, observations in series:
+            item_map = {obs.exploration_id: obs for obs in observations}
+            best_row_gain: float | None = None
+            baseline = app.baselines.get(key)
+            for obs in observations:
+                if obs.exploration_id == BASELINE_ID or obs.measurement.status != "valid":
+                    continue
+                gain = improvement_percent(obs.measurement, baseline)
+                if (
+                    gain is not None
+                    and gain >= 0.5
+                    and (best_row_gain is None or gain > best_row_gain)
+                ):
+                    best_row_gain = gain
+            metric_rows.append(
+                (key, _format_overview_metric_label(key, is_zh=is_zh), item_map, best_row_gain)
+            )
+
+        baseline_span = (baseline_col_width + 2) if baseline_item is not None else 0
+        remaining_for_candidates = table_budget - (metric_col_width + 2) - baseline_span
+        max_candidate_cols = max(1, remaining_for_candidates // cand_col_slot)
+        candidate_chunks = (
+            split_balanced_chunks(candidate_items, max_candidate_cols) if candidate_items else [[]]
+        )
+        cols_per_chunk = len(candidate_chunks[0])
+        effective_cand_width = (
+            min(20, max(cand_col_min_width, remaining_for_candidates // cols_per_chunk - 2))
+            if cols_per_chunk > 0
+            else cand_col_min_width
+        )
+        hint_cells = min(14, max(8, effective_cand_width))
+
+        for chunk_idx, chunk in enumerate(candidate_chunks):
             if chunk_idx > 0:
                 blocks.append(Text(""))
-            pad_cols = cols_per_row - len(chunk) if len(chunks) > 1 else 0
+            pad_cols = cols_per_chunk - len(chunk) if len(candidate_chunks) > 1 else 0
             table = Table(
                 expand=True,
-                padding=(0, 2),
+                padding=(0, 1),
                 border_style="dim",
                 header_style="bold dim",
                 pad_edge=False,
                 box=None,
             )
             table.add_column(
-                app.tr("Node"),
-                width=node_col_width,
+                app.tr("Metric"),
+                width=metric_col_width,
                 no_wrap=True,
                 overflow="ellipsis",
             )
-            obs_by_item: list[tuple[ComparisonKey, dict[str, Observation], float | None]] = []
-            for key, observations in chunk:
-                cond, metric, unit, direction = key
-                arrow = "↑" if direction == "higher" else "↓"
-                short_unit = compact_metric_unit(unit)
-                col_title = format_metric_column_header(
-                    metric, short_unit, arrow, is_zh=(app.language == "zh")
+            if baseline_item is not None:
+                table.add_column(
+                    _format_overview_node_header(
+                        details,
+                        baseline_item,
+                        items_by_id=items_by_id,
+                        max_hint_cells=baseline_col_width,
+                    ),
+                    justify="right",
+                    width=baseline_col_width,
+                    no_wrap=True,
                 )
-                click_action = (
-                    f"app.open_metric_chart_png({cond!r}, {metric!r}, {unit!r}, {direction!r})"
+            for cand_item in chunk:
+                table.add_column(
+                    _format_overview_node_header(
+                        details,
+                        cand_item,
+                        items_by_id=items_by_id,
+                        max_hint_cells=hint_cells,
+                    ),
+                    justify="right",
+                    ratio=1,
+                    no_wrap=True,
                 )
-                col_header = Text()
-                for line_idx, part in enumerate(col_title.splitlines()):
-                    if line_idx > 0:
-                        col_header.append("\n")
-                    col_header.append(
-                        part,
-                        style=Style(color=COLOR_BLUE, bold=True, meta={"@click": click_action}),
-                    )
-                table.add_column(col_header, justify="right", ratio=1)
-                item_map = {obs.exploration_id: obs for obs in observations}
-                best_col_gain: float | None = None
-                baseline = app.baselines.get(key)
-                for obs in observations:
-                    if obs.exploration_id == BASELINE_ID or obs.measurement.status != "valid":
-                        continue
-                    g = improvement_percent(obs.measurement, baseline)
-                    if g is not None and g >= 0.5 and (best_col_gain is None or g > best_col_gain):
-                        best_col_gain = g
-                obs_by_item.append((key, item_map, best_col_gain))
             for _ in range(pad_cols):
                 table.add_column("", justify="right", ratio=1)
 
-            items_by_id = {it.exploration_id: it for it in items if it.exploration_id is not None}
-            for item in row_items:
-                eid = item.exploration_id or ""
-                status = app.display_status(item)
-                muted_row = eid == BASELINE_ID or status in ("retired", "rejected")
-                node_color = resolve_node_display_color(
-                    item, status, baselines=app.baselines, items_by_id=items_by_id
-                )
-                id_color: str | None = (
-                    None if muted_row else (node_color if node_color != "default" else COLOR_BLUE)
-                )
-                click = {"@click": f"app.jump_to_node({eid!r}, 'experiment')"}
-                node_cell = Text(no_wrap=True)
-                node_cell.append(
-                    f"#{eid}",
-                    style=Style(
-                        color=id_color,
-                        bold=not muted_row,
-                        dim=muted_row,
-                        meta=click,
-                    ),
-                )
-                short_name = (
-                    app.tr("Baseline") if eid == BASELINE_ID else " ".join(item.name.split())
-                )
-                if short_name:
-                    node_cell.append(
-                        f" {short_name}",
-                        style=Style(dim=muted_row, meta=click),
-                    )
-
-                cells: list[RenderableType] = [node_cell]
-                row_obs = [item_map.get(eid) for _, item_map, _ in obs_by_item]
-                all_failed = (
-                    eid != BASELINE_ID
-                    and len(row_obs) > 1
-                    and all(
-                        obs is not None
-                        and obs.measurement.status == "failed"
-                        and obs.measurement.value is None
-                        for obs in row_obs
-                    )
-                )
-                for col_idx, (key, item_map, best_col_gain) in enumerate(obs_by_item):
-                    if all_failed:
-                        cells.append(
-                            Text(app.tr("Failed"), style=f"dim {COLOR_ROSE}", no_wrap=True)
-                            if col_idx == 0
-                            else Text("—", style="dim", no_wrap=True)
+            for key, metric_label, item_map, best_row_gain in metric_rows:
+                cells: list[RenderableType] = [metric_label]
+                if baseline_item is not None:
+                    cells.append(
+                        format_overview_metric_cell(
+                            details,
+                            BASELINE_ID,
+                            key,
+                            item_map.get(BASELINE_ID),
+                            item_map=item_map,
+                            best_col_gain=best_row_gain,
                         )
-                        continue
+                    )
+                for cand_item in chunk:
+                    eid = cand_item.exploration_id or ""
                     cells.append(
                         format_overview_metric_cell(
                             details,
@@ -784,15 +826,71 @@ def render_overview_measurements(
                             key,
                             item_map.get(eid),
                             item_map=item_map,
-                            best_col_gain=best_col_gain,
+                            best_col_gain=best_row_gain,
                         )
                     )
                 for _ in range(pad_cols):
                     cells.append(Text(""))
                 table.add_row(*cells)
-            blocks.append(MaxWidthBlock(table, max_width=None, indent="  "))
+
+            # Cap narrow 1-chunk tables so small node counts stay compact on ultrawide monitors,
+            # while allowing wide node counts to use the full available terminal width.
+            natural_width = (
+                metric_col_width + 2 + baseline_span + cols_per_chunk * (cand_col_slot + 2)
+            )
+            table_max_width = (
+                min(avail_width, natural_width) if len(candidate_chunks) == 1 else avail_width
+            )
+            blocks.append(MaxWidthBlock(table, max_width=table_max_width, indent="  "))
 
     return blocks
+
+
+def _format_overview_metric_label(key: ComparisonKey, *, is_zh: bool) -> Text:
+    """Format clickable `<metric> (<short_unit>) ↑/↓` for one metric row in `Overview`."""
+    cond, metric, unit, direction = key
+    arrow = "↑" if direction == "higher" else "↓"
+    short_unit = compact_metric_unit(unit)
+    disp_metric = localize_metric_identifier(metric, is_zh=is_zh)
+    click = {"@click": f"app.open_metric_chart_png({cond!r}, {metric!r}, {unit!r}, {direction!r})"}
+    label = Text(no_wrap=True)
+    label.append(disp_metric, style=Style(color=COLOR_BLUE, meta=click))
+    if short_unit:
+        label.append(f" ({short_unit})", style=Style(dim=True, meta=click))
+    label.append(f" {arrow}", style=Style(color=COLOR_SKY, meta=click))
+    return label
+
+
+def _format_overview_node_header(
+    details: ProgressDetails,
+    item: ExplorationItem,
+    *,
+    items_by_id: dict[str, ExplorationItem],
+    max_hint_cells: int,
+) -> Text:
+    """Format a 2-line clickable column header (`#ID` + compact label) for one measured node."""
+    app = details.app
+    eid = item.exploration_id or ""
+    status = app.display_status(item)
+    muted = eid == BASELINE_ID or status in ("retired", "rejected")
+    node_color = resolve_node_display_color(
+        item, status, baselines=app.baselines, items_by_id=items_by_id
+    )
+    id_color: str | None = (
+        None if muted else (node_color if node_color != "default" else COLOR_BLUE)
+    )
+    click = {"@click": f"app.jump_to_node({eid!r}, 'experiment')"}
+    header = Text()
+    header.append(
+        f"#{eid}",
+        style=Style(color=id_color, bold=not muted, dim=muted, meta=click),
+    )
+    raw_label = app.tr("Baseline") if eid == BASELINE_ID else " ".join(item.name.split())
+    if raw_label and max_hint_cells >= 4:
+        hint, _ = summarize_lead_text(raw_label, max_hint_cells)
+        header.append("\n")
+        header.append(hint, style=Style(dim=True, meta=click))
+    return header
 
 
 def format_overview_metric_cell(
@@ -825,7 +923,21 @@ def format_overview_metric_cell(
         return Text(app.tr("Failed"), style=COLOR_ROSE, no_wrap=True)
     if measurement.status == "reference":
         val = format_overview_number(measurement.value) if measurement.value is not None else "—"
-        return Text(val, style=COLOR_AMBER, no_wrap=True)
+        ref_gain = improvement_percent(measurement, baseline, allow_reference=True)
+        if ref_gain is None:
+            return Text(val, style=COLOR_AMBER, no_wrap=True)
+        ref_lbl = format_improvement_percent(ref_gain)
+        ref_gain_style = (
+            f"bold {COLOR_AMBER}"
+            if ref_gain > 0.05
+            else (COLOR_LAVENDER if ref_gain < -0.05 else COLOR_AMBER)
+        )
+        ref_val_style = COLOR_LAVENDER if ref_gain < -0.05 else COLOR_AMBER
+        return Text.assemble(
+            (val, ref_val_style),
+            (f" ({ref_lbl})", ref_gain_style),
+            no_wrap=True,
+        )
 
     val_str = format_overview_number(measurement.value) if measurement.value is not None else "—"
     gain = improvement_percent(measurement, baseline)

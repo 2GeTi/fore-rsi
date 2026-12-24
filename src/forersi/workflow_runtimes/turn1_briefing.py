@@ -49,27 +49,24 @@ UNCOMPACTED_ROTATION_RATIO = 1.15
 SAFE_BRIEFING_TOKEN_RE = re.compile(r"[^A-Za-z0-9._-]+")
 FENCED_CODE_BLOCK_RE = re.compile(r"```")
 TURN1_DISK_VERIFICATION_CONTRACT = (
-    "Turn-1 disk reality, user-intent & principle check: before editing files, trusting inherited "
-    "summaries, or dispatching actions, run one parallel read-only batch checking live `git status`, "
+    "Turn-1 disk reality check: before editing files, trusting inherited summaries, or "
+    "dispatching actions, run one parallel read-only batch checking live `git status`, "
     "`git diff --stat` (strictly to locate touched paths, never inspecting diff hunks alone), "
-    "`git log -n 5`, complete `shared/operator_intent.md`, complete post-edit target source modules "
-    "plus upstream callers and downstream consumers (and surrounding subsystem structure), complete "
-    "rendered prompts and full doc sections, raw `artifacts/` outputs/logs, and primary principle/style "
-    "files on disk; overwrite the working register if disk truth diverges, speak your full reasoning "
-    "and spend-versus-gap pacing openly in visible prose (zero sentence caps or rigid templates), and "
-    "invoke the step exit tool at the end of that same assistant turn."
+    "`git log -n 5`, `shared/operator_intent.md`, complete post-edit target source modules "
+    "plus upstream callers and downstream consumers, full rendered prompts and doc sections, "
+    "raw `artifacts/` outputs/logs, and relevant principle/style files on disk; align in 1-2 "
+    "natural sentences on the real bottleneck and remaining gap to target, share your concrete "
+    "reasoning plainly, and call the step exit tool in that same turn."
 )
 
 CORE_HANDOFF_PRINCIPLES: tuple[str, ...] = (
-    "Answer solely to the real end user and long-term subsystem simplicity, keeping original user "
-    "intent and verified discoveries intact across turns and handoffs: inspect firsthand raw content "
-    "beyond `git diff` (`git diff` only locates changed files): read `shared/operator_intent.md`, "
-    "complete post-edit target modules (`<= 800` lines in parallel) plus upstream callers and "
-    "downstream consumers end to end, full rendered prompts and doc chapters outside the diff, raw "
-    "`artifacts/` behavior distributions and logs, and primary principle/style files; speak openly "
-    "in natural prose (covering user intent and unmet targets, verified facts and remaining bottlenecks, "
-    "applied principles and firsthand evidence, and budget-versus-gap pacing against the session budget, "
-    "default `$80`) and invoke the step exit tool in that same assistant turn.",
+    "Answer solely to the real end user and long-term subsystem simplicity: inspect firsthand raw "
+    "content beyond `git diff` (`git diff` only locates changed files): read "
+    "`shared/operator_intent.md`, complete post-edit target modules (`<= 800` lines in parallel) "
+    "plus upstream callers and downstream consumers end to end, full rendered prompts and doc "
+    "chapters outside the diff, raw `artifacts/` behavior distributions and logs, and primary "
+    "principle/style files; share your concrete findings and budget-versus-gap pacing against the "
+    "session budget (default `$80`) plainly and call the step exit tool in that same turn.",
     "Study official framework tutorials first, stand on the highest permissible floor, and train "
     "thoroughly to the expected target level: before coding or reviewing, study the target language, "
     "framework, or solver's official tutorial and flagship ecosystem primitives rather than inventing "
@@ -104,6 +101,7 @@ __all__ = [
     "Turn1Briefing",
     "VerifiedFact",
     "build_agent_compaction_note",
+    "check_boundary_rotation_due",
     "clear_pending_turn1_briefing",
     "consume_pending_turn1_briefing",
     "has_pending_turn1_briefing",
@@ -112,6 +110,7 @@ __all__ = [
     "read_planned_rotation_counts",
     "rebind_pending_turn1_briefing",
     "render_turn1_briefing_markdown",
+    "retire_agent_onto_successor_seat",
     "rotate_agent_conversation",
     "should_rotate_conversation",
     "write_pending_turn1_briefing",
@@ -331,9 +330,9 @@ def render_turn1_briefing_markdown(
         sec_d = [f"- {entry}" for entry in briefing.invariants_and_acceptance]
         if not any("operator_intent.md" in entry for entry in sec_d):
             sec_d.append(
-                "- Turn-1 charter re-anchor: open and re-read `shared/operator_intent.md` in full "
-                "on disk before deciding or editing so domain constraints and latest steering updates "
-                "never erode into short labels."
+                "- Turn-1 task requirements check: re-read `shared/operator_intent.md` in full "
+                "on disk before deciding or editing so user constraints and recent task notes "
+                "stay exact."
             )
         if sec_d:
             merged_sections.append(("Historical Invariants & Acceptance Contract", sec_d))
@@ -421,10 +420,10 @@ def render_turn1_briefing_markdown(
 def build_agent_compaction_note(agent: BaseAgent, *, max_bytes: int = 1024) -> str:
     """Build a compact (`<= 1 KB`) natural on-disk re-anchor reminder after compaction or reconnect."""
     msg = (
-        "Quick heads-up: your earlier conversation history was just compacted or reconnected. "
-        "Before acting, re-open `shared/operator_intent.md`, full primary source/artifact/log "
-        "files, and the principle guides on disk, then state aloud in a normal reply: (1) the "
-        "user's complete original intent, (2) verified findings plus open gaps, and (3) applied principles."
+        "Your earlier conversation context was just compacted or reconnected. Re-open "
+        "`shared/operator_intent.md`, the primary source/artifact/log files you are working on, "
+        "and the relevant principle guides on disk before acting so no task requirements or "
+        "verified facts are lost."
     )
     head = format_agent_focus_headline(agent, msg)
     return render_turn1_briefing_markdown(
@@ -490,12 +489,17 @@ def observe_agent_prompt_tokens(
     return False
 
 
-async def rotate_agent_conversation(agent: BaseAgent) -> bool:
-    """Rotate `agent` to a fresh conversation and arm a Turn-1 briefing marker when degraded."""
+def check_boundary_rotation_due(agent: BaseAgent) -> str | None:
+    """Return the trigger reason when `agent` has crossed its clean-boundary rotation watermark."""
     rt = agent.agent_runtime
-    blocked = (rt.operator_chat_owned, rt.closed, agent.base_workflow.shutting_down)
+    blocked = (
+        rt.operator_chat_owned,
+        rt.is_entry_pane,
+        rt.closed,
+        agent.base_workflow.shutting_down,
+    )
     if agent.role_name == "Checker" or any(blocked) or agent.state.value in ("retired", "failed"):
-        return False
+        return None
     if (
         agent.last_observed_prompt_tokens == 0
         and agent.observed_compaction_events == 0
@@ -503,12 +507,57 @@ async def rotate_agent_conversation(agent: BaseAgent) -> bool:
         and rt.has_saved_conversation()
     ):
         agent.base_workflow.hydrate_member_prompt_trace(agent)
-    reason = should_rotate_conversation(
+    return should_rotate_conversation(
         compaction_events=agent.observed_compaction_events,
         latest_prompt_tokens=agent.last_observed_prompt_tokens,
         auto_compact_tokens=rt.effective_auto_compact_tokens(),
         call_count=agent.observed_call_count,
     )
+
+
+async def retire_agent_onto_successor_seat(
+    agent: BaseAgent,
+    *,
+    reason: str,
+    briefing: Turn1Briefing | None = None,
+    planned: bool = True,
+) -> str:
+    """Archive `agent` as `RETIRED` in its workgroup and arm a Turn-1 briefing for its `-2/-3/-4` successor seat."""
+    wg = agent.workgroup
+    prior_short = agent.agent_name
+    prior_full = agent.get_full_name()
+    role_name = agent.role_name
+    runtime_dir = agent.base_workflow.workflow_runtime_directory
+    effective_briefing = briefing or build_default_boundary_briefing(agent, kind="boundary")
+    successor_name = wg.allocate_successor_member_name(prior_short)
+    successor_full = f"{wg.workgroup_name}/{successor_name}"
+    await wg.discard_member(agent, forget_saved_name=True)
+    if moved_inbox := wg.saved_inboxes.pop(prior_short, None):
+        wg.stash_saved_inbox(successor_name, moved_inbox, prepend=True)
+    write_pending_turn1_briefing(
+        runtime_dir,
+        successor_full,
+        kind="boundary",
+        reason=reason,
+        role=role_name,
+        planned=planned,
+        slot_reserved=True,
+        briefing=effective_briefing,
+        predecessor_member=prior_full,
+        ledger_member=prior_full,
+    )
+    logger.info(
+        "Retired {} at clean boundary ({}) onto successor seat {} with pending Turn-1 briefing.",
+        prior_full,
+        reason,
+        successor_full,
+    )
+    return successor_name
+
+
+async def rotate_agent_conversation(agent: BaseAgent) -> bool:
+    """Rotate `agent` to a fresh conversation and arm a Turn-1 briefing marker when degraded."""
+    reason = check_boundary_rotation_due(agent)
     if reason is None:
         return False
     from forersi.workflow_runtimes.turn_errors import TURN_RUNTIME_EXCEPTIONS
@@ -541,6 +590,8 @@ def write_pending_turn1_briefing(
     planned: bool = False,
     slot_reserved: bool = False,
     briefing: Turn1Briefing | None = None,
+    predecessor_member: str | None = None,
+    ledger_member: str | None = None,
 ) -> Path:
     """Persist a crash-safe pending Turn-1 briefing marker on disk and record rotations/kicks."""
     clean_member = member.strip().strip("/")
@@ -556,13 +607,16 @@ def write_pending_turn1_briefing(
     }
     if slot_reserved:
         payload["slot_reserved"] = True
+    if predecessor_member and predecessor_member.strip():
+        payload["predecessor_member"] = predecessor_member.strip().strip("/")
     if briefing is not None:
         payload["briefing"] = briefing.model_dump(mode="json")
     write_private_text(marker, json.dumps(payload, ensure_ascii=False) + "\n")
     if planned or kind == "kick":
         ledger = briefings_dir / "rotations.jsonl"
         prior = ledger.read_text(encoding="utf-8") if ledger.is_file() else ""
-        row = {"member": member.strip(), "kind": kind, "reason": reason}
+        recorded_member = (ledger_member or member).strip()
+        row = {"member": recorded_member, "kind": kind, "reason": reason}
         write_private_text(ledger, f"{prior}{json.dumps(row, ensure_ascii=False)}\n")
     return marker
 
@@ -686,6 +740,7 @@ def consume_pending_turn1_briefing(
 
     kind: BriefingKind = "boundary"
     reason = ""
+    predecessor_member = ""
     parsed_briefing: Turn1Briefing | None = None
     with suppress(OSError, json.JSONDecodeError, TypeError, ValueError):
         if isinstance(payload := json.loads(marker.read_text(encoding="utf-8")), dict):
@@ -693,6 +748,7 @@ def consume_pending_turn1_briefing(
             if raw_kind in ("boundary", "overflow", "kick"):
                 kind = raw_kind
             reason = str(payload.get("reason") or "")
+            predecessor_member = str(payload.get("predecessor_member") or "").strip().strip("/")
             if isinstance(raw_briefing := payload.get("briefing"), dict):
                 parsed_briefing = Turn1Briefing.model_validate(raw_briefing)
 
@@ -720,6 +776,7 @@ def consume_pending_turn1_briefing(
         briefing=parsed_briefing,
         kind=kind,
         include_core_principles=include_core_principles,
+        predecessor_member=predecessor_member or None,
     )
     with suppress(OSError):
         write_private_text(briefings_dir / f"{stem}.md", rendered.rstrip() + "\n")
@@ -876,8 +933,8 @@ def ensure_turn1_verification_contract(
         for item in principles
     ):
         principles.append(
-            "Re-read full primary standards on disk before editing sensitive surfaces and state "
-            "the applied principles explicitly: " + ", ".join(f"`{p}`" for p in reanchor_files[:6])
+            "Re-read full primary standards on disk before editing sensitive surfaces: "
+            + ", ".join(f"`{p}`" for p in reanchor_files[:6])
         )
     invariants = list(briefing.invariants_and_acceptance)
     if not any("Turn-1 disk reality" in item for item in invariants):
@@ -917,7 +974,7 @@ def build_default_boundary_briefing(
         if intent_exists:
             goal_parts.append(
                 f"for task revision r{current_rev.revision_number} "
-                f"(full charter in `{(shared_dir / 'operator_intent.md').resolve()}`)"
+                f"(task requirements in `{(shared_dir / 'operator_intent.md').resolve()}`)"
             )
         else:
             clean_goal = " ".join(current_rev.task_submission.goal.split())
@@ -929,7 +986,7 @@ def build_default_boundary_briefing(
         for doc_name, desc in (
             (
                 "operator_intent.md",
-                "Authoritative operator task charter and active steering revisions.",
+                "Task requirements and user notes.",
             ),
             (
                 "decision_ledger.md",
@@ -990,8 +1047,8 @@ def build_default_boundary_briefing(
     principles: list[str] = list(CORE_HANDOFF_PRINCIPLES)
     if reanchor_files:
         principles.append(
-            "Re-read full primary on-disk standards before editing sensitive surfaces and state "
-            "the applied principles explicitly: " + ", ".join(f"`{p}`" for p in reanchor_files[:6])
+            "Re-read full primary on-disk standards before editing sensitive surfaces: "
+            + ", ".join(f"`{p}`" for p in reanchor_files[:6])
         )
 
     invariants: list[str] = []
@@ -1018,6 +1075,7 @@ def build_agent_turn1_briefing(
     briefing: Turn1Briefing | None = None,
     kind: BriefingKind = "boundary",
     include_core_principles: bool = True,
+    predecessor_member: str | None = None,
 ) -> str:
     """Assemble a full Turn-1 briefing combining structured `briefing`, live stores, and noise-stripped heritage."""
     full_headline = format_agent_focus_headline(agent, headline)
@@ -1046,6 +1104,14 @@ def build_agent_turn1_briefing(
         agent.workgroup.workgroup_name,
         agent.agent_name,
     )
+    if not archived_transcripts and predecessor_member:
+        pred_wg, sep, pred_agent = predecessor_member.strip().strip("/").partition("/")
+        if sep and pred_wg and pred_agent:
+            archived_transcripts = list_saved_member_transcript_files(
+                session_dir,
+                pred_wg,
+                pred_agent,
+            )
 
     reanchor_files = agent.compaction_reanchor_paths()
     effective_briefing = briefing
@@ -1124,10 +1190,7 @@ def build_agent_turn1_briefing(
             intent_blocks.append(f"- North-star goal: {goal}")
         intent_blocks.extend(constraint_lines)
         if intent_blocks:
-            objective_intent = (
-                "## Authoritative Hard Constraints (Zero Predecessor Reasoning)\n"
-                + "\n".join(intent_blocks)
-            )
+            objective_intent = "## Task Goal & Hard Constraints\n" + "\n".join(intent_blocks)
             rendered = f"{rendered.rstrip()}\n\n{objective_intent}"
     return rendered
 

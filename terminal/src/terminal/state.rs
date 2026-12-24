@@ -228,21 +228,11 @@ fn parse_dormant_transcript_entries(raw: &str) -> Vec<DormantTranscriptEntry> {
     entries
 }
 
-fn format_dormant_fold_summary(summary: &str, expanded: bool, active: bool) -> String {
-    let lead = if active {
-        "\x1b[1;36m›\x1b[0m "
-    } else {
-        "  "
-    };
-    let icon = match (expanded, active) {
-        (true, _) => "\x1b[36m▾\x1b[0m",
-        (false, true) => "\x1b[1;36m▸\x1b[0m",
-        (false, false) => "\x1b[2m▸\x1b[0m",
-    };
+fn format_dormant_fold_summary(summary: &str) -> String {
     if let Some(rest) = summary.strip_prefix("  ") {
-        format!("{lead}{icon} {rest}")
+        format!("  {rest}")
     } else {
-        format!("{lead}{icon} {summary}")
+        format!("  {summary}")
     }
 }
 
@@ -349,10 +339,6 @@ impl TerminalState {
         } else {
             1
         };
-        let has_any_folds = self
-            .dormant_entries
-            .iter()
-            .any(|entry| matches!(entry, DormantTranscriptEntry::Fold { .. }));
         let body_len = total.saturating_sub(header_len);
         let (body_start, omitted) = if body_len > self.dormant_tail_lines_cap {
             let cut = header_len + (body_len - self.dormant_tail_lines_cap);
@@ -365,17 +351,10 @@ impl TerminalState {
         let mut out_lines = Vec::with_capacity(total.saturating_sub(omitted) + 8);
         let mut fold_ids = Vec::with_capacity(total.saturating_sub(omitted) + 8);
 
-        for (idx, entry) in self.dormant_entries[..header_len].iter().enumerate() {
+        for entry in &self.dormant_entries[..header_len] {
             match entry {
                 DormantTranscriptEntry::Plain(s) => {
-                    if idx == 0 && has_any_folds && !s.contains('▸') {
-                        let hint = if is_cjk {
-                            "点击展开  Tab 切换  e 展开全部"
-                        } else {
-                            "Click to expand  Tab/Enter  e expand all"
-                        };
-                        out_lines.push(format!("  {s}   \x1b[2m{hint}\x1b[0m"));
-                    } else if s.is_empty() {
+                    if s.is_empty() {
                         out_lines.push(String::new());
                     } else {
                         out_lines.push(format!("  {s}"));
@@ -383,9 +362,7 @@ impl TerminalState {
                     fold_ids.push(None);
                 }
                 DormantTranscriptEntry::Fold { id, summary, .. } => {
-                    let is_open = self.dormant_expanded_folds.contains(id);
-                    let is_active = self.dormant_active_fold == Some(*id);
-                    out_lines.push(format_dormant_fold_summary(summary, is_open, is_active));
+                    out_lines.push(format_dormant_fold_summary(summary));
                     fold_ids.push(Some(*id));
                 }
             }
@@ -422,13 +399,14 @@ impl TerminalState {
                     detail_lines,
                 } => {
                     let is_open = self.dormant_expanded_folds.contains(id);
-                    let is_active = self.dormant_active_fold == Some(*id);
-                    out_lines.push(format_dormant_fold_summary(summary, is_open, is_active));
+                    out_lines.push(format_dormant_fold_summary(summary));
                     fold_ids.push(Some(*id));
                     if is_open {
                         for detail in detail_lines {
                             if detail.is_empty() {
                                 out_lines.push(String::new());
+                            } else if detail.starts_with("    ") {
+                                out_lines.push(detail.clone());
                             } else {
                                 out_lines.push(format!("  {detail}"));
                             }
@@ -6916,10 +6894,14 @@ mod tests {
         lines.push("\x1b[36m● Running in background\x1b[0m".to_string());
         terminal.update_dormant_text(lines.join("\n") + "\n");
 
-        // Initial render caps tail to 600 body entries and shows collapsed `▸` affordance.
+        // Initial render caps tail to 600 body entries with clean header and uniform 2-space indent (no double arrows).
         let initial = terminal.effective_dormant_text().unwrap().to_string();
         assert!(initial.contains("Scroll up to load earlier turns"));
-        assert!(initial.contains("\x1b[2m▸\x1b[0m • run_command $ echo hi"));
+        assert!(!initial.contains("Click to expand"));
+        assert!(!initial.contains("点击展开"));
+        assert!(!initial.contains('▸'));
+        assert!(!initial.contains('›'));
+        assert!(initial.contains("\n  • run_command $ echo hi\n"));
         assert!(!initial.contains("$ echo hi\n    │ hi"));
 
         // User scrolls up; live background footer removal (`next_text.len() < prev_len`) preserves scroll position.
@@ -6928,12 +6910,13 @@ mod tests {
         terminal.update_dormant_text(without_footer);
         assert!(terminal.dormant_scroll_offset >= 38);
 
-        // Expanding fold #42 reveals full detail lines and switches `▸` to `▾`, while keeping
-        // detail body lines untagged (`None`) so clicks/double-clicks inside expanded output do not collapse it.
+        // Expanding fold #42 reveals full `    │ ...` detail lines while keeping the summary row at 2-space indent
+        // and detail body lines untagged (`None`) so clicks/double-clicks inside expanded output do not collapse it.
         assert!(terminal.toggle_dormant_fold(42));
         let expanded = terminal.effective_dormant_text().unwrap().to_string();
-        assert!(expanded.contains("\x1b[36m▾\x1b[0m • run_command $ echo hi"));
-        assert!(expanded.contains("    │ hi"));
+        assert!(!expanded.contains('▾'));
+        assert!(!expanded.contains('›'));
+        assert!(expanded.contains("\n  • run_command $ echo hi\n    │ $ echo hi\n    │ hi\n"));
         let fold_tagged_lines = (0..expanded.lines().count())
             .filter(|&idx| terminal.dormant_fold_id_at_line(idx) == Some(42))
             .count();
