@@ -10,6 +10,7 @@ transitions for `Explorer` and `Experimenter` live in `EXPLORER_STATE_GRAPH` and
 
 from __future__ import annotations
 
+import time
 from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any
@@ -327,8 +328,47 @@ class ActiveExperimentLease:
     last_cleanup_status: str = ""
     check_after_seconds: float = 15.0
     due_at_monotonic: float = 0.0
+    started_at_monotonic: float | None = None
+    started_at_epoch: float | None = None
     experiment_commands: tuple[str, ...] = ()
     estimated_seconds: int | None = None
+
+    def elapsed_seconds(
+        self,
+        *,
+        now_monotonic: float | None = None,
+        now_epoch: float | None = None,
+    ) -> int:
+        """Return non-negative rounded wall-clock seconds elapsed since this lease was claimed."""
+        span = self._raw_elapsed_seconds(now_monotonic=now_monotonic, now_epoch=now_epoch)
+        return round(span) if span is not None else 0
+
+    def measured_duration_seconds(
+        self,
+        *,
+        now_monotonic: float | None = None,
+        now_epoch: float | None = None,
+    ) -> int | None:
+        """Return measured integer wall-clock duration (`>= 1` when positive), or `None` if unrecorded."""
+        span = self._raw_elapsed_seconds(now_monotonic=now_monotonic, now_epoch=now_epoch)
+        if span is None:
+            return None
+        return max(1, round(span)) if span > 0.0 else 0
+
+    def _raw_elapsed_seconds(
+        self,
+        *,
+        now_monotonic: float | None = None,
+        now_epoch: float | None = None,
+    ) -> float | None:
+        """Compute raw non-negative elapsed seconds from monotonic clock or persisted epoch fallback."""
+        if self.started_at_monotonic is not None:
+            current_mono = time.monotonic() if now_monotonic is None else now_monotonic
+            return max(0.0, current_mono - self.started_at_monotonic)
+        if self.started_at_epoch is not None and self.started_at_epoch > 0.0:
+            current_epoch = time.time() if now_epoch is None else now_epoch
+            return max(0.0, current_epoch - self.started_at_epoch)
+        return None
 
 
 def compute_desired_active_explorers(

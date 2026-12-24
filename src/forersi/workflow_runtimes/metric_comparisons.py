@@ -108,7 +108,9 @@ class AnchorDelta:
         delta_txt = format_landmark_number(self.signed_delta, signed=True)
         pct_txt = (
             "0%"
-            if (self.relative_vs_anchor_pct is not None and abs(self.relative_vs_anchor_pct) < 0.005)
+            if (
+                self.relative_vs_anchor_pct is not None and abs(self.relative_vs_anchor_pct) < 0.005
+            )
             else (
                 f"{self.relative_vs_anchor_pct:+.2f}%"
                 if self.relative_vs_anchor_pct is not None
@@ -557,11 +559,12 @@ def group_measurements(
                 stage_duration = (
                     stage_record.duration_seconds if stage_record.duration_seconds > 0 else None
                 )
-                stage_unit_seconds = (
-                    stage_record.duration_seconds * unit_scale
-                    if stage_record.duration_seconds > 0
-                    else None
+                raw_stage_units = (
+                    stage_record.unit_seconds
+                    if stage_record.unit_seconds is not None
+                    else stage_record.duration_seconds * unit_scale
                 )
+                stage_unit_seconds = raw_stage_units if raw_stage_units > 0 else None
                 for result in stage_record.measurements:
                     groups[comparison_key(result)].append(
                         Observation(

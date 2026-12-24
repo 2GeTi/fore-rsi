@@ -505,16 +505,20 @@ class ExperimentLeaseTable:
                         )
 
                     spec = EXPERIMENTER_STATE_GRAPH.get(ExperimenterStep.RUN_EXPERIMENT)
-                    await agent.request_submission(
-                        run_prompt,
-                        spec.expected_tool_calls(),
-                        retry_prompt=(
-                            "Your visible analysis is already in context: call "
-                            "`submit_experiment_report`, `track_experiment`, "
-                            "`return_queued_experiment`, or `release_interrupted_lease` directly "
-                            "now without repeating your prose."
-                        ),
-                    )
+                    agent.run_turn_started_monotonic = time.monotonic()
+                    try:
+                        await agent.request_submission(
+                            run_prompt,
+                            spec.expected_tool_calls(),
+                            retry_prompt=(
+                                "Your visible analysis is already in context: call "
+                                "`submit_experiment_report`, `track_experiment`, "
+                                "`return_queued_experiment`, or `release_interrupted_lease` directly "
+                                "now without repeating your prose."
+                            ),
+                        )
+                    finally:
+                        agent.run_turn_started_monotonic = None
                 else:
                     owned_ids = self.owned_lease_ids_for_worker(
                         worker_index,
@@ -767,6 +771,7 @@ class ExperimentLeaseTable:
                 interrupted=lease.interrupted,
                 last_cleanup_status=lease.last_cleanup_status,
                 evaluation_mode=lease.evaluation_mode,
+                started_at_epoch=lease.started_at_epoch,
                 experiment_commands=list(lease.experiment_commands),
                 estimated_seconds=lease.estimated_seconds,
             )
@@ -810,7 +815,7 @@ class ExperimentLeaseTable:
             "interrupted_note": lease.note if (lease and lease.interrupted) else "",
             "cleanup_command": lease.cleanup_command if lease else "",
             "last_cleanup_status": lease.last_cleanup_status if lease else "",
-            "elapsed_seconds": 0,
+            "elapsed_seconds": lease.elapsed_seconds() if lease is not None else 0,
             "pid": lease.pid if lease else None,
             "pid_running": is_pid_alive(lease.pid) if lease else False,
             "note": lease.note if lease else "",
@@ -1039,6 +1044,16 @@ class ExperimentLeaseTable:
             with suppress(FileNotFoundError):
                 item = self.workflow.exploration_pool.get(eid)
                 if item.status == "experimenting" or saved.interrupted:
+                    restored_epoch = (
+                        float(saved.started_at_epoch)
+                        if saved.started_at_epoch is not None and saved.started_at_epoch > 0.0
+                        else None
+                    )
+                    restored_mono = (
+                        time.monotonic() - max(0.0, time.time() - restored_epoch)
+                        if restored_epoch is not None
+                        else None
+                    )
                     self.active_leases[eid] = ActiveExperimentLease(
                         item_id=eid,
                         owner=saved.owner or "",
@@ -1050,6 +1065,8 @@ class ExperimentLeaseTable:
                         interrupted=bool(saved.interrupted),
                         last_cleanup_status=saved.last_cleanup_status,
                         due_at_monotonic=0.0,
+                        started_at_monotonic=restored_mono,
+                        started_at_epoch=restored_epoch,
                         experiment_commands=tuple(saved.experiment_commands),
                         estimated_seconds=saved.estimated_seconds,
                     )
@@ -1196,13 +1213,17 @@ class ExperimentLeaseTable:
             self.fifo_queue.remove(eid)
         self.deferred_until_queue_change.discard(eid)
         mode = self.queued_modes.get(eid, "full")
+        now_mono = time.monotonic()
+        now_epoch = time.time()
         lease = ActiveExperimentLease(
             item_id=eid,
             owner=owner,
             units=chosen_units,
             evaluation_mode=mode,
             note=note,
-            due_at_monotonic=time.monotonic() + 15.0,
+            due_at_monotonic=now_mono + 15.0,
+            started_at_monotonic=now_mono,
+            started_at_epoch=now_epoch,
         )
         self.active_leases[eid] = lease
         self.workflow.exploration_pool.update(
@@ -1276,6 +1297,9 @@ class ExperimentLeaseTable:
         experimenter_name: str,
         experimenter_model: str | None,
         verified_workspace_fingerprint: str | None = None,
+        settled_at_monotonic: float | None = None,
+        settled_at_epoch: float | None = None,
+        fallback_started_monotonic: float | None = None,
     ) -> ExperimentReportSubmission:
         """Validate `<item_dir>/experiment_report.json` + `.md`, update `ExplorationPool`, and free lease."""
         eid = exploration_id.strip()
@@ -1312,24 +1336,68 @@ class ExperimentLeaseTable:
             verified_fp = compute_workspace_fingerprint(Path(item.code_workspace_path))
         else:
             verified_fp = item.submitted_workspace_fingerprint
-        self.active_leases.pop(eid, None)
+
+        end_mono = time.monotonic() if settled_at_monotonic is None else settled_at_monotonic
+        end_epoch = time.time() if settled_at_epoch is None else settled_at_epoch
+        lease = self.active_leases.pop(eid, None)
         if eid in self.fifo_queue:
             self.fifo_queue.remove(eid)
         self.queued_modes.pop(eid, None)
         self.deferred_until_queue_change.clear()
 
+        resolved_commands = (
+            list(submission.experiment_commands)
+            or (
+                list(lease.experiment_commands)
+                if lease is not None and lease.experiment_commands
+                else []
+            )
+            or list(item.experiment_commands)
+        )
+        resolved_estimate = (
+            submission.estimated_seconds
+            if submission.estimated_seconds is not None
+            else (
+                lease.estimated_seconds
+                if lease is not None and lease.estimated_seconds is not None
+                else item.estimated_seconds
+            )
+        )
+        duration_seconds: int | None = None
+        leased_unit_count = max(1, int(item.required_units or 1))
+        if lease is not None:
+            duration_seconds = lease.measured_duration_seconds(
+                now_monotonic=end_mono,
+                now_epoch=end_epoch,
+            )
+            if lease.units:
+                leased_unit_count = max(1, len(lease.units))
+        elif fallback_started_monotonic is not None:
+            raw_span = max(0.0, end_mono - fallback_started_monotonic)
+            duration_seconds = max(1, round(raw_span)) if raw_span > 0.0 else 0
+            leased_unit_count = max(
+                1,
+                min(int(item.required_units or 1), max(1, len(self.resource_units))),
+            )
+
+        pool_updates: dict[str, object] = {
+            "status": "exploring",
+            "experiment_result": str(report_json),
+            "experiment_summary": submission.experiment_summary,
+            "measurements": list(submission.measurements),
+            "experiment_commands": resolved_commands,
+            "estimated_seconds": resolved_estimate,
+            "experimenter_name": experimenter_name,
+            "experimenter_model": experimenter_model,
+            "verified_workspace_fingerprint": verified_fp,
+        }
+        if duration_seconds is not None:
+            pool_updates["experiment_duration_seconds"] = duration_seconds
+            pool_updates["experiment_unit_seconds"] = duration_seconds * leased_unit_count
+
         self.workflow.exploration_pool.update(
             eid,
-            {
-                "status": "exploring",
-                "experiment_result": str(report_json),
-                "experiment_summary": submission.experiment_summary,
-                "measurements": list(submission.measurements),
-                "estimated_seconds": submission.estimated_seconds,
-                "experimenter_name": experimenter_name,
-                "experimenter_model": experimenter_model,
-                "verified_workspace_fingerprint": verified_fp,
-            },
+            pool_updates,
             parent_entries=report.parent_record_entries(),
         )
         if eid == BASELINE_ID and any(
@@ -1348,8 +1416,11 @@ class ExperimentLeaseTable:
         *,
         experimenter_name: str,
         experimenter_model: str | None,
+        fallback_started_monotonic: float | None = None,
     ) -> ExperimentReportSubmission:
         """Compute workspace fingerprint off the event loop before committing `publish_report_from_disk`."""
+        settled_mono = time.monotonic()
+        settled_epoch = time.time()
         eid = exploration_id.strip()
         item = self.workflow.exploration_pool.get(eid)
         verified_fp = (
@@ -1362,6 +1433,9 @@ class ExperimentLeaseTable:
             experimenter_name=experimenter_name,
             experimenter_model=experimenter_model,
             verified_workspace_fingerprint=verified_fp,
+            settled_at_monotonic=settled_mono,
+            settled_at_epoch=settled_epoch,
+            fallback_started_monotonic=fallback_started_monotonic,
         )
 
     def record_baseline_reference_measurements(

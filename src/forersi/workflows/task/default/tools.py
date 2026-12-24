@@ -1219,24 +1219,27 @@ class ExplorerAgent(BaseAgent):
         pre_updates: dict[str, Any] = {}
         if clean_reusable is not None:
             pre_updates["reusable_contributions"] = list(clean_reusable)
-        if pre_updates or record_md:
-            self.workflow.exploration_pool.update(
-                eid,
-                pre_updates or None,
-                record_entry=record_md or None,
-            )
+        continuing = action in ("retry_experiment", "advance_experiment") and not publish
+        reset_mode: Literal["retry", "advance"] | None = (
+            ("advance" if action == "advance_experiment" else "retry") if continuing else None
+        )
+        if pre_updates or record_md or reset_mode is not None:
+            try:
+                self.workflow.exploration_pool.update(
+                    eid,
+                    pre_updates or None,
+                    reset_experiment=reset_mode,
+                    record_entry=record_md or None,
+                )
+            except DOMAIN_TOOL_ERRORS as error:
+                raise ToolError(str(error)) from error
 
-        if action in ("retry_experiment", "advance_experiment") and not publish:
+        if continuing:
             if (
                 eid == BASELINE_ID
                 and not self.workflow.checkpoint.target_profile_baseline_calibrated
             ):
                 self.workflow.checkpoint.baseline_measured_profile_sha256 = None
-            self.workflow.exploration_pool.update(
-                eid,
-                status="exploring",
-                experiment_result=None,
-            )
             slot.feedback = analysis_summary.strip()
             self.step_next_state = ExplorerStep.IMPLEMENT_AND_PROBE
             return {"exploration_id": eid, "next_step": "implement_and_probe"}
@@ -1478,6 +1481,7 @@ class ExperimenterAgent(BaseAgent):
         self.settled_in_turn: set[str] = set()
         self.tracked_in_turn: set[str] = set()
         self.completed_infra_ready: bool = True
+        self.run_turn_started_monotonic: float | None = None
 
         tools = [
             register_agent_tool(self.complete_environment_study),
@@ -1739,6 +1743,13 @@ class ExperimenterAgent(BaseAgent):
                 "invalidated, or paused runs tear down remote compute cleanly."
             )
 
+        live_pool_updates: dict[str, object] = {}
+        if item.status == "queued_for_experiment" and lease is not None:
+            live_pool_updates.update(
+                status="experimenting",
+                experimenter_name=self.agent_name,
+                experimenter_model=self.agent_runtime.agent_config.model,
+            )
         if lease is None:
             try:
                 lease = self.workflow.experiments.claim_units(
@@ -1750,13 +1761,6 @@ class ExperimenterAgent(BaseAgent):
                 )
             except ValueError as error:
                 raise ToolError(str(error)) from error
-        elif item.status == "queued_for_experiment":
-            self.workflow.exploration_pool.update(
-                eid,
-                status="experimenting",
-                experimenter_name=self.agent_name,
-                experimenter_model=self.agent_runtime.agent_config.model,
-            )
         lease.owner = self.agent_name
         lease.pid = pid
         lease.note = note.strip()
@@ -1765,9 +1769,15 @@ class ExperimenterAgent(BaseAgent):
         lease.interrupted = False
         lease.last_cleanup_status = ""
         if experiment_commands:
-            lease.experiment_commands = tuple(experiment_commands)
+            cleaned_cmds = [cmd.strip() for cmd in experiment_commands if str(cmd).strip()]
+            if cleaned_cmds:
+                lease.experiment_commands = tuple(cleaned_cmds)
+                live_pool_updates["experiment_commands"] = cleaned_cmds
         if estimated_seconds is not None:
             lease.estimated_seconds = int(estimated_seconds)
+            live_pool_updates["estimated_seconds"] = int(estimated_seconds)
+        if live_pool_updates:
+            self.workflow.exploration_pool.update(eid, live_pool_updates)
         lease.check_after_seconds = max(1.0, float(check_after_seconds or 10.0))
         lease.due_at_monotonic = time.monotonic() + lease.check_after_seconds
         self.tracked_in_turn.add(eid)
@@ -1876,6 +1886,7 @@ class ExperimenterAgent(BaseAgent):
                 eid,
                 experimenter_name=self.agent_name,
                 experimenter_model=self.agent_runtime.agent_config.model,
+                fallback_started_monotonic=self.run_turn_started_monotonic,
             )
         except DOMAIN_TOOL_ERRORS as error:
             raise ToolError(str(error)) from error

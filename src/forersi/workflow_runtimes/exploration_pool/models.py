@@ -329,9 +329,13 @@ class ExplorationItem(ExplorationSubmission):
         """Return cumulative measured resource-unit-seconds across all evaluations on this node."""
         unit_scale = max(1, self.required_units)
         prior_units = sum(
-            stage.duration_seconds * unit_scale
+            (
+                stage.unit_seconds
+                if stage.unit_seconds is not None
+                else stage.duration_seconds * unit_scale
+            )
             for stage in self.prior_stage_evaluations
-            if stage.duration_seconds > 0
+            if (stage.unit_seconds or stage.duration_seconds) > 0
         )
         latest_units = (
             self.experiment_unit_seconds

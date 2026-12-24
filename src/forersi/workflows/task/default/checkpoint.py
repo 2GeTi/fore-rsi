@@ -84,6 +84,7 @@ class InterruptedRunCheckpoint(BaseModel):
     interrupted: bool = False
     last_cleanup_status: str = ""
     evaluation_mode: EvaluationMode | None = None
+    started_at_epoch: float | None = None
     experiment_commands: list[str] = Field(default_factory=list)
     estimated_seconds: int | None = None
 

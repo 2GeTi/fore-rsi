@@ -27,6 +27,11 @@ from urllib.parse import quote
 from loguru import logger
 
 from forersi.utils.paths import replace_path, write_private_text
+from forersi.workflow_runtimes.experiment_report import (
+    EXPERIMENT_REPORT_FILENAME,
+    EXPERIMENT_REPORT_MARKDOWN_FILENAME,
+    StageEvaluationRecord,
+)
 from forersi.workflow_runtimes.exploration_pool.lineage_queries import build_comparison_catalog
 from forersi.workflow_runtimes.exploration_pool.models import (
     EXPLORATION_DB_FILENAME,
@@ -410,11 +415,17 @@ class ExplorationPool:
         exploration_id: str,
         changes: Mapping[str, object] | None = None,
         *,
+        reset_experiment: Literal["retry", "advance"] | None = None,
         record_entry: str | None = None,
         parent_entries: Mapping[str, str] | None = None,
         **fields: object,
     ) -> ExplorationItem:
         """Update an exploration node, refresh `progress.md`, and append optional item/parent records.
+
+        Pass `reset_experiment="advance"` to archive the completed stage into
+        `prior_stage_evaluations` and `experiment_report.stage-<k>-<tag>.{json,md}`, or
+        `reset_experiment="retry"` to archive the superseded attempt as
+        `experiment_report.attempt-<n>.{json,md}` while resetting current-round evaluation fields.
 
         Write flow (atomic across SQLite and item files):
             BEGIN IMMEDIATE --> merge & validate `ExplorationItem` --> recheck parent DAG & ancestors
@@ -423,11 +434,14 @@ class ExplorationPool:
                 --> append `record_entry` and attributed follow-ups on ancestor items
                 --> COMMIT (or truncate/restore files via `ExitStack`) --> fire `on_update`
         """
-        if not (changes or fields or record_entry or parent_entries):
+        if not (changes or fields or record_entry or parent_entries or reset_experiment):
             return self.get(exploration_id)
         with self.write_transaction() as (database, undo):
             item = self.fetch_item(database, exploration_id)
-            merged_changes: dict[str, object] = {**(changes or {}), **fields}
+            merged_changes: dict[str, object] = {}
+            if reset_experiment is not None:
+                merged_changes.update(self._reset_experiment_round(item, reset_experiment, undo))
+            merged_changes.update({**(changes or {}), **fields})
             now = self.sample_elapsed_seconds()
             is_prior_settled_reuse = (
                 bool(merged_changes.get("reused_from", item.reused_from))
@@ -533,6 +547,99 @@ class ExplorationPool:
                 append_record_file(directory / EXPLORATION_RECORD_FILENAME, record_entry, undo)
             self.append_parent_followups(exploration_id, directory, parents, undo)
         return updated
+
+    def _reset_experiment_round(
+        self,
+        item: ExplorationItem,
+        mode: Literal["retry", "advance"],
+        undo: ExitStack,
+    ) -> dict[str, object]:
+        """Archive active `experiment_report.{json,md}` and reset current-round fields under the write lock."""
+        if item.cleanup_pending:
+            raise ValueError(
+                "Confirm experiment resource cleanup before starting another evaluation round."
+            )
+        if item.status != "exploring":
+            raise ValueError(
+                f"Can only {mode} an 'exploring' node (got status={item.status!r} on #{item.exploration_id})."
+            )
+
+        assert item.exploration_id is not None
+        directory = self.item_directory(item.exploration_id, item.name)
+        report_json = directory / EXPERIMENT_REPORT_FILENAME
+        report_md = directory / EXPERIMENT_REPORT_MARKDOWN_FILENAME
+        has_report_files = report_json.is_file() or report_md.is_file()
+        had_evaluation = bool(
+            item.experiment_result
+            or item.measurements
+            or item.experiment_duration_seconds is not None
+            or has_report_files
+        )
+
+        changes: dict[str, object] = {
+            "status": "exploring",
+            "experiment_result": None,
+            "experiment_summary": None,
+            "measurements": [],
+            "measured_at_seconds": None,
+            "evaluation_step": None,
+            "experiment_duration_seconds": None,
+            "experiment_unit_seconds": None,
+            "experiment_commands": [],
+            "estimated_seconds": None,
+            "verified_workspace_fingerprint": None,
+            "analysis_summary": None,
+            "adopted_conditions": [],
+        }
+
+        archive_stem: str | None = None
+        if mode == "advance":
+            if had_evaluation:
+                history = item.prior_stage_evaluations
+                stage_number = history[-1].stage + 1 if history else 1
+                duration_secs = max(0, item.experiment_duration_seconds or 0)
+                unit_secs = (
+                    max(0, item.experiment_unit_seconds)
+                    if item.experiment_unit_seconds is not None
+                    else (
+                        duration_secs * max(1, item.required_units) if duration_secs > 0 else None
+                    )
+                )
+                stage = StageEvaluationRecord(
+                    stage=stage_number,
+                    duration_seconds=duration_secs,
+                    unit_seconds=unit_secs,
+                    measured_at_seconds=item.measured_at_seconds,
+                    evaluation_step=item.evaluation_step,
+                    measurements=list(item.measurements),
+                )
+                changes["prior_stage_evaluations"] = [*history, stage]
+                if has_report_files:
+                    tag = f"{stage.duration_seconds}s" if stage.duration_seconds else "exploratory"
+                    base_stem = f"experiment_report.stage-{stage.stage}-{tag}"
+                    archive_stem = base_stem
+                    collision_idx = 2
+                    while (directory / f"{archive_stem}.json").exists() or (
+                        directory / f"{archive_stem}.md"
+                    ).exists():
+                        archive_stem = f"{base_stem}-{collision_idx}"
+                        collision_idx += 1
+        elif has_report_files:
+            attempt = 1
+            while (directory / f"experiment_report.attempt-{attempt}.json").exists() or (
+                directory / f"experiment_report.attempt-{attempt}.md"
+            ).exists():
+                attempt += 1
+            archive_stem = f"experiment_report.attempt-{attempt}"
+
+        if archive_stem is not None:
+            for report in (report_json, report_md):
+                if report.is_file():
+                    archive = directory / f"{archive_stem}{report.suffix}"
+                    replace_path(report, archive)
+                    undo.callback(replace_path, archive, report)
+
+        return changes
 
     def append_record(self, exploration_id: str, record_entry: str) -> None:
         """Append Markdown working notes to `record.md` under SQLite's write lock."""

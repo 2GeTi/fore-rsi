@@ -153,6 +153,7 @@ class StageEvaluationRecord(BaseModel):
 
     stage: PositiveInt
     duration_seconds: int = Field(default=0, ge=0)
+    unit_seconds: int | None = Field(default=None, ge=0)
     measured_at_seconds: FiniteFloat | None = Field(default=None, ge=0)
     evaluation_step: PositiveInt | None = None
     measurements: list[ExperimentMetricResult] = Field(default_factory=list)
