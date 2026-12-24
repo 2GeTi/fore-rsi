@@ -8,6 +8,7 @@ from __future__ import annotations
 import re
 from collections import Counter, defaultdict
 from collections.abc import Sequence
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -184,12 +185,12 @@ def render_proposal_expected_targets(
     details: ProgressDetails,
     item: ExplorationItem,
 ) -> list[RenderableType]:
-    """Render `Expected targets` as an aligned borderless table inside `Proposal summary`.
+    """Render `Expected targets` as aligned condition-grouped tables inside `Proposal summary`.
 
-    Columns read `[Condition] Metric | Expected value | vs strongest parent ... vs #0`, sharing the
-    `Measurements` table grammar: parent columns come strongest-first, every comparison cell shows
-    `+5.01% (3900)` (or `(#13 3900)` when it falls back to a measured ancestor), and multi-parent
-    tables wider than the pane split into balanced column chunks.
+    Columns read `Metric | Expected value | vs strongest parent ... vs #0`, sharing the
+    `Measurements` grammar and layout (`render_aligned_comparison_tables`): parent columns come
+    strongest-first and every comparison cell shows `+5.01% (3900)` (or `(#13 3900)` when it falls
+    back to a measured ancestor).
     """
     if item.exploration_id == BASELINE_ID:
         return []
@@ -218,77 +219,159 @@ def render_proposal_expected_targets(
     )
     reference_ids = [*parent_ids, BASELINE_ID]
     avail_width = details.available_content_width()
-    ref_chunks = split_balanced_chunks(reference_ids, max(2, (avail_width - 48) // 20))
-
-    single_condition = len(by_condition) == 1
-    condition_column = not single_condition and all(len(m) <= 2 for m in by_condition.values())
-    grouped = not single_condition and not condition_column
-    blocks: list[RenderableType] = [
+    multi_condition = len(by_condition) > 1
+    headers = [
+        Text(app.tr("Metric"), style="bold dim", no_wrap=True),
+        Text(app.tr("Expected value"), style="bold dim", no_wrap=True),
+        *(
+            format_reference_column_header(
+                details, item, pid, items_by_id=items_by_id, strongest=pid == strongest_id
+            )
+            for pid in reference_ids
+        ),
+    ]
+    groups: list[tuple[RenderableType | None, list[list[Text]]]] = []
+    for condition, expected_rows in by_condition.items():
+        named = multi_condition or condition.strip().lower() not in ("", "default")
+        heading = (
+            MaxWidthBlock(
+                Text(f"◆ {condition}", style=f"bold {COLOR_BLUE}"),
+                max_width=avail_width,
+                indent="  ",
+            )
+            if named
+            else None
+        )
+        rows: list[list[Text]] = []
+        for expected in expected_rows:
+            assert expected.value is not None
+            summary = resolve_parent_metric_anchors(
+                item, comparison_key(expected), items_by_id, allow_reference=True
+            )
+            rows.append(
+                [
+                    format_measurement_metric_cell(
+                        condition, expected, multi_condition=multi_condition, is_zh=is_zh
+                    ),
+                    Text(format_overview_number(expected.value), style="bold", no_wrap=True),
+                    *(
+                        format_expected_target_cell(details, expected, pid, summary=summary)
+                        for pid in reference_ids
+                    ),
+                ]
+            )
+        groups.append((heading, rows))
+    return [
         Text(""),
         MaxWidthBlock(
             Text(app.tr("Expected targets"), style="bold dim"), max_width=avail_width, indent="  "
         ),
+        *render_aligned_comparison_tables(headers, groups, available_width=avail_width),
     ]
-    only_condition = next(iter(by_condition))
-    if single_condition and only_condition.strip().lower() not in ("", "default"):
-        blocks.append(Text(f"  ◆ {only_condition}", style=f"bold {COLOR_BLUE}"))
 
-    for chunk_idx, ref_chunk in enumerate(ref_chunks):
+
+def render_aligned_comparison_tables(
+    headers: Sequence[Text],
+    groups: Sequence[tuple[RenderableType | None, Sequence[Sequence[Text]]]],
+    *,
+    available_width: int,
+) -> list[RenderableType]:
+    """Render `Metric | value | comparisons...` tables with one exact column grid across groups.
+
+    Called by `render_measurements` and `render_proposal_expected_targets`. Each group's heading
+    (`◆ sharegpt_3072in_1024out_c32_n256_l1_screen`) sits above its rows outside the grid, so a long
+    condition name can never widen the metric column, and every group shares the same explicit
+    column widths so values and comparisons line up vertically across conditions. Value and
+    comparison columns always keep their full natural width; comparison columns split into
+    balanced chunks when they cannot all sit beside a readable metric column, and only the metric
+    label ellipsizes on very narrow panes. A lone group keeps its heading above the header row.
+    """
+    all_rows = [row for _, rows in groups for row in rows]
+    natural = [
+        max([headers[col].cell_len, *(row[col].cell_len for row in all_rows)])
+        for col in range(len(headers))
+    ]
+    budget = max(16, available_width - 2)
+    readable_label = min(natural[0], 20)
+
+    def column_gap(chunk: Sequence[int]) -> int:
+        return 3 if len(chunk) >= 3 else 4
+
+    def fixed_width(chunk: Sequence[int]) -> int:
+        return (
+            natural[1] + sum(natural[col] for col in chunk) + column_gap(chunk) * (len(chunk) + 1)
+        )
+
+    comparison_columns = list(range(2, len(headers)))
+    chunks: list[list[int]] = [comparison_columns]
+    for chunk_size in range(len(comparison_columns), 0, -1):
+        chunks = split_balanced_chunks(comparison_columns, chunk_size)
+        if all(readable_label + fixed_width(chunk) <= budget for chunk in chunks):
+            break
+
+    blocks: list[RenderableType] = []
+    for chunk_idx, chunk in enumerate(chunks):
         if chunk_idx > 0:
             blocks.append(Text(""))
-        table = Table(
-            expand=False,
-            padding=(0, 2) if len(ref_chunk) >= 3 else (0, 3),
-            header_style="bold dim",
-            pad_edge=False,
-            box=None,
+        columns = (0, 1, *chunk)
+        widths = [max(4, min(natural[0], budget - fixed_width(chunk))), *natural[1:]]
+        grid = partial(
+            _comparison_grid,
+            headers,
+            columns=columns,
+            widths=widths,
+            gap=column_gap(chunk),
+            width=available_width,
         )
-        if condition_column:
-            table.add_column(app.tr("Condition"), no_wrap=True, style="bold")
-        table.add_column(app.tr("Metric"), min_width=20, no_wrap=True, overflow="ellipsis")
-        table.add_column(app.tr("Expected value"), justify="right", no_wrap=True)
-        for pid in ref_chunk:
-            table.add_column(
-                format_reference_column_header(
-                    details,
-                    item,
-                    pid,
-                    items_by_id=items_by_id,
-                    strongest=pid == strongest_id,
-                ),
-                justify="right",
-                no_wrap=True,
-            )
-        lead_columns = 3 if condition_column else 2
-        for group_idx, (condition, expected_rows) in enumerate(by_condition.items()):
-            if grouped:
-                if group_idx > 0:
-                    table.add_row(*(Text("") for _ in range(lead_columns + len(ref_chunk))))
-                table.add_row(
-                    Text(f"◆ {condition}", style=f"bold {COLOR_BLUE}"),
-                    *(Text("") for _ in range(lead_columns - 1 + len(ref_chunk))),
-                )
-            for row_idx, expected in enumerate(expected_rows):
-                summary = resolve_parent_metric_anchors(
-                    item, comparison_key(expected), items_by_id, allow_reference=True
-                )
-                cells: list[RenderableType] = []
-                if condition_column:
-                    cells.append(Text(condition if row_idx == 0 else ""))
-                cells.append(
-                    format_measurement_metric_cell(
-                        condition, expected, multi_condition=grouped, is_zh=is_zh
-                    )
-                )
-                assert expected.value is not None
-                cells.append(Text(format_overview_number(expected.value), style="bold"))
-                cells.extend(
-                    format_expected_target_cell(details, expected, pid, summary=summary)
-                    for pid in ref_chunk
-                )
-                table.add_row(*cells)
-        blocks.append(MaxWidthBlock(table, max_width=avail_width, indent="  "))
+        if len(groups) == 1:
+            heading, rows = groups[0]
+            if heading is not None:
+                blocks.append(heading)
+            blocks.append(grid(rows, show_header=True))
+            continue
+        blocks.append(grid((), show_header=True))
+        for group_idx, (heading, rows) in enumerate(groups):
+            if group_idx > 0:
+                blocks.append(Text(""))
+            if heading is not None:
+                blocks.append(heading)
+            if rows:
+                blocks.append(grid(rows, show_header=False))
     return blocks
+
+
+def _comparison_grid(
+    headers: Sequence[Text],
+    rows: Sequence[Sequence[Text]],
+    *,
+    columns: Sequence[int],
+    widths: Sequence[int],
+    gap: int,
+    show_header: bool,
+    width: int,
+) -> MaxWidthBlock:
+    """Build one borderless grid over `columns` with fixed `widths` (label left, numbers right).
+
+    Spacing is left-only padding (`gap` cells before every column but the first): Rich's symmetric
+    horizontal padding with `pad_edge=False` shaves one cell off fixed-width columns once a table
+    has four or more columns, which used to clip `Expected value` and `(14.94)` into `…`.
+    """
+    table = Table(
+        box=None,
+        pad_edge=False,
+        expand=False,
+        show_header=show_header,
+        header_style="bold dim",
+        padding=(0, 0, 0, gap),
+    )
+    for position, col in enumerate(columns):
+        if position == 0:
+            table.add_column(headers[col], width=widths[col], no_wrap=True, overflow="ellipsis")
+        else:
+            table.add_column(headers[col], width=widths[col], justify="right", no_wrap=True)
+    for row in rows:
+        table.add_row(*(row[col] for col in columns))
+    return MaxWidthBlock(table, max_width=width, indent="  ")
 
 
 def format_expected_target_cell(
@@ -733,12 +816,8 @@ def render_measurements(details: ProgressDetails, item: ExplorationItem) -> list
             )
 
     avail_width = details.available_content_width()
-    max_ref_cols = max(2, (avail_width - 48) // 20)
-    ref_chunks: list[list[str]] = (
-        split_balanced_chunks(reference_targets, max_ref_cols) if reference_targets else [[]]
-    )
     multi_condition = len(by_condition) > 1
-    single_condition_name = next(iter(by_condition)) if len(by_condition) == 1 else ""
+    is_zh = app.language == "zh"
 
     meas_heading, meas_expanded = details.collapsible_section_heading(
         app.tr("Measurements"),
@@ -752,84 +831,64 @@ def render_measurements(details: ProgressDetails, item: ExplorationItem) -> list
     meas_bar.add_column(no_wrap=True)
     meas_bar.add_column(justify="right", no_wrap=True)
     meas_bar.add_row(meas_heading, build_measurement_color_legend(app.tr))
-    blocks: list[RenderableType] = [MaxWidthBlock(meas_bar, max_width=avail_width)]
-    if single_condition_name:
-        blocks.append(Text(f"  ◆ {single_condition_name}", style=f"bold {COLOR_BLUE}"))
-
-    for chunk_idx, ref_chunk in enumerate(ref_chunks):
-        if chunk_idx > 0:
-            blocks.append(Text(""))
-        table = Table(
-            expand=False,
-            padding=(0, 2) if len(ref_chunk) >= 3 else (0, 3),
-            border_style="dim",
-            header_style="bold dim",
-            pad_edge=False,
-            box=None,
-        )
-        table.add_column(
-            app.tr("Metric"),
-            min_width=24,
-            max_width=max(36, avail_width - 14 - len(ref_chunk) * 18),
-            no_wrap=True,
-            overflow="ellipsis",
-        )
-        table.add_column(app.tr("Measured value"), justify="right", no_wrap=True)
-        for pid in ref_chunk:
-            table.add_column(
-                format_reference_column_header(
-                    details,
-                    item,
-                    pid,
-                    items_by_id=items_by_id,
-                    strongest=pid == strongest_id,
-                ),
-                justify="right",
-                no_wrap=True,
+    headers = [
+        Text(app.tr("Metric"), style="bold dim", no_wrap=True),
+        Text(app.tr("Measured value"), style="bold dim", no_wrap=True),
+        *(
+            format_reference_column_header(
+                details, item, pid, items_by_id=items_by_id, strongest=pid == strongest_id
             )
-
-        blank_row = [Text("") for _ in range(2 + len(ref_chunk))]
-        for group_idx, (condition, group_results) in enumerate(by_condition.items()):
+            for pid in reference_targets
+        ),
+    ]
+    groups: list[tuple[RenderableType | None, list[list[Text]]]] = []
+    for condition, group_results in by_condition.items():
+        if multi_condition:
+            cond_header, cond_expanded = details.collapsible_section_heading(
+                f"◆ {condition}",
+                section_key=f"node:meas_cond:{condition}",
+                subtitle=str(len(group_results)),
+                indent="  ",
+            )
+            heading: RenderableType | None = MaxWidthBlock(cond_header, max_width=avail_width)
+        else:
             cond_expanded = True
-            if multi_condition:
-                if group_idx > 0:
-                    table.add_row(*blank_row)
-                cond_header, cond_expanded = details.collapsible_section_heading(
-                    f"◆ {condition}",
-                    section_key=f"node:meas_cond:{condition}",
-                    subtitle=str(len(group_results)) if len(by_condition) > 1 else "",
+            heading = (
+                MaxWidthBlock(
+                    Text(f"◆ {condition}", style=f"bold {COLOR_BLUE}"),
+                    max_width=avail_width,
                     indent="  ",
                 )
-                cond_row = [
-                    cond_header,
-                    *[Text("") for _ in range(1 + len(ref_chunk))],
-                ]
-                table.add_row(*cond_row)
-            if not cond_expanded:
-                continue
+                if condition.strip()
+                else None
+            )
+        rows: list[list[Text]] = []
+        if cond_expanded:
             for result in group_results:
-                metric_cell = format_measurement_metric_cell(
-                    condition,
-                    result,
-                    multi_condition=multi_condition,
-                    is_zh=(app.language == "zh"),
+                rows.append(
+                    [
+                        format_measurement_metric_cell(
+                            condition, result, multi_condition=multi_condition, is_zh=is_zh
+                        ),
+                        format_measured_value_cell(details, result),
+                        *(
+                            format_reference_comparison_cell(
+                                details,
+                                item,
+                                result,
+                                pid,
+                                items_by_id=items_by_id,
+                                star_strongest=strongest_id is None,
+                            )
+                            for pid in reference_targets
+                        ),
+                    ]
                 )
-                value_cell = format_measured_value_cell(details, result)
-                ref_cells = [
-                    format_reference_comparison_cell(
-                        details,
-                        item,
-                        result,
-                        pid,
-                        items_by_id=items_by_id,
-                        star_strongest=strongest_id is None,
-                    )
-                    for pid in ref_chunk
-                ]
-                table.add_row(metric_cell, value_cell, *ref_cells)
-
-        blocks.append(MaxWidthBlock(table, max_width=avail_width, indent="  "))
-
+        groups.append((heading, rows))
+    blocks: list[RenderableType] = [
+        MaxWidthBlock(meas_bar, max_width=avail_width),
+        *render_aligned_comparison_tables(headers, groups, available_width=avail_width),
+    ]
     if control_entries:
         blocks.append(Text(""))
         blocks.extend(render_collapsible_controls(details, control_entries))

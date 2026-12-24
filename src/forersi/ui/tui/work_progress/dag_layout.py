@@ -82,7 +82,7 @@ type GraphNode = ExplorationItem | Path
 
 BOX_WIDTH = 38
 INNER_WIDTH = BOX_WIDTH - 4
-MAX_ELASTIC_BOX_WIDTH = 54
+MAX_ELASTIC_BOX_WIDTH = 60
 CARD_HEIGHT = 5
 MAX_CARD_METRIC_ROWS = 3
 MAX_BASELINE_CARD_METRIC_ROWS = 8
@@ -149,13 +149,16 @@ FALLBACK_WORD_ABBREVIATIONS: dict[str, str] = {
 FILLER_METRIC_WORDS: frozenset[str] = frozenset(
     {"at", "by", "for", "full", "in", "of", "per", "response", "the", "to"}
 )
-# `(column_gap, significant_figures, show_unit, show_anchor)` tried in order until rows fit.
-CARD_ROW_FIT_STEPS: tuple[tuple[int, int, bool, bool], ...] = (
-    (2, 4, True, True),
-    (1, 4, True, True),
-    (1, 3, True, True),
-    (1, 3, False, True),
-    (1, 3, False, False),
+# `(column_gap, significant_figures, show_unit, show_anchor, show_baseline)` tried in order until
+# rows fit: the trailing cumulative `#0` column folds first so the net parent change always stays.
+CARD_ROW_FIT_STEPS: tuple[tuple[int, int, bool, bool, bool], ...] = (
+    (2, 4, True, True, True),
+    (1, 4, True, True, True),
+    (2, 4, True, True, False),
+    (1, 4, True, True, False),
+    (1, 3, True, True, False),
+    (1, 3, False, True, False),
+    (1, 3, False, False, False),
 )
 
 
@@ -163,9 +166,11 @@ CARD_ROW_FIT_STEPS: tuple[tuple[int, int, bool, bool], ...] = (
 class CardMetricRow:
     """One measured metric line on an exploration card, styled but not yet column-aligned.
 
-    `delta` is the single net change shown on the card (vs the strongest measured parent, else
-    `#0`) and `anchor_id` names what it compares against; `value_style` colors the condition,
-    metric, and value while `delta_style` colors the signed delta on its own semantic channel.
+    `delta` is the net change that colors the row (vs the strongest measured parent, else `#0`)
+    and `anchor_id` names what it compares against; `baseline_delta` is the quiet cumulative
+    change vs `#0`, filled only when `anchor_id` is a non-`#0` parent so `#0` never prints twice.
+    `value_style` colors the condition, metric, and value while `delta_style` colors the signed
+    net delta on its own semantic channel.
     """
 
     condition: str
@@ -174,6 +179,7 @@ class CardMetricRow:
     unit: str
     delta: str
     anchor_id: str
+    baseline_delta: str
     value_style: str
     delta_style: str
 
@@ -984,13 +990,15 @@ def layout_card_rows(
     *,
     inner_width: int = INNER_WIDTH,
 ) -> tuple[Text, ...]:
-    """Align one card's metric rows into `<condition metric>  <value unit>  <delta> #anchor` columns.
+    """Align one card's metric rows into `<label>  <value>  <delta> #anchor  <cumulative> #0` columns.
 
     Called by `ExplorationGraph.card_body_rows` once per card so the 1-3 rows share column
-    widths. Anchor IDs appear only when some row compares against a non-`#0` node. When rows
-    overflow `inner_width`, columns shrink in readability order (`CARD_ROW_FIT_STEPS`: gaps,
-    significant figures, units, anchors) and finally the metric label is ellipsized, so the signed
-    delta always survives narrow 75% cards. Plain stage or status `Text` rows pass through as-is.
+    widths. Anchor IDs appear only when some row compares against a non-`#0` node, and the dim
+    right-aligned cumulative `#0` column only on rows whose anchor is such a parent (other rows
+    leave it blank). When rows overflow `inner_width`, columns shrink in readability order
+    (`CARD_ROW_FIT_STEPS`: gaps, the cumulative column, significant figures, units, anchors) and
+    finally the metric label is ellipsized, so the signed net delta always survives narrow 75%
+    cards. Plain stage or status `Text` rows pass through as-is.
     """
     metric_rows = [row for row in rows if isinstance(row, CardMetricRow)]
     if not metric_rows:
@@ -1005,9 +1013,11 @@ def layout_card_rows(
     ]
     label_width = max(cell_width(label) for label in labels)
     delta_width = max(cell_width(row.delta) for row in metric_rows)
+    baseline_delta_width = max(cell_width(row.baseline_delta) for row in metric_rows)
+    baseline_suffix = f" #{BASELINE_ID}"
 
-    gap, values, anchors, fixed_width = 0, [""], [""], 0
-    for gap, sig_figs, with_unit, with_anchor in CARD_ROW_FIT_STEPS:
+    gap, values, anchors, fixed_width, baseline_column_width = 0, [""], [""], 0, 0
+    for gap, sig_figs, with_unit, with_anchor, with_baseline in CARD_ROW_FIT_STEPS:
         values = [
             format_card_metric(row.value, row.unit if with_unit else "", sig_figs=sig_figs)
             for row in metric_rows
@@ -1017,11 +1027,17 @@ def layout_card_rows(
             for row in metric_rows
         ]
         anchor_width = max(cell_width(anchor) for anchor in anchors)
+        baseline_column_width = (
+            baseline_delta_width + cell_width(baseline_suffix)
+            if with_baseline and anchor_width and baseline_delta_width
+            else 0
+        )
         fixed_width = (
             gap
             + max(cell_width(value) for value in values)
             + (gap + delta_width if delta_width else 0)
             + (1 + anchor_width if anchor_width else 0)
+            + (gap + baseline_column_width if baseline_column_width else 0)
         )
         if label_width + fixed_width <= inner_width:
             break
@@ -1039,8 +1055,15 @@ def layout_card_rows(
         if delta_width:
             line.append(" " * gap)
             line.append(pad_cells(row.delta, delta_width, right=True), style=row.delta_style)
-        if anchor_width and anchor:
-            line.append(f" {anchor}", style="dim")
+        if anchor_width:
+            line.append(f" {pad_cells(anchor, anchor_width)}", style="dim")
+        if baseline_column_width and row.baseline_delta:
+            line.append(
+                " " * gap
+                + pad_cells(row.baseline_delta, baseline_delta_width, right=True)
+                + baseline_suffix,
+                style="dim",
+            )
         line.rstrip()
         aligned.append(line)
     laid_out = iter(aligned)
@@ -1048,7 +1071,7 @@ def layout_card_rows(
 
 
 def format_compact_metric_row(row: CardMetricRow) -> Text:
-    """Format `row` unaligned (`c32 输出吞吐 2155 tok/s +5.2% #14`) for one-line `Overview` summaries."""
+    """Format `row` unaligned (`c32 输出吞吐 2155 tok/s +5.2% #14  +20.8% #0`) for `Overview` lines."""
     line = Text(no_wrap=True)
     label = f"{row.condition} {row.metric}".strip()
     line.append(f"{label} {format_card_metric(row.value, row.unit)}", style=row.value_style)
@@ -1056,6 +1079,8 @@ def format_compact_metric_row(row: CardMetricRow) -> Text:
         line.append(f" {row.delta}", style=row.delta_style)
     if row.anchor_id not in ("", BASELINE_ID):
         line.append(f" #{row.anchor_id}", style="dim")
+        if row.baseline_delta:
+            line.append(f"  {row.baseline_delta} #{BASELINE_ID}", style="dim")
     return line
 
 

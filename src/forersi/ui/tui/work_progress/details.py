@@ -290,9 +290,13 @@ class ProgressDetails(Vertical):
             self.show_selection()
 
     def available_content_width(self) -> int:
-        """Return usable inner character width of `ProgressDetails` for adaptive table layout."""
+        """Return usable inner character width of `ProgressDetails` for adaptive table layout.
+
+        Subtracts the `.detail-pane` horizontal padding (`2 + 2`) and its 1-cell vertical
+        scrollbar so right-aligned table columns never lose their last cell to the scrollbar.
+        """
         raw_width = self.size.width or self.app.size.width or TABLE_MAX_WIDTH
-        return max(72, raw_width - 4)
+        return max(72, raw_width - 5)
 
     def show_selection(self) -> None:
         """Switch `#detail-switcher` to the active tab and refresh its body only if changed."""

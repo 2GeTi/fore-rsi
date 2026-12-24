@@ -995,8 +995,10 @@ class ExplorationGraph(VirtualizedCardCanvas[RenderedCard]):
 
         Falls back to `#0` when the node descends straight from `#0` or no non-`#0` ancestor
         measured this metric. Colors derive from the very delta shown (`gain_tier`), so a row can
-        never read green while it regressed against its parent. Returns the row plus that delta
-        (`None` without any comparison) so callers rank moving rows ahead of flat ones.
+        never read green while it regressed against its parent; when that anchor is a non-`#0`
+        parent the row also carries the quiet cumulative change vs `#0` (official vs official,
+        screen vs `#0`'s same-name screen baseline). Returns the row plus the net delta (`None`
+        without any comparison) so callers rank moving rows ahead of flat ones.
         """
         is_reference = measurement.status == "reference"
         key = comparison_key(measurement)
@@ -1050,6 +1052,11 @@ class ExplorationGraph(VirtualizedCardCanvas[RenderedCard]):
                 else ""
             ),
             anchor_id=anchor_id,
+            baseline_delta=(
+                format_card_delta(measurement.direction, base_gain)
+                if base_gain is not None and anchor_id not in ("", BASELINE_ID)
+                else ""
+            ),
             value_style=value_style,
             delta_style=delta_style,
         )

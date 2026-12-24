@@ -807,7 +807,6 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Baseline": "基线",
     "vs #{id}": "相比 #{id}",
     "vs strongest #{id}": "相比最强 #{id}",
-    "Condition": "工况",
     "Expected value": "预期值",
     "Control baseline": "对照基线",
     "Failed": "失败",
