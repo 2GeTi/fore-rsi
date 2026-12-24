@@ -757,7 +757,11 @@ class BaseAgent:
             post_submit_quota_error: AgentQuotaExhaustedError | None = None
             if not rotated_expired_auth:
                 typed_error, _ = classify_turn_error(
-                    label, error, model_verified=self.model_verified
+                    label,
+                    error,
+                    model_verified=self.ensure_model_verified_from_history(),
+                    configured_model=self.agent_runtime.agent_config.model,
+                    harness=self.agent_runtime.harness_name,
                 )
                 if isinstance(typed_error, AgentQuotaExhaustedError):
                     if await self.agent_runtime.try_reload_mid_turn_credentials():
@@ -1614,7 +1618,11 @@ class BaseAgent:
                     return max(0, attempt - 1), False
                 self.base_workflow.set_harness_auth_required(self.agent_runtime.harness_name, True)
             typed_error, base_delay = classify_turn_error(
-                label, error, model_verified=self.model_verified
+                label,
+                error,
+                model_verified=self.ensure_model_verified_from_history(),
+                configured_model=self.agent_runtime.agent_config.model,
+                harness=self.agent_runtime.harness_name,
             )
             if isinstance(typed_error, AgentContextOverflowError):
                 raise typed_error from error
@@ -2071,6 +2079,18 @@ class BaseAgent:
             conversation_key=conversation_key,
         )
 
+    def ensure_model_verified_from_history(self) -> bool:
+        """Return `self.model_verified`, hydrating from saved on-disk member usage across resumes first."""
+        if self.model_verified:
+            return True
+        if self.agent_runtime.has_saved_member(
+            self.base_workflow.session_directory,
+            self.workgroup.workgroup_name,
+            self.agent_name,
+        ):
+            self.base_workflow.hydrate_member_prompt_trace(self)
+        return self.model_verified
+
     def seed_active_prompt_trace(
         self,
         *,
@@ -2257,10 +2277,21 @@ class BaseAgent:
         self.step_tool_calls = None
         fast = self.base_workflow.shutting_down
         pausing = fast and bool(self.base_workflow.stop_reason)
+        preserve_retired_pane = (
+            not fast
+            and not pausing
+            and not self.agent_runtime.is_entry_pane
+            and bool(self.agent_runtime.workspace_id)
+            and bool(self.agent_runtime.conversation_files())
+        )
         async with AsyncExitStack() as cleanup:
             cleanup.push_async_callback(self.agent_scheduler.release, self)
             cleanup.callback(self.collect_undelivered_messages)
-            cleanup.push_async_callback(self.agent_runtime.close, fast=fast)
+            cleanup.push_async_callback(
+                self.agent_runtime.close,
+                fast=fast,
+                preserve_retired_pane=preserve_retired_pane,
+            )
             if pausing:
                 if self.state != AgentState.QUOTA_EXHAUSTED:
                     await self.set_state(AgentState.PAUSED)
@@ -2278,11 +2309,15 @@ class BaseAgent:
         *,
         sender: "BaseAgent | str | None" = None,
         coalesce_key: str | None = None,
+        recipient: str | None = None,
     ) -> None:
         """Append or coalesce a workflow/teammate notice without interrupting an active turn."""
         sender_label = self.sender_label(sender)
         clean_key = (
             coalesce_key.strip() if isinstance(coalesce_key, str) and coalesce_key.strip() else None
+        )
+        clean_recipient = (
+            recipient.strip() if isinstance(recipient, str) and recipient.strip() else None
         )
         entry: InboxMessage
         if clean_key is not None:
@@ -2308,6 +2343,8 @@ class BaseAgent:
                 "sender": sender_label,
                 "message": message,
             }
+        if clean_recipient is not None:
+            entry["recipient"] = clean_recipient
         self.inbox.append(entry)
         if len(self.inbox) > self.MAX_INBOX_MESSAGES:
             del self.inbox[: -self.MAX_INBOX_MESSAGES]

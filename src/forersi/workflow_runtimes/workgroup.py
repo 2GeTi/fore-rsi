@@ -6,7 +6,6 @@
 from __future__ import annotations
 
 import asyncio
-import re
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import AsyncExitStack, suppress
 from pathlib import Path
@@ -37,42 +36,16 @@ __all__ = [
     "Workgroups",
 ]
 
-_ADDRESSED_MEMBER_TOKEN_RE = re.compile(
-    r"(?:[a-z0-9_-]+/)?"
-    r"((?:explorer|experimenter|maintainer|curator|watchdog|auditor|supervisor|checker)(?:-\d+)+)",
-    flags=re.IGNORECASE,
-)
-_LEADING_SALUTATION_RE = re.compile(
-    r"^\s*(?P<salutation>"
-    r"(?:@?(?:slot-\d+\s*(?:/|\s+)\s*)?"
-    r"(?:[a-z0-9_-]+/)?"
-    r"(?:explorer|experimenter|maintainer|curator|watchdog|auditor|supervisor|checker)(?:-\d+)+"
-    r"(?:\s*(?:[、,/&]|and|与|及|和)\s*"
-    r"@?(?:slot-\d+\s*(?:/|\s+)\s*)?"
-    r"(?:[a-z0-9_-]+/)?"
-    r"(?:explorer|experimenter|maintainer|curator|watchdog|auditor|supervisor|checker)(?:-\d+)+)*)"
-    r")\s*[:：,，]\s*",
-    flags=re.IGNORECASE,
-)
-_WORKER_BROADCAST_RE = re.compile(
-    r"(?:"
-    r"通报全队|全体队友|各位队友|全队广播|队友请注意|"
-    r"供各席位|各席位协同|别的席位别再|其他席位别再|"
-    r"省得后面再有人|凡是预算里还挂着|通报[0-9一二三四五六七八九十两]+条最新进展|"
-    r"\bteam-wide\s+broadcast\b|\bbroadcast\s+to\s+all\b|\ball\s+teammates\b"
-    r")",
-    flags=re.IGNORECASE,
-)
-
 
 class InboxNoticeCheckpoint(BaseModel):
-    """Unread workflow, Watchdog, or Supervisor notice persisted for an agent's next turn on resume."""
+    """Unread workflow, Watchdog, Supervisor, or 1-to-1 peer notice persisted across resume."""
 
     model_config = ConfigDict(extra="forbid")
 
     sender: str = "workflow"
     message: str
     coalesce_key: str | None = None
+    recipient: str | None = None
 
 
 class Workgroup:
@@ -146,11 +119,13 @@ class Workgroup:
         sender = str(entry.get("sender") or "workflow").strip()
         if is_direct_oversight_sender(sender):
             return True
+        raw_recipient = entry.get("recipient")
         return _is_point_to_point_worker_notice_for_seat(
             workgroup_name=self.workgroup_name,
             agent_name=agent_name,
             sender=sender,
             message=raw_message,
+            recipient=raw_recipient if isinstance(raw_recipient, str) else None,
             messages_directory=self.messages_directory,
         )
 
@@ -220,6 +195,9 @@ class Workgroup:
             raw_key = entry.get("coalesce_key")
             if isinstance(raw_key, str) and raw_key.strip():
                 item["coalesce_key"] = raw_key.strip()
+            raw_recipient = entry.get("recipient")
+            if isinstance(raw_recipient, str) and raw_recipient.strip():
+                item["recipient"] = raw_recipient.strip()
             cleaned.append(item)
         if not cleaned:
             return
@@ -493,6 +471,12 @@ class Workgroups(Mapping[str, Workgroup]):
                         and str(entry["coalesce_key"]).strip()
                         else None
                     ),
+                    recipient=(
+                        str(entry["recipient"]).strip()
+                        if isinstance(entry.get("recipient"), str)
+                        and str(entry["recipient"]).strip()
+                        else None
+                    ),
                 )
                 for entry in coalesced
                 if entry.get("message")
@@ -516,6 +500,8 @@ class Workgroups(Mapping[str, Workgroup]):
                 item: InboxMessage = {"sender": notice.sender, "message": notice.message}
                 if notice.coalesce_key:
                     item["coalesce_key"] = notice.coalesce_key
+                if notice.recipient:
+                    item["recipient"] = notice.recipient
                 restored.append(item)
             group.stash_saved_inbox(member_name, restored)
 
@@ -527,66 +513,79 @@ class Workgroups(Mapping[str, Workgroup]):
                 agent.clear_pending_inbox()
 
 
+def _seat_matches_member_identity(
+    *,
+    workgroup_name: str,
+    agent_name: str,
+    candidate_workgroup: str | None,
+    candidate_member: str,
+) -> bool:
+    """Return whether `(candidate_workgroup, candidate_member)` addresses `agent_name`'s seat."""
+    if candidate_workgroup is not None and candidate_workgroup != workgroup_name:
+        return False
+    if candidate_member == agent_name:
+        return True
+    target_prefix, target_seat, _ = parse_member_seat_and_generation(agent_name)
+    cand_prefix, cand_seat, _ = parse_member_seat_and_generation(candidate_member)
+    return cand_prefix == target_prefix and cand_seat == target_seat and target_seat >= 1
+
+
 def _is_point_to_point_worker_notice_for_seat(
     *,
     workgroup_name: str,
     agent_name: str,
     sender: str,
     message: str,
+    recipient: str | None = None,
     messages_directory: Path | None = None,
 ) -> bool:
-    """Return whether a persisted worker-sent notice is a genuine 1-to-1 note for `agent_name`."""
+    """Return whether a persisted worker-sent notice belongs to `agent_name`'s 1-to-1 seat channel."""
     body = strip_self_speaker_prefix(sender, message)
     if not body:
         return False
 
-    target_prefix, target_seat, _ = parse_member_seat_and_generation(agent_name)
-    first_line = body.splitlines()[0][:160]
-    if salutation_match := _LEADING_SALUTATION_RE.match(first_line):
-        addressed_seats = {
-            parse_member_seat_and_generation(tok)[:2]
-            for tok in _ADDRESSED_MEMBER_TOKEN_RE.findall(salutation_match.group("salutation"))
-        }
-        if len(addressed_seats) > 1 or (target_prefix, target_seat) not in addressed_seats:
-            return False
+    clean_recipient = (recipient or "").strip()
+    if clean_recipient:
+        rec_wg, sep, rec_member = clean_recipient.partition("/")
+        return _seat_matches_member_identity(
+            workgroup_name=workgroup_name,
+            agent_name=agent_name,
+            candidate_workgroup=rec_wg.strip() if sep else None,
+            candidate_member=rec_member.strip() if sep else clean_recipient,
+        )
 
-    if _WORKER_BROADCAST_RE.search(body):
+    if messages_directory is None:
+        return False
+    direct_dir = messages_directory / "direct"
+    if not direct_dir.is_dir():
         return False
 
-    if messages_directory is not None and messages_directory.is_dir():
-        has_persisted_channels = any(
-            (messages_directory / name).exists() for name in ("global.md", "workgroups", "direct")
-        )
-        if has_persisted_channels:
-            direct_dir = messages_directory / "direct"
-            if not direct_dir.is_dir():
-                return False
-            normalized_full = " ".join(message.split())
-            normalized_body = " ".join(body.split())
-            probes = tuple(dict.fromkeys(p for p in (normalized_full, normalized_body) if p))
-            matched_direct = False
-            for direct_file in sorted(direct_dir.glob("*.md")):
-                stem = direct_file.stem
-                if "--" in stem:
-                    file_wg, _, file_member = stem.partition("--")
-                    if file_wg != workgroup_name:
-                        continue
-                else:
-                    file_member = stem
-                cand_prefix, cand_seat, _ = parse_member_seat_and_generation(file_member)
-                same_seat = file_member == agent_name or (
-                    cand_prefix == target_prefix and cand_seat == target_seat and target_seat >= 1
-                )
-                if not same_seat:
-                    continue
-                with suppress(OSError, UnicodeError):
-                    channel_norm = " ".join(
-                        direct_file.read_text(encoding="utf-8", errors="replace").split()
-                    )
-                    if any(probe in channel_norm for probe in probes):
-                        matched_direct = True
-                        break
-            if not matched_direct:
-                return False
+    normalized_full = " ".join(message.split())
+    normalized_body = " ".join(body.split())
+    probes = tuple(dict.fromkeys(p for p in (normalized_full, normalized_body) if p))
+    if not probes:
+        return False
 
-    return True
+    for direct_file in sorted(direct_dir.glob("*.md")):
+        stem = direct_file.stem
+        if "--" in stem:
+            file_wg, _, file_member = stem.partition("--")
+            cand_wg: str | None = file_wg
+        else:
+            cand_wg = None
+            file_member = stem
+        if not _seat_matches_member_identity(
+            workgroup_name=workgroup_name,
+            agent_name=agent_name,
+            candidate_workgroup=cand_wg,
+            candidate_member=file_member,
+        ):
+            continue
+        with suppress(OSError, UnicodeError):
+            channel_norm = " ".join(
+                direct_file.read_text(encoding="utf-8", errors="replace").split()
+            )
+            if any(probe in channel_norm for probe in probes):
+                return True
+
+    return False

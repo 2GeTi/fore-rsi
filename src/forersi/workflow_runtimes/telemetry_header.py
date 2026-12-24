@@ -43,10 +43,7 @@ from forersi.workflow_runtimes import (
 from forersi.workflow_runtimes import metric_comparisons as mc
 from forersi.workflow_runtimes import oversight_spend as spend_mod
 from forersi.workflow_runtimes import workspace_change_ledger as ledger_mod
-from forersi.workflow_runtimes.experiment_report import (
-    EXPERIMENT_REPORT_FILENAME,
-    ExperimentMetricResult,
-)
+from forersi.workflow_runtimes.experiment_report import EXPERIMENT_REPORT_FILENAME
 from forersi.workflow_runtimes.exploration_pool import ExplorationItem, ExplorationPool
 from forersi.workflow_runtimes.inflight_pulse import MemberInFlightPulse
 from forersi.workflow_runtimes.knowledge_base import KnowledgeBase
@@ -360,15 +357,25 @@ def build_zero_prose_telemetry_header(
                 promo_entries.append(f"#{ieid} (unmeasured)")
                 continue
             usuf = f" {prim.unit}" if prim.unit else ""
-            rid = it.provisioned_from_parent_id or (
-                it.parent_exploration_ids[0] if it.parent_exploration_ids else BASELINE_ID
+            p_summary = mc.resolve_parent_metric_anchors(
+                it,
+                mc.comparison_key(prim),
+                ctx.items_by_id,
+                same_run_controls=prim.parents,
             )
-            rval = _ancestor_metric_val(rid, prim, ctx.items_by_id, frontier.baselines_by_key)
-            if (
-                rval is None
-                and (fb := frontier.baselines_by_key.get(mc.comparison_key(prim))) is not None
-            ):
+            strongest_p = p_summary.strongest_parent
+            if strongest_p is not None:
+                rid, rval = strongest_p.resolved_id, strongest_p.value
+                r_lbl = (
+                    f"strongest parent #{rid}"
+                    if len(p_summary.anchors) > 1
+                    else (f"ancestor #{rid}" if strongest_p.is_ancestor_fallback else f"#{rid}")
+                )
+            elif (fb := frontier.baselines_by_key.get(mc.comparison_key(prim))) is not None:
                 rid, rval = fb.source.exploration_id, fb.value
+                r_lbl = f"#{rid}"
+            else:
+                rid, rval, r_lbl = BASELINE_ID, None, f"#{BASELINE_ID}"
             v_txt = f"{mc.format_landmark_number(prim.value)}{usuf}"
             if rval is None:
                 promo_entries.append(f"#{ieid} {v_txt}")
@@ -376,7 +383,7 @@ def build_zero_prose_telemetry_header(
                 pct = mc.relative_improvement_percent(prim, rval)
                 p_txt = f" / {mc.format_improvement_percent(pct)}" if pct is not None else ""
                 promo_entries.append(
-                    f"#{ieid} {v_txt} ({mc.format_landmark_number(prim.value - rval, signed=True)}{usuf}{p_txt} vs #{rid})"
+                    f"#{ieid} {v_txt} ({mc.format_landmark_number(prim.value - rval, signed=True)}{usuf}{p_txt} vs {r_lbl})"
                 )
         promos = ", ".join(promo_entries) or "none yet"
         streak_parts: list[str] = []
@@ -615,7 +622,7 @@ def build_global_situation_snapshot(workflow: TaskPoolWorkflow) -> str:
 
     agent_lines: list[str] = []
     for m, e in ctx.agent_states.items():
-        if e.get("role") != "Coordinator":
+        if e.get("role") != "Coordinator" and e.get("state") != "retired":
             raw_ids = e.get("item_ids")
             its = (
                 ", ".join(f"`#{i}`" for i in raw_ids)
@@ -994,7 +1001,7 @@ def _summarize_evaluation_queue_backlog(
     *,
     now_epoch: float | None = None,
 ) -> tuple[dict[str, int], str]:
-    """Compute evaluation-queue backlog, oldest wait age, idle-GPU gap, and estimated drain time."""
+    """Compute evaluation-queue backlog, oldest wait age, idle-unit gap, and estimated drain time."""
     now = time.time() if now_epoch is None else now_epoch
     cur_elapsed = float(ctx.eff_budget.effective_elapsed_seconds or ctx.usage.active_seconds or 0.0)
     exploring_n = sum(1 for it in ctx.items if it.status == "exploring")
@@ -1207,6 +1214,8 @@ def _build_skills_and_diagnostic_artifacts_line(ctx: _SessionTelemetryContext) -
     role_mounts: dict[str, set[str]] = {}
     role_has_unfiltered: dict[str, bool] = {}
     for m_key, m_entry in ctx.agent_states.items():
+        if m_entry.get("state") == "retired":
+            continue
         role_name = str(m_entry.get("role") or "").strip()
         if not role_name or role_name in ("Coordinator", "Checker"):
             continue
@@ -1991,8 +2000,6 @@ def _build_inspected_nodes_lines(
                             out.append(
                                 f"    * prior stage {st.stage} ({st.duration_seconds}s{at_txt}{st_eff}): {', '.join(s_parts)}"
                             )
-                    u_parents = list(dict.fromkeys(item.parent_exploration_ids))
-                    non_base_p = any(pid != BASELINE_ID for pid in u_parents)
                     for m in item.measurements[:6]:
                         m_key, usuf = mc.comparison_key(m), (f" {m.unit}" if m.unit else "")
                         val_txt = (
@@ -2002,35 +2009,78 @@ def _build_inspected_nodes_lines(
                         )
                         comps: list[str] = []
                         if eid != BASELINE_ID and m.value is not None:
+                            allow_ref = m.status == "reference"
+                            p_summary = mc.resolve_parent_metric_anchors(
+                                item,
+                                m_key,
+                                ctx.items_by_id,
+                                same_run_controls=m.parents,
+                                allow_reference=allow_ref,
+                                candidate_is_reference=allow_ref,
+                            )
+                            strongest_p = p_summary.strongest_parent
+                            if m.status in ("valid", "reference") and strongest_p is not None:
+                                sp_pct = mc.relative_improvement_percent(
+                                    m,
+                                    strongest_p.value,
+                                    allow_reference=True,
+                                )
+                                if sp_pct is not None:
+                                    sp_delta = mc.format_landmark_number(
+                                        m.value - strongest_p.value,
+                                        signed=True,
+                                    )
+                                    sp_tag = (
+                                        f"strongest parent #{strongest_p.resolved_id}"
+                                        if len(p_summary.anchors) > 1
+                                        else (
+                                            f"nearest ancestor #{strongest_p.resolved_id}"
+                                            if strongest_p.is_ancestor_fallback
+                                            else f"parent #{strongest_p.resolved_id}"
+                                        )
+                                    )
+                                    comps.append(
+                                        f"{mc.format_improvement_percent(sp_pct)} ({sp_delta}{usuf}) vs {sp_tag} ({mc.format_landmark_number(strongest_p.value)}{usuf})"
+                                    )
+                                for anc in p_summary.anchors:
+                                    if anc.resolved_id == strongest_p.resolved_id:
+                                        continue
+                                    anc_pct = mc.relative_improvement_percent(
+                                        m,
+                                        anc.value,
+                                        allow_reference=True,
+                                    )
+                                    if anc_pct is not None and len(comps) < 3:
+                                        anc_lbl = (
+                                            f"ancestor #{anc.resolved_id}"
+                                            if anc.is_ancestor_fallback
+                                            else f"parent #{anc.resolved_id}"
+                                        )
+                                        comps.append(
+                                            f"{mc.format_improvement_percent(anc_pct)} vs {anc_lbl} ({mc.format_landmark_number(anc.value)}{usuf})"
+                                        )
                             base = frontier.baselines_by_key.get(m_key)
                             base_eid = base.source.exploration_id if base is not None else ""
                             if (
                                 base is not None
-                                and m.status == "valid"
-                                and (g0 := mc.improvement_percent(m, base)) is not None
-                            ):
-                                comps.append(
-                                    f"{mc.format_improvement_percent(g0)} vs #{base_eid} ({mc.format_landmark_number(base.value)}{usuf})"
-                                )
-                            if m.status == "valid":
-                                for pid in (
-                                    p
-                                    for p in u_parents
-                                    if p != base_eid and (p != BASELINE_ID or not non_base_p)
-                                ):
-                                    pval = _ancestor_metric_val(
-                                        pid, m, ctx.items_by_id, frontier.baselines_by_key
+                                and m.status in ("valid", "reference")
+                                and (
+                                    g0 := mc.improvement_percent(
+                                        m,
+                                        base,
+                                        allow_reference=allow_ref,
                                     )
-                                    if (
-                                        pval is not None
-                                        and (pct := mc.relative_improvement_percent(m, pval))
-                                        is not None
-                                    ):
-                                        comps.append(
-                                            f"{mc.format_improvement_percent(pct)} vs parent #{pid} ({mc.format_landmark_number(pval)}{usuf})"
-                                        )
-                                    if len(comps) >= 4:
-                                        break
+                                )
+                                is not None
+                            ):
+                                cum_tag = (
+                                    f"#{base_eid} cumulative"
+                                    if strongest_p is not None and base_eid == BASELINE_ID
+                                    else f"#{base_eid}"
+                                )
+                                comps.append(
+                                    f"{mc.format_improvement_percent(g0)} vs {cum_tag} ({mc.format_landmark_number(base.value)}{usuf})"
+                                )
                             comps.extend(
                                 _format_anchor_delta(d)
                                 for d in evaluate_landmark_gaps(
@@ -2089,27 +2139,6 @@ def _build_inspected_nodes_lines(
                 for ln in render_ns(item, p=root_base, lbl="baseline #0 (cumulative)", patch=False)
             )
     return out
-
-
-def _ancestor_metric_val(
-    ref_id: str,
-    measurement: ExperimentMetricResult,
-    items_by_id: Mapping[str, ExplorationItem],
-    baselines_by_key: Mapping[ComparisonKey, MeasuredBaseline],
-) -> float | None:
-    """Resolve `ref_id`'s valid measured value for `measurement` from controls, `#0`, or pool items."""
-    for ctrl in measurement.parents:
-        if ctrl.exploration_id == ref_id:
-            return ctrl.value
-    m_key = mc.comparison_key(measurement)
-    if ref_id == BASELINE_ID:
-        base = baselines_by_key.get(m_key)
-        return base.value if base is not None else None
-    parent = items_by_id.get(ref_id)
-    for pm in parent.measurements if parent is not None else ():
-        if mc.comparison_key(pm) == m_key and pm.status == "valid" and pm.value is not None:
-            return pm.value
-    return None
 
 
 def _format_anchor_delta(delta: AnchorDelta, *, floor_source: bool = False) -> str:

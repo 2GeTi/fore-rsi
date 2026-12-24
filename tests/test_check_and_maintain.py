@@ -784,7 +784,7 @@ async def test_forersi_maintain_worktree_lifecycle_slice_relay_and_fast_pulse(
             repository_root=forersi_root,
         )
         assert "Before you settle this step:" in second_prompt
-        reg_file = working_register_path(sess_dir)
+        reg_file = working_register_path(sess_dir, "maintainers/maintainer-1")
         disk_register = reg_file.read_text(encoding="utf-8").strip()
         assert "slice-old" not in disk_register
         assert "slice-2: verify pulse" in disk_register

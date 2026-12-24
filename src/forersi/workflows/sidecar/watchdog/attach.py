@@ -9,6 +9,7 @@ import asyncio
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from forersi.agent_runtimes import canonical_harness_name
 from forersi.config import WorkflowConfig
 from forersi.workflow_runtimes.subworkflows import subworkflows_directory
 from forersi.workflow_runtimes.task import TaskRevision, TaskSubmission
@@ -218,13 +219,40 @@ def build_watchdog_sidecar_submission(
     if not any(alloc.quota != 0 for alloc in raw_watchdog_allocs):
         return None
 
+    auditor_allocs = [
+        alloc.model_copy(update={"quota": 1 if alloc.quota != 0 else 0})
+        for alloc in raw_watchdog_allocs
+    ]
+    default_harness = canonical_harness_name(parent.default_agent_config.harness)
+    seen_models = {
+        (
+            canonical_harness_name(a.harness) if a.harness is not None else default_harness,
+            a.model,
+            a.effort,
+        )
+        for a in auditor_allocs
+    }
+    for donor_role, donor_allocs in effective_roles.items():
+        if donor_role in ("Coordinator", "Watchdog"):
+            continue
+        for donor in donor_allocs:
+            donor_key = (
+                canonical_harness_name(donor.harness)
+                if donor.harness is not None
+                else default_harness,
+                donor.model,
+                donor.effort,
+            )
+            if donor_key in seen_models:
+                continue
+            seen_models.add(donor_key)
+            auditor_allocs.append(
+                donor.model_copy(update={"quota": 0, "specialty": "", "skills": ()})
+            )
     sidecar_team = parent_sub.agent_team.model_copy(
         update={
             "roles": {
-                AuditorAgent.role_name: [
-                    alloc.model_copy(update={"quota": 1 if alloc.quota != 0 else 0})
-                    for alloc in raw_watchdog_allocs
-                ],
+                AuditorAgent.role_name: auditor_allocs,
             },
         }
     )

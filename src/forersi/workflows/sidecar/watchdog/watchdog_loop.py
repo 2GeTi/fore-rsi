@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
 from mcp.server.mcpserver.exceptions import ToolError
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 from forersi.agent_runtimes.tool_mcp import register_agent_tool
 from forersi.config import AgentConfig, WorkflowConfig
@@ -105,7 +105,6 @@ ANOMALY_POLL_SECONDS = 0.4
 _DEFAULT_WATCHDOG_STEP_CHURN_CALLS = 40
 _DEFAULT_WATCHDOG_MICRO_SLICE_READS = 16
 _DEFAULT_WATCHDOG_UNPROBED_WRITES = 6
-_DEFAULT_WATCHDOG_WORKSPACE_GROWTH_LINES = 200
 _IDLE_QUEUE_LAUNCH_GRACE_SECONDS = 90
 _WATCHDOG_WATERMARK_FIELDS: tuple[str, ...] = (
     "seen_target_profile_ready",
@@ -157,16 +156,28 @@ class WatchdogWakePolicy(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
+    @model_validator(mode="before")
+    @classmethod
+    def _strip_retired_growth_fields(cls, data: object) -> object:
+        """Drop retired mid-turn workspace-growth threshold keys from older `checkpoint.json` files."""
+        if isinstance(data, Mapping) and (
+            "min_workspace_growth_added_lines" in data or "min_workspace_untracked_files" in data
+        ):
+            cleaned = dict(data)
+            cleaned.pop("min_workspace_growth_added_lines", None)
+            cleaned.pop("min_workspace_untracked_files", None)
+            return cleaned
+        return data
+
     min_quiet_seconds: int = Field(
         default=180,
         ge=0,
         le=1800,
         description=(
             "Routine quiet window in seconds (defaults to `180`s; pass `0` to disable) during which "
-            "non-emergency routine signals (`step_churn`, `micro_slice`, `workspace_growth`, "
-            "`unprobed_edits`, routine `operator_intent_updated`, and single-node settlements below "
-            "`settle_batch_size`) stay buffered at zero tokens so healthy workers can finish coding "
-            "and probing undisturbed."
+            "non-emergency routine signals (`step_churn`, `micro_slice`, `unprobed_edits`, routine "
+            "`operator_intent_updated`, and single-node settlements below `settle_batch_size`) stay "
+            "buffered at zero tokens so healthy workers can finish coding and probing undisturbed."
         ),
     )
     step_churn_tool_calls: int | None = Field(
@@ -195,14 +206,6 @@ class WatchdogWakePolicy(BaseModel):
             "(`0` disables; defaults to `6` when omitted)."
         ),
     )
-    min_workspace_growth_added_lines: int | None = Field(
-        default=None,
-        ge=0,
-        description=(
-            "Override uncommitted workspace added-line growth watermark before waking "
-            "(`0` disables; defaults to `200` when omitted)."
-        ),
-    )
     focus_members: list[SingleLineText] = Field(
         default_factory=list,
         description=(
@@ -215,7 +218,7 @@ class WatchdogWakePolicy(BaseModel):
         description=(
             "Target `<workgroup>/<agent>` (or `<agent>`) members whose current `(step, item_ids)` "
             "turn you already inspected and approved, incrementally merging with existing active "
-            "snoozes to suppress routine churn, slice, and workspace-growth wakeups until "
+            "snoozes to suppress routine churn, slice, and unprobed-edit wakeups until "
             "`(step, item_ids)` changes."
         ),
     )
@@ -1243,7 +1246,7 @@ async def wait_for_watchdog_anomaly(
             workflow.checkpoint.seen_experiment_blocker = target_blocker
             reasons.append(f"exploration_pool_blocked({target_blocker})")
 
-        # 0b. Priority-0 evaluation throughput & idle-GPU gap circuit breakers (never masked by
+        # 0b. Priority-0 evaluation throughput & idle-unit gap circuit breakers (never masked by
         #     `in_quiet_window`; automatically lift any active `Experimenter` step-snooze).
         if items:
             q_metrics = await asyncio.to_thread(
@@ -2151,12 +2154,6 @@ def format_active_wake_policy_summary(
             if policy.min_unprobed_writes == 0
             else f"unprobed-writes threshold {policy.min_unprobed_writes}"
         )
-    if policy.min_workspace_growth_added_lines is not None:
-        parts.append(
-            "workspace-growth wakeup disabled"
-            if policy.min_workspace_growth_added_lines == 0
-            else f"workspace-growth threshold +{policy.min_workspace_growth_added_lines} lines"
-        )
     if policy.settle_batch_size > 1:
         parts.append(f"settle batch size {policy.settle_batch_size}")
     if not policy.wake_on_intent_update:
@@ -2175,11 +2172,6 @@ def format_active_wake_policy_summary(
 
 def _build_inflight_criteria(policy: WatchdogWakePolicy) -> InFlightWakeCriteria:
     """Translate `WatchdogWakePolicy` into an `InFlightWakeCriteria` snapshot."""
-    growth_lines = (
-        policy.min_workspace_growth_added_lines
-        if policy.min_workspace_growth_added_lines is not None
-        else _DEFAULT_WATCHDOG_WORKSPACE_GROWTH_LINES
-    )
     return InFlightWakeCriteria(
         step_churn_tool_calls=(
             policy.step_churn_tool_calls
@@ -2196,8 +2188,6 @@ def _build_inflight_criteria(policy: WatchdogWakePolicy) -> InFlightWakeCriteria
             if policy.min_unprobed_writes is not None
             else _DEFAULT_WATCHDOG_UNPROBED_WRITES
         ),
-        min_workspace_growth_added_lines=growth_lines,
-        min_workspace_untracked_files=0 if growth_lines == 0 else 4,
     )
 
 

@@ -1,12 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Workflow-neutral non-compressed Live Working Register (`runtime/working_register.md`).
+"""Workflow-neutral non-compressed Live Working Register (`runtime/registers/<member>.md`).
 
 Maintains an in-place overwritten (zero chronological diary bloat, zero arbitrary line-count
-caps) live working register per session and appends a plain conversational closing note at the
-three 100% prefix-KV-cache-safe physical boundaries across all four CLI harnesses (`codex`,
-`claude_code`, `antigravity`, `pi`):
+caps) live working register isolated per active member (falling back to `runtime/working_register.md`
+when no member is specified) and appends a plain conversational closing note at the three 100%
+prefix-KV-cache-safe physical boundaries across all four CLI harnesses (`codex`, `claude_code`,
+`antigravity`, `pi`):
   1. The end of every small-step `StateGraph` prompt (`ExplorerPoolDriver`, `RsiDefaultWorkflow`,
      `ForersiMaintainWorkflow`);
   2. The end of the next prompt dispatched after context compaction (`BaseAgent`);
@@ -26,7 +27,6 @@ from pathlib import Path
 from forersi.config import WorkflowConfig
 from forersi.utils.paths import write_private_text
 from forersi.workflow_runtimes.exploration_pool import (
-    ACTIVE_EXPLORATION_STATUSES,
     EXPLORATION_DB_FILENAME,
     EXPLORATIONS_DIR_NAME,
     ExplorationItem,
@@ -69,21 +69,30 @@ OPERATOR_INTENT_DELTA_HEADING = "# Task Requirements Update (`shared/operator_in
 PERIODIC_PRINCIPLE_REPLENISH_STRIDE = 6
 STAGNATION_PRINCIPLE_REPLENISH_STEP = 4
 WORKING_REGISTER_FILENAME = "working_register.md"
+_WORKING_REGISTERS_DIR_NAME = "registers"
 WORKING_REGISTER_NOTE_FILENAME = "working_register_notes.md"
 WORKING_REGISTER_HEADING = WorkflowConfig.WORKING_REGISTER_HEADING
+_MEMBER_SLUG_SANITIZE_RE = re.compile(r"[^A-Za-z0-9_.-]+")
 PROBE_CMD_RE = re.compile(
     r"`([^`\n]{6,220})`|(?:^|\n)\s*(?:\$\s*)?((?:pytest|uv run|python|bash|mpirun|cargo|bench|eval|\./)[^\n]{2,200})",
     re.IGNORECASE,
 )
 
 
-def working_register_path(session_directory: Path) -> Path:
-    """Return `<session>/runtime/working_register.md`."""
-    return (
-        session_directory.expanduser().resolve()
-        / WorkflowConfig.RUNTIME_DIR_NAME
-        / WORKING_REGISTER_FILENAME
-    )
+def working_register_path(
+    session_directory: Path,
+    active_member: str | None = None,
+) -> Path:
+    """Return `<session>/runtime/registers/<member>.md` when `active_member` is given, else `runtime/working_register.md`."""
+    runtime_dir = session_directory.expanduser().resolve() / WorkflowConfig.RUNTIME_DIR_NAME
+    if active_member and active_member.strip():
+        slug = _MEMBER_SLUG_SANITIZE_RE.sub(
+            "--",
+            active_member.strip().strip("/"),
+        ).strip("-")
+        if slug:
+            return runtime_dir / _WORKING_REGISTERS_DIR_NAME / f"{slug}.md"
+    return runtime_dir / WORKING_REGISTER_FILENAME
 
 
 def match_sensitive_principle_paths(
@@ -640,15 +649,30 @@ def collect_pool_register_state(
             baseline_lines = raw_total
 
     target_ws = active_workspace_override
+    target_prefix = "Active workspace"
     target_label = "worktree"
     target_static_fp: str | None = None
-    if target_ws is None:
+    if target_ws is not None:
+        resolved_override = target_ws.expanduser().resolve()
+        matched_item = next(
+            (
+                it
+                for it in reversed(items)
+                if it.exploration_id is not None
+                and it.code_workspace_path
+                and Path(it.code_workspace_path).expanduser().resolve() == resolved_override
+            ),
+            None,
+        )
+        if matched_item is not None and matched_item.exploration_id is not None:
+            target_label = f"#{matched_item.exploration_id}"
+    else:
         lead_item = next(
             (
                 it
                 for it in reversed(items)
                 if it.exploration_id != BASELINE_ID
-                and it.status in (*ACTIVE_EXPLORATION_STATUSES, "mature")
+                and it.status == "mature"
                 and it.code_workspace_path
                 and Path(it.code_workspace_path).is_dir()
             ),
@@ -656,6 +680,11 @@ def collect_pool_register_state(
         )
         if lead_item is not None and lead_item.code_workspace_path:
             target_ws = Path(lead_item.code_workspace_path)
+            target_prefix = (
+                "Baseline workspace"
+                if lead_item.exploration_id == BASELINE_ID
+                else "Latest mature frontier workspace"
+            )
             target_label = f"#{lead_item.exploration_id}"
             if lead_item.status in ("mature", "retired"):
                 target_static_fp = (
@@ -683,7 +712,7 @@ def collect_pool_register_state(
             else ""
         )
         footprint_lines.append(
-            f"- Workspace `{target_label}` (`{target_ws}`): {fp['source_files']} source files, "
+            f"- {target_prefix} `{target_label}` (`{target_ws}`): {fp['source_files']} source files, "
             f"{fp['total_lines']} total lines{delta_clause} | Largest files: {top_desc}"
         )
 
@@ -836,7 +865,7 @@ def build_and_persist_working_register(
             lines.append(f"- `{std_path}`")
 
     rendered = "\n".join(lines).rstrip() + "\n"
-    reg_file = working_register_path(resolved_session)
+    reg_file = working_register_path(resolved_session, active_member)
     with suppress(OSError):
         reg_file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         write_private_text(reg_file, rendered)
@@ -916,7 +945,7 @@ def _build_compact_working_register_pointer(
 ) -> str:
     """Build a 2-4 line disk-pointer tail for uncompacted ordinary intermediate steps."""
     resolved_session = session_directory.expanduser().resolve()
-    reg_file = working_register_path(resolved_session)
+    reg_file = working_register_path(resolved_session, active_member)
     focus_bits: list[str] = [f"session=`{resolved_session.name}`"]
     if active_member:
         focus_bits.append(f"member=`{active_member}`")

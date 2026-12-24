@@ -765,12 +765,17 @@ class ExplorerAgent(BaseAgent):
                         "or `SharedCache` paths under `cache/repos/...` and `cache/literature/...` "
                         "(leave `external_refs=[]` when no external source applies)."
                     )
+            normalized_units = self._validate_requested_experiment_units(
+                required_units,
+                is_baseline=is_baseline,
+                enforce_inventory_bound=(not is_baseline),
+            )
             sub = ExplorationSubmission(
                 name=name.strip(),
                 description=description.strip(),
                 parent_exploration_ids=parents,
                 code_workspace_path=code_workspace_path,
-                required_units=max(1, int(required_units)),
+                required_units=normalized_units,
                 target_metrics=target_metrics or [],
                 mechanism_family=clean_family,
                 external_refs=clean_refs,
@@ -1013,7 +1018,12 @@ class ExplorerAgent(BaseAgent):
                 )
         spec_md = self.read_draft_text(self.spec_draft_path) or item.experiment_spec
 
-        updates: dict[str, Any] = {"required_units": max(1, int(required_units))}
+        normalized_units = self._validate_requested_experiment_units(
+            required_units,
+            is_baseline=(eid == BASELINE_ID),
+            enforce_inventory_bound=bool(has_experiment and self.workflow.has_team_experimenter()),
+        )
+        updates: dict[str, Any] = {"required_units": normalized_units}
         if target_metrics is not None:
             updates["target_metrics"] = target_metrics
         if mechanism_family is not None:
@@ -1219,7 +1229,17 @@ class ExplorerAgent(BaseAgent):
         )
         if direct_full_queue:
             if required_units is not None and required_units >= 1:
-                pre_updates["required_units"] = int(required_units)
+                pre_updates["required_units"] = self._validate_requested_experiment_units(
+                    required_units,
+                    is_baseline=False,
+                    enforce_inventory_bound=True,
+                )
+            else:
+                self._validate_requested_experiment_units(
+                    item.required_units,
+                    is_baseline=False,
+                    enforce_inventory_bound=True,
+                )
             if target_metrics is not None:
                 pre_updates["target_metrics"] = target_metrics
             if spec_md:
@@ -1482,6 +1502,43 @@ class ExplorerAgent(BaseAgent):
                 "turn instead."
             )
 
+    def _validate_requested_experiment_units(
+        self,
+        requested_units: int,
+        *,
+        is_baseline: bool,
+        enforce_inventory_bound: bool,
+    ) -> int:
+        """Normalize `required_units >= 1` and reject requests exceeding total logical evaluation units."""
+        normalized = max(1, int(requested_units))
+        if not self.workflow.has_team_experimenter():
+            return normalized
+        unit_inventory = dict(self.workflow.experiments.resource_units)
+        total_units = len(unit_inventory)
+        rev = self.workflow.task.current_task
+        has_explicit_revision_units = bool(
+            rev is not None and rev.task_submission.constraints.resources.experiment_resources.units
+        )
+        inventory_settled = (
+            self.workflow.experiments.runbook_ready
+            or has_explicit_revision_units
+            or list(unit_inventory) != ["default"]
+        )
+        if (
+            (enforce_inventory_bound or inventory_settled)
+            and (not is_baseline or inventory_settled)
+            and total_units >= 1
+            and normalized > total_units
+        ):
+            raise ToolError(
+                f"`required_units={normalized}` exceeds this session's total logical evaluation "
+                f"units (`total_units={total_units}`, configured `experiment_resources.units`: "
+                f"{unit_inventory}). Each logical unit represents an assignable evaluation slot "
+                "(which may already bundle multiple accelerators or hosts); pass `required_units` "
+                f"between 1 and {total_units}."
+            )
+        return normalized
+
     def _retire_superseded_queued_items(
         self,
         supersede_ids: Sequence[str],
@@ -1632,10 +1689,11 @@ class ExperimenterAgent(BaseAgent):
         """Complete `STUDY_ENVIRONMENT` after writing `shared/experiment_runbook.md`.
 
         Pass `infra_ready=False` during idle `proactive_frontier_infra` turns whenever any
-        evaluation-acceleration or diagnostic item (`shared/findings.json`, live hot-reload or
-        resident warm-reuse harness, sublayer `<5s` replay snapshot, or `#0` fast-screen reference
-        baselines) still remains unverified on disk; pass `infra_ready=True` only once every
-        applicable checklist artifact exists on disk for the current frontier.
+        applicable evaluation-acceleration or diagnostic item (`#0` fast-screen reference
+        baselines, mounted diagnostic outputs such as `shared/findings.json`, resident warm-reuse
+        or live-reload harnesses, or fast component/stage replay fixtures) remains unverified on
+        disk; pass `infra_ready=True` only once every applicable checklist artifact exists on disk
+        for the current frontier.
         """
         self.require_tool_submission("complete_environment_study")
         if not self.workflow.runbook_path.is_file():

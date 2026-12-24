@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING, ClassVar, Literal, TypeVar
 
 from loguru import logger
 
+from forersi.agent_runtimes import canonical_harness_name
 from forersi.agent_runtimes.base_runtime import AgentRuntime
 from forersi.agent_runtimes.usage import (
     MemberUsage,
@@ -42,6 +43,7 @@ from forersi.utils.paths import (
     write_private_text,
 )
 from forersi.workflow_runtimes.activity_log import ActivityRecord, append_activity_record
+from forersi.workflow_runtimes.base_agent import AgentState
 from forersi.workflow_runtimes.member_state_snapshot import (
     list_workflow_team_members,
     publish_workflow_agent_states,
@@ -78,7 +80,7 @@ if TYPE_CHECKING:
     from forersi.agent_runtimes.tool_mcp import AgentTool, ToolMcpHost
     from forersi.agent_runtimes.usage_store import PromptTokenTrace
     from forersi.workflow_runtimes.agent_scheduler import AgentScheduler
-    from forersi.workflow_runtimes.base_agent import AgentState, BaseAgent
+    from forersi.workflow_runtimes.base_agent import BaseAgent
     from forersi.workflow_runtimes.exploration_pool import ExplorationItem, ExplorationPool
     from forersi.workflow_runtimes.knowledge_base import KnowledgeBase
     from forersi.workflow_runtimes.subworkflows import SubworkflowResult
@@ -1316,8 +1318,33 @@ class BaseWorkflow(ABC):
             return
         runtime.record_model_selection(trace.root_model, runtime.agent_config.effort)
 
+    @staticmethod
+    def _configured_model_verified_in_history(
+        configured_model: str | None,
+        recorded_models: Sequence[str],
+    ) -> bool:
+        """Return whether `configured_model` already completed historical calls in `recorded_models`."""
+        if not recorded_models:
+            return False
+        if not configured_model or not configured_model.strip():
+            return True
+        from forersi.agent_runtimes.account_profiles import models_match_quota_key
+        from forersi.agent_runtimes.pricing import pricing_slug_candidates
+
+        configured_slugs = set(pricing_slug_candidates(configured_model))
+        for recorded in recorded_models:
+            if not recorded:
+                continue
+            if models_match_quota_key(configured_model, recorded):
+                return True
+            if configured_slugs and not configured_slugs.isdisjoint(
+                pricing_slug_candidates(recorded)
+            ):
+                return True
+        return False
+
     def hydrate_member_prompt_trace(self, agent: BaseAgent) -> None:
-        """Seed `agent`'s active conversation prompt metrics from disk after `forersi resume`."""
+        """Seed `agent`'s active conversation prompt metrics and model verification from disk on resume."""
         if self.storage_abandoned:
             return
         with suppress(OSError, ValueError):
@@ -1330,6 +1357,15 @@ class BaseWorkflow(ABC):
             )
             trace = matched.active_prompt_trace if matched is not None else None
             self.seed_runtime_model_from_usage(agent, trace)
+            if (
+                matched is not None
+                and matched.usage.total_tokens > 0
+                and self._configured_model_verified_in_history(
+                    agent.agent_runtime.agent_config.model,
+                    matched.models,
+                )
+            ):
+                agent.model_verified = True
             if trace is not None and (
                 trace.latest_prompt_tokens > 0
                 or trace.compaction_events > 0
@@ -1435,6 +1471,7 @@ class BaseWorkflow(ABC):
         sender: BaseAgent | str | None = None,
         steer: bool = True,
         coalesce_key: str | None = None,
+        recipient: str | None = None,
     ) -> bool:
         """Deliver `message` via bounded mid-turn `steer` when `agent` is `RUNNING`, else via `inbox`."""
         from forersi.workflow_runtimes.base_agent import AgentState, BaseAgent
@@ -1460,7 +1497,12 @@ class BaseWorkflow(ABC):
             and (agent.state != AgentState.RETIRED or agent in self.agent_scheduler.dormant_agents)
         )
         if can_queue:
-            agent.add_to_inbox(message, sender=sender, coalesce_key=coalesce_key)
+            agent.add_to_inbox(
+                message,
+                sender=sender,
+                coalesce_key=coalesce_key,
+                recipient=recipient,
+            )
             self.save_checkpoint()
             return True
         return False
@@ -1690,7 +1732,11 @@ class BaseWorkflow(ABC):
                 message=clean_msg,
             )
             if await target_wf.deliver_agent_notice(
-                target_agent, clean_msg, sender=sender, steer=urgent
+                target_agent,
+                clean_msg,
+                sender=sender,
+                steer=urgent,
+                recipient=resolved_audience,
             ):
                 delivered_to.append(resolved_audience)
                 if target_wf is not self:
@@ -1716,7 +1762,8 @@ class BaseWorkflow(ABC):
                 message=clean_msg,
             )
             saved_workgroup.stash_saved_inbox(
-                saved_name, [{"sender": sender_id, "message": clean_msg}]
+                saved_name,
+                [{"sender": sender_id, "message": clean_msg, "recipient": resolved_audience}],
             )
             saved_wf.save_checkpoint()
             delivered_to.append(resolved_audience)
@@ -1778,6 +1825,7 @@ class BaseWorkflow(ABC):
         error: AgentQuotaExhaustedError,
         *,
         required_roles: Sequence[type[BaseAgent]],
+        required_family: str | None = None,
         sync_target_scheduler: AgentScheduler | None = None,
         on_pause: Callable[[], None] | None = None,
         before_replace: Callable[[], Awaitable[None] | None] | None = None,
@@ -1786,7 +1834,7 @@ class BaseWorkflow(ABC):
 
         Resolution flow:
             report_quota_exhausted(agent) (+ optional parent scheduler sync)
-                --> has_healthy_quota(required_roles)?
+                --> has_healthy_quota(required_roles, required_family=required_family)?
                     +-- False --> run `on_pause()`, keep `agent` & saved member name in place,
                     |             save checkpoint, publish states, return `False`
                     +-- True  --> run `before_replace()`, `discard_member(..., forget_saved_name=True)`,
@@ -1796,7 +1844,10 @@ class BaseWorkflow(ABC):
             await self.agent_scheduler.report_quota_exhausted(agent, reason=str(error))
         if sync_target_scheduler is not None:
             await sync_target_scheduler.sync_exhaustion_from(self.agent_scheduler)
-        if not self.agent_scheduler.has_healthy_quota(required_roles):
+        if not self.agent_scheduler.has_healthy_quota(
+            required_roles,
+            required_family=required_family,
+        ):
             if on_pause is not None:
                 on_pause()
             self.save_checkpoint()
@@ -1811,6 +1862,42 @@ class BaseWorkflow(ABC):
         self.save_checkpoint()
         self.publish_agent_states()
         return True
+
+    async def reconcile_live_quota_recovery(self) -> bool:
+        """Restore recovered primary model quotas and clear `QUOTA_EXHAUSTED` badges on live members."""
+        if self.standby or self.shutting_down:
+            return False
+        has_exhausted_member = any(
+            agent.state == AgentState.QUOTA_EXHAUSTED
+            for group in self.workgroups.values()
+            for agent in group.agents.values()
+        )
+        if not self.agent_scheduler.exhausted_models and not has_exhausted_member:
+            return False
+        scheduler_recovered = await self.agent_scheduler.reconcile_quota_recovery()
+        badge_recovered = False
+        for group in self.workgroups.values():
+            for agent in list(group.agents.values()):
+                if agent.state != AgentState.QUOTA_EXHAUSTED or agent.agent_runtime.closed:
+                    continue
+                cfg = agent.agent_runtime.agent_config
+                if not self.agent_scheduler.is_pair_exhausted(
+                    canonical_harness_name(cfg.harness),
+                    cfg.model,
+                ):
+                    agent.agent_runtime.sync_profile_reload_if_needed()
+                    is_entry_or_coord = (
+                        agent.agent_runtime.is_entry_pane or agent.role_name == "Coordinator"
+                    )
+                    await agent.set_state(
+                        AgentState.READY if is_entry_or_coord else agent.idle_state
+                    )
+                    badge_recovered = True
+        if scheduler_recovered or badge_recovered:
+            self.publish_agent_states()
+            await sync_workflow_sidebar_panes(self, include_live_panes=True)
+            return True
+        return False
 
     def persist_usage_coalesced(self, summary: SessionUsageSummary) -> None:
         """Write `runtime/usage.json` immediately on idle or coalesce rapid multi-agent bursts."""

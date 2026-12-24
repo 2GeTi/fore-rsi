@@ -22,6 +22,7 @@ from forersi.reporting import (
     comparison_key,
     format_improvement_percent,
     relative_improvement_percent,
+    resolve_parent_metric_anchors,
 )
 from forersi.reporting.chart_layout import localize_metric_identifier
 from forersi.workflow_runtimes.experiment_report import ExperimentMetricResult
@@ -188,9 +189,6 @@ def render_proposal_expected_targets(
     app = details.app
     is_zh = app.language == "zh"
     items_by_id = {it.exploration_id: it for it in app.items if it.exploration_id is not None}
-    direct_parents = [
-        pid for pid in dict.fromkeys(item.parent_exploration_ids) if pid != BASELINE_ID
-    ]
     distinct_conditions = {t.condition for t in expected_targets}
 
     lines = ProseText()
@@ -223,42 +221,72 @@ def render_proposal_expected_targets(
         lines.append(f" {arrow}  ", style=COLOR_SKY)
         lines.append(format_overview_number(exp_val), style="bold")
 
-        ref_pairs: list[tuple[str, float]] = []
-        if (base := app.baselines.get(key)) is not None:
-            ref_pairs.append((BASELINE_ID, base.value))
-        for pid in direct_parents:
-            parent_item = items_by_id.get(pid)
-            if parent_item is None:
-                continue
-            p_matches = [m for m in parent_item.measurements if comparison_key(m) == key]
-            p_obs = next(
-                (m for m in p_matches if m.status == "valid" and m.value is not None),
-                next(
-                    (m for m in p_matches if m.status == "reference" and m.value is not None),
-                    None,
-                ),
+        p_summary = resolve_parent_metric_anchors(
+            item,
+            key,
+            items_by_id,
+            allow_reference=True,
+        )
+        strongest_p = p_summary.strongest_parent
+        multi_parent_anchors = len(p_summary.anchors) > 1
+        ref_entries: list[tuple[str, float, str]] = []
+        if strongest_p is not None:
+            if multi_parent_anchors:
+                tpl = (
+                    "vs strongest #{id} (ancestor)"
+                    if strongest_p.is_ancestor_fallback
+                    else "vs strongest #{id}"
+                )
+            else:
+                tpl = "vs #{id} (ancestor)" if strongest_p.is_ancestor_fallback else "vs #{id}"
+            ref_entries.append(
+                (
+                    strongest_p.resolved_id,
+                    strongest_p.value,
+                    app.tr(tpl).format(id=strongest_p.resolved_id),
+                )
             )
-            if p_obs is not None and p_obs.value is not None:
-                ref_pairs.append((pid, p_obs.value))
+            for anc in p_summary.anchors:
+                if anc.resolved_id == strongest_p.resolved_id:
+                    continue
+                anc_tpl = "vs #{id} (ancestor)" if anc.is_ancestor_fallback else "vs #{id}"
+                ref_entries.append(
+                    (anc.resolved_id, anc.value, app.tr(anc_tpl).format(id=anc.resolved_id))
+                )
+        if (base := app.baselines.get(key)) is not None:
+            ref_entries.append((BASELINE_ID, base.value, app.tr("vs #{id}").format(id=BASELINE_ID)))
 
-        for ref_idx, (ref_id, ref_val) in enumerate(ref_pairs):
+        for ref_idx, (_, ref_val, ref_label) in enumerate(ref_entries):
             gain = relative_improvement_percent(synthetic, ref_val, allow_reference=True)
             lines.append("  " if ref_idx == 0 else " · ", style="dim")
             if gain is not None:
                 gain_lbl = format_improvement_percent(gain)
-                gain_style = (
-                    f"bold {COLOR_GREEN}"
-                    if gain > 0.05
-                    else (COLOR_ROSE if gain < -0.05 else "dim")
-                )
+                if gain > 0.05:
+                    if ref_idx > 0 and strongest_p is not None:
+                        sp_gain = relative_improvement_percent(
+                            synthetic,
+                            strongest_p.value,
+                            allow_reference=True,
+                        )
+                        gain_style = (
+                            f"bold {COLOR_GREEN}"
+                            if (sp_gain is not None and sp_gain > 0.05)
+                            else COLOR_LIME
+                        )
+                    else:
+                        gain_style = f"bold {COLOR_GREEN}"
+                elif gain < -0.05:
+                    gain_style = COLOR_ROSE
+                else:
+                    gain_style = "dim"
                 lines.append(gain_lbl, style=gain_style)
                 lines.append(
-                    f" {app.tr('vs #{id}').format(id=ref_id)} ({format_overview_number(ref_val)})",
+                    f" {ref_label} ({format_overview_number(ref_val)})",
                     style="dim",
                 )
             else:
                 lines.append(
-                    f"{app.tr('vs #{id}').format(id=ref_id)} ({format_overview_number(ref_val)})",
+                    f"{ref_label} ({format_overview_number(ref_val)})",
                     style="dim",
                 )
 
@@ -588,7 +616,7 @@ def render_measurements(details: ProgressDetails, item: ExplorationItem) -> list
         )
         reference_targets: list[str] = [BASELINE_ID] if has_external_control else []
     else:
-        reference_targets = [BASELINE_ID, *non_baseline_parents]
+        reference_targets = [*non_baseline_parents, BASELINE_ID]
 
     by_condition: dict[str, list[ExperimentMetricResult]] = defaultdict(list)
     control_entries: list[tuple[str, str, list]] = []
@@ -799,6 +827,19 @@ def format_reference_comparison_cell(
     ref_value: float | None = None
     ref_status = "missing"
     ref_note = ""
+    is_strongest_multi_parent = False
+    p_summary = (
+        resolve_parent_metric_anchors(
+            item,
+            key,
+            items_by_id,
+            same_run_controls=result.parents,
+            allow_reference=True,
+            candidate_is_reference=(result.status == "reference"),
+        )
+        if pid != BASELINE_ID
+        else None
+    )
 
     # Priority 1: Explicit same-run control recorded on `result.parents` for `#pid`.
     control = next((c for c in result.parents if c.exploration_id == pid), None)
@@ -818,24 +859,24 @@ def format_reference_comparison_cell(
             comparison_key(m) == key and m.status == "failed" for m in base_item.measurements
         ):
             ref_status = "failed"
-    elif (parent_item := items_by_id.get(pid)) is not None:
-        matches = [m for m in parent_item.measurements if comparison_key(m) == key]
-        valid_match = next(
-            (m for m in matches if m.status == "valid" and m.value is not None),
-            None,
-        )
-        ref_match = next(
-            (m for m in matches if m.status == "reference" and m.value is not None),
-            None,
-        )
-        if valid_match is not None:
-            ref_value = valid_match.value
-            ref_status = "valid"
-        elif ref_match is not None:
-            ref_value = ref_match.value
-            ref_status = "reference"
-        elif any(m.status == "failed" for m in matches):
-            ref_status = "failed"
+    elif p_summary is not None and (anchor := p_summary.by_direct_parent.get(pid)) is not None:
+        ref_value = anchor.value
+        ref_status = anchor.status
+        if anchor.is_ancestor_fallback:
+            ref_note = f"#{anchor.resolved_id}"
+    elif (parent_item := items_by_id.get(pid)) is not None and any(
+        comparison_key(m) == key and m.status == "failed" for m in parent_item.measurements
+    ):
+        ref_status = "failed"
+
+    if (
+        p_summary is not None
+        and len(p_summary.anchors) > 1
+        and p_summary.strongest_parent is not None
+        and (resolved_anchor := p_summary.by_direct_parent.get(pid)) is not None
+        and resolved_anchor.resolved_id == p_summary.strongest_parent.resolved_id
+    ):
+        is_strongest_multi_parent = True
 
     if ref_status == "missing" or (ref_status != "failed" and ref_value is None):
         return Text("—", style="dim", no_wrap=True)
@@ -845,6 +886,8 @@ def format_reference_comparison_cell(
     ref_str = format_overview_number(ref_value)
     if ref_note:
         ref_str = f"{ref_str}·{ref_note}"
+    if is_strongest_multi_parent:
+        ref_str = f"★{ref_str}"
 
     is_reference_pair = result.status == "reference" or ref_status == "reference"
     gain = relative_improvement_percent(

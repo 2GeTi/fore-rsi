@@ -993,7 +993,12 @@ class AgentRuntime(ABC):
                     await self.interrupt_completed_turn()
                 await asyncio.sleep(5.0)
 
-    async def close(self, *, fast: bool = False) -> None:
+    async def close(
+        self,
+        *,
+        fast: bool = False,
+        preserve_retired_pane: bool = False,
+    ) -> None:
         """Stop the running agent process and unpublish its MCP route while keeping saved transcripts.
 
         Called by `BaseAgent.close` during workgroup teardown or session shutdown (`fast=True`).
@@ -1003,7 +1008,10 @@ class AgentRuntime(ABC):
         """
         async with self.lifecycle, self.message_lock:
             self.closed = True
-            await self.release_runtime(fast=fast)
+            await self.release_runtime(
+                fast=fast,
+                preserve_retired_pane=preserve_retired_pane,
+            )
 
     @classmethod
     def has_saved_member(
@@ -1846,14 +1854,28 @@ class AgentRuntime(ABC):
                 )
             self.failed_pane_id = None
 
-    async def release_runtime(self, *, fast: bool) -> None:
-        """Stop the native CLI, remove its closed pane, and unpublish this member's MCP route."""
+    async def release_runtime(
+        self,
+        *,
+        fast: bool,
+        preserve_retired_pane: bool = False,
+    ) -> None:
+        """Stop the native CLI, remove or convert its pane to dormant `retired`, and unpublish MCP."""
         get_pane_activation_manager(self.terminal_session_name).unregister(self)
         target = self.terminal_id
         try:
             await self.remove_failed_pane()
             await self.stop_agent_runtime(fast=fast)
-            if target is not None:
+            kept_retired_pane = False
+            if preserve_retired_pane and not fast and bool(self.workspace_id):
+                with suppress(OSError, subprocess.CalledProcessError, RuntimeError, ValueError):
+                    await self.mount_dormant_pane(
+                        self.workspace_id,
+                        initial_state="retired",
+                    )
+                    self.failed_pane_id = None
+                    kept_retired_pane = True
+            if target is not None and not kept_retired_pane:
                 with suppress(OSError, subprocess.CalledProcessError):
                     rpc_removed = await call_terminal_rpc(
                         self.terminal_session_name,

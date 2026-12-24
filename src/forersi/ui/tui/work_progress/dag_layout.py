@@ -982,6 +982,23 @@ def fit_card_candidates(
     return fallback
 
 
+def _format_card_delta_token(direction: str, gain: float) -> str:
+    """Format one signed card percentage token (`+0.92%`, `↓12.4%`, `0%`)."""
+    if gain > 0.05:
+        return (
+            f"↓{format_improvement_percent(abs(gain)).lstrip('+')}"
+            if direction == "lower"
+            else format_improvement_percent(gain)
+        )
+    if gain < -0.05:
+        return (
+            f"↑{format_improvement_percent(abs(gain)).lstrip('+')}"
+            if direction == "lower"
+            else format_improvement_percent(gain)
+        )
+    return "0%"
+
+
 def format_scored_metric_row(
     measurement: ExperimentMetricResult,
     gain: float,
@@ -991,12 +1008,16 @@ def format_scored_metric_row(
     multi_condition: bool,
     language: UiLanguage,
     inner_width: int = INNER_WIDTH,
+    strongest_parent_id: str | None = None,
+    strongest_parent_gain: float | None = None,
+    baseline_gain: float | None = None,
 ) -> tuple[str, str]:
-    """Build `<cond> <metric> <value unit> (<change>)` with 4-color valid (green/red) vs ref (amber/lavender) semantics."""
+    """Build `<cond> <metric> <value unit> (<change>)` leading with strongest-parent net delta."""
+    effective_primary_gain = strongest_parent_gain if strongest_parent_gain is not None else gain
     if is_reference or measurement.status == "reference":
-        if gain > 0.05:
+        if effective_primary_gain > 0.05:
             style = f"bold {COLOR_AMBER}"
-        elif gain < -0.05:
+        elif effective_primary_gain < -0.05:
             style = COLOR_LAVENDER
         else:
             style = COLOR_AMBER
@@ -1004,7 +1025,11 @@ def format_scored_metric_row(
         resolved_tier: GainTier = (
             tier
             if tier is not None
-            else ("parent" if gain > 0.05 else ("regressed" if gain < -0.05 else "neutral"))
+            else (
+                "parent"
+                if effective_primary_gain > 0.05
+                else ("regressed" if effective_primary_gain < -0.05 else "neutral")
+            )
         )
         if resolved_tier == "parent":
             style = f"bold {COLOR_GREEN}"
@@ -1015,20 +1040,22 @@ def format_scored_metric_row(
         else:
             style = COLOR_GREEN
 
-    if gain > 0.05:
-        change = (
-            f"(↓{format_improvement_percent(abs(gain)).lstrip('+')})"
-            if measurement.direction == "lower"
-            else f"({format_improvement_percent(gain)})"
+    primary_tok = _format_card_delta_token(measurement.direction, effective_primary_gain)
+    if strongest_parent_id and strongest_parent_gain is not None:
+        vs_p = (
+            f"较#{strongest_parent_id} {primary_tok}"
+            if language == "zh"
+            else f"vs #{strongest_parent_id} {primary_tok}"
         )
-    elif gain < -0.05:
-        change = (
-            f"(↑{format_improvement_percent(abs(gain)).lstrip('+')})"
-            if measurement.direction == "lower"
-            else f"({format_improvement_percent(gain)})"
-        )
+        change_short = f"({vs_p})"
+        if baseline_gain is not None:
+            b_tok = _format_card_delta_token(measurement.direction, baseline_gain)
+            change_full = f"({vs_p} · #0 {b_tok})"
+        else:
+            change_full = change_short
     else:
-        change = "(0%)"
+        change_short = f"({primary_tok})"
+        change_full = change_short
 
     full_tag, short_metric = format_metric_tag(
         measurement, multi_condition=multi_condition, language=language
@@ -1037,19 +1064,31 @@ def format_scored_metric_row(
     val_compact = format_card_metric(measurement.value, measurement.unit, sig_figs=3)
     num_full = format_card_metric(measurement.value, "", sig_figs=4)
     num_compact = format_card_metric(measurement.value, "", sig_figs=3)
-    text = fit_card_candidates(
+    candidates: list[str] = []
+    if change_full != change_short:
+        candidates.extend(
+            (
+                f"{full_tag} {val_full} {change_full}",
+                f"{full_tag} {val_compact} {change_full}",
+                f"{short_metric} {val_compact} {change_full}",
+            )
+        )
+    candidates.extend(
         (
-            f"{full_tag} {val_full} {change}",
-            f"{full_tag} {val_compact} {change}",
-            f"{full_tag} {val_compact}{change}",
-            f"{short_metric} {val_compact} {change}",
-            f"{full_tag} {num_full} {change}",
-            f"{short_metric} {num_compact} {change}",
-            f"{full_tag} {change}",
-            f"{short_metric} {change}",
-        ),
+            f"{full_tag} {val_full} {change_short}",
+            f"{full_tag} {val_compact} {change_short}",
+            f"{full_tag} {val_compact}{change_short}",
+            f"{short_metric} {val_compact} {change_short}",
+            f"{full_tag} {num_full} {change_short}",
+            f"{short_metric} {num_compact} {change_short}",
+            f"{full_tag} {change_short}",
+            f"{short_metric} {change_short}",
+        )
+    )
+    text = fit_card_candidates(
+        tuple(candidates),
         inner_width=inner_width,
-        preserve_suffix=change,
+        preserve_suffix=change_short,
     )
     return text, style
 

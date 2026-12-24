@@ -46,6 +46,7 @@ class InboxMessage(RuntimeInboxMessage):
     """Workflow notice queued for native delivery on an agent's next turn."""
 
     coalesce_key: NotRequired[str]
+    recipient: NotRequired[str]
 
 
 @dataclass(frozen=True)

@@ -161,6 +161,7 @@ async def run_maintenance_subflow(
                     candidate_id=relay_exec.candidate_id,
                     worktree_path=resolve_active_maintainer_worktree(maintainer),
                     summary_of_evidence=relay_exec.summary_of_evidence,
+                    active_member=maintainer.get_full_name(),
                 )
                 workflow.checkpoint.slice_relay_count += 1
                 workflow.save_checkpoint()
@@ -250,6 +251,7 @@ async def run_maintenance_subflow(
                                 f"Quota failover from `{prior_label}`; continue frozen slices on "
                                 f"preserved worktree `{active_wt}`."
                             ),
+                            active_member=prior_label,
                         ),
                     )
                     workflow.save_checkpoint()
@@ -294,6 +296,7 @@ async def run_maintenance_subflow(
                 candidate_id=maintainer.active_candidate_id or "1",
                 worktree_path=active_wt_now,
                 summary_of_evidence=decision.analysis_summary,
+                active_member=maintainer.get_full_name(),
             )
             if can_relay_continue
             else None
@@ -1137,6 +1140,7 @@ async def _replace_maintainer_onto_successor_seat(
                 f"Recovered after fault on `{prior_full}`; continue frozen slices on "
                 f"preserved worktree `{active_wt}`."
             ),
+            active_member=prior_full,
         )
         if active_cid and active_wt is not None
         else None

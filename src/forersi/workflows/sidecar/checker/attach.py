@@ -542,6 +542,32 @@ def build_checker_sidecar_submission(
             if candidates:
                 checker_allocs = [candidates[0].model_copy(update={"quota": 1})]
                 break
+    default_harness = canonical_harness_name(parent.default_agent_config.harness)
+    seen_models = {
+        (
+            canonical_harness_name(a.harness) if a.harness is not None else default_harness,
+            a.model,
+            a.effort,
+        )
+        for a in checker_allocs
+    }
+    for donor_role, donor_allocs in effective_roles.items():
+        if donor_role in ("Coordinator", "Checker"):
+            continue
+        for donor in donor_allocs:
+            donor_key = (
+                canonical_harness_name(donor.harness)
+                if donor.harness is not None
+                else default_harness,
+                donor.model,
+                donor.effort,
+            )
+            if donor_key in seen_models:
+                continue
+            seen_models.add(donor_key)
+            checker_allocs.append(
+                donor.model_copy(update={"quota": 0, "specialty": "", "skills": ()})
+            )
     sidecar_team = parent_sub.agent_team.model_copy(
         update={"roles": {CheckerAgent.role_name: checker_allocs}}
     )

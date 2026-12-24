@@ -87,6 +87,16 @@ def run_host_fast_pulse(
     """Render `<2s` zero-token host watermark, register, `base -> current` line counts, and standards."""
     git_meta_dir = resolve_worktree_git_dir(resolved_root)
     default_git_register = git_meta_dir / "forersi_register.md"
+    per_member_registers_dir = resolved_root / "runtime" / "registers"
+    per_member_registers = (
+        sorted(
+            per_member_registers_dir.glob("*.md"),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
+        if per_member_registers_dir.is_dir()
+        else []
+    )
     candidates = (
         [register_file.expanduser().resolve()]
         if register_file is not None
@@ -94,6 +104,7 @@ def run_host_fast_pulse(
             default_git_register,
             resolved_root / ".git" / "forersi_register.md",
             resolved_root / "runtime" / "working_register.md",
+            *per_member_registers,
         ]
     )
     active_register = next((cand for cand in candidates if cand.is_file()), None)

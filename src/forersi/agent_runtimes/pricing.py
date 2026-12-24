@@ -430,10 +430,12 @@ MODEL_PRICING: tuple[tuple[str, ModelPricing], ...] = (
     ("claude-haiku-4-5", ModelPricing(1.0, 5.0, 0.1, 1.25)),
     ("claude-haiku-3-5", ModelPricing(0.8, 4.0, 0.08, 1.0)),
     # Google Gemini & Gemma
+    ("gemini-pro-orchestrator", ModelPricing(4.0, 20.0, 0.2)),
     ("gemini-4-carbon", ModelPricing(4.0, 20.0, 0.2)),
     ("gemini-4-argon", ModelPricing(4.0, 20.0, 0.2)),
     ("gemini-4-neon", ModelPricing(3.0, 15.0, 0.15)),
     ("gemini-4-hydrogen", ModelPricing(1.5, 7.5, 0.075)),
+    ("gemini-helium", ModelPricing(1.5, 7.5, 0.075)),
     ("gemini-3.8-flash", ModelPricing(0.75, 3.75, 0.075)),
     ("gemini-3.7-flash", ModelPricing(0.75, 3.75, 0.075)),
     ("gemini-3.6-flash", ModelPricing(0.75, 3.75, 0.075)),

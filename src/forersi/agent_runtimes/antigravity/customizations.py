@@ -21,9 +21,11 @@ from .native_status import agy_python_command, status_line_settings
 
 __all__ = [
     "AGY_EFFORT_SUFFIXES",
+    "AGY_STANDALONE_BUILTIN_MODELS",
     "AGY_SUFFIXED_EFFORT_FAMILIES",
     "agy_base_environment",
     "ensure_agy_mcp_server_name",
+    "is_known_agy_model",
     "materialize_agy_ephemeral_workspace",
     "materialize_agy_member_workspace",
     "read_user_statusline_config",
@@ -37,10 +39,40 @@ AGY_SUFFIXED_EFFORT_FAMILIES: dict[str, frozenset[str]] = {
     "gemini-4-neon": frozenset({"low", "medium", "high", "xhigh"}),
     "gemini-4-hydrogen": frozenset({"low", "medium", "high", "xhigh"}),
     "gemini-4-carbon": frozenset({"low", "medium", "high"}),
+    "gemini-helium": frozenset({"low", "medium", "high", "xhigh"}),
     "claude-opus-5-5": frozenset({"low", "medium", "high"}),
     "claude-sonnet-5-5": frozenset({"low", "medium", "high"}),
 }
 AGY_EFFORT_SUFFIXES: tuple[str, ...] = ("-low", "-medium", "-high", "-xhigh")
+AGY_STANDALONE_BUILTIN_MODELS: frozenset[str] = frozenset(
+    {
+        "gemini-pro-orchestrator",
+        "gemini-pro-orchestrator-neon",
+        "gemini-3.5-flash",
+        "gemini-3.5-flash-lite",
+        "gemini-3.1-pro",
+        "gemini-3.1-flash-lite",
+        "gemini-3-pro",
+        "gemini-3-flash",
+        "gemini-2.5-pro",
+        "gemini-2.5-flash",
+        "gemini-2.5-flash-lite",
+    }
+)
+
+
+def is_known_agy_model(model: str | None) -> bool:
+    """Return whether `model` is a valid built-in Antigravity family, tier slug, or Gemini ID."""
+    cleaned = (model or "").strip().lower()
+    if not cleaned:
+        return False
+    if cleaned in AGY_STANDALONE_BUILTIN_MODELS or cleaned in AGY_SUFFIXED_EFFORT_FAMILIES:
+        return True
+    for family, supported_tiers in AGY_SUFFIXED_EFFORT_FAMILIES.items():
+        prefix = f"{family}-"
+        if cleaned.startswith(prefix) and cleaned[len(prefix) :] in supported_tiers:
+            return True
+    return False
 
 
 def agy_base_environment(

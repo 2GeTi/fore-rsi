@@ -291,13 +291,8 @@ def format_single_wake_reason(raw_reason: str) -> str:
             )
         if head == "inflight_idle_lease_churn":
             return (
-                "an in-flight worker is holding idle leased hardware while running repeated "
+                "an in-flight worker is holding idle leased evaluation units while running repeated "
                 f"read or slice-read calls in one turn ({detail})"
-            )
-        if head == "inflight_workspace_growth_review":
-            return (
-                "an active workspace grew in added lines or untracked files and is due for a "
-                f"mid-turn code craft check ({detail})"
             )
         if head == "explorer_reported_no_viable_direction":
             return f"an Explorer slot parked via report_no_viable_direction ({detail})"
@@ -320,7 +315,7 @@ def format_single_wake_reason(raw_reason: str) -> str:
             )
         if head == "idle_units_with_queued_experiments":
             return (
-                "queued experiment candidates are waiting while hardware units sit idle without "
+                "queued experiment candidates are waiting while evaluation units sit idle without "
                 f"an active launch ({detail})"
             )
         if head == "experiment_queue_backlog_pressure":

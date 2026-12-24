@@ -29,6 +29,7 @@ from . import (
     group_measurements,
     improvement_percent,
     relative_improvement_percent,
+    resolve_parent_metric_anchors,
 )
 
 __all__ = [
@@ -190,9 +191,8 @@ def summarize_frontier_metrics(items: list[ExplorationItem]) -> FrontierMetricSu
     oriented_by_id: dict[str, dict[ComparisonKey, float]] = {}
     gains_by_id: dict[str, dict[ComparisonKey, tuple[float, str]]] = {}
     headlines_by_id: dict[str, dict[ComparisonKey, str]] = {}
-    status_by_id = {
-        item.exploration_id: item.status for item in items if item.exploration_id is not None
-    }
+    items_by_id = {item.exploration_id: item for item in items if item.exploration_id is not None}
+    status_by_id = {eid: it.status for eid, it in items_by_id.items()}
     for key, obs_list in sorted(comparable.items()):
         condition, metric, unit, direction = key
         base = baselines_by_key.get(key)
@@ -234,13 +234,36 @@ def summarize_frontier_metrics(items: list[ExplorationItem]) -> FrontierMetricSu
                 else None
             )
             annotations: list[str] = []
+            if (
+                obs.exploration_id != BASELINE_ID
+                and (obs_item := items_by_id.get(obs.exploration_id)) is not None
+            ):
+                strongest_p = resolve_parent_metric_anchors(
+                    obs_item,
+                    key,
+                    items_by_id,
+                    same_run_controls=obs.measurement.parents,
+                ).strongest_parent
+                if strongest_p is not None:
+                    p_gain = relative_improvement_percent(obs.measurement, strongest_p.value)
+                    if p_gain is not None:
+                        p_tag = (
+                            f"vs strongest #{strongest_p.resolved_id}"
+                            if len(dict.fromkeys(obs_item.parent_exploration_ids)) > 1
+                            else f"vs #{strongest_p.resolved_id}"
+                        )
+                        annotations.append(f"{p_tag} {format_improvement_percent(p_gain)}")
             if gain is not None:
-                annotations.append(format_improvement_percent(gain))
+                annotations.append(
+                    f"vs #0 {format_improvement_percent(gain)}"
+                    if annotations
+                    else format_improvement_percent(gain)
+                )
             if obs.exploration_id != BASELINE_ID and best_id is not None:
                 if obs.exploration_id == best_id or (vs_best is not None and abs(vs_best) < 0.005):
                     annotations.append("★best")
                 elif vs_best is not None:
-                    annotations.append(f"vs #{best_id} {format_improvement_percent(vs_best)}")
+                    annotations.append(f"vs best #{best_id} {format_improvement_percent(vs_best)}")
             gain_str = f" ({', '.join(annotations)})" if annotations else ""
             clause = f"{condition}/{metric}={val} {unit}{gain_str}".strip()
             headlines_by_id.setdefault(obs.exploration_id, {})[key] = clause

@@ -15,6 +15,8 @@ from forersi.workflow_runtimes.metric_comparisons import (
     ComparisonKey,
     MeasuredBaseline,
     Observation,
+    ParentComparisonSummary,
+    ParentMetricAnchor,
     comparable_groups,
     comparison_baseline,
     comparison_key,
@@ -26,6 +28,7 @@ from forersi.workflow_runtimes.metric_comparisons import (
     improvement_percent,
     match_active_landmarks_for_key,
     relative_improvement_percent,
+    resolve_parent_metric_anchors,
 )
 
 __all__ = [
@@ -36,6 +39,8 @@ __all__ = [
     "ComparisonKey",
     "MeasuredBaseline",
     "Observation",
+    "ParentComparisonSummary",
+    "ParentMetricAnchor",
     "compact_report_cell",
     "comparable_groups",
     "comparison_baseline",
@@ -52,6 +57,7 @@ __all__ = [
     "parse_catalog_entries",
     "relative_improvement_percent",
     "resolve_catalog_leader_ids",
+    "resolve_parent_metric_anchors",
 ]
 
 

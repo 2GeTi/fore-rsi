@@ -1015,6 +1015,7 @@ class TaskPoolWorkflow(BaseWorkflow):
             if ext_rev is not None and self.active_event.is_set() and not self.shutting_down:
                 await self.on_external_task_revision(ext_rev)
             if self.active_event.is_set() and not self.shutting_down:
+                await self.reconcile_live_quota_recovery()
                 self._check_coupled_session_budget_limit()
             if not self.shutting_down:
                 if self.is_resident_coordinator_enabled():

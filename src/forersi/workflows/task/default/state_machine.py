@@ -398,7 +398,7 @@ def compute_desired_active_explorers(
       1. Respect user ceiling: never exceed `authorized_max_slots` (`>= 1`).
       2. Foundation bring-up: on multi-slot cold starts (`parallel_cold_start_baseline=True`),
          overlap `STUDY_PRIMARY` and `#0` bring-up without freezing CPU exploration slots behind
-         `#0`'s GPU benchmark once `#0` is registered and `target_profile.md` is available.
+         `#0`'s hardware evaluation once `#0` is registered and `target_profile.md` is available.
          Mid-run single-writer restudy (`mid_run_study_slots`) never freezes healthy peer slots.
       3. Explicit base quota floor & per-allocation opt-in elastic expansion: honor the user's
          explicit `base_role_quota` floor (`quota_floor`) up to `base_cap` so multi-seat base

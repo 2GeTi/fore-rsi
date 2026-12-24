@@ -27,6 +27,7 @@ from forersi.agent_runtimes.account_profiles import (
     is_burst_rate_limit_fault,
     parse_burst_retry_delay_seconds,
 )
+from forersi.agent_runtimes.antigravity.customizations import is_known_agy_model
 from forersi.utils.paths import write_private_bytes
 from forersi.workflow_runtimes.git_lineage import (
     MAX_SNAPSHOT_UNTRACKED_FILE_BYTES,
@@ -136,6 +137,17 @@ NON_RETRYABLE_TURN_RE = re.compile(
     re.IGNORECASE,
 )
 
+_MODEL_ACCESS_DENIED_RE = re.compile(
+    r"do not have access to (?:the )?model\b"
+    r"|\bis not available on the [^\n]{1,60} plan\b",
+    re.IGNORECASE,
+)
+_UNRECOGNIZED_MODEL_TOKEN_RE = re.compile(
+    r"--model\s+['\"]?([^'\"\s)]+)['\"]?"
+    r"|\bmodel\s+['\"]?([^'\"\s:]+)['\"]?\s+is not recognized as a known model\b",
+    re.IGNORECASE,
+)
+_AGENT_LABEL_MODEL_RE = re.compile(r"\(([^()\s]+)\)\s*$")
 TRANSIENT_CONTINUATION_PROMPT = (
     "Your previous turn was interrupted by a transient API or connection error. "
     "Inspect any processes, files, or tool state already created in this turn so nothing is duplicated, "
@@ -194,6 +206,8 @@ def classify_turn_error(
     error: BaseException,
     *,
     model_verified: bool = False,
+    configured_model: str | None = None,
+    harness: str | None = None,
 ) -> tuple[AgentTurnError, float]:
     """Classify a native runtime failure into `(typed_error, base_backoff_seconds)`.
 
@@ -206,11 +220,11 @@ def classify_turn_error(
       3. `AgentNonRetryableTurnError` (`0.0s`): operator cancellation, interactive prompt block,
          safety/recitation stop, unsupported region/location `400` blocks, missing
          conversation/thread ID, or explicit invalid/unknown model error before `model_verified`
-         is established.
+         is established (excluding transient startup catalog-fetch misses on known built-in models).
       4. `AgentTransientTurnError` (`5.0s` base): recoverable CLI session login expiry / account
-         switch (`401` / `not logged in` / `auth timed out`), upstream `404 Requested entity was
-         not found`, `408`/`429`/`500`/`502`/`503`/`504`/`529`, overload, or burst
-         `RESOURCE_EXHAUSTED`.
+         switch (`401` / `not logged in` / `auth timed out`), transient model-catalog fetch misses
+         on known built-in or previously verified models, upstream `404 Requested entity was not
+         found`, `408`/`429`/`500`/`502`/`503`/`504`/`529`, overload, or burst `RESOURCE_EXHAUSTED`.
       5. `AgentTransientTurnError` (`2.0s` base): local socket, IPC, or stream transport glitches.
     """
     if isinstance(error, AgentKickedTurnError):
@@ -237,8 +251,18 @@ def classify_turn_error(
         )
     if CONTEXT_OVERFLOW_RE.search(detail):
         return AgentContextOverflowError(f"{agent_label} context window exceeded: {detail}"), 0.0
-    if NON_RETRYABLE_TURN_RE.search(detail) or (
-        not model_verified and INVALID_MODEL_RE.search(detail)
+    if NON_RETRYABLE_TURN_RE.search(detail):
+        return AgentNonRetryableTurnError(f"{agent_label} turn aborted: {detail}"), 0.0
+    invalid_model_hit = bool(INVALID_MODEL_RE.search(detail))
+    if (
+        invalid_model_hit
+        and not model_verified
+        and not _is_transient_builtin_model_catalog_miss(
+            agent_label=agent_label,
+            detail=detail,
+            configured_model=configured_model,
+            harness=harness,
+        )
     ):
         return AgentNonRetryableTurnError(f"{agent_label} turn aborted: {detail}"), 0.0
     burst_delay = (
@@ -249,11 +273,37 @@ def classify_turn_error(
         if burst_delay is not None
         else (
             5.0
-            if (UPSTREAM_TRANSIENT_RE.search(detail) or SESSION_AUTH_EXPIRED_RE.search(detail))
+            if (
+                invalid_model_hit
+                or UPSTREAM_TRANSIENT_RE.search(detail)
+                or SESSION_AUTH_EXPIRED_RE.search(detail)
+            )
             else 2.0
         )
     )
     return AgentTransientTurnError(f"{agent_label} turn interrupted: {detail}"), base_delay
+
+
+def _is_transient_builtin_model_catalog_miss(
+    *,
+    agent_label: str,
+    detail: str,
+    configured_model: str | None,
+    harness: str | None,
+) -> bool:
+    """Return whether `detail` is a transient startup model-catalog fetch failure on a valid built-in model."""
+    if _MODEL_ACCESS_DENIED_RE.search(detail):
+        return False
+    clean_harness = (harness or "").strip().lower()
+    if clean_harness and clean_harness not in ("agy", "antigravity"):
+        return False
+    candidate = (configured_model or "").strip()
+    if not candidate:
+        if token_match := _UNRECOGNIZED_MODEL_TOKEN_RE.search(detail):
+            candidate = (token_match.group(1) or token_match.group(2) or "").strip()
+        elif label_match := _AGENT_LABEL_MODEL_RE.search(agent_label):
+            candidate = label_match.group(1).strip()
+    return is_known_agy_model(candidate)
 
 
 def first_recoverable_fault(error: BaseException) -> AgentTurnError | None:

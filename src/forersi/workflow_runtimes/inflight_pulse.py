@@ -225,8 +225,6 @@ class InFlightWakeCriteria:
     max_turn_micro_slice_reads: int = 16
     min_idle_lease_turn_calls: int = 14
     min_idle_lease_micro_slice_reads: int = 10
-    min_workspace_growth_added_lines: int = 200
-    min_workspace_untracked_files: int = 4
 
 
 @dataclass(slots=True)
@@ -283,9 +281,6 @@ class MemberWakeWatermark:
     turn_micro_slice_watermark: int = 0
     idle_lease_calls_watermark: int = 0
     idle_lease_slices_watermark: int = 0
-    workspace_path: str = ""
-    workspace_growth_lines_watermark: int = 0
-    workspace_untracked_watermark: int = 0
 
 
 class InFlightPulseMonitor:
@@ -515,7 +510,6 @@ class InFlightPulseMonitor:
                     pulse.item_ids,
                     pulse.turn_started_at_seconds,
                 )
-                ws = pulse.workspace_path or ""
                 prior = self.wake_watermarks.get(key)
                 same_tx = prior is not None and prior.transcript_path == tx
                 same_turn = (
@@ -524,7 +518,6 @@ class InFlightPulseMonitor:
                     and prior.turn_anchor == turn_anchor
                     and pulse.turn_tool_calls >= prior.last_turn_tool_calls
                 )
-                same_ws = bool(ws) and prior is not None and prior.workspace_path == ws
                 self.wake_watermarks[key] = MemberWakeWatermark(
                     transcript_path=tx,
                     compaction_events=pulse.compaction_events,
@@ -553,15 +546,6 @@ class InFlightPulseMonitor:
                     idle_lease_slices_watermark=(
                         prior.idle_lease_slices_watermark if same_turn and prior is not None else 0
                     ),
-                    workspace_path=ws,
-                    workspace_growth_lines_watermark=(
-                        prior.workspace_growth_lines_watermark
-                        if same_ws and prior is not None
-                        else 0
-                    ),
-                    workspace_untracked_watermark=(
-                        prior.workspace_untracked_watermark if same_ws and prior is not None else 0
-                    ),
                 )
 
     def evaluate_wakeup_signals(
@@ -583,46 +567,21 @@ class InFlightPulseMonitor:
                 transcript_key = pulse.transcript_path or ""
                 step_key = (pulse.step or "").strip().lower()
                 turn_anchor = (step_key, pulse.item_ids, pulse.turn_started_at_seconds)
-                workspace_key = pulse.workspace_path or ""
                 if watermark is None or watermark.transcript_path != transcript_key:
                     watermark = MemberWakeWatermark(
                         transcript_path=transcript_key,
                         turn_anchor=turn_anchor,
-                        workspace_path=workspace_key,
-                        workspace_growth_lines_watermark=(
-                            watermark.workspace_growth_lines_watermark
-                            if (
-                                watermark is not None
-                                and workspace_key
-                                and watermark.workspace_path == workspace_key
-                            )
-                            else 0
-                        ),
-                        workspace_untracked_watermark=(
-                            watermark.workspace_untracked_watermark
-                            if (
-                                watermark is not None
-                                and workspace_key
-                                and watermark.workspace_path == workspace_key
-                            )
-                            else 0
-                        ),
                     )
                     self.wake_watermarks[key] = watermark
-                else:
-                    if (
-                        watermark.turn_anchor != turn_anchor
-                        or pulse.turn_tool_calls < watermark.last_turn_tool_calls
-                    ):
-                        watermark.turn_anchor = turn_anchor
-                        watermark.turn_churn_watermark = 0
-                        watermark.turn_micro_slice_watermark = 0
-                        watermark.idle_lease_calls_watermark = 0
-                        watermark.idle_lease_slices_watermark = 0
-                    if watermark.workspace_path != workspace_key:
-                        watermark.workspace_path = workspace_key
-                        watermark.workspace_growth_lines_watermark = 0
-                        watermark.workspace_untracked_watermark = 0
+                elif (
+                    watermark.turn_anchor != turn_anchor
+                    or pulse.turn_tool_calls < watermark.last_turn_tool_calls
+                ):
+                    watermark.turn_anchor = turn_anchor
+                    watermark.turn_churn_watermark = 0
+                    watermark.turn_micro_slice_watermark = 0
+                    watermark.idle_lease_calls_watermark = 0
+                    watermark.idle_lease_slices_watermark = 0
                 watermark.last_turn_tool_calls = pulse.turn_tool_calls
 
                 compaction_advanced = pulse.compaction_events > watermark.compaction_events
@@ -830,58 +789,6 @@ class InFlightPulseMonitor:
                             f"turn_reads={pulse.turn_read_calls},"
                             f"turn_micro_slices={pulse.turn_micro_slice_reads})"
                         )
-
-                if (
-                    workspace_key
-                    and not is_edit_exempt
-                    and not is_readonly_role
-                    and not is_coordinator
-                    and (pulse.write_calls > 0 or pulse.exec_calls > 0)
-                ):
-                    if pulse.workspace_added_lines == 0:
-                        watermark.workspace_growth_lines_watermark = 0
-                    if pulse.workspace_untracked_files == 0:
-                        watermark.workspace_untracked_watermark = 0
-                    if not routine_suppressed:
-                        growth_lines_target = (
-                            max(
-                                active_criteria.min_workspace_growth_added_lines,
-                                watermark.workspace_growth_lines_watermark * 2,
-                            )
-                            if active_criteria.min_workspace_growth_added_lines > 0
-                            else 0
-                        )
-                        untracked_target = (
-                            max(
-                                active_criteria.min_workspace_untracked_files,
-                                watermark.workspace_untracked_watermark * 2,
-                            )
-                            if active_criteria.min_workspace_untracked_files > 0
-                            else 0
-                        )
-                        crossed_growth_lines = (
-                            growth_lines_target > 0
-                            and pulse.workspace_added_lines >= growth_lines_target
-                        )
-                        crossed_untracked = (
-                            untracked_target > 0
-                            and pulse.workspace_untracked_files >= untracked_target
-                        )
-                        if crossed_growth_lines or crossed_untracked:
-                            if crossed_growth_lines:
-                                watermark.workspace_growth_lines_watermark = (
-                                    pulse.workspace_added_lines
-                                )
-                            if crossed_untracked:
-                                watermark.workspace_untracked_watermark = (
-                                    pulse.workspace_untracked_files
-                                )
-                            signals.append(
-                                f"inflight_workspace_growth_review({pulse.member},"
-                                f"added_lines={pulse.workspace_added_lines},"
-                                f"untracked_files={pulse.workspace_untracked_files},"
-                                f"files_changed={pulse.workspace_files_changed})"
-                            )
         return signals
 
     def advance_transcript_cursor(

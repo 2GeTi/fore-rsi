@@ -1473,6 +1473,22 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         self.save_checkpoint()
         return []
 
+    async def reconcile_live_quota_recovery(self) -> bool:
+        """Restore recovered primary quotas, rotate excess fallback workers, and wake waiting loops."""
+        recovered = await super().reconcile_live_quota_recovery()
+        if not recovered or self.shutting_down:
+            return recovered
+        if self.checker_sidecar.subworkflow is not None:
+            await self.checker_sidecar.subworkflow.agent_scheduler.sync_exhaustion_from(
+                self.agent_scheduler
+            )
+        await self.explorers.rotate_over_quota_idle_agents()
+        await self.experiments.rotate_over_quota_idle_agents()
+        self.explorers.wake_all()
+        self.experiments.notify_queue()
+        self.coordinator_wake_event.set()
+        return True
+
     async def on_coordinator_task_revised(
         self,
         previous: TaskRevision,

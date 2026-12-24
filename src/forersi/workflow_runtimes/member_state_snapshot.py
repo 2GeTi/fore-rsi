@@ -17,6 +17,7 @@ from forersi.agent_runtimes.base_runtime import (
     PAUSED_PANE_STATES,
     TERMINAL_PANE_STATES,
 )
+from forersi.agent_runtimes.usage_store import parse_member_seat_and_generation
 from forersi.config import AgentConfig
 from forersi.utils.paths import write_private_text
 from forersi.workflow_runtimes.turn1_briefing import should_rotate_conversation
@@ -380,6 +381,35 @@ def publish_workflow_agent_states(
         if extra_key[0] and extra_key[1] and extra_key not in live_keys:
             live_keys.add(extra_key)
             members.append(extra_entry)
+
+    role_by_prefix = {role_name.lower(): role_name for role_name in workflow.agent_roles}
+    for comp_name in getattr(workflow, "companion_role_names", ()):
+        role_by_prefix.setdefault(str(comp_name).lower(), str(comp_name))
+    for group in workflow.workgroups.values():
+        for full_key, paths in group.retired_records.items():
+            if not paths:
+                continue
+            wg_part, sep, ag_part = full_key.partition("/")
+            wg_name = wg_part.strip() if sep and wg_part.strip() else group.workgroup_name
+            ag_name = ag_part.strip() if sep else full_key.strip()
+            if not wg_name or not ag_name or (wg_name, ag_name) in live_keys:
+                continue
+            stem = parse_member_seat_and_generation(ag_name)[0].lower()
+            role_name = role_by_prefix.get(stem)
+            if role_name is None:
+                singular_wg = wg_name.removesuffix("s").lower()
+                role_name = role_by_prefix.get(singular_wg, stem.capitalize() or "Explorer")
+            live_keys.add((wg_name, ag_name))
+            members.append(
+                build_saved_member_state_entry(
+                    workflow,
+                    workgroup=wg_name,
+                    agent_name=ag_name,
+                    role_name=role_name,
+                    state="retired",
+                    paused_all=paused_all,
+                )
+            )
 
     if workflow.standby and states_file.is_file():
         with suppress(OSError, UnicodeError, json.JSONDecodeError):

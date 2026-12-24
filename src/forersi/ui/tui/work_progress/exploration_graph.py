@@ -22,6 +22,8 @@ from forersi.reporting import (
     comparison_key,
     format_improvement_percent,
     improvement_percent,
+    relative_improvement_percent,
+    resolve_parent_metric_anchors,
 )
 from forersi.workflow_runtimes.experiment_report import ExperimentMetricResult
 from forersi.workflow_runtimes.exploration_pool import (
@@ -1131,13 +1133,29 @@ class ExplorationGraph(VirtualizedCardCanvas[RenderedCard]):
                 for measurement in chosen:
                     order_k = measurement_order_key(measurement, row_seq)
                     row_seq += 1
-                    gain = (
+                    base_gain = (
                         None
                         if is_baseline
                         else improvement_percent(
                             measurement, self.app.baselines.get(comparison_key(measurement))
                         )
                     )
+                    sp = (
+                        None
+                        if is_baseline
+                        else resolve_parent_metric_anchors(
+                            item,
+                            comparison_key(measurement),
+                            items_by_id,
+                            same_run_controls=measurement.parents,
+                        ).strongest_parent
+                    )
+                    sp_gain = (
+                        relative_improvement_percent(measurement, sp.value)
+                        if sp is not None
+                        else None
+                    )
+                    gain = sp_gain if sp_gain is not None else base_gain
                     tier: GainTier = (
                         "neutral"
                         if is_baseline
@@ -1165,6 +1183,9 @@ class ExplorationGraph(VirtualizedCardCanvas[RenderedCard]):
                             multi_condition=multi_condition,
                             language=language,
                             inner_width=inner_width,
+                            strongest_parent_id=sp.resolved_id if sp is not None else None,
+                            strongest_parent_gain=sp_gain,
+                            baseline_gain=base_gain,
                         )
                         if not is_baseline and abs(gain) <= 0.05:
                             flat_valid_rows.append((order_k, row_pair))
@@ -1212,11 +1233,29 @@ class ExplorationGraph(VirtualizedCardCanvas[RenderedCard]):
                     for measurement in chosen_ref:
                         order_k = measurement_order_key(measurement, row_seq)
                         row_seq += 1
-                        ref_gain = improvement_percent(
+                        ref_base_gain = improvement_percent(
                             measurement,
                             self.app.baselines.get(comparison_key(measurement)),
                             allow_reference=True,
                         )
+                        sp_ref = resolve_parent_metric_anchors(
+                            item,
+                            comparison_key(measurement),
+                            items_by_id,
+                            same_run_controls=measurement.parents,
+                            allow_reference=True,
+                            candidate_is_reference=True,
+                        ).strongest_parent
+                        sp_ref_gain = (
+                            relative_improvement_percent(
+                                measurement,
+                                sp_ref.value,
+                                allow_reference=True,
+                            )
+                            if sp_ref is not None
+                            else None
+                        )
+                        ref_gain = sp_ref_gain if sp_ref_gain is not None else ref_base_gain
                         if ref_gain is None:
                             p_ref_gains = measurement_parent_gains(
                                 item,
@@ -1238,6 +1277,11 @@ class ExplorationGraph(VirtualizedCardCanvas[RenderedCard]):
                                         multi_condition=multi_condition,
                                         language=language,
                                         inner_width=inner_width,
+                                        strongest_parent_id=(
+                                            sp_ref.resolved_id if sp_ref is not None else None
+                                        ),
+                                        strongest_parent_gain=sp_ref_gain,
+                                        baseline_gain=ref_base_gain,
                                     ),
                                 )
                             )
