@@ -70,7 +70,6 @@ __all__ = [
     "divide_cjk_line",
     "format_action_button",
     "format_inline_code_title",
-    "format_metric_column_header",
     "format_overview_number",
     "install_forersi_ansi_themes",
     "normalize_prose_markdown",
@@ -965,33 +964,6 @@ def split_balanced_chunks(items: list, max_cols: int) -> list[list]:
         chunks.append(items[offset : offset + size])
         offset += size
     return chunks
-
-
-def format_metric_column_header(
-    metric: str,
-    short_unit: str,
-    arrow: str,
-    *,
-    is_zh: bool = False,
-) -> str:
-    """Format a clean <=2-line benchmark column header (`输出吞吐量\\n(tok/s) ↑`)."""
-    from forersi.reporting.chart_layout import localize_metric_identifier
-
-    unit_suffix = f"({short_unit}) {arrow}" if short_unit else arrow
-    cleaned = metric.strip()
-    if is_zh:
-        zh_title = localize_metric_identifier(cleaned, is_zh=True)
-        return f"{zh_title}\n{unit_suffix}"
-    if "_" not in cleaned:
-        return f"{cleaned}\n{unit_suffix}"
-    words = [part for part in cleaned.split("_") if part]
-    humanized = " ".join(words)
-    if len(humanized) <= 18 or len(words) <= 1:
-        return f"{humanized}\n{unit_suffix}"
-    mid = len(humanized) // 2
-    splits = [idx for idx, ch in enumerate(humanized) if ch == " "]
-    best = min(splits, key=lambda idx: abs(idx - mid))
-    return f"{humanized[:best]}\n{humanized[best + 1 :]} {unit_suffix}"
 
 
 def renderable_to_selectable_text(
