@@ -157,7 +157,9 @@ class PiEphemeralStreamAccumulator:
 
     def build_result(self, raw_stdout: str = "") -> EphemeralSubagentResult:
         """Materialize the normalized `EphemeralSubagentResult` from observed JSONL events."""
-        final_output = self.texts[-1] if self.texts else ("" if self.saw_json else raw_stdout.strip())
+        final_output = (
+            self.texts[-1] if self.texts else ("" if self.saw_json else raw_stdout.strip())
+        )
         return EphemeralSubagentResult(
             harness="pi",
             model=self.detected_model,

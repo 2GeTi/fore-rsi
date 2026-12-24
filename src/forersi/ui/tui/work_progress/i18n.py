@@ -661,6 +661,7 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Click for cost & usage details": "点击查看成本与用量明细",
     "Proposal": "节点方案",
     "Proposal summary": "方案说明",
+    "Expected targets": "预期目标",
     "Experiments": "实验数据",
     "Watchdog report": "巡查报告",
     "Watchdog #{number}": "巡查报告 #{number}",

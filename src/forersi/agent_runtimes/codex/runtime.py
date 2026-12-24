@@ -363,9 +363,7 @@ class CodexAgentRuntime(AgentRuntime):
             else resolve_profile_config_dir("codex")
         )
         member_home_root = (
-            self.harness_dir(self.workflow_directory)
-            / "homes"
-            / self.get_agent_file_path("").name
+            self.harness_dir(self.workflow_directory) / "homes" / self.get_agent_file_path("").name
         )
         isolated_home = stage_merged_codex_home(
             profile_home,

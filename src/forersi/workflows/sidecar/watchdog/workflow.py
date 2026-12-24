@@ -62,6 +62,9 @@ from .watchdog_loop import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
+    from forersi.agent_runtimes.tool_mcp import AgentTool
     from forersi.workflow_runtimes.task_pool_workflow import TaskPoolWorkflow
 
 __all__ = [
@@ -411,8 +414,24 @@ class SidecarWatchdogWorkflow(
         self.checkpoint.target_session = str(resolved)
         return resolved
 
+    def extra_role_tools(self, agent: BaseAgent) -> Sequence[AgentTool]:
+        """Forward read-only inspection tools from `attached_parent.extra_role_tools` onto `Watchdog`."""
+        from .attach import resolve_attached_watchdog_extra_tools
+
+        if self.attached_parent is not None and isinstance(agent, AuditorAgent):
+            return resolve_attached_watchdog_extra_tools(self.attached_parent, agent)
+        return super().extra_role_tools(agent)
+
+    def notify_team_message_received(self, *, direct: bool, urgent: bool) -> None:
+        """Wake attached `Watchdog` immediately when teammates send a direct or urgent message."""
+        if not (direct or urgent):
+            return
+        if "team_message_received" not in self.checkpoint.pending_wake_reasons:
+            self.checkpoint.pending_wake_reasons.append("team_message_received")
+        self.notify_operator_interrupt()
+
     async def sync_from_attached_parent(self) -> None:
-        """Synchronize `TaskRevision`, `Watchdog` allocations, exhaustion, and overlay prompts."""
+        """Synchronize `TaskRevision`, `Watchdog` allocations, exhaustion, extra tools, and overlay prompts."""
         from .attach import build_watchdog_sidecar_submission
 
         parent = self.attached_parent
@@ -426,14 +445,17 @@ class SidecarWatchdogWorkflow(
             prompts_dirs = tuple(Path(p).resolve() for p in active_prompts_hook())
         else:
             prompts_dirs = tuple(Path(p).resolve() for p in parent.prompts_dirs)
-        if prompts_dirs != self.synced_parent_prompts:
+        prompts_changed = prompts_dirs != self.synced_parent_prompts
+        if prompts_changed:
             self.parent_prompts_dirs = prompts_dirs
             self.synced_parent_prompts = prompts_dirs
-            for member in (
-                *self.agent_scheduler.active_agents,
-                *self.agent_scheduler.dormant_agents,
-            ):
-                if isinstance(member, AuditorAgent) and member.state != AgentState.RUNNING:
+        for member in (
+            *self.agent_scheduler.active_agents,
+            *self.agent_scheduler.dormant_agents,
+        ):
+            if isinstance(member, AuditorAgent) and member.state != AgentState.RUNNING:
+                member.sync_extra_role_tools(self.extra_role_tools(member))
+                if prompts_changed:
                     member.refresh_system_prompt()
 
         if parent_revision.revision_number != self.synced_parent_revision:

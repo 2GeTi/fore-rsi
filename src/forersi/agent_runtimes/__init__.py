@@ -105,21 +105,50 @@ def find_saved_member_harnesses(
     workflow_directory: Path,
     workgroup_name: str,
     agent_name: str,
+    *,
+    include_seat_lineage: bool = False,
 ) -> tuple[CanonicalHarness, ...]:
-    """Return canonical harness names holding a saved conversation for `(workgroup_name, agent_name)`, newest first."""
+    """Return canonical harness names holding a saved conversation for `(workgroup_name, agent_name)`, newest first.
+
+    When `include_seat_lineage=True` and `agent_name` is a freshly rotated seat generation
+    (such as `explorer-1-3` before its first turn), falls back to earlier generations on that
+    exact seat (`explorer-1-2`, `explorer-1`) so seat rotation preserves backend affinity.
+    """
     harnesses_root = (
         workflow_directory / WorkflowConfig.RUNTIME_DIR_NAME / WorkflowConfig.HARNESSES_DIR_NAME
     )
     if not harnesses_root.is_dir():
         return ()
-    found: list[tuple[float, CanonicalHarness]] = []
-    for harness_key, storage_dir in HARNESS_STORAGE_DIRS.items():
-        if not (harnesses_root / storage_dir).is_dir():
-            continue
-        runtime_class = get_agent_runtime_class(harness_key)
-        if runtime_class.has_saved_member(workflow_directory, workgroup_name, agent_name):
-            mtime = runtime_class.saved_member_mtime(workflow_directory, workgroup_name, agent_name)
-            found.append((mtime, harness_key))
+
+    def probe_candidate_name(target_name: str) -> list[tuple[float, CanonicalHarness]]:
+        matches: list[tuple[float, CanonicalHarness]] = []
+        for harness_key, storage_dir in HARNESS_STORAGE_DIRS.items():
+            if not (harnesses_root / storage_dir).is_dir():
+                continue
+            runtime_class = get_agent_runtime_class(harness_key)
+            if runtime_class.has_saved_member(workflow_directory, workgroup_name, target_name):
+                mtime = runtime_class.saved_member_mtime(
+                    workflow_directory, workgroup_name, target_name
+                )
+                matches.append((mtime, harness_key))
+        return matches
+
+    found = probe_candidate_name(agent_name)
+    if not found and include_seat_lineage:
+        from forersi.agent_runtimes.usage_store import parse_member_seat_and_generation
+
+        prefix, seat_num, gen_num = parse_member_seat_and_generation(agent_name)
+        predecessors: list[str] = []
+        if seat_num > 0 and gen_num > 1:
+            predecessors.extend(f"{prefix}-{seat_num}-{g}" for g in range(gen_num - 1, 1, -1))
+            predecessors.append(f"{prefix}-{seat_num}")
+        elif seat_num >= 2 and gen_num == 1 and probe_candidate_name(prefix):
+            predecessors.extend(f"{prefix}-{s}" for s in range(seat_num - 1, 1, -1))
+            predecessors.append(prefix)
+        for pred_name in predecessors:
+            found = probe_candidate_name(pred_name)
+            if found:
+                break
     found.sort(key=lambda item: item[0], reverse=True)
     return tuple(harness_key for _, harness_key in found)
 

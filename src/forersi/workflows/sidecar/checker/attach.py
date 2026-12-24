@@ -26,6 +26,7 @@ from forersi.workflow_runtimes.task import TaskRevision, TaskSubmission
 from forersi.workflow_runtimes.turn_errors import (
     AgentQuotaExhaustedError,
     AgentTransientTurnError,
+    is_closed_runtime_turn_race,
 )
 from forersi.workflow_runtimes.workspace_provisioning import remove_provisioned_workspace
 
@@ -304,6 +305,7 @@ class AttachedCheckerSidecar:
                         if m not in self.busy_checkers
                     ]
                 for member in idle_members:
+                    member.sync_extra_role_tools(sub_wf.extra_role_tools(member))
                     prior_name = member.agent_name
                     if await member.retire_if_over_quota():
                         max_cap = sub_wf.agent_scheduler.max_concurrent_role(CheckerAgent)
@@ -333,6 +335,7 @@ class AttachedCheckerSidecar:
                     m
                     for m in list(group.members_of_role(CheckerAgent))
                     if m not in self.busy_checkers
+                    and not m.agent_runtime.closed
                     and not m.state.is_terminal
                     and m.state != AgentState.RUNNING
                 ]
@@ -341,7 +344,9 @@ class AttachedCheckerSidecar:
                 if await member.retire_if_over_quota():
                     max_cap = sub_wf.agent_scheduler.max_concurrent_role(CheckerAgent)
                     live_count = sum(
-                        1 for m in group.members_of_role(CheckerAgent) if not m.state.is_terminal
+                        1
+                        for m in group.members_of_role(CheckerAgent)
+                        if not m.agent_runtime.closed and not m.state.is_terminal
                     )
                     if max_cap == "unlimited" or live_count < max(1, int(max_cap)):
                         next_name = group.allocate_successor_member_name(prior_name)
@@ -351,7 +356,9 @@ class AttachedCheckerSidecar:
                 candidates = [
                     m
                     for m in group.members_of_role(CheckerAgent)
-                    if m not in self.busy_checkers and m.state.is_dispatchable_idle
+                    if m not in self.busy_checkers
+                    and not m.agent_runtime.closed
+                    and m.state.is_dispatchable_idle
                 ]
                 if candidates:
                     chosen = next(
@@ -374,7 +381,8 @@ class AttachedCheckerSidecar:
                 live_members = [
                     m
                     for m in group.members_of_role(CheckerAgent)
-                    if m.state not in (AgentState.RETIRED, AgentState.FAILED)
+                    if not m.agent_runtime.closed
+                    and m.state not in (AgentState.RETIRED, AgentState.FAILED)
                 ]
                 current_count = len(live_members) + self.spawning_checkers
                 can_spawn = max_cap == "unlimited" or current_count < max(1, int(max_cap))
@@ -461,6 +469,18 @@ class AttachedCheckerSidecar:
                     before_replace=assign_checker_successor,
                 ):
                     raise
+            except RuntimeError as rt_err:
+                if is_closed_runtime_turn_race(
+                    rt_err,
+                    checker,
+                    workflow_stopping=(
+                        self.closing or sub_wf.shutting_down or sub_wf.stop_requested.is_set()
+                    ),
+                ):
+                    if checker.agent_name in checker.workgroup.agents:
+                        await checker.workgroup.discard_member(checker)
+                    continue
+                raise
             finally:
                 await self.release_checker(checker)
 

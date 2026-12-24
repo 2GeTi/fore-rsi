@@ -47,6 +47,7 @@ __all__ = [
     "SnapshottedSkill",
     "build_antigravity_skills_manifest",
     "candidate_skill_roots",
+    "discover_available_skills",
     "ensure_claude_skill_plugin_dir",
     "load_snapshotted_session_skills",
     "parse_skill_frontmatter",
@@ -274,6 +275,51 @@ def resolve_skill_specs(
             )
         )
     return tuple(resolved_skills)
+
+
+def discover_available_skills(
+    working_directory: Path | None = None,
+) -> tuple[ResolvedSkill, ...]:
+    """Discover all valid leaf skills across `local/skills/`, `skills/`, user config, and packaged roots."""
+    base_wd = (working_directory or Path.cwd()).expanduser().resolve()
+    roots = candidate_skill_roots(base_wd)
+    raw_matches: list[tuple[Path, str, str, str]] = []
+    seen_dirs: set[Path] = set()
+    seen_names: set[str] = set()
+
+    for tier, root_dir in roots:
+        for leaf_dir in _collect_leaf_skill_dirs(root_dir):
+            resolved_dir = leaf_dir.resolve()
+            if resolved_dir in seen_dirs:
+                continue
+            try:
+                _validate_leaf_skill_directory(resolved_dir)
+            except (OSError, ValueError):
+                continue
+            skill_file = resolved_dir / SKILL_FILENAME
+            name, description = parse_skill_frontmatter(skill_file)
+            norm_name = _sanitize_skill_slug(name or resolved_dir.name).lower()
+            seen_dirs.add(resolved_dir)
+            if norm_name and norm_name in seen_names:
+                continue
+            if norm_name:
+                seen_names.add(norm_name)
+            raw_matches.append((resolved_dir, tier, name, description))
+
+    if not raw_matches:
+        return ()
+    slugs = _assign_unique_skill_slugs([directory for directory, _, _, _ in raw_matches])
+    return tuple(
+        ResolvedSkill(
+            slug=slug,
+            name=name,
+            description=description,
+            source_directory=directory,
+            skill_file=directory / SKILL_FILENAME,
+            origin=tier,
+        )
+        for (directory, tier, name, description), slug in zip(raw_matches, slugs, strict=True)
+    )
 
 
 def load_snapshotted_session_skills(session_directory: Path) -> tuple[SnapshottedSkill, ...]:

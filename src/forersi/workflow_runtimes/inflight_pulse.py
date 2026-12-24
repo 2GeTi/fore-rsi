@@ -68,8 +68,6 @@ EXTERNAL_RESEARCH_TOOL_TOKENS = frozenset(
         "web_search",
         "web_fetch",
         "fetch_url",
-        "research_search",
-        "research_fetch_fulltext",
     }
 )
 WRITE_TOOL_TOKENS = frozenset(
@@ -97,7 +95,7 @@ EXEC_TOOL_TOKENS = frozenset(
 )
 SLICE_READ_TOOL_TOKENS = frozenset({"read", "read_file", "view", "view_file"})
 EXTERNAL_FETCH_CMD_RE = re.compile(
-    r"(?:git\s+clone\b|curl\s+|wget\s+|gh\s+repo\b|arxiv\.org|huggingface\.co|api\.openalex\.org|research_fetch)",
+    r"(?:git\s+clone\b|curl\s+|wget\s+|gh\s+repo\b|gh\s+search\b|arxiv\.org|huggingface\.co|api\.openalex\.org)",
     re.IGNORECASE,
 )
 VISUAL_ASSET_RE = re.compile(r"\.(?:png|jpe?g|svg|pdf)\b", re.IGNORECASE)
@@ -116,6 +114,15 @@ _PASSIVE_CHURN_EXEMPT_STEPS = frozenset(
         "await_experiment",
         "check_experiments",
         "blind_check",
+    }
+)
+_READ_ONLY_WORKSPACE_ROLES = frozenset(
+    {
+        "experimenter",
+        "checker",
+        "watchdog",
+        "auditor",
+        "curator",
     }
 )
 _HARD_EMERGENCY_ERROR_STREAK = 10
@@ -361,12 +368,9 @@ class InFlightPulseMonitor:
                 if isinstance(raw_specialty, str) and raw_specialty.strip()
                 else None
             )
+            raw_role = str(row["role"]).strip() if row.get("role") else None
+            is_readonly_role = bool(raw_role and raw_role.lower() in _READ_ONLY_WORKSPACE_ROLES)
             short_name = member_name.rsplit("/", 1)[-1]
-            running_units, idle_units = leases_by_owner.get(
-                member_name,
-                leases_by_owner.get(short_name, ((), ())),
-            )
-            all_leased_units = tuple(dict.fromkeys((*running_units, *idle_units)))
             member_usage = members_by_name.get(member_name)
             prompt_trace = member_usage.active_prompt_trace if member_usage is not None else None
             compactions_now = prompt_trace.compaction_events if prompt_trace is not None else 0
@@ -379,8 +383,20 @@ class InFlightPulseMonitor:
                 if tx_path is not None
                 else None
             )
+            has_open_exec = _cursor_has_open_exec_tool(cursor)
+            owner_lease_rows = leases_by_owner.get(
+                member_name,
+                leases_by_owner.get(short_name, ()),
+            )
+            running_units, idle_units = _classify_owner_leased_units(
+                owner_lease_rows,
+                has_open_exec=has_open_exec,
+            )
+            all_leased_units = tuple(dict.fromkeys((*running_units, *idle_units)))
 
-            ws_path = resolve_bound_workspace_path(item_ids, items_by_id)
+            ws_path = (
+                None if is_readonly_role else resolve_bound_workspace_path(item_ids, items_by_id)
+            )
             files_changed, added_lines, deleted_lines, untracked_files = (
                 self.sample_workspace_diff(
                     ws_path,
@@ -394,7 +410,7 @@ class InFlightPulseMonitor:
             pulses.append(
                 MemberInFlightPulse(
                     member=member_name,
-                    role=str(row["role"]) if row.get("role") else None,
+                    role=raw_role,
                     specialty=specialty,
                     mounted_skills=mounted_skills,
                     state=str(row.get("state") or "running"),
@@ -614,23 +630,37 @@ class InFlightPulseMonitor:
                     watermark.compaction_events = pulse.compaction_events
 
                 routine_suppressed = pulse.member in suppress_routine_members
+                role_name = (pulse.role or "").strip()
+                is_coordinator = (
+                    role_name.lower() == "coordinator"
+                    or pulse.member == "global/coordinator"
+                    or pulse.member.endswith("/coordinator")
+                )
+                is_readonly_role = role_name.lower() in _READ_ONLY_WORKSPACE_ROLES
+                is_edit_exempt = bool(role_name and role_name in exempt_edit_roles)
                 streak = max(
                     pulse.consecutive_tool_error_streak,
                     pulse.repeated_error_signature_streak,
                 )
-                if pulse.compaction_events > watermark.alerted_compaction_count:
-                    high_water_refilled = pulse.latest_prompt_tokens >= 435_000
+                if (
+                    not routine_suppressed
+                    and not is_coordinator
+                    and pulse.compaction_events > watermark.alerted_compaction_count
+                    and pulse.compaction_events >= 3
+                ):
                     unprobed_compaction_floor = (
                         active_criteria.min_unprobed_writes
                         if active_criteria.min_unprobed_writes > 0
                         else 6
                     )
-                    if pulse.compaction_events >= 3 and (
-                        high_water_refilled
-                        or (
-                            not routine_suppressed
-                            and pulse.writes_since_last_exec >= unprobed_compaction_floor
-                        )
+                    churn_compaction_floor = (
+                        active_criteria.step_churn_tool_calls
+                        if active_criteria.step_churn_tool_calls > 0
+                        else 40
+                    )
+                    if (
+                        pulse.writes_since_last_exec >= unprobed_compaction_floor
+                        or pulse.turn_tool_calls >= churn_compaction_floor
                     ):
                         watermark.alerted_compaction_count = pulse.compaction_events
                         signals.append(
@@ -674,14 +704,12 @@ class InFlightPulseMonitor:
                             f"inflight_tool_error_streak({pulse.member},streak={streak})"
                         )
 
-                role_name = (pulse.role or "").strip()
-                is_coordinator = (
-                    role_name.lower() == "coordinator"
-                    or pulse.member == "global/coordinator"
-                    or pulse.member.endswith("/coordinator")
-                )
-                is_edit_exempt = bool(role_name and role_name in exempt_edit_roles)
-                if pulse.writes_since_last_exec == 0 or is_edit_exempt or is_coordinator:
+                if (
+                    pulse.writes_since_last_exec == 0
+                    or is_edit_exempt
+                    or is_readonly_role
+                    or is_coordinator
+                ):
                     watermark.unprobed_writes_watermark = 0
                     watermark.unprobed_lines_watermark = 0
                 elif not routine_suppressed and active_criteria.min_unprobed_writes > 0:
@@ -803,7 +831,13 @@ class InFlightPulseMonitor:
                             f"turn_micro_slices={pulse.turn_micro_slice_reads})"
                         )
 
-                if workspace_key and not is_edit_exempt and not is_coordinator:
+                if (
+                    workspace_key
+                    and not is_edit_exempt
+                    and not is_readonly_role
+                    and not is_coordinator
+                    and (pulse.write_calls > 0 or pulse.exec_calls > 0)
+                ):
                     if pulse.workspace_added_lines == 0:
                         watermark.workspace_growth_lines_watermark = 0
                     if pulse.workspace_untracked_files == 0:
@@ -1443,10 +1477,48 @@ def _is_live_pid(raw_pid: object) -> bool:
     return False
 
 
+@dataclass(frozen=True, slots=True)
+class _RawOwnerLease:
+    """Raw hardware lease state read from `agent_states.json` or `checkpoint.json`."""
+
+    units: tuple[str, ...]
+    has_pid: bool
+    pid_alive: bool
+    interrupted: bool
+
+
+def _cursor_has_open_exec_tool(cursor: TranscriptIncrementalCursor | None) -> bool:
+    """Return `True` when `cursor` has an in-flight foreground shell/command call awaiting result."""
+    if cursor is None or not cursor.open_tools:
+        return False
+    for open_name in cursor.open_tools.values():
+        leaf = open_name.rsplit(".", 1)[-1].rsplit(":", 1)[-1]
+        if leaf in EXEC_TOOL_TOKENS:
+            return True
+    return False
+
+
+def _classify_owner_leased_units(
+    leases: Sequence[_RawOwnerLease],
+    *,
+    has_open_exec: bool,
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Split leased units into `(running, idle)`, treating `pid=None` with an open foreground exec as running."""
+    running_list: list[str] = []
+    idle_list: list[str] = []
+    for lease in leases:
+        is_running = not lease.interrupted and (lease.pid_alive if lease.has_pid else has_open_exec)
+        target = running_list if is_running else idle_list
+        for unit in lease.units:
+            if unit not in target:
+                target.append(unit)
+    return tuple(running_list), tuple(idle_list)
+
+
 def _read_live_leases_by_owner(
     session_dir: Path,
-) -> dict[str, tuple[tuple[str, ...], tuple[str, ...]]]:
-    """Map owner identity to `(running_leased_units, idle_leased_units)` from `agent_states.json` or `checkpoint.json`."""
+) -> dict[str, tuple[_RawOwnerLease, ...]]:
+    """Map owner identity to raw hardware leases from `agent_states.json` or `checkpoint.json`."""
     raw_leases: list[Mapping[str, object]] = []
     states_file = session_dir / "runtime" / "agent_states.json"
     if states_file.is_file():
@@ -1466,27 +1538,29 @@ def _read_live_leases_by_owner(
                 ):
                     raw_leases = [row for row in ir.values() if isinstance(row, Mapping)]
 
-    grouped: dict[str, tuple[list[str], list[str]]] = {}
+    grouped: dict[str, list[_RawOwnerLease]] = {}
     for row in raw_leases:
         owner = str(row.get("owner") or "").strip()
         raw_units = row.get("units")
         units = (
-            [str(u).strip() for u in raw_units if str(u).strip()]
+            tuple(str(u).strip() for u in raw_units if str(u).strip())
             if isinstance(raw_units, list | tuple)
-            else []
+            else ()
         )
         if not owner or not units:
             continue
         pid = row.get("pid")
-        pid_alive = _is_live_pid(pid) if pid is not None else bool(row.get("pid_running"))
-        keys = {owner, owner.rsplit("/", 1)[-1]}
-        for key in keys:
-            running_list, idle_list = grouped.setdefault(key, ([], []))
-            target_list = running_list if pid_alive else idle_list
-            for unit in units:
-                if unit not in target_list:
-                    target_list.append(unit)
-    return {key: (tuple(run_u), tuple(idle_u)) for key, (run_u, idle_u) in grouped.items()}
+        has_pid = pid is not None and not isinstance(pid, bool)
+        pid_alive = _is_live_pid(pid) if has_pid else bool(row.get("pid_running"))
+        lease_obj = _RawOwnerLease(
+            units=units,
+            has_pid=has_pid,
+            pid_alive=pid_alive,
+            interrupted=bool(row.get("interrupted")),
+        )
+        for key in {owner, owner.rsplit("/", 1)[-1]}:
+            grouped.setdefault(key, []).append(lease_obj)
+    return {key: tuple(entries) for key, entries in grouped.items()}
 
 
 def read_pool_items_safe(session_dir: Path) -> list[ExplorationItem]:

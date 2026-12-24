@@ -223,7 +223,9 @@ def apply_pi_record(ledger: IncrementalFileLedger, parsed: dict[str, object]) ->
         return
     entry_id = str(parsed.get("id") or f"line-{ledger.line_index}")
     raw_cost = extract_pi_provider_cost(usage)
-    model_str = resolve_pi_model_label(msg.get("provider"), msg.get("model")) or ledger.current_model
+    model_str = (
+        resolve_pi_model_label(msg.get("provider"), msg.get("model")) or ledger.current_model
+    )
     input_tokens = int_field(usage, "input")
     cache_read = int_field(usage, "cacheRead")
     cache_write = int_field(usage, "cacheWrite")

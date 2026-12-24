@@ -225,7 +225,18 @@ def register_agent_tool(
     JSON input schema from `inspect.signature(tool)`, bound dependency parameters are removed so
     models only see arguments they are permitted to supply.
     """
-    registered_tool: Any = partial(tool, **dependencies)
+    bound_tool: Any = partial(tool, **dependencies)
+
+    async def registered_tool(*args: Any, **kwargs: Any) -> Any:
+        try:
+            return await bound_tool(*args, **kwargs)
+        except (ValueError, LookupError, OSError) as err:
+            from mcp.server.mcpserver.exceptions import ToolError
+
+            if isinstance(err, ToolError):
+                raise
+            raise ToolError(f"{type(err).__name__}: {err}") from err
+
     update_wrapper(registered_tool, tool)
     public = signature(tool)
     tool_globals = getattr(tool, "__globals__", None)
@@ -247,11 +258,12 @@ def register_agent_tool(
             return_ann = eval(return_ann, tool_globals)
     if return_ann is not public.empty:
         resolved_annotations["return"] = return_ann
-    registered_tool.__signature__ = public.replace(
+    tool_wrapper: Any = registered_tool
+    tool_wrapper.__signature__ = public.replace(
         parameters=exposed_parameters,
         return_annotation=return_ann,
     )
-    registered_tool.__annotations__ = resolved_annotations
+    tool_wrapper.__annotations__ = resolved_annotations
     return cast(AgentTool, registered_tool)
 
 

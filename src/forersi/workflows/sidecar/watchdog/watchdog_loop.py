@@ -31,6 +31,7 @@ from forersi.workflow_runtimes.exploration_pool import (
     ExplorationItem,
     ExplorationPool,
     compute_settled_since_primary_advance,
+    count_trailing_closed_door_candidates,
     count_trailing_zero_hardware_retirements,
     is_zero_hardware_local_retirement,
     measure_self_retire_escalation,
@@ -79,6 +80,7 @@ from forersi.workflow_runtimes.turn1_briefing import (
 from forersi.workflow_runtimes.turn_errors import (
     AgentKickedTurnError,
     AgentQuotaExhaustedError,
+    is_closed_runtime_turn_race,
 )
 from forersi.workflow_runtimes.types import RequiredText, SingleLineText
 from forersi.workflow_runtimes.watchdog_reports import WatchdogReports
@@ -104,6 +106,7 @@ _DEFAULT_WATCHDOG_STEP_CHURN_CALLS = 40
 _DEFAULT_WATCHDOG_MICRO_SLICE_READS = 16
 _DEFAULT_WATCHDOG_UNPROBED_WRITES = 6
 _DEFAULT_WATCHDOG_WORKSPACE_GROWTH_LINES = 200
+_IDLE_QUEUE_LAUNCH_GRACE_SECONDS = 90
 _WATCHDOG_WATERMARK_FIELDS: tuple[str, ...] = (
     "seen_target_profile_ready",
     "seen_experiment_runbook_ready",
@@ -113,6 +116,9 @@ _WATCHDOG_WATERMARK_FIELDS: tuple[str, ...] = (
     "seen_reference_lag_watermark",
     "seen_self_retire_streak_watermark",
     "seen_zero_hardware_retire_watermark",
+    "seen_closed_door_streak_watermark",
+    "seen_idle_queue_gap_watermark",
+    "seen_queue_backlog_watermark",
     "seen_experiment_blocker",
     "seen_target_settled_turns",
     "seen_inner_watchdog_stopped_state",
@@ -121,6 +127,7 @@ _WATCHDOG_WATERMARK_FIELDS: tuple[str, ...] = (
     "seen_inner_reference_lag_watermark",
     "seen_inner_self_retire_streak_watermark",
     "seen_inner_zero_hardware_retire_watermark",
+    "seen_inner_closed_door_streak_watermark",
     "next_check_after_seconds",
     "next_check_at_epoch",
     "quiet_until_epoch",
@@ -151,14 +158,15 @@ class WatchdogWakePolicy(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     min_quiet_seconds: int = Field(
-        default=0,
+        default=180,
         ge=0,
         le=1800,
         description=(
-            "Routine quiet window in seconds during which non-emergency routine signals "
-            "(`step_churn`, `micro_slice`, `workspace_growth`, `unprobed_edits`, routine "
-            "`operator_intent_updated`, and single-node settlements below `settle_batch_size`) "
-            "stay buffered at zero tokens so healthy workers can finish coding and probing undisturbed."
+            "Routine quiet window in seconds (defaults to `180`s; pass `0` to disable) during which "
+            "non-emergency routine signals (`step_churn`, `micro_slice`, `workspace_growth`, "
+            "`unprobed_edits`, routine `operator_intent_updated`, and single-node settlements below "
+            "`settle_batch_size`) stay buffered at zero tokens so healthy workers can finish coding "
+            "and probing undisturbed."
         ),
     )
     step_churn_tool_calls: int | None = Field(
@@ -912,6 +920,8 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
                     "reset",
                     "zero_probe",
                     "idle_lease",
+                    "idle_units_with_queued",
+                    "queue_backlog",
                     "no_viable_direction",
                     "self_retire",
                     "pool_blocked",
@@ -972,6 +982,20 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
                     quota_error,
                     required_roles=(AuditorAgent,),
                 ):
+                    continue
+                raise
+            except RuntimeError as rt_err:
+                if is_closed_runtime_turn_race(
+                    rt_err,
+                    auditor,
+                    workflow_stopping=(
+                        workflow.shutting_down
+                        or workflow.stop_requested.is_set()
+                        or workflow.task.should_stop
+                    ),
+                ):
+                    if auditor.agent_name in auditor.workgroup.agents:
+                        await auditor.workgroup.discard_member(auditor)
                     continue
                 raise
             if ok and auditor.pending_decision is not None:
@@ -1219,21 +1243,90 @@ async def wait_for_watchdog_anomaly(
             workflow.checkpoint.seen_experiment_blocker = target_blocker
             reasons.append(f"exploration_pool_blocked({target_blocker})")
 
-        # 1. Cold-start foundation events (`target_profile.md`, `experiment_runbook.md`, `#0` settled).
+        # 0b. Priority-0 evaluation throughput & idle-GPU gap circuit breakers (never masked by
+        #     `in_quiet_window`; automatically lift any active `Experimenter` step-snooze).
+        if items:
+            q_metrics = await asyncio.to_thread(
+                collect_session_telemetry_metrics,
+                target_dir,
+                pulses=pulses,
+                items=items,
+            )
+            non_def_q = int(q_metrics.get("non_deferred_queued_nodes") or 0)
+            tier1_q = int(q_metrics.get("tier1_screen_verified_full_queued_nodes") or 0)
+            free_u = int(q_metrics.get("free_experiment_units") or 0)
+            idle_gap_s = int(q_metrics.get("idle_units_with_queue_seconds") or 0)
+            oldest_q_s = int(q_metrics.get("oldest_queued_wait_seconds") or 0)
+            exp_launching = any(
+                (p.role or "") == "Experimenter"
+                and p.state == "running"
+                and (p.step or "") in ("run_experiment", "check_experiments", "study_environment")
+                and not p.idle_leased_units
+                for p in pulses
+            )
+            if non_def_q > 0 and free_u > 0:
+                if (
+                    idle_gap_s >= _IDLE_QUEUE_LAUNCH_GRACE_SECONDS
+                    and (not exp_launching or idle_gap_s >= _IDLE_QUEUE_LAUNCH_GRACE_SECONDS * 3)
+                    and (
+                        ckpt.seen_idle_queue_gap_watermark == 0
+                        or idle_gap_s >= ckpt.seen_idle_queue_gap_watermark + 180
+                    )
+                ):
+                    ckpt.seen_idle_queue_gap_watermark = idle_gap_s
+                    _unsnooze_role_members(ckpt.snoozed_member_steps, pulses, "Experimenter")
+                    reasons.append(
+                        f"idle_units_with_queued_experiments("
+                        f"queued={non_def_q},free_units={free_u},idle_seconds={idle_gap_s})"
+                    )
+            else:
+                ckpt.seen_idle_queue_gap_watermark = 0
+
+            exp_seats = max(
+                1,
+                sum(
+                    1
+                    for r in read_agent_state_rows(target_dir)
+                    if r.get("role") == "Experimenter"
+                    and str(r.get("state") or "").lower() not in ("retired", "failed")
+                ),
+            )
+            backlog_threshold = max(4, exp_seats * 3)
+            if (non_def_q >= backlog_threshold and oldest_q_s >= 180) or (
+                tier1_q > 0 and oldest_q_s >= 300
+            ):
+                if (
+                    ckpt.seen_queue_backlog_watermark == 0
+                    or non_def_q >= ckpt.seen_queue_backlog_watermark + 2
+                ):
+                    ckpt.seen_queue_backlog_watermark = max(non_def_q, backlog_threshold)
+                    _unsnooze_role_members(ckpt.snoozed_member_steps, pulses, "Experimenter")
+                    reasons.append(
+                        f"experiment_queue_backlog_pressure("
+                        f"queued={non_def_q},tier1_full={tier1_q},oldest_wait_s={oldest_q_s})"
+                    )
+            elif non_def_q <= 1:
+                ckpt.seen_queue_backlog_watermark = 0
+
+        # 1. Cold-start foundation events: coalesce `target_profile.md` and `experiment_runbook.md`
+        #    into `baseline_settled` (or the first adaptive check-in) so cold start does not fire
+        #    three separate supervision wakeups while `#0` is still being measured.
         shared_dir = target_dir / SHARED_DIR_NAME
         if (
             not workflow.checkpoint.seen_target_profile_ready
             and (shared_dir / "target_profile.md").is_file()
         ):
             workflow.checkpoint.seen_target_profile_ready = True
-            reasons.append("cold_start_target_profile_ready")
+            if "cold_start_target_profile_ready" not in ckpt.deferred_wake_reasons:
+                ckpt.deferred_wake_reasons.append("cold_start_target_profile_ready")
 
         if (
             not workflow.checkpoint.seen_experiment_runbook_ready
             and (shared_dir / "experiment_runbook.md").is_file()
         ):
             workflow.checkpoint.seen_experiment_runbook_ready = True
-            reasons.append("cold_start_experiment_runbook_ready")
+            if "cold_start_experiment_runbook_ready" not in ckpt.deferred_wake_reasons:
+                ckpt.deferred_wake_reasons.append("cold_start_experiment_runbook_ready")
 
         baseline_settled = any(
             it.exploration_id == BASELINE_ID and it.status in ("mature", "retired") for it in items
@@ -1246,6 +1339,7 @@ async def wait_for_watchdog_anomaly(
         #    non-advancing stagnation streaks, and external reference lag streaks.
         if items:
             target_landmarks = read_reference_landmarks(target_dir)
+            target_slots = read_active_explorer_slot_count(target_dir)
             hardware_settled_candidates = [
                 it
                 for it in items
@@ -1256,7 +1350,12 @@ async def wait_for_watchdog_anomaly(
             settled_delta = (
                 len(hardware_settled_candidates) - workflow.checkpoint.seen_settled_candidate_count
             )
-            if settled_delta >= max(1, policy.settle_batch_size) and not in_quiet_window:
+            effective_settle_batch = (
+                max(policy.settle_batch_size, 2)
+                if target_slots >= 6
+                else max(1, policy.settle_batch_size)
+            )
+            if settled_delta >= effective_settle_batch and not in_quiet_window:
                 newly_settled = hardware_settled_candidates[
                     workflow.checkpoint.seen_settled_candidate_count :
                 ]
@@ -1280,7 +1379,6 @@ async def wait_for_watchdog_anomaly(
                 workflow.checkpoint.seen_retired_streak_watermark = streak
                 reasons.append(f"frontier_stall_streak(non_advancing={streak})")
 
-            target_slots = read_active_explorer_slot_count(target_dir)
             self_retire_streak = measure_self_retire_escalation(
                 items, active_explorer_slots=target_slots
             )
@@ -1313,6 +1411,22 @@ async def wait_for_watchdog_anomaly(
             ):
                 workflow.checkpoint.seen_reference_lag_watermark = ref_lag
                 reasons.append(f"external_reference_lag_streak(settled_behind_reference={ref_lag})")
+
+            closed_door_streak = count_trailing_closed_door_candidates(items)
+            closed_door_threshold = max(FRONTIER_STALL_THRESHOLD, target_slots)
+            if closed_door_streak < FRONTIER_STALL_THRESHOLD:
+                workflow.checkpoint.seen_closed_door_streak_watermark = 0
+            elif (
+                inner_dir is None
+                and closed_door_streak >= closed_door_threshold
+                and closed_door_streak
+                >= workflow.checkpoint.seen_closed_door_streak_watermark + FRONTIER_STALL_THRESHOLD
+            ):
+                workflow.checkpoint.seen_closed_door_streak_watermark = closed_door_streak
+                reasons.append(
+                    f"closed_door_zero_external_ref_streak("
+                    f"streak={closed_door_streak},slots={target_slots})"
+                )
 
         # 2b. When mounted on Layer 2 (`rsi-default`), also monitor the managed Layer-1 inner session
         #     for `2 * FRONTIER_STALL_THRESHOLD` escalations or inner Watchdog abnormal stop.
@@ -1440,6 +1554,23 @@ async def wait_for_watchdog_anomaly(
                         reasons.append(
                             f"inner_session({inner_dir.name}): external_reference_lag_streak("
                             f"settled_behind_reference={inner_ref_lag})"
+                        )
+                    inner_closed_door = count_trailing_closed_door_candidates(inner_items)
+                    inner_closed_step = max(inner_stall_step, inner_slots)
+                    if inner_closed_door < FRONTIER_STALL_THRESHOLD:
+                        workflow.checkpoint.seen_inner_closed_door_streak_watermark = 0
+                    elif (
+                        inner_closed_door >= inner_closed_step
+                        and inner_closed_door
+                        >= workflow.checkpoint.seen_inner_closed_door_streak_watermark
+                        + inner_stall_step
+                    ):
+                        workflow.checkpoint.seen_inner_closed_door_streak_watermark = (
+                            inner_closed_door
+                        )
+                        reasons.append(
+                            f"inner_session({inner_dir.name}): closed_door_zero_external_ref_streak("
+                            f"streak={inner_closed_door},slots={inner_slots})"
                         )
 
         # 3. Dynamic expected check-in point derived from live experiment estimates, node p50, or
@@ -2146,6 +2277,22 @@ def _update_snoozed_member_steps(
             if existing.rsplit("/", 1)[-1] == target:
                 merged_snoozed.pop(existing, None)
     ckpt.snoozed_member_steps = merged_snoozed
+
+
+def _unsnooze_role_members(
+    snoozed_member_steps: dict[str, tuple[str, list[str]]],
+    pulses: Sequence[MemberInFlightPulse],
+    role_name: str,
+) -> None:
+    """Drop active step-snoozes matching `role_name` when a Priority-0 throughput alert fires."""
+    if not snoozed_member_steps:
+        return
+    role_prefix = role_name.lower()
+    role_members = {p.member for p in pulses if (p.role or "") == role_name}
+    for key in list(snoozed_member_steps):
+        short = key.rsplit("/", 1)[-1].lower()
+        if key in role_members or short == role_prefix or short.startswith(f"{role_prefix}-"):
+            snoozed_member_steps.pop(key, None)
 
 
 def _resolve_suppressed_routine_members(

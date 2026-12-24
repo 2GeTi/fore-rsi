@@ -208,6 +208,9 @@ class Workgroup:
         """Reactivate dormant `RETIRED` or quota-recovered `is_paused_like` members in place."""
         await self.discard_failed_members()
         for agent in tuple(self.agents.values()):
+            if agent.agent_runtime.closed:
+                await self.discard_member(agent)
+                continue
             if (
                 agent.state == AgentState.RETIRED
                 and not await workflow.agent_scheduler.reactivate_agent(agent)

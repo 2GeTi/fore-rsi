@@ -541,6 +541,7 @@ class ExplorationPool:
             item.experiment_result
             or item.measurements
             or item.experiment_duration_seconds is not None
+            or item.execution_mode is not None
             or has_report_files
         )
 
@@ -553,6 +554,10 @@ class ExplorationPool:
             "evaluation_step": None,
             "experiment_duration_seconds": None,
             "experiment_unit_seconds": None,
+            "execution_mode": None,
+            "startup_load_seconds": None,
+            "active_eval_seconds": None,
+            "profile_paths": [],
             "experiment_commands": [],
             "estimated_seconds": None,
             "verified_workspace_fingerprint": None,
@@ -579,6 +584,10 @@ class ExplorationPool:
                     unit_seconds=unit_secs,
                     measured_at_seconds=item.measured_at_seconds,
                     evaluation_step=item.evaluation_step,
+                    execution_mode=item.execution_mode,
+                    startup_load_seconds=item.startup_load_seconds,
+                    active_eval_seconds=item.active_eval_seconds,
+                    profile_paths=list(item.profile_paths),
                     measurements=list(item.measurements),
                 )
                 changes["prior_stage_evaluations"] = [*history, stage]

@@ -65,8 +65,8 @@ CORE_HANDOFF_PRINCIPLES: tuple[str, ...] = (
     "`shared/operator_intent.md`, complete post-edit target modules (`<= 800` lines in parallel) "
     "plus upstream callers and downstream consumers end to end, full rendered prompts and doc "
     "chapters outside the diff, raw `artifacts/` behavior distributions and logs, and primary "
-    "principle/style files; share your concrete findings and budget-versus-gap pacing against the "
-    "session budget (default `$80`) plainly and call the step exit tool in that same turn.",
+    "principle/style files; share your concrete technical findings plainly and call the step exit "
+    "tool in that same turn.",
     "Study official framework tutorials first, stand on the highest permissible floor, and train "
     "thoroughly to the expected target level: before coding or reviewing, study the target language, "
     "framework, or solver's official tutorial and flagship ecosystem primitives rather than inventing "

@@ -41,7 +41,6 @@ from forersi.reporting import (
     group_measurements,
 )
 from forersi.utils.prompt_renderer import render_prompt_from_dirs
-from forersi.utils.research_fetch import NETWORK_REACHABILITY_ENV_VAR
 from forersi.workflow_runtimes import HandoffSection
 from forersi.workflow_runtimes.agent_scheduler import AgentAllocation
 from forersi.workflow_runtimes.base_agent import AgentState, BaseAgent
@@ -73,6 +72,7 @@ from forersi.workflow_runtimes.session_location import (
     resolve_archived_workflow_source,
     resolve_local_workflow_spec_dir,
 )
+from forersi.workflow_runtimes.shared_docs import NETWORK_REACHABILITY_ENV_VAR
 from forersi.workflow_runtimes.task import Task, TaskRevision, TaskStop
 from forersi.workflow_runtimes.task_pool_workflow import (
     SESSION_RECOVERY_COALESCE_KEY,
@@ -80,6 +80,7 @@ from forersi.workflow_runtimes.task_pool_workflow import (
     append_decision_ledger_entry,
     decision_ledger_file_path,
     operator_intent_file_path,
+    record_operator_intent,
 )
 from forersi.workflow_runtimes.task_state import (
     read_reference_landmarks,
@@ -647,7 +648,22 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
 
     def ensure_worker_pool_capacity(self) -> None:
         """Align `ExplorerSlot` and `Experimenter` worker coroutines with current authorized capacities."""
-        max_explorers = max(self.authorized_explorer_slots(), len(self.explorers.slots), 1)
+        authorized_explorers = self.authorized_explorer_slots()
+        active_bound_max = max(
+            (s.slot_index + 1 for s in self.explorers.slots if s.active_item_id is not None),
+            default=0,
+        )
+        max_explorers = max(authorized_explorers, active_bound_max, 1)
+        while len(self.explorers.slots) > max_explorers:
+            tail_slot = self.explorers.slots[-1]
+            if (
+                tail_slot.active_item_id is not None
+                or tail_slot.agent is not None
+                or self.explorers.primary_study_owner_slot == tail_slot.slot_index
+                or self.explorers.baseline_claim_owner_slot == tail_slot.slot_index
+            ):
+                break
+            self.explorers.slots.pop()
         self.explorers.ensure_slot_capacity(max_explorers)
         self.experiments.ensure_worker_capacity(self.authorized_experimenter_slots())
 
@@ -1027,13 +1043,48 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             }
             for eid, lease in self.experiments.active_leases.items()
         ]
+        items_by_id = {it.exploration_id: it for it in items if it.exploration_id}
+        ordered_queued_ids = self.experiments._ordered_queued_ids()
+        ordered_queued_experiments: list[dict[str, object]] = []
+        for eid in ordered_queued_ids:
+            q_item = items_by_id.get(eid)
+            if q_item is None:
+                continue
+            mode = self.experiments.queued_modes.get(eid, "full")
+            tier_rank = self.experiments._queue_priority_tier(eid, q_item)
+            tier_label = (
+                "baseline"
+                if tier_rank == 0
+                else (
+                    "screen_verified_full"
+                    if tier_rank == 1
+                    else ("screen" if tier_rank == 2 else "unscreened_full")
+                )
+            )
+            q_since = self.experiments.queued_since_epoch.get(eid)
+            ordered_queued_experiments.append(
+                {
+                    "item_id": eid,
+                    "evaluation_mode": mode,
+                    "tier": tier_label,
+                    "required_units": max(1, int(q_item.required_units)),
+                    "deferred": eid in self.experiments.deferred_until_queue_change,
+                    "queued_at_epoch": round(q_since, 3) if q_since else None,
+                }
+            )
+        busy_epoch = self.experiments.last_hardware_busy_epoch
+        last_busy = round(busy_epoch, 3) if (busy_epoch is not None and busy_epoch > 0.0) else None
         return {
             "explorer_slots": [active_explorers, max_auth],
             "pending_explorer_slots": max(0, desired - len(self.explorers.slots)),
             "queued_experiment_ids": queued_ids,
+            "ordered_queued_experiments": ordered_queued_experiments,
             "pending_conclusion_ids": pending_conclusions,
             "experiment_authors": authors,
             "hardware_leases": hardware_leases,
+            "experiment_resource_units": len(self.experiments.resource_units),
+            "free_experiment_units": len(self.experiments.free_units()),
+            "last_hardware_busy_epoch": last_busy,
             "authored_workgroups": [EXPLORERS_WORKGROUP_NAME],
             "control_pools": ["watchdogs", "checkers"],
         }
@@ -1073,6 +1124,9 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         if not items:
             return []
         landmarks = read_reference_landmarks(self.session_directory)
+        baseline_settled = any(
+            it.exploration_id == BASELINE_ID and it.status in ("mature", "retired") for it in items
+        )
         baseline_idx, groups = group_measurements(items, include_stage_history=False)
         groups = comparable_groups(items, groups)
         catalog: list[dict[str, object]] = []
@@ -1098,6 +1152,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                 "unit": unit,
                 "direction": direction,
                 "baseline_value": base.value if base is not None else None,
+                "baseline_settled": baseline_settled,
                 "best_value": best.measurement.value,
                 "best_item_id": best.exploration_id,
             }
@@ -1332,9 +1387,16 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             rationale=summary,
             invariant_note="; ".join(cleaned_dirs),
         )
+        record_operator_intent(
+            self.session_directory,
+            source="Coordinator closeout follow-up",
+            note=(
+                f"Hold off on closing out `#{cid or '?'}` — items still open:\n{summary}\n"
+                + "\n".join(f"- {d}" for d in cleaned_dirs)
+            ),
+        )
         await self.relay_operator_intent_update(
-            f"Hold off on closing out `#{cid or '?'}` — a few items still need work:\n{summary}\n"
-            + "\n".join(f"- {d}" for d in cleaned_dirs),
+            f"Hold off on closing out `#{cid or '?'}` — items still open:\n{summary}",
             sender="coordinator",
         )
         self.explorers.wake_all()
@@ -1386,67 +1448,17 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         *,
         sender: str = "coordinator",
     ) -> list[str]:
-        """Relay an `operator_intent.md` or direction update to active, dormant, and saved workers, `Checker`, and `Watchdog`."""
+        """Wake idle pools and `Watchdog` after an `operator_intent.md` update without preempting active turns."""
+        _ = sender
         cleaned = notice.strip()
         if not cleaned or self.shutting_down:
             return []
-        sender_label = BaseAgent.sender_label(sender)
-        relayed: list[str] = []
-        seen_members: set[str] = set()
-        for member in (
-            *self.agent_scheduler.active_agents,
-            *self.agent_scheduler.dormant_agents,
-        ):
-            is_dormant = member in self.agent_scheduler.dormant_agents
-            if (
-                member.agent_runtime.closed
-                or member.state == AgentState.FAILED
-                or (member.state == AgentState.RETIRED and not is_dormant)
-                or member.role_name not in (ExplorerAgent.role_name, ExperimenterAgent.role_name)
-            ):
-                continue
-            full_name = member.get_full_name()
-            if full_name in seen_members:
-                continue
-            seen_members.add(full_name)
-            if is_dormant:
-                member.add_to_inbox(cleaned, sender=sender_label)
-            else:
-                await member.preempt_and_steer(cleaned, sender=sender_label)
-            relayed.append(full_name)
-        for workgroup_name in (EXPLORERS_WORKGROUP_NAME, EXPERIMENTERS_WORKGROUP_NAME):
-            if workgroup_name == EXPERIMENTERS_WORKGROUP_NAME and not self.has_team_experimenter():
-                continue
-            existing_group = self.workgroups.workgroups_by_name.get(workgroup_name)
-            pending_names = dict.fromkeys(
-                (
-                    *self.saved_workgroup_member_names(workgroup_name),
-                    *(existing_group.saved_inboxes.keys() if existing_group is not None else ()),
-                )
-            )
-            for saved_name in pending_names:
-                if existing_group is not None and saved_name in existing_group.agents:
-                    continue
-                full_name = f"{workgroup_name}/{saved_name}"
-                if full_name in seen_members:
-                    continue
-                target_group = self.workgroups.ensure(workgroup_name)
-                target_group.stash_saved_inbox(
-                    saved_name,
-                    [{"sender": sender_label, "message": cleaned}],
-                )
-                seen_members.add(full_name)
-                relayed.append(full_name)
-        for checker in tuple(self.checker_sidecar.busy_checkers):
-            if not checker.agent_runtime.closed and checker.state == AgentState.RUNNING:
-                await checker.preempt_and_steer(cleaned, sender=sender_label)
-                relayed.append(checker.get_full_name())
         if self.watchdog_sidecar_running:
             self.request_watchdog_review("operator_intent_updated")
         self.explorers.wake_all()
         self.experiments.mark_proactive_infra_dirty()
         self.save_checkpoint()
-        return relayed
+        return []
 
     def notify_operator_direction_queued(
         self,
@@ -1454,64 +1466,20 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         *,
         sender: str = "coordinator",
     ) -> list[str]:
-        """Queue a non-preempting inbox note for active/saved workers and wake idle `Explorer` slots."""
-        cleaned = notice.strip()
-        if not cleaned or self.shutting_down:
+        """Wake idle `Explorer` slots so `SELECT_DIRECTION` picks up `checkpoint.requested_directions`."""
+        _ = sender
+        if not notice.strip() or self.shutting_down:
             return []
-        sender_label = BaseAgent.sender_label(sender)
-        notified: list[str] = []
-        seen_members: set[str] = set()
-        for member in (
-            *self.agent_scheduler.active_agents,
-            *self.agent_scheduler.dormant_agents,
-        ):
-            is_dormant = member in self.agent_scheduler.dormant_agents
-            if (
-                member.agent_runtime.closed
-                or member.state == AgentState.FAILED
-                or (member.state == AgentState.RETIRED and not is_dormant)
-                or member.role_name not in (ExplorerAgent.role_name, ExperimenterAgent.role_name)
-            ):
-                continue
-            full_name = member.get_full_name()
-            if full_name in seen_members:
-                continue
-            seen_members.add(full_name)
-            member.add_to_inbox(cleaned, sender=sender_label)
-            notified.append(full_name)
-        for workgroup_name in (EXPLORERS_WORKGROUP_NAME, EXPERIMENTERS_WORKGROUP_NAME):
-            if workgroup_name == EXPERIMENTERS_WORKGROUP_NAME and not self.has_team_experimenter():
-                continue
-            existing_group = self.workgroups.workgroups_by_name.get(workgroup_name)
-            pending_names = dict.fromkeys(
-                (
-                    *self.saved_workgroup_member_names(workgroup_name),
-                    *(existing_group.saved_inboxes.keys() if existing_group is not None else ()),
-                )
-            )
-            for saved_name in pending_names:
-                if existing_group is not None and saved_name in existing_group.agents:
-                    continue
-                full_name = f"{workgroup_name}/{saved_name}"
-                if full_name in seen_members:
-                    continue
-                target_group = self.workgroups.ensure(workgroup_name)
-                target_group.stash_saved_inbox(
-                    saved_name,
-                    [{"sender": sender_label, "message": cleaned}],
-                )
-                seen_members.add(full_name)
-                notified.append(full_name)
         self.explorers.wake_all()
         self.save_checkpoint()
-        return notified
+        return []
 
     async def on_coordinator_task_revised(
         self,
         previous: TaskRevision,
         current: TaskRevision,
     ) -> None:
-        """Sync units, grow or hot-switch Explorer/Experimenter pools, and steer healthy workers."""
+        """Sync units and role pools; notify idle loops quietly only when non-scheduling requirements changed."""
         self.experiments.sync_units_from_revision(previous=previous, current=current)
         self.ensure_worker_pool_capacity()
         await self.checker_sidecar.sync_with_parent(current)
@@ -1520,8 +1488,8 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         if not self.same_task_requirements(previous, current):
             intent_path = operator_intent_file_path(self.session_directory)
             notice = (
-                f"Task requirements updated to revision #{current.revision_number}; "
-                f"re-read `{current.revision_file_path.resolve()}` and `{intent_path}` in full."
+                f"Task requirements updated to revision #{current.revision_number} in "
+                f"`{intent_path}`."
             )
             await self.relay_operator_intent_update(notice, sender="coordinator")
             return
@@ -2650,7 +2618,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             )
         if not (report.summary or "").strip() and not report.text.strip():
             raise WorkflowValidationError(
-                "Provide a non-empty `experiment_summary` and `experiment_report.md` body before submitting."
+                "Provide a non-empty `experiment_summary` in `experiment_report.json` before submitting."
             )
         valid_rows = [m for m in report.measurements if m.status == "valid"]
         if valid_rows:
@@ -2816,6 +2784,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         }
         if template.startswith("coordinator/"):
             merged.setdefault("global_situation_snapshot", self.global_situation_snapshot())
+            merged.setdefault("discoverable_skills", self.discoverable_optional_skills())
         if overlay is not None:
             try:
                 return render_prompt_from_dirs(template, overlay.prompts_dirs, merged)

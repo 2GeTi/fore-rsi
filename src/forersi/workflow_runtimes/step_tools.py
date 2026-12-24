@@ -380,21 +380,21 @@ async def list_team_members(
 
 
 async def send_team_message(
-    scope: SharedVisibilityScope,
     message: str,
     target: str | None = None,
+    scope: SharedVisibilityScope = "member",
     urgent: bool = False,
     *,
     caller: BaseAgent,
 ) -> dict[str, object]:
-    """Send a high-signal technical note to teammates with scoped visibility (`global`, `workgroup`, or `member`).
+    """Send a 1-to-1 `scope="member"` note when a specific teammate's concrete action is required.
 
-    Scopes:
-      - `scope="workgroup"`: visible to same-group teammates (defaults to your own workgroup when `target` is omitted; persisted to `shared/messages/workgroups/<workgroup>.md`).
-      - `scope="global"`: visible across all working roles (`Explorer`, `Experimenter`, `Watchdog`, `Supervisor`; persisted to `shared/messages/global.md`).
-      - `scope="member"`: visible to one teammate (`target="<workgroup>/<agent>"` or `"<agent>"`; persisted to `shared/messages/direct/<workgroup>--<agent>.md`).
-
-    Write in the natural language of the user's task with zero artificial sentence-count caps: state clearly what changed, what was proven or falsified, and which `shared/` files or numbers teammates can act on directly (saving large tables or runbooks to `shared/` files and passing paths rather than pasting raw dumps, and leaving `urgent=False` unless running recipients need mid-turn notice).
+    Worker roles (`Explorer`, `Experimenter`, `Maintainer`, `Curator`) support `scope="member"`
+    exclusively (`target="<workgroup>/<agent>"` or unambiguous `"<agent>"`), keeping routine
+    progress, falsifications, promotions, and evaluation pre-syncs at zero chat messages (write
+    shared technical truth to `record.md`, `shared/target_profile.md`, or
+    `shared/experiment_runbook.md` instead). Leave `urgent=False` unless that single running
+    recipient needs immediate mid-turn notice.
     """
     from mcp.server.mcpserver.exceptions import ToolError
 

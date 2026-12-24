@@ -24,6 +24,7 @@ from forersi.reporting import (
     relative_improvement_percent,
 )
 from forersi.reporting.chart_layout import localize_metric_identifier
+from forersi.workflow_runtimes.experiment_report import ExperimentMetricResult
 from forersi.workflow_runtimes.exploration_pool import format_seconds
 
 from .detail_widgets import (
@@ -58,7 +59,6 @@ from .overview_tab import build_measurement_color_legend, format_subworkflow_pro
 from .subworkflow_sessions import NodeInnerSession
 
 if TYPE_CHECKING:
-    from forersi.workflow_runtimes.experiment_report import ExperimentMetricResult
     from forersi.workflow_runtimes.exploration_pool import ExplorationItem
 
     from .details import ProgressDetails
@@ -146,6 +146,8 @@ def render_proposal_view(details: ProgressDetails, item: ExplorationItem) -> Ren
                 indent="  ",
             )
         )
+        if expected_blocks := render_proposal_expected_targets(details, item):
+            parts.extend(expected_blocks)
 
     # Section 3: Collapsible disclosures (`Design & iteration log`, `Experiment request`, `Commands`).
     disclosures: list[list[RenderableType]] = []
@@ -171,6 +173,99 @@ def render_proposal_view(details: ProgressDetails, item: ExplorationItem) -> Ren
         disclosures.append(render_collapsible_commands(details, item.experiment_commands))
     append_disclosure_groups(parts, disclosures)
     return Group(*parts)
+
+
+def render_proposal_expected_targets(
+    details: ProgressDetails,
+    item: ExplorationItem,
+) -> list[RenderableType]:
+    """Render compact `Expected targets` (`expected_value` + `%` vs `#0` and parents) inside `Proposal summary`."""
+    if item.exploration_id == BASELINE_ID:
+        return []
+    expected_targets = [t for t in item.target_metrics if t.expected_value is not None]
+    if not expected_targets:
+        return []
+    app = details.app
+    is_zh = app.language == "zh"
+    items_by_id = {it.exploration_id: it for it in app.items if it.exploration_id is not None}
+    direct_parents = [
+        pid for pid in dict.fromkeys(item.parent_exploration_ids) if pid != BASELINE_ID
+    ]
+    distinct_conditions = {t.condition for t in expected_targets}
+
+    lines = ProseText()
+    lines.append(app.tr("Expected targets"), style="bold dim")
+    for target in expected_targets:
+        assert target.expected_value is not None
+        exp_val = float(target.expected_value)
+        key = target.comparison_key()
+        synthetic = ExperimentMetricResult(
+            condition=target.condition,
+            metric=target.metric,
+            unit=target.unit,
+            direction=target.direction,
+            status="valid",
+            value=exp_val,
+            evidence="expected",
+        )
+        disp_metric = localize_metric_identifier(target.metric, is_zh=is_zh)
+        if len(distinct_conditions) > 1 or target.condition not in ("", "default"):
+            metric_label = f"{target.condition} · {disp_metric}"
+        else:
+            metric_label = disp_metric
+        short_unit = compact_metric_unit(target.unit)
+        arrow = "↑" if target.direction == "higher" else "↓"
+
+        lines.append("\n• ", style="dim")
+        lines.append(metric_label)
+        if short_unit:
+            lines.append(f" ({short_unit})", style="dim")
+        lines.append(f" {arrow}  ", style=COLOR_SKY)
+        lines.append(format_overview_number(exp_val), style="bold")
+
+        ref_pairs: list[tuple[str, float]] = []
+        if (base := app.baselines.get(key)) is not None:
+            ref_pairs.append((BASELINE_ID, base.value))
+        for pid in direct_parents:
+            parent_item = items_by_id.get(pid)
+            if parent_item is None:
+                continue
+            p_matches = [m for m in parent_item.measurements if comparison_key(m) == key]
+            p_obs = next(
+                (m for m in p_matches if m.status == "valid" and m.value is not None),
+                next(
+                    (m for m in p_matches if m.status == "reference" and m.value is not None),
+                    None,
+                ),
+            )
+            if p_obs is not None and p_obs.value is not None:
+                ref_pairs.append((pid, p_obs.value))
+
+        for ref_idx, (ref_id, ref_val) in enumerate(ref_pairs):
+            gain = relative_improvement_percent(synthetic, ref_val, allow_reference=True)
+            lines.append("  " if ref_idx == 0 else " · ", style="dim")
+            if gain is not None:
+                gain_lbl = format_improvement_percent(gain)
+                gain_style = (
+                    f"bold {COLOR_GREEN}"
+                    if gain > 0.05
+                    else (COLOR_ROSE if gain < -0.05 else "dim")
+                )
+                lines.append(gain_lbl, style=gain_style)
+                lines.append(
+                    f" {app.tr('vs #{id}').format(id=ref_id)} ({format_overview_number(ref_val)})",
+                    style="dim",
+                )
+            else:
+                lines.append(
+                    f"{app.tr('vs #{id}').format(id=ref_id)} ({format_overview_number(ref_val)})",
+                    style="dim",
+                )
+
+    return [
+        Text(""),
+        MaxWidthBlock(lines, max_width=PROSE_MAX_WIDTH, indent="  "),
+    ]
 
 
 def render_experiments_view(details: ProgressDetails, item: ExplorationItem) -> RenderableType:

@@ -469,9 +469,7 @@ def parse_landmark_mapping(entry: Mapping[str, object]) -> ReferenceLandmark | N
     reproducible_in_env = raw_repro if isinstance(raw_repro, bool) else None
     falsified_by_checker = entry.get("falsified_by_checker") is True
     raw_falsified_node = entry.get("falsified_by_node_id")
-    falsified_by_node_id = (
-        raw_falsified_node.strip() if isinstance(raw_falsified_node, str) else ""
-    )
+    falsified_by_node_id = raw_falsified_node.strip() if isinstance(raw_falsified_node, str) else ""
 
     return ReferenceLandmark(
         condition=cond.strip(),

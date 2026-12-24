@@ -603,7 +603,9 @@ class AgentTeamGraph(VirtualizedCardCanvas[TeamPlacedCard]):
             )
         )
         muted_states = ("paused",) if in_aux_pool else ("paused", "retired")
-        muted = (eff_state in muted_states or (eff_state == "sleeping" and not live)) and not working
+        muted = (
+            eff_state in muted_states or (eff_state == "sleeping" and not live)
+        ) and not working
 
         if in_aux_pool:
             item_badge = (

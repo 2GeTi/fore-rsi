@@ -447,6 +447,17 @@ class SupervisorAgent(BaseAgent):
             inner_dir,
             self.workflow.session_directory,
         )
+        if self.workflow.session_skills:
+            from forersi.workflow_runtimes.skills import (
+                resolve_skill_specs,
+                snapshot_session_skills,
+            )
+
+            with suppress(OSError, ValueError):
+                outer_skill_dirs = [s.directory for s in self.workflow.session_skills]
+                resolved_outer_skills = resolve_skill_specs(outer_skill_dirs)
+                if resolved_outer_skills:
+                    snapshot_session_skills(inner_dir, resolved_outer_skills, additive=True)
 
         inner_rev_path: str | None = None
         if has_explicit_submission:
@@ -479,7 +490,7 @@ class SupervisorAgent(BaseAgent):
                     AgentAllocation(
                         harness=canonical_harness_name(self.agent_runtime.agent_config.harness),
                         model=self.agent_runtime.agent_config.model or "gpt-5.4",
-                        effort=self.agent_runtime.agent_config.effort or "high",
+                        effort=self.agent_runtime.agent_config.effort or "medium",
                         quota=1,
                     )
                 ],

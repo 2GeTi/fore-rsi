@@ -34,7 +34,9 @@ from forersi.workflow_runtimes.exploration_pool import (
     PROGRESS_FILENAME,
     ExplorationItem,
     ExplorationPool,
+    format_item_execution_efficiency,
     format_seconds,
+    summarize_execution_efficiency,
 )
 from forersi.workflow_runtimes.knowledge_base import (
     KNOWLEDGE_KIND,
@@ -216,6 +218,7 @@ def write_task_report(
             usage,
             is_zh=is_zh,
             explorations=explorations,
+            items=items,
             budgets=eff_budget.budgets,
             combined_usage=eff_budget.combined_usage if eff_budget.is_coupled else None,
         )
@@ -574,8 +577,10 @@ def build_metric_progress_rows(
                 else ""
             )
             baseline_cell = f"{format_report_metric_value(entry.baseline_value)}{src_note}"
+        elif entry.baseline_settled:
+            baseline_cell = "#0 未测此项" if is_zh else "not measured on #0"
         else:
-            baseline_cell = "—"
+            baseline_cell = "待 #0 实验" if is_zh else "pending #0"
 
         ref_suffix = ""
         if entry.best_reference_value is not None and entry.best_reference_source is not None:
@@ -742,11 +747,17 @@ def build_efficiency_cost_context(
     *,
     is_zh: bool,
     explorations: Sequence[dict[str, object]] = (),
+    items: Sequence[ExplorationItem] = (),
     budgets: TaskBudgets | None = None,
     combined_usage: SessionUsageSummary | None = None,
 ) -> dict[str, object] | None:
     """Format localized runtime, experiment compute, and LLM token/cost rows for `report.md`."""
-    if usage.is_empty and (combined_usage is None or combined_usage.is_empty):
+    exec_eff = summarize_execution_efficiency(items) if items else None
+    if (
+        usage.is_empty
+        and (combined_usage is None or combined_usage.is_empty)
+        and (exec_eff is None or exec_eff.total_runs == 0)
+    ):
         return None
     resolved_budgets = budgets or TaskBudgets()
     bullets: list[str] = []
@@ -766,6 +777,11 @@ def build_efficiency_cost_context(
             )
         else:
             bullets.append(f"实验评测耗时：{wall}" if is_zh else f"Experiment compute: {wall}")
+    if exec_eff is not None and exec_eff.total_runs > 0:
+        eff_txt = exec_eff.format_summary(is_zh=is_zh)
+        bullets.append(
+            f"实验启动与热复用：{eff_txt}" if is_zh else f"Evaluation launch & reuse: {eff_txt}"
+        )
 
     tot = usage.total
     if tot.total_tokens > 0:
@@ -956,33 +972,55 @@ def format_report_node_duration(
 
 def experiment_outcome(item: ExplorationItem, *, is_zh: bool = False, paused: bool = False) -> str:
     """Return the concise experiment-column label for `item` in `report.md`'s summary table."""
+    eff_tag = format_item_execution_efficiency(item, is_zh=is_zh)
+    eff_suffix = f" [{eff_tag}]" if eff_tag else ""
     if item.experiment_summary:
-        return item.experiment_summary
+        return f"{item.experiment_summary}{eff_suffix}"
     if item.measurements:
-        return "见下方测量表" if is_zh else "See measurements"
+        return ("见下方测量表" if is_zh else "See measurements") + eff_suffix
     if item.experiment_result:
-        return "见探索记录" if is_zh else "See exploration record"
+        return ("见探索记录" if is_zh else "See exploration record") + eff_suffix
+    expected_preview = ""
+    if item.exploration_id != BASELINE_ID and item.target_metrics:
+        exp_parts: list[str] = []
+        for target in item.target_metrics[:2]:
+            if target.expected_value is None:
+                continue
+            unit_s = f" {target.unit}" if target.unit else ""
+            val_s = format_report_metric_value(target.expected_value)
+            exp_parts.append(f"{target.condition}/{target.metric} {val_s}{unit_s}")
+        if exp_parts:
+            joined = ", ".join(exp_parts)
+            expected_preview = f"（预期 {joined}）" if is_zh else f" (expected {joined})"
     if item.status == "experimenting":
         if paused:
             if item.estimated_seconds is not None:
                 est = format_seconds(item.estimated_seconds)
-                return f"已暂停（预计 {est}）" if is_zh else f"Paused (est. {est})"
-            return "已暂停" if is_zh else "Paused"
+                return (
+                    f"已暂停（预计 {est}）{expected_preview}"
+                    if is_zh
+                    else f"Paused (est. {est}){expected_preview}"
+                )
+            return ("已暂停" if is_zh else "Paused") + expected_preview
         if item.estimated_seconds is not None:
             est = format_seconds(item.estimated_seconds)
-            return f"评测运行中（预计 {est}）" if is_zh else f"Running (est. {est})"
-        return "评测运行中" if is_zh else "Running"
+            return (
+                f"评测运行中（预计 {est}）{expected_preview}"
+                if is_zh
+                else f"Running (est. {est}){expected_preview}"
+            )
+        return ("评测运行中" if is_zh else "Running") + expected_preview
     if item.status == "queued_for_experiment":
         if paused:
-            return "排队待测（已暂停）" if is_zh else "Queued (paused)"
-        return "排队待测" if is_zh else "Queued"
+            return ("排队待测（已暂停）" if is_zh else "Queued (paused)") + expected_preview
+        return ("排队待测" if is_zh else "Queued") + expected_preview
     if any(stage.measurements for stage in item.prior_stage_evaluations):
         return "见下方测量表" if is_zh else "See measurements"
     if item.prior_stage_evaluations:
         return "见探索记录" if is_zh else "See exploration record"
     if item.status in {"rejected", "retired", "mature"}:
         return "未测量" if is_zh else "Not measured"
-    return "待测量" if is_zh else "Not measured"
+    return ("待测量" if is_zh else "Not measured") + expected_preview
 
 
 def format_knowledge_report_entries(

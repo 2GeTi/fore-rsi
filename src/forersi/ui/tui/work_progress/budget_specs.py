@@ -76,14 +76,14 @@ def parse_role_allocations_spec(
     chunks = [chunk.strip() for chunk in re.split(r"[,;]+", raw) if chunk.strip()]
     if not chunks:
         raise ValueError("Each role requires at least one model allocation.")
-    default_effort: ReasoningEffort = prior_allocations[0].effort if prior_allocations else "high"
+    default_effort: ReasoningEffort = prior_allocations[0].effort if prior_allocations else "medium"
     default_subagents = prior_allocations[0].max_subagents if prior_allocations else None
     parsed_allocations: list[AgentAllocation] = []
     for chunk in chunks:
         match = ALLOC_TOKEN_RE.match(chunk)
         if match is None:
             raise ValueError(
-                f"Cannot parse allocation {chunk!r} (expected e.g. agy/gemini-4-neon@high x 3)"
+                f"Cannot parse allocation {chunk!r} (expected e.g. agy/gemini-4-neon@medium x 3)"
             )
         raw_harness, raw_model, raw_effort, raw_quota = match.groups()
         badge = display_harness_badge(raw_harness or default_harness)
@@ -172,7 +172,7 @@ def build_agy_hybrid_role_spec(
     role_name: str,
     current_allocations: Sequence[AgentAllocation],
 ) -> tuple[str, str]:
-    """Build `(spec_text, slot_count_label)` for `1 Carbon@medium + (N-1) Neon@high` hybrid `agy`."""
+    """Build `(spec_text, slot_count_label)` for `1 Carbon@medium + (N-1) Neon@medium` hybrid `agy`."""
     total_slots = max(
         1,
         sum(
@@ -182,11 +182,11 @@ def build_agy_hybrid_role_spec(
     )
     lowered_role = role_name.strip().lower()
     if lowered_role == "explorer" and total_slots >= 2:
-        spec = f"agy/gemini-4-carbon@medium x 1, agy/gemini-4-neon@high x {total_slots - 1}"
+        spec = f"agy/gemini-4-carbon@medium x 1, agy/gemini-4-neon@medium x {total_slots - 1}"
     elif lowered_role in ("supervisor", "maintainer"):
         spec = f"agy/gemini-4-carbon@medium x {total_slots}"
     else:
-        spec = f"agy/gemini-4-neon@high x {total_slots}"
+        spec = f"agy/gemini-4-neon@medium x {total_slots}"
     return spec, str(total_slots)
 
 
@@ -203,7 +203,7 @@ def build_backend_preset_role_spec(
     canonical_harness = normalize_budget_harness_key(harness_alias)
     badge = display_harness_badge(canonical_harness)
     total_quota: int | str = 0
-    effort = current_allocations[0].effort if current_allocations else "high"
+    effort = current_allocations[0].effort if current_allocations else "medium"
     for allocation in current_allocations:
         if allocation.quota == "unlimited":
             total_quota = "unlimited"
@@ -223,7 +223,7 @@ def append_standby_harness_spec(raw_spec: str, harness_alias: str) -> str:
     badge = display_harness_badge(canonical_harness)
     if f"{badge}/" in raw_spec:
         return raw_spec
-    standby_spec = f"{badge}/{model_name}@high x 0"
+    standby_spec = f"{badge}/{model_name}@medium x 0"
     existing = raw_spec.strip()
     return f"{existing}, {standby_spec}" if existing else standby_spec
 

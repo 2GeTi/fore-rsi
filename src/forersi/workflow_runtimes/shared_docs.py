@@ -5,7 +5,13 @@
 
 from __future__ import annotations
 
+import os
 import re
+import shutil
+import socket
+import time
+from collections.abc import Sequence
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -17,17 +23,32 @@ __all__ = [
     "CODE_EXTENSIONS",
     "EPHEMERAL_SHARED_DIRS",
     "MESSAGES_DIR_NAME",
+    "NETWORK_REACHABILITY_ENV_VAR",
     "PER_ITEM_WRAPPER_RE",
     "SHARED_DIR_NAME",
     "TEXT_EXTENSIONS",
     "WORKGROUPS_SHARED_DIR_NAME",
+    "NetworkReachability",
     "SharedDocEntry",
     "SharedDocs",
     "SharedVisibilityScope",
+    "count_cached_corpus_entries",
+    "extract_session_untested_leads",
+    "extract_untested_corpus_leads",
     "normalize_team_message_newlines",
+    "probe_network_reachability",
 ]
 
 type SharedVisibilityScope = Literal["global", "workgroup", "member"]
+type NetworkReachability = Literal["open", "search_only", "offline"]
+
+NETWORK_REACHABILITY_ENV_VAR = "FORERSI_NETWORK_REACHABILITY"
+_REACHABILITY_TTL_SECONDS = 120.0
+_CACHED_REACHABILITY: tuple[float, NetworkReachability] | None = None
+_EXTERNAL_URL_OR_ARXIV_RE = re.compile(
+    r"(?:https?://[^\s<>()\[\]\"'`,;]+|arXiv:\d{4}\.\d{4,5})",
+    re.IGNORECASE,
+)
 
 SHARED_DIR_NAME = "shared"
 MESSAGES_DIR_NAME = "messages"
@@ -767,3 +788,117 @@ def format_byte_size(num_bytes: int) -> str:
     if num_bytes < 1024:
         return f"{num_bytes} B"
     return f"{num_bytes / 1024:.1f} KB"
+
+
+def probe_network_reachability(
+    timeout_seconds: float = 0.8,
+    *,
+    force_refresh: bool = False,
+) -> NetworkReachability:
+    """Detect current external network reachability (`open`, `search_only`, or `offline`).
+
+    Respects `FORERSI_NETWORK_REACHABILITY` when set by the environment or sandbox tests and never
+    attempts to bypass proxy, firewall, or sandbox controls.
+    """
+    global _CACHED_REACHABILITY
+    env_override = os.environ.get(NETWORK_REACHABILITY_ENV_VAR, "").strip().lower()
+    if env_override in ("open", "search_only", "offline"):
+        return env_override  # type: ignore[return-value]
+
+    now = time.monotonic()
+    if (
+        not force_refresh
+        and _CACHED_REACHABILITY is not None
+        and (now - _CACHED_REACHABILITY[0]) < _REACHABILITY_TTL_SECONDS
+    ):
+        return _CACHED_REACHABILITY[1]
+
+    bound_timeout = max(0.3, float(timeout_seconds))
+    reachable = False
+    for host in ("api.github.com", "arxiv.org", "api.openalex.org"):
+        try:
+            with socket.create_connection((host, 443), timeout=bound_timeout):
+                reachable = True
+                break
+        except OSError:
+            continue
+
+    status: NetworkReachability
+    if not reachable:
+        status = "offline"
+    elif shutil.which("git") is None:
+        status = "search_only"
+    else:
+        status = "open"
+    _CACHED_REACHABILITY = (now, status)
+    return status
+
+
+def count_cached_corpus_entries(
+    *,
+    literature_dir: Path | None,
+    repos_dir: Path | None,
+) -> tuple[int, int]:
+    """Return `(cached_fulltext_papers, cached_git_repos)` on disk in O(entries)."""
+    papers = 0
+    if literature_dir is not None and literature_dir.is_dir():
+        with suppress(OSError):
+            for entry in literature_dir.iterdir():
+                if not entry.name.startswith(".") and (entry.is_dir() or entry.is_file()):
+                    papers += 1
+    repos = 0
+    if repos_dir is not None and repos_dir.is_dir():
+        with suppress(OSError):
+            for entry in repos_dir.iterdir():
+                if (
+                    not entry.name.startswith(".")
+                    and entry.is_dir()
+                    and ((entry / ".git").exists() or (entry / "HEAD").is_file())
+                ):
+                    repos += 1
+    return papers, repos
+
+
+def extract_session_untested_leads(corpus_path: Path, items: Sequence[object]) -> list[str]:
+    """Read `corpus_path` and return external leads not yet referenced across non-rejected `items`."""
+    if not corpus_path.is_file():
+        return []
+    corpus_text = ""
+    with suppress(OSError, UnicodeError):
+        corpus_text = corpus_path.read_text(encoding="utf-8", errors="replace")
+    if not corpus_text.strip():
+        return []
+    tested_refs: list[str] = []
+    for item in items:
+        if getattr(item, "status", None) == "rejected":
+            continue
+        tested_refs.extend(getattr(item, "external_refs", ()) or ())
+        if desc := getattr(item, "description", None):
+            tested_refs.append(str(desc))
+        if summary := getattr(item, "analysis_summary", None):
+            tested_refs.append(str(summary))
+    return extract_untested_corpus_leads(corpus_text, tested_references=tested_refs)
+
+
+def extract_untested_corpus_leads(
+    corpus_markdown: str,
+    *,
+    tested_references: Sequence[str],
+) -> list[str]:
+    """Return distinct external URLs / arXiv IDs in `corpus_markdown` absent from `tested_references`."""
+    if not corpus_markdown.strip():
+        return []
+    tested_blob = "\n".join(tested_references).lower()
+    untested: list[str] = []
+    seen: set[str] = set()
+    for match in _EXTERNAL_URL_OR_ARXIV_RE.finditer(corpus_markdown):
+        lead = match.group(0).rstrip(".,;:)]}")
+        norm = lead.lower()
+        arxiv_num_match = re.search(r"(\d{4}\.\d{4,5})", norm)
+        key = arxiv_num_match.group(1) if arxiv_num_match else norm
+        if key in seen:
+            continue
+        seen.add(key)
+        if key not in tested_blob and norm not in tested_blob:
+            untested.append(lead)
+    return untested

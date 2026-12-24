@@ -20,6 +20,7 @@ from forersi.workflow_runtimes.knowledge_trees import (
 from forersi.workflow_runtimes.turn_errors import (
     AgentQuotaExhaustedError,
     AgentTransientTurnError,
+    is_closed_runtime_turn_race,
 )
 from forersi.workflow_runtimes.workspace_patches import archive_retired_workspace
 from forersi.workflow_runtimes.workspace_provisioning import compute_workspace_fingerprint
@@ -127,6 +128,20 @@ async def run_curation_subflow(workflow: SidecarKnowledgeWorkflow, workspace_id:
             workflow.report_outcome = workflow.stop_reason
             workflow.save_checkpoint()
             return
+        except RuntimeError as rt_err:
+            if is_closed_runtime_turn_race(
+                rt_err,
+                curator,
+                workflow_stopping=(
+                    workflow.shutting_down
+                    or workflow.stop_requested.is_set()
+                    or workflow.task.should_stop
+                ),
+            ):
+                if curator.agent_name in curator.workgroup.agents:
+                    await curator.workgroup.discard_member(curator)
+                continue
+            raise
 
         workflow.save_checkpoint()
         workflow.request_report_refresh()

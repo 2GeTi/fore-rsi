@@ -746,12 +746,11 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
                             kind="intent_notice",
                             source="outer-rsi/coordinator",
                             summary=(
-                                f"Outer task requirements synced into `{inner_intent_path.resolve()}`. "
-                                f"Re-read `{inner_intent_path.resolve()}` in full and align running work:\n"
+                                f"Outer task requirements synced into `{inner_intent_path.resolve()}`:\n"
                                 f"{latest_preview}"
                             ),
                             coalesce_key="outer_operator_intent_sync",
-                            relay_to_team=True,
+                            relay_to_team=False,
                         )
                     continue
                 existing_inner = inner_intent_path.read_text(encoding="utf-8")
@@ -793,12 +792,11 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
                         kind="intent_notice",
                         source="outer-rsi/coordinator",
                         summary=(
-                            f"Outer task requirements updated in `{inner_intent_path.resolve()}`. "
-                            f"Re-read `{inner_intent_path.resolve()}` in full and align running work "
-                            f"and active verification checks:\n{latest_preview}"
+                            f"Outer task requirements updated in `{inner_intent_path.resolve()}`:\n"
+                            f"{latest_preview}"
                         ),
                         coalesce_key="outer_operator_intent_sync",
-                        relay_to_team=True,
+                        relay_to_team=False,
                     )
 
     async def deliver_lead_steering(
@@ -816,10 +814,16 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
         )
         self.sync_outer_operator_intent_to_inner()
 
-    async def notify_task_revision_updated(self, revision: TaskRevision) -> None:
-        """Sync updated outer task requirements to managed inner sessions and wake `Supervisor`."""
-        self.sync_outer_operator_intent_to_inner()
-        await super().notify_task_revision_updated(revision)
+    async def notify_task_revision_updated(
+        self,
+        revision: TaskRevision,
+        *,
+        previous: TaskRevision | None = None,
+    ) -> None:
+        """Sync updated outer task requirements to managed inner sessions and wake `Supervisor` on requirement deltas."""
+        if previous is None or not self.same_task_requirements(previous, revision):
+            self.sync_outer_operator_intent_to_inner()
+        await super().notify_task_revision_updated(revision, previous=previous)
 
     def bind_active_inner_session(self, session_ref: str) -> None:
         """Set `checkpoint.active_inner_session` and sync outer `operator_intent.md` if the inner session exists."""

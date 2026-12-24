@@ -31,6 +31,7 @@ if TYPE_CHECKING:
     )
     from forersi.workflow_runtimes.ephemeral_subagent import delegate_subagent
     from forersi.workflow_runtimes.experiment_report import (
+        ExecutionMode,
         ExperimentMetricResult,
         ExperimentReport,
         ExperimentReportSubmission,
@@ -159,6 +160,7 @@ LAZY_EXPORTS = {
     "BaseWorkflow": "forersi.workflow_runtimes.base_workflow:BaseWorkflow",
     "BriefingKind": "forersi.workflow_runtimes.turn1_briefing:BriefingKind",
     "DeadEndAutopsy": "forersi.workflow_runtimes.turn1_briefing:DeadEndAutopsy",
+    "ExecutionMode": "forersi.workflow_runtimes.experiment_report:ExecutionMode",
     "ExpectedToolCalls": "forersi.workflow_runtimes.step_tools:ExpectedToolCalls",
     "ExperimentMetricResult": "forersi.workflow_runtimes.experiment_report:ExperimentMetricResult",
     "ExperimentReport": "forersi.workflow_runtimes.experiment_report:ExperimentReport",
@@ -266,6 +268,7 @@ __all__ = [
     "BaseWorkflow",
     "BriefingKind",
     "DeadEndAutopsy",
+    "ExecutionMode",
     "ExpectedToolCalls",
     "ExperimentMetricResult",
     "ExperimentReport",

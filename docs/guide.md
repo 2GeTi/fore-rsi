@@ -138,7 +138,7 @@ forersi check --workflow task-inference --task my-task.md --skill ./my-skills
 
 ## Mount custom and private skills
 
-Writing a skill name inside `my-task.md` does not load or expose that skill on its own. Pass `--skill` on the command line so ForeRSI locates each folder containing `SKILL.md` and snapshots it into `<session>/runtime/skills/`, while keeping each CLI backend's default global skills intact. Custom Python workflows can also pre-mount skills through `BaseWorkflow.skills`, which is how `task-inference` bundles the built-in inference toolkit automatically.
+Pass `--skill` on the command line to copy each leaf `SKILL.md` directory into `<session>/runtime/skills/`, while keeping each CLI backend's default global skills intact. You can also list discoverable skill names from `local/skills/` or `skills/` under your task's team section so the Coordinator snapshots them on startup, and follow-up `--reference` runs and managed inner sessions inherit snapshotted skills automatically. Custom Python workflows can pre-mount skills through `BaseWorkflow.skills`, which is how `task-inference` bundles the built-in inference toolkit.
 
 ForeRSI resolves `--skill` targets in priority order across four common locations (see [Optional Skills](../skills/README.md) for `SKILL.md` frontmatter and the five packaged inference tools):
 
@@ -346,7 +346,7 @@ You do not need to wait for a round to finish before changing course. Message th
 <details>
 <summary>Run manual external experiments or clear unconfirmed cleanup</summary>
 
-When benchmarks must run manually on an external cluster, ask the Coordinator to set Experimenter quota to 0 after in-flight runs finish. Once a candidate enters the experiment queue, check `<output-dir>/<session>/explorations/<id>-<name>/record.md` for its workspace path and benchmark request. After running the benchmark and stopping all test processes, write notes to `experiment_report.md` (up to 1 MiB) and structured results to `experiment_report.json` in that node folder, then tell the Coordinator in chat to record the report.
+When benchmarks must run manually on an external cluster, ask the Coordinator to set Experimenter quota to 0 after in-flight runs finish. Once a candidate enters the experiment queue, check `<output-dir>/<session>/explorations/<id>-<name>/record.md` for its workspace path and benchmark request. After running the benchmark and stopping all test processes, write structured results to `experiment_report.json` (plus optional notes in `experiment_report.md`, up to 1 MiB) in that node folder, then tell the Coordinator in chat to record the report.
 
 Use these `status` values for each entry in `experiment_report.json`:
 
@@ -359,13 +359,18 @@ Use these `status` values for each entry in `experiment_report.json`:
 
 If an interrupted benchmark reports `resources_released: false`, ForeRSI holds the hardware lease and marks the node as waiting for cleanup confirmation so queued runs do not collide with stray processes. Once you verify on the host that processes, GPUs, and ports are free, tell the Coordinator in chat to confirm cleanup and release the queue without re-running valid measurements.
 
-Sample `experiment_report.json`:
+Sample `experiment_report.json` recording launch mode, startup-load versus active-evaluation seconds, on-disk diagnostic files, and the executed benchmark commands:
 
 ```json
 {
   "exploration_id": "1",
   "experiment_summary": "C16 throughput +14.2% vs #0",
   "resources_released": true,
+  "execution_mode": "hot_reload",
+  "startup_load_seconds": 3.2,
+  "active_eval_seconds": 28.5,
+  "profile_paths": ["artifacts/iter-1/trace_summary.json"],
+  "experiment_commands": ["python shared/run_bench.py --concurrency 16"],
   "measurements": [
     {
       "condition": "random, concurrency 16",
@@ -417,6 +422,6 @@ Inside Progress charts, the default active-runtime view pairs the score curve (w
 ForeRSI refreshes `<output-dir>/<session>/report.md` and `report_assets/` automatically whenever nodes record measurements or branches settle:
 
 - Overview and metric progress: Summarizes the task goal, latest Watchdog report link, and baseline versus strongest verified score per condition.
-- Efficiency and cost: Breaks down active runtime, experiment compute time, deduplicated token usage across branch forks, call counts, and estimated USD spend by role, model, and node.
+- Efficiency and cost: Breaks down active runtime, experiment compute time, hot-reload and warm-reuse launch counts versus cold starts, startup-load versus active-evaluation seconds, deduplicated token usage across branch forks, call counts, and estimated USD spend by role, model, and node.
 - Explorations, knowledge, and measurements: Lists baseline, active, leading, mature, and recent nodes (full unpruned history lives in `explorations/lineage.sqlite3`), promoted knowledge articles, condition-grouped benchmark tables, and any pending resource cleanup notices.
 - Milestone and trajectory charts: Renders adopted milestone progression alongside the full search trajectory in animated SVG and high-DPI PNG formats, pairing active-runtime curves with synchronized per-member activity and spend lanes underneath and providing collapsible alternate views across active runtime and evaluation steps.

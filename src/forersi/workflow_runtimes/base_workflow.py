@@ -59,7 +59,9 @@ from forersi.workflow_runtimes.shared_docs import (
     normalize_team_message_newlines,
 )
 from forersi.workflow_runtimes.skills import (
+    ResolvedSkill,
     SnapshottedSkill,
+    discover_available_skills,
     load_snapshotted_session_skills,
     resolve_skill_specs,
     session_skills_root,
@@ -318,6 +320,8 @@ class BaseWorkflow(ABC):
         self.parent_usage_listener: Callable[[], None] | None = None
         self.parent_auth_listener: Callable[[str, bool], None] | None = None
         self.parent_active_work_target: tuple[BaseWorkflow, str] | None = None
+        self.enclosing_parent_workflow: BaseWorkflow | None = None
+        self.active_subworkflows: dict[str, BaseWorkflow] = {}
         self.auth_required_harnesses: set[str] = set()
         self.auth_badge_sync_tasks: set[asyncio.Task[None]] = set()
 
@@ -380,6 +384,23 @@ class BaseWorkflow(ABC):
                 *(skill.slug for skill in self.session_skills),
                 *(skill.name for skill in self.session_skills),
             }
+        )
+
+    def discoverable_optional_skills(self) -> tuple[ResolvedSkill, ...]:
+        """Return valid optional skills in `local/skills/` and `skills/` not yet snapshotted onto this session."""
+        mounted_keys = {
+            *(skill.slug.lower() for skill in self.session_skills),
+            *(skill.name.lower() for skill in self.session_skills),
+            *(str(Path(skill.source_directory).resolve()) for skill in self.session_skills),
+        }
+        search_wd = self.context_scope_root or Path.cwd().resolve()
+        discovered = discover_available_skills(search_wd)
+        return tuple(
+            item
+            for item in discovered
+            if item.slug.lower() not in mounted_keys
+            and item.name.lower() not in mounted_keys
+            and str(item.source_directory.resolve()) not in mounted_keys
         )
 
     @abstractmethod
@@ -508,8 +529,26 @@ class BaseWorkflow(ABC):
         )
 
     def bind_reference_sessions(self, reference_sessions: Sequence[ReferenceSession]) -> None:
-        """Bind read-only prior sessions supplied via `--reference` onto this workflow."""
+        """Bind read-only prior sessions supplied via `--reference` and inherit their snapshotted skills."""
         self.reference_sessions = tuple(reference_sessions)
+        existing_keys = {
+            *(skill.slug.lower() for skill in self.session_skills),
+            *(skill.name.lower() for skill in self.session_skills),
+            *(str(Path(skill.source_directory).resolve()) for skill in self.session_skills),
+        }
+        inherited_dirs: list[Path] = []
+        for ref in self.reference_sessions:
+            for snap in load_snapshotted_session_skills(ref.directory):
+                if (
+                    snap.skill_file.is_file()
+                    and snap.slug.lower() not in existing_keys
+                    and snap.name.lower() not in existing_keys
+                    and snap.directory not in inherited_dirs
+                ):
+                    inherited_dirs.append(snap.directory)
+        if inherited_dirs:
+            with suppress(OSError, ValueError):
+                self.refresh_session_skills(inherited_dirs)
 
     def has_progress_charts(self) -> bool:
         """Return whether this workflow produces or proxies numeric benchmark progress charts."""
@@ -538,7 +577,47 @@ class BaseWorkflow(ABC):
     def saved_workgroup_member_names(self, workgroup_name: str) -> tuple[str, ...]:
         """Return saved member names belonging to `workgroup_name` awaiting lazy re-instantiation."""
         group = self.workgroups.workgroups_by_name.get(workgroup_name)
-        return tuple(group.saved_member_names) if group is not None else ()
+        if group is None:
+            return ()
+        return tuple(
+            dict.fromkeys(
+                name
+                for name in (*group.saved_member_names, *group.saved_agent_names.values())
+                if name
+            )
+        )
+
+    def team_root_workflow(self) -> BaseWorkflow:
+        """Return the enclosing root workflow owning shared team messaging across attached sidecars."""
+        root: BaseWorkflow = self
+        seen: set[int] = {id(root)}
+        while (
+            root.enclosing_parent_workflow is not None
+            and id(root.enclosing_parent_workflow) not in seen
+        ):
+            root = root.enclosing_parent_workflow
+            seen.add(id(root))
+        return root
+
+    def iter_team_workflows(self) -> tuple[BaseWorkflow, ...]:
+        """Return `(root, *attached_subworkflows)` participating in shared team roster and messaging."""
+        root = self.team_root_workflow()
+        ordered: list[BaseWorkflow] = [root]
+        queue: list[BaseWorkflow] = [root]
+        seen: set[int] = {id(root)}
+        while queue:
+            current = queue.pop(0)
+            for child in tuple(current.active_subworkflows.values()):
+                if child.shutting_down or child.storage_abandoned or id(child) in seen:
+                    continue
+                seen.add(id(child))
+                ordered.append(child)
+                queue.append(child)
+        return tuple(ordered)
+
+    def notify_team_message_received(self, *, direct: bool, urgent: bool) -> None:
+        """Optional hook waking an event-driven attached subworkflow when addressed by teammates."""
+        _ = direct, urgent
 
     def extra_role_tools(self, agent: BaseAgent) -> Sequence[AgentTool]:
         """Return additional workflow-bound MCP tools registered on `agent` alongside its core tools."""
@@ -676,10 +755,10 @@ class BaseWorkflow(ABC):
         allocations = [a for a in role_map.get(role_name, ()) if a.quota != 0]
         if not allocations:
             return self.saved_standby_role_configs().get(role_name)
-        slot_number: int | None = None
-        tail = agent_name.rsplit("-", 1)[-1]
-        if tail.isdecimal() and int(tail) >= 1:
-            slot_number = int(tail)
+        from forersi.agent_runtimes.usage_store import parse_member_seat_and_generation
+
+        _, seat_num, _ = parse_member_seat_and_generation(agent_name)
+        slot_number: int | None = seat_num if seat_num >= 1 else None
         chosen = allocations[0]
         if slot_number is not None and len(allocations) > 1:
             running = 0
@@ -1390,21 +1469,23 @@ class BaseWorkflow(ABC):
         self,
         *,
         sender: BaseAgent,
-        scope: SharedVisibilityScope,
+        scope: SharedVisibilityScope = "member",
         message: str,
         target: str | None = None,
         urgent: bool = False,
     ) -> dict[str, object]:
-        """Persist a scoped message (`global`, `workgroup`, or `member`) and notify matching teammates.
+        """Persist a scoped message and deliver point-to-point `scope="member"` notices.
 
         Visibility and delivery contract:
-            - `scope="global"`    --> writes `shared/messages/global.md` and notifies all internal
-              working teammates across workgroups (excluding the operator `Coordinator` entry pane
-              and independent blind `Checker` reviewers).
-            - `scope="workgroup"` --> writes `shared/messages/workgroups/<wg>.md` and notifies
-              teammates in `target` (defaulting to `sender.workgroup.workgroup_name`).
-            - `scope="member"`    --> writes `shared/messages/direct/<wg>--<agent>.md` and notifies
-              the single addressed teammate (`<workgroup>/<agent>` or unambiguous `<agent>`).
+            - Worker execution roles (`Explorer`, `Experimenter`, `Maintainer`, `Curator`, and any
+              non-orchestration/non-oversight role) are restricted strictly to 1-to-1
+              `scope="member"` when a specific teammate's immediate action is required; calls with
+              `scope="global"` or `"workgroup"` are declined without writing broadcast files so
+              shared findings stay in `record.md`, `target_profile.md`, and `experiment_runbook.md`.
+            - `scope="member"` writes `shared/messages/direct/<wg>--<agent>.md` and delivers into
+              the single addressed teammate's inbox (`<workgroup>/<agent>` or unambiguous `<agent>`).
+            - `scope="global"` / `"workgroup"` (orchestration and oversight roles only) write
+              statically to `shared/messages/` without fanning out into worker inboxes.
         """
         if scope not in ("global", "workgroup", "member"):
             raise ValueError("scope must be one of: 'global', 'workgroup', 'member'.")
@@ -1419,45 +1500,66 @@ class BaseWorkflow(ABC):
 
         sender_id = sender.get_full_name()
         delivered_to: list[str] = []
+        team_workflows = self.iter_team_workflows()
+        root_wf = team_workflows[0]
 
         def is_entry_or_coordinator(candidate: BaseAgent) -> bool:
             return (
                 candidate.agent_runtime.operator_chat_owned or candidate.role_name == "Coordinator"
             )
 
-        def is_eligible_recipient(candidate: BaseAgent) -> bool:
-            return (
-                candidate is not sender
-                and not is_entry_or_coordinator(candidate)
-                and candidate.role_name != "Checker"
+        def is_orchestration_or_oversight(candidate: BaseAgent) -> bool:
+            return is_entry_or_coordinator(candidate) or candidate.activity_kind in (
+                "coordinating",
+                "supervising",
+                "oversight",
             )
+
+        if scope != "member" and not is_orchestration_or_oversight(sender):
+            return {
+                "delivered": False,
+                "scope": scope,
+                "delivered_to": [],
+                "guidance": (
+                    "Execution roles only use 1-to-1 `scope='member'` with a specific "
+                    "`target='<workgroup>/<member>'` when that single teammate must take concrete "
+                    "action. Record shared findings, falsifications, and harness updates on disk "
+                    "in `record.md`, `shared/target_profile.md`, or `shared/experiment_runbook.md`."
+                ),
+            }
+
+        def iter_searchable_groups() -> list[tuple[BaseWorkflow, Workgroup]]:
+            pairs: list[tuple[BaseWorkflow, Workgroup]] = []
+            for owner_wf in team_workflows:
+                for candidate_group in owner_wf.workgroups.values():
+                    if (
+                        owner_wf is not root_wf
+                        and candidate_group.workgroup_name == owner_wf.config.GLOBAL_WORKGROUP_NAME
+                    ):
+                        continue
+                    pairs.append((owner_wf, candidate_group))
+                if owner_wf is not root_wf:
+                    lead_wg = getattr(owner_wf, "lead_workgroup_name", None)
+                    if (
+                        isinstance(lead_wg, str)
+                        and lead_wg
+                        and lead_wg != "checkers"
+                        and lead_wg not in owner_wf.workgroups.workgroups_by_name
+                        and owner_wf.saved_workgroup_member_names(lead_wg)
+                    ):
+                        pairs.append((owner_wf, owner_wf.workgroups.ensure(lead_wg)))
+            return pairs
 
         if scope == "global":
             if target is not None and target.strip() and target.strip().lower() != "global":
                 raise ValueError("Omit `target` (or pass 'global') when scope='global'.")
             resolved_audience = "global"
-            channel_path = self.shared_docs.append_message(
+            channel_path = root_wf.shared_docs.append_message(
                 sender=sender_id,
                 scope="global",
                 audience="global",
                 message=clean_msg,
             )
-            for group in self.workgroups.values():
-                if group.workgroup_name == "checkers":
-                    continue
-                for member in tuple(group.agents.values()):
-                    if is_eligible_recipient(member) and await self.deliver_agent_notice(
-                        member, clean_msg, sender=sender, steer=urgent
-                    ):
-                        delivered_to.append(member.get_full_name())
-                if group.workgroup_name != self.config.GLOBAL_WORKGROUP_NAME:
-                    for saved_name in self.saved_workgroup_member_names(group.workgroup_name):
-                        if saved_name not in group.agents:
-                            group.stash_saved_inbox(
-                                saved_name, [{"sender": sender_id, "message": clean_msg}]
-                            )
-                            self.save_checkpoint()
-                            delivered_to.append(f"{group.workgroup_name}/{saved_name}")
             return {
                 "scope": scope,
                 "audience": resolved_audience,
@@ -1469,57 +1571,57 @@ class BaseWorkflow(ABC):
             raw_workgroup = (
                 target.strip() if target and target.strip() else sender.workgroup.workgroup_name
             )
-            matched_group = self.workgroups.workgroups_by_name.get(raw_workgroup)
-            if matched_group is None:
+            searchable_groups = iter_searchable_groups()
+            matched_pair: tuple[BaseWorkflow, Workgroup] | None = next(
+                (
+                    (owner_wf, candidate_group)
+                    for owner_wf, candidate_group in searchable_groups
+                    if candidate_group.workgroup_name == raw_workgroup
+                ),
+                None,
+            )
+            if matched_pair is None:
                 lowered = raw_workgroup.lower()
                 matched_workgroups = [
-                    candidate_group
-                    for candidate_group in self.workgroups.values()
+                    (owner_wf, candidate_group)
+                    for owner_wf, candidate_group in searchable_groups
                     if candidate_group.workgroup_name.lower() == lowered
                     or any(a.role_name.lower() == lowered for a in candidate_group.agents.values())
                 ]
                 if len(matched_workgroups) == 1:
-                    matched_group = matched_workgroups[0]
-            if matched_group is None:
+                    matched_pair = matched_workgroups[0]
+            if matched_pair is None:
                 known = sorted(
-                    name
-                    for name in self.workgroups
-                    if name not in (self.config.GLOBAL_WORKGROUP_NAME, "checkers")
+                    {
+                        candidate_group.workgroup_name
+                        for owner_wf, candidate_group in searchable_groups
+                        if candidate_group.workgroup_name
+                        not in (owner_wf.config.GLOBAL_WORKGROUP_NAME, "checkers")
+                    }
                 )
                 raise ValueError(
                     f"Unknown workgroup {raw_workgroup!r} (available workgroups: {known or list(self.workgroups)})."
                 )
+            matched_wf, matched_group = matched_pair
             if matched_group.workgroup_name == "checkers" or any(
                 a.role_name == "Checker" for a in matched_group.agents.values()
             ):
                 raise ValueError("Independent Checker workgroups do not accept team messages.")
             if (
-                matched_group.workgroup_name == self.config.GLOBAL_WORKGROUP_NAME
+                matched_group.workgroup_name == matched_wf.config.GLOBAL_WORKGROUP_NAME
                 and all(is_entry_or_coordinator(a) for a in matched_group.agents.values())
-                and not self.saved_workgroup_member_names(matched_group.workgroup_name)
+                and not matched_wf.saved_workgroup_member_names(matched_group.workgroup_name)
             ):
                 raise ValueError(
-                    "Use scope='global' to message all working roles rather than targeting the Coordinator workgroup."
+                    "Use scope='global' to log a session-wide note rather than targeting the Coordinator workgroup."
                 )
             resolved_audience = matched_group.workgroup_name
-            channel_path = self.shared_docs.append_message(
+            channel_path = root_wf.shared_docs.append_message(
                 sender=sender_id,
                 scope="workgroup",
                 audience=resolved_audience,
                 message=clean_msg,
             )
-            for member in tuple(matched_group.agents.values()):
-                if is_eligible_recipient(member) and await self.deliver_agent_notice(
-                    member, clean_msg, sender=sender, steer=urgent
-                ):
-                    delivered_to.append(member.get_full_name())
-            for saved_name in self.saved_workgroup_member_names(matched_group.workgroup_name):
-                if saved_name not in matched_group.agents:
-                    matched_group.stash_saved_inbox(
-                        saved_name, [{"sender": sender_id, "message": clean_msg}]
-                    )
-                    self.save_checkpoint()
-                    delivered_to.append(f"{matched_group.workgroup_name}/{saved_name}")
             return {
                 "scope": scope,
                 "audience": resolved_audience,
@@ -1532,42 +1634,48 @@ class BaseWorkflow(ABC):
             raise ValueError(
                 "Pass `target='<workgroup>/<agent>'` (or unambiguous `'<agent>'`) when scope='member'."
             )
-        target_agent: BaseAgent | None = None
-        saved_target: tuple[Workgroup, str] | None = None
+        searchable_groups = iter_searchable_groups()
+        target_pair: tuple[BaseWorkflow, BaseAgent] | None = None
+        saved_target: tuple[BaseWorkflow, Workgroup, str] | None = None
         if "/" in raw_member:
             workgroup_part, agent_part = raw_member.split("/", 1)
-            matched_group = self.workgroups.workgroups_by_name.get(workgroup_part.strip())
-            if matched_group is not None:
-                target_agent = matched_group.agents.get(agent_part.strip())
-                if target_agent is None and agent_part.strip() in self.saved_workgroup_member_names(
-                    matched_group.workgroup_name
-                ):
-                    saved_target = (matched_group, agent_part.strip())
+            wg_clean, ag_clean = workgroup_part.strip(), agent_part.strip()
+            for owner_wf, matched_group in searchable_groups:
+                if matched_group.workgroup_name != wg_clean:
+                    continue
+                found_agent = matched_group.agents.get(ag_clean)
+                if found_agent is not None:
+                    target_pair = (owner_wf, found_agent)
+                    break
+                if ag_clean in owner_wf.saved_workgroup_member_names(matched_group.workgroup_name):
+                    saved_target = (owner_wf, matched_group, ag_clean)
+                    break
         else:
             matches = [
-                member
-                for candidate_group in self.workgroups.values()
+                (owner_wf, member)
+                for owner_wf, candidate_group in searchable_groups
                 for member in candidate_group.agents.values()
                 if member.agent_name == raw_member
             ]
             if len(matches) > 1:
-                options = [m.get_full_name() for m in matches]
+                options = [m.get_full_name() for _, m in matches]
                 raise ValueError(
                     f"Ambiguous member name {raw_member!r}; qualify as `<workgroup>/<agent>` ({options})."
                 )
             if len(matches) == 1:
-                target_agent = matches[0]
+                target_pair = matches[0]
             else:
                 saved_matches = [
-                    (candidate_group, raw_member)
-                    for candidate_group in self.workgroups.values()
+                    (owner_wf, candidate_group, raw_member)
+                    for owner_wf, candidate_group in searchable_groups
                     if raw_member
-                    in self.saved_workgroup_member_names(candidate_group.workgroup_name)
+                    in owner_wf.saved_workgroup_member_names(candidate_group.workgroup_name)
                 ]
                 if len(saved_matches) == 1:
                     saved_target = saved_matches[0]
 
-        if target_agent is not None:
+        if target_pair is not None:
+            target_wf, target_agent = target_pair
             if target_agent is sender:
                 raise ValueError("Cannot send a direct message to yourself.")
             if is_entry_or_coordinator(target_agent):
@@ -1575,16 +1683,18 @@ class BaseWorkflow(ABC):
             if target_agent.role_name == "Checker":
                 raise ValueError("Independent Checker agents do not accept team messages.")
             resolved_audience = target_agent.get_full_name()
-            channel_path = self.shared_docs.append_message(
+            channel_path = root_wf.shared_docs.append_message(
                 sender=sender_id,
                 scope="member",
                 audience=resolved_audience,
                 message=clean_msg,
             )
-            if await self.deliver_agent_notice(
+            if await target_wf.deliver_agent_notice(
                 target_agent, clean_msg, sender=sender, steer=urgent
             ):
                 delivered_to.append(resolved_audience)
+                if target_wf is not self:
+                    target_wf.notify_team_message_received(direct=True, urgent=urgent)
             return {
                 "scope": scope,
                 "audience": resolved_audience,
@@ -1593,13 +1703,13 @@ class BaseWorkflow(ABC):
             }
 
         if saved_target is not None:
-            saved_workgroup, saved_name = saved_target
+            saved_wf, saved_workgroup, saved_name = saved_target
             if saved_workgroup.workgroup_name == "checkers":
                 raise ValueError("Independent Checker agents do not accept team messages.")
             resolved_audience = f"{saved_workgroup.workgroup_name}/{saved_name}"
             if resolved_audience == sender_id:
                 raise ValueError("Cannot send a direct message to yourself.")
-            channel_path = self.shared_docs.append_message(
+            channel_path = root_wf.shared_docs.append_message(
                 sender=sender_id,
                 scope="member",
                 audience=resolved_audience,
@@ -1608,8 +1718,10 @@ class BaseWorkflow(ABC):
             saved_workgroup.stash_saved_inbox(
                 saved_name, [{"sender": sender_id, "message": clean_msg}]
             )
-            self.save_checkpoint()
+            saved_wf.save_checkpoint()
             delivered_to.append(resolved_audience)
+            if saved_wf is not self:
+                saved_wf.notify_team_message_received(direct=True, urgent=urgent)
             return {
                 "scope": scope,
                 "audience": resolved_audience,
@@ -1987,6 +2099,7 @@ class BaseWorkflow(ABC):
             and previous_task_digest != current_task_digest
         ):
             runner.workflow.subworkflow_reparse_task = True
+        runner.workflow.enclosing_parent_workflow = self
         if configure_workflow is not None:
             configure_workflow(runner.workflow)
         runner.workflow.parent_usage_listener = self.refresh_from_subworkflow_usage
@@ -2012,6 +2125,7 @@ class BaseWorkflow(ABC):
             and self.active_work_pool() is not None
             else self.parent_active_work_target
         )
+        self.active_subworkflows[sub_name] = runner.workflow
         try:
             child_workspace_id = (
                 self.active_workspace_id if self.subworkflow_pane_prefix is None else ""
@@ -2026,6 +2140,8 @@ class BaseWorkflow(ABC):
             final_state = WorkflowState.STOPPED
             raise
         finally:
+            self.active_subworkflows.pop(sub_name, None)
+            runner.workflow.enclosing_parent_workflow = None
             runner.workflow.parent_active_work_target = None
             if self.storage_abandoned:
                 runner.workflow.storage_abandoned = True

@@ -82,7 +82,9 @@ from forersi.workflow_runtimes.types import RoleActivityKind
 from forersi.workflow_runtimes.working_register import (
     append_working_register_reminder,
     format_operator_intent_context_block,
+    format_operator_intent_delta_block,
     read_active_operator_intent_lines,
+    read_operator_intent_block_signatures,
     read_operator_intent_snapshot,
 )
 
@@ -206,6 +208,8 @@ class BaseAgent:
         self.last_dispatched_handoff: bool = False
         self.delivered_operator_intent_digest: str = ""
         self.last_dispatched_operator_intent_digest: str = ""
+        self.delivered_operator_intent_blocks: tuple[str, ...] = ()
+        self.last_dispatched_operator_intent_blocks: tuple[str, ...] = ()
         self.last_unexpected_tool_error: str | None = None
         self.inbox: list[InboxMessage] = workgroup.pop_saved_inbox(
             agent_name,
@@ -719,6 +723,9 @@ class BaseAgent:
             if self.last_dispatched_operator_intent_digest:
                 self.delivered_operator_intent_digest = self.last_dispatched_operator_intent_digest
                 self.last_dispatched_operator_intent_digest = ""
+            if self.last_dispatched_operator_intent_blocks:
+                self.delivered_operator_intent_blocks = self.last_dispatched_operator_intent_blocks
+                self.last_dispatched_operator_intent_blocks = ()
             if self.last_dispatched_handoff:
                 clear_pending_turn1_briefing(
                     self.base_workflow.workflow_runtime_directory,
@@ -1031,9 +1038,7 @@ class BaseAgent:
                 if not await self.agent_runtime.try_reload_mid_turn_credentials():
                     await self.set_state(AgentState.QUOTA_EXHAUSTED)
                     raise pending_quota_error
-                self.base_workflow.set_harness_auth_required(
-                    self.agent_runtime.harness_name, False
-                )
+                self.base_workflow.set_harness_auth_required(self.agent_runtime.harness_name, False)
             self.sync_accessible_directories()
             await self.refresh_tools_if_needed()
             await self.agent_runtime.wait_for_operator_turn()
@@ -1085,6 +1090,7 @@ class BaseAgent:
         previous_prompt_accepted = self.agent_runtime.last_prompt_accepted
         previous_dispatched_handoff = self.last_dispatched_handoff
         previous_dispatched_intent_digest = self.last_dispatched_operator_intent_digest
+        previous_dispatched_intent_blocks = self.last_dispatched_operator_intent_blocks
         previous_reanchored_events = self.last_reanchored_compaction_events
         reanchor_triggered = False
         pending_handoff: str | None = None
@@ -1109,11 +1115,14 @@ class BaseAgent:
                     or self.observed_compaction_events > 0
                     or self.observed_call_count > 0
                 ):
-                    _, seeded_digest, _, _ = read_operator_intent_snapshot(
+                    _, seeded_digest, _, seeded_text = read_operator_intent_snapshot(
                         self.resolve_operator_intent_session_dir()
                     )
                     if seeded_digest:
                         self.delivered_operator_intent_digest = seeded_digest
+                        self.delivered_operator_intent_blocks = (
+                            read_operator_intent_block_signatures(seeded_text)
+                        )
             handoff_already_in_transcript = (
                 previous_prompt_accepted and previous_dispatched_handoff and has_saved_conversation
             )
@@ -1130,9 +1139,7 @@ class BaseAgent:
                     intent_session_dir
                 )
                 active_intent_lines = (
-                    read_active_operator_intent_lines(intent_path.parent)
-                    if current_digest
-                    else []
+                    read_active_operator_intent_lines(intent_path.parent) if current_digest else []
                 )
                 expected_intent_body = (
                     "\n".join(active_intent_lines).strip()
@@ -1158,29 +1165,46 @@ class BaseAgent:
                     expected_intent_body in message
                     or (pending_handoff is not None and expected_intent_body in pending_handoff)
                 )
+                current_intent_blocks = (
+                    read_operator_intent_block_signatures(full_intent_text)
+                    if current_digest
+                    else ()
+                )
+                needs_full_intent = (
+                    is_fresh_turn1 or pending_handoff is not None or reanchor_triggered
+                )
                 if (
                     current_digest
                     and not intent_already_in_transcript
                     and not payload_carries_full_intent
-                    and (
-                        is_fresh_turn1
-                        or pending_handoff is not None
-                        or reanchor_triggered
-                        or revision_changed
-                    )
+                    and (needs_full_intent or revision_changed)
                 ):
-                    intent_context_block, _ = format_operator_intent_context_block(
-                        intent_session_dir
-                    )
+                    if not needs_full_intent and self.delivered_operator_intent_digest:
+                        (
+                            intent_context_block,
+                            _,
+                            current_intent_blocks,
+                        ) = format_operator_intent_delta_block(
+                            intent_session_dir,
+                            delivered_blocks=self.delivered_operator_intent_blocks,
+                        )
+                    else:
+                        intent_context_block, _ = format_operator_intent_context_block(
+                            intent_session_dir
+                        )
                     self.last_dispatched_operator_intent_digest = current_digest
+                    self.last_dispatched_operator_intent_blocks = current_intent_blocks
                 elif current_digest and (
                     intent_already_in_transcript or payload_carries_full_intent
                 ):
                     self.last_dispatched_operator_intent_digest = current_digest
+                    self.last_dispatched_operator_intent_blocks = current_intent_blocks
                 else:
                     self.last_dispatched_operator_intent_digest = ""
+                    self.last_dispatched_operator_intent_blocks = ()
             else:
                 self.last_dispatched_operator_intent_digest = ""
+                self.last_dispatched_operator_intent_blocks = ()
             self.last_dispatched_compaction_reanchor = (
                 reanchor_triggered and pending_handoff is None
             )
@@ -1226,6 +1250,7 @@ class BaseAgent:
                 self.last_dispatched_compaction_reanchor = False
                 self.last_dispatched_handoff = previous_dispatched_handoff
                 self.last_dispatched_operator_intent_digest = previous_dispatched_intent_digest
+                self.last_dispatched_operator_intent_blocks = previous_dispatched_intent_blocks
                 if reanchor_triggered and pending_handoff is None:
                     self.compaction_detected_since_last_step = True
             self.inbox = coalesce_inbox_messages(
@@ -2150,6 +2175,8 @@ class BaseAgent:
         self.last_dispatched_handoff = False
         self.delivered_operator_intent_digest = ""
         self.last_dispatched_operator_intent_digest = ""
+        self.delivered_operator_intent_blocks = ()
+        self.last_dispatched_operator_intent_blocks = ()
         member_key = self.get_full_name()
         self.base_workflow.shared_docs.reset_viewer(member_key)
         target_docs_fn = getattr(self.base_workflow, "target_shared_docs", None)
@@ -2295,7 +2322,10 @@ class BaseAgent:
         if turn_settled:
             if accepted and self.last_dispatched_operator_intent_digest:
                 self.delivered_operator_intent_digest = self.last_dispatched_operator_intent_digest
+            if accepted and self.last_dispatched_operator_intent_blocks:
+                self.delivered_operator_intent_blocks = self.last_dispatched_operator_intent_blocks
             self.last_dispatched_operator_intent_digest = ""
+            self.last_dispatched_operator_intent_blocks = ()
             if accepted and self.last_dispatched_handoff:
                 clear_pending_turn1_briefing(
                     self.base_workflow.workflow_runtime_directory,
@@ -2304,6 +2334,7 @@ class BaseAgent:
             self.last_dispatched_handoff = False
         elif not accepted:
             self.last_dispatched_operator_intent_digest = ""
+            self.last_dispatched_operator_intent_blocks = ()
         self.last_dispatched_compaction_reanchor = False
         pending = self.pending_inbox()
         self.clear_pending_inbox()

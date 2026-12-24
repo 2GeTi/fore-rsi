@@ -136,7 +136,7 @@ forersi check --workflow task-inference --task my-task.md --skill ./my-skills
 
 ## 挂载自定义与私有技能
 
-只在 `my-task.md` 正文里提技能名字不会加载该技能。启动时在命令行传入 `--skill`，ForeRSI 才会定位各叶子目录下的 `SKILL.md` 并完整快照到会话目录 `<session>/runtime/skills/`，同时保留本机各 CLI 后端原有的全局默认技能。自定义 Python 工作流也可通过 `BaseWorkflow.skills` 预挂载技能，`task-inference` 就是用这种方式自动带上内置推理加速技能的。
+启动时在命令行传入 `--skill`，ForeRSI 会将对应叶子技能目录完整快照到 `<session>/runtime/skills/`，同时保留本机各 CLI 后端原有的全局默认技能。你也可以在任务书的团队分工中点名分配 `local/skills/` 或 `skills/` 下的可发现技能由 Coordinator 自动快照，通过 `--reference` 接力的新会话与托管内层会话也会自动继承已有快照。自定义 Python 工作流可通过 `BaseWorkflow.skills` 预挂载技能，`task-inference` 就是用这种方式自动带上内置推理加速技能的。
 
 ForeRSI 按以下优先级查找 `--skill` 目标（`SKILL.md` 头部写法与内置五项推理加速技能说明见[可选技能目录](../skills/README_zh.md)）：
 
@@ -344,7 +344,7 @@ forersi resume --session /data/runs/sglang-round1
 <details>
 <summary>手动执行外部集群实验与解除资源清理受阻状态</summary>
 
-如果评测必须在隔离集群上由人工手动运行，可在当前在跑实验结束后让 Coordinator 将 Experimenter 配额设为 0。候选节点进入排队待测状态后，打开 `<output-dir>/<session>/explorations/<id>-<name>/record.md` 查看其代码目录与评测要求。跑完评测并确认测试进程退出后，在同目录写入实验说明 `experiment_report.md`（不超过 1 MiB）与结构化数据 `experiment_report.json`，随后在聊天窗通知 Coordinator 录入结果。
+如果评测必须在隔离集群上由人工手动运行，可在当前在跑实验结束后让 Coordinator 将 Experimenter 配额设为 0。候选节点进入排队待测状态后，打开 `<output-dir>/<session>/explorations/<id>-<name>/record.md` 查看其代码目录与评测要求。跑完评测并确认测试进程退出后，在同目录写入结构化数据 `experiment_report.json`（可选补充不超过 1 MiB 的实验说明 `experiment_report.md`），随后在聊天窗通知 Coordinator 录入结果。
 
 `experiment_report.json` 中每条测量记录的 `status` 取值含义如下：
 
@@ -357,13 +357,18 @@ forersi resume --session /data/runs/sglang-round1
 
 若某次实验中断时上报了 `resources_released: false`，系统会保留硬件占用标记并将节点标为待确认资源清理，防止后续实验撞上残留进程。登录机器确认进程、显卡与端口均已释放后，在聊天窗告知 Coordinator 已清理完毕即可放行排队实验，已有合格数据无需重跑。
 
-`experiment_report.json` 示例：
+包含启动复用模式、加载与有效压测耗时、磁盘剖析文件路径及实际执行命令的 `experiment_report.json` 示例：
 
 ```json
 {
   "exploration_id": "1",
   "experiment_summary": "C16 吞吐较 #0 提升 +14.2%",
   "resources_released": true,
+  "execution_mode": "hot_reload",
+  "startup_load_seconds": 3.2,
+  "active_eval_seconds": 28.5,
+  "profile_paths": ["artifacts/iter-1/trace_summary.json"],
+  "experiment_commands": ["python shared/run_bench.py --concurrency 16"],
   "measurements": [
     {
       "condition": "random, concurrency 16",
@@ -415,6 +420,6 @@ forersi resume --session /data/runs/sglang-round1
 每当节点测出新数据或分支结项时，ForeRSI 都会自动更新 `<output-dir>/<session>/report.md` 与 `report_assets/` 目录：
 
 - 任务概览与核心指标进展：汇总当前优化目标、最新巡查报告链接，以及各评测工况相对基线 `#0` 的最优成绩。
-- 效率与成本明细：按角色、模型与探索节点统计活跃运行时长、实验算力耗时、跨分支去重后的 Token 消耗、调用次数和预估美元花费。
+- 效率与成本明细：按角色、模型与探索节点统计活跃运行时长、实验算力耗时、热加载与常驻热复用相对冷启动的命中次数、启动加载与有效压测耗时占比、跨分支去重后的 Token 消耗、调用次数和预估美元花费。
 - 探索节点、知识库与实验对比：列出基线、活跃、领先、已晋升及近期尝试的关键节点（完整未裁剪历史保存在 `explorations/lineage.sqlite3`），连同已入库的知识条目、按工况分组的测量对比表，以及待确认资源清理提示。
 - 里程碑与搜索轨迹图：同时生成动态 SVG 与高清 PNG 图表，对比采纳主干里程碑与全量搜索轨迹，在按活跃时间展开的曲线下方同步绘出各成员工作区间与花费泳道，并在折叠块内附带按活跃时间和按评测步数排列的双横轴视图。

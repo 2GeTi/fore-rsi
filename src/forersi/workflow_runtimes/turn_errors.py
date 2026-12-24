@@ -75,6 +75,7 @@ __all__ = [
     "classify_turn_error",
     "extract_quota_errors",
     "first_recoverable_fault",
+    "is_closed_runtime_turn_race",
     "snapshot_git_workspace_patch",
 ]
 
@@ -264,6 +265,27 @@ def first_recoverable_fault(error: BaseException) -> AgentTurnError | None:
             if (found := first_recoverable_fault(child)) is not None:
                 return found
     return None
+
+
+def is_closed_runtime_turn_race(
+    error: BaseException,
+    agent: BaseAgent | None = None,
+    *,
+    workflow_stopping: bool = False,
+) -> bool:
+    """Return `True` when `error` reflects an agent runtime closed or retired concurrently across an `await` yield."""
+    if (
+        workflow_stopping
+        or not isinstance(error, RuntimeError)
+        or isinstance(error, AgentTurnError)
+    ):
+        return False
+    detail = str(error)
+    if "This runtime was closed" in detail:
+        return True
+    if "cannot receive workflow prompts" in detail:
+        return agent is None or agent.agent_runtime.closed or agent.state.is_terminal
+    return False
 
 
 def extract_quota_errors(error: BaseException) -> list[AgentQuotaExhaustedError]:

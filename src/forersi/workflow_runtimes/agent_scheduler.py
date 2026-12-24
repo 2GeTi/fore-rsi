@@ -75,7 +75,13 @@ class AgentAllocation(BaseModel):
         ),
     )
     model: RequiredText
-    effort: ReasoningEffort
+    effort: ReasoningEffort = Field(
+        default="medium",
+        description=(
+            "Reasoning effort level for this role allocation ('medium' by default unless the "
+            "user explicitly requested a different thinking tier)."
+        ),
+    )
     quota: NonNegativeInt | Literal["unlimited"]
     max_subagents: NonNegativeInt | None = Field(
         default=None,
@@ -118,10 +124,11 @@ class RoleAllocationProfile:
 
 @dataclass(eq=False)
 class AgentCreationRequest:
-    """Pending request to launch an agent of `role`, optionally pinned or affine to saved harnesses."""
+    """Pending request to launch an agent of `role`, optionally pinned or affine to saved/predecessor seats."""
 
     role: type[BaseAgent]
     settings: ModelSettings | None
+    preferred_settings: ModelSettings | None = None
     preferred_harnesses: tuple[CanonicalHarness, ...] = ()
     preferred_exclude_family: str | None = None
     allow_over_quota: bool = False
@@ -167,6 +174,7 @@ class AgentScheduler:
         self.default_elastic_slots: bool = default_elastic_slots
         self.team_elastic_slots: bool | None = None
         self.role_elastic_slots: dict[type[BaseAgent], bool] = {}
+        self.slot_max_capacities: dict[Slot, Quota] = {}
         self.auto_compact_tokens: int = AgentConfig.AUTO_COMPACT_TOKENS
         self.exhausted_models: set[tuple[CanonicalHarness, str | None]] = set()
         self.quota_tracked_pairs: set[tuple[CanonicalHarness, str | None]] = set()
@@ -192,6 +200,8 @@ class AgentScheduler:
         dormant: bool = False,
         initial_state: AgentState | None = None,
         saved_agent_name: str | None = None,
+        preferred_settings: ModelSettings | None = None,
+        preferred_profile: tuple[str, tuple[str, ...]] | None = None,
         preferred_exclude_family: str | None = None,
         allow_over_quota: bool = False,
     ) -> AgentT:
@@ -225,7 +235,10 @@ class AgentScheduler:
         )
         preferred_harnesses = (
             find_saved_member_harnesses(
-                workflow.session_directory, workgroup.workgroup_name, resolved_saved_name
+                workflow.session_directory,
+                workgroup.workgroup_name,
+                resolved_saved_name,
+                include_seat_lineage=True,
             )
             if resolved_saved_name is not None and requested_settings is None
             else ()
@@ -233,6 +246,7 @@ class AgentScheduler:
         request = AgentCreationRequest(
             agent_class,
             requested_settings,
+            preferred_settings=preferred_settings,
             preferred_harnesses=preferred_harnesses,
             preferred_exclude_family=preferred_exclude_family,
             allow_over_quota=allow_over_quota,
@@ -300,6 +314,7 @@ class AgentScheduler:
                 chosen_specialty, chosen_skills = self._select_allocation_profile(
                     slot_key,
                     agent_config=agent_config,
+                    preferred_profile=preferred_profile,
                 )
                 config = replace(
                     agent_config or workflow.default_agent_config,
@@ -426,7 +441,7 @@ class AgentScheduler:
                     return False
             else:
                 limit = self.quotas.get(role, {}).get(settings, 0)
-                slot_cap = self.max_role_slots(role, limit)
+                slot_cap = self.max_role_slots(role, limit, settings=settings)
                 occupied = Counter(self.active_agents.values())
                 if slot_cap is not None and occupied[role, settings] >= slot_cap:
                     return False
@@ -475,6 +490,7 @@ class AgentScheduler:
         updated_subagents: dict[Slot, int | None] = {}
         updated_profiles: dict[Slot, list[RoleAllocationProfile]] = {}
         updated_role_elastic: dict[type[BaseAgent], bool] = {}
+        updated_slot_caps: dict[Slot, Quota] = {}
         refreshed_models: set[tuple[CanonicalHarness, str | None]] = set()
         for comp_name in self.companion_role_names:
             comp_allocs = tuple(role_allocations.get(comp_name, ()))
@@ -491,6 +507,9 @@ class AgentScheduler:
                 updated[role] = dict(self.quotas[role])
                 if role in self.role_elastic_slots:
                     updated_role_elastic[role] = self.role_elastic_slots[role]
+                for slot_key, cap_val in self.slot_max_capacities.items():
+                    if slot_key[0] is role:
+                        updated_slot_caps[slot_key] = cap_val
                 for slot_key, sub_cap in self.subagent_limits.items():
                     if slot_key[0] is role:
                         updated_subagents[slot_key] = sub_cap
@@ -499,7 +518,9 @@ class AgentScheduler:
                         updated_profiles[slot_key] = list(profs)
                 continue
             merged_role: dict[ModelSettings, Quota] = {}
-            explicit_elastic: list[bool] = []
+            merged_caps: dict[ModelSettings, Quota] = {}
+            any_elastic_alloc = False
+            saw_explicit_elastic = False
             for allocation in role_allocations.get(name, ()):
                 clean_skills = tuple(
                     dict.fromkeys(s.strip() for s in allocation.skills if s and s.strip())
@@ -519,7 +540,14 @@ class AgentScheduler:
                             f"available session skills: {sorted(self.available_session_skill_names)}."
                         )
                 if allocation.elastic_slots is not None:
-                    explicit_elastic.append(bool(allocation.elastic_slots))
+                    saw_explicit_elastic = True
+                    alloc_elastic = bool(allocation.elastic_slots)
+                elif elastic_slots is not None:
+                    alloc_elastic = bool(elastic_slots)
+                else:
+                    alloc_elastic = bool(self.default_elastic_slots)
+                if alloc_elastic and (allocation.quota == "unlimited" or allocation.quota > 0):
+                    any_elastic_alloc = True
                 norm_harness = (
                     canonical_harness_name(allocation.harness)
                     if allocation.harness is not None
@@ -532,6 +560,14 @@ class AgentScheduler:
                     merged_role[key] = "unlimited"
                 else:
                     merged_role[key] = prior + allocation.quota
+                prior_cap = merged_caps.get(key, 0)
+                if prior_cap == "unlimited" or allocation.quota == "unlimited":
+                    merged_caps[key] = "unlimited"
+                else:
+                    alloc_cap = (
+                        int(allocation.quota) * 2 if alloc_elastic else int(allocation.quota)
+                    )
+                    merged_caps[key] = int(prior_cap) + alloc_cap
                 if allocation.quota == "unlimited" or allocation.quota > 0:
                     updated_profiles.setdefault((role, key), []).append(
                         RoleAllocationProfile(
@@ -547,9 +583,21 @@ class AgentScheduler:
                         if existing_cap is not None
                         else allocation.max_subagents
                     )
-            if explicit_elastic:
-                updated_role_elastic[role] = any(explicit_elastic)
-            updated[role] = merged_role or {(self.default_harness, None, None): 1}
+            if merged_role:
+                for key, cap_val in merged_caps.items():
+                    updated_slot_caps[role, key] = cap_val
+                if saw_explicit_elastic:
+                    updated_role_elastic[role] = any_elastic_alloc
+                updated[role] = merged_role
+            else:
+                default_key: ModelSettings = (self.default_harness, None, None)
+                fallback_elastic = (
+                    bool(elastic_slots)
+                    if elastic_slots is not None
+                    else bool(self.default_elastic_slots)
+                )
+                updated[role] = {default_key: 1}
+                updated_slot_caps[role, default_key] = 2 if fallback_elastic else 1
 
         configured_models: set[tuple[CanonicalHarness, str | None]] = {
             (settings[0], settings[1])
@@ -605,9 +653,11 @@ class AgentScheduler:
             elastic_changed = (
                 self.team_elastic_slots != elastic_slots
                 or self.role_elastic_slots != updated_role_elastic
+                or self.slot_max_capacities != updated_slot_caps
             )
             self.team_elastic_slots = elastic_slots
             self.role_elastic_slots = updated_role_elastic
+            self.slot_max_capacities = updated_slot_caps
             if (
                 self.quotas != updated
                 or companions_changed
@@ -711,6 +761,19 @@ class AgentScheduler:
                         role_quotas[fallback] = "unlimited"
                     else:
                         role_quotas[fallback] = prior + limit
+                    if (role, settings) in self.slot_max_capacities or (
+                        role,
+                        fallback,
+                    ) in self.slot_max_capacities:
+                        moved_cap = self.slot_max_capacities.get((role, settings), limit)
+                        prior_fb_cap = self.slot_max_capacities.get((role, fallback), prior)
+                        self.slot_max_capacities[role, settings] = 0
+                        if prior_fb_cap == "unlimited" or moved_cap == "unlimited":
+                            self.slot_max_capacities[role, fallback] = "unlimited"
+                        else:
+                            self.slot_max_capacities[role, fallback] = int(prior_fb_cap) + int(
+                                moved_cap
+                            )
                     if (role, fallback) not in self.subagent_limits and (
                         role,
                         settings,
@@ -730,6 +793,7 @@ class AgentScheduler:
         slot_key: Slot,
         *,
         agent_config: AgentConfig | None,
+        preferred_profile: tuple[str, tuple[str, ...]] | None = None,
     ) -> tuple[str, tuple[str, ...]]:
         """Choose `(specialty, skills)` for the next member launched on `slot_key`."""
         if agent_config is not None and (agent_config.specialty or agent_config.skills):
@@ -741,6 +805,22 @@ class AgentScheduler:
         for member, occupied_slot in self.active_agents.items():
             if occupied_slot == slot_key:
                 active_counts[member.specialty, member.agent_runtime.agent_config.skills] += 1
+        if preferred_profile is not None:
+            pref_sig = (preferred_profile[0].strip(), tuple(preferred_profile[1]))
+            total_for_pref: Quota = 0
+            saw_pref = False
+            for profile in profiles:
+                if (profile.specialty, profile.skills) == pref_sig:
+                    saw_pref = True
+                    if profile.quota == "unlimited" or total_for_pref == "unlimited":
+                        total_for_pref = "unlimited"
+                    else:
+                        total_for_pref = int(total_for_pref) + int(profile.quota)
+            if saw_pref and (
+                total_for_pref == "unlimited"
+                or active_counts.get(pref_sig, 0) < int(total_for_pref)
+            ):
+                return pref_sig
         remaining = dict(active_counts)
         for profile in profiles:
             sig = (profile.specialty, profile.skills)
@@ -1045,7 +1125,17 @@ class AgentScheduler:
         return all(self.has_healthy_role_quota(role) for role in Counter(roles))
 
     def is_role_elastic(self, role: type[BaseAgent]) -> bool:
-        """Return whether `role` may expand up to `2 * quota` slots while earlier members wait passively."""
+        """Return whether `role` has any healthy allocation expanding above its base `quota`."""
+        role_quotas = self.quotas.get(role, {})
+        has_slot_caps = any((role, s) in self.slot_max_capacities for s in role_quotas)
+        if has_slot_caps:
+            for settings, limit in role_quotas.items():
+                if self.is_pair_exhausted(settings[0], settings[1]) or limit == 0:
+                    continue
+                cap = self.slot_max_capacities.get((role, settings), limit)
+                if cap != "unlimited" and limit != "unlimited" and int(cap) > int(limit):
+                    return True
+            return False
         if role in self.role_elastic_slots:
             return self.role_elastic_slots[role]
         if self.team_elastic_slots is not None:
@@ -1056,8 +1146,36 @@ class AgentScheduler:
         self,
         role: type[BaseAgent],
         base_quota: Quota | None = None,
+        *,
+        settings: ModelSettings | None = None,
     ) -> int | None:
-        """Return total non-dormant slot ceiling for `role` (`2 * quota` when elastic, else `quota`)."""
+        """Return total non-dormant slot ceiling for `role` (or a specific `(role, settings)` slot)."""
+        if settings is not None:
+            if self.is_pair_exhausted(settings[0], settings[1]):
+                return 0
+            if (role, settings) in self.slot_max_capacities:
+                cap_val = self.slot_max_capacities[role, settings]
+                return None if cap_val == "unlimited" else max(0, int(cap_val))
+            quota_val = (
+                self.quotas.get(role, {}).get(settings, 0) if base_quota is None else base_quota
+            )
+            if quota_val == "unlimited":
+                return None
+            return (
+                max(0, int(quota_val) * 2) if self.is_role_elastic(role) else max(0, int(quota_val))
+            )
+        if base_quota is None:
+            role_quotas = self.quotas.get(role, {})
+            if any((role, s) in self.slot_max_capacities for s in role_quotas):
+                total_cap = 0
+                for slot_settings, limit in role_quotas.items():
+                    if self.is_pair_exhausted(slot_settings[0], slot_settings[1]):
+                        continue
+                    slot_cap = self.slot_max_capacities.get((role, slot_settings), limit)
+                    if slot_cap == "unlimited":
+                        return None
+                    total_cap += max(0, int(slot_cap))
+                return total_cap
         quota = self.max_concurrent_workgroups((role,)) if base_quota is None else base_quota
         if quota == "unlimited":
             return None
@@ -1101,7 +1219,7 @@ class AgentScheduler:
             return limit == 0 or self.has_healthy_role_quota(role)
         if agent.state == AgentState.QUOTA_EXHAUSTED:
             return False
-        slot_cap = self.max_role_slots(role, limit)
+        slot_cap = self.max_role_slots(role, limit, settings=settings)
         if slot_cap is None:
             return False
         if slot_cap <= 0:
@@ -1129,7 +1247,7 @@ class AgentScheduler:
                 if self.is_pair_exhausted(settings[0], settings[1])
                 else self.quotas.get(role, {}).get(settings, 0)
             )
-            slot_cap = self.max_role_slots(role, limit)
+            slot_cap = self.max_role_slots(role, limit, settings=settings)
             if slot_cap is not None and count > slot_cap:
                 over_quota.add(slot)
 
@@ -1162,19 +1280,24 @@ class AgentScheduler:
                 continue
             role_quotas = self.quotas.get(request.role, {})
             pref_rank = {h: idx for idx, h in enumerate(request.preferred_harnesses)}
+            pref_settings = request.preferred_settings
+            pref_family = (
+                infer_model_family(pref_settings[0], pref_settings[1])
+                if pref_settings is not None
+                else None
+            )
             best_settings: ModelSettings | None = None
-            best_key: tuple[int, int, int, float, int, int] | None = None
+            best_key: tuple[int, int, int, int, float, int, int] | None = None
             for slot_idx, (settings, limit) in enumerate(role_quotas.items()):
                 if self.is_pair_exhausted(settings[0], settings[1]):
                     continue
                 if request.settings is not None and request.settings != settings:
                     continue
                 cur = occupied[request.role, settings]
-                slot_cap = self.max_role_slots(request.role, limit)
+                slot_cap = self.max_role_slots(request.role, limit, settings=settings)
                 if not request.allow_over_quota and slot_cap is not None and cur >= slot_cap:
                     continue
                 zero_limit_penalty = 1 if limit == 0 else 0
-                harness_penalty = pref_rank.get(settings[0], len(pref_rank) + 1)
                 family_penalty = (
                     1
                     if request.preferred_exclude_family is not None
@@ -1182,10 +1305,25 @@ class AgentScheduler:
                     == request.preferred_exclude_family
                     else 0
                 )
+                if pref_settings is None or settings == pref_settings:
+                    settings_penalty = 0
+                elif settings[:2] == pref_settings[:2] or (
+                    pref_settings[1] is not None and settings[1] == pref_settings[1]
+                ):
+                    settings_penalty = 1
+                elif (
+                    pref_family is not None
+                    and infer_model_family(settings[0], settings[1]) == pref_family
+                ):
+                    settings_penalty = 2
+                else:
+                    settings_penalty = 3
+                harness_penalty = pref_rank.get(settings[0], len(pref_rank) + 1)
                 occ_ratio = float(cur) if limit == "unlimited" else (cur / max(1, int(limit)))
                 candidate_key = (
                     zero_limit_penalty,
                     family_penalty,
+                    settings_penalty,
                     harness_penalty,
                     occ_ratio,
                     cur,

@@ -18,7 +18,6 @@ from forersi.agent_runtimes.usage import (
     normalize_harness_usage_map,
 )
 from forersi.utils.paths import write_private_text
-from forersi.utils.research_fetch import extract_untested_corpus_leads
 from forersi.utils.text import contains_cjk
 from forersi.workflow_runtimes.exploration_pool import (
     ACTIVE_EXPLORATION_STATUSES,
@@ -27,7 +26,9 @@ from forersi.workflow_runtimes.exploration_pool import (
     ExplorationItemStatus,
     ExplorationPool,
     collect_workspace_code_footprint,
+    format_item_execution_efficiency,
     format_seconds,
+    summarize_execution_efficiency,
 )
 from forersi.workflow_runtimes.knowledge_base import (
     KNOWLEDGE_KIND,
@@ -38,7 +39,11 @@ from forersi.workflow_runtimes.metric_comparisons import (
     FRONTIER_BRIEF_FILENAME,
 )
 from forersi.workflow_runtimes.oversight_spend import resolve_effective_session_budget_and_usage
-from forersi.workflow_runtimes.shared_docs import PER_ITEM_WRAPPER_RE, SharedDocs
+from forersi.workflow_runtimes.shared_docs import (
+    PER_ITEM_WRAPPER_RE,
+    SharedDocs,
+    extract_untested_corpus_leads,
+)
 from forersi.workflow_runtimes.task_state import (
     CostBudgetRemaining,
     compute_cost_budget_remaining,
@@ -134,6 +139,16 @@ def write_frontier_brief(
     counts = Counter(item.status for item in resolved_items)
     active_count = sum(counts[st] for st in ACTIVE_EXPLORATION_STATUSES)
     budget_line = format_budget_brief_line(directory, pool=pool, usage=usage, is_zh=is_zh)
+    exec_eff = summarize_execution_efficiency(resolved_items)
+    exec_eff_line = (
+        (
+            f"实验启动与热复用：{exec_eff.format_summary(is_zh=True)}"
+            if is_zh
+            else f"Evaluation launch & reuse: {exec_eff.format_summary(is_zh=False)}"
+        )
+        if exec_eff.total_runs > 0
+        else None
+    )
     catalog_entries = parse_catalog_entries(pool.comparison_catalog())
     valid_leader_ids, reference_leader_ids = resolve_catalog_leader_ids(catalog_entries)
     catalog_leader_ids = valid_leader_ids | reference_leader_ids
@@ -211,6 +226,7 @@ def write_frontier_brief(
             counts=counts,
             active_count=active_count,
             budget_line=budget_line,
+            exec_eff_line=exec_eff_line,
             outcome=outcome,
             goal_max_chars=profile.goal_max_chars,
             is_zh=is_zh,
@@ -379,6 +395,7 @@ def render_brief_header_lines(
     counts: Counter[ExplorationItemStatus],
     active_count: int,
     budget_line: str | None,
+    exec_eff_line: str | None = None,
     outcome: str | None,
     goal_max_chars: int | None,
     is_zh: bool,
@@ -409,6 +426,8 @@ def render_brief_header_lines(
     lines = [title, "", goal_line, summary_line, layout_line]
     if budget_line:
         lines.append(budget_line)
+    if exec_eff_line:
+        lines.append(exec_eff_line)
     if outcome:
         prefix = "当前状态：" if is_zh else "Outcome: "
         lines.append(f"{prefix}{compact_report_cell(outcome, max_chars=180)}")
@@ -438,11 +457,12 @@ def render_brief_catalog_lines(
             style="brief",
         )
         base_val_unit = f"{entry.baseline_value} {unit}".strip()
-        base_note = (
-            f"{base_val_unit}{open_p}{entry.baseline_source}{close_p}"
-            if entry.baseline_value is not None
-            else ("待 #0 实验" if is_zh else "pending #0")
-        )
+        if entry.baseline_value is not None:
+            base_note = f"{base_val_unit}{open_p}{entry.baseline_source}{close_p}"
+        elif entry.baseline_settled:
+            base_note = "#0 未测此项" if is_zh else "not measured on #0"
+        else:
+            base_note = "待 #0 实验" if is_zh else "pending #0"
         ref_clause = ""
         if entry.best_reference_value is not None and entry.best_reference_source is not None:
             ref_val = f"{entry.best_reference_value} {unit}".strip()
@@ -686,6 +706,8 @@ def format_mature_node_bullet(
         )
     elif is_foundation_milestone(item):
         badges.append("里程碑" if is_zh else "milestone")
+    if eff_tag := format_item_execution_efficiency(item, is_zh=is_zh):
+        badges.append(eff_tag)
     badge_str = f" [{' | '.join(badges)}]" if badges else ""
     metrics_text = format_mature_brief_metrics(eid, item=item, metrics=metrics, is_zh=is_zh)
     brief_desc = compact_report_cell(

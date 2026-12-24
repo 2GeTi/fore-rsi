@@ -123,6 +123,8 @@ async def teardown_experiment_lease(
     deferred: bool = False,
     retire_reason: str | None = None,
     bounce_reason: str | None = None,
+    preserve_shared_siblings: bool = True,
+    owner_confirmed_released: bool = False,
 ) -> tuple[bool, str]:
     """Reap local process tree, execute registered `cleanup_command`, and reconcile hardware units."""
     workflow = table.workflow
@@ -133,8 +135,31 @@ async def teardown_experiment_lease(
     status_summary = "no_active_lease"
 
     if lease is not None:
-        local_dead = await terminate_local_pid_tree(lease.pid)
-        if lease.cleanup_command:
+        sibling_leases = (
+            [other for other_id, other in table.active_leases.items() if other_id != eid]
+            if preserve_shared_siblings
+            else []
+        )
+        same_owner_unit_retained = bool(
+            owner_confirmed_released
+            and lease.owner
+            and any(
+                other.owner == lease.owner and bool(set(other.units) & set(lease.units))
+                for other in sibling_leases
+            )
+        )
+        pid_shared = same_owner_unit_retained or bool(
+            lease.pid is not None and any(other.pid == lease.pid for other in sibling_leases)
+        )
+        cleanup_shared = same_owner_unit_retained or bool(
+            lease.cleanup_command
+            and any(other.cleanup_command == lease.cleanup_command for other in sibling_leases)
+        )
+        if pid_shared:
+            local_dead = True
+        else:
+            local_dead = await terminate_local_pid_tree(lease.pid)
+        if lease.cleanup_command and not cleanup_shared:
             cmd_ok, status_summary, _ = await run_lease_cleanup_command(
                 workflow.session_directory,
                 workflow.runtime_directory,
@@ -142,6 +167,8 @@ async def teardown_experiment_lease(
                 lease.cleanup_command,
                 reason=reason,
             )
+        elif pid_shared or cleanup_shared:
+            status_summary = "shared_pipeline_sibling_preserved"
         else:
             status_summary = (
                 "local_pid_terminated" if lease.pid is not None else "no_tracked_process"
@@ -216,8 +243,14 @@ async def teardown_owner_experiment_leases(
         eid for eid, lease in list(table.active_leases.items()) if lease.owner == owner_name
     ]
     results: list[tuple[str, bool, str]] = []
-    for eid in owned_eids:
-        ok, summary = await teardown_experiment_lease(table, eid, reason=reason, requeue=requeue)
+    for idx, eid in enumerate(owned_eids):
+        ok, summary = await teardown_experiment_lease(
+            table,
+            eid,
+            reason=reason,
+            requeue=requeue,
+            preserve_shared_siblings=(idx + 1 < len(owned_eids)),
+        )
         results.append((eid, ok, summary))
     return results
 
@@ -234,7 +267,13 @@ async def drain_active_experiment_leases(
         return []
     outcomes = await asyncio.gather(
         *(
-            teardown_experiment_lease(table, eid, reason=reason, requeue=requeue)
+            teardown_experiment_lease(
+                table,
+                eid,
+                reason=reason,
+                requeue=requeue,
+                preserve_shared_siblings=False,
+            )
             for eid in active_eids
         )
     )
@@ -439,12 +478,27 @@ async def verify_and_release_interrupted_lease(
         )
 
     lease = table.active_leases.get(eid)
-    freed_units: list[str] = list(lease.units) if lease is not None else []
+    still_leased_elsewhere = {
+        u for other_id, other in table.active_leases.items() if other_id != eid for u in other.units
+    }
+    freed_units: list[str] = (
+        [u for u in lease.units if u not in still_leased_elsewhere] if lease is not None else []
+    )
     eval_mode: EvaluationMode = lease.evaluation_mode if lease is not None else "full"
     cleanup_status = "verified_by_experimenter"
 
     if lease is not None:
-        if run_cleanup_command and lease.cleanup_command:
+        sibling_leases = [
+            other for other_id, other in table.active_leases.items() if other_id != eid
+        ]
+        cleanup_shared = bool(
+            lease.cleanup_command
+            and any(other.cleanup_command == lease.cleanup_command for other in sibling_leases)
+        )
+        pid_shared = bool(
+            lease.pid is not None and any(other.pid == lease.pid for other in sibling_leases)
+        )
+        if run_cleanup_command and lease.cleanup_command and not cleanup_shared:
             cmd_ok, cmd_status, _ = await run_lease_cleanup_command(
                 workflow.session_directory,
                 workflow.runtime_directory,
@@ -463,12 +517,12 @@ async def verify_and_release_interrupted_lease(
                     "confirmed exited and units are clean, call `release_interrupted_lease` "
                     "with `run_cleanup_command=False` and record the verification evidence."
                 )
-        if lease.pid is not None and is_pid_alive(lease.pid):
+        if lease.pid is not None and not pid_shared and is_pid_alive(lease.pid):
             local_dead = await terminate_local_pid_tree(lease.pid)
             if not local_dead:
                 raise ValueError(
                     f"Local PID {lease.pid} for `#{eid}` is still alive; terminate it before "
-                    f"releasing leased units {freed_units}."
+                    f"releasing leased units {list(lease.units)}."
                 )
         table.active_leases.pop(eid, None)
         table.deferred_until_queue_change.clear()

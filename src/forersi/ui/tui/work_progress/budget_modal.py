@@ -1599,7 +1599,7 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
         )
 
     def apply_agy_hybrid_preset(self) -> None:
-        """Configure Explorers as `1 Carbon@medium + (N-1) Neon@high` and other roles on `agy`."""
+        """Configure Explorers as `1 Carbon@medium + (N-1) Neon@medium` and other roles on `agy`."""
         self.map_role_inputs(build_agy_hybrid_role_spec)
 
     def apply_limit_action(self, button_id: str) -> bool:

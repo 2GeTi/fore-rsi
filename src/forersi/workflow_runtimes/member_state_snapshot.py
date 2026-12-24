@@ -181,7 +181,12 @@ def build_saved_member_state_entry(
     role_cfg = workflow.resolve_saved_member_agent_config(role_name, agent_name)
     if role_cfg is None:
         role_cfg = workflow.saved_standby_role_configs().get(role_name)
-    saved_harnesses = find_saved_member_harnesses(workflow.session_directory, workgroup, agent_name)
+    saved_harnesses = find_saved_member_harnesses(
+        workflow.session_directory,
+        workgroup,
+        agent_name,
+        include_seat_lineage=True,
+    )
     raw_harness = (
         saved_harnesses[0]
         if saved_harnesses
@@ -251,44 +256,66 @@ def list_workflow_team_members(
     include_self = caller is not None
     listed_members: list[dict[str, object]] = []
     seen_pairs: set[tuple[str, str]] = set()
+    team_workflows = workflow.iter_team_workflows()
+    root_wf = team_workflows[0]
 
-    for group in workflow.workgroups.values():
-        if workgroup_filter is not None and group.workgroup_name != workgroup_filter:
-            continue
-        for agent in group.agents.values():
-            live_entry = build_live_member_state_entry(workflow, agent)
-            if live_entry.get("state") == "auth_required":
-                live_entry["state"] = agent.state.value
+    for owner_wf in team_workflows:
+        is_subworkflow = owner_wf is not root_wf
+        for group in owner_wf.workgroups.values():
+            if workgroup_filter is not None and group.workgroup_name != workgroup_filter:
+                continue
+            if is_subworkflow and group.workgroup_name in (
+                owner_wf.config.GLOBAL_WORKGROUP_NAME,
+                "checkers",
+            ):
+                continue
+            for agent in group.agents.values():
+                if is_subworkflow and agent.role_name in ("Coordinator", "Checker"):
+                    continue
+                live_entry = build_live_member_state_entry(owner_wf, agent)
+                if live_entry.get("state") == "auth_required":
+                    live_entry["state"] = agent.state.value
+                projected = _project_team_member_listing(
+                    live_entry,
+                    role_filter=role_filter,
+                    workgroup_filter=workgroup_filter,
+                    node_filter=node_filter,
+                    include_retired=include_retired,
+                    include_self=include_self,
+                    is_self=(agent is caller),
+                )
+                if (
+                    projected is not None
+                    and (group.workgroup_name, agent.agent_name) not in seen_pairs
+                ):
+                    seen_pairs.add((group.workgroup_name, agent.agent_name))
+                    listed_members.append(projected)
+
+        for saved_entry in owner_wf.uninstantiated_member_state_entries(
+            paused_all=owner_wf.standby
+        ):
+            wg_val = str(saved_entry.get("workgroup") or "")
+            ag_val = str(saved_entry.get("agent") or "")
+            role_val = str(saved_entry.get("role") or "")
+            if not wg_val or not ag_val or (wg_val, ag_val) in seen_pairs:
+                continue
+            if is_subworkflow and (
+                wg_val in (owner_wf.config.GLOBAL_WORKGROUP_NAME, "checkers")
+                or role_val in ("Coordinator", "Checker")
+            ):
+                continue
             projected = _project_team_member_listing(
-                live_entry,
+                saved_entry,
                 role_filter=role_filter,
                 workgroup_filter=workgroup_filter,
                 node_filter=node_filter,
                 include_retired=include_retired,
                 include_self=include_self,
-                is_self=(agent is caller),
+                is_self=False,
             )
             if projected is not None:
-                seen_pairs.add((group.workgroup_name, agent.agent_name))
+                seen_pairs.add((wg_val, ag_val))
                 listed_members.append(projected)
-
-    for saved_entry in workflow.uninstantiated_member_state_entries(paused_all=workflow.standby):
-        wg_val = str(saved_entry.get("workgroup") or "")
-        ag_val = str(saved_entry.get("agent") or "")
-        if not wg_val or not ag_val or (wg_val, ag_val) in seen_pairs:
-            continue
-        projected = _project_team_member_listing(
-            saved_entry,
-            role_filter=role_filter,
-            workgroup_filter=workgroup_filter,
-            node_filter=node_filter,
-            include_retired=include_retired,
-            include_self=include_self,
-            is_self=False,
-        )
-        if projected is not None:
-            seen_pairs.add((wg_val, ag_val))
-            listed_members.append(projected)
 
     return listed_members
 

@@ -82,6 +82,10 @@ EXPLORATION_TABLE_COLUMNS: tuple[tuple[str, str], ...] = (
     ("estimated_seconds", "INTEGER"),
     ("experiment_duration_seconds", "INTEGER"),
     ("experiment_unit_seconds", "INTEGER"),
+    ("execution_mode", "TEXT"),
+    ("startup_load_seconds", "REAL"),
+    ("active_eval_seconds", "REAL"),
+    ("profile_paths", "TEXT NOT NULL DEFAULT '[]'"),
     ("required_units", "INTEGER NOT NULL DEFAULT 1"),
     ("target_metrics", "TEXT NOT NULL DEFAULT '[]'"),
     ("experiment_summary", "TEXT"),
@@ -109,6 +113,10 @@ ADDITIVE_EXPLORATION_COLUMNS: dict[str, str] = {
     "experimenter_model": "TEXT",
     "workflow_source": "TEXT",
     "experiment_unit_seconds": "INTEGER",
+    "execution_mode": "TEXT",
+    "startup_load_seconds": "REAL",
+    "active_eval_seconds": "REAL",
+    "profile_paths": "TEXT NOT NULL DEFAULT '[]'",
     "submitted_workspace_fingerprint": "TEXT",
     "verified_workspace_fingerprint": "TEXT",
     "active_work_seconds": "REAL",
@@ -151,6 +159,7 @@ UPDATE_EXPLORATION_SQL = (
 JSON_SERIALIZED_COLUMNS: tuple[str, ...] = (
     "parent_exploration_ids",
     "experiment_commands",
+    "profile_paths",
     "prior_stage_evaluations",
     "target_metrics",
     "measurements",
@@ -296,6 +305,10 @@ def row_values(item: ExplorationItem) -> dict[str, object]:
         "estimated_seconds": item.estimated_seconds,
         "experiment_duration_seconds": item.experiment_duration_seconds,
         "experiment_unit_seconds": item.experiment_unit_seconds,
+        "execution_mode": item.execution_mode,
+        "startup_load_seconds": item.startup_load_seconds,
+        "active_eval_seconds": item.active_eval_seconds,
+        "profile_paths": json.dumps(item.profile_paths, ensure_ascii=False),
         "required_units": item.required_units,
         "target_metrics": json.dumps(
             [target.model_dump(mode="json") for target in item.target_metrics],
@@ -339,12 +352,24 @@ def item_from_row(
         fields["mechanism_family"] = ""
     if fields.get("external_refs") is None:
         fields["external_refs"] = []
+    if fields.get("profile_paths") is None:
+        fields["profile_paths"] = []
     if fields.get("reusable_contributions") is None:
         fields["reusable_contributions"] = []
     if "cleanup_pending" in fields:
         fields["cleanup_pending"] = bool(fields["cleanup_pending"])
     if fields.get("required_units") is None:
         fields["required_units"] = 1
+    if fields.get("execution_mode") not in (None, "hot_reload", "warm_reuse", "cold_start"):
+        fields["execution_mode"] = None
+    for sec_key in ("startup_load_seconds", "active_eval_seconds"):
+        raw_sec = fields.get(sec_key)
+        if raw_sec is not None:
+            try:
+                fval = float(raw_sec)
+                fields[sec_key] = fval if fval >= 0.0 else None
+            except (TypeError, ValueError):
+                fields[sec_key] = None
     if session_directory is not None and isinstance(fields.get("code_workspace_path"), str):
         raw_exploration_id = fields.get("exploration_id")
         fields["code_workspace_path"] = rebase_workspace_path_string(

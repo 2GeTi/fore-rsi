@@ -36,6 +36,7 @@ from forersi.workflow_runtimes.turn_errors import (
     AgentKickedTurnError,
     AgentQuotaExhaustedError,
     AgentTransientTurnError,
+    is_closed_runtime_turn_race,
 )
 from forersi.workflow_runtimes.working_register import (
     append_working_register_reminder,
@@ -253,6 +254,20 @@ async def run_maintenance_subflow(
                     )
                     workflow.save_checkpoint()
                 wake_reasons = ("quota_failover_retry",)
+                continue
+            raise
+        except RuntimeError as rt_err:
+            if is_closed_runtime_turn_race(
+                rt_err,
+                maintainer,
+                workflow_stopping=(
+                    workflow.shutting_down
+                    or workflow.stop_requested.is_set()
+                    or workflow.task.should_stop
+                ),
+            ):
+                if maintainer.agent_name in maintainer.workgroup.agents:
+                    await maintainer.workgroup.discard_member(maintainer)
                 continue
             raise
         finally:
@@ -895,7 +910,7 @@ async def execute_maintenance_decision(
             if approved_closeout:
                 return True, ()
             return False, ("coordinator_closeout_rejected",)
-        if workflow.is_resident_coordinator_enabled():
+        if workflow.is_resident_coordinator_enabled() and not workflow.watchdog_sidecar_running:
             workflow.emit_coordinator_event(
                 kind="checkpoint_review",
                 source="maintain-blind-checker",

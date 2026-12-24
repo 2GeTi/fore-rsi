@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import asyncio
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from forersi.config import WorkflowConfig
 from forersi.workflow_runtimes.subworkflows import subworkflows_directory
@@ -17,16 +17,87 @@ from .watchdog_loop import AuditorAgent
 from .workflow import SidecarWatchdogWorkflow
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
+    from forersi.agent_runtimes.tool_mcp import AgentTool
+    from forersi.workflow_runtimes.base_agent import BaseAgent
     from forersi.workflow_runtimes.base_workflow import BaseWorkflow
     from forersi.workflow_runtimes.task_pool_workflow import TaskPoolWorkflow
 
 __all__ = [
     "ATTACHED_WATCHDOG_SIDECAR_NAME",
     "build_watchdog_sidecar_submission",
+    "resolve_attached_watchdog_extra_tools",
     "run_attached_watchdog_sidecar",
 ]
 
 ATTACHED_WATCHDOG_SIDECAR_NAME = "sidecar-watchdog"
+_MUTATING_EXTRA_TOOL_PREFIXES: tuple[str, ...] = (
+    "submit_",
+    "commit_",
+    "claim_",
+    "release_",
+    "record_",
+    "write_",
+    "update_",
+    "delete_",
+    "remove_",
+    "set_",
+    "stop_",
+    "resume_",
+    "switch_",
+    "request_",
+    "complete_",
+)
+
+
+class _ReadOnlyCheckerRoleProbe:
+    """Delegate attribute access to `AuditorAgent` while probing `role_name == 'Checker'` inspection tools."""
+
+    role_name = "Checker"
+    activity_kind = "verification"
+
+    def __init__(self, agent: BaseAgent) -> None:
+        self._agent = agent
+
+    def __getattr__(self, name: str) -> object:
+        return getattr(self._agent, name)
+
+
+def resolve_attached_watchdog_extra_tools(
+    parent: TaskPoolWorkflow | None,
+    agent: BaseAgent,
+) -> tuple[AgentTool, ...]:
+    """Forward read-only inspection tools exposed by `parent.extra_role_tools(...)` onto attached `Watchdog`.
+
+    Checks `parent.extra_role_tools(agent)` directly first (`role_name == 'Watchdog'`). When empty,
+    falls back to probing `role_name == 'Checker'` so custom workflows that gated read-only
+    sandbox inspection helpers on `'Checker'` also equip `Watchdog` without leaking `'Explorer'`
+    mutation tools.
+    """
+    if parent is None:
+        return ()
+    raw_tools: Sequence[AgentTool] = tuple(parent.extra_role_tools(agent))
+    used_checker_fallback = False
+    if not raw_tools:
+        checker_probe: Any = _ReadOnlyCheckerRoleProbe(agent)
+        raw_tools = tuple(parent.extra_role_tools(checker_probe))
+        used_checker_fallback = True
+    selected: list[AgentTool] = []
+    seen_names: set[str] = set()
+    for tool in raw_tools:
+        if not callable(tool):
+            continue
+        if getattr(tool, "readonly", True) is False:
+            continue
+        name = getattr(tool, "__name__", "")
+        if not name or name in seen_names:
+            continue
+        if used_checker_fallback and name.lower().startswith(_MUTATING_EXTRA_TOOL_PREFIXES):
+            continue
+        seen_names.add(name)
+        selected.append(tool)
+    return tuple(selected)
 
 
 async def run_attached_watchdog_sidecar(parent: TaskPoolWorkflow) -> None:

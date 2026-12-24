@@ -25,10 +25,6 @@ from pathlib import Path
 
 from forersi.config import WorkflowConfig
 from forersi.utils.paths import write_private_text
-from forersi.utils.research_fetch import (
-    count_cached_corpus_entries,
-    extract_session_untested_leads,
-)
 from forersi.workflow_runtimes.exploration_pool import (
     ACTIVE_EXPLORATION_STATUSES,
     EXPLORATION_DB_FILENAME,
@@ -37,13 +33,18 @@ from forersi.workflow_runtimes.exploration_pool import (
     ExplorationPool,
     collect_workspace_code_footprint,
 )
-from forersi.workflow_runtimes.shared_docs import SHARED_DIR_NAME
+from forersi.workflow_runtimes.shared_docs import (
+    SHARED_DIR_NAME,
+    count_cached_corpus_entries,
+    extract_session_untested_leads,
+)
 from forersi.workflow_runtimes.telemetry_header import resolve_cache_subdirs
 from forersi.workflow_runtimes.types import BASELINE_ID
 from forersi.workflows.principles import PrincipleTopic, resolve_principle_paths
 
 __all__ = [
     "OPERATOR_INTENT_CONTEXT_HEADING",
+    "OPERATOR_INTENT_DELTA_HEADING",
     "PERIODIC_PRINCIPLE_REPLENISH_STRIDE",
     "STAGNATION_PRINCIPLE_REPLENISH_STEP",
     "WORKING_REGISTER_FILENAME",
@@ -53,15 +54,18 @@ __all__ = [
     "build_and_persist_working_register",
     "build_operator_intent_pointer_lines",
     "format_operator_intent_context_block",
+    "format_operator_intent_delta_block",
     "format_working_register_reminder",
     "match_sensitive_principle_paths",
     "read_active_operator_intent_lines",
+    "read_operator_intent_block_signatures",
     "read_operator_intent_snapshot",
     "should_replenish_full_principles",
     "working_register_path",
 ]
 
 OPERATOR_INTENT_CONTEXT_HEADING = WorkflowConfig.OPERATOR_INTENT_CONTEXT_HEADING
+OPERATOR_INTENT_DELTA_HEADING = "# Task Requirements Update (`shared/operator_intent.md` delta)"
 PERIODIC_PRINCIPLE_REPLENISH_STRIDE = 6
 STAGNATION_PRINCIPLE_REPLENISH_STEP = 4
 WORKING_REGISTER_FILENAME = "working_register.md"
@@ -269,6 +273,34 @@ def read_active_operator_intent_lines(shared_dir: Path) -> list[str]:
     return []
 
 
+def _split_intent_sections(raw_text: str) -> tuple[str, list[tuple[str, str]]]:
+    """Split `operator_intent.md` into `(preamble, [(full_section_block, body_signature), ...])`."""
+    parts = re.split(r"(?m)(?=^## \[)", raw_text)
+    preamble = ""
+    blocks: list[tuple[str, str]] = []
+    for part in parts:
+        cleaned = part.strip()
+        if not cleaned:
+            continue
+        if cleaned.startswith("## ["):
+            _, _, body = cleaned.partition("\n")
+            blocks.append((cleaned, " ".join(body.split())))
+        elif not preamble:
+            preamble = cleaned
+    return preamble, blocks
+
+
+def read_operator_intent_block_signatures(raw_text: str) -> tuple[str, ...]:
+    """Return normalized body signatures for all `## [...]` entries in `operator_intent.md`."""
+    if not raw_text.strip():
+        return ()
+    preamble, blocks = _split_intent_sections(raw_text)
+    if blocks:
+        return tuple(sig for _, sig in blocks if sig)
+    norm_preamble = " ".join(preamble.split())
+    return (norm_preamble,) if norm_preamble else ()
+
+
 def format_operator_intent_context_block(session_dir: Path) -> tuple[str, str]:
     """Render the complete verbatim `shared/operator_intent.md` block for key-moment injection.
 
@@ -287,6 +319,37 @@ def format_operator_intent_context_block(session_dir: Path) -> tuple[str, str]:
         f"{body}"
     )
     return block, digest
+
+
+def format_operator_intent_delta_block(
+    session_dir: Path,
+    *,
+    delivered_blocks: Sequence[str],
+) -> tuple[str, str, tuple[str, ...]]:
+    """Render only newly added or modified `## [...]` blocks for mid-session uncompacted updates."""
+    intent_path, digest, revision, full_text = read_operator_intent_snapshot(session_dir)
+    if not full_text:
+        return "", "", ()
+    current_sigs = read_operator_intent_block_signatures(full_text)
+    if not delivered_blocks:
+        full_block, _ = format_operator_intent_context_block(session_dir)
+        return full_block, digest, current_sigs
+    _, blocks = _split_intent_sections(full_text)
+    if not blocks:
+        full_block, _ = format_operator_intent_context_block(session_dir)
+        return full_block, digest, current_sigs
+    delivered_set = set(delivered_blocks)
+    delta_sections = [full_sec for full_sec, sig in blocks if sig and sig not in delivered_set]
+    if not delta_sections:
+        return "", digest, current_sigs
+    rev_clause = f"revision={revision}, " if revision > 0 else ""
+    delta_body = "\n\n".join(delta_sections).strip()
+    rendered = (
+        f"{OPERATOR_INTENT_DELTA_HEADING}\n"
+        f"- Source: `{intent_path}` ({rev_clause}sha256=`{digest}`)\n\n"
+        f"{delta_body}"
+    )
+    return rendered, digest, current_sigs
 
 
 def build_operator_intent_pointer_lines(session_dir: Path) -> list[str]:
@@ -603,10 +666,46 @@ def format_working_register_reminder(
             f"read {joined} in full alongside `shared/operator_intent.md`, the complete post-edit "
             "target modules (plus their callers and consumers), full rendered prompts or doc "
             "sections outside the diff, and raw runtime outputs in `artifacts/`. Share your "
-            "concrete findings and budget-versus-gap judgment plainly in your reply, then call "
+            "concrete technical findings plainly in your reply, then call "
             "the active step exit tool in this same turn."
         )
     return f"{cleaned}{self_check_line}"
+
+
+def _build_compact_working_register_pointer(
+    session_directory: Path,
+    *,
+    active_step: str | None,
+    active_member: str | None,
+    compaction_events: int,
+    dynamic_sections: Sequence[tuple[str, Sequence[str]]],
+) -> str:
+    """Build a 2-4 line disk-pointer tail for uncompacted ordinary intermediate steps."""
+    resolved_session = session_directory.expanduser().resolve()
+    reg_file = working_register_path(resolved_session)
+    focus_bits: list[str] = [f"session=`{resolved_session.name}`"]
+    if active_member:
+        focus_bits.append(f"member=`{active_member}`")
+    if active_step:
+        focus_bits.append(f"step=`{active_step}`")
+    focus_bits.append(f"compactions={compaction_events}")
+    focus_bits.append(f"register=`{reg_file}`")
+    lines: list[str] = [
+        WORKING_REGISTER_HEADING,
+        "- Live focus: " + " | ".join(focus_bits),
+    ]
+    intent_lines = build_operator_intent_pointer_lines(resolved_session)
+    if intent_lines:
+        lines.extend(intent_lines)
+    for _, sec_rows in dynamic_sections[:1]:
+        added = 0
+        for row in sec_rows:
+            if row and row.strip():
+                lines.append(row.rstrip())
+                added += 1
+                if added >= 2:
+                    break
+    return "\n".join(lines)
 
 
 def append_working_register_reminder(
@@ -626,7 +725,7 @@ def append_working_register_reminder(
     default_topics: Sequence[PrincipleTopic] = (),
     items: Sequence[ExplorationItem] | None = None,
 ) -> str:
-    """Build/persist the session working register and append it to the tail of `prompt`."""
+    """Persist `runtime/working_register.md` on disk and append full or compact pointer tail."""
     if WORKING_REGISTER_HEADING in prompt:
         return prompt
     register_md, reanchor_paths = build_and_persist_working_register(
@@ -644,9 +743,21 @@ def append_working_register_reminder(
         default_topics=default_topics,
         items=items,
     )
+    has_steers = any(s and s.strip() for s in latest_steers)
+    tail_body = (
+        register_md
+        if (compaction_reanchor_due or has_steers)
+        else _build_compact_working_register_pointer(
+            session_directory,
+            active_step=active_step,
+            active_member=active_member,
+            compaction_events=compaction_events,
+            dynamic_sections=dynamic_sections,
+        )
+    )
     require_read = bool(compaction_reanchor_due or touched_paths or planned_paths)
     reminder = format_working_register_reminder(
-        register_md,
+        tail_body,
         reanchor_paths=reanchor_paths,
         require_self_read=require_read,
     )

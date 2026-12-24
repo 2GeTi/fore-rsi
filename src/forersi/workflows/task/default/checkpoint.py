@@ -88,6 +88,7 @@ class InterruptedRunCheckpoint(BaseModel):
     started_at_epoch: float | None = None
     experiment_commands: list[str] = Field(default_factory=list)
     estimated_seconds: int | None = None
+    shared_pipeline: bool = False
 
 
 class TaskDefaultWorkflowCheckpoint(BaseModel):

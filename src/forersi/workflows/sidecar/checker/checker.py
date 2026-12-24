@@ -19,7 +19,6 @@ from forersi.config import AgentConfig
 from forersi.reporting import BASELINE_ID
 from forersi.utils.paths import write_private_text
 from forersi.utils.prompt_renderer import format_human_list, merge_prompts
-from forersi.utils.research_fetch import build_research_mcp_tools
 from forersi.workflow_runtimes.base_agent import BaseAgent, ExpectedToolCalls
 from forersi.workflow_runtimes.exploration_pool import ExplorationItem, ExplorationPool
 from forersi.workflow_runtimes.knowledge_base import KnowledgeKind, validate_knowledge_markdown
@@ -293,10 +292,6 @@ class CheckerAgent(BaseAgent):
         tools = [
             register_agent_tool(self.submit_reference_check),
             register_agent_tool(self.submit_publication_check),
-            *build_research_mcp_tools(
-                literature_dir=workflow.shared_cache.literature_dir,
-                repos_dir=workflow.shared_cache.repos_dir,
-            ),
         ]
         super().__init__(agent_name, workgroup, agent_config, workflow=workflow, tools=tools)
         self.refresh_system_prompt()

@@ -287,7 +287,11 @@ def axis_chart_palette(axis: Axes) -> ChartPalette:
     from matplotlib import colors as mcolors
 
     r, g, b = mcolors.to_rgb(axis.get_facecolor())
-    return _DARK_CHART_PALETTE if (0.2126 * r + 0.7152 * g + 0.0722 * b) < 0.5 else _LIGHT_CHART_PALETTE
+    return (
+        _DARK_CHART_PALETTE
+        if (0.2126 * r + 0.7152 * g + 0.0722 * b) < 0.5
+        else _LIGHT_CHART_PALETTE
+    )
 
 
 @dataclass(frozen=True, slots=True)

@@ -21,10 +21,6 @@ from forersi.config import AgentConfig
 from forersi.reporting import BASELINE_ID
 from forersi.utils.paths import write_private_text
 from forersi.utils.prompt_renderer import merge_prompts
-from forersi.utils.research_fetch import (
-    build_research_mcp_tools,
-    probe_network_reachability,
-)
 from forersi.workflow_runtimes.base_agent import BaseAgent
 from forersi.workflow_runtimes.experiment_report import (
     EXPERIMENT_REPORT_FILENAME,
@@ -39,11 +35,12 @@ from forersi.workflow_runtimes.exploration_pool import (
     MIN_NON_MERGE_NODES_BETWEEN_SYNTHESES,
     ExplorationItem,
     ExplorationSubmission,
+    is_genuine_external_reference,
     is_multi_parent_synthesis,
     summarize_synthesis_cadence,
     validate_and_select_parent_anchors,
 )
-from forersi.workflow_runtimes.shared_docs import SharedVisibilityScope
+from forersi.workflow_runtimes.shared_docs import probe_network_reachability
 from forersi.workflow_runtimes.task_pool_workflow import (
     BaseCoordinatorAgent,
     SubmissionFileInput,
@@ -118,8 +115,8 @@ type WorkingModeReflectionInput = Annotated[
             "Concise reflection on non-baseline `SELECT_DIRECTION`, `IMPLEMENT_AND_PROBE`, "
             "`CONCLUDE_EXPLORATION`, and post-compaction steps summarizing unmet user targets "
             "from `shared/operator_intent.md`, verified full-module and raw `artifacts/` findings "
-            "versus remaining bottlenecks, official idioms/principles applied, and spend-versus-gap "
-            "pacing (keep concise rather than re-pasting your visible reply verbatim)."
+            "versus remaining technical bottlenecks, and official idioms/principles applied "
+            "(keep concise without reciting session dollar spend or re-pasting your visible reply)."
         ),
     ),
 ]
@@ -253,8 +250,7 @@ class CoordinatorAgent(BaseCoordinatorAgent):
         )
         intent_path = (workflow.session_directory / "shared" / "operator_intent.md").resolve()
         relayed = workflow.notify_operator_direction_queued(
-            f"New direction recorded in `{intent_path}`: {cleaned}\n"
-            f"Consult `{intent_path}` when picking or adjusting related branches.",
+            f"New direction recorded in `{intent_path}`: {cleaned}",
             sender=self.get_full_name(),
         )
         return {
@@ -275,10 +271,11 @@ class CoordinatorAgent(BaseCoordinatorAgent):
         item = workflow.exploration_pool.get(exploration_id.strip())
         eid = item.exploration_id or exploration_id.strip()
         item_dir = workflow.exploration_pool.item_directory(eid, item.name)
-        write_private_text(
-            item_dir / EXPERIMENT_REPORT_MARKDOWN_FILENAME,
-            (report_markdown or report_submission.experiment_summary).strip() + "\n",
-        )
+        if report_markdown and report_markdown.strip():
+            write_private_text(
+                item_dir / EXPERIMENT_REPORT_MARKDOWN_FILENAME,
+                report_markdown.strip() + "\n",
+            )
         write_private_text(
             item_dir / EXPERIMENT_REPORT_FILENAME,
             report_submission.model_dump_json(indent=2) + "\n",
@@ -337,16 +334,9 @@ class ExplorerAgent(BaseAgent):
             register_agent_tool(self.submit_exploration_item),
             register_agent_tool(self.request_primary_study),
             register_agent_tool(self.report_no_viable_direction),
-            register_agent_tool(self.announce_exploration_focus),
             register_agent_tool(self.submit_exploration_update),
             register_agent_tool(self.switch_primary_parent),
             register_agent_tool(self.submit_next_action),
-            register_agent_tool(self.send_team_message),
-            *build_research_mcp_tools(
-                literature_dir=workflow.shared_cache.literature_dir,
-                repos_dir=workflow.shared_cache.repos_dir,
-            ),
-            *workflow.extra_role_tools(self),
         ]
         super().__init__(agent_name, workgroup, agent_config, workflow=workflow, tools=tools)
         self.refresh_system_prompt()
@@ -427,28 +417,6 @@ class ExplorerAgent(BaseAgent):
             ]
         )
         self.update_system_prompt(prompt)
-
-    async def send_team_message(
-        self,
-        scope: SharedVisibilityScope,
-        message: str,
-        target: str | None = None,
-    ) -> dict[str, object]:
-        """Share verified technical findings, falsified premises, or `shared/` paths with teammates."""
-        return await send_scoped_team_message(
-            self,
-            self.workflow,
-            scope=scope,
-            message=message,
-            target=target,
-        )
-
-    async def announce_exploration_focus(self, focus: str) -> dict[str, object]:
-        """Publish a short 1-line live direction focus for `report.md` and `Work progress`."""
-        cleaned = " ".join(focus.split())[:140]
-        if self.bound_slot is not None and cleaned:
-            self.bound_slot.live_focus = cleaned
-        return {"focus": cleaned}
 
     async def complete_primary_study(
         self,
@@ -786,6 +754,17 @@ class ExplorerAgent(BaseAgent):
             spec_md = self.read_draft_text(self.spec_draft_path) or None
             clean_family = " ".join(mechanism_family.split())[:120]
             clean_refs = [" ".join(r.split()) for r in (external_refs or []) if str(r).strip()]
+            if not is_baseline and clean_refs:
+                invalid_refs = [r for r in clean_refs if not is_genuine_external_reference(r)]
+                if invalid_refs:
+                    raise ValueError(
+                        f"`external_refs` entries {invalid_refs} look like local workspace, "
+                        "session, or container paths rather than external primary sources. Pass "
+                        "external URLs (`https://...`), paper IDs (`arxiv:...`, `doi:...`, "
+                        "`openreview:...`), external repositories (`<org>/<repo>`, `github.com/...`), "
+                        "or `SharedCache` paths under `cache/repos/...` and `cache/literature/...` "
+                        "(leave `external_refs=[]` when no external source applies)."
+                    )
             sub = ExplorationSubmission(
                 name=name.strip(),
                 description=description.strip(),
@@ -1040,9 +1019,21 @@ class ExplorerAgent(BaseAgent):
         if mechanism_family is not None:
             updates["mechanism_family"] = " ".join(mechanism_family.split())[:120]
         if external_refs is not None:
-            updates["external_refs"] = [
-                " ".join(r.split()) for r in external_refs if str(r).strip()
-            ]
+            cleaned_update_refs = [" ".join(r.split()) for r in external_refs if str(r).strip()]
+            if eid != BASELINE_ID and cleaned_update_refs:
+                invalid_refs = [
+                    r for r in cleaned_update_refs if not is_genuine_external_reference(r)
+                ]
+                if invalid_refs:
+                    raise ToolError(
+                        f"`external_refs` entries {invalid_refs} look like local workspace, "
+                        "session, or container paths rather than external primary sources. Pass "
+                        "external URLs (`https://...`), paper IDs (`arxiv:...`, `doi:...`, "
+                        "`openreview:...`), external repositories (`<org>/<repo>`, `github.com/...`), "
+                        "or `SharedCache` paths under `cache/repos/...` and `cache/literature/...` "
+                        "(leave `external_refs=[]` when no external source applies)."
+                    )
+            updates["external_refs"] = cleaned_update_refs
         if reusable_contributions is not None:
             updates["reusable_contributions"] = [
                 " ".join(entry.split()) for entry in reusable_contributions if str(entry).strip()
@@ -1106,11 +1097,6 @@ class ExplorerAgent(BaseAgent):
                     updated_item,
                     reason=reason_text,
                 )
-                self.step_next_state = (
-                    ExplorerStep.STUDY_PRIMARY
-                    if self.workflow.explorers.should_route_slot_to_impasse_study(self.bound_slot)
-                    else ExplorerStep.SELECT_DIRECTION
-                )
             else:
                 self.workflow.exploration_pool.update(
                     eid,
@@ -1118,8 +1104,8 @@ class ExplorerAgent(BaseAgent):
                     branch_stop_reason=reason_text,
                     analysis_summary=reason_text,
                 )
-                self.step_next_state = ExplorerStep.SELECT_DIRECTION
                 self.workflow.explorers.wake_all()
+            self.step_next_state = ExplorerStep.SELECT_DIRECTION
             return {"exploration_id": eid, "status": "retired"}
 
         item_for_validation = (
@@ -1167,6 +1153,9 @@ class ExplorerAgent(BaseAgent):
         *,
         adopted_conditions: list[str] | None = None,
         publish: bool = False,
+        queue_full_directly: bool = False,
+        required_units: int | None = None,
+        target_metrics: list[MetricTarget] | None = None,
         knowledge_note: KnowledgeNoteProposal | None = None,
         reusable_contributions: list[str] | None = None,
         orthogonal_parallel_tracks: int | None = None,
@@ -1191,6 +1180,7 @@ class ExplorerAgent(BaseAgent):
             self.read_draft_text(self.record_draft_path),
             cleaned_reflection,
         )
+        spec_md = self.read_draft_text(self.spec_draft_path) or item.experiment_spec
 
         if knowledge_note is not None:
             try:
@@ -1220,6 +1210,43 @@ class ExplorerAgent(BaseAgent):
         if clean_reusable is not None:
             pre_updates["reusable_contributions"] = list(clean_reusable)
         continuing = action in ("retry_experiment", "advance_experiment") and not publish
+        direct_full_queue = bool(
+            continuing
+            and action == "advance_experiment"
+            and queue_full_directly
+            and eid != BASELINE_ID
+            and self.workflow.has_team_experimenter()
+        )
+        if direct_full_queue:
+            if required_units is not None and required_units >= 1:
+                pre_updates["required_units"] = int(required_units)
+            if target_metrics is not None:
+                pre_updates["target_metrics"] = target_metrics
+            if spec_md:
+                pre_updates["experiment_spec"] = spec_md
+            if item.code_workspace_path and Path(item.code_workspace_path).is_dir():
+                pre_updates["submitted_workspace_fingerprint"] = await asyncio.to_thread(
+                    compute_workspace_fingerprint,
+                    Path(item.code_workspace_path),
+                )
+            item_for_full = item.model_copy(
+                update={
+                    "required_units": pre_updates.get("required_units", item.required_units),
+                    "target_metrics": pre_updates.get("target_metrics", item.target_metrics),
+                    "experiment_spec": spec_md,
+                }
+            )
+            try:
+                self.workflow.validate_exploration_submission(
+                    item_for_full,
+                    record_markdown=record_md or item.description,
+                    experiment_spec=spec_md,
+                    evaluation_mode="full",
+                )
+            except ValueError as error:
+                raise ToolError(str(error)) from error
+            pre_updates["status"] = "queued_for_experiment"
+
         reset_mode: Literal["retry", "advance"] | None = (
             ("advance" if action == "advance_experiment" else "retry") if continuing else None
         )
@@ -1233,6 +1260,17 @@ class ExplorerAgent(BaseAgent):
                 )
             except DOMAIN_TOOL_ERRORS as error:
                 raise ToolError(str(error)) from error
+
+        if direct_full_queue:
+            slot.feedback = None
+            self.workflow.experiments.enqueue_experiment(eid, evaluation_mode="full")
+            self.step_next_state = ExplorerStep.AWAIT_EXPERIMENT
+            return {
+                "exploration_id": eid,
+                "status": "queued_for_experiment",
+                "evaluation_mode": "full",
+                "next_step": "await_experiment",
+            }
 
         if continuing:
             if (
@@ -1296,9 +1334,13 @@ class ExplorerAgent(BaseAgent):
             continue_as_parent=(action == "continue_exploration"),
             reusable_contributions=clean_reusable,
         )
+        retired_item = self.workflow.exploration_pool.get(eid)
         self.step_next_state = (
             ExplorerStep.STUDY_PRIMARY
-            if self.workflow.explorers.should_route_slot_to_impasse_study(slot)
+            if self.workflow.explorers.should_route_slot_to_impasse_study(
+                slot,
+                newly_settled_item=retired_item,
+            )
             else ExplorerStep.SELECT_DIRECTION
         )
         return {"exploration_id": eid, "status": "retired"}
@@ -1478,23 +1520,23 @@ class ExperimenterAgent(BaseAgent):
         workflow: TaskDefaultWorkflow,
     ) -> None:
         self.workflow = workflow
+        self.claimed_in_turn: set[str] = set()
         self.settled_in_turn: set[str] = set()
         self.tracked_in_turn: set[str] = set()
-        self.completed_infra_ready: bool = True
+        self.completed_infra_ready: bool | None = None
         self.run_turn_started_monotonic: float | None = None
 
         tools = [
             register_agent_tool(self.complete_environment_study),
             register_agent_tool(self.list_experiments),
             register_agent_tool(self.claim_experiment),
+            register_agent_tool(self.release_experiment_units),
             register_agent_tool(self.set_experiment_capacity),
             register_agent_tool(self.track_experiment),
             register_agent_tool(self.release_interrupted_lease),
             register_agent_tool(self.return_queued_experiment),
             register_agent_tool(self.submit_experiment_report),
             register_agent_tool(self.record_baseline_reference_measurements),
-            register_agent_tool(self.send_team_message),
-            *workflow.extra_role_tools(self),
         ]
         super().__init__(agent_name, workgroup, agent_config, workflow=workflow, tools=tools)
         self.refresh_system_prompt()
@@ -1580,35 +1622,20 @@ class ExperimenterAgent(BaseAgent):
         )
         self.update_system_prompt(prompt)
 
-    async def send_team_message(
-        self,
-        scope: SharedVisibilityScope,
-        message: str,
-        target: str | None = None,
-    ) -> dict[str, object]:
-        """Broadcast or reply to teammate host/dependency requests."""
-        return await send_scoped_team_message(
-            self,
-            self.workflow,
-            scope=scope,
-            message=message,
-            target=target,
-        )
-
     async def complete_environment_study(
         self,
         resource_units: dict[str, str] | None = None,
         summary: str = "",
         *,
-        infra_ready: bool = True,
+        infra_ready: bool | None = None,
     ) -> dict[str, object]:
         """Complete `STUDY_ENVIRONMENT` after writing `shared/experiment_runbook.md`.
 
-        Pass `infra_ready=False` during idle `proactive_frontier_infra` turns when additional
-        evaluation-acceleration work (such as warm-server hot-reload hooks, sublayer replay
-        snapshots, or missing `#0` fast-screen reference baselines) still remains to iterate on
-        while units are free; pass `infra_ready=True` once the evaluation flywheel and `#0`
-        reference baselines are complete so `Experimenter` parks at zero tokens.
+        Pass `infra_ready=False` during idle `proactive_frontier_infra` turns whenever any
+        evaluation-acceleration or diagnostic item (`shared/findings.json`, live hot-reload or
+        resident warm-reuse harness, sublayer `<5s` replay snapshot, or `#0` fast-screen reference
+        baselines) still remains unverified on disk; pass `infra_ready=True` only once every
+        applicable checklist artifact exists on disk for the current frontier.
         """
         self.require_tool_submission("complete_environment_study")
         if not self.workflow.runbook_path.is_file():
@@ -1620,13 +1647,13 @@ class ExperimenterAgent(BaseAgent):
                 self.workflow.experiments.update_resource_units(resource_units)
             except ValueError as error:
                 raise ToolError(str(error)) from error
-        self.completed_infra_ready = bool(infra_ready)
+        self.completed_infra_ready = None if infra_ready is None else bool(infra_ready)
         self.workflow.experiments.runbook_ready = True
         self.workflow.explorers.wake_all()
         self.workflow.save_checkpoint()
         return {
             "runbook_ready": True,
-            "infra_ready": self.completed_infra_ready,
+            "infra_ready": bool(self.completed_infra_ready),
             "units": list(self.workflow.experiments.resource_units),
             "summary": summary.strip(),
         }
@@ -1647,11 +1674,12 @@ class ExperimenterAgent(BaseAgent):
 
     async def claim_experiment(
         self,
-        exploration_id: str,
+        exploration_id: str | None = None,
+        exploration_ids: list[str] | None = None,
         resource_ids: list[str] | None = None,
         reason: str = "",
     ) -> dict[str, object]:
-        """Claim a queued node during an experiment run or check without ending the turn."""
+        """Claim one or a batch (`exploration_ids=[...]`) of queued nodes onto free or co-leased hardware units without ending the turn."""
         calls = self.active_step_calls
         if calls is None or calls.expected.step not in (
             ExperimenterStep.RUN_EXPERIMENT,
@@ -1662,20 +1690,59 @@ class ExperimenterAgent(BaseAgent):
                 "finish this environment or maintenance turn first and claim queued runs on the "
                 "next measurement turn."
             )
+        targets: list[str] = []
+        if exploration_id and exploration_id.strip():
+            clean_single = exploration_id.strip().lstrip("#")
+            if clean_single:
+                targets.append(clean_single)
+        for raw_id in exploration_ids or ():
+            clean_id = str(raw_id).strip().lstrip("#")
+            if clean_id and clean_id not in targets:
+                targets.append(clean_id)
+        if not targets:
+            raise ToolError(
+                "Pass `exploration_id` or non-empty `exploration_ids=[...]` to `claim_experiment`."
+            )
+        leases = []
         try:
-            lease = self.workflow.experiments.claim_units(
-                exploration_id.strip(),
+            for target_eid in targets:
+                lease = self.workflow.experiments.claim_units(
+                    target_eid,
+                    owner=self.agent_name,
+                    resource_ids=resource_ids,
+                    note=reason.strip(),
+                    experimenter_model=self.agent_runtime.agent_config.model,
+                )
+                self.claimed_in_turn.add(lease.item_id)
+                leases.append(lease)
+        except ValueError as error:
+            if leases:
+                self.workflow.save_checkpoint()
+            raise ToolError(str(error)) from error
+        self.workflow.save_checkpoint()
+        return {
+            "claimed": leases[0].item_id,
+            "claimed_ids": [lease.item_id for lease in leases],
+            "leased_units": list(leases[0].units),
+            "leases": {lease.item_id: list(lease.units) for lease in leases},
+        }
+
+    async def release_experiment_units(
+        self,
+        exploration_id: str,
+    ) -> dict[str, object]:
+        """Free `exploration_id`'s leased hardware units mid-turn when batching multiple runs before final report submission."""
+        try:
+            freed = self.workflow.experiments.finish_hardware_run_and_release_units(
+                exploration_id,
                 owner=self.agent_name,
-                resource_ids=resource_ids,
-                note=reason.strip(),
-                experimenter_model=self.agent_runtime.agent_config.model,
             )
         except ValueError as error:
             raise ToolError(str(error)) from error
         self.workflow.save_checkpoint()
         return {
-            "claimed": lease.item_id,
-            "leased_units": list(lease.units),
+            "exploration_id": exploration_id.strip(),
+            "released_units": freed,
         }
 
     async def track_experiment(
@@ -1850,6 +1917,7 @@ class ExperimenterAgent(BaseAgent):
                     reason=f"Deferred by {self.agent_name}: {cleaned_reason}",
                     requeue=True,
                     deferred=True,
+                    owner_confirmed_released=resources_released,
                 )
             else:
                 cleaned_ok, cleanup_detail = await teardown_experiment_lease(
@@ -1860,6 +1928,7 @@ class ExperimenterAgent(BaseAgent):
                     bounce_reason=(
                         None if should_retire else f"Bounced before measurement: {cleaned_reason}"
                     ),
+                    owner_confirmed_released=resources_released,
                 )
             self.settled_in_turn.add(eid)
             self.workflow.save_checkpoint()
@@ -1886,7 +1955,7 @@ class ExperimenterAgent(BaseAgent):
         return {"exploration_id": eid, "disposition": disposition}
 
     async def submit_experiment_report(self, exploration_id: str) -> dict[str, object]:
-        """Validate `experiment_report.json` + `experiment_report.md`, persist metrics, and free units."""
+        """Validate `experiment_report.json` (plus optional `experiment_report.md`), persist metrics, and free units."""
         self.require_tool_submission("submit_experiment_report", allow_multiple=True)
         eid = exploration_id.strip()
         try:
@@ -1975,46 +2044,3 @@ def slugify_workspace_label(name: str) -> str:
     chars = [ch if ch.isalnum() else "-" for ch in name.strip()]
     collapsed = "-".join(part for part in "".join(chars).split("-") if part)
     return (collapsed[:48] or "node").strip("-")
-
-
-async def send_scoped_team_message(
-    sender: BaseAgent,
-    workflow: TaskDefaultWorkflow,
-    *,
-    scope: SharedVisibilityScope,
-    message: str,
-    target: str | None = None,
-) -> dict[str, object]:
-    """Persist and deliver a concise Stigmergy team message across `workgroup`, `global`, or `member`."""
-    cleaned = message.strip()
-    if not cleaned:
-        raise ToolError("`message` must be non-empty.")
-    resolved_target = (
-        sender.workgroup.workgroup_name
-        if scope == "workgroup" and not (target and target.strip())
-        else (target.strip() if target else None)
-    )
-    workflow.shared_docs.append_message(
-        sender=sender.get_full_name(),
-        scope=scope,
-        audience=resolved_target or "global",
-        message=cleaned,
-    )
-    delivered: list[str] = []
-    for member in (
-        *workflow.agent_scheduler.active_agents,
-        *workflow.agent_scheduler.dormant_agents,
-    ):
-        if member is sender or member.role_name in ("Coordinator", "Checker"):
-            continue
-        matches = (
-            scope == "global"
-            or (scope == "workgroup" and member.workgroup.workgroup_name == resolved_target)
-            or (
-                scope == "member" and resolved_target in (member.get_full_name(), member.agent_name)
-            )
-        )
-        if matches:
-            member.add_to_inbox(cleaned, sender=sender.get_full_name())
-            delivered.append(member.get_full_name())
-    return {"posted": True, "scope": scope, "delivered_to": delivered}

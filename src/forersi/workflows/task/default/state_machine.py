@@ -163,6 +163,7 @@ EXPLORER_STATE_GRAPH: StateGraph[ExplorerStep] = StateGraph(
             allowed_next=frozenset(
                 {
                     ExplorerStep.IMPLEMENT_AND_PROBE,
+                    ExplorerStep.AWAIT_EXPERIMENT,
                     ExplorerStep.BLIND_CHECK,
                     ExplorerStep.SELECT_DIRECTION,
                     ExplorerStep.STUDY_PRIMARY,
@@ -231,7 +232,7 @@ EXPERIMENTER_STATE_GRAPH: StateGraph[ExperimenterStep] = StateGraph(
         ),
         StepSpec(
             state=ExperimenterStep.CHECK_EXPERIMENTS,
-            purpose="Monitor detached background experiment PIDs, recover interrupted leases, and publish settled ExperimentReport.",
+            purpose="Monitor detached background experiment PIDs, settle due ExperimentReports, and zero-gap claim/launch queued waves.",
             template="experimenter/check_experiments.j2",
             exit_tools=frozenset(
                 {
@@ -288,6 +289,8 @@ class ExplorerSlot:
     kick_preserve_node: bool = False
     preserve_existing_drafts_once: bool = False
     pending_failover_briefing_member: str | None = None
+    preferred_settings: Any = None
+    preferred_profile: tuple[str, tuple[str, ...]] | None = None
     pending_conclusion: PendingConclusionSubmission | None = None
     latest_working_mode_reflection: str = ""
     dead_ends: list[DeadEndAutopsy] = field(default_factory=list)
@@ -332,6 +335,7 @@ class ActiveExperimentLease:
     started_at_epoch: float | None = None
     experiment_commands: tuple[str, ...] = ()
     estimated_seconds: int | None = None
+    shared_pipeline: bool = False
     # The host description can change or disappear while this run is active.
     unit_descriptions: dict[str, str] = field(default_factory=dict)
 
@@ -386,39 +390,48 @@ def compute_desired_active_explorers(
     mid_run_study_slots: int = 0,
     base_role_quota: int | None = None,
     passive_waiting_slots: int = 0,
+    elastic_slots: bool = False,
 ) -> int:
     """Compute the live desired active `Explorer` slot count (`1..authorized_max_slots`).
 
     Scaling rules (`Effectiveness x Efficiency / Cost`):
       1. Respect user ceiling: never exceed `authorized_max_slots` (`>= 1`).
-      2. Foundation bring-up: on fresh multi-slot runs (`parallel_cold_start_baseline=True`),
-         allow 2 slots so `STUDY_PRIMARY(cold_start)` and unedited `PREPARE_BASELINE(#0)` overlap;
-         keep `--reference` ceiling refresh and fallback `#0` calibration single-slot until
-         `foundation_ready` holds. Mid-run single-writer restudy (`mid_run_study_slots`) never
-         freezes healthy peer exploration slots.
-      3. Elastic passive-wait expansion: slots parked at zero LLM tokens in `AWAIT_EXPERIMENT` or
-         `BLIND_CHECK` (`passive_waiting_slots`) add onto the active coding target up to `cap`
-         when `--elastic-slots` is enabled (`cap > base_role_quota`), keeping full coding
-         concurrency active while earlier candidates await GPU measurement or blind review.
+      2. Foundation bring-up: on multi-slot cold starts (`parallel_cold_start_baseline=True`),
+         overlap `STUDY_PRIMARY` and `#0` bring-up without freezing CPU exploration slots behind
+         `#0`'s GPU benchmark once `#0` is registered and `target_profile.md` is available.
+         Mid-run single-writer restudy (`mid_run_study_slots`) never freezes healthy peer slots.
+      3. Explicit base quota floor & per-allocation opt-in elastic expansion: honor the user's
+         explicit `base_role_quota` floor (`quota_floor`) up to `base_cap` so multi-seat base
+         allocations (even on 1 shared cluster unit with `suggested_orthogonal_tracks=1`) run all
+         configured base seats without dropping to `unit_cap + 1`, while capping active coding
+         target at `base_cap` and adding `passive_waiting_slots` (`AWAIT_EXPERIMENT` /
+         `BLIND_CHECK` from elastic allocations only) strictly when `elastic_slots=True` so
+         non-elastic sessions never bloat beyond `base_role_quota`.
     """
     cap = max(1, int(authorized_max_slots))
+    quota_floor = max(0, int(base_role_quota)) if base_role_quota is not None else 0
+    if not elastic_slots and base_role_quota is not None:
+        cap = min(cap, max(1, quota_floor))
     if cap == 1:
         return 1
+    base_cap = min(cap, max(1, quota_floor)) if quota_floor > 0 else cap
+    unit_cap = max(1, int(total_experiment_units))
+    default_parallel = min(base_cap, max(2, unit_cap + 1, quota_floor))
     if not foundation_ready or primary_study_in_progress:
-        floor_slots = 2 if parallel_cold_start_baseline else 1
-        return min(cap, max(floor_slots, in_flight_bound_slots))
+        floor_slots = default_parallel if parallel_cold_start_baseline else 1
+        study_headroom = 1 if (parallel_cold_start_baseline and primary_study_in_progress) else 0
+        return min(cap, max(floor_slots, int(in_flight_bound_slots) + study_headroom))
 
     study_extra = max(0, int(mid_run_study_slots))
-    unit_cap = max(1, int(total_experiment_units))
-    quota_floor = max(0, int(base_role_quota)) if base_role_quota is not None else 0
-    passive_waiting = max(0, min(int(in_flight_bound_slots), int(passive_waiting_slots)))
-    default_parallel = min(cap, max(2, unit_cap + 1, quota_floor))
+    passive_waiting = (
+        max(0, min(int(in_flight_bound_slots), int(passive_waiting_slots))) if elastic_slots else 0
+    )
     ai_tracks = (
         max(default_parallel, int(suggested_orthogonal_tracks))
         if suggested_orthogonal_tracks > 0
         else default_parallel
     )
-    active_coding_target = max(ai_tracks, int(requested_directions_count))
+    active_coding_target = min(base_cap, max(ai_tracks, int(requested_directions_count)))
     return min(
         cap,
         max(

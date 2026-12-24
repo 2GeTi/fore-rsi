@@ -63,6 +63,7 @@ from forersi.workflow_runtimes.turn1_briefing import (
 from forersi.workflow_runtimes.turn_errors import (
     AgentKickedTurnError,
     AgentQuotaExhaustedError,
+    is_closed_runtime_turn_race,
 )
 from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 from forersi.workflow_runtimes.working_register import (
@@ -634,6 +635,20 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
                 )
                 wake_reasons = ["quota_failover_retry"]
                 workflow.save_checkpoint()
+                continue
+            raise
+        except RuntimeError as rt_err:
+            if is_closed_runtime_turn_race(
+                rt_err,
+                supervisor,
+                workflow_stopping=(
+                    workflow.shutting_down
+                    or workflow.stop_requested.is_set()
+                    or workflow.task.should_stop
+                ),
+            ):
+                if supervisor.agent_name in supervisor.workgroup.agents:
+                    await supervisor.workgroup.discard_member(supervisor)
                 continue
             raise
 

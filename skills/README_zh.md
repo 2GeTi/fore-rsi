@@ -48,7 +48,7 @@ description: 采集同负载下的 PyTorch 执行轨迹，核对 GPU 算子耗�
 
 ## 从命令行或 Python SDK 挂载
 
-仅在 `--task` 任务书 Markdown 正文里提技能名字不会查找或加载该技能。需在命令行传入 `--skill`（或在 Python 工作流中声明 `BaseWorkflow.skills`），按叶子技能短名、带分类的相对路径、本地目录路径或父级分类文件夹挂载：
+在命令行传入 `--skill`（或在 Python 工作流中声明 `BaseWorkflow.skills`），可按叶子技能短名、带分类的相对路径、本地目录路径或父级分类文件夹挂载。你也可以在任务书的角色分配中点名填写 `local/skills/` 或 `skills/` 下的可发现技能，由 Coordinator 在启动时自动快照：
 
 ```bash
 forersi --session sglang-opt --task tasks/inference/sglang-throughput_zh.md --skill torch-profiler
@@ -56,7 +56,7 @@ forersi --session sglang-opt --task tasks/inference/sglang-throughput_zh.md --sk
 forersi resume --session sglang-opt --skill ./custom-kernel-skill
 ```
 
-会话启动或恢复时会把挂载的技能完整快照到 `<session>/runtime/skills/`，使后台运行、断点恢复、跨机拷贝目录以及 `rsi-default` 托管内层会话都能脱离原始路径独立使用。在 `--task` 任务书中，未限定技能范围的角色或 `Explorer` 分组默认挂载全部会话技能；点名列出技能短名的分组或 `Experimenter` 则只挂载对应子集（见[按角色与 Explorer 分组差异化挂载技能](../docs/guide_zh.md#按角色与-explorer-分组差异化挂载技能)）。独立盲审 `Checker` 与 `forersi check` 只读走查不会挂载任务技能。
+会话启动或恢复时会把挂载的技能完整快照到 `<session>/runtime/skills/`，并在 `--reference` 接力会话与托管内层会话中自动继承前序快照，使后台运行、断点恢复和跨机拷贝目录都能脱离原始路径独立使用。在 `--task` 任务书中，未限定技能范围的角色或 `Explorer` 分组默认挂载全部会话技能；点名列出技能短名的分组或 `Experimenter` 则只挂载对应子集（见[按角色与 Explorer 分组差异化挂载技能](../docs/guide_zh.md#按角色与-explorer-分组差异化挂载技能)）。独立盲审 `Checker` 与 `forersi check` 只读走查不会挂载任务技能。
 
 ## 随包内置推理实验加速技能
 

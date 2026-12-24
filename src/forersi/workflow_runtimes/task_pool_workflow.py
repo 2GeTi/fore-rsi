@@ -542,7 +542,7 @@ class TaskPoolWorkflow(BaseWorkflow):
                     AgentAllocation(
                         harness=hk,
                         model=chosen_model,
-                        effort="high",
+                        effort="medium",
                         quota=0,
                     )
                 )
@@ -568,7 +568,7 @@ class TaskPoolWorkflow(BaseWorkflow):
                 if donor is not None
                 else AgentAllocation(
                     model=self.config.entry_model or "gpt-5.4",
-                    effort=self.config.entry_effort or "high",
+                    effort=self.config.entry_effort or "medium",
                     quota=quota,
                 )
             ]
@@ -908,6 +908,7 @@ class TaskPoolWorkflow(BaseWorkflow):
         }
         if template.startswith("coordinator/"):
             merged.setdefault("global_situation_snapshot", self.global_situation_snapshot())
+            merged.setdefault("discoverable_skills", self.discoverable_optional_skills())
         if context:
             merged.update(context)
         return render_prompt_from_dirs(template, self.prompts_dirs, merged)
@@ -1652,6 +1653,11 @@ class BaseCoordinatorAgent(BaseAgent):
         )
         if clarified_intent_update and clarified_intent_update.strip():
             clarified = clarified_intent_update.strip()
+            record_operator_intent(
+                self.workflow.session_directory,
+                source="Coordinator escalation arbitration",
+                note=clarified,
+            )
             append_decision_ledger_entry(
                 self.workflow.session_directory,
                 candidate_id="coord",
@@ -2072,6 +2078,145 @@ def resolve_coordinator_task_submission(
         raise ToolError(f"Invalid task submission in `{resolved}`: {error}") from error
 
 
+_ELASTIC_SLOTS_USER_TOKENS: tuple[str, ...] = (
+    "elastic_slots",
+    "elastic-slots",
+    "elastic slots",
+    "弹性槽",
+    "弹性并发",
+    "弹性扩容",
+)
+_AUTO_RESUME_USER_TOKENS: tuple[str, ...] = (
+    "auto_resume_on_quota_reset",
+    "auto-resume-on-quota-reset",
+    "auto_resume",
+    "auto-resume",
+    "自动续跑",
+    "额度重置自动恢复",
+    "配额重置自动恢复",
+)
+
+
+def _extract_operator_raw_texts(workflow: TaskPoolWorkflow) -> str:
+    """Collect raw `--task` file text and operator user turns (excluding Coordinator tool args)."""
+    chunks: list[str] = []
+    candidate_files: list[Path] = []
+    if workflow.config.task is not None:
+        candidate_files.append(workflow.config.task.expanduser())
+    portable_source = (
+        workflow.session_directory / WorkflowConfig.RUNTIME_DIR_NAME / "task" / "source_task.md"
+    )
+    candidate_files.append(portable_source)
+    for task_path in candidate_files:
+        if task_path.is_file():
+            with suppress(OSError, UnicodeDecodeError):
+                chunks.append(task_path.read_text(encoding="utf-8", errors="replace"))
+    for tx_raw in coordinator_transcript_paths(workflow.session_directory):
+        tx_path = Path(tx_raw)
+        if not tx_path.is_file():
+            continue
+        with suppress(OSError, UnicodeDecodeError):
+            for raw_line in tx_path.read_text(encoding="utf-8", errors="replace").splitlines():
+                stripped = raw_line.strip()
+                if not stripped.startswith("{"):
+                    continue
+                with suppress(json.JSONDecodeError):
+                    rec = json.loads(stripped)
+                    if not isinstance(rec, Mapping):
+                        continue
+                    rtype = str(rec.get("type") or "")
+                    if rtype == "USER_INPUT" and isinstance(rec.get("content"), str):
+                        chunks.append(rec["content"])
+                    elif (
+                        isinstance(msg := rec.get("message"), Mapping) and msg.get("role") == "user"
+                    ):
+                        content = msg.get("content")
+                        if isinstance(content, str):
+                            chunks.append(content)
+                        elif isinstance(content, list):
+                            for blk in content:
+                                if isinstance(blk, Mapping) and blk.get("type") == "text":
+                                    chunks.append(str(blk.get("text") or ""))
+                    elif (
+                        rtype == "event_msg"
+                        and isinstance(pl := rec.get("payload"), Mapping)
+                        and pl.get("type") == "user_message"
+                    ):
+                        chunks.append(str(pl.get("message") or ""))
+    return "\n".join(chunks).lower()
+
+
+def _scrub_unauthorized_quota_switches(
+    workflow: TaskPoolWorkflow,
+    task_submission: TaskSubmission,
+    effective_roles: Mapping[str, list[AgentAllocation]],
+    *,
+    disk_auto_resume: bool | None,
+) -> tuple[TaskSubmission, dict[str, list[AgentAllocation]]]:
+    """Keep default-off `elastic_slots` and `auto_resume_on_quota_reset` off unless user-authorized."""
+    team = task_submission.agent_team
+    has_model_elastic = team.elastic_slots is True or any(
+        alloc.elastic_slots is True
+        for allocs in (*team.roles.values(), *effective_roles.values())
+        for alloc in allocs
+    )
+    has_model_auto_resume = (
+        disk_auto_resume is None
+        and not workflow.config.auto_resume_on_quota_reset
+        and task_submission.constraints.auto_resume_on_quota_reset is True
+    )
+    if not (not workflow.config.elastic_slots and has_model_elastic) and not has_model_auto_resume:
+        return task_submission, {k: list(v) for k, v in effective_roles.items()}
+
+    operator_text = _extract_operator_raw_texts(workflow)
+    cleaned_effective = {k: list(v) for k, v in effective_roles.items()}
+    updated_sub = task_submission
+
+    if (
+        not workflow.config.elastic_slots
+        and has_model_elastic
+        and not any(tok in operator_text for tok in _ELASTIC_SLOTS_USER_TOKENS)
+    ):
+        scrubbed_team_roles = {
+            rname: [
+                alloc.model_copy(update={"elastic_slots": None})
+                if alloc.elastic_slots is True
+                else alloc
+                for alloc in rallocs
+            ]
+            for rname, rallocs in team.roles.items()
+        }
+        cleaned_effective = {
+            rname: [
+                alloc.model_copy(update={"elastic_slots": None})
+                if alloc.elastic_slots is True
+                else alloc
+                for alloc in rallocs
+            ]
+            for rname, rallocs in cleaned_effective.items()
+        }
+        updated_sub = updated_sub.model_copy(
+            update={
+                "agent_team": team.model_copy(
+                    update={
+                        "elastic_slots": None if team.elastic_slots is True else team.elastic_slots,
+                        "roles": scrubbed_team_roles,
+                    }
+                )
+            }
+        )
+
+    if has_model_auto_resume and not any(tok in operator_text for tok in _AUTO_RESUME_USER_TOKENS):
+        updated_sub = updated_sub.model_copy(
+            update={
+                "constraints": updated_sub.constraints.model_copy(
+                    update={"auto_resume_on_quota_reset": None}
+                )
+            }
+        )
+    return updated_sub, cleaned_effective
+
+
 async def commit_coordinator_task_submission(
     workflow: TaskPoolWorkflow,
     task_submission: TaskSubmission,
@@ -2083,8 +2228,19 @@ async def commit_coordinator_task_submission(
     # Break import cycle with quota_recovery -> workflow_runtimes.
     from forersi.workflow_runtimes.quota_recovery import quota_auto_resume_preference
 
+    disk_auto_resume = (
+        quota_auto_resume_preference(workflow.session_directory)
+        if workflow.task.current_task is None
+        else (True if workflow.config.auto_resume_on_quota_reset else None)
+    )
+    task_submission, effective_roles = _scrub_unauthorized_quota_switches(
+        workflow,
+        task_submission,
+        effective_roles,
+        disk_auto_resume=disk_auto_resume,
+    )
+
     if workflow.task.current_task is None:
-        disk_auto_resume = quota_auto_resume_preference(workflow.session_directory)
         if disk_auto_resume is not None:
             workflow.config.auto_resume_on_quota_reset = disk_auto_resume
             if task_submission.constraints.auto_resume_on_quota_reset is None:
@@ -2150,6 +2306,29 @@ async def commit_coordinator_task_submission(
 
     if problem := await check_team_backends_ready(workflow, effective_roles):
         raise ToolError(f"Task declaration was not accepted: {problem}")
+
+    requested_skill_specs = list(
+        dict.fromkeys(
+            cleaned
+            for allocs in effective_roles.values()
+            for alloc in allocs
+            for raw_skill in alloc.skills
+            if raw_skill and (cleaned := raw_skill.strip())
+        )
+    )
+    missing_skills = [
+        spec
+        for spec in requested_skill_specs
+        if spec not in workflow.agent_scheduler.available_session_skill_names
+    ]
+    if missing_skills:
+        try:
+            workflow.refresh_session_skills(
+                missing_skills,
+                working_directory=workflow.context_scope_root or Path.cwd().resolve(),
+            )
+        except ValueError as error:
+            raise ToolError(f"Task declaration was not accepted: {error}") from error
 
     try:
         team = task_submission.agent_team
@@ -2560,16 +2739,30 @@ def record_task_submission_intent(
     if added_comment_items:
         deltas.append(f"Task notes (`task_comments`):\n{format_task_comments(added_comment_items)}")
     if submission.constraints.stop_conditions != previous_submission.constraints.stop_conditions:
-        deltas.append(
-            f"- Updated `stop_conditions`: {list(submission.constraints.stop_conditions)}"
-        )
+        prev_stops = list(previous_submission.constraints.stop_conditions)
+        curr_stops = list(submission.constraints.stop_conditions)
+        added_stops = [s for s in curr_stops if s not in prev_stops]
+        removed_stops = [s for s in prev_stops if s not in curr_stops]
+        if added_stops:
+            deltas.append(f"- Added `stop_conditions`: {added_stops}")
+        if removed_stops:
+            deltas.append(f"- Removed `stop_conditions`: {removed_stops}")
+        if not added_stops and not removed_stops:
+            deltas.append(f"- Reordered `stop_conditions`: {curr_stops}")
     if (
         submission.constraints.common_constraints
         != previous_submission.constraints.common_constraints
     ):
-        deltas.append(
-            f"- Updated `common_constraints`: {dict(submission.constraints.common_constraints)}"
-        )
+        prev_cc = dict(previous_submission.constraints.common_constraints)
+        curr_cc = dict(submission.constraints.common_constraints)
+        for key, val in curr_cc.items():
+            if key not in prev_cc:
+                deltas.append(f"- Added `common_constraints[{key!r}]`: {val}")
+            elif prev_cc[key] != val:
+                deltas.append(f"- Updated `common_constraints[{key!r}]`: {val}")
+        for key in prev_cc:
+            if key not in curr_cc:
+                deltas.append(f"- Removed `common_constraints[{key!r}]`")
     if deltas:
         record_operator_intent(
             session_directory,

@@ -216,8 +216,7 @@ def read_resource_telemetry(
         cached is not None
         and cached.signature == sig
         and (
-            remote_ssh_target is not None
-            or (now - cached.host_checked_at) < HOST_CACHE_TTL_SECONDS
+            remote_ssh_target is not None or (now - cached.host_checked_at) < HOST_CACHE_TTL_SECONDS
         )
     ):
         return cached.snapshot

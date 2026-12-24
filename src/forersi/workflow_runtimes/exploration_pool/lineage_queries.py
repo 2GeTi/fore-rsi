@@ -9,6 +9,7 @@ coupling graph analysis to SQLite connection management.
 
 from __future__ import annotations
 
+import re
 import threading
 from collections import OrderedDict
 from collections.abc import Mapping, Sequence
@@ -44,18 +45,129 @@ __all__ = [
     "build_comparison_catalog",
     "collect_workspace_code_footprint",
     "compute_settled_since_primary_advance",
+    "count_trailing_closed_door_candidates",
     "count_trailing_local_self_retirements",
     "count_trailing_zero_hardware_retirements",
     "format_synthesis_cadence_summary",
+    "has_external_primary_grounding",
+    "is_genuine_external_reference",
     "is_multi_parent_synthesis",
     "is_zero_hardware_local_retirement",
     "measure_self_retire_escalation",
+    "summarize_research_grounding",
     "summarize_synthesis_cadence",
     "validate_and_select_parent_anchors",
 ]
 
 MAX_INFLIGHT_SYNTHESIS_NODES = 2
 MIN_NON_MERGE_NODES_BETWEEN_SYNTHESES = 3
+_EXTERNAL_REF_HINT_RE = re.compile(
+    r"(?:https?://|arxiv:\s*\d{4}\.\d{4,5}|cache/(?:repos|literature)/|openreview\.net)",
+    re.IGNORECASE,
+)
+_EXPLICIT_EXTERNAL_ID_RE = re.compile(
+    r"^(?:"
+    r"https?://\S+"
+    r"|arxiv:\s*(?:\d{4}\.\d{4,5}|[a-z-]+/\d{7})(?:v\d+)?"
+    r"|doi:\s*10\.\d{4,9}/\S+"
+    r"|10\.\d{4,9}/\S+"
+    r"|openreview(?::\S+|\.net/\S+)"
+    r"|openalex:\s*W\d+"
+    r"|(?:github\.com|gitlab\.com|huggingface\.co|hf\.co|bitbucket\.org)/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\S*"
+    r"|(?:repo|gh|github):\s*[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\S*"
+    r")$",
+    re.IGNORECASE,
+)
+_GITHUB_ORG_REPO_SHORTHAND_RE = re.compile(
+    r"^([A-Za-z0-9][A-Za-z0-9_.-]{0,38})/([A-Za-z0-9][A-Za-z0-9_.-]{0,99})(?:(?:#\d+)|(?:@[A-Za-z0-9_./-]+))?$"
+)
+_LOCAL_TOP_SEGMENTS = frozenset(
+    {
+        "workspaces",
+        "workspace",
+        "explorations",
+        "shared",
+        "runtime",
+        "knowledge_base",
+        "artifacts",
+        "report_assets",
+        "subworkflows",
+        "revisions",
+        "attempts",
+        "outputs",
+        "python",
+        "src",
+        "lib",
+        "include",
+        "bin",
+        "opt",
+        "usr",
+        "var",
+        "etc",
+        "tmp",
+        "private",
+        "home",
+        "root",
+        "data",
+        "mnt",
+        "export",
+        "tests",
+        "test",
+        "scripts",
+        "docs",
+        "doc",
+        "benchmarks",
+        "benchmark",
+        "examples",
+        "configs",
+        "config",
+        "models",
+        "kernels",
+        "layers",
+        "csrc",
+        "sglang",
+        "vllm",
+    }
+)
+_SOURCE_FILE_EXTENSIONS = frozenset(
+    {
+        ".py",
+        ".pyi",
+        ".c",
+        ".cc",
+        ".cpp",
+        ".cxx",
+        ".cu",
+        ".cuh",
+        ".h",
+        ".hh",
+        ".hpp",
+        ".rs",
+        ".go",
+        ".js",
+        ".jsx",
+        ".ts",
+        ".tsx",
+        ".md",
+        ".json",
+        ".jsonl",
+        ".yaml",
+        ".yml",
+        ".toml",
+        ".ini",
+        ".cfg",
+        ".sh",
+        ".bash",
+        ".zsh",
+        ".txt",
+        ".log",
+        ".patch",
+        ".diff",
+        ".sql",
+        ".j2",
+        ".so",
+    }
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -155,7 +267,7 @@ def validate_and_select_parent_anchors(
                 f"Parent exploration `#{pid}` has status `{parent_item.status}` "
                 f"(cleanup_pending={parent_item.cleanup_pending}) and cannot be inherited."
             )
-        if parent_item.status in ACTIVE_EXPLORATION_STATUSES:
+        if pid != BASELINE_ID and parent_item.status in ACTIVE_EXPLORATION_STATUSES:
             raise ValueError(
                 f"Parent exploration `#{pid}` is still unsettled (`status={parent_item.status!r}`); "
                 "wait until it settles or branch from a settled `mature` frontier node (or `'0'`)."
@@ -164,7 +276,11 @@ def validate_and_select_parent_anchors(
 
     has_mature_or_baseline_anchor = any(
         parent_items[pid].status == "mature"
-        or (pid == BASELINE_ID and parent_items[pid].status in ("mature", "retired"))
+        or (
+            pid == BASELINE_ID
+            and not parent_items[pid].cleanup_pending
+            and parent_items[pid].status != "rejected"
+        )
         for pid in parents
     )
     if not has_mature_or_baseline_anchor:
@@ -201,14 +317,19 @@ def build_comparison_catalog(
         return ()
     baseline_index, grouped = group_measurements(items)
     comparable = comparable_groups(items, grouped)
+    baseline_settled = any(
+        item.exploration_id == BASELINE_ID and item.status in ("mature", "retired")
+        for item in items
+    )
     ordered_keys: list[ComparisonKey] = []
     seen: set[ComparisonKey] = set()
     for item in items:
         if item.status == "rejected":
             continue
+        keep_unmeasured_targets = item.status in ACTIVE_EXPLORATION_STATUSES
         for target in item.target_metrics:
             key = target.comparison_key()
-            if key not in seen:
+            if (keep_unmeasured_targets or key in comparable) and key not in seen:
                 seen.add(key)
                 ordered_keys.append(key)
     for key in comparable:
@@ -330,6 +451,7 @@ def build_comparison_catalog(
                 "unit": unit,
                 "direction": direction,
                 "baseline_value": resolved.value if resolved is not None else None,
+                "baseline_settled": baseline_settled,
                 "baseline_source": (
                     f"#{resolved.source.exploration_id}"
                     + (" (reference)" if resolved.source.measurement.status == "reference" else "")
@@ -463,6 +585,92 @@ def count_trailing_zero_hardware_retirements(items: Sequence[ExplorationItem]) -
     return streak
 
 
+def is_genuine_external_reference(ref: str) -> bool:
+    """Return `True` strictly for external URLs, paper/repo IDs, or `cache/{repos,literature}/` assets."""
+    cleaned = " ".join(str(ref).split()).strip()
+    if not cleaned:
+        return False
+    normalized_slashes = cleaned.replace("\\", "/")
+    lower = normalized_slashes.lower()
+    if (
+        lower.startswith(("cache/repos/", "cache/literature/"))
+        or "/cache/repos/" in lower
+        or "/cache/literature/" in lower
+    ):
+        return True
+    if _EXPLICIT_EXTERNAL_ID_RE.match(cleaned):
+        return True
+    if normalized_slashes.startswith(("/", "./", "../", "~/")) or re.match(
+        r"^[a-zA-Z]:/", normalized_slashes
+    ):
+        return False
+    match = _GITHUB_ORG_REPO_SHORTHAND_RE.match(cleaned)
+    if match is None:
+        return False
+    org, repo = match.group(1), match.group(2)
+    if org.lower() in _LOCAL_TOP_SEGMENTS:
+        return False
+    repo_base = repo.removesuffix(".git")
+    return Path(repo_base).suffix.lower() not in _SOURCE_FILE_EXTENSIONS
+
+
+def has_external_primary_grounding(item: ExplorationItem) -> bool:
+    """Return `True` when `item` records genuine `external_refs` or cites cached primary repos/papers."""
+    if any(is_genuine_external_reference(ref) for ref in item.external_refs):
+        return True
+    blob = "\n".join(
+        part for part in (item.description, item.analysis_summary or "") if part and part.strip()
+    )
+    return bool(blob and _EXTERNAL_REF_HINT_RE.search(blob))
+
+
+def count_trailing_closed_door_candidates(items: Sequence[ExplorationItem]) -> int:
+    """Count trailing hardware-settled session-native candidates lacking external primary grounding and failing to promote `adopted_conditions`."""
+    candidates = [
+        (index, item)
+        for index, item in enumerate(items)
+        if item.exploration_id != BASELINE_ID
+        and item.reused_from is None
+        and item.status in ("mature", "retired")
+        and not is_zero_hardware_local_retirement(item)
+    ]
+    ordered = sorted(candidates, key=lambda entry: item_settlement_order_key(entry[0], entry[1]))
+    streak = 0
+    for _, item in reversed(ordered):
+        if has_external_primary_grounding(item) or (
+            item.status == "mature" and bool(item.adopted_conditions)
+        ):
+            break
+        streak += 1
+    return streak
+
+
+def summarize_research_grounding(
+    items: Sequence[ExplorationItem],
+) -> tuple[int, int, int, int]:
+    """Return `(non_baseline_candidates, externally_grounded_count, distinct_mechanism_families, trailing_closed_door_streak)`."""
+    non_base = [
+        item
+        for item in items
+        if item.exploration_id != BASELINE_ID
+        and item.reused_from is None
+        and item.status != "rejected"
+        and not _is_superseded_zero_hw_draft(item)
+    ]
+    grounded = sum(1 for item in non_base if has_external_primary_grounding(item))
+    families = {
+        item.mechanism_family.strip().lower()
+        for item in non_base
+        if item.mechanism_family and item.mechanism_family.strip()
+    }
+    return (
+        len(non_base),
+        grounded,
+        len(families),
+        count_trailing_closed_door_candidates(items),
+    )
+
+
 def _unique_parent_ids(item: ExplorationItem) -> tuple[str, ...]:
     """Return deduplicated non-empty parent exploration IDs preserving order."""
     return tuple(
@@ -478,12 +686,14 @@ def _is_settled_mature_or_baseline_parent(
     parent_id: str,
     items_by_id: Mapping[str, ExplorationItem],
 ) -> bool:
-    """Return `True` when `parent_id` is a `mature` node or settled `#0` baseline anchor."""
+    """Return `True` when `parent_id` is a `mature` node or valid `#0` baseline anchor."""
     parent_item = items_by_id.get(parent_id)
     if parent_item is None:
         return False
     return parent_item.status == "mature" or (
-        parent_id == BASELINE_ID and parent_item.status in ("mature", "retired")
+        parent_id == BASELINE_ID
+        and not parent_item.cleanup_pending
+        and parent_item.status != "rejected"
     )
 
 
