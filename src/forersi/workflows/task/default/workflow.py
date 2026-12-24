@@ -88,6 +88,10 @@ from forersi.workflow_runtimes.task_pool_workflow import (
     record_operator_intent,
 )
 from forersi.workflow_runtimes.task_state import (
+    DEFAULT_IMPASSE_RESTUDY_STREAK,
+    DEFAULT_MAX_INFLIGHT_SYNTHESES,
+    DEFAULT_MIN_NON_MERGE_NODES_BETWEEN_SYNTHESES,
+    ExplorationCadencePolicy,
     read_reference_landmarks,
 )
 from forersi.workflow_runtimes.turn1_briefing import (
@@ -426,6 +430,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         self.was_activated = True
         self.can_clear_task_stop = False
         self.experiments.sync_units_from_revision()
+        self.sync_exploration_policy_from_revision()
         self.task.start_clock()
         self.save_checkpoint()
         self.request_report_refresh()
@@ -817,6 +822,127 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
     def live_selecting_focuses(self) -> tuple[str, ...]:
         """Expose live direction-selection focuses to `report.md` and `frontier_brief.md`."""
         return self.explorers.live_focuses()
+
+    def effective_exploration_policy(self) -> ExplorationCadencePolicy:
+        """Resolve active synthesis concurrency, merge spacing, and impasse-restudy thresholds."""
+        rev = self.task.current_task
+        constraints = rev.task_submission.constraints if rev is not None else None
+        base_max = (
+            int(constraints.max_inflight_syntheses)
+            if constraints is not None
+            else DEFAULT_MAX_INFLIGHT_SYNTHESES
+        )
+        base_gap = (
+            int(constraints.min_non_merge_nodes_between_syntheses)
+            if constraints is not None
+            else DEFAULT_MIN_NON_MERGE_NODES_BETWEEN_SYNTHESES
+        )
+        base_streak = (
+            int(constraints.impasse_restudy_streak)
+            if constraints is not None
+            else DEFAULT_IMPASSE_RESTUDY_STREAK
+        )
+        ovr_max = self.checkpoint.max_inflight_syntheses_override
+        ovr_gap = self.checkpoint.min_non_merge_nodes_between_syntheses_override
+        ovr_streak = self.checkpoint.impasse_restudy_streak_override
+        eff_max = max(0, int(ovr_max)) if ovr_max is not None else max(0, base_max)
+        eff_gap = max(0, int(ovr_gap)) if ovr_gap is not None else max(0, base_gap)
+        eff_streak = max(1, int(ovr_streak)) if ovr_streak is not None else max(1, base_streak)
+        has_overrides = (
+            (ovr_max is not None and eff_max != base_max)
+            or (ovr_gap is not None and eff_gap != base_gap)
+            or (ovr_streak is not None and eff_streak != base_streak)
+        )
+        return ExplorationCadencePolicy(
+            max_inflight_syntheses=eff_max,
+            min_non_merge_nodes_between_syntheses=eff_gap,
+            impasse_restudy_streak=eff_streak,
+            has_overrides=has_overrides,
+        )
+
+    def sync_exploration_policy_from_revision(
+        self,
+        *,
+        previous: TaskRevision | None = None,
+        current: TaskRevision | None = None,
+    ) -> None:
+        """Preserve Watchdog cadence overrides across unrelated revisions while yielding to explicit `TaskConstraints` edits."""
+        rev = current or self.task.current_task
+        if rev is None:
+            return
+        ckpt = self.checkpoint
+        has_any_override = (
+            ckpt.max_inflight_syntheses_override is not None
+            or ckpt.min_non_merge_nodes_between_syntheses_override is not None
+            or ckpt.impasse_restudy_streak_override is not None
+        )
+        if not has_any_override:
+            ckpt.exploration_policy_revision = 0
+            return
+
+        baseline_rev = previous
+        if (
+            baseline_rev is None
+            and ckpt.exploration_policy_revision > 0
+            and rev.revision_number != ckpt.exploration_policy_revision
+        ):
+            baseline_rev = next(
+                (
+                    candidate
+                    for candidate in self.task.task_revisions
+                    if candidate.revision_number == ckpt.exploration_policy_revision
+                ),
+                None,
+            )
+        if baseline_rev is not None:
+            prev_c = baseline_rev.task_submission.constraints
+            curr_c = rev.task_submission.constraints
+            if prev_c.max_inflight_syntheses != curr_c.max_inflight_syntheses:
+                ckpt.max_inflight_syntheses_override = None
+            if (
+                prev_c.min_non_merge_nodes_between_syntheses
+                != curr_c.min_non_merge_nodes_between_syntheses
+            ):
+                ckpt.min_non_merge_nodes_between_syntheses_override = None
+            if prev_c.impasse_restudy_streak != curr_c.impasse_restudy_streak:
+                ckpt.impasse_restudy_streak_override = None
+
+        still_has_override = (
+            ckpt.max_inflight_syntheses_override is not None
+            or ckpt.min_non_merge_nodes_between_syntheses_override is not None
+            or ckpt.impasse_restudy_streak_override is not None
+        )
+        ckpt.exploration_policy_revision = rev.revision_number if still_has_override else 0
+
+    def apply_watchdog_exploration_policy(
+        self,
+        *,
+        max_inflight_syntheses: int | None = None,
+        min_non_merge_nodes_between_syntheses: int | None = None,
+        impasse_restudy_streak: int | None = None,
+    ) -> dict[str, int]:
+        """Atomically persist Watchdog-tuned synthesis cadence and impasse-restudy overrides."""
+        applied: dict[str, int] = {}
+        if max_inflight_syntheses is not None:
+            clean_max = max(0, int(max_inflight_syntheses))
+            self.checkpoint.max_inflight_syntheses_override = clean_max
+            applied["max_inflight_syntheses"] = clean_max
+        if min_non_merge_nodes_between_syntheses is not None:
+            clean_gap = max(0, int(min_non_merge_nodes_between_syntheses))
+            self.checkpoint.min_non_merge_nodes_between_syntheses_override = clean_gap
+            applied["min_non_merge_nodes_between_syntheses"] = clean_gap
+        if impasse_restudy_streak is not None:
+            clean_streak = max(1, int(impasse_restudy_streak))
+            self.checkpoint.impasse_restudy_streak_override = clean_streak
+            applied["impasse_restudy_streak"] = clean_streak
+        if not applied:
+            return {}
+        rev = self.task.current_task
+        self.checkpoint.exploration_policy_revision = rev.revision_number if rev is not None else 1
+        self.save_checkpoint()
+        self.explorers.wake_all()
+        self.request_report_refresh()
+        return applied
 
     def _iter_active_saved_member_specs(
         self,
@@ -1554,6 +1680,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                     self.checkpoint.baseline_settled = True
         self.restore_active_workflow_overlay()
         self.restore_pinned_node_overlays()
+        self.sync_exploration_policy_from_revision()
         self.experiments.restore_from_checkpoint()
         self.explorers.restore_from_checkpoint()
         if any(slot.saved_agent_name for slot in self.explorers.slots):
@@ -1621,6 +1748,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
     ) -> None:
         """Sync units and role pools; notify idle loops quietly only when non-scheduling requirements changed."""
         self.experiments.sync_units_from_revision(previous=previous, current=current)
+        self.sync_exploration_policy_from_revision(previous=previous, current=current)
         self.ensure_worker_pool_capacity()
         await self.checker_sidecar.sync_with_parent(current)
         await self.explorers.rotate_over_quota_idle_agents()
@@ -1644,6 +1772,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         )
         await super().on_external_task_revision(revision)
         self.experiments.sync_units_from_revision(previous=prior_revision, current=revision)
+        self.sync_exploration_policy_from_revision(previous=prior_revision, current=revision)
         self.ensure_worker_pool_capacity()
         await self.checker_sidecar.sync_with_parent(revision)
         await self.explorers.rotate_over_quota_idle_agents()
@@ -2937,6 +3066,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
     def extra_prompt_context(self) -> dict[str, object]:
         """Return workflow-scoped Jinja2 variables merged into `render_role_prompt`."""
         intent_file = operator_intent_file_path(self.session_directory)
+        policy = self.effective_exploration_policy()
         return {
             "session_directory": self.session_directory,
             "workspaces_directory": self.workspaces_directory,
@@ -2972,6 +3102,10 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             ),
             "pace_telemetry": self.pace_telemetry(),
             "has_experimenter": self.has_team_experimenter(),
+            "exploration_policy": policy,
+            "max_inflight_syntheses": policy.max_inflight_syntheses,
+            "min_non_merge_nodes_between_syntheses": policy.min_non_merge_nodes_between_syntheses,
+            "impasse_restudy_streak": policy.impasse_restudy_streak,
         }
 
     def active_prompt_context(self, exploration_id: str | None = None) -> dict[str, object]:

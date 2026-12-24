@@ -714,14 +714,26 @@ def snapshot_portable_git_lineage(session_root: Path) -> None:
             session_namespace=session_ns,
             cache=cache,
         )
-        external_commons = {
+        bundle_commons = {
             common_dir
             for common_dir in git_common_by_id.values()
             if not inside_directory(common_dir, resolved_session)
         }
+        if not bundle_commons and session_lineage_bundle_path(resolved_session).is_file():
+            local_commons = [
+                common_dir.resolve()
+                for common_dir in dict.fromkeys(git_common_by_id.values())
+                if inside_directory(common_dir, resolved_session)
+            ]
+            if local_commons:
+                primary_local = local_commons[0]
+                if cache.get("primary_common_dir") != str(primary_local):
+                    cache["primary_common_dir"] = str(primary_local)
+                    snap_dirty = True
+                bundle_commons = {primary_local}
         _, bundle_dirty = sync_external_lineage_bundles(
             resolved_session,
-            external_common_dirs=external_commons,
+            external_common_dirs=bundle_commons,
             session_namespace=session_ns,
             cache=cache,
         )

@@ -134,6 +134,9 @@ SCHEDULING_TASK_FIELDS: dict[str, Any] = {
         "token_budget": True,
         "cost_budget": True,
         "harness_budgets": True,
+        "max_inflight_syntheses": True,
+        "min_non_merge_nodes_between_syntheses": True,
+        "impasse_restudy_streak": True,
     },
     "extra_knowledge_bases": True,
 }

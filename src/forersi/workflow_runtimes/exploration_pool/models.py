@@ -121,11 +121,12 @@ class ExplorationSubmission(BaseModel):
         description=(
             "Concise Markdown executive summary displayed at the top of `Work progress -> Proposal -> "
             "Proposal summary` (`方案说明`). For non-baseline nodes, state directly in 2-4 plain "
-            "sentences: (1) the concrete bottleneck addressed and core mechanism change, (2) the "
-            "expected quantitative improvement (`+X%` vs `#0` and parent) and concrete target "
-            "value on primary metrics (matching `target_metrics[i].expected_value`), and (3) the "
-            "mechanism's physical or theoretical ceiling (what fraction or bound of bottleneck "
-            "overhead it can eliminate), keeping full derivations and iteration logs in `record.md`."
+            "sentences: (1) the concrete bottleneck or correctness bug addressed and core mechanism "
+            "change, (2) the expected quantitative net delta vs the strongest parent (and `#0`) plus "
+            "concrete target value on the actual requested evaluation condition (`screen` or `full`, "
+            "matching `target_metrics[i].expected_value`), and (3) the targeted sub-component's "
+            "measured cost/loss ceiling from `target_profile.md`, diagnostic artifacts, or `<5-15s` "
+            "probes bounding that prediction, keeping full derivations and iteration logs in `record.md`."
         )
     )
     parent_exploration_ids: list[RequiredText] = Field(

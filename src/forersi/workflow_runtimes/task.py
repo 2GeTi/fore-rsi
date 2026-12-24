@@ -38,10 +38,14 @@ from forersi.config import AgentConfig, WorkflowConfig
 from forersi.utils.paths import write_private_text
 from forersi.workflow_runtimes.agent_scheduler import AgentAllocation
 from forersi.workflow_runtimes.task_state import (
+    DEFAULT_IMPASSE_RESTUDY_STREAK,
+    DEFAULT_MAX_INFLIGHT_SYNTHESES,
+    DEFAULT_MIN_NON_MERGE_NODES_BETWEEN_SYNTHESES,
     REFERENCE_LANDMARKS_FILENAME,
     TASK_DIR_NAME,
     TASK_ELAPSED_FILENAME,
     TASK_STOP_FILENAME,
+    ExplorationCadencePolicy,
     HarnessBudgetSpec,
     MetricDirection,
     ReferenceLandmark,
@@ -55,6 +59,7 @@ from forersi.workflow_runtimes.task_state import (
     read_reference_landmarks,
     read_task_budgets,
     read_task_stop,
+    resolve_exploration_cadence_policy,
     write_discovered_landmarks,
 )
 from forersi.workflow_runtimes.types import RequiredText
@@ -65,6 +70,9 @@ if TYPE_CHECKING:
 DEFAULT_WATCHDOG_INTERVAL_SECONDS = 1800
 
 __all__ = [
+    "DEFAULT_IMPASSE_RESTUDY_STREAK",
+    "DEFAULT_MAX_INFLIGHT_SYNTHESES",
+    "DEFAULT_MIN_NON_MERGE_NODES_BETWEEN_SYNTHESES",
     "REFERENCE_LANDMARKS_FILENAME",
     "TASK_DIR_NAME",
     "TASK_ELAPSED_FILENAME",
@@ -72,6 +80,7 @@ __all__ = [
     "ActiveClockWindow",
     "AgentTeam",
     "ExperimentResources",
+    "ExplorationCadencePolicy",
     "HarnessBudget",
     "HarnessBudgetSpec",
     "MetricDirection",
@@ -92,6 +101,7 @@ __all__ = [
     "read_task_active_windows",
     "read_task_budgets",
     "read_task_stop",
+    "resolve_exploration_cadence_policy",
     "write_discovered_landmarks",
 ]
 
@@ -192,6 +202,33 @@ class TaskConstraints(BaseModel):
             "after a rolling provider/model quota window resets (defaults to workflow config "
             "`--auto-resume-on-quota-reset`, `false` when omitted or null so reset quota is never "
             "consumed unexpectedly)."
+        ),
+    )
+    max_inflight_syntheses: Annotated[int, Field(strict=True, ge=0)] = Field(
+        default=DEFAULT_MAX_INFLIGHT_SYNTHESES,
+        description=(
+            "Maximum concurrent in-flight multi-parent synthesis nodes across the exploration tree "
+            "(defaults to `2`; set to `0` to temporarily pause multi-parent merges while concentrating "
+            "slots on single-anchor structural breakthroughs, or raise to `3`-`4` when multiple "
+            "orthogonal `mature` wins land together or during a final synthesis sprint)."
+        ),
+    )
+    min_non_merge_nodes_between_syntheses: Annotated[int, Field(strict=True, ge=0)] = Field(
+        default=DEFAULT_MIN_NON_MERGE_NODES_BETWEEN_SYNTHESES,
+        description=(
+            "Minimum non-merge exploration nodes required between consecutive multi-parent synthesis "
+            "nodes (defaults to `3`, i.e., `> 2` non-merge nodes; lower to `0` or `1` when banking "
+            "orthogonal breakthroughs rapidly, or raise after a trunk merge to keep fresh mechanism "
+            "injection ahead of patchwork re-merging)."
+        ),
+    )
+    impasse_restudy_streak: Annotated[int, Field(strict=True, ge=1)] = Field(
+        default=DEFAULT_IMPASSE_RESTUDY_STREAK,
+        description=(
+            "Consecutive hardware-settled non-advancing candidates (or closed-door zero-external-source "
+            "streak) that route one `Explorer` slot into single-writer `STUDY_PRIMARY` (`restudy_impasse`; "
+            "defaults to `3`; raise once `SharedCache` already holds comprehensive full texts and cloned "
+            "source repositories so slots are not interrupted mechanically)."
         ),
     )
 
@@ -434,21 +471,44 @@ class Task:
         *,
         auto_resume_on_quota_reset: bool | None = None,
         elastic_slots: bool | None = None,
+        max_inflight_syntheses: int | None = None,
+        min_non_merge_nodes_between_syntheses: int | None = None,
+        impasse_restudy_streak: int | None = None,
     ) -> TaskRevision | None:
-        """Persist updated `auto_resume_on_quota_reset` or `elastic_slots` without clearing stops or starting clocks."""
+        """Persist updated runtime preferences or cadence policy without clearing stops or starting clocks."""
         self.reload_external_revisions()
         current = self.current_task
         if current is None or self.submissions_closed:
             return current
-        updates: dict[str, object] = {}
+        constraint_updates: dict[str, object] = {}
+        current_constraints = current.task_submission.constraints
         if (
             auto_resume_on_quota_reset is not None
-            and current.task_submission.constraints.auto_resume_on_quota_reset
-            != auto_resume_on_quota_reset
+            and current_constraints.auto_resume_on_quota_reset != auto_resume_on_quota_reset
         ):
-            updates["constraints"] = current.task_submission.constraints.model_copy(
-                update={"auto_resume_on_quota_reset": auto_resume_on_quota_reset}
-            )
+            constraint_updates["auto_resume_on_quota_reset"] = auto_resume_on_quota_reset
+        if max_inflight_syntheses is not None:
+            clean_max = int(max_inflight_syntheses)
+            if clean_max < 0:
+                raise ValueError("`max_inflight_syntheses` must be >= 0.")
+            if current_constraints.max_inflight_syntheses != clean_max:
+                constraint_updates["max_inflight_syntheses"] = clean_max
+        if min_non_merge_nodes_between_syntheses is not None:
+            clean_gap = int(min_non_merge_nodes_between_syntheses)
+            if clean_gap < 0:
+                raise ValueError("`min_non_merge_nodes_between_syntheses` must be >= 0.")
+            if current_constraints.min_non_merge_nodes_between_syntheses != clean_gap:
+                constraint_updates["min_non_merge_nodes_between_syntheses"] = clean_gap
+        if impasse_restudy_streak is not None:
+            clean_streak = int(impasse_restudy_streak)
+            if clean_streak < 1:
+                raise ValueError("`impasse_restudy_streak` must be >= 1.")
+            if current_constraints.impasse_restudy_streak != clean_streak:
+                constraint_updates["impasse_restudy_streak"] = clean_streak
+
+        updates: dict[str, object] = {}
+        if constraint_updates:
+            updates["constraints"] = current_constraints.model_copy(update=constraint_updates)
         if (
             elastic_slots is not None
             and current.task_submission.agent_team.elastic_slots != elastic_slots

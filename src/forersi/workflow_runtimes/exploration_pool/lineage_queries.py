@@ -34,6 +34,10 @@ from forersi.workflow_runtimes.metric_comparisons import (
     group_measurements,
     improvement_percent,
 )
+from forersi.workflow_runtimes.task_state import (
+    DEFAULT_MAX_INFLIGHT_SYNTHESES,
+    DEFAULT_MIN_NON_MERGE_NODES_BETWEEN_SYNTHESES,
+)
 
 if TYPE_CHECKING:
     from forersi.workflow_runtimes.exploration_pool.pool import ExplorationPool
@@ -62,8 +66,8 @@ __all__ = [
     "validate_and_select_parent_anchors",
 ]
 
-MAX_INFLIGHT_SYNTHESIS_NODES = 2
-MIN_NON_MERGE_NODES_BETWEEN_SYNTHESES = 3
+MAX_INFLIGHT_SYNTHESIS_NODES = DEFAULT_MAX_INFLIGHT_SYNTHESES
+MIN_NON_MERGE_NODES_BETWEEN_SYNTHESES = DEFAULT_MIN_NON_MERGE_NODES_BETWEEN_SYNTHESES
 _EXTERNAL_REF_HINT_RE = re.compile(
     r"(?:https?://|arxiv:\s*\d{4}\.\d{4,5}|cache/(?:repos|literature)/|openreview\.net)",
     re.IGNORECASE,
@@ -730,7 +734,12 @@ def _is_superseded_zero_hw_draft(item: ExplorationItem) -> bool:
     return reason.startswith(SUPERSEDED_STOP_PREFIX) or "superseded" in reason.lower()
 
 
-def summarize_synthesis_cadence(items: Sequence[ExplorationItem]) -> SynthesisCadenceSummary:
+def summarize_synthesis_cadence(
+    items: Sequence[ExplorationItem],
+    *,
+    max_inflight_merges: int = MAX_INFLIGHT_SYNTHESIS_NODES,
+    min_non_merge_spacing: int = MIN_NON_MERGE_NODES_BETWEEN_SYNTHESES,
+) -> SynthesisCadenceSummary:
     """Measure live multi-parent synthesis occupancy, non-merge node spacing, and subset-merge overlaps."""
     items_by_id = {eid: item for item in items if (eid := (item.exploration_id or "").strip())}
     active_merges: list[tuple[str, tuple[str, ...], str]] = []
@@ -789,43 +798,72 @@ def summarize_synthesis_cadence(items: Sequence[ExplorationItem]) -> SynthesisCa
 
     return SynthesisCadenceSummary(
         active_merge_count=len(active_merges),
-        max_inflight_merges=MAX_INFLIGHT_SYNTHESIS_NODES,
+        max_inflight_merges=max(0, int(max_inflight_merges)),
         active_merges=tuple(active_merges),
         last_merge_id=last_merge_id,
         non_merge_nodes_since_last_merge=non_merge_since_last,
-        min_non_merge_spacing=MIN_NON_MERGE_NODES_BETWEEN_SYNTHESES,
+        min_non_merge_spacing=max(0, int(min_non_merge_spacing)),
         subset_overlaps=tuple(subset_overlaps),
     )
 
 
-def format_synthesis_cadence_summary(items: Sequence[ExplorationItem]) -> str:
+def format_synthesis_cadence_summary(
+    items: Sequence[ExplorationItem],
+    *,
+    max_inflight_merges: int = MAX_INFLIGHT_SYNTHESIS_NODES,
+    min_non_merge_spacing: int = MIN_NON_MERGE_NODES_BETWEEN_SYNTHESES,
+) -> str:
     """Format in-flight multi-parent merge occupancy, spacing since last merge, and subset overlaps."""
-    info = summarize_synthesis_cadence(items)
+    info = summarize_synthesis_cadence(
+        items,
+        max_inflight_merges=max_inflight_merges,
+        min_non_merge_spacing=min_non_merge_spacing,
+    )
     act_n = info.active_merge_count
     max_n = info.max_inflight_merges
+    min_gap = info.min_non_merge_spacing
     if info.active_merges:
         tags = ", ".join(
             f"`#{eid}` ({'+'.join('#' + p for p in parents)}, `{status}`)"
             for eid, parents, status in info.active_merges
         )
-        over = " [over <=2 cap]" if act_n > max_n else ""
+        over = (
+            " [merges currently paused (`max_inflight_syntheses=0`)]"
+            if max_n == 0
+            else (f" [over <={max_n} cap]" if act_n > max_n else "")
+        )
         active_clause = f"{act_n}/{max_n} max in-flight multi-parent merge(s){over} ({tags})"
+    elif max_n == 0:
+        active_clause = (
+            "0/0 max in-flight multi-parent merges (multi-parent merges currently paused)"
+        )
     else:
         active_clause = f"0/{max_n} max in-flight multi-parent merges"
 
     gap_n = info.non_merge_nodes_since_last_merge
     if info.last_merge_id:
-        spacing_state = (
-            "ready for next orthogonal merge when >=2 complementary `mature` wins exist"
-            if gap_n >= info.min_non_merge_spacing
-            else "keep >2 non-merge exploration nodes between merges"
-        )
+        if max_n == 0:
+            spacing_state = (
+                "multi-parent merges paused; focus on single-anchor mechanism breakthroughs"
+            )
+        elif gap_n >= min_gap:
+            spacing_state = (
+                "ready for next orthogonal merge when >=2 complementary `mature` wins exist"
+            )
+        else:
+            spacing_state = (
+                f"keep >={min_gap} non-merge exploration node(s) between merges "
+                f"({min_gap - gap_n} more needed)"
+            )
         spacing_clause = (
             f"{gap_n} non-merge exploration node(s) since last merge `#{info.last_merge_id}` "
             f"({spacing_state})"
         )
     else:
-        spacing_clause = f"0 multi-parent merges opened yet across {gap_n} non-merge node(s)"
+        spacing_clause = (
+            f"0 multi-parent merges opened yet across {gap_n} non-merge node(s) "
+            f"(min spacing `{min_gap}`)"
+        )
 
     overlap_clause = (
         f"; subset/duplicate merge overlap: {'; '.join(info.subset_overlaps)}"

@@ -51,6 +51,7 @@ from forersi.workflow_runtimes.task_pool_workflow import (
     decision_ledger_file_path,
     operator_intent_file_path,
 )
+from forersi.workflow_runtimes.task_state import resolve_exploration_cadence_policy
 
 from . import PROMPTS_DIR
 from .checkpoint import (
@@ -390,6 +391,7 @@ class SidecarWatchdogWorkflow(
         raw_decl_path = resolve_target_task_declaration_path(target_root) or (
             target_root / WorkflowConfig.RUNTIME_DIR_NAME / "task" / "revision_1.json"
         )
+        policy = resolve_exploration_cadence_policy(inner_dir or target_root)
         return {
             **inherited,
             "session_directory": self.session_directory,
@@ -414,6 +416,10 @@ class SidecarWatchdogWorkflow(
             "target_session_skills_directory": skills_dir,
             "target_session_knowledge_bases": target_kbs,
             "target_session_knowledge_bases_directory": kbs_dir,
+            "exploration_policy": policy,
+            "max_inflight_syntheses": policy.max_inflight_syntheses,
+            "min_non_merge_nodes_between_syntheses": policy.min_non_merge_nodes_between_syntheses,
+            "impasse_restudy_streak": policy.impasse_restudy_streak,
             "active_wake_policy_summary": format_active_wake_policy_summary(
                 self.checkpoint.wake_policy,
                 snoozed_member_steps=self.checkpoint.snoozed_member_steps,

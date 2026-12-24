@@ -29,6 +29,9 @@ TASK_STOP_FILENAME = "stop.json"
 TASK_ELAPSED_FILENAME = "elapsed.json"
 SHARED_SUBDIR_NAME = "shared"
 REFERENCE_LANDMARKS_FILENAME = "reference_landmarks.json"
+DEFAULT_MAX_INFLIGHT_SYNTHESES = 2
+DEFAULT_MIN_NON_MERGE_NODES_BETWEEN_SYNTHESES = 3
+DEFAULT_IMPASSE_RESTUDY_STREAK = 3
 
 type MetricDirection = Literal["higher", "lower"]
 type ReferenceLandmarkKind = Literal[
@@ -52,11 +55,15 @@ LEGACY_RANK_OR_MEDAL_RE = re.compile(
 )
 
 __all__ = [
+    "DEFAULT_IMPASSE_RESTUDY_STREAK",
+    "DEFAULT_MAX_INFLIGHT_SYNTHESES",
+    "DEFAULT_MIN_NON_MERGE_NODES_BETWEEN_SYNTHESES",
     "REFERENCE_LANDMARKS_FILENAME",
     "TASK_DIR_NAME",
     "TASK_ELAPSED_FILENAME",
     "TASK_STOP_FILENAME",
     "CostBudgetRemaining",
+    "ExplorationCadencePolicy",
     "HarnessBudgetSpec",
     "MetricDirection",
     "ReferenceLandmark",
@@ -68,12 +75,16 @@ __all__ = [
     "normalize_budget_harness_key",
     "parse_reference_landmarks",
     "parse_task_budgets",
+    "parse_task_exploration_policy",
     "read_latest_task_revision",
+    "read_latest_task_revision_with_number",
     "read_no_external_benchmarks_confirmed",
     "read_reference_landmarks",
     "read_task_budgets",
+    "read_task_revision_by_number",
     "read_task_stop",
     "record_checker_falsified_landmarks",
+    "resolve_exploration_cadence_policy",
     "write_discovered_landmarks",
 ]
 
@@ -149,6 +160,42 @@ class TaskBudgets:
             or self.token_budget is not None
             or self.cost_budget is not None
             or bool(self.harness_budgets)
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class ExplorationCadencePolicy:
+    """Resolved search-tree synthesis concurrency, merge spacing, and impasse-restudy thresholds."""
+
+    max_inflight_syntheses: int = DEFAULT_MAX_INFLIGHT_SYNTHESES
+    min_non_merge_nodes_between_syntheses: int = DEFAULT_MIN_NON_MERGE_NODES_BETWEEN_SYNTHESES
+    impasse_restudy_streak: int = DEFAULT_IMPASSE_RESTUDY_STREAK
+    has_overrides: bool = False
+
+    def format_summary(self, *, is_zh: bool = False) -> str:
+        """Format active exploration cadence and restudy thresholds in plain human words."""
+        if is_zh:
+            merge_cap = (
+                "暂停多父合流（`max_inflight_syntheses=0`）"
+                if self.max_inflight_syntheses == 0
+                else f"在途多父合流上限 `{self.max_inflight_syntheses}`"
+            )
+            source = "（含运行时动态调整）" if self.has_overrides else ""
+            return (
+                f"{merge_cap}，合流最小非合并节点间隔 "
+                f"`{self.min_non_merge_nodes_between_syntheses}`，"
+                f"卡点重学连续无进展阈值 `{self.impasse_restudy_streak}`{source}"
+            )
+        merge_cap = (
+            "multi-parent merges paused (`max_inflight_syntheses=0`)"
+            if self.max_inflight_syntheses == 0
+            else f"max in-flight multi-parent merges `{self.max_inflight_syntheses}`"
+        )
+        source = " (live runtime override active)" if self.has_overrides else ""
+        return (
+            f"{merge_cap}, min non-merge spacing "
+            f"`{self.min_non_merge_nodes_between_syntheses}`, "
+            f"impasse restudy streak `{self.impasse_restudy_streak}`{source}"
         )
 
 
@@ -674,21 +721,194 @@ def parse_task_budgets(payload: Mapping[str, object]) -> TaskBudgets:
     )
 
 
-def read_latest_task_revision(session_directory: Path) -> Mapping[str, object] | None:
-    """Load the latest `<session>/runtime/task/revision_<N>.json` object, or `None` if absent."""
-    task_dir = session_directory / WorkflowConfig.RUNTIME_DIR_NAME / TASK_DIR_NAME
-    revision_number = 1
-    latest: Path | None = None
-    while (candidate := task_dir / f"revision_{revision_number}.json").is_file():
-        latest = candidate
-        revision_number += 1
-    if latest is None:
+def _coerce_non_negative_int(raw: object, *, minimum: int, default: int) -> int:
+    """Parse a strict JSON integer bounded below by `minimum`, falling back to `default`."""
+    if isinstance(raw, int) and not isinstance(raw, bool) and raw >= minimum:
+        return int(raw)
+    return default
+
+
+def parse_task_exploration_policy(
+    payload: Mapping[str, object] | None,
+) -> ExplorationCadencePolicy:
+    """Extract declared `ExplorationCadencePolicy` fields from a raw `revision_<N>.json` mapping."""
+    if not isinstance(payload, Mapping):
+        return ExplorationCadencePolicy()
+    sub = payload.get("task_submission", payload)
+    raw_constraints = sub.get("constraints") if isinstance(sub, Mapping) else None
+    constraints = raw_constraints if isinstance(raw_constraints, Mapping) else {}
+    return ExplorationCadencePolicy(
+        max_inflight_syntheses=_coerce_non_negative_int(
+            constraints.get("max_inflight_syntheses"),
+            minimum=0,
+            default=DEFAULT_MAX_INFLIGHT_SYNTHESES,
+        ),
+        min_non_merge_nodes_between_syntheses=_coerce_non_negative_int(
+            constraints.get("min_non_merge_nodes_between_syntheses"),
+            minimum=0,
+            default=DEFAULT_MIN_NON_MERGE_NODES_BETWEEN_SYNTHESES,
+        ),
+        impasse_restudy_streak=_coerce_non_negative_int(
+            constraints.get("impasse_restudy_streak"),
+            minimum=1,
+            default=DEFAULT_IMPASSE_RESTUDY_STREAK,
+        ),
+    )
+
+
+def read_task_revision_by_number(
+    session_directory: Path,
+    revision_number: int,
+) -> Mapping[str, object] | None:
+    """Load `<session>/runtime/task/revision_<revision_number>.json` when present."""
+    if revision_number < 1:
+        return None
+    candidate = (
+        session_directory
+        / WorkflowConfig.RUNTIME_DIR_NAME
+        / TASK_DIR_NAME
+        / f"revision_{revision_number}.json"
+    )
+    if not candidate.is_file():
         return None
     try:
-        payload = json.loads(latest.read_text(encoding="utf-8"))
+        payload = json.loads(candidate.read_text(encoding="utf-8"))
     except (OSError, UnicodeError, json.JSONDecodeError):
         return None
     return payload if isinstance(payload, Mapping) else None
+
+
+def read_latest_task_revision_with_number(
+    session_directory: Path,
+) -> tuple[int, Mapping[str, object] | None]:
+    """Load `(revision_number, payload)` for the latest `<session>/runtime/task/revision_<N>.json`."""
+    task_dir = session_directory / WorkflowConfig.RUNTIME_DIR_NAME / TASK_DIR_NAME
+    revision_number = 1
+    latest: Path | None = None
+    latest_num = 0
+    while (candidate := task_dir / f"revision_{revision_number}.json").is_file():
+        latest = candidate
+        latest_num = revision_number
+        revision_number += 1
+    if latest is None:
+        return 0, None
+    try:
+        payload = json.loads(latest.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        return 0, None
+    return (latest_num, payload) if isinstance(payload, Mapping) else (0, None)
+
+
+def read_latest_task_revision(session_directory: Path) -> Mapping[str, object] | None:
+    """Load the latest `<session>/runtime/task/revision_<N>.json` object, or `None` if absent."""
+    _, payload = read_latest_task_revision_with_number(session_directory)
+    return payload
+
+
+def resolve_exploration_cadence_policy(
+    session_directory: Path,
+    *,
+    revision_payload: Mapping[str, object] | None = None,
+    revision_number: int | None = None,
+    checkpoint_data: Mapping[str, object] | None = None,
+) -> ExplorationCadencePolicy:
+    """Resolve active `ExplorationCadencePolicy` across `revision_<N>.json` and `checkpoint.json`.
+
+    Single-owner precedence rule matching `ExperimentLeaseTable.sync_units_from_revision`:
+      1. Base defaults come from the latest `TaskRevision` (`TaskSubmission.constraints`).
+      2. Runtime overrides written by `Watchdog` into `<session>/runtime/workflow/checkpoint.json`
+         take precedence at `exploration_policy_revision` and survive newer `TaskRevision` edits
+         that only modify unrelated fields (such as budgets or role quotas), while any field
+         explicitly changed by `Coordinator` in a newer `revision_<M>.json` supersedes the older
+         override deterministically across both in-process workflows and cross-process readers.
+    """
+    resolved_dir = session_directory.expanduser().resolve()
+    if revision_payload is None:
+        latest_num, latest_payload = read_latest_task_revision_with_number(resolved_dir)
+    else:
+        latest_payload = revision_payload
+        latest_num = (
+            revision_number
+            if revision_number is not None
+            else read_latest_task_revision_with_number(resolved_dir)[0]
+        )
+    declared_now = parse_task_exploration_policy(latest_payload)
+
+    ckpt: Mapping[str, object]
+    if checkpoint_data is not None:
+        ckpt = checkpoint_data
+    else:
+        ckpt_path = (
+            resolved_dir
+            / WorkflowConfig.RUNTIME_DIR_NAME
+            / WorkflowConfig.WORKFLOW_RUNTIME_DIR_NAME
+            / "checkpoint.json"
+        )
+        loaded_ckpt: object = None
+        if ckpt_path.is_file():
+            try:
+                loaded_ckpt = json.loads(ckpt_path.read_text(encoding="utf-8"))
+            except (OSError, UnicodeError, json.JSONDecodeError):
+                loaded_ckpt = None
+        ckpt = loaded_ckpt if isinstance(loaded_ckpt, Mapping) else {}
+
+    raw_ovr_max = ckpt.get("max_inflight_syntheses_override")
+    raw_ovr_gap = ckpt.get("min_non_merge_nodes_between_syntheses_override")
+    raw_ovr_streak = ckpt.get("impasse_restudy_streak_override")
+    ovr_max = (
+        int(raw_ovr_max)
+        if isinstance(raw_ovr_max, int) and not isinstance(raw_ovr_max, bool) and raw_ovr_max >= 0
+        else None
+    )
+    ovr_gap = (
+        int(raw_ovr_gap)
+        if isinstance(raw_ovr_gap, int) and not isinstance(raw_ovr_gap, bool) and raw_ovr_gap >= 0
+        else None
+    )
+    ovr_streak = (
+        int(raw_ovr_streak)
+        if isinstance(raw_ovr_streak, int)
+        and not isinstance(raw_ovr_streak, bool)
+        and raw_ovr_streak >= 1
+        else None
+    )
+    if ovr_max is None and ovr_gap is None and ovr_streak is None:
+        return declared_now
+
+    raw_policy_rev = ckpt.get("exploration_policy_revision")
+    policy_rev = (
+        int(raw_policy_rev)
+        if isinstance(raw_policy_rev, int) and not isinstance(raw_policy_rev, bool)
+        else 0
+    )
+    if policy_rev > 0 and latest_num > policy_rev:
+        recorded_payload = read_task_revision_by_number(resolved_dir, policy_rev)
+        if recorded_payload is not None:
+            declared_at_override = parse_task_exploration_policy(recorded_payload)
+            if declared_now.max_inflight_syntheses != declared_at_override.max_inflight_syntheses:
+                ovr_max = None
+            if (
+                declared_now.min_non_merge_nodes_between_syntheses
+                != declared_at_override.min_non_merge_nodes_between_syntheses
+            ):
+                ovr_gap = None
+            if declared_now.impasse_restudy_streak != declared_at_override.impasse_restudy_streak:
+                ovr_streak = None
+
+    eff_max = ovr_max if ovr_max is not None else declared_now.max_inflight_syntheses
+    eff_gap = ovr_gap if ovr_gap is not None else declared_now.min_non_merge_nodes_between_syntheses
+    eff_streak = ovr_streak if ovr_streak is not None else declared_now.impasse_restudy_streak
+    has_overrides = (
+        (ovr_max is not None and ovr_max != declared_now.max_inflight_syntheses)
+        or (ovr_gap is not None and ovr_gap != declared_now.min_non_merge_nodes_between_syntheses)
+        or (ovr_streak is not None and ovr_streak != declared_now.impasse_restudy_streak)
+    )
+    return ExplorationCadencePolicy(
+        max_inflight_syntheses=eff_max,
+        min_non_merge_nodes_between_syntheses=eff_gap,
+        impasse_restudy_streak=eff_streak,
+        has_overrides=has_overrides,
+    )
 
 
 def read_task_budgets(session_directory: Path) -> TaskBudgets:

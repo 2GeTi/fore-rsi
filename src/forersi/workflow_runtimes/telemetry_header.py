@@ -24,7 +24,7 @@ import time
 from collections import OrderedDict
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from statistics import median
 from typing import TYPE_CHECKING, cast
@@ -118,6 +118,9 @@ class _SessionTelemetryContext:
     session_skill_slugs: tuple[str, ...] = ()
     session_knowledge_bases_dir: Path | None = None
     session_knowledge_base_slugs: tuple[str, ...] = ()
+    exploration_policy: task_state.ExplorationCadencePolicy = field(
+        default_factory=task_state.ExplorationCadencePolicy
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -462,9 +465,17 @@ def build_zero_prose_telemetry_header(
             f"recent settled touches: {recent_touches}."
         )
 
-    if any(it.exploration_id != BASELINE_ID for it in ctx.items):
+    if show_eval or any(it.exploration_id != BASELINE_ID for it in ctx.items):
+        pol = ctx.exploration_policy
+        cadence_txt = pool_mod.format_synthesis_cadence_summary(
+            ctx.items,
+            max_inflight_merges=pol.max_inflight_syntheses,
+            min_non_merge_spacing=pol.min_non_merge_nodes_between_syntheses,
+        )
+        ovr_tag = " (runtime override active)" if pol.has_overrides else ""
         lines.append(
-            f"- Search-tree synthesis cadence: {pool_mod.format_synthesis_cadence_summary(ctx.items)}."
+            f"- Search-tree synthesis cadence and restudy policy{ovr_tag}: {cadence_txt}; "
+            f"impasse restudy streak `{pol.impasse_restudy_streak}`."
         )
 
     if reanchor := [p.member for p in pulses if p.compactions_since_principle_read >= 1]:
@@ -633,6 +644,17 @@ def build_global_situation_snapshot(workflow: TaskPoolWorkflow) -> str:
     if ctx.uses_experimenter or any(
         it.measurements or it.prior_stage_evaluations for it in ctx.items
     ):
+        pol = ctx.exploration_policy
+        cadence_txt = pool_mod.format_synthesis_cadence_summary(
+            ctx.items,
+            max_inflight_merges=pol.max_inflight_syntheses,
+            min_non_merge_spacing=pol.min_non_merge_nodes_between_syntheses,
+        )
+        ovr_tag = " (runtime override active)" if pol.has_overrides else ""
+        lines.append(
+            f"- Search-tree synthesis and restudy policy{ovr_tag}: {cadence_txt}; "
+            f"impasse restudy streak `{pol.impasse_restudy_streak}`."
+        )
         exec_eff = pool_mod.summarize_execution_efficiency(ctx.items)
         if exec_eff.total_runs > 0:
             lines.append(f"- Evaluation launch & warm/hot reuse: {exec_eff.format_summary()}.")
@@ -993,6 +1015,10 @@ def _load_session_telemetry_context(
     mature = tuple(it for it in settled if it.status == "mature")
     lms = tuple(task_state.read_reference_landmarks(resolved))
     ckpt = spend_mod.read_checkpoint_json(resolved)
+    exp_policy = task_state.resolve_exploration_cadence_policy(
+        resolved,
+        checkpoint_data=ckpt,
+    )
     snap_skills = load_snapshotted_session_skills(resolved)
     skills_dir = (session_skills_root(resolved) / "skills").resolve() if snap_skills else None
     skill_slugs = tuple(s.slug for s in snap_skills)
@@ -1023,6 +1049,7 @@ def _load_session_telemetry_context(
         skill_slugs,
         kbs_dir,
         kb_slugs,
+        exp_policy,
     )
 
 
@@ -2117,6 +2144,13 @@ def _build_inspected_nodes_lines(
                             out.append(
                                 f"    * prior stage {st.stage} ({st.duration_seconds}s{at_txt}{st_eff}): {', '.join(s_parts)}"
                             )
+                    expected_by_pair: dict[tuple[str, str], float] = {}
+                    for tm in item.target_metrics:
+                        if tm.expected_value is not None:
+                            expected_by_pair[
+                                (tm.condition.strip().lower(), tm.metric.strip().lower())
+                            ] = float(tm.expected_value)
+                    matched_expected_pairs: set[tuple[str, str]] = set()
                     for m in item.measurements[:6]:
                         m_key, usuf = mc.comparison_key(m), (f" {m.unit}" if m.unit else "")
                         val_txt = (
@@ -2125,6 +2159,31 @@ def _build_inspected_nodes_lines(
                             else "null"
                         )
                         comps: list[str] = []
+                        pair_low = (m.condition.strip().lower(), m.metric.strip().lower())
+                        exp_val = expected_by_pair.get(pair_low)
+                        if eid != BASELINE_ID and exp_val is not None:
+                            matched_expected_pairs.add(pair_low)
+                            exp_txt = f"{mc.format_landmark_number(exp_val)}{usuf}"
+                            if m.value is not None:
+                                diff_vs_exp = mc.format_landmark_number(
+                                    m.value - exp_val,
+                                    signed=True,
+                                )
+                                pct_vs_exp = mc.relative_improvement_percent(
+                                    m,
+                                    exp_val,
+                                    allow_reference=True,
+                                )
+                                pct_txt = (
+                                    f" / {mc.format_improvement_percent(pct_vs_exp)}"
+                                    if pct_vs_exp is not None
+                                    else ""
+                                )
+                                comps.append(
+                                    f"pre-run expected {exp_txt} (actual vs expected: {diff_vs_exp}{usuf}{pct_txt})"
+                                )
+                            else:
+                                comps.append(f"pre-run expected {exp_txt}")
                         if eid != BASELINE_ID and m.value is not None:
                             allow_ref = m.status == "reference"
                             p_summary = mc.resolve_parent_metric_anchors(
@@ -2167,7 +2226,7 @@ def _build_inspected_nodes_lines(
                                         anc.value,
                                         allow_reference=True,
                                     )
-                                    if anc_pct is not None and len(comps) < 3:
+                                    if anc_pct is not None and len(comps) < 4:
                                         anc_lbl = (
                                             f"ancestor #{anc.resolved_id}"
                                             if anc.is_ancestor_fallback
@@ -2208,6 +2267,23 @@ def _build_inspected_nodes_lines(
                         out.append(
                             f"    * `{m.condition} / {m.metric}` ({m.status}): `{val_txt}`{comp_txt} (raw evidence: {m.evidence})"
                         )
+                    if eid != BASELINE_ID and item.measurements:
+                        unmatched_targets = [
+                            f"`{tm.condition} / {tm.metric}`={mc.format_landmark_number(tm.expected_value)}{f' {tm.unit}' if tm.unit else ''}"
+                            for tm in item.target_metrics
+                            if tm.expected_value is not None
+                            and (tm.condition.strip().lower(), tm.metric.strip().lower())
+                            not in matched_expected_pairs
+                        ]
+                        if not expected_by_pair:
+                            out.append(
+                                "    * pre-run `expected_value` alignment: none declared in `target_metrics` for measured conditions"
+                            )
+                        elif unmatched_targets:
+                            out.append(
+                                "    * pre-run `expected_value` condition mismatch (declared on unmeasured condition(s)): "
+                                + ", ".join(unmatched_targets[:4])
+                            )
         if not item.code_workspace_path:
             continue
 

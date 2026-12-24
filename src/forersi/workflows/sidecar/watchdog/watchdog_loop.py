@@ -104,8 +104,10 @@ type WatchdogHorizonMode = Literal["tight", "normal", "relaxed"]
 type WatchdogKickDisposition = Literal["preserve_node", "reset_and_retire"]
 
 WATCHDOG_CAUSAL_RESET_FILENAME = ".watchdog-causal-reset"
-FRONTIER_STALL_THRESHOLD = 3
-HIGH_SPEND_ZERO_PROBE_TOKENS = 90_000
+DEFAULT_FRONTIER_STALL_THRESHOLD = 3
+DEFAULT_HIGH_SPEND_ZERO_PROBE_TOKENS = 90_000
+FRONTIER_STALL_THRESHOLD = DEFAULT_FRONTIER_STALL_THRESHOLD
+HIGH_SPEND_ZERO_PROBE_TOKENS = DEFAULT_HIGH_SPEND_ZERO_PROBE_TOKENS
 MAX_WATCHDOG_CHECKIN_SECONDS = 1800
 ANOMALY_POLL_SECONDS = 0.4
 _DEFAULT_WATCHDOG_STEP_CHURN_CALLS = 40
@@ -141,6 +143,8 @@ _WATCHDOG_WATERMARK_FIELDS: tuple[str, ...] = (
 )
 
 __all__ = [
+    "DEFAULT_FRONTIER_STALL_THRESHOLD",
+    "DEFAULT_HIGH_SPEND_ZERO_PROBE_TOKENS",
     "MAX_WATCHDOG_CHECKIN_SECONDS",
     "WATCHDOG_CAUSAL_RESET_FILENAME",
     "AuditorAgent",
@@ -249,6 +253,25 @@ class WatchdogWakePolicy(BaseModel):
         description=(
             "When `False`, routine `operator_intent_updated` edits stay buffered until the next "
             "scheduled or milestone check-in (direct `Coordinator.steer_watchdog` always wakes immediately)."
+        ),
+    )
+    frontier_stall_threshold: int = Field(
+        default=DEFAULT_FRONTIER_STALL_THRESHOLD,
+        ge=1,
+        le=50,
+        description=(
+            "Consecutive non-advancing settled candidates (or external-reference lag / closed-door "
+            "streak stride) before waking with `frontier_stall_streak` or `external_reference_lag_streak` "
+            "(defaults to `3`; lower to `1`-`2` during high-cost runs or raise when wider parallel "
+            "sweeps settle in waves)."
+        ),
+    )
+    high_spend_zero_probe_tokens: int = Field(
+        default=DEFAULT_HIGH_SPEND_ZERO_PROBE_TOKENS,
+        ge=0,
+        description=(
+            "Active turn token threshold (`>= 4` file writes with `0` exec calls) before waking "
+            "with `inflight_zero_probe_high_spend` (`0` disables; defaults to `90000`)."
         ),
     )
 
@@ -378,6 +401,35 @@ class WatchdogDecision(BaseModel):
     invalidate_node_ids: list[SingleLineText] = Field(default_factory=list)
     demote_mature_node_ids: list[SingleLineText] = Field(default_factory=list)
     role_quotas: dict[SingleLineText, int | Literal["unlimited"]] = Field(default_factory=dict)
+    max_inflight_syntheses: int | None = Field(
+        default=None,
+        ge=0,
+        description=(
+            "Optional live session override for maximum concurrent in-flight multi-parent synthesis "
+            "nodes (`0` temporarily pauses multi-parent merges so slots focus on single-anchor "
+            "structural breakthroughs; `3`-`4` relaxes merge concurrency when orthogonal `mature` "
+            "wins land together or during a final synthesis sprint)."
+        ),
+    )
+    min_non_merge_nodes_between_syntheses: int | None = Field(
+        default=None,
+        ge=0,
+        description=(
+            "Optional live session override for minimum non-merge exploration nodes required "
+            "between consecutive multi-parent synthesis nodes (`0` or `1` during rapid orthogonal "
+            "integration or end-of-budget sprint; `3`+ after a trunk merge to protect fresh "
+            "single-anchor mechanism injection)."
+        ),
+    )
+    impasse_restudy_streak: int | None = Field(
+        default=None,
+        ge=1,
+        description=(
+            "Optional live session override for consecutive non-advancing settled candidates before "
+            "routing a slot into `STUDY_PRIMARY` (`restudy_impasse`; raise once `SharedCache` "
+            "already holds comprehensive full papers and cloned source repositories)."
+        ),
+    )
     next_check_after_seconds: int | None = Field(
         default=None,
         ge=1,
@@ -583,6 +635,9 @@ class AuditorAgent(BaseAgent):
         invalidate_node_ids: list[str] | None = None,
         demote_mature_node_ids: list[str] | None = None,
         role_quotas: dict[str, int | Literal["unlimited"]] | None = None,
+        max_inflight_syntheses: int | None = None,
+        min_non_merge_nodes_between_syntheses: int | None = None,
+        impasse_restudy_streak: int | None = None,
         next_check_after_seconds: int | None = None,
         expected_delta_evidence: str = "",
         horizon_mode: WatchdogHorizonMode = "tight",
@@ -608,6 +663,17 @@ class AuditorAgent(BaseAgent):
                 invalidate_node_ids=invalidate_node_ids or [],
                 demote_mature_node_ids=demote_mature_node_ids or [],
                 role_quotas=role_quotas or {},
+                max_inflight_syntheses=(
+                    int(max_inflight_syntheses) if max_inflight_syntheses is not None else None
+                ),
+                min_non_merge_nodes_between_syntheses=(
+                    int(min_non_merge_nodes_between_syntheses)
+                    if min_non_merge_nodes_between_syntheses is not None
+                    else None
+                ),
+                impasse_restudy_streak=(
+                    int(impasse_restudy_streak) if impasse_restudy_streak is not None else None
+                ),
                 next_check_after_seconds=(
                     int(next_check_after_seconds) if next_check_after_seconds is not None else None
                 ),
@@ -628,6 +694,11 @@ class AuditorAgent(BaseAgent):
                 "never derived `record.md` or `report.md` summaries alone."
             )
 
+        has_policy_update = (
+            decision.max_inflight_syntheses is not None
+            or decision.min_non_merge_nodes_between_syntheses is not None
+            or decision.impasse_restudy_streak is not None
+        )
         if self.workflow.attached_parent is None:
             if (
                 decision.action != "observe"
@@ -639,6 +710,7 @@ class AuditorAgent(BaseAgent):
                 or decision.invalidate_node_ids
                 or decision.demote_mature_node_ids
                 or decision.role_quotas
+                or has_policy_update
             ):
                 raise ToolError(
                     "Standalone `--reference` `sidecar-watchdog` runs in read-only forensic/observation "
@@ -720,9 +792,13 @@ class AuditorAgent(BaseAgent):
                 decision.invalidate_node_ids
                 or decision.demote_mature_node_ids
                 or decision.role_quotas
+                or has_policy_update
             ):
                 raise ToolError(
-                    "`action='repair_pool'` requires `invalidate_node_ids`, `demote_mature_node_ids`, or `role_quotas`."
+                    "`action='repair_pool'` requires `invalidate_node_ids`, "
+                    "`demote_mature_node_ids`, `role_quotas`, or exploration cadence overrides "
+                    "(`max_inflight_syntheses`, `min_non_merge_nodes_between_syntheses`, "
+                    "`impasse_restudy_streak`)."
                 )
             if not decision.summary.strip():
                 raise ToolError(
@@ -765,8 +841,8 @@ class AuditorAgent(BaseAgent):
             )
 
         self.pending_decision = decision
-        self.turn_recorded_intervention = decision.action != "observe" or bool(
-            decision.queued_steers
+        self.turn_recorded_intervention = (
+            decision.action != "observe" or bool(decision.queued_steers) or has_policy_update
         )
         return {"recorded": True, "action": decision.action}
 
@@ -1250,6 +1326,8 @@ async def wait_for_watchdog_anomaly(
                 suppress_routine_members=suppressed_members,
             )
         )
+        zero_probe_tokens = int(policy.high_spend_zero_probe_tokens)
+        stall_threshold = max(1, int(policy.frontier_stall_threshold))
         for pulse in pulses:
             role_name = (pulse.role or "").strip()
             is_coordinator = (
@@ -1263,9 +1341,10 @@ async def wait_for_watchdog_anomaly(
             if pulse.exec_calls > 0:
                 workflow.alerted_zero_probe_keys.discard(tx_key)
             elif (
-                pulse.member not in suppressed_members
+                zero_probe_tokens > 0
+                and pulse.member not in suppressed_members
                 and pulse.write_calls >= 4
-                and pulse.active_tokens >= HIGH_SPEND_ZERO_PROBE_TOKENS
+                and pulse.active_tokens >= zero_probe_tokens
                 and tx_key not in workflow.alerted_zero_probe_keys
             ):
                 workflow.alerted_zero_probe_keys.add(tx_key)
@@ -1416,9 +1495,8 @@ async def wait_for_watchdog_anomaly(
             if streak == 0:
                 workflow.checkpoint.seen_retired_streak_watermark = 0
             elif (
-                streak >= FRONTIER_STALL_THRESHOLD
-                and streak
-                >= workflow.checkpoint.seen_retired_streak_watermark + FRONTIER_STALL_THRESHOLD
+                streak >= stall_threshold
+                and streak >= workflow.checkpoint.seen_retired_streak_watermark + stall_threshold
             ):
                 workflow.checkpoint.seen_retired_streak_watermark = streak
                 reasons.append(f"frontier_stall_streak(non_advancing={streak})")
@@ -1449,22 +1527,21 @@ async def wait_for_watchdog_anomaly(
             if ref_lag == 0:
                 workflow.checkpoint.seen_reference_lag_watermark = 0
             elif (
-                ref_lag >= FRONTIER_STALL_THRESHOLD
-                and ref_lag
-                >= workflow.checkpoint.seen_reference_lag_watermark + FRONTIER_STALL_THRESHOLD
+                ref_lag >= stall_threshold
+                and ref_lag >= workflow.checkpoint.seen_reference_lag_watermark + stall_threshold
             ):
                 workflow.checkpoint.seen_reference_lag_watermark = ref_lag
                 reasons.append(f"external_reference_lag_streak(settled_behind_reference={ref_lag})")
 
             closed_door_streak = count_trailing_closed_door_candidates(items)
-            closed_door_threshold = max(FRONTIER_STALL_THRESHOLD, target_slots)
-            if closed_door_streak < FRONTIER_STALL_THRESHOLD:
+            closed_door_threshold = max(stall_threshold, target_slots)
+            if closed_door_streak < stall_threshold:
                 workflow.checkpoint.seen_closed_door_streak_watermark = 0
             elif (
                 inner_dir is None
                 and closed_door_streak >= closed_door_threshold
                 and closed_door_streak
-                >= workflow.checkpoint.seen_closed_door_streak_watermark + FRONTIER_STALL_THRESHOLD
+                >= workflow.checkpoint.seen_closed_door_streak_watermark + stall_threshold
             ):
                 workflow.checkpoint.seen_closed_door_streak_watermark = closed_door_streak
                 reasons.append(
@@ -1473,7 +1550,7 @@ async def wait_for_watchdog_anomaly(
                 )
 
         # 2b. When mounted on Layer 2 (`rsi-default`), also monitor the managed Layer-1 inner session
-        #     for `2 * FRONTIER_STALL_THRESHOLD` escalations or inner Watchdog abnormal stop.
+        #     for `2 * stall_threshold` escalations or inner Watchdog abnormal stop.
         inner_has_own_watchdog = False
         if inner_dir is not None:
             inner_wd_snap = workflow.target_monitor.snapshot(
@@ -1514,9 +1591,7 @@ async def wait_for_watchdog_anomaly(
                         suppress_routine_members=inner_suppressed,
                     ):
                         reasons.append(f"inner_session({inner_dir.name}): {sig}")
-            inner_stall_step = (
-                FRONTIER_STALL_THRESHOLD * 2 if inner_has_own_watchdog else FRONTIER_STALL_THRESHOLD
-            )
+            inner_stall_step = stall_threshold * 2 if inner_has_own_watchdog else stall_threshold
             inner_db = inner_dir / EXPLORATIONS_DIR_NAME / EXPLORATION_DB_FILENAME
             if inner_db.is_file():
                 with suppress(OSError, ValueError, sqlite3.Error):
@@ -1601,7 +1676,7 @@ async def wait_for_watchdog_anomaly(
                         )
                     inner_closed_door = count_trailing_closed_door_candidates(inner_items)
                     inner_closed_step = max(inner_stall_step, inner_slots)
-                    if inner_closed_door < FRONTIER_STALL_THRESHOLD:
+                    if inner_closed_door < stall_threshold:
                         workflow.checkpoint.seen_inner_closed_door_streak_watermark = 0
                     elif (
                         inner_closed_door >= inner_closed_step
@@ -1633,7 +1708,7 @@ async def wait_for_watchdog_anomaly(
                         and bool(target_snap.active_worker_steps)
                         and set(target_snap.active_worker_steps) <= target_reset_origins
                     )
-                    or (not target_reset_origins and turn_delta >= FRONTIER_STALL_THRESHOLD)
+                    or (not target_reset_origins and turn_delta >= stall_threshold)
                 )
                 if turn_delta > 0 and at_cycle_boundary:
                     ckpt.seen_target_settled_turns = target_snap.settled_worker_turns
@@ -1837,6 +1912,25 @@ async def apply_watchdog_decision(
         applied_meta["upstream_graduation_path"] = str(grad_path)
         report_lines.append(f"- Upstream graduation recorded (`{grad_path}`): {cleaned_graduation}")
 
+    applied_policy: dict[str, int] = {}
+    if parent is not None and (
+        decision.max_inflight_syntheses is not None
+        or decision.min_non_merge_nodes_between_syntheses is not None
+        or decision.impasse_restudy_streak is not None
+    ):
+        policy_hook = getattr(parent, "apply_watchdog_exploration_policy", None)
+        if callable(policy_hook):
+            applied_policy = policy_hook(
+                max_inflight_syntheses=decision.max_inflight_syntheses,
+                min_non_merge_nodes_between_syntheses=(
+                    decision.min_non_merge_nodes_between_syntheses
+                ),
+                impasse_restudy_streak=decision.impasse_restudy_streak,
+            )
+            if applied_policy:
+                applied_meta["exploration_policy"] = applied_policy
+                report_lines.append(f"- Exploration cadence policy updated: {applied_policy}")
+
     async def _invoke_parent_steers(
         payload: Mapping[str, str],
         *,
@@ -1918,6 +2012,7 @@ async def apply_watchdog_decision(
         or bool(queued_payload)
         or bool(cleaned_ambiguity)
         or bool(cleaned_graduation)
+        or bool(applied_policy)
     )
     should_publish = (
         parent is None or is_intervention or bool(cleaned_summary) or bool(cleaned_check)
@@ -2221,6 +2316,14 @@ def format_active_wake_policy_summary(
         )
     if policy.settle_batch_size > 1:
         parts.append(f"settle batch size {policy.settle_batch_size}")
+    if policy.frontier_stall_threshold != DEFAULT_FRONTIER_STALL_THRESHOLD:
+        parts.append(f"frontier stall threshold {policy.frontier_stall_threshold}")
+    if policy.high_spend_zero_probe_tokens != DEFAULT_HIGH_SPEND_ZERO_PROBE_TOKENS:
+        parts.append(
+            "zero-probe spend wakeup disabled"
+            if policy.high_spend_zero_probe_tokens == 0
+            else f"zero-probe spend threshold {policy.high_spend_zero_probe_tokens:,} tokens"
+        )
     if not policy.wake_on_intent_update:
         parts.append("routine intent updates buffered")
     if policy.focus_members:

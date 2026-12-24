@@ -28,6 +28,7 @@ from forersi.workflow_runtimes.exploration_pool import (
     collect_workspace_code_footprint,
     format_item_execution_efficiency,
     format_seconds,
+    format_synthesis_cadence_summary,
     summarize_execution_efficiency,
 )
 from forersi.workflow_runtimes.knowledge_base import (
@@ -47,6 +48,7 @@ from forersi.workflow_runtimes.shared_docs import (
 from forersi.workflow_runtimes.task_state import (
     CostBudgetRemaining,
     compute_cost_budget_remaining,
+    resolve_exploration_cadence_policy,
 )
 from forersi.workflow_runtimes.workspace_provisioning import (
     is_imported_code_snapshot,
@@ -71,6 +73,7 @@ from .frontier_lineage import (
     FrontierMetricSummary,
     format_mature_brief_metrics,
     is_foundation_milestone,
+    is_stepping_stone_mature,
     rank_mature_frontier_nodes,
     render_frontier_lineage_graph,
     summarize_frontier_metrics,
@@ -148,6 +151,12 @@ def write_frontier_brief(
         )
         if exec_eff.total_runs > 0
         else None
+    )
+    cadence_policy = resolve_exploration_cadence_policy(directory)
+    cadence_policy_line = (
+        f"探索与合流节律策略：{cadence_policy.format_summary(is_zh=True)}"
+        if is_zh
+        else f"Exploration cadence policy: {cadence_policy.format_summary(is_zh=False)}"
     )
     catalog_entries = parse_catalog_entries(pool.comparison_catalog())
     valid_leader_ids, reference_leader_ids = resolve_catalog_leader_ids(catalog_entries)
@@ -227,6 +236,7 @@ def write_frontier_brief(
             active_count=active_count,
             budget_line=budget_line,
             exec_eff_line=exec_eff_line,
+            cadence_policy_line=cadence_policy_line,
             outcome=outcome,
             goal_max_chars=profile.goal_max_chars,
             is_zh=is_zh,
@@ -396,6 +406,7 @@ def render_brief_header_lines(
     active_count: int,
     budget_line: str | None,
     exec_eff_line: str | None = None,
+    cadence_policy_line: str | None = None,
     outcome: str | None,
     goal_max_chars: int | None,
     is_zh: bool,
@@ -428,6 +439,8 @@ def render_brief_header_lines(
         lines.append(budget_line)
     if exec_eff_line:
         lines.append(exec_eff_line)
+    if cadence_policy_line:
+        lines.append(cadence_policy_line)
     if outcome:
         prefix = "当前状态：" if is_zh else "Outcome: "
         lines.append(f"{prefix}{compact_report_cell(outcome, max_chars=180)}")
@@ -706,6 +719,8 @@ def format_mature_node_bullet(
         )
     elif is_foundation_milestone(item):
         badges.append("里程碑" if is_zh else "milestone")
+    elif is_stepping_stone_mature(item):
+        badges.append("垫脚石: adopted=[]" if is_zh else "stepping-stone: adopted=[]")
     if eff_tag := format_item_execution_efficiency(item, is_zh=is_zh):
         badges.append(eff_tag)
     badge_str = f" [{' | '.join(badges)}]" if badges else ""
@@ -979,6 +994,8 @@ def render_synthesis_reference_lines(
         parts: list[str] = []
         if is_foundation_milestone(leaf):
             parts.append("里程碑" if is_zh else "milestone")
+        elif is_stepping_stone_mature(leaf):
+            parts.append("垫脚石" if is_zh else "stepping-stone")
         if is_populated_checkout_directory(leaf.code_workspace_path):
             parts.append("代码可用" if is_zh else "live checkout")
         elif pool is not None and leaf.exploration_id is not None:
@@ -995,6 +1012,18 @@ def render_synthesis_reference_lines(
         return f", {', '.join(parts)}" if parts else ""
 
     out: list[str] = ["## 合流参考" if is_zh else "## Synthesis Reference", ""]
+    if pool is not None:
+        cadence_policy = resolve_exploration_cadence_policy(pool.directory.parent)
+        cadence_line = format_synthesis_cadence_summary(
+            resolved_items,
+            max_inflight_merges=cadence_policy.max_inflight_syntheses,
+            min_non_merge_spacing=cadence_policy.min_non_merge_nodes_between_syntheses,
+        )
+        out.append(
+            f"- 当前合流节律策略：{cadence_policy.format_summary(is_zh=True)}（{cadence_line}）。"
+            if is_zh
+            else f"- Active synthesis cadence: {cadence_line}."
+        )
     if len(unmerged_leaves) >= 2:
         shown_leaves = unmerged_leaves[-MAX_FRONTIER_UNMERGED_LEAVES:]
         leaf_tags = ", ".join(

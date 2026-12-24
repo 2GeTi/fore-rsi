@@ -66,7 +66,11 @@ from forersi.workflow_runtimes.task_pool_workflow import (
     operator_intent_file_path,
     split_operator_intent_document,
 )
-from forersi.workflow_runtimes.task_state import read_latest_task_revision, read_task_stop
+from forersi.workflow_runtimes.task_state import (
+    read_latest_task_revision,
+    read_task_stop,
+    resolve_exploration_cadence_policy,
+)
 from forersi.workflow_runtimes.turn1_briefing import KickDirective, Turn1Briefing
 from forersi.workflow_runtimes.turn_errors import first_recoverable_fault
 from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
@@ -651,12 +655,27 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
         self.checkpoint.observing_candidate_id = None
 
     def extra_prompt_context(self) -> dict[str, object]:
-        """Expose outer `operator_intent_path` and `decision_ledger_path` across all `rsi-default` prompts."""
+        """Expose outer intent paths and active inner exploration cadence policy across `rsi-default` prompts."""
         intent_file = operator_intent_file_path(self.session_directory)
+        policy_root = self.session_directory
+        active_ref = self.canonical_inner_session_key(self.checkpoint.active_inner_session)
+        if active_ref:
+            with suppress(OSError, ValueError, RuntimeError):
+                _, _, candidate_inner = resolve_monitored_session_target(
+                    self.session_directory.parent.resolve(),
+                    active_ref,
+                )
+                if candidate_inner.resolve().is_dir():
+                    policy_root = candidate_inner.resolve()
+        policy = resolve_exploration_cadence_policy(policy_root)
         return {
             "operator_intent_path": intent_file,
             "operator_intent_exists": intent_file.is_file(),
             "decision_ledger_path": decision_ledger_file_path(self.session_directory),
+            "exploration_policy": policy,
+            "max_inflight_syntheses": policy.max_inflight_syntheses,
+            "min_non_merge_nodes_between_syntheses": policy.min_non_merge_nodes_between_syntheses,
+            "impasse_restudy_streak": policy.impasse_restudy_streak,
         }
 
     def reference_session_directories(self) -> frozenset[Path]:
@@ -1374,3 +1393,41 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
             "demoted_mature_node_ids": demoted,
             "updated_role_quotas": updated_quotas,
         }
+
+    def apply_watchdog_exploration_policy(
+        self,
+        *,
+        max_inflight_syntheses: int | None = None,
+        min_non_merge_nodes_between_syntheses: int | None = None,
+        impasse_restudy_streak: int | None = None,
+    ) -> dict[str, int]:
+        """Forward outer `Watchdog` cadence updates atomically to the active managed inner `Task`."""
+        active_ref = self.canonical_inner_session_key(self.checkpoint.active_inner_session)
+        if not active_ref:
+            return {}
+        applied: dict[str, int] = {}
+        if max_inflight_syntheses is not None:
+            applied["max_inflight_syntheses"] = max(0, int(max_inflight_syntheses))
+        if min_non_merge_nodes_between_syntheses is not None:
+            applied["min_non_merge_nodes_between_syntheses"] = max(
+                0, int(min_non_merge_nodes_between_syntheses)
+            )
+        if impasse_restudy_streak is not None:
+            applied["impasse_restudy_streak"] = max(1, int(impasse_restudy_streak))
+        if not applied:
+            return {}
+        output_root = self.session_directory.parent.resolve()
+        with suppress(OSError, ValueError, RuntimeError):
+            _, _, inner_dir = resolve_monitored_session_target(output_root, active_ref)
+            resolved_inner = inner_dir.resolve()
+            if resolved_inner != self.session_directory.resolve() and resolved_inner.is_dir():
+                inner_task = Task(resolved_inner, auto_start_clock=False)
+                inner_task.update_runtime_preferences(
+                    max_inflight_syntheses=applied.get("max_inflight_syntheses"),
+                    min_non_merge_nodes_between_syntheses=applied.get(
+                        "min_non_merge_nodes_between_syntheses"
+                    ),
+                    impasse_restudy_streak=applied.get("impasse_restudy_streak"),
+                )
+                return applied
+        return {}

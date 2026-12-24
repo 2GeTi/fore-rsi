@@ -48,6 +48,7 @@ from forersi.workflow_runtimes.exploration_pool import (
     count_trailing_closed_door_candidates,
     format_synthesis_cadence_summary,
     is_zero_hardware_local_retirement,
+    item_settlement_order_key,
     measure_self_retire_escalation,
 )
 from forersi.workflow_runtimes.knowledge_base import validate_knowledge_tree
@@ -67,6 +68,7 @@ from forersi.workflow_runtimes.task_pool_workflow import (
     operator_intent_file_path,
 )
 from forersi.workflow_runtimes.task_state import (
+    DEFAULT_IMPASSE_RESTUDY_STREAK,
     TaskStop,
     read_reference_landmarks,
     record_checker_falsified_landmarks,
@@ -117,7 +119,7 @@ __all__ = [
 ]
 
 ARTIFACTS_DIR_NAME = "artifacts"
-IMPASSE_RESTUDY_STREAK = 3
+IMPASSE_RESTUDY_STREAK = DEFAULT_IMPASSE_RESTUDY_STREAK
 _FOUNDATION_STUDY_MODES: frozenset[str] = frozenset(
     {
         "cold_start",
@@ -744,6 +746,7 @@ class ExplorerPoolDriver:
                     pool_items_all,
                 )[:8]
             )
+            policy_now = self.workflow.effective_exploration_policy()
             ctx.update(
                 {
                     "starting_anchors": _select_starting_anchor_entries(
@@ -756,7 +759,11 @@ class ExplorerPoolDriver:
                         pool_items_all,
                         viewer_slot_index=slot.slot_index,
                     ),
-                    "synthesis_cadence_summary": format_synthesis_cadence_summary(pool_items_all),
+                    "synthesis_cadence_summary": format_synthesis_cadence_summary(
+                        pool_items_all,
+                        max_inflight_merges=policy_now.max_inflight_syntheses,
+                        min_non_merge_spacing=policy_now.min_non_merge_nodes_between_syntheses,
+                    ),
                     "suggested_direction": slot.suggested_direction,
                     "research_corpus_path": self.workflow.research_corpus_path,
                     "untested_corpus_leads": resolved_leads,
@@ -805,6 +812,14 @@ class ExplorerPoolDriver:
                     k: comparison_baseline(obs, base_idx) for k, obs in comp_groups.items()
                 }
                 landmarks = read_reference_landmarks(self.workflow.session_directory)
+                expected_by_pair = {
+                    (tm.condition.strip().lower(), tm.metric.strip().lower()): float(
+                        tm.expected_value
+                    )
+                    for tm in item.target_metrics
+                    if tm.expected_value is not None
+                }
+                matched_expected_pairs: set[tuple[str, str]] = set()
                 for m in item.measurements:
                     m_key = comparison_key(m)
                     usuf = f" {m.unit}" if m.unit else ""
@@ -814,6 +829,28 @@ class ExplorerPoolDriver:
                         else "null"
                     )
                     clauses: list[str] = []
+                    pair_low = (m.condition.strip().lower(), m.metric.strip().lower())
+                    exp_val = expected_by_pair.get(pair_low)
+                    if slot.active_item_id != BASELINE_ID and exp_val is not None:
+                        matched_expected_pairs.add(pair_low)
+                        exp_txt = f"{format_landmark_number(exp_val)}{usuf}"
+                        if m.value is not None:
+                            diff_exp = format_landmark_number(m.value - exp_val, signed=True)
+                            pct_exp = relative_improvement_percent(
+                                m,
+                                exp_val,
+                                allow_reference=True,
+                            )
+                            pct_exp_txt = (
+                                f" / {format_improvement_percent(pct_exp)}"
+                                if pct_exp is not None
+                                else ""
+                            )
+                            clauses.append(
+                                f"pre-run expected {exp_txt} (actual vs expected: {diff_exp}{usuf}{pct_exp_txt})"
+                            )
+                        else:
+                            clauses.append(f"pre-run expected {exp_txt}")
                     if slot.active_item_id != BASELINE_ID and m.value is not None:
                         allow_ref = m.status == "reference"
                         p_sum = resolve_parent_metric_anchors(
@@ -867,6 +904,23 @@ class ExplorerPoolDriver:
                     recorded_measurement_lines.append(
                         f"`{m.condition} / {m.metric}` (`{m.status}`): `{val_txt}`{clause_txt}"
                     )
+                if slot.active_item_id != BASELINE_ID:
+                    unmatched_expected = [
+                        f"`{tm.condition} / {tm.metric}`={format_landmark_number(tm.expected_value)}{f' {tm.unit}' if tm.unit else ''}"
+                        for tm in item.target_metrics
+                        if tm.expected_value is not None
+                        and (tm.condition.strip().lower(), tm.metric.strip().lower())
+                        not in matched_expected_pairs
+                    ]
+                    if not expected_by_pair:
+                        recorded_measurement_lines.append(
+                            "Pre-run `expected_value` alignment note: no `expected_value` was declared in `target_metrics` for the measured condition(s)."
+                        )
+                    elif unmatched_expected:
+                        recorded_measurement_lines.append(
+                            "Pre-run `expected_value` condition mismatch (declared on unmeasured condition(s)): "
+                            + ", ".join(unmatched_expected[:4])
+                        )
             ctx.update(
                 {
                     "exploration_item": item,
@@ -1983,6 +2037,10 @@ class ExplorerPoolDriver:
             return False
         if newly_settled_item is not None and is_zero_hardware_local_retirement(newly_settled_item):
             return False
+        impasse_streak = max(
+            1,
+            int(self.workflow.effective_exploration_policy().impasse_restudy_streak),
+        )
         items = self.workflow.exploration_pool.list()
         settled = [
             it
@@ -2003,15 +2061,15 @@ class ExplorerPoolDriver:
             count_trailing_closed_door_candidates(items) if net_state != "offline" else 0
         )
         if (
-            hardware_settled_delta < IMPASSE_RESTUDY_STREAK
+            hardware_settled_delta < impasse_streak
             and not self_retire_escalation
-            and closed_door_streak < IMPASSE_RESTUDY_STREAK
+            and closed_door_streak < impasse_streak
         ):
             return False
         landmarks = read_reference_landmarks(self.workflow.session_directory)
         stagnant_streak = (
             compute_settled_since_primary_advance(items, landmarks=landmarks)
-            if hardware_settled_delta >= IMPASSE_RESTUDY_STREAK
+            if hardware_settled_delta >= impasse_streak
             else 0
         )
         ref_lag = (
@@ -2019,20 +2077,16 @@ class ExplorerPoolDriver:
                 self.workflow.session_directory,
                 items,
             )
-            if hardware_settled_delta >= IMPASSE_RESTUDY_STREAK
+            if hardware_settled_delta >= impasse_streak
             else 0
         )
-        tail = (
-            settled[-IMPASSE_RESTUDY_STREAK:]
-            if hardware_settled_delta >= IMPASSE_RESTUDY_STREAK
-            else []
-        )
+        tail = settled[-impasse_streak:] if hardware_settled_delta >= impasse_streak else []
         if (
             self_retire_escalation
-            or closed_door_streak >= IMPASSE_RESTUDY_STREAK
-            or stagnant_streak >= IMPASSE_RESTUDY_STREAK
-            or ref_lag >= IMPASSE_RESTUDY_STREAK
-            or (len(tail) == IMPASSE_RESTUDY_STREAK and all(it.status == "retired" for it in tail))
+            or closed_door_streak >= impasse_streak
+            or stagnant_streak >= impasse_streak
+            or ref_lag >= impasse_streak
+            or (len(tail) == impasse_streak and all(it.status == "retired" for it in tail))
         ):
             self.workflow.checkpoint.last_impasse_restudy_settled_count = len(settled)
             self.workflow.checkpoint.impasse_restudy_pending = True
@@ -2045,24 +2099,22 @@ class ExplorerPoolDriver:
                 impasse_reasons: list[str] = []
                 if self_retire_escalation:
                     impasse_reasons.append(f"local self-retire streak (`{self_retire_escalation}`)")
-                if closed_door_streak >= IMPASSE_RESTUDY_STREAK:
+                if closed_door_streak >= impasse_streak:
                     impasse_reasons.append(
                         f"`{closed_door_streak}` consecutive closed-door candidates with zero external primary sources"
                     )
-                if stagnant_streak >= IMPASSE_RESTUDY_STREAK:
+                if stagnant_streak >= impasse_streak:
                     impasse_reasons.append(
                         f"`{stagnant_streak}` consecutive settled candidates without primary advance"
                     )
-                if ref_lag >= IMPASSE_RESTUDY_STREAK:
+                if ref_lag >= impasse_streak:
                     impasse_reasons.append(
                         f"`{ref_lag}` settled candidates lagging external reference floors"
                     )
-                if len(tail) == IMPASSE_RESTUDY_STREAK and all(
-                    it.status == "retired" for it in tail
-                ):
+                if len(tail) == impasse_streak and all(it.status == "retired" for it in tail):
                     tail_ids = ", ".join(f"`#{it.exploration_id}`" for it in tail)
                     impasse_reasons.append(
-                        f"all `{IMPASSE_RESTUDY_STREAK}` recent settled candidates retired ({tail_ids})"
+                        f"all `{impasse_streak}` recent settled candidates retired ({tail_ids})"
                     )
                 slot_label = (
                     slot.agent.get_full_name()
@@ -2722,11 +2774,21 @@ def _select_starting_anchor_entries(
                 else "stepping stone from another approach"
             )
             add_anchor(candidate, role)
-    for candidate in non_base_ranked[1:]:
+    index_by_id = {
+        it.exploration_id: idx for idx, it in enumerate(pool_items) if it.exploration_id is not None
+    }
+    newest_stepping_stones = sorted(
+        (cand for cand in non_base_ranked[1:] if not cand.adopted_conditions),
+        key=lambda cand: item_settlement_order_key(
+            index_by_id.get(cand.exploration_id or "", 0),
+            cand,
+        ),
+        reverse=True,
+    )
+    for candidate in newest_stepping_stones:
         if len(selected) >= 3:
             break
-        if not candidate.adopted_conditions:
-            add_anchor(candidate, "stepping-stone foundation")
+        add_anchor(candidate, "stepping-stone foundation")
 
     if baseline_item is not None:
         add_anchor(baseline_item, "clean baseline root")

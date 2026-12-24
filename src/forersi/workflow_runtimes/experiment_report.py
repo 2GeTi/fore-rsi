@@ -64,9 +64,13 @@ class MetricTarget(BaseModel):
     expected_value: FiniteFloat | None = Field(
         default=None,
         description=(
-            "Optional pre-run predicted metric outcome for this specific candidate node "
-            "(used to diagnose predicted-vs-measured mechanism deltas; omit on baseline #0, "
-            "as whole-task optimization always pushes toward physical limits without a preset cap)."
+            "Optional pre-run predicted metric outcome for this specific candidate node on the "
+            "condition actually requested for evaluation (`evaluation_mode='screen'` aligns to "
+            "the fast-screen `reference` baseline; `evaluation_mode='full'` aligns to canonical "
+            "full baselines), bounded by the targeted sub-component's measured cost or loss share "
+            "in `target_profile.md`, diagnostic outputs (`shared/findings.json`), or `<5-15s` "
+            "probes (omit on baseline #0; bugfix or parity-decoupling nodes state honest expected "
+            "post-fix or parity values)."
         ),
     )
 

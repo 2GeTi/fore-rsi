@@ -31,8 +31,6 @@ from forersi.workflow_runtimes.experiment_report import (
 )
 from forersi.workflow_runtimes.exploration_pool import (
     ACTIVE_EXPLORATION_STATUSES,
-    MAX_INFLIGHT_SYNTHESIS_NODES,
-    MIN_NON_MERGE_NODES_BETWEEN_SYNTHESES,
     ExplorationItem,
     ExplorationSubmission,
     is_genuine_external_reference,
@@ -1469,21 +1467,35 @@ class ExplorerAgent(BaseAgent):
 
         if not check_cadence_limits:
             return
-        cadence = summarize_synthesis_cadence(filtered_items)
-        if cadence.active_merge_count >= MAX_INFLIGHT_SYNTHESIS_NODES:
+        policy = self.workflow.effective_exploration_policy()
+        max_merges = policy.max_inflight_syntheses
+        min_spacing = policy.min_non_merge_nodes_between_syntheses
+        cadence = summarize_synthesis_cadence(
+            filtered_items,
+            max_inflight_merges=max_merges,
+            min_non_merge_spacing=min_spacing,
+        )
+        if max_merges == 0:
+            raise ToolError(
+                "Multi-parent synthesis is currently paused for this session "
+                "(`max_inflight_syntheses=0`). Anchor on a single clean `mature` trunk (or `#0`) "
+                "and submit a fresh-mechanism exploration in this same turn instead."
+            )
+        if cadence.active_merge_count >= max_merges:
             active_tags = ", ".join(
                 f"`#{mid}` ({'+'.join('#' + p for p in mparents)}, `{mstatus}`)"
                 for mid, mparents, mstatus in cadence.active_merges
             )
             raise ToolError(
                 f"Search-tree synthesis cap reached: {cadence.active_merge_count}/"
-                f"{MAX_INFLIGHT_SYNTHESIS_NODES} multi-parent merges are already in flight "
+                f"{max_merges} multi-parent merges are already in flight "
                 f"({active_tags}). Anchor on the latest single `mature` trunk (or `#0`) and "
                 "submit a fresh-mechanism exploration in this same turn instead."
             )
         if (
-            cadence.last_merge_id is not None
-            and cadence.non_merge_nodes_since_last_merge < MIN_NON_MERGE_NODES_BETWEEN_SYNTHESES
+            min_spacing > 0
+            and cadence.last_merge_id is not None
+            and cadence.non_merge_nodes_since_last_merge < min_spacing
         ):
             active_clause = (
                 "; active merges: "
@@ -1495,8 +1507,8 @@ class ExplorerAgent(BaseAgent):
                 else ""
             )
             raise ToolError(
-                f"Search-tree synthesis spacing requires more than 2 (>={MIN_NON_MERGE_NODES_BETWEEN_SYNTHESES}) "
-                f"non-merge exploration nodes between consecutive multi-parent merges, but only "
+                f"Search-tree synthesis spacing requires at least {min_spacing} "
+                f"non-merge exploration node(s) between consecutive multi-parent merges, but only "
                 f"{cadence.non_merge_nodes_since_last_merge} non-merge node(s) have opened since "
                 f"merge `#{cadence.last_merge_id}`{active_clause}. Anchor on the latest single "
                 "`mature` trunk (or `#0`) and submit a fresh-mechanism exploration in this same "
@@ -1763,29 +1775,120 @@ class ExperimenterAgent(BaseAgent):
             raise ToolError(
                 "Pass `exploration_id` or non-empty `exploration_ids=[...]` to `claim_experiment`."
             )
+
+        experiments = self.workflow.experiments
+        first_needed = 1
+        with suppress(FileNotFoundError):
+            first_item = self.workflow.exploration_pool.get(targets[0])
+            first_needed = max(
+                1,
+                min(int(first_item.required_units or 1), max(1, len(experiments.resource_units))),
+            )
+        fair_allowance, ready_peer_groups, _ = experiments.recommended_batch_claim_limit(
+            owner=self.agent_name,
+            first_item_units=first_needed,
+        )
+
         leases = []
-        try:
-            for target_eid in targets:
-                lease = self.workflow.experiments.claim_units(
+        already_claimed_by_peer: list[str] = []
+        deferred_for_idle_peers: list[str] = []
+        hard_errors: list[str] = []
+        newly_claimed_count = 0
+
+        for target_eid in targets:
+            existing_lease = experiments.active_leases.get(target_eid)
+            if existing_lease is not None and existing_lease.owner == self.agent_name:
+                if not resource_ids:
+                    self.claimed_in_turn.add(existing_lease.item_id)
+                    leases.append(existing_lease)
+                    continue
+            elif existing_lease is not None and existing_lease.owner:
+                already_claimed_by_peer.append(target_eid)
+                continue
+
+            if (
+                resource_ids is None
+                and ready_peer_groups > 0
+                and newly_claimed_count >= fair_allowance
+            ):
+                deferred_for_idle_peers.append(target_eid)
+                continue
+
+            try:
+                lease = experiments.claim_units(
                     target_eid,
                     owner=self.agent_name,
                     resource_ids=resource_ids,
                     note=reason.strip(),
                     experimenter_model=self.agent_runtime.agent_config.model,
                 )
-                self.claimed_in_turn.add(lease.item_id)
-                leases.append(lease)
-        except ValueError as error:
-            if leases:
-                self.workflow.save_checkpoint()
-            raise ToolError(str(error)) from error
-        self.workflow.save_checkpoint()
-        return {
-            "claimed": leases[0].item_id,
-            "claimed_ids": [lease.item_id for lease in leases],
-            "leased_units": list(leases[0].units),
-            "leases": {lease.item_id: list(lease.units) for lease in leases},
-        }
+            except ValueError as error:
+                err_msg = str(error)
+                if "already leased by" in err_msg or "not `queued_for_experiment`" in err_msg:
+                    already_claimed_by_peer.append(target_eid)
+                    continue
+                hard_errors.append(err_msg)
+                break
+            self.claimed_in_turn.add(lease.item_id)
+            leases.append(lease)
+            newly_claimed_count += 1
+
+        if leases:
+            self.workflow.save_checkpoint()
+            payload: dict[str, object] = {
+                "claimed": leases[0].item_id,
+                "claimed_ids": [lease.item_id for lease in leases],
+                "leased_units": list(leases[0].units),
+                "leases": {lease.item_id: list(lease.units) for lease in leases},
+            }
+            if already_claimed_by_peer:
+                payload["already_claimed_by_peer"] = already_claimed_by_peer
+            if deferred_for_idle_peers:
+                payload["deferred_for_idle_peers"] = deferred_for_idle_peers
+            return payload
+
+        owned_now = [
+            eid
+            for eid, active_lease in experiments.active_leases.items()
+            if active_lease.owner == self.agent_name
+        ]
+        if deferred_for_idle_peers and owned_now:
+            return {
+                "claimed": None,
+                "claimed_ids": [],
+                "leases": {},
+                "deferred_for_idle_peers": deferred_for_idle_peers,
+                "active_owned_leases": owned_now,
+            }
+        if already_claimed_by_peer and not hard_errors:
+            remaining_queued = [
+                qid
+                for qid in experiments._ordered_queued_ids(exclude_deferred=True)
+                if qid not in already_claimed_by_peer
+            ]
+            if not remaining_queued and not owned_now:
+                return {
+                    "claimed": None,
+                    "claimed_ids": [],
+                    "leases": {},
+                    "already_claimed_by_peer": already_claimed_by_peer,
+                    "queue_drained_by_peer": True,
+                }
+            if owned_now and not remaining_queued:
+                return {
+                    "claimed": None,
+                    "claimed_ids": [],
+                    "leases": {},
+                    "already_claimed_by_peer": already_claimed_by_peer,
+                    "active_owned_leases": owned_now,
+                }
+            raise ToolError(
+                f"Candidate(s) {already_claimed_by_peer} were just claimed by a peer Experimenter; "
+                f"remaining queued candidate(s) available to claim now: {remaining_queued}."
+            )
+        raise ToolError(
+            hard_errors[0] if hard_errors else "No eligible queued candidate could be claimed."
+        )
 
     async def release_experiment_units(
         self,

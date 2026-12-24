@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import time
 from collections import deque
 from collections.abc import Mapping, Sequence
@@ -17,7 +18,15 @@ from typing import TYPE_CHECKING, Any
 from loguru import logger
 
 from forersi.agent_runtimes import canonical_harness_name
-from forersi.reporting import BASELINE_ID
+from forersi.reporting import (
+    BASELINE_ID,
+    comparable_groups,
+    comparison_baseline,
+    format_improvement_percent,
+    format_landmark_number,
+    group_measurements,
+    resolve_parent_metric_anchors,
+)
 from forersi.reporting.frontier_lineage import rank_mature_frontier_nodes
 from forersi.utils.paths import write_private_text
 from forersi.utils.prompt_renderer import merge_prompts
@@ -109,6 +118,7 @@ class ExperimentLeaseTable:
         self._proactive_infra_agent: ExperimenterAgent | None = None
         self._proactive_infra_preempted: bool = False
         self._completed_unreported_runs: dict[str, tuple[str, int | None, int, bool]] = {}
+        self._workers_in_run_step: set[int] = set()
 
     def _worker_lock(self, worker_index: int) -> asyncio.Lock:
         """Return the per-worker agent lifecycle lock so one waiting worker never blocks peer retirements."""
@@ -301,7 +311,9 @@ class ExperimentLeaseTable:
                         pass
                     self.fifo_queue.popleft()
 
-                has_claimable = self.has_claimable_queued_experiment()
+                claimable_count = self.count_claimable_queued_experiments()
+                other_runners = len(self._workers_in_run_step - {worker_index})
+                has_claimable = claimable_count > other_runners
                 has_inbox = bool(agent is not None and agent.inbox)
                 if agent is not None and self.workflow.agent_scheduler.is_agent_over_quota(agent):
                     if (
@@ -323,7 +335,7 @@ class ExperimentLeaseTable:
                     proactive_frontier = (
                         self.resolve_proactive_infra_frontier_item()
                         if (
-                            worker_index == 0
+                            worker_index < desired_workers
                             and self.runbook_ready
                             and not self.study_in_progress
                             and not self.workflow.has_pending_closeout_request()
@@ -539,122 +551,152 @@ class ExperimentLeaseTable:
 
             try:
                 if state == ExperimenterStep.RUN_EXPERIMENT:
-                    direct_id: str | None = None
-                    if self.fifo_queue and self.fifo_queue[0] == BASELINE_ID and self.free_units():
-                        with suppress(ValueError):
-                            self.claim_units(
-                                BASELINE_ID,
-                                owner=agent.agent_name,
-                                resource_ids=None,
-                                experimenter_model=agent.agent_runtime.agent_config.model,
-                            )
-                            direct_id = BASELINE_ID
-                            agent.claimed_in_turn.add(BASELINE_ID)
-                            self.workflow.save_checkpoint()
-
-                    menu_ids = self._ordered_queued_ids(exclude_deferred=True)
-                    if direct_id is None and not menu_ids:
-                        EXPERIMENTER_STATE_GRAPH.validate_transition(
-                            state, ExperimenterStep.AWAIT_QUEUE
-                        )
-                        state = ExperimenterStep.AWAIT_QUEUE
-                        continue
-
-                    owned_active = [
-                        self.build_item_prompt_entry(eid)
-                        for eid, lease in self.active_leases.items()
-                        if lease.owner == agent.agent_name and eid != direct_id
-                    ]
-                    peer_active_runs = [
-                        self.build_item_prompt_entry(eid)
-                        for eid, lease in self.active_leases.items()
-                        if lease.owner and lease.owner != agent.agent_name
-                    ]
-                    common_ctx: dict[str, Any] = {
-                        "task_file": rev.revision_file_path.resolve(),
-                        "inventory": dict(self.resource_units),
-                        "free_units": self.free_units(),
-                        "allocations": {
-                            eid: {"owner": lease.owner, "units": list(lease.units)}
-                            for eid, lease in self.active_leases.items()
-                        },
-                        "active_experiments": owned_active,
-                        "peer_active_experiments": peer_active_runs,
-                        "queued_experiments": menu_ids,
-                        "comparison_catalog": self.workflow.comparison_catalog_summary(),
-                        "tool": "submit_experiment_report",
-                        "track_tool": "track_experiment",
-                        "claim_tool": "claim_experiment",
-                        "return_tool": "return_queued_experiment",
-                        "release_tool": "release_interrupted_lease",
-                    }
-                    if direct_id is not None:
-                        run_prompt = self.render_worker_prompt(
-                            agent,
-                            "experimenter/run_experiment.j2",
-                            {
-                                **common_ctx,
-                                "menu_mode": False,
-                                "assigned_entries": [self.build_item_prompt_entry(direct_id)],
-                                "node_spend": None,
-                            },
-                            exploration_id=direct_id,
-                        )
-                    else:
-                        run_prompt = self.render_worker_prompt(
-                            agent,
-                            "experimenter/run_experiment.j2",
-                            {
-                                **common_ctx,
-                                "menu_mode": True,
-                                "menu_entries": self._queued_menu_entries(menu_ids),
-                                "assigned_entries": [],
-                            },
-                        )
-
-                    spec = EXPERIMENTER_STATE_GRAPH.get(ExperimenterStep.RUN_EXPERIMENT)
-                    if (
-                        self._live_worker_agents.get(worker_index) is not agent
-                        or agent.agent_runtime.closed
-                        or agent.state in (AgentState.RETIRED, AgentState.FAILED)
-                    ):
-                        if (
-                            direct_id is not None
-                            and direct_id in self.active_leases
-                            and direct_id not in agent.tracked_in_turn
-                        ):
-                            self.release_item_lease(direct_id, requeue=True)
-                        if self._live_worker_agents.get(worker_index) is agent:
-                            self._live_worker_agents.pop(worker_index, None)
-                        agent = None
-                        continue
-                    agent.run_turn_started_monotonic = time.monotonic()
-
-                    def _run_turn_all_claims_handled(
-                        bound_agent: ExperimenterAgent = agent,
-                    ) -> bool:
-                        return all(
-                            cid not in self.active_leases
-                            or cid in bound_agent.tracked_in_turn
-                            or cid in bound_agent.settled_in_turn
-                            for cid in bound_agent.claimed_in_turn
-                        )
-
+                    self._workers_in_run_step.add(worker_index)
                     try:
-                        await agent.request_submission(
-                            run_prompt,
-                            spec.expected_tool_calls(),
-                            retry_prompt=(
-                                "Your visible analysis is already in context: ensure every claimed "
-                                "candidate has called `submit_experiment_report`, `track_experiment`, "
-                                "`return_queued_experiment`, or `release_interrupted_lease` directly "
-                                "now without repeating your prose."
-                            ),
-                            is_step_complete=_run_turn_all_claims_handled,
+                        direct_id: str | None = None
+                        if (
+                            self.fifo_queue
+                            and self.fifo_queue[0] == BASELINE_ID
+                            and self.free_units()
+                        ):
+                            with suppress(ValueError):
+                                self.claim_units(
+                                    BASELINE_ID,
+                                    owner=agent.agent_name,
+                                    resource_ids=None,
+                                    experimenter_model=agent.agent_runtime.agent_config.model,
+                                )
+                                direct_id = BASELINE_ID
+                                agent.claimed_in_turn.add(BASELINE_ID)
+                                self.workflow.save_checkpoint()
+
+                        menu_ids = self._ordered_queued_ids(exclude_deferred=True)
+                        if direct_id is None and not menu_ids:
+                            EXPERIMENTER_STATE_GRAPH.validate_transition(
+                                state, ExperimenterStep.AWAIT_QUEUE
+                            )
+                            state = ExperimenterStep.AWAIT_QUEUE
+                            continue
+
+                        pool_snapshot = self.workflow.exploration_pool.list()
+                        owned_active = [
+                            self.build_item_prompt_entry(eid, pool_items=pool_snapshot)
+                            for eid, lease in self.active_leases.items()
+                            if lease.owner == agent.agent_name and eid != direct_id
+                        ]
+                        peer_active_runs = [
+                            self.build_item_prompt_entry(eid, pool_items=pool_snapshot)
+                            for eid, lease in self.active_leases.items()
+                            if lease.owner and lease.owner != agent.agent_name
+                        ]
+                        rec_batch, ready_peers, _ = self.recommended_batch_claim_limit(
+                            owner=agent.agent_name
                         )
+                        common_ctx: dict[str, Any] = {
+                            "task_file": rev.revision_file_path.resolve(),
+                            "inventory": dict(self.resource_units),
+                            "free_units": self.free_units(),
+                            "allocations": {
+                                eid: {"owner": lease.owner, "units": list(lease.units)}
+                                for eid, lease in self.active_leases.items()
+                            },
+                            "active_experiments": owned_active,
+                            "peer_active_experiments": peer_active_runs,
+                            "queued_experiments": menu_ids,
+                            "recommended_batch_limit": max(1, rec_batch),
+                            "ready_peer_experimenter_groups": ready_peers,
+                            "comparison_catalog": self.workflow.comparison_catalog_summary(),
+                            "tool": "submit_experiment_report",
+                            "track_tool": "track_experiment",
+                            "claim_tool": "claim_experiment",
+                            "return_tool": "return_queued_experiment",
+                            "release_tool": "release_interrupted_lease",
+                        }
+                        if direct_id is not None:
+                            run_prompt = self.render_worker_prompt(
+                                agent,
+                                "experimenter/run_experiment.j2",
+                                {
+                                    **common_ctx,
+                                    "menu_mode": False,
+                                    "assigned_entries": [
+                                        self.build_item_prompt_entry(
+                                            direct_id, pool_items=pool_snapshot
+                                        )
+                                    ],
+                                    "node_spend": None,
+                                },
+                                exploration_id=direct_id,
+                            )
+                        else:
+                            run_prompt = self.render_worker_prompt(
+                                agent,
+                                "experimenter/run_experiment.j2",
+                                {
+                                    **common_ctx,
+                                    "menu_mode": True,
+                                    "menu_entries": self._queued_menu_entries(
+                                        menu_ids, pool_items=pool_snapshot
+                                    ),
+                                    "assigned_entries": [],
+                                },
+                            )
+
+                        spec = EXPERIMENTER_STATE_GRAPH.get(ExperimenterStep.RUN_EXPERIMENT)
+                        if (
+                            self._live_worker_agents.get(worker_index) is not agent
+                            or agent.agent_runtime.closed
+                            or agent.state in (AgentState.RETIRED, AgentState.FAILED)
+                        ):
+                            if (
+                                direct_id is not None
+                                and direct_id in self.active_leases
+                                and direct_id not in agent.tracked_in_turn
+                            ):
+                                self.release_item_lease(direct_id, requeue=True)
+                            if self._live_worker_agents.get(worker_index) is agent:
+                                self._live_worker_agents.pop(worker_index, None)
+                            agent = None
+                            continue
+                        agent.run_turn_started_monotonic = time.monotonic()
+
+                        def _run_turn_all_claims_handled(
+                            bound_agent: ExperimenterAgent = agent,
+                        ) -> bool:
+                            has_progress_or_drained = (
+                                bool(bound_agent.claimed_in_turn)
+                                or bool(bound_agent.tracked_in_turn)
+                                or bool(bound_agent.settled_in_turn)
+                                or not self.has_claimable_queued_experiment()
+                            )
+                            return has_progress_or_drained and all(
+                                cid not in self.active_leases
+                                or cid in bound_agent.tracked_in_turn
+                                or cid in bound_agent.settled_in_turn
+                                for cid in bound_agent.claimed_in_turn
+                            )
+
+                        try:
+                            await agent.request_submission(
+                                run_prompt,
+                                spec.expected_tool_calls(),
+                                retry_prompt=(
+                                    "Your visible analysis is already in context: ensure every claimed "
+                                    "candidate has called `submit_experiment_report`, `track_experiment`, "
+                                    "`return_queued_experiment`, or `release_interrupted_lease` directly "
+                                    "now without repeating your prose."
+                                ),
+                                is_step_complete=_run_turn_all_claims_handled,
+                            )
+                        finally:
+                            agent.run_turn_started_monotonic = None
+                            self._requeue_unreported_runs_for_owner(agent.agent_name)
                     finally:
-                        agent.run_turn_started_monotonic = None
-                        self._requeue_unreported_runs_for_owner(agent.agent_name)
+                        self._workers_in_run_step.discard(worker_index)
+                        if self.count_claimable_queued_experiments() > len(
+                            self._workers_in_run_step
+                        ):
+                            self.notify_queue()
                 else:
                     owned_ids = self.owned_lease_ids_for_worker(
                         worker_index,
@@ -698,9 +740,13 @@ class ExperimentLeaseTable:
                             state = ExperimenterStep.RUN_EXPERIMENT
                             continue
                         continue
-                    due_runs = [self.build_item_prompt_entry(eid) for eid in due_ids]
+                    pool_snapshot = self.workflow.exploration_pool.list()
+                    due_runs = [
+                        self.build_item_prompt_entry(eid, pool_items=pool_snapshot)
+                        for eid in due_ids
+                    ]
                     other_active_runs = [
-                        self.build_item_prompt_entry(eid)
+                        self.build_item_prompt_entry(eid, pool_items=pool_snapshot)
                         for eid in live_owned_ids
                         if eid not in due_ids
                     ]
@@ -713,11 +759,14 @@ class ExperimentLeaseTable:
                         for uid in self.active_leases[eid].units
                     }
                     peer_active = [
-                        self.build_item_prompt_entry(eid)
+                        self.build_item_prompt_entry(eid, pool_items=pool_snapshot)
                         for eid, lease in self.active_leases.items()
                         if lease.owner and lease.owner != agent.agent_name
                     ]
                     queued_menu_ids = self._ordered_queued_ids(exclude_deferred=True)
+                    rec_batch, ready_peers, _ = self.recommended_batch_claim_limit(
+                        owner=agent.agent_name
+                    )
                     check_prompt = self.render_worker_prompt(
                         agent,
                         "experimenter/check_experiments.j2",
@@ -733,7 +782,11 @@ class ExperimentLeaseTable:
                             "other_active_runs": other_active_runs,
                             "peer_active_experiments": peer_active,
                             "queued_experiments": self._ordered_queued_ids(),
-                            "queued_entries": self._queued_menu_entries(queued_menu_ids),
+                            "queued_entries": self._queued_menu_entries(
+                                queued_menu_ids, pool_items=pool_snapshot
+                            ),
+                            "recommended_batch_limit": rec_batch,
+                            "ready_peer_experimenter_groups": ready_peers,
                             "comparison_catalog": self.workflow.comparison_catalog_summary(),
                             "tool": "submit_experiment_report",
                             "track_tool": "track_experiment",
@@ -915,22 +968,92 @@ class ExperimentLeaseTable:
         current = time.monotonic() if now is None else now
         return lease.due_at_monotonic <= current
 
-    def has_claimable_queued_experiment(self) -> bool:
-        """Return `True` when a non-deferred `queued_for_experiment` item fits in `self.free_units()`."""
+    def count_claimable_queued_experiments(self) -> int:
+        """Count distinct non-deferred `queued_for_experiment` items fitting within `free_units()`."""
         free_count = len(self.free_units())
         if free_count <= 0 or not self.fifo_queue:
-            return False
+            return 0
         total_units = max(1, len(self.resource_units))
+        count = 0
+        seen: set[str] = set()
         for eid in list(self.fifo_queue):
-            if eid in self.deferred_until_queue_change:
+            if eid in seen or eid in self.deferred_until_queue_change:
                 continue
+            seen.add(eid)
             with suppress(FileNotFoundError):
                 item = self.workflow.exploration_pool.get(eid)
                 if item.status == "queued_for_experiment":
                     needed = max(1, min(int(item.required_units or 1), total_units))
                     if free_count >= needed:
-                        return True
-        return False
+                        count += 1
+        return count
+
+    def has_claimable_queued_experiment(self) -> bool:
+        """Return `True` when a non-deferred `queued_for_experiment` item fits in `self.free_units()`."""
+        return self.count_claimable_queued_experiments() > 0
+
+    def recommended_batch_claim_limit(
+        self,
+        *,
+        owner: str | None = None,
+        first_item_units: int = 1,
+    ) -> tuple[int, int, int]:
+        """Compute `(new_claim_allowance, ready_peer_groups, claimable_queue_len)` across parallel groups.
+
+        When unleased peer `Experimenter` worker slots and spare free hardware units can run in
+        parallel (`ready_peer_groups > 0`), caps default (`resource_ids=None`) batch claims to the
+        fair parallel share `min(5, ceil((owner_active + claimable_queue_len) / (1 + ready_peer_groups)))`
+        so multi-unit hardware saturates concurrently before surplus candidates co-lease onto one group.
+        """
+        max_exp = self.workflow.authorized_experimenter_slots()
+        total_units = max(1, len(self.resource_units))
+        desired_workers = min(max(1, max_exp), total_units)
+        queued_ids = self._ordered_queued_ids(exclude_deferred=True)
+        claimable_q = len(queued_ids)
+
+        owner_clean = (owner or "").strip()
+        active_owners = {
+            lease.owner
+            for lease in self.active_leases.values()
+            if lease.owner and not lease.interrupted
+        }
+        owner_active_count = sum(
+            1
+            for lease in self.active_leases.values()
+            if owner_clean and lease.owner == owner_clean and not lease.interrupted
+        )
+        other_leased_owners = len(active_owners - ({owner_clean} if owner_clean else set()))
+        unleased_peer_slots = max(0, desired_workers - other_leased_owners - 1)
+
+        free_u = len(self.free_units())
+        min_peer_unit = 1
+        if queued_ids:
+            req_list: list[int] = []
+            for qid in queued_ids:
+                with suppress(FileNotFoundError):
+                    q_it = self.workflow.exploration_pool.get(qid)
+                    req_list.append(max(1, min(int(q_it.required_units or 1), total_units)))
+            if req_list:
+                min_peer_unit = min(req_list)
+
+        units_for_peers = (
+            free_u if owner_active_count > 0 else max(0, free_u - max(1, int(first_item_units)))
+        )
+        ready_peer_groups = (
+            min(unleased_peer_slots, units_for_peers // max(1, min_peer_unit))
+            if unleased_peer_slots > 0
+            else 0
+        )
+        if claimable_q == 0:
+            return 0, ready_peer_groups, 0
+        if ready_peer_groups <= 0:
+            allowance = min(claimable_q, max(1, 5 - owner_active_count))
+            return allowance, 0, claimable_q
+
+        total_work = owner_active_count + claimable_q
+        fair_total = min(5, max(1, math.ceil(total_work / (1 + ready_peer_groups))))
+        allowance = max(0, min(claimable_q, fair_total - owner_active_count))
+        return allowance, ready_peer_groups, claimable_q
 
     def snapshot_interrupted_runs(self) -> dict[str, InterruptedRunCheckpoint]:
         """Serialize active hardware leases for `checkpoint.json` and `Work progress` TUI."""
@@ -1124,7 +1247,115 @@ class ExperimentLeaseTable:
 
         return gaps
 
-    def build_item_prompt_entry(self, eid: str) -> dict[str, Any]:
+    def _summarize_declared_expected_metrics(
+        self,
+        item: ExplorationItem,
+        *,
+        evaluation_mode: EvaluationMode,
+        pool_items: Sequence[ExplorationItem] | None = None,
+    ) -> str:
+        """Format a single objective pre-run `expected_value` summary line for queue triage."""
+        if item.exploration_id == BASELINE_ID:
+            return ""
+        all_items = (
+            list(pool_items) if pool_items is not None else self.workflow.exploration_pool.list()
+        )
+        targets_with_exp = [tm for tm in item.target_metrics if tm.expected_value is not None]
+        if not targets_with_exp:
+            return f"none declared in `target_metrics` (requested `evaluation_mode='{evaluation_mode}'`)"
+
+        items_by_id = {it.exploration_id: it for it in all_items if it.exploration_id is not None}
+        base_idx, m_groups = group_measurements(all_items)
+        comp_groups = comparable_groups(all_items, m_groups)
+        baselines_by_key = {k: comparison_baseline(obs, base_idx) for k, obs in comp_groups.items()}
+        known_ref_conditions = {
+            m.condition.strip().lower()
+            for it in all_items
+            for m in it.measurements
+            if m.status == "reference" and m.value is not None
+        }
+        known_valid_conditions = {
+            m.condition.strip().lower()
+            for it in all_items
+            for m in it.measurements
+            if m.status == "valid" and m.value is not None
+        }
+        allow_ref = evaluation_mode == "screen"
+        clauses: list[str] = []
+        for tm in targets_with_exp[:4]:
+            t_key = tm.comparison_key()
+            usuf = f" {tm.unit}" if tm.unit else ""
+            assert tm.expected_value is not None
+            exp_val = float(tm.expected_value)
+            p_sum = resolve_parent_metric_anchors(
+                item,
+                t_key,
+                items_by_id,
+                allow_reference=allow_ref,
+                candidate_is_reference=allow_ref,
+            )
+            sp = p_sum.strongest_parent
+            base = baselines_by_key.get(t_key)
+            if sp is not None:
+                anchor_val: float | None = sp.value
+                anchor_lbl = (
+                    f"strongest parent #{sp.resolved_id}"
+                    if len(p_sum.anchors) > 1
+                    else f"parent #{sp.resolved_id}"
+                )
+            elif base is not None:
+                anchor_val = base.value
+                anchor_lbl = f"#{base.source.exploration_id}"
+            else:
+                anchor_val = None
+                anchor_lbl = ""
+            if anchor_val is not None and anchor_val != 0:
+                change = (
+                    (exp_val - anchor_val) if tm.direction == "higher" else (anchor_val - exp_val)
+                )
+                pct = change / abs(anchor_val) * 100.0
+                delta_txt = (
+                    f" ({format_improvement_percent(pct)} vs {anchor_lbl}="
+                    f"{format_landmark_number(anchor_val)}{usuf})"
+                )
+            else:
+                delta_txt = " (no measured baseline on this condition yet)"
+            clauses.append(
+                f"`{tm.condition}/{tm.metric}`={format_landmark_number(exp_val)}{usuf}{delta_txt}"
+            )
+        if len(targets_with_exp) > 4:
+            clauses.append(f"+{len(targets_with_exp) - 4} more")
+
+        declared_conds = {tm.condition.strip().lower() for tm in targets_with_exp}
+        mismatch_note = ""
+        if (
+            evaluation_mode == "screen"
+            and known_ref_conditions
+            and declared_conds
+            and declared_conds <= (known_valid_conditions - known_ref_conditions)
+        ):
+            mismatch_note = (
+                " [condition mismatch: `evaluation_mode='screen'` requested, "
+                "but `expected_value` only covers canonical `full` condition(s)]"
+            )
+        elif (
+            evaluation_mode == "full"
+            and known_valid_conditions
+            and declared_conds
+            and declared_conds <= (known_ref_conditions - known_valid_conditions)
+        ):
+            mismatch_note = (
+                " [condition mismatch: `evaluation_mode='full'` requested, "
+                "but `expected_value` only covers fast-screen `reference` condition(s)]"
+            )
+        return "; ".join(clauses) + mismatch_note
+
+    def build_item_prompt_entry(
+        self,
+        eid: str,
+        *,
+        pool_items: Sequence[ExplorationItem] | None = None,
+    ) -> dict[str, Any]:
         """Build template dictionary for one queued or leased experiment item."""
         item = self.workflow.exploration_pool.get(eid)
         item_dir = self.workflow.exploration_pool.item_directory(eid, item.name)
@@ -1157,6 +1388,11 @@ class ExperimentLeaseTable:
             "evaluation_mode": eval_mode,
             "has_prior_screen_evidence": prior_screen,
             "queue_priority_tier": tier_labels.get(tier_num, "unscreened_full"),
+            "declared_expected_summary": self._summarize_declared_expected_metrics(
+                item,
+                evaluation_mode=eval_mode,
+                pool_items=pool_items,
+            ),
             "explorer_model": item.explorer_model,
             "mechanism_family": item.mechanism_family,
             "resumed_interrupted": bool(lease and lease.interrupted),
@@ -1172,13 +1408,24 @@ class ExperimentLeaseTable:
             "estimated_seconds": lease.estimated_seconds if lease else None,
         }
 
-    def _queued_menu_entries(self, queued_ids: Sequence[str]) -> list[dict[str, Any]]:
-        """Build queued-candidate entries carrying each `superseded parent #p -> mature #m` lineage note."""
-        superseded = (
-            map_superseded_parents(self.workflow.exploration_pool.list()) if queued_ids else {}
+    def _queued_menu_entries(
+        self,
+        queued_ids: Sequence[str],
+        *,
+        pool_items: Sequence[ExplorationItem] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Build queued-candidate entries carrying `declared_expected_summary` and `superseded parent` lineage notes."""
+        if not queued_ids:
+            return []
+        resolved_pool = (
+            list(pool_items) if pool_items is not None else self.workflow.exploration_pool.list()
         )
+        superseded = map_superseded_parents(resolved_pool)
         return [
-            {**self.build_item_prompt_entry(eid), "superseded_parents": superseded.get(eid, "")}
+            {
+                **self.build_item_prompt_entry(eid, pool_items=resolved_pool),
+                "superseded_parents": superseded.get(eid, ""),
+            }
             for eid in queued_ids
         ]
 
@@ -1227,6 +1474,8 @@ class ExperimentLeaseTable:
 
     def snapshot_status_for_agent(self, agent_name: str) -> dict[str, object]:
         """Return structured status for `list_experiments` MCP tool calls."""
+        pool_snapshot = self.workflow.exploration_pool.list()
+        rec_batch, ready_peers, _ = self.recommended_batch_claim_limit(owner=agent_name)
         queued_entries = [
             {
                 "exploration_id": entry["exploration_id"],
@@ -1237,15 +1486,18 @@ class ExperimentLeaseTable:
                 "evaluation_mode": entry["evaluation_mode"],
                 "queue_priority_tier": entry["queue_priority_tier"],
                 "has_prior_screen_evidence": entry["has_prior_screen_evidence"],
+                "declared_expected_summary": entry["declared_expected_summary"],
                 "superseded_parents": entry["superseded_parents"],
             }
-            for entry in self._queued_menu_entries(self._ordered_queued_ids())
+            for entry in self._queued_menu_entries(
+                self._ordered_queued_ids(), pool_items=pool_snapshot
+            )
         ]
         active_entries = []
         for eid, lease in list(self.active_leases.items()):
             if lease.owner == agent_name or not lease.owner:
                 with suppress(FileNotFoundError):
-                    entry = self.build_item_prompt_entry(eid)
+                    entry = self.build_item_prompt_entry(eid, pool_items=pool_snapshot)
                     active_entries.append(
                         {
                             "exploration_id": eid,
@@ -1266,6 +1518,8 @@ class ExperimentLeaseTable:
         return {
             "free_resources": self.free_units(),
             "resource_inventory": dict(self.resource_units),
+            "recommended_batch_limit": rec_batch,
+            "ready_peer_experimenter_groups": ready_peers,
             "queued_items": queued_entries,
             "active_runs": active_entries,
         }
@@ -1423,6 +1677,7 @@ class ExperimentLeaseTable:
         self._live_worker_agents.clear()
         self._pending_handoff_by_worker.clear()
         self._preferred_worker_settings.clear()
+        self._workers_in_run_step.clear()
 
     def mark_proactive_infra_dirty(self) -> None:
         """Re-allow idle `proactive_frontier_infra` iteration after new messages, steers, or revisions."""
@@ -1519,6 +1774,40 @@ class ExperimentLeaseTable:
         self.queue_wake = asyncio.Event()
         prior.set()
 
+    def _should_preempt_proactive_infra(self, infra_agent: ExperimenterAgent) -> bool:
+        """Return `True` only when idle peer workers and spare free units cannot absorb queued candidates."""
+        max_exp = self.workflow.authorized_experimenter_slots()
+        total_units = max(1, len(self.resource_units))
+        desired_workers = min(max(0, max_exp), total_units)
+        leased_peer_owners = {
+            lease.owner
+            for lease in self.active_leases.values()
+            if lease.owner and lease.owner != infra_agent.agent_name
+        }
+        idle_peer_workers = max(0, desired_workers - len(leased_peer_owners) - 1)
+        if idle_peer_workers <= 0:
+            return True
+
+        non_deferred_units: list[int] = []
+        seen: set[str] = set()
+        for qid in list(self.fifo_queue):
+            if qid in seen or qid in self.deferred_until_queue_change:
+                continue
+            seen.add(qid)
+            with suppress(FileNotFoundError):
+                q_item = self.workflow.exploration_pool.get(qid)
+                if q_item.status == "queued_for_experiment":
+                    non_deferred_units.append(
+                        max(1, min(int(q_item.required_units or 1), total_units))
+                    )
+        if not non_deferred_units:
+            return False
+        spare_free_units = max(0, len(self.free_units()) - 1)
+        return (
+            len(non_deferred_units) > idle_peer_workers
+            or sum(non_deferred_units) > spare_free_units
+        )
+
     def enqueue_experiment(
         self,
         exploration_id: str,
@@ -1544,6 +1833,7 @@ class ExperimentLeaseTable:
             infra_agent is not None
             and not self._proactive_infra_preempted
             and not self.workflow.should_stop_execution()
+            and self._should_preempt_proactive_infra(infra_agent)
         ):
             self._proactive_infra_preempted = True
             with suppress(RuntimeError):
@@ -1681,10 +1971,10 @@ class ExperimentLeaseTable:
                 )
             chosen_units = tuple(requested)
         else:
-            if len(available) >= needed:
-                chosen_units = tuple(available[:needed])
-            elif len(same_owner_units) >= needed:
+            if len(same_owner_units) >= needed:
                 chosen_units = tuple(same_owner_units[:needed])
+            elif not same_owner_units and len(available) >= needed:
+                chosen_units = tuple(available[:needed])
             elif len(same_owner_units) + len(available) >= needed:
                 combined = [
                     *same_owner_units,
