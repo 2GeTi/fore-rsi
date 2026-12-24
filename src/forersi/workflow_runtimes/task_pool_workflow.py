@@ -399,13 +399,11 @@ class TaskPoolWorkflow(BaseWorkflow):
         self.subflow_tasks.create_task(self.prompt_coordinator_for_resume_decision())
 
     def compaction_reanchor_paths(self, agent: BaseAgent) -> tuple[Path, ...]:
-        """Return existing task-pool session reference files for non-blind roles after compaction."""
+        """Return existing task-pool session reference files (excluding inline `operator_intent.md`)."""
         if agent.role_name == "Checker":
             return ()
         paths: list[Path] = []
         intent_path = operator_intent_file_path(self.session_directory)
-        if intent_path.is_file():
-            paths.append(intent_path)
         ledger_path = decision_ledger_file_path(self.session_directory)
         if ledger_path.is_file() and ledger_path not in paths:
             paths.append(ledger_path)
@@ -413,7 +411,12 @@ class TaskPoolWorkflow(BaseWorkflow):
         if shared_dir.is_dir():
             with suppress(OSError):
                 for doc in sorted(shared_dir.glob("*.md")):
-                    if doc.is_file() and not doc.name.startswith(".") and doc not in paths:
+                    if (
+                        doc.is_file()
+                        and not doc.name.startswith(".")
+                        and doc.name != OPERATOR_INTENT_FILENAME
+                        and doc not in paths
+                    ):
                         paths.append(doc)
                         if len(paths) >= 6:
                             break

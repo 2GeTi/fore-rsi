@@ -438,7 +438,7 @@ def build_zero_prose_telemetry_header(
         )
 
     if reanchor := [p.member for p in pulses if p.compactions_since_principle_read >= 1]:
-        p_txt = "the primary principle guides and `shared/operator_intent.md`"
+        p_txt = "the primary principle guides"
         if principle_reanchor_paths:
             p_txt = ", ".join(f"`{p}`" for p in principle_reanchor_paths)
         lines.append(

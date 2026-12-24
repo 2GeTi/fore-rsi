@@ -6,8 +6,10 @@
 from __future__ import annotations
 
 import asyncio
+import re
 from collections.abc import Iterator, Mapping, Sequence
-from contextlib import AsyncExitStack
+from contextlib import AsyncExitStack, suppress
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 from pydantic import BaseModel, ConfigDict
@@ -18,11 +20,15 @@ from forersi.agent_runtimes.usage_store import (
     parse_member_seat_and_generation,
 )
 from forersi.workflow_runtimes.base_agent import AgentState, BaseAgent
-from forersi.workflow_runtimes.step_tools import InboxMessage, coalesce_inbox_messages
+from forersi.workflow_runtimes.shared_docs import MESSAGES_DIR_NAME
+from forersi.workflow_runtimes.step_tools import (
+    InboxMessage,
+    coalesce_inbox_messages,
+    is_direct_oversight_sender,
+    strip_self_speaker_prefix,
+)
 
 if TYPE_CHECKING:
-    from pathlib import Path
-
     from forersi.workflow_runtimes.base_workflow import BaseWorkflow
 
 __all__ = [
@@ -30,6 +36,33 @@ __all__ = [
     "Workgroup",
     "Workgroups",
 ]
+
+_ADDRESSED_MEMBER_TOKEN_RE = re.compile(
+    r"(?:[a-z0-9_-]+/)?"
+    r"((?:explorer|experimenter|maintainer|curator|watchdog|auditor|supervisor|checker)(?:-\d+)+)",
+    flags=re.IGNORECASE,
+)
+_LEADING_SALUTATION_RE = re.compile(
+    r"^\s*(?P<salutation>"
+    r"(?:@?(?:slot-\d+\s*(?:/|\s+)\s*)?"
+    r"(?:[a-z0-9_-]+/)?"
+    r"(?:explorer|experimenter|maintainer|curator|watchdog|auditor|supervisor|checker)(?:-\d+)+"
+    r"(?:\s*(?:[、,/&]|and|与|及|和)\s*"
+    r"@?(?:slot-\d+\s*(?:/|\s+)\s*)?"
+    r"(?:[a-z0-9_-]+/)?"
+    r"(?:explorer|experimenter|maintainer|curator|watchdog|auditor|supervisor|checker)(?:-\d+)+)*)"
+    r")\s*[:：,，]\s*",
+    flags=re.IGNORECASE,
+)
+_WORKER_BROADCAST_RE = re.compile(
+    r"(?:"
+    r"通报全队|全体队友|各位队友|全队广播|队友请注意|"
+    r"供各席位|各席位协同|别的席位别再|其他席位别再|"
+    r"省得后面再有人|凡是预算里还挂着|通报[0-9一二三四五六七八九十两]+条最新进展|"
+    r"\bteam-wide\s+broadcast\b|\bbroadcast\s+to\s+all\b|\ball\s+teammates\b"
+    r")",
+    flags=re.IGNORECASE,
+)
 
 
 class InboxNoticeCheckpoint(BaseModel):
@@ -51,11 +84,13 @@ class Workgroup:
         *,
         saved_agent_names: Mapping[str, str] | None = None,
         saved_member_names: Sequence[str] = (),
+        messages_directory: Path | None = None,
     ) -> None:
-        """Bind `workgroup_name` and optional saved resume member names."""
+        """Bind `workgroup_name`, optional saved resume member names, and `shared/messages/` root."""
         self.workgroup_name = workgroup_name
         self.saved_agent_names: dict[str, str] = dict(saved_agent_names or {})
         self.saved_member_names: list[str] = list(dict.fromkeys(saved_member_names))
+        self.messages_directory: Path | None = messages_directory
         self.agents: dict[str, BaseAgent] = {}
         self.retired_records: dict[str, tuple[Path, ...]] = {}
         self.saved_inboxes: dict[str, list[InboxMessage]] = {}
@@ -96,6 +131,29 @@ class Workgroup:
         if agent_name in self.saved_member_names:
             self.saved_member_names.remove(agent_name)
 
+    def _should_keep_saved_notice(
+        self,
+        agent_name: str,
+        entry: Mapping[str, object],
+    ) -> bool:
+        """Keep oversight/system notices and verified 1-to-1 worker mail while dropping legacy broadcasts."""
+        raw_message = str(entry.get("message") or "").strip()
+        if not raw_message:
+            return False
+        raw_key = entry.get("coalesce_key")
+        if isinstance(raw_key, str) and raw_key.strip():
+            return True
+        sender = str(entry.get("sender") or "workflow").strip()
+        if is_direct_oversight_sender(sender):
+            return True
+        return _is_point_to_point_worker_notice_for_seat(
+            workgroup_name=self.workgroup_name,
+            agent_name=agent_name,
+            sender=sender,
+            message=raw_message,
+            messages_directory=self.messages_directory,
+        )
+
     def pop_saved_inbox(
         self,
         agent_name: str,
@@ -105,7 +163,7 @@ class Workgroup:
     ) -> list[InboxMessage]:
         """Pop unread inbox notices for `agent_name`, falling back to retired same-role failover buffers."""
         if saved := self.saved_inboxes.pop(agent_name, None):
-            return list(saved)
+            return [m for m in saved if self._should_keep_saved_notice(agent_name, m)]
         if not role_prefix or not self.saved_inboxes:
             return []
         if not (agent_name == role_prefix or agent_name.startswith(f"{role_prefix}-")):
@@ -116,13 +174,31 @@ class Workgroup:
             *self.saved_agent_names.values(),
             *extra_reserved_names,
         }
+        _, target_seat, _ = parse_member_seat_and_generation(agent_name)
         for candidate_name in tuple(self.saved_inboxes):
             if candidate_name in reserved_names:
                 continue
-            if parse_member_seat_and_generation(candidate_name)[0] == role_prefix:
-                orphaned = self.saved_inboxes.pop(candidate_name, None)
-                if orphaned:
-                    return list(orphaned)
+            cand_prefix, cand_seat, _ = parse_member_seat_and_generation(candidate_name)
+            if cand_prefix != role_prefix:
+                continue
+            cross_seat = cand_seat >= 1 and target_seat >= 1 and cand_seat != target_seat
+            orphaned = self.saved_inboxes.pop(candidate_name, None)
+            if not orphaned:
+                continue
+            eligible = [
+                item
+                for item in orphaned
+                if (
+                    (
+                        bool(str(item.get("coalesce_key") or "").strip())
+                        or is_direct_oversight_sender(str(item.get("sender") or "workflow"))
+                    )
+                    if cross_seat
+                    else self._should_keep_saved_notice(agent_name, item)
+                )
+            ]
+            if eligible:
+                return eligible
         return []
 
     def stash_saved_inbox(
@@ -135,7 +211,7 @@ class Workgroup:
         """Preserve and coalesce unread inbox notices for `agent_name` across replacement or resume."""
         cleaned: list[InboxMessage] = []
         for entry in messages:
-            if not entry.get("message"):
+            if not self._should_keep_saved_notice(agent_name, entry):
                 continue
             item: InboxMessage = {
                 "sender": str(entry["sender"]),
@@ -293,8 +369,21 @@ class Workgroups(Mapping[str, Workgroup]):
         """Create the workflow's `global` workgroup before any agents launch."""
         self.workflow = workflow
         self.workgroup_sequence = 0
-        self.global_workgroup = Workgroup(workflow.config.GLOBAL_WORKGROUP_NAME)
+        self.global_workgroup = Workgroup(
+            workflow.config.GLOBAL_WORKGROUP_NAME,
+            messages_directory=self._resolve_messages_directory(),
+        )
         self.workgroups_by_name = {self.global_workgroup.workgroup_name: self.global_workgroup}
+
+    def _resolve_messages_directory(self) -> Path | None:
+        """Return `<team_root>/shared/messages` so restored worker mail verifies 1-to-1 provenance."""
+        with suppress(Exception):
+            root_wf = self.workflow.team_root_workflow()
+            shared_docs = getattr(root_wf, "shared_docs", None)
+            shared_dir = getattr(shared_docs, "directory", None)
+            if isinstance(shared_dir, Path):
+                return shared_dir / MESSAGES_DIR_NAME
+        return None
 
     def __getitem__(self, workgroup_name: str) -> Workgroup:
         """Return the registered `Workgroup` named `workgroup_name`."""
@@ -318,6 +407,8 @@ class Workgroups(Mapping[str, Workgroup]):
         """Return existing `workgroup_name` or register a named role pool / workgroup container."""
         existing = self.workgroups_by_name.get(workgroup_name)
         if existing is not None:
+            if existing.messages_directory is None:
+                existing.messages_directory = self._resolve_messages_directory()
             if saved_agent_names:
                 for role_key, name in saved_agent_names.items():
                     existing.saved_agent_names.setdefault(role_key, name)
@@ -332,6 +423,7 @@ class Workgroups(Mapping[str, Workgroup]):
             workgroup_name,
             saved_agent_names=saved_agent_names,
             saved_member_names=saved_member_names,
+            messages_directory=self._resolve_messages_directory(),
         )
         self.workgroups_by_name[workgroup_name] = created
         return created
@@ -357,6 +449,7 @@ class Workgroups(Mapping[str, Workgroup]):
         workgroup = Workgroup(
             workgroup_name,
             saved_agent_names=saved_agent_names,
+            messages_directory=self._resolve_messages_directory(),
         )
         self.workgroups_by_name[workgroup_name] = workgroup
         if agents:
@@ -432,3 +525,68 @@ class Workgroups(Mapping[str, Workgroup]):
             group.saved_inboxes.clear()
             for agent in group.agents.values():
                 agent.clear_pending_inbox()
+
+
+def _is_point_to_point_worker_notice_for_seat(
+    *,
+    workgroup_name: str,
+    agent_name: str,
+    sender: str,
+    message: str,
+    messages_directory: Path | None = None,
+) -> bool:
+    """Return whether a persisted worker-sent notice is a genuine 1-to-1 note for `agent_name`."""
+    body = strip_self_speaker_prefix(sender, message)
+    if not body:
+        return False
+
+    target_prefix, target_seat, _ = parse_member_seat_and_generation(agent_name)
+    first_line = body.splitlines()[0][:160]
+    if salutation_match := _LEADING_SALUTATION_RE.match(first_line):
+        addressed_seats = {
+            parse_member_seat_and_generation(tok)[:2]
+            for tok in _ADDRESSED_MEMBER_TOKEN_RE.findall(salutation_match.group("salutation"))
+        }
+        if len(addressed_seats) > 1 or (target_prefix, target_seat) not in addressed_seats:
+            return False
+
+    if _WORKER_BROADCAST_RE.search(body):
+        return False
+
+    if messages_directory is not None and messages_directory.is_dir():
+        has_persisted_channels = any(
+            (messages_directory / name).exists() for name in ("global.md", "workgroups", "direct")
+        )
+        if has_persisted_channels:
+            direct_dir = messages_directory / "direct"
+            if not direct_dir.is_dir():
+                return False
+            normalized_full = " ".join(message.split())
+            normalized_body = " ".join(body.split())
+            probes = tuple(dict.fromkeys(p for p in (normalized_full, normalized_body) if p))
+            matched_direct = False
+            for direct_file in sorted(direct_dir.glob("*.md")):
+                stem = direct_file.stem
+                if "--" in stem:
+                    file_wg, _, file_member = stem.partition("--")
+                    if file_wg != workgroup_name:
+                        continue
+                else:
+                    file_member = stem
+                cand_prefix, cand_seat, _ = parse_member_seat_and_generation(file_member)
+                same_seat = file_member == agent_name or (
+                    cand_prefix == target_prefix and cand_seat == target_seat and target_seat >= 1
+                )
+                if not same_seat:
+                    continue
+                with suppress(OSError, UnicodeError):
+                    channel_norm = " ".join(
+                        direct_file.read_text(encoding="utf-8", errors="replace").split()
+                    )
+                    if any(probe in channel_norm for probe in probes):
+                        matched_direct = True
+                        break
+            if not matched_direct:
+                return False
+
+    return True

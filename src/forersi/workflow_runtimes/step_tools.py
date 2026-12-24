@@ -38,6 +38,7 @@ __all__ = [
     "list_team_members",
     "send_team_message",
     "step_model_tool_name",
+    "strip_self_speaker_prefix",
 ]
 
 
@@ -157,6 +158,35 @@ def is_direct_oversight_sender(sender: str) -> bool:
     )
 
 
+def strip_self_speaker_prefix(sender: str, message: str) -> str:
+    """Strip redundant leading `{sender}:` or `{short_sender}：` tags from `message`."""
+    cleaned = message.strip()
+    if not cleaned:
+        return ""
+    raw_sender = sender.strip()
+    short_name = raw_sender.rsplit("/", 1)[-1].strip()
+    candidates = sorted(
+        {cand for cand in (raw_sender, short_name) if cand},
+        key=len,
+        reverse=True,
+    )
+    while candidates and cleaned:
+        low = cleaned.lower()
+        matched_len = 0
+        for candidate_prefix in candidates:
+            cand_low = candidate_prefix.lower()
+            if low.startswith((f"{cand_low}:", f"{cand_low}：")):
+                matched_len = len(candidate_prefix) + 1
+                break
+        if matched_len == 0:
+            break
+        remainder = cleaned[matched_len:].lstrip()
+        if not remainder:
+            break
+        cleaned = remainder
+    return cleaned
+
+
 def format_direct_speaker_note(
     sender: str,
     message: str,
@@ -164,21 +194,14 @@ def format_direct_speaker_note(
     multi_speaker: bool = False,
 ) -> str:
     """Format `message` without path prefixes, tagging short peer names only across mixed batches."""
-    cleaned = message.strip()
+    cleaned = strip_self_speaker_prefix(sender, message)
     if not cleaned:
         return ""
     raw_sender = sender.strip()
     short_name = raw_sender.rsplit("/", 1)[-1].strip()
-    for candidate_prefix in (raw_sender, short_name):
-        if candidate_prefix:
-            for sep in (":\n", ": "):
-                tag = f"{candidate_prefix}{sep}"
-                if cleaned.startswith(tag):
-                    cleaned = cleaned[len(tag) :].lstrip()
-                    break
     if not multi_speaker or is_direct_oversight_sender(raw_sender) or not short_name:
         return cleaned
-    if short_name.lower() in cleaned[:48].lower():
+    if re.match(rf"(?i)^{re.escape(short_name)}\s*[:：]", cleaned):
         return cleaned
     return f"{short_name}: {cleaned}"
 

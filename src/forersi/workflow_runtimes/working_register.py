@@ -9,7 +9,7 @@ three 100% prefix-KV-cache-safe physical boundaries across all four CLI harnesse
 `claude_code`, `antigravity`, `pi`):
   1. The end of every small-step `StateGraph` prompt (`ExplorerPoolDriver`, `RsiDefaultWorkflow`,
      `ForersiMaintainWorkflow`);
-  2. The end of the next prompt dispatched after context compaction or reconnect (`BaseAgent`);
+  2. The end of the next prompt dispatched after context compaction (`BaseAgent`);
   3. The end of any mid-turn `BaseAgent.preempt_and_steer` factual update.
 """
 
@@ -231,8 +231,21 @@ def read_operator_intent_snapshot(session_dir: Path) -> tuple[Path, str, int, st
     return intent_path, digest, revision, raw_text
 
 
+_TASK_REVISION_UPDATE_HEADING_RE = re.compile(
+    r"^##\s+\[[^\]]+\]\s+Task revision #(\d+) update\b",
+    flags=re.IGNORECASE,
+)
+_REVISION_FILE_NUM_RE = re.compile(r"^revision_(\d+)$")
+_GENERIC_INTENT_BOILERPLATE_HEADINGS = frozenset(
+    {
+        "### follow-up checks",
+        "### required downstream expansion",
+    }
+)
+
+
 def read_active_operator_intent_lines(shared_dir: Path) -> list[str]:
-    """Read root task requirements plus active user updates across revisions without dropping middle sections."""
+    """Read root task requirements, active revision state, and live user notes without superseded revision bloat."""
     intent_path = shared_dir / "operator_intent.md"
     if not intent_path.is_file():
         return []
@@ -240,37 +253,246 @@ def read_active_operator_intent_lines(shared_dir: Path) -> list[str]:
         raw = intent_path.read_text(encoding="utf-8", errors="replace").strip()
         if not raw:
             return []
-        sections = [sec.strip() for sec in re.split(r"\n(?=##\s+)", raw) if sec.strip()]
-        kept_lines: list[str] = []
-        seen_directive_norms: set[str] = set()
-        for sec_idx, section in enumerate(sections):
-            sec_lines = [line.rstrip() for line in section.splitlines() if line.strip()]
-            if not sec_lines:
+        preamble, blocks = _split_intent_sections(raw)
+        if not blocks:
+            return [line.rstrip() for line in raw.splitlines() if line.strip()]
+
+        kept_lines: list[str] = [line.rstrip() for line in preamble.splitlines() if line.strip()]
+        seen_boilerplate_norms: set[str] = set()
+        root_block, _ = blocks[0]
+        kept_lines.extend(
+            _strip_duplicate_intent_boilerplate(
+                root_block,
+                seen_boilerplate_norms=seen_boilerplate_norms,
+            )
+        )
+        if len(blocks) == 1:
+            return kept_lines
+
+        rev_block_indices: list[tuple[int, int]] = []
+        for idx in range(1, len(blocks)):
+            head_line = blocks[idx][0].splitlines()[0].strip()
+            if rev_match := _TASK_REVISION_UPDATE_HEADING_RE.match(head_line):
+                rev_block_indices.append((idx, int(rev_match.group(1))))
+
+        latest_rev = _read_latest_task_revision_submission(shared_dir.parent)
+        anchor_rev_idx = rev_block_indices[-1][0] if rev_block_indices else -1
+        collapsed_nums = [num for _, num in rev_block_indices]
+        rev_index_map = dict(rev_block_indices)
+
+        raw_rev_bytes = sum(len(blocks[idx][0].encode("utf-8")) for idx, _ in rev_block_indices)
+        consolidated_rev_lines: list[str] | None = None
+        if len(rev_block_indices) > 1:
+            if latest_rev is not None:
+                candidate_lines = _format_consolidated_task_revision_lines(
+                    latest_rev_num=latest_rev[0],
+                    latest_submission=latest_rev[1],
+                    collapsed_rev_nums=collapsed_nums,
+                    root_text=root_block,
+                )
+                candidate_bytes = sum(len(ln.encode("utf-8")) + 1 for ln in candidate_lines)
+                if candidate_lines and candidate_bytes < raw_rev_bytes:
+                    consolidated_rev_lines = candidate_lines
+            else:
+                latest_rev_lines = _strip_duplicate_intent_boilerplate(
+                    blocks[anchor_rev_idx][0],
+                    seen_boilerplate_norms=set(seen_boilerplate_norms),
+                )
+                consolidated_rev_lines = [
+                    (
+                        f"- (Superseded intermediate task revisions #{collapsed_nums[0]}..#{collapsed_nums[-2]} "
+                        "omitted; full audit history remains on disk in `shared/operator_intent.md`.)"
+                    ),
+                    *latest_rev_lines,
+                ]
+
+        latest_goal_rev_idx = -1
+        if consolidated_rev_lines is None and len(rev_block_indices) > 1:
+            for idx, _ in rev_block_indices:
+                if any(
+                    ln.lstrip().startswith("- Updated `goal`:")
+                    for ln in blocks[idx][0].splitlines()
+                ):
+                    latest_goal_rev_idx = idx
+
+        seen_non_rev_bodies: set[str] = {" ".join(root_block.partition("\n")[2].split()).lower()}
+
+        for idx in range(1, len(blocks)):
+            full_block, _ = blocks[idx]
+            if idx in rev_index_map:
+                if consolidated_rev_lines is not None:
+                    if idx == anchor_rev_idx:
+                        kept_lines.extend(consolidated_rev_lines)
+                else:
+                    cleaned_rev = _strip_duplicate_intent_boilerplate(
+                        full_block,
+                        seen_boilerplate_norms=seen_boilerplate_norms,
+                    )
+                    if latest_goal_rev_idx != -1 and idx != latest_goal_rev_idx:
+                        cleaned_rev = [
+                            ln
+                            for ln in cleaned_rev
+                            if not ln.lstrip().startswith("- Updated `goal`:")
+                        ]
+                    if len(cleaned_rev) > 1:
+                        kept_lines.extend(cleaned_rev)
                 continue
-            if sec_idx == 0:
-                kept_lines.extend(sec_lines)
-                for ln in sec_lines:
-                    if not ln.lstrip().startswith("#"):
-                        seen_directive_norms.add(" ".join(ln.lstrip("-* ").split()).lower())
+
+            cleaned_block_lines = _strip_duplicate_intent_boilerplate(
+                full_block,
+                seen_boilerplate_norms=seen_boilerplate_norms,
+            )
+            if len(cleaned_block_lines) <= 1:
                 continue
-            sec_heading = sec_lines[0]
-            unique_body: list[str] = []
-            for ln in sec_lines[1:]:
-                stripped = ln.strip()
-                if stripped.startswith("###"):
-                    unique_body.append(ln)
-                    continue
-                norm = " ".join(stripped.lstrip("-* ").split()).lower()
-                if not norm or norm in seen_directive_norms:
-                    continue
-                seen_directive_norms.add(norm)
-                unique_body.append(ln)
-            non_subhead = [ln for ln in unique_body if not ln.strip().startswith("###")]
-            if non_subhead:
-                kept_lines.append(sec_heading)
-                kept_lines.extend(unique_body)
+            body_norm = " ".join(" ".join(ln.split()) for ln in cleaned_block_lines[1:]).lower()
+            if not body_norm or body_norm in seen_non_rev_bodies:
+                continue
+            seen_non_rev_bodies.add(body_norm)
+            kept_lines.extend(cleaned_block_lines)
         return kept_lines
     return []
+
+
+def _read_latest_task_revision_submission(
+    session_dir: Path,
+) -> tuple[int, Mapping[str, object]] | None:
+    """Return `(revision_number, task_submission_mapping)` for the latest `runtime/task/revision_*.json`."""
+    task_dir = session_dir / WorkflowConfig.RUNTIME_DIR_NAME / "task"
+    if not task_dir.is_dir():
+        return None
+    numbered: list[tuple[int, Path]] = []
+    for path in task_dir.glob("revision_*.json"):
+        if match := _REVISION_FILE_NUM_RE.match(path.stem):
+            numbered.append((int(match.group(1)), path))
+    if not numbered:
+        return None
+    rev_num, latest_path = max(numbered, key=lambda item: item[0])
+    with suppress(OSError, UnicodeDecodeError, json.JSONDecodeError):
+        payload = json.loads(latest_path.read_text(encoding="utf-8"))
+        if isinstance(payload, Mapping):
+            nested = payload.get("task_submission")
+            sub = nested if isinstance(nested, Mapping) else payload
+            if isinstance(sub, Mapping):
+                return rev_num, sub
+    return None
+
+
+def _strip_duplicate_intent_boilerplate(
+    block_text: str,
+    *,
+    seen_boilerplate_norms: set[str],
+) -> list[str]:
+    """Drop repeated generic `Follow-up checks` / `Required downstream expansion` template tails."""
+    raw_lines = [ln.rstrip() for ln in block_text.splitlines() if ln.strip()]
+    if not raw_lines:
+        return []
+    kept: list[str] = []
+    idx = 0
+    while idx < len(raw_lines):
+        line = raw_lines[idx]
+        low = line.strip().lower()
+        if low in _GENERIC_INTENT_BOILERPLATE_HEADINGS:
+            tail: list[str] = []
+            cursor = idx + 1
+            while cursor < len(raw_lines) and not raw_lines[cursor].lstrip().startswith("### "):
+                tail.append(raw_lines[cursor])
+                cursor += 1
+            norm_tail = " ".join(" ".join(t.split()) for t in tail).lower()
+            if not norm_tail or norm_tail in seen_boilerplate_norms:
+                idx = cursor
+                continue
+            seen_boilerplate_norms.add(norm_tail)
+            kept.append(line)
+            kept.extend(tail)
+            idx = cursor
+            continue
+        kept.append(line)
+        idx += 1
+    return kept
+
+
+def _format_consolidated_task_revision_lines(
+    *,
+    latest_rev_num: int,
+    latest_submission: Mapping[str, object],
+    collapsed_rev_nums: Sequence[int],
+    root_text: str,
+) -> list[str]:
+    """Render one authoritative active-revision block replacing superseded intermediate revision deltas."""
+    ordered = sorted(set(collapsed_rev_nums))
+    superseded = [num for num in ordered if num < latest_rev_num] or ordered[:-1]
+    if len(superseded) >= 2:
+        sup_clause = (
+            f" (superseding intermediate task revisions #{superseded[0]}..#{superseded[-1]})"
+        )
+    elif len(superseded) == 1:
+        sup_clause = f" (superseding intermediate task revision #{superseded[0]})"
+    else:
+        sup_clause = ""
+
+    root_norm = " ".join(root_text.split())
+    root_line_norms = {
+        " ".join(ln.lstrip("-* ").split())
+        for ln in root_text.splitlines()
+        if ln.strip() and not ln.strip().startswith("```")
+    }
+    body_lines: list[str] = []
+    goal_now = str(latest_submission.get("goal") or "").strip()
+    if goal_now and " ".join(goal_now.split()) not in root_norm:
+        body_lines.append(f"- Active `goal`: {goal_now}")
+
+    constraints = latest_submission.get("constraints")
+    if isinstance(constraints, Mapping):
+        stops = constraints.get("stop_conditions")
+        if isinstance(stops, list) and stops:
+            for cond in stops:
+                cond_str = str(cond).strip()
+                if cond_str and " ".join(cond_str.split()) not in root_norm:
+                    body_lines.append(f"- Active stop condition: {cond_str}")
+        common = constraints.get("common_constraints")
+        if isinstance(common, Mapping) and common:
+            for key, val in common.items():
+                val_str = str(val).strip()
+                if val_str and " ".join(val_str.split()) not in root_norm:
+                    body_lines.append(f"- Active constraint (`{key}`): {val_str}")
+
+    raw_comments = latest_submission.get("task_comments")
+    comment_items: list[str] = []
+    if isinstance(raw_comments, str) and raw_comments.strip():
+        comment_items = [raw_comments.strip()]
+    elif isinstance(raw_comments, Sequence) and not isinstance(raw_comments, str | bytes):
+        comment_items = [
+            item.strip() for item in raw_comments if isinstance(item, str) and item.strip()
+        ]
+    new_comments: list[str] = []
+    for item in comment_items:
+        if " ".join(item.split()) in root_norm:
+            continue
+        substantive_lines = [
+            " ".join(sub.lstrip("-* ").split())
+            for sub in item.splitlines()
+            if sub.strip() and not sub.strip().startswith("```")
+        ]
+        if len(substantive_lines) >= 4:
+            overlap = sum(1 for ln in substantive_lines if ln in root_line_norms)
+            if overlap / len(substantive_lines) >= 0.85:
+                continue
+        new_comments.append(item)
+    if new_comments:
+        body_lines.append("Active `task_comments`:")
+        for item in new_comments:
+            body_lines.extend(
+                f"- {sub}" if sub_idx == 0 else f"  {sub}"
+                for sub_idx, sub in enumerate(item.splitlines())
+                if sub.strip()
+            )
+
+    if not body_lines:
+        return []
+    heading = (
+        f"## [Active revision #{latest_rev_num}] Consolidated task revision updates{sup_clause}"
+    )
+    return [heading, *body_lines]
 
 
 def _split_intent_sections(raw_text: str) -> tuple[str, list[tuple[str, str]]]:
@@ -652,6 +874,7 @@ def format_working_register_reminder(
     *,
     reanchor_paths: Sequence[Path] = (),
     require_self_read: bool = False,
+    compacted: bool = False,
 ) -> str:
     """Render `register_markdown` as a clean tail section preserving prefix KV-cache."""
     cleaned = register_markdown.strip()
@@ -660,15 +883,26 @@ def format_working_register_reminder(
     self_check_line = ""
     if require_self_read and reanchor_paths:
         joined = ", ".join(f"`{p}`" for p in reanchor_paths)
-        self_check_line = (
-            "\n\nBefore you settle this step: because context compacted or you are touching "
-            "core code, prompt, or doc files, use `git diff` only to locate changed paths and "
-            f"read {joined} in full alongside `shared/operator_intent.md`, the complete post-edit "
-            "target modules (plus their callers and consumers), full rendered prompts or doc "
-            "sections outside the diff, and raw runtime outputs in `artifacts/`. Share your "
-            "concrete technical findings plainly in your reply, then call "
-            "the active step exit tool in this same turn."
-        )
+        if compacted:
+            self_check_line = (
+                "\n\nBefore you settle this step: because your context just compacted (with active "
+                "`shared/operator_intent.md` requirements included inline above), use `git diff` "
+                f"only to locate changed paths and re-open {joined} as needed alongside the "
+                "complete post-edit target modules (plus their callers and consumers), full "
+                "rendered prompts or doc sections outside the diff, and raw runtime outputs in "
+                "`artifacts/`. Share your concrete technical findings plainly in your reply, then "
+                "call the active step exit tool in this same turn."
+            )
+        else:
+            self_check_line = (
+                "\n\nBefore you settle this step: because you are touching core code, prompt, or "
+                f"doc files, use `git diff` only to locate changed paths and read {joined} in full "
+                "(plus `shared/operator_intent.md` if not already fresh in context), the complete "
+                "post-edit target modules (plus their callers and consumers), full rendered "
+                "prompts or doc sections outside the diff, and raw runtime outputs in "
+                "`artifacts/`. Share your concrete technical findings plainly in your reply, then "
+                "call the active step exit tool in this same turn."
+            )
     return f"{cleaned}{self_check_line}"
 
 
@@ -760,6 +994,7 @@ def append_working_register_reminder(
         tail_body,
         reanchor_paths=reanchor_paths,
         require_self_read=require_read,
+        compacted=compaction_reanchor_due,
     )
     if not reminder:
         return prompt

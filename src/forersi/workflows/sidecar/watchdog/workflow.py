@@ -239,7 +239,7 @@ class SidecarWatchdogWorkflow(
         return prune_covered_directories(dirs)
 
     def compaction_reanchor_paths(self, agent: BaseAgent) -> tuple[Path, ...]:
-        """Prioritize monitored `<target_session>` (and managed inner) requirements and frontier files."""
+        """Prioritize monitored `<target_session>` (and managed inner) ledger and frontier files."""
         base_paths = list(super().compaction_reanchor_paths(agent))
         priority: list[Path] = []
         target_dir = self.resolve_target_session_dir()
@@ -250,12 +250,14 @@ class SidecarWatchdogWorkflow(
             if inner_dir is not None and inner_dir != target_dir:
                 scan_roots.append(inner_dir)
         for root_dir in scan_roots:
-            for candidate in (
-                operator_intent_file_path(root_dir),
+            candidates: list[Path] = [
                 decision_ledger_file_path(root_dir),
                 (root_dir / "shared" / "target_profile.md").resolve(),
                 (root_dir / EXPLORATIONS_DIR_NAME / FRONTIER_BRIEF_FILENAME).resolve(),
-            ):
+            ]
+            if target_dir is not None and root_dir != target_dir:
+                candidates.insert(0, operator_intent_file_path(root_dir))
+            for candidate in candidates:
                 if candidate.is_file() and candidate not in priority:
                     priority.append(candidate)
         for extra in base_paths:

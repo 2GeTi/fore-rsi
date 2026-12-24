@@ -1215,11 +1215,10 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         return overlay
 
     def default_compaction_reanchor_paths(self, target_agent: BaseAgent) -> tuple[Path, ...]:
-        """Return built-in Stigmergy priority paths re-read after conversation compaction."""
+        """Return built-in Stigmergy priority paths (excluding inline `operator_intent.md`) after compaction."""
         priority = [
             path
             for path in (
-                operator_intent_file_path(self.session_directory),
                 decision_ledger_file_path(self.session_directory),
                 self.target_profile_path,
                 self.research_corpus_path,
@@ -1230,7 +1229,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             if path.is_file()
         ]
         for extra in super().compaction_reanchor_paths(target_agent):
-            if len(priority) >= 7:
+            if len(priority) >= 6:
                 break
             if extra not in priority:
                 priority.append(extra)

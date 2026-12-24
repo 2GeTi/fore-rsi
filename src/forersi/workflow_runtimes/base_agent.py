@@ -378,7 +378,7 @@ class BaseAgent:
 
     @property
     def reanchor_due(self) -> bool:
-        """Return `True` when a new compaction, reconnect, or pending `Turn1Briefing` requires full principle & `operator_intent.md` re-anchoring."""
+        """Return `True` when a new compaction or pending `Turn1Briefing` requires full principle & `operator_intent.md` re-anchoring."""
         return (
             self.observed_compaction_events > self.last_reanchored_compaction_events
             or self.compaction_detected_since_last_step
@@ -388,13 +388,20 @@ class BaseAgent:
     def compaction_reanchor_paths(self) -> tuple[Path, ...]:
         """Return workflow reference files this role may re-read after compaction or rotation.
 
-        Blind `Checker` roles always return `()` so derived briefs or author state cards never
-        leak into fresh zero-poisoning verification passes.
+        Excludes `shared/operator_intent.md` because active task requirements are already
+        inlined directly into the post-compaction or Turn-1 prompt. Blind `Checker` roles
+        always return `()` so derived briefs or author state cards never leak into fresh
+        zero-poisoning verification passes.
         """
         if self.role_name == "Checker":
             return ()
+        inlined_intent = (
+            self.resolve_operator_intent_session_dir() / "shared" / "operator_intent.md"
+        ).resolve()
         return tuple(
-            path for path in self.base_workflow.compaction_reanchor_paths(self) if path.is_file()
+            path
+            for path in self.base_workflow.compaction_reanchor_paths(self)
+            if path.is_file() and path.resolve() != inlined_intent
         )
 
     def handoff_state_lines(self) -> tuple[str, ...]:
@@ -1616,7 +1623,8 @@ class BaseAgent:
                     self.base_workflow.set_harness_auth_required(
                         self.agent_runtime.harness_name, False
                     )
-                    self.compaction_detected_since_last_step = True
+                    if not self.agent_runtime.has_saved_conversation():
+                        self.clear_prompt_observation_state()
                     if self.state != AgentState.RUNNING:
                         self.state = AgentState.READY
                     logger.info(
@@ -1682,7 +1690,8 @@ class BaseAgent:
             if not reconnected:
                 await self.set_state(AgentState.FAILED)
                 raise typed_error from error
-            self.compaction_detected_since_last_step = True
+            if not self.agent_runtime.has_saved_conversation():
+                self.clear_prompt_observation_state()
             self.state = AgentState.READY
             return attempt, False
 
@@ -1749,7 +1758,8 @@ class BaseAgent:
         if not reconnected:
             return False
         self.base_workflow.set_harness_auth_required(self.agent_runtime.harness_name, False)
-        self.compaction_detected_since_last_step = True
+        if not self.agent_runtime.has_saved_conversation():
+            self.clear_prompt_observation_state()
         self.state = AgentState.READY
         logger.info(
             "Rotated {} account from {} to {} after session sign-in expired on {}",
@@ -2085,7 +2095,7 @@ class BaseAgent:
         self.observed_call_count = max(0, call_count)
 
     def consume_compaction_notice(self) -> bool:
-        """Return whether compaction or reconnect occurred since the previous step and clear the flag."""
+        """Return whether context compaction occurred since the previous step and clear the flag."""
         was_compacted = self.compaction_detected_since_last_step
         self.compaction_detected_since_last_step = False
         return was_compacted

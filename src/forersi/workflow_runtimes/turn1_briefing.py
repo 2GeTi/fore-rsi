@@ -418,21 +418,28 @@ def render_turn1_briefing_markdown(
 
 
 def build_agent_compaction_note(agent: BaseAgent, *, max_bytes: int = 1024) -> str:
-    """Build a compact (`<= 1 KB`) natural on-disk re-anchor reminder after compaction or reconnect."""
+    """Build a compact (`<= 1 KB`) natural re-anchor reminder after genuine context compaction."""
     msg = (
-        "Your earlier conversation context was just compacted or reconnected. Re-open "
-        "`shared/operator_intent.md`, the primary source/artifact/log files you are working on, "
-        "and the relevant principle guides on disk before acting so no task requirements or "
-        "verified facts are lost."
+        "Your earlier conversation context was just compacted. Active task requirements from "
+        "`shared/operator_intent.md` are included inline below; re-open as needed the primary "
+        "source, artifact, or log files you are working on and the relevant principle guides on "
+        "disk before acting so verified facts stay exact."
     )
     head = format_agent_focus_headline(agent, msg)
-    return render_turn1_briefing_markdown(
-        head,
-        (),
-        agent.compaction_reanchor_paths(),
-        include_core_principles=False,
-        max_bytes=max_bytes,
-    )
+    refs = list(agent.compaction_reanchor_paths())
+    if not refs:
+        return utf8_clip(head, max_bytes)
+    prefix = "Session reference files on disk (open as needed): "
+    head_bytes = len(head.encode("utf-8"))
+    if head_bytes + 2 + len(prefix.encode("utf-8")) >= max_bytes:
+        return utf8_clip(head, max_bytes)
+    footer_cap = max_bytes - head_bytes - 2
+    kept = list(refs)
+    footer = prefix + ", ".join(f"`{p}`" for p in kept)
+    while len(kept) > 1 and len(footer.encode("utf-8")) > footer_cap:
+        kept.pop()
+        footer = prefix + ", ".join(f"`{p}`" for p in kept) + f" (+{len(refs) - len(kept)} more)"
+    return utf8_clip(f"{head}\n\n{utf8_clip(footer, footer_cap)}", max_bytes)
 
 
 def observe_agent_prompt_tokens(

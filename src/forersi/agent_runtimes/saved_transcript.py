@@ -871,6 +871,46 @@ def format_transient_continuation_notice(count: int, *, is_zh: bool) -> str:
     return f"\x1b[2m{text}\x1b[0m"
 
 
+def format_transcript_user_turn(
+    raw_text: str,
+    *,
+    attribution: TurnAttributionIndex | None,
+    make_fold: Callable[[list[str]], str],
+    is_zh: bool,
+) -> str:
+    """Render one incoming turn as a minimal single-line foldable speaker prefix."""
+    raw_lines = [ln.rstrip() for ln in raw_text.splitlines()]
+    if not any(ln.strip() for ln in raw_lines):
+        return ""
+    raw_speaker = attribution.resolve_speaker(raw_text) if attribution is not None else None
+    speaker_label = display_speaker_label(raw_speaker, is_zh=is_zh)
+    full_lines = _strip_leading_speaker_prefix(
+        raw_lines,
+        raw_speaker=raw_speaker,
+        speaker_label=speaker_label,
+    )
+    non_empty = [ln.strip() for ln in full_lines if ln.strip()]
+    if not non_empty:
+        return ""
+    skip_task_header = raw_speaker in (None, "", "workflow", "system", "host")
+    head_line = _pick_user_turn_headline(full_lines, skip_task_header=skip_task_header)
+    head = head_line[:140]
+    colon = "：" if is_zh else ": "
+    extra = ""
+    if len(non_empty) > 1:
+        extra = (
+            f" \x1b[2m(+{len(non_empty) - 1} 行)\x1b[0m"
+            if is_zh
+            else f" \x1b[2m(+{len(non_empty) - 1} lines)\x1b[0m"
+        )
+    marker = (
+        make_fold(full_lines)
+        if (len(non_empty) > 1 or len(head_line) > 140 or len(full_lines) > 1)
+        else ""
+    )
+    return f"{marker}\x1b[1;36m{speaker_label}{colon}\x1b[0m\x1b[1m{head}\x1b[0m{extra}"
+
+
 def _pick_user_turn_headline(lines: Sequence[str], *, skip_task_header: bool) -> str:
     """Select the primary human-readable headline for a collapsed turn summary row."""
     non_empty = [ln.strip() for ln in lines if ln.strip()]
@@ -903,37 +943,68 @@ def _pick_user_turn_headline(lines: Sequence[str], *, skip_task_header: bool) ->
     return non_empty[0].lstrip("# ").strip() or non_empty[0]
 
 
-def format_transcript_user_turn(
-    raw_text: str,
+def _strip_leading_speaker_prefix(
+    lines: Sequence[str],
     *,
-    attribution: TurnAttributionIndex | None,
-    make_fold: Callable[[list[str]], str],
-    is_zh: bool,
-) -> str:
-    """Render one incoming turn as a minimal single-line foldable speaker prefix."""
-    full_lines = [ln.rstrip() for ln in raw_text.splitlines()]
-    non_empty = [ln.strip() for ln in full_lines if ln.strip()]
-    if not non_empty:
-        return ""
-    raw_speaker = attribution.resolve_speaker(raw_text) if attribution is not None else None
-    speaker_label = display_speaker_label(raw_speaker, is_zh=is_zh)
-    skip_task_header = raw_speaker in (None, "", "workflow", "system", "host")
-    head_line = _pick_user_turn_headline(full_lines, skip_task_header=skip_task_header)
-    head = head_line[:140]
-    colon = "：" if is_zh else ": "
-    extra = ""
-    if len(non_empty) > 1:
-        extra = (
-            f" \x1b[2m(+{len(non_empty) - 1} 行)\x1b[0m"
-            if is_zh
-            else f" \x1b[2m(+{len(non_empty) - 1} lines)\x1b[0m"
-        )
-    marker = (
-        make_fold(full_lines)
-        if (len(non_empty) > 1 or len(head_line) > 140 or len(full_lines) > 1)
-        else ""
-    )
-    return f"{marker}\x1b[1;36m{speaker_label}{colon}\x1b[0m\x1b[1m{head}\x1b[0m{extra}"
+    raw_speaker: str | None,
+    speaker_label: str,
+) -> list[str]:
+    """Strip redundant leading `{speaker}:` / `{speaker}：` prefixes matching the attributed speaker."""
+    cleaned = [ln.rstrip() for ln in lines]
+    first_idx = next((idx for idx, ln in enumerate(cleaned) if ln.strip()), None)
+    if first_idx is None:
+        return cleaned
+
+    tokens: list[str] = []
+    if raw_speaker is not None:
+        raw_clean = raw_speaker.strip()
+        short_clean = raw_clean.rsplit("/", 1)[-1].strip()
+        short_low = short_clean.lower()
+        for candidate in (raw_clean, short_clean):
+            if candidate and candidate not in tokens:
+                tokens.append(candidate)
+        if short_low in ("", "workflow", "system", "host"):
+            for alias in ("workflow", "工作流"):
+                if alias not in tokens:
+                    tokens.append(alias)
+        elif short_low in ("you", "user", "operator", "human"):
+            for alias in ("you", "operator", "user", "你"):
+                if alias not in tokens:
+                    tokens.append(alias)
+    label_clean = speaker_label.strip()
+    if label_clean and label_clean not in tokens:
+        tokens.append(label_clean)
+    if not tokens:
+        return cleaned
+
+    ordered_tokens = sorted(tokens, key=len, reverse=True)
+    head_line = cleaned[first_idx]
+    stripped_any = False
+    while True:
+        probe = head_line.lstrip()
+        probe_low = probe.lower()
+        matched_len = 0
+        for token in ordered_tokens:
+            tok_low = token.lower()
+            if probe_low.startswith((f"{tok_low}:", f"{tok_low}：")):
+                matched_len = len(token) + 1
+                break
+        if matched_len == 0:
+            break
+        head_line = probe[matched_len:].lstrip(" \t")
+        stripped_any = True
+
+    if not stripped_any:
+        return cleaned
+    if head_line.strip():
+        cleaned[first_idx] = head_line
+        return cleaned
+    if any(ln.strip() for ln in cleaned[first_idx + 1 :]):
+        remainder = cleaned[first_idx + 1 :]
+        while remainder and not remainder[0].strip():
+            remainder.pop(0)
+        return remainder
+    return [ln.rstrip() for ln in lines]
 
 
 def trim_dormant_body_lines_to_byte_cap(raw_body: str, max_bytes: int, *, is_zh: bool) -> str:
