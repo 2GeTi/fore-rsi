@@ -708,7 +708,12 @@ class BaseWorkflow(ABC):
         if not self.standby or is_active:
             return False
         now = time.monotonic()
-        if now - self.standby_last_client_check < 0.5:
+        check_interval = (
+            2.0
+            if (self.standby_saw_attached_client and self.standby_unattached_since is None)
+            else 0.5
+        )
+        if now - self.standby_last_client_check < check_interval:
             return False
         self.standby_last_client_check = now
         from forersi.utils.terminal import terminal_attached_clients

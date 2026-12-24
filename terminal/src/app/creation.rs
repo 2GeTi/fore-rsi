@@ -219,7 +219,7 @@ impl App {
                 .tabs
                 .iter()
                 .flat_map(|tab| tab.layout.pane_ids().into_iter())
-                .filter_map(|pane_id| self.pane_info(ws_idx, pane_id))
+                .filter_map(|pane_id| self.pane_runtime_info(ws_idx, pane_id))
                 .collect())
         } else {
             Ok(self
@@ -231,7 +231,7 @@ impl App {
                     ws.tabs
                         .iter()
                         .flat_map(|tab| tab.layout.pane_ids().into_iter())
-                        .filter_map(move |pane_id| self.pane_info(ws_idx, pane_id))
+                        .filter_map(move |pane_id| self.pane_runtime_info(ws_idx, pane_id))
                 })
                 .collect())
         }
@@ -339,14 +339,19 @@ impl App {
     ) -> Option<crate::api::types::PaneInfo> {
         let ws = self.state.workspaces.get(ws_idx)?;
         let tab = ws.tabs.get(tab_idx)?;
-        self.pane_info(ws_idx, tab.root_pane)
+        self.pane_runtime_info(ws_idx, tab.root_pane)
     }
 
     pub(crate) fn dormant_pane_snapshot(
         &self,
         ws_idx: usize,
         pane_id: crate::layout::PaneId,
-    ) -> Option<(&crate::terminal::TerminalState, &str, ratatui::layout::Rect)> {
+    ) -> Option<(
+        &crate::terminal::TerminalState,
+        &str,
+        ratatui::layout::Rect,
+        crate::pane::ScrollMetrics,
+    )> {
         let terminal_id = self
             .state
             .workspaces
@@ -387,16 +392,16 @@ impl App {
                     ratatui::layout::Rect::new(0, 0, 80, 24)
                 }
             });
-        let (inner_rect, _, _) = crate::ui::dormant_pane_layout_and_metrics(
+        let (inner_rect, _, metrics) = crate::ui::dormant_pane_layout_and_metrics(
             raw,
             pane_area,
             self.state.pane_scrollbars,
             terminal.dormant_scroll_offset,
         );
-        Some((terminal, raw, inner_rect))
+        Some((terminal, raw, inner_rect, metrics))
     }
 
-    pub(super) fn pane_info(
+    pub(super) fn pane_runtime_info(
         &self,
         ws_idx: usize,
         pane_id: crate::layout::PaneId,
@@ -406,21 +411,21 @@ impl App {
             .state
             .runtime_for_pane_in_workspace(&self.terminal_runtimes, ws_idx, pane_id)
             .and_then(|runtime| runtime.scroll_metrics())
-            .or_else(|| {
-                let (terminal, raw, inner_rect) = self.dormant_pane_snapshot(ws_idx, pane_id)?;
-                let (_, _, metrics) = crate::ui::dormant_pane_layout_and_metrics(
-                    raw,
-                    inner_rect,
-                    false,
-                    terminal.dormant_scroll_offset,
-                );
-                Some(metrics)
-            })
-            .map(|metrics| crate::api::types::PaneScrollInfo {
-                offset_from_bottom: metrics.offset_from_bottom as u64,
-                max_offset_from_bottom: metrics.max_offset_from_bottom as u64,
-                viewport_rows: metrics.viewport_rows as u64,
-            });
+            .map(pane_scroll_info);
+        Some(pane)
+    }
+
+    pub(super) fn pane_info(
+        &self,
+        ws_idx: usize,
+        pane_id: crate::layout::PaneId,
+    ) -> Option<crate::api::types::PaneInfo> {
+        let mut pane = self.pane_runtime_info(ws_idx, pane_id)?;
+        if pane.scroll.is_none() && pane.dormant {
+            pane.scroll = self
+                .dormant_pane_snapshot(ws_idx, pane_id)
+                .map(|(_, _, _, metrics)| pane_scroll_info(metrics));
+        }
         Some(pane)
     }
 
@@ -519,6 +524,14 @@ impl App {
                     is_linked_worktree: space.is_linked_worktree,
                 }),
         }
+    }
+}
+
+fn pane_scroll_info(metrics: crate::pane::ScrollMetrics) -> crate::api::types::PaneScrollInfo {
+    crate::api::types::PaneScrollInfo {
+        offset_from_bottom: metrics.offset_from_bottom as u64,
+        max_offset_from_bottom: metrics.max_offset_from_bottom as u64,
+        viewport_rows: metrics.viewport_rows as u64,
     }
 }
 

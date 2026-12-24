@@ -34,6 +34,18 @@ impl Drop for SpawnedHerdr {
     fn drop(&mut self) {
         let pid = self.child.process_id();
         support::stop_spawned_herdr(&mut *self.child);
+        if let Some(pid) = pid {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < deadline {
+                let mut status = 0;
+                let result =
+                    unsafe { libc::waitpid(pid as libc::pid_t, &mut status, libc::WNOHANG) };
+                if result == pid as libc::pid_t || result == -1 {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+        }
         unregister_spawned_herdr_pid(pid);
     }
 }
@@ -63,6 +75,7 @@ fn spawn_server_with_env(
 ) -> SpawnedHerdr {
     fs::create_dir_all(config_home.join("herdr")).unwrap();
     fs::create_dir_all(runtime_dir).unwrap();
+    register_runtime_dir(runtime_dir);
     fs::write(
         config_home.join("herdr/config.toml"),
         "onboarding = false\n",
@@ -107,6 +120,7 @@ fn spawn_named_session_server(
 ) -> SpawnedHerdr {
     fs::create_dir_all(config_home.join("herdr-dev")).unwrap();
     fs::create_dir_all(runtime_dir).unwrap();
+    register_runtime_dir(runtime_dir);
     fs::write(
         config_home.join("herdr-dev/config.toml"),
         "onboarding = false\n",
@@ -142,6 +156,7 @@ fn spawn_named_session_server(
 fn spawn_default_session_server(config_home: &Path, runtime_dir: &Path) -> SpawnedHerdr {
     fs::create_dir_all(config_home.join("herdr-dev")).unwrap();
     fs::create_dir_all(runtime_dir).unwrap();
+    register_runtime_dir(runtime_dir);
     fs::write(
         config_home.join("herdr-dev/config.toml"),
         "onboarding = false\n",
@@ -184,6 +199,7 @@ fn spawn_server_with_args_and_socket_env(
 ) -> SpawnedHerdr {
     fs::create_dir_all(config_home.join("herdr-dev")).unwrap();
     fs::create_dir_all(runtime_dir).unwrap();
+    register_runtime_dir(runtime_dir);
     fs::write(
         config_home.join("herdr-dev/config.toml"),
         "onboarding = false\n",
@@ -277,7 +293,26 @@ fn try_request(
 }
 
 fn request(socket_path: &Path, request: serde_json::Value) -> serde_json::Value {
-    try_request(socket_path, request).unwrap_or_else(|err| panic!("{}", err.message))
+    let is_stop = request.get("method").and_then(|v| v.as_str()) == Some("server.stop");
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let response = loop {
+        match try_request(socket_path, request.clone()) {
+            Ok(value) => break value,
+            Err(err) if err.retryable && !is_stop && Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(25));
+            }
+            Err(err) => panic!("{}", err.message),
+        }
+    };
+    if is_stop {
+        let stop_deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < stop_deadline
+            && (socket_path.exists() || UnixStream::connect(socket_path).is_ok())
+        {
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+    response
 }
 
 fn assert_ok(response: serde_json::Value) {
@@ -376,6 +411,7 @@ fn wait_for_pid_marker(path: &Path, timeout: Duration) -> u32 {
 
 #[test]
 fn pid_marker_waits_for_complete_line() {
+    let _lock = test_lock();
     let base = unique_test_dir();
     fs::create_dir_all(&base).unwrap();
     let marker = base.join("child.pid");

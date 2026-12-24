@@ -268,13 +268,11 @@ mod tests {
     fn stream_pair() -> (LocalStream, LocalStream) {
         #[cfg(unix)]
         use interprocess::local_socket::traits::Listener as _;
+        static NEXT_SOCKET_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let path = std::env::temp_dir().join(format!(
             "hhs-{}-{:x}.sock",
             std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
+            NEXT_SOCKET_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
         let listener = crate::ipc::bind_private_local_listener(&path).unwrap();
         let client = crate::ipc::connect_local_stream(&path).unwrap();

@@ -1770,10 +1770,10 @@ fn fore_rsi_sidebar_footer_actions_and_bilingual_chrome() {
             .expect("light buffer");
         let pause_cell = &light_buf[(state.hits.sidebar_pause.x + 2, state.hits.sidebar_pause.y)];
         assert_eq!(pause_cell.fg, ratatui::style::Color::Rgb(146, 64, 14));
-        assert_eq!(pause_cell.bg, state.config.palette.active_row_bg);
+        assert_eq!(pause_cell.bg, state.config.palette.sidebar_bg);
 
-        // Under `Palette::terminal()` (ANSI `DarkGray`) + `HostAppearance::Light`, pills must use
-        // a guaranteed soft light RGB fill (`#e6e9ef`) rather than dark-on-dark `Color::DarkGray`.
+        // Under `Palette::terminal()` + `HostAppearance::Light`, bracketed sidebar buttons inherit
+        // `Color::Reset` from the clean sidebar background rather than painting muddy gray boxes.
         state.config.palette = Palette::terminal();
         let ansi_light_frame = state
             .compose(106, 24)
@@ -1785,10 +1785,7 @@ fn fore_rsi_sidebar_footer_actions_and_bilingual_chrome() {
         let ansi_pause_cell =
             &ansi_light_buf[(state.hits.sidebar_pause.x + 2, state.hits.sidebar_pause.y)];
         assert_eq!(ansi_pause_cell.fg, ratatui::style::Color::Rgb(146, 64, 14));
-        assert_eq!(
-            ansi_pause_cell.bg,
-            ratatui::style::Color::Rgb(230, 233, 239)
-        );
+        assert_eq!(ansi_pause_cell.bg, ratatui::style::Color::Reset);
 
         state.config.palette = prev_palette;
         state.host_appearance = None;

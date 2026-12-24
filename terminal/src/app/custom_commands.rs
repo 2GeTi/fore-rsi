@@ -297,7 +297,7 @@ impl App {
                 .runtime_for_pane_in_workspace(&self.terminal_runtimes, ws_idx, pane_id)
         {
             runtime.recent_unwrapped_text_snapshot(usize::MAX).text
-        } else if let Some((_, raw, _)) = self.dormant_pane_snapshot(ws_idx, pane_id) {
+        } else if let Some((_, raw, _, _)) = self.dormant_pane_snapshot(ws_idx, pane_id) {
             crate::app::api::panes::strip_ansi_codes(raw)
         } else {
             return Err(std::io::Error::other(

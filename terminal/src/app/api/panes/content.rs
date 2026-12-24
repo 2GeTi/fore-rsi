@@ -101,7 +101,9 @@ impl App {
             self.state
                 .runtime_for_pane_in_workspace(&self.terminal_runtimes, ws_idx, pane_id)
         else {
-            if let Some((terminal, raw, inner_rect)) = self.dormant_pane_snapshot(ws_idx, pane_id) {
+            if let Some((terminal, raw, inner_rect, _)) =
+                self.dormant_pane_snapshot(ws_idx, pane_id)
+            {
                 let expected_rev = terminal.revision.saturating_mul(2);
                 if params
                     .content_revision
@@ -190,7 +192,9 @@ impl App {
             self.state
                 .runtime_for_pane_in_workspace(&self.terminal_runtimes, ws_idx, pane_id)
         else {
-            if let Some((terminal, raw, inner_rect)) = self.dormant_pane_snapshot(ws_idx, pane_id) {
+            if let Some((terminal, raw, inner_rect, _)) =
+                self.dormant_pane_snapshot(ws_idx, pane_id)
+            {
                 let expected_rev = terminal.revision.saturating_mul(2);
                 if params
                     .content_revision
@@ -337,7 +341,9 @@ impl App {
             self.state
                 .runtime_for_pane_in_workspace(&self.terminal_runtimes, ws_idx, pane_id)
         else {
-            if let Some((terminal, raw, inner_rect)) = self.dormant_pane_snapshot(ws_idx, pane_id) {
+            if let Some((terminal, raw, inner_rect, _)) =
+                self.dormant_pane_snapshot(ws_idx, pane_id)
+            {
                 let expected_rev = terminal.revision.saturating_mul(2);
                 if expected_rev != params.content_revision {
                     return encode_error(id, "stale_content", "pane content changed");
@@ -744,13 +750,9 @@ impl App {
             self.state
                 .runtime_for_pane_in_workspace(&self.terminal_runtimes, ws_idx, pane_id)
         else {
-            if let Some((terminal, raw, inner_rect)) = self.dormant_pane_snapshot(ws_idx, pane_id) {
-                let (_, _, metrics) = crate::ui::dormant_pane_layout_and_metrics(
-                    raw,
-                    inner_rect,
-                    false,
-                    terminal.dormant_scroll_offset,
-                );
+            if let Some((terminal, raw, inner_rect, metrics)) =
+                self.dormant_pane_snapshot(ws_idx, pane_id)
+            {
                 let current_offset = Some(metrics.offset_from_bottom as u64);
                 if params
                     .offset_from_bottom

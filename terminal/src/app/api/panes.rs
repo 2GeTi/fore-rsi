@@ -212,7 +212,7 @@ impl App {
                 self.render_dirty.request_generic();
                 self.render_notify.notify_one();
                 let pane = self
-                    .pane_info(ws_idx, pane_id)
+                    .pane_runtime_info(ws_idx, pane_id)
                     .expect("managed pane should have metadata");
                 return encode_success(id, ResponseResult::PaneInfo { pane });
             }
@@ -615,7 +615,7 @@ impl App {
             self.emit_tab_created_events(ws_idx, tab_idx);
         }
         Ok(self
-            .pane_info(ws_idx, pane_id)
+            .pane_runtime_info(ws_idx, pane_id)
             .expect("new managed pane should have metadata"))
     }
 
