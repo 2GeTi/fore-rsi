@@ -593,6 +593,27 @@ def stage_merged_codex_home(
     merged_home.mkdir(mode=0o700, parents=True, exist_ok=True)
     source_home = real_codex_home.expanduser().resolve()
 
+    # A resumed member may still mirror a different profile, including credentials
+    # absent from the new home. Retire only same-name links, never local files.
+    linked_home = source_home
+    with os.scandir(merged_home) as entries:
+        for member in entries:
+            if not member.is_symlink():
+                continue
+            target = Path(os.readlink(member.path))
+            if (
+                not target.is_absolute()
+                or target.name != member.name
+                or target.parent == linked_home
+            ):
+                continue
+            # Windows readlink can return an extended path for the same directory.
+            with suppress(FileNotFoundError):
+                if target.parent.samefile(source_home):
+                    linked_home = target.parent
+                    continue
+            Path(member.path).unlink()
+
     if source_home.is_dir():
         with suppress(OSError):
             for entry in source_home.iterdir():
@@ -602,9 +623,7 @@ def stage_merged_codex_home(
                     or entry.name.endswith(".lock")
                 ):
                     continue
-                dest = merged_home / entry.name
-                if not dest.exists() and not dest.is_symlink():
-                    _symlink_or_copy_entry(entry, dest)
+                _symlink_or_copy_entry(entry, merged_home / entry.name)
 
     merged_skills = merged_home / "skills"
     if merged_skills.exists() or merged_skills.is_symlink():
@@ -1044,7 +1063,7 @@ def _link_or_copy_skill_directory(source_dir: Path, target_dir: Path) -> None:
 
 def _symlink_or_copy_entry(source: Path, destination: Path) -> None:
     """Symlink `source` at `destination`, falling back to copying on platforms without symlink rights."""
-    if destination.exists() or destination.is_symlink():
+    if destination.is_symlink() or destination.exists():
         return
     try:
         os.symlink(source, destination, target_is_directory=source.is_dir())

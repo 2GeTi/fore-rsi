@@ -198,6 +198,7 @@ class CodexAppServer:
         # drain remaining stderr lines asynchronously into debug logs.
         stderr = self.process.stderr
         assert stderr is not None
+        phase = "listener discovery"
         try:
             async with asyncio.timeout(30):
                 try:
@@ -210,6 +211,7 @@ class CodexAppServer:
                 port = int(await read_stream_line(stderr))
                 self.url = f"ws://127.0.0.1:{port}"
                 self.diagnostics = asyncio.create_task(self.read_diagnostics(stderr))
+                phase = "WebSocket connection"
                 self.connection = await connect(
                     self.url,
                     additional_headers={"Authorization": f"Bearer {self.token}"},
@@ -217,6 +219,7 @@ class CodexAppServer:
                     max_size=None,
                 )
                 self.reader = asyncio.create_task(self.read_messages(self.connection))
+                phase = "initialize"
                 initialized = await self.request(
                     "initialize",
                     {
@@ -230,6 +233,7 @@ class CodexAppServer:
                 )
                 self.codex_home = Path(initialized["codexHome"])
                 await self.connection.send(json.dumps({"method": "initialized", "params": {}}))
+                phase = "skill root registration"
                 resolved_skill_paths = [
                     Path(root).expanduser().resolve()
                     for root in dict.fromkeys(skill_roots)
@@ -247,8 +251,10 @@ class CodexAppServer:
                             "relying on member-isolated CODEX_HOME/skills.",
                             exc,
                         )
-        except BaseException:
+        except BaseException as error:
             await self.close()
+            if isinstance(error, TimeoutError):
+                raise TimeoutError(f"Codex app-server timed out during {phase}") from error
             raise
 
     async def open_member(
