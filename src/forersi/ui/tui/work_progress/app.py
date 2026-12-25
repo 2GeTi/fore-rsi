@@ -202,6 +202,10 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         Binding("l,right_square_bracket", "pan_graph_horizontal(16)", show=False),
         Binding("H", "pan_graph_horizontal(-40)", show=False),
         Binding("L", "pan_graph_horizontal(40)", show=False),
+        Binding("y", "cycle_chart_y_mode(1)", show=False),
+        Binding("Y", "cycle_chart_y_mode(-1)", show=False),
+        Binding("x", "cycle_chart_axis(1)", show=False),
+        Binding("X", "cycle_chart_axis(-1)", show=False),
     ]
 
     CSS = WORK_PROGRESS_APP_CSS
@@ -840,6 +844,8 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             self.graph.initial_viewport_centered = False
         if hasattr(self, "charts_view"):
             self.charts_view.reset_for_session()
+        self.details.overview_static_cache = None
+        self.details.overview_benchmark_cache = None
         self.details.reset_node_state()
 
     async def action_open_inner_session(
@@ -1317,6 +1323,29 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
     def action_set_chart_axis(self, axis: str) -> None:
         """Switch X-axis mode (`'time'`, `'step'`, `'cost'`, `'calls'`, `'tokens'`, `'compute'`)."""
         self.charts_view.set_axis_mode(axis)
+
+    def action_cycle_chart_axis(self, delta: int = 1) -> None:
+        """Step forward or backward across chart X-axes (`x` / `X`) when `Progress charts` is active."""
+        if self.active_graph_mode == "charts":
+            self.charts_view.cycle_axis_mode(delta)
+
+    def action_set_chart_y_mode(self, mode: str) -> None:
+        """Switch Y-axis scale (`'raw'`, `'gain_pct'`, `'multiple'`) across charts and `Overview`."""
+        if (
+            self.charts_view.set_y_mode(mode)
+            and self.details_visible
+            and self.details.tab == "overview-tab"
+        ):
+            self.details.show_selection()
+
+    def action_cycle_chart_y_mode(self, delta: int = 1) -> None:
+        """Cycle Y-axis scale (`y` / `Y`) across `Raw`, `Gain %`, and `Multiple ×`."""
+        if (
+            self.charts_view.cycle_y_mode(delta)
+            and self.details_visible
+            and self.details.tab == "overview-tab"
+        ):
+            self.details.show_selection()
 
     def action_set_chart_kind(self, kind: str) -> None:
         """Switch active chart view between `'milestones'` and `'search'`."""
@@ -1861,6 +1890,9 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             if hasattr(self, "details"):
                 self.details.file_cache.clear()
                 self.details.pane_signatures.clear()
+                self.details.pane_render_history.clear()
+                self.details.overview_static_cache = None
+                self.details.overview_benchmark_cache = None
                 await self.details.refresh_file()
                 self.details.show_selection()
             if hasattr(self, "charts_view"):

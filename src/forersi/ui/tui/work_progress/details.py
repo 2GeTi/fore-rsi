@@ -147,6 +147,12 @@ class ProgressDetails(Vertical):
         self.markdown_cache: dict[str, Markdown] = {}
         self.disclosed_lines_cache: dict[tuple[object, ...], list[list[Segment]]] = {}
         self.pane_signatures: dict[str, object] = {}
+        self.pane_render_history: dict[str, list[tuple[object, int, RenderableType]]] = {}
+        self.overview_static_cache: (
+            tuple[object, list[RenderableType], list[RenderableType]] | None
+        ) = None
+        self.overview_benchmark_cache: tuple[object, object] | None = None
+        self._next_render_token: int = 1
         self.last_resize_width: int = -1
         self.read_error = ""
 
@@ -216,6 +222,22 @@ class ProgressDetails(Vertical):
         """Keep horizontal trackpad ticks over `#details` isolated from `#graphs`."""
         event.stop()
 
+    def _lookup_cached_pane_render(
+        self,
+        pane_id: str,
+        signature: object,
+    ) -> tuple[int, RenderableType] | None:
+        """Return `(token_id, renderable)` if `signature` is in `pane_id`'s bounded recent LRU."""
+        entries = self.pane_render_history.get(pane_id)
+        if not entries:
+            return None
+        for idx, (saved_sig, tok, saved_renderable) in enumerate(entries):
+            if saved_sig == signature:
+                if idx != len(entries) - 1:
+                    entries.append(entries.pop(idx))
+                return (tok, saved_renderable)
+        return None
+
     def update_pane_if_changed(
         self,
         pane_id: str,
@@ -227,7 +249,21 @@ class ProgressDetails(Vertical):
         if self.pane_signatures.get(pane_id) == signature:
             return
         self.pane_signatures[pane_id] = signature
-        self.query_one(f"#{body_id}", SelectableBody).set_renderable(content)
+        hit = self._lookup_cached_pane_render(pane_id, signature)
+        if hit is not None:
+            token_id, resolved_content = hit
+        else:
+            token_id = self._next_render_token
+            self._next_render_token += 1
+            resolved_content = content
+            history = self.pane_render_history.setdefault(pane_id, [])
+            if len(history) >= 6:
+                history.pop(0)
+            history.append((signature, token_id, resolved_content))
+        self.query_one(f"#{body_id}", SelectableBody).set_renderable(
+            resolved_content,
+            cache_token=token_id,
+        )
 
     def sync_tabs_for_selection(self, *, node_clicked: bool = False) -> None:
         """Update visible tabs and active tab selection to match `self.app.selected`."""
@@ -311,6 +347,7 @@ class ProgressDetails(Vertical):
         section_sig = tuple(sorted(self.section_states.items()))
         charts_view = getattr(self.app, "charts_view", None)
         active_chart_kind = getattr(charts_view, "chart_kind", "milestones")
+        active_y_mode = getattr(charts_view, "y_mode", "raw")
         pdiag = self.app.current_pause_diagnostic()
         pause_sig = (pdiag.short_masthead, pdiag.quota_reset_due) if pdiag is not None else None
 
@@ -337,10 +374,17 @@ class ProgressDetails(Vertical):
                 getattr(self.app, "inner_experiment_pulse", None),
                 baseline_sig,
                 active_chart_kind,
+                active_y_mode,
                 section_sig,
             )
             if self.pane_signatures.get(pane_id) != sig:
-                self.update_pane_if_changed(pane_id, body_id, sig, render_overview_view(self))
+                hit = self._lookup_cached_pane_render(pane_id, sig)
+                self.update_pane_if_changed(
+                    pane_id,
+                    body_id,
+                    sig,
+                    hit[1] if hit is not None else render_overview_view(self),
+                )
             return
 
         # Mode 1b: Session-wide `Cost & usage` breakdown (`<session>/runtime/usage.json`).

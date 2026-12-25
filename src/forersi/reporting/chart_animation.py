@@ -51,7 +51,7 @@ def enrich_animated_svg(
 ) -> bytes:
     """Inject scoped CSS + SMIL frontier animations, photonic comet, and peak radar rings into `raw_svg`.
 
-    Called outside `CHART_RENDER_LOCK` by `progress_charts.finalize_kinetic_bundle`. Returns UTF-8
+    Called outside `_CHART_RENDER_LOCK` by `progress_charts._finalize_kinetic_bundle`. Returns UTF-8
     SVG bytes with `prefers-reduced-motion: reduce` fallback and scoped `<defs>` IDs so multiple
     inline SVGs never collide on one page.
     """
