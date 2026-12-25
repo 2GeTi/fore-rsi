@@ -356,6 +356,7 @@ class CodexAppServer:
             self.codex_home,
             Path(sqlite_home).absolute(),
             native.get("log_dir"),
+            name_on_open=result["thread"].get("name"),
         )
 
     async def prepare_thread(self, thread: CodexThread, name: str) -> None:
@@ -366,12 +367,13 @@ class CodexAppServer:
         through Codex without starting inference.
 
         Preparation flow:
-            set name --> rollout absent? read turns --> require persisted rollout --> ready
+            sync changed name --> rollout absent? read turns --> require persisted rollout --> ready
         """
-        await self.request("thread/name/set", {"threadId": thread.id, "name": name})
-        if not thread.record_files():
+        if thread.name_on_open != name:
+            await self.request("thread/name/set", {"threadId": thread.id, "name": name})
+        if not await asyncio.to_thread(thread.has_record):
             await self.request("thread/read", {"threadId": thread.id, "includeTurns": True})
-            if not thread.record_files():
+            if not await asyncio.to_thread(thread.has_record):
                 raise CodexAppServerError(
                     f"Codex thread {thread.id} has no persisted rollout after reading its history."
                 )
