@@ -265,7 +265,17 @@ export FORERSI_CLAUDE_EXECUTABLE="$HOME/.local/bin/claude-work"
 forersi --session work --harness claude
 ```
 
-### 上下文自动压缩与自定义计费单价
+### 自定义模型网关、上下文自动压缩与计费单价
+
+在 `pi` 后端下接入自建 OpenAI 兼容端点（如内部 LiteLLM 网关或 vLLM 服务）时，将其写入 `${PI_CODING_AGENT_DIR:-~/.pi/agent}/models.json`，随后在任务中按 `litellm/<model-id>` 引用即可：
+
+```json
+{
+  "providers": {
+    "litellm": { "baseUrl": "http://litellm.internal:4000/v1", "api": "openai-completions", "apiKey": "$LITELLM_API_KEY", "models": [{ "id": "qwen3-coder" }] }
+  }
+}
+```
 
 团队成员默认在上下文达到 512,000 Token 时开始自动压缩早期对话（物理窗口不足 512K 的模型则在接近自身物理上限处触发压缩）。你可以在任务文件中说明，或在运行中向 Coordinator 发送消息调整自动压缩的 Token 阈值。
 

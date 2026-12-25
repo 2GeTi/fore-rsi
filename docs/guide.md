@@ -267,7 +267,17 @@ export FORERSI_CLAUDE_EXECUTABLE="$HOME/.local/bin/claude-work"
 forersi --session work --harness claude
 ```
 
-### Context compaction and custom pricing
+### Custom model gateways, context compaction, and pricing
+
+To connect `pi` to a self-hosted OpenAI-compatible gateway (such as an internal LiteLLM proxy or vLLM server), declare the provider in `${PI_CODING_AGENT_DIR:-~/.pi/agent}/models.json` and reference it as `litellm/<model-id>`:
+
+```json
+{
+  "providers": {
+    "litellm": { "baseUrl": "http://litellm.internal:4000/v1", "api": "openai-completions", "apiKey": "$LITELLM_API_KEY", "models": [{ "id": "qwen3-coder" }] }
+  }
+}
+```
 
 Team members begin auto-compacting earlier conversation history at 512,000 tokens by default (or near the model's physical ceiling on smaller-context models). You can adjust the compaction token threshold in your task description or by messaging the Coordinator.
 

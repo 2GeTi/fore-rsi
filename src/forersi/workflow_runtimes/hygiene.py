@@ -46,6 +46,7 @@ EXCLUDED_WALK_DIRECTORIES: frozenset[str] = frozenset(
         "outputs",
         "cache",
         "local",
+        "tmp",
     }
 )
 

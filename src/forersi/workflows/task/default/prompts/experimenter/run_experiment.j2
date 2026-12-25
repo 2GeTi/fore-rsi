@@ -8,19 +8,15 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 {% set return_fn = return_tool | default("return_queued_experiment") %}
 {% set release_fn = release_tool | default("release_interrupted_lease") %}
 {% if is_menu %}
-Let's triage, claim, and launch the highest-information experiment(s) from the pending candidate queue for `{{ task_file }}` ({{ menu_entries | length }} queued item(s), {{ free_units | length }} free unit(s)).
+Let's triage, claim, and launch the highest-information experiment(s) from the pending candidate queue ({{ menu_entries | length }} queued item(s), {{ free_units | length }} free unit(s)).
 {% elif (assigned_entries | length) == 1 %}
-Let's measure item `#{{ assigned_entries[0].exploration_item.exploration_id }}` ({{ assigned_entries[0].exploration_item.name }}) for `{{ task_file }}`.
+Let's measure item `#{{ assigned_entries[0].exploration_item.exploration_id }}` ({{ assigned_entries[0].exploration_item.name }}).
 {% else %}
-Let's measure {{ assigned_entries | length }} assigned item(s) across your leased resource units for `{{ task_file }}`.
+Let's measure {{ assigned_entries | length }} assigned item(s) across your leased evaluation units.
 {% endif %}
 
-{% block extra_run_context %}{% endblock %}{% if knowledge_base.active_session_index_path("knowledge") %}- Session domain knowledge: `{{ knowledge_base.active_session_index_path("knowledge") }}`
-{% endif %}{% if knowledge_base.active_session_index_path("meta-knowledge") %}- Session meta-knowledge: `{{ knowledge_base.active_session_index_path("meta-knowledge") }}`
-{% endif %}- Evaluation units: inventory is {{ inventory | human_kv }}; free right now: {{ free_units | human_list(empty="none", code=true) }}; active team leases: {{ allocations | human_runs }}.
-{% if warm_resources is defined and warm_resources %}- Shared pool warm units: {{ warm_resources | human_kv }}.
-{% elif warm_context is defined and warm_context %}- Recently warm units: {{ warm_context | human_kv }}.
-{% endif %}{% if active_experiments %}- Your active background runs: {{ active_experiments | human_runs }}.
+{% block extra_run_context %}{% endblock %}- Evaluation units: free right now: {{ free_units | human_list(empty="none", code=true) }}; active team leases: {{ allocations | human_runs }}.
+{% if active_experiments %}- Your active background runs: {{ active_experiments | human_runs }}.
 {% endif %}{% if peer_active_experiments %}- Teammate active runs: {{ peer_active_experiments | human_runs }}.
 {% endif %}{% if queued_experiments %}- Queued items in pool: {{ queued_experiments | human_list(prefix="#", code=true) }}.
 {% endif %}{% if eval_turnaround_summary is defined and eval_turnaround_summary %}- Evaluation turnaround economics: {{ eval_turnaround_summary }}.

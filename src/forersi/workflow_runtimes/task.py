@@ -124,11 +124,12 @@ class ExperimentResources(BaseModel):
     units: dict[RequiredText, RequiredText] = Field(
         default_factory=dict,
         description=(
-            "Map each independently assignable resource to its scope, using one stable ID per unit across the team. "
-            "Derive units from the authorized capacity, not from team size. For fixed devices use device slots; "
-            "for a shared pool with an explicit concurrency limit use permits for that many concurrent allocations. "
-            "A permit is not a physical lease. Keep availability checks and shared limits in the budget. "
-            "If no independent units are known, the team shares one exclusive allocation."
+            "Map each independently assignable evaluation unit to a concise, objective physical or "
+            "logical topology description (host, device SKU/slot IDs, CPU/RAM limits, or concurrency "
+            "permit scope), using one stable ID per unit across the team. Derive units from authorized "
+            "capacity rather than team size, and never embed transient exploration node IDs, current "
+            "frontier scores, or live run statuses that go stale as the session advances. If no "
+            "independent units are known, the team shares one exclusive allocation."
         ),
     )
 

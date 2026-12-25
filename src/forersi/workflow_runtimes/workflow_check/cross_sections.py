@@ -57,10 +57,8 @@ _EXCLUDED_SHARED_DIRS: frozenset[str] = frozenset(
 _PLATFORM_RUNTIME_TOOLS: frozenset[str] = frozenset(
     [
         "delegate_subagent",
-        "list_team_members",
         "send_team_message",
         "rotate_coordinator_session",
-        "list_experiments",
     ]
 )
 _STANDARD_RENDER_METHOD_OWNERS: frozenset[str] = frozenset(

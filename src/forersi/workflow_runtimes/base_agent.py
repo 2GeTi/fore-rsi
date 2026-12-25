@@ -52,7 +52,6 @@ from forersi.workflow_runtimes.step_tools import (
     coalesce_inbox_messages,
     format_bounded_inbox_notes,
     format_direct_speaker_note,
-    list_team_members,
     send_team_message,
     step_model_tool_name,
 )
@@ -248,11 +247,10 @@ class BaseAgent:
             self.registered_step_models[model_cls] = t_name
             if not any(existing.__name__ == t_name for existing in bound_tools):
                 bound_tools.append(build_step_submission_tool(self, model_cls))
-        if self.allows_team_messaging:
-            if not any(tool.__name__ == list_team_members.__name__ for tool in bound_tools):
-                bound_tools.append(register_agent_tool(list_team_members, caller=self))
-            if not any(tool.__name__ == send_team_message.__name__ for tool in bound_tools):
-                bound_tools.append(register_agent_tool(send_team_message, caller=self))
+        if self.allows_team_messaging and not any(
+            tool.__name__ == send_team_message.__name__ for tool in bound_tools
+        ):
+            bound_tools.append(register_agent_tool(send_team_message, caller=self))
         if not any(tool.__name__ == delegate_subagent.__name__ for tool in bound_tools):
             bound_tools.append(register_agent_tool(delegate_subagent, caller=self))
         self.core_tools: tuple[AgentTool, ...] = tuple(bound_tools)
@@ -2315,7 +2313,7 @@ class BaseAgent:
         return reset
 
     def clear_prompt_observation_state(self) -> None:
-        """Reset per-conversation prompt token, compaction, shared-index, and handoff watermarks."""
+        """Reset per-conversation prompt token, compaction, and handoff watermarks."""
         self.last_observed_prompt_tokens = 0
         self.peak_prompt_tokens = 0
         self.observed_compaction_events = 0
@@ -2329,15 +2327,6 @@ class BaseAgent:
         self.last_dispatched_operator_intent_digest = ""
         self.delivered_operator_intent_blocks = ()
         self.last_dispatched_operator_intent_blocks = ()
-        member_key = self.get_full_name()
-        self.base_workflow.shared_docs.reset_viewer(member_key)
-        target_docs_fn = getattr(self.base_workflow, "target_shared_docs", None)
-        if callable(target_docs_fn):
-            with suppress(Exception):
-                target_docs = target_docs_fn()
-                reset_fn = getattr(target_docs, "reset_viewer", None)
-                if callable(reset_fn):
-                    reset_fn(member_key)
 
     async def refresh_tools_if_needed(self) -> bool:
         """Reconnect the live CLI in place when MCP tools, runtime config, or account profile changed."""

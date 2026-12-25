@@ -1631,7 +1631,6 @@ class ExperimenterAgent(BaseAgent):
 
         tools = [
             register_agent_tool(self.complete_environment_study),
-            register_agent_tool(self.list_experiments),
             register_agent_tool(self.claim_experiment),
             register_agent_tool(self.release_experiment_units),
             register_agent_tool(self.set_experiment_capacity),
@@ -1699,10 +1698,6 @@ class ExperimenterAgent(BaseAgent):
         _ = sender
         self.workflow.experiments.mark_proactive_infra_dirty()
 
-    async def list_experiments(self) -> dict[str, object]:
-        """List free hardware units, queued candidate items, and active runs owned by this Experimenter."""
-        return self.workflow.experiments.snapshot_status_for_agent(self.agent_name)
-
     # ------------------------------------------------------------------
     # Prompt refresh and MCP tool mutations
     # ------------------------------------------------------------------
@@ -1735,12 +1730,12 @@ class ExperimenterAgent(BaseAgent):
     ) -> dict[str, object]:
         """Complete `STUDY_ENVIRONMENT` after writing `shared/experiment_runbook.md`.
 
-        Pass `infra_ready=False` during idle `proactive_frontier_infra` turns whenever any
-        applicable evaluation-acceleration or diagnostic item (`#0` fast-screen reference
-        baselines, mounted diagnostic outputs such as `shared/findings.json`, resident warm-reuse
-        or live-reload harnesses, or fast component/stage replay fixtures) remains unverified on
-        disk; pass `infra_ready=True` only once every applicable checklist artifact exists on disk
-        for the current frontier.
+        When updating `resource_units`, describe only objective hardware or concurrency topology
+        (never transient node IDs or frontier scores). Pass `infra_ready=False` during idle
+        `proactive_frontier_infra` turns whenever any applicable `#0` fast-screen reference
+        baseline, mounted diagnostic output, warm-reuse/live-reload harness, or fast replay fixture
+        remains unverified or outdated for the current frontier; pass `infra_ready=True` only once
+        every applicable artifact is verified on disk for the current frontier.
         """
         self.require_tool_submission("complete_environment_study")
         if not self.workflow.runbook_path.is_file():
@@ -1768,7 +1763,7 @@ class ExperimenterAgent(BaseAgent):
         resource_units: dict[str, str],
         reason: str = "",
     ) -> dict[str, object]:
-        """Update live assignable `experiment_resources.units` discovered on execution hosts."""
+        """Update live assignable `experiment_resources.units` with objective hardware topology descriptions."""
         try:
             self.workflow.experiments.update_resource_units(resource_units)
         except ValueError as error:

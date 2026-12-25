@@ -365,7 +365,7 @@ def stage_zero_api_claude_workflow_driver(bin_dir: Path, sess_dir: Path) -> Path
         "                assert not tool_err(res), res\n"
         "                return\n"
         "            if step == 'conclude_exploration':\n"
-        "                if 'Conclude item 0,' in prompt:\n"
+        "                if 'active_node=`0`' in prompt:\n"
         "                    res = await client.call_tool('submit_next_action', {\n"
         "                        'exploration_id': '0',\n"
         "                        'action': 'continue_exploration',\n"

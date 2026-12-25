@@ -19,7 +19,7 @@ forersi --session watchdog-forensics \
   --reference my-session
 ```
 
-When attached in-process, `sidecar-watchdog` inherits the parent's `Watchdog` role quota, prompt overlays (such as `auditor/system.j2` domain blocks), read-only custom inspection tools from `extra_role_tools`, and exhaustion state automatically, and participates in cross-subworkflow `list_team_members` and `send_team_message` (`watchdogs/watchdog-*`). `Watchdog` keeps one continuous KV-cached conversation across wakeups (maintaining a seat-persistent working register under `runtime/registers/` and rotating at context watermarks with uncapped `<seat>_shift_heritage.md` and cumulative `<seat_base>_lineage_heritage.md` across `-1..-k` shifts, or resetting cleanly on causal missed-interception accountability and outer replacements).
+When attached in-process, `sidecar-watchdog` inherits the parent's `Watchdog` role quota, prompt overlays (such as `auditor/system.j2` domain blocks), read-only custom inspection tools from `extra_role_tools`, and exhaustion state automatically, and participates in cross-subworkflow `send_team_message` (`watchdogs/watchdog-*`). `Watchdog` keeps one continuous KV-cached conversation across wakeups (maintaining a seat-persistent working register under `runtime/registers/` and rotating at context watermarks with uncapped `<seat>_shift_heritage.md` and cumulative `<seat_base>_lineage_heritage.md` across `-1..-k` shifts, or resetting cleanly on causal missed-interception accountability and outer replacements).
 
 ## Inputs, visibility, and actions
 

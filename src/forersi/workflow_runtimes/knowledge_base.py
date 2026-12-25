@@ -228,13 +228,6 @@ class KnowledgeBase:
             if read_indexed_entries(root / kind, kind, source="builtin")
         ]
 
-    def active_session_index_path(self, kind: KnowledgeKind) -> Path | None:
-        """Return `<session>/knowledge_base/<kind>/index.md` when non-empty, else `None`."""
-        validate_kind(kind)
-        if self.list_session(kind):
-            return self.session_index_path(kind)
-        return None
-
     def session_signature(self) -> tuple[tuple[str, int, int], ...]:
         """Return a deterministic `(rel_path, mtime_ns, size)` signature of session knowledge files."""
         return (

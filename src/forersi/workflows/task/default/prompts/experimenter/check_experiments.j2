@@ -3,9 +3,9 @@ SPDX-License-Identifier: Apache-2.0
 SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 #}
 
-Let's check on your background experiment(s) for `{{ task_file }}` that are now due for inspection (or just exited).
+Let's check on your background experiment(s) that are now due for inspection (or just exited).
 
-- Evaluation units: your leased units are {{ your_resources | human_kv }}; free pool right now: {{ free_units | human_list(empty="none", code=true) }}; active team leases: {{ allocations | human_runs }}.
+- Evaluation units: free right now: {{ free_units | human_list(empty="none", code=true) }}; active team leases: {{ allocations | human_runs }}.
 
 Runs due for inspection right now:
 {% for run in due_runs %}
@@ -19,7 +19,6 @@ Runs due for inspection right now:
 {% for entry in queued_entries %}- `#{{ entry.exploration_item.exploration_id }}` ({{ entry.exploration_item.name }}){% if entry.evaluation_mode %} [mode `{{ entry.evaluation_mode }}`]{% endif %}: needs {{ entry.exploration_item.required_units }} unit(s); author: {{ entry.exploration_item.explorer_name or "?" }}{% if entry.exploration_item.explorer_model %} ({{ entry.exploration_item.explorer_model }}){% endif %}; parents: {{ entry.exploration_item.parent_exploration_ids | human_list(prefix="#", code=true) }}{% if entry.superseded_parents %} ({{ entry.superseded_parents }}){% endif %}{% if entry.declared_expected_summary is defined and entry.declared_expected_summary %}; declared expected: {{ entry.declared_expected_summary }}{% endif %}
   Checkout: `{{ entry.exploration_item.code_workspace_path }}` | Record & spec: `{{ entry.exploration_record_path }}` | Node dir: `{{ entry.item_directory }}` | Report JSON: `{{ entry.report_path }}` | Artifacts: `{{ entry.artifacts_directory }}`
 {% endfor %}{% endif %}{% if comparison_catalog %}- Current scores (`#0` baseline vs frontier and external anchors): {{ comparison_catalog | human_catalog }}.
-{% endif %}{% if knowledge_base.active_session_index_path("knowledge") or knowledge_base.active_session_index_path("meta-knowledge") %}- Session knowledge indexes: {% if knowledge_base.active_session_index_path("knowledge") %}`{{ knowledge_base.active_session_index_path("knowledge") }}`{% endif %}{% if knowledge_base.active_session_index_path("knowledge") and knowledge_base.active_session_index_path("meta-knowledge") %}, {% endif %}{% if knowledge_base.active_session_index_path("meta-knowledge") %}`{{ knowledge_base.active_session_index_path("meta-knowledge") }}`{% endif %}.
 {% endif %}
 {% block domain_status_checks %}{% endblock %}
 {% include "principles/periodic_principles_refresh.j2" %}

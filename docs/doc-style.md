@@ -147,6 +147,6 @@ Read every modified page from top to bottom outside `git diff` and walk through 
 ```bash
 uv run --no-sync python scripts/verify_local.py --hygiene-only
 uv run --isolated --no-project --with markdown \
-  python scripts/build_site.py --out /tmp/forersi-site-check
-rm -rf /tmp/forersi-site-check
+  python scripts/build_site.py --out tmp/forersi-site-check
+rm -rf tmp/forersi-site-check
 ```

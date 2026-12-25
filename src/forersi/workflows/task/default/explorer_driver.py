@@ -800,7 +800,6 @@ class ExplorerPoolDriver:
             stagnant_streak=stagnant_now if is_cycle_origin else 0,
         )
         ctx: dict[str, Any] = {
-            "task_file": rev.revision_file_path.resolve(),
             "record_draft_path": record_draft,
             "spec_draft_path": spec_draft,
             "feedback": slot.feedback,

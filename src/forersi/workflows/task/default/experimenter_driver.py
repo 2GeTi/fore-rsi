@@ -12,6 +12,7 @@ import time
 from collections import deque
 from collections.abc import Mapping, Sequence
 from contextlib import suppress
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -38,6 +39,7 @@ from forersi.workflow_runtimes.experiment_report import (
 )
 from forersi.workflow_runtimes.exploration_pool import (
     ExplorationItem,
+    format_seconds,
     map_superseded_parents,
     summarize_evaluation_turnaround_telemetry,
     summarize_execution_efficiency,
@@ -96,6 +98,38 @@ __all__ = [
 ]
 
 ARTIFACTS_DIR_NAME = "artifacts"
+_STANDARD_SHARED_DOCS = frozenset(
+    {
+        "target_profile.md",
+        "experiment_runbook.md",
+        "operator_intent.md",
+        "decision_ledger.md",
+        "research_corpus.md",
+        "reference_landmarks.json",
+        "upstream_graduation.md",
+    }
+)
+
+
+@dataclass(frozen=True, slots=True)
+class _FrontierDiagnosticSnapshot:
+    """Single-pass filesystem snapshot of `shared/` scripts and frontier diagnostic freshness."""
+
+    shared_names: tuple[str, ...]
+    artifact_names: tuple[str, ...]
+    latest_diag_rel: str | None
+    latest_diag_mtime: float | None
+    frontier_mtime: float | None
+    settled_since_diag: int
+
+    def is_stale_for(self, frontier_id: str) -> bool:
+        """Return `True` when `latest_diag_mtime` predates non-`#0` `frontier_id` settlement."""
+        return bool(
+            frontier_id != BASELINE_ID
+            and self.latest_diag_mtime is not None
+            and self.frontier_mtime is not None
+            and self.latest_diag_mtime + 1.0 < self.frontier_mtime
+        )
 
 
 class ExperimentLeaseTable:
@@ -224,8 +258,6 @@ class ExperimentLeaseTable:
                 self.study_in_progress = True
                 try:
                     agent = await self.ensure_worker_agent(worker_index, workspace_id, agent)
-                    rev = self.workflow.task.current_task
-                    assert rev is not None
                     baseline_item = (
                         self.workflow.exploration_pool.get(BASELINE_ID)
                         if self.workflow.has_baseline_item()
@@ -235,11 +267,8 @@ class ExperimentLeaseTable:
                         agent,
                         "experimenter/study_framework.j2",
                         {
-                            "task_file": rev.revision_file_path.resolve(),
                             "workspaces_directory": self.workflow.workspaces_directory,
                             "resource_units": dict(self.resource_units),
-                            "free_units": self.free_units(),
-                            "allocations": {},
                             "refresh_existing": self.workflow.runbook_path.is_file(),
                             "baseline_registered": baseline_item is not None,
                             "baseline_workspace_path": (
@@ -403,13 +432,11 @@ class ExperimentLeaseTable:
                                 continue
                             agent.completed_infra_ready = None
                             self._proactive_infra_agent = agent
-                            infra_gaps = await asyncio.to_thread(
-                                self.audit_frontier_infra_gaps,
+                            infra_gaps, idle_efficiency_brief = await asyncio.to_thread(
+                                self._prepare_idle_infra_snapshot,
                                 proactive_frontier,
                                 agent,
                             )
-                            rev = self.workflow.task.current_task
-                            assert rev is not None
                             frontier_dir = self.workflow.exploration_pool.item_directory(
                                 target_frontier_id, proactive_frontier.name
                             )
@@ -418,8 +445,6 @@ class ExperimentLeaseTable:
                                 "experimenter/study_framework.j2",
                                 {
                                     "maintenance_mode": "proactive_frontier_infra",
-                                    "task_file": rev.revision_file_path.resolve(),
-                                    "resource_units": dict(self.resource_units),
                                     "free_units": self.free_units(),
                                     "allocations": {
                                         eid: list(lease.units)
@@ -431,6 +456,7 @@ class ExperimentLeaseTable:
                                     "frontier_artifacts_directory": frontier_dir
                                     / ARTIFACTS_DIR_NAME,
                                     "comparison_catalog": self.workflow.comparison_catalog_summary(),
+                                    "idle_efficiency_brief": idle_efficiency_brief,
                                     "objective_infra_gaps": infra_gaps,
                                     "proactive_infra_turn_index": (
                                         self.proactive_infra_turns_on_frontier + 1
@@ -535,16 +561,11 @@ class ExperimentLeaseTable:
                             self._live_worker_agents.pop(worker_index, None)
                         agent = None
                         continue
-                    rev = self.workflow.task.current_task
-                    assert rev is not None
                     maint_prompt = self.render_worker_prompt(
                         agent,
                         "experimenter/study_framework.j2",
                         {
                             "maintenance_mode": "inbox_request",
-                            "task_file": rev.revision_file_path.resolve(),
-                            "resource_units": dict(self.resource_units),
-                            "free_units": self.free_units(),
                             "allocations": {
                                 eid: list(lease.units) for eid, lease in self.active_leases.items()
                             },
@@ -640,8 +661,6 @@ class ExperimentLeaseTable:
                             owner=agent.agent_name
                         )
                         common_ctx: dict[str, Any] = {
-                            "task_file": rev.revision_file_path.resolve(),
-                            "inventory": dict(self.resource_units),
                             "free_units": self.free_units(),
                             "allocations": {
                                 eid: {"owner": lease.owner, "units": list(lease.units)}
@@ -671,7 +690,6 @@ class ExperimentLeaseTable:
                                             direct_id, pool_items=pool_snapshot
                                         )
                                     ],
-                                    "node_spend": None,
                                 },
                                 exploration_id=direct_id,
                             )
@@ -797,14 +815,6 @@ class ExperimentLeaseTable:
                         for eid in live_owned_ids
                         if eid not in due_ids
                     ]
-                    your_resources = {
-                        uid: self.active_leases[eid].unit_descriptions.get(
-                            uid,
-                            self.resource_units.get(uid, "Withdrawn unit (host unknown)"),
-                        )
-                        for eid in live_owned_ids
-                        for uid in self.active_leases[eid].units
-                    }
                     peer_active = [
                         self.build_item_prompt_entry(eid, pool_items=pool_snapshot)
                         for eid, lease in self.active_leases.items()
@@ -818,8 +828,6 @@ class ExperimentLeaseTable:
                         agent,
                         "experimenter/check_experiments.j2",
                         {
-                            "task_file": rev.revision_file_path.resolve(),
-                            "your_resources": your_resources,
                             "free_units": self.free_units(),
                             "allocations": {
                                 eid: {"owner": lease.owner, "units": list(lease.units)}
@@ -1150,14 +1158,219 @@ class ExperimentLeaseTable:
         names = [m.agent_name for m in group.members_of_role(ExperimenterAgent)]
         return names or list(self.saved_agent_names)
 
+    def _prepare_idle_infra_snapshot(
+        self,
+        frontier_item: ExplorationItem,
+        agent: ExperimenterAgent | None,
+    ) -> tuple[list[str], list[str]]:
+        """Collect `(objective_infra_gaps, idle_efficiency_brief)` off the event loop in one disk scan."""
+        items = self.workflow.exploration_pool.list()
+        diag = self._inspect_frontier_diagnostic_freshness(frontier_item, items)
+        gaps = self.audit_frontier_infra_gaps(
+            frontier_item,
+            agent,
+            pool_items=items,
+            _diag=diag,
+        )
+        brief = self.build_idle_efficiency_brief(
+            frontier_item,
+            pool_items=items,
+            _diag=diag,
+        )
+        return gaps, brief
+
+    def _inspect_frontier_diagnostic_freshness(
+        self,
+        frontier_item: ExplorationItem,
+        items: Sequence[ExplorationItem],
+    ) -> _FrontierDiagnosticSnapshot:
+        """Inspect `shared/` and frontier `artifacts/` once and compare diagnostic mtime vs frontier settlement."""
+        fid = frontier_item.exploration_id or BASELINE_ID
+        shared_dir = self.workflow.shared_directory
+        frontier_dir = self.workflow.exploration_pool.item_directory(fid, frontier_item.name)
+        frontier_artifacts = frontier_dir / ARTIFACTS_DIR_NAME
+        shared_names: list[str] = []
+        artifact_names: list[str] = []
+        latest_diag_rel: str | None = None
+        latest_diag_mtime: float | None = None
+
+        def record_diag_candidate(path: Path, rel_low: str, display_rel: str) -> None:
+            nonlocal latest_diag_rel, latest_diag_mtime
+            base_name = rel_low.rsplit("/", 1)[-1]
+            if base_name in _STANDARD_SHARED_DOCS or rel_low.startswith("messages/"):
+                return
+            if base_name != "findings.json" and not (
+                any(
+                    tok in base_name
+                    for tok in ("findings", "inventory", "profile", "trace", "bottleneck")
+                )
+                and base_name.endswith((".json", ".csv", ".txt", ".md"))
+            ):
+                return
+            with suppress(OSError):
+                mtime = path.stat().st_mtime
+                if latest_diag_mtime is None or mtime > latest_diag_mtime:
+                    latest_diag_mtime = mtime
+                    latest_diag_rel = display_rel
+
+        for scan_root, bucket, prefix in (
+            (shared_dir, shared_names, "shared"),
+            (frontier_artifacts, artifact_names, f"#{fid}/artifacts"),
+        ):
+            if not scan_root.is_dir():
+                continue
+            with suppress(OSError):
+                for p in scan_root.rglob("*"):
+                    if not p.is_file() or any(
+                        part.startswith(".") or part == "__pycache__"
+                        for part in p.relative_to(scan_root).parts
+                    ):
+                        continue
+                    rel_posix = p.relative_to(scan_root).as_posix()
+                    rel_low = rel_posix.lower()
+                    bucket.append(rel_low)
+                    record_diag_candidate(p, rel_low, f"{prefix}/{rel_posix}")
+
+        frontier_mtimes = []
+        for anchor in (frontier_dir / EXPERIMENT_REPORT_FILENAME, frontier_dir / "record.md"):
+            with suppress(OSError):
+                if anchor.is_file():
+                    frontier_mtimes.append(anchor.stat().st_mtime)
+        frontier_mtime = max(frontier_mtimes) if frontier_mtimes else None
+
+        settled_since_diag = 0
+        if latest_diag_mtime is not None:
+            for it in items:
+                if not it.exploration_id or it.reused_from is not None or it.status == "rejected":
+                    continue
+                rep_file = (
+                    self.workflow.exploration_pool.item_directory(it.exploration_id, it.name)
+                    / EXPERIMENT_REPORT_FILENAME
+                )
+                with suppress(OSError):
+                    if rep_file.is_file() and rep_file.stat().st_mtime > latest_diag_mtime + 1.0:
+                        settled_since_diag += 1
+
+        return _FrontierDiagnosticSnapshot(
+            shared_names=tuple(shared_names),
+            artifact_names=tuple(artifact_names),
+            latest_diag_rel=latest_diag_rel,
+            latest_diag_mtime=latest_diag_mtime,
+            frontier_mtime=frontier_mtime,
+            settled_since_diag=settled_since_diag,
+        )
+
+    def build_idle_efficiency_brief(
+        self,
+        frontier_item: ExplorationItem,
+        *,
+        pool_items: Sequence[ExplorationItem] | None = None,
+        _diag: _FrontierDiagnosticSnapshot | None = None,
+    ) -> list[str]:
+        """Build a domain-neutral 3-line evaluation turnaround and artifact-freshness ledger for idle reflection."""
+        items = (
+            list(pool_items) if pool_items is not None else self.workflow.exploration_pool.list()
+        )
+        fid = frontier_item.exploration_id or BASELINE_ID
+        exec_eff = summarize_execution_efficiency(items)
+
+        recent_tags: list[str] = []
+        for it in items:
+            if not it.exploration_id or it.reused_from is not None or it.status == "rejected":
+                continue
+            stage_tuples = [
+                (
+                    st.execution_mode,
+                    st.startup_load_seconds,
+                    st.active_eval_seconds,
+                    float(st.duration_seconds) if st.duration_seconds > 0 else 0.0,
+                )
+                for st in it.prior_stage_evaluations
+            ]
+            if (
+                it.experiment_result is not None
+                or it.measurements
+                or it.execution_mode is not None
+                or it.startup_load_seconds is not None
+                or it.active_eval_seconds is not None
+                or (it.experiment_duration_seconds or 0) > 0
+            ):
+                stage_tuples.append(
+                    (
+                        it.execution_mode,
+                        it.startup_load_seconds,
+                        it.active_eval_seconds,
+                        float(it.experiment_duration_seconds or 0),
+                    )
+                )
+            for mode, load_s, eval_s, wall_s in stage_tuples:
+                timed_span = (
+                    float(load_s or 0.0) + float(eval_s or 0.0)
+                    if (load_s is not None or eval_s is not None)
+                    else 0.0
+                )
+                effective_dur = timed_span if timed_span > 0.0 else wall_s
+                span_txt = (
+                    f"load {round(float(load_s or 0.0))}s / eval {round(float(eval_s or 0.0))}s"
+                    if (load_s is not None or eval_s is not None)
+                    else (
+                        format_seconds(round(effective_dur))
+                        if effective_dur > 0.0
+                        else "unrecorded duration"
+                    )
+                )
+                recent_tags.append(f"`#{it.exploration_id}` {mode or 'unclassified'} ({span_txt})")
+
+        recent_clause = f"; latest runs: {', '.join(recent_tags[-4:])}" if recent_tags else ""
+        lines = [
+            f"Launch & timing split across {exec_eff.total_runs} evaluation(s): "
+            f"{exec_eff.format_summary()}{recent_clause}."
+        ]
+        if turnaround_line := summarize_evaluation_turnaround_telemetry(items):
+            lines.append(f"Turnaround & screening funnel: {turnaround_line}.")
+
+        diag = _diag or self._inspect_frontier_diagnostic_freshness(frontier_item, items)
+        helper_scripts = sum(
+            1
+            for name in diag.shared_names
+            if name.endswith((".py", ".sh", ".bash")) and not name.startswith("messages/")
+        )
+        if diag.latest_diag_rel is not None and diag.latest_diag_mtime is not None:
+            if diag.is_stale_for(fid) or diag.settled_since_diag > 0:
+                lag_note = (
+                    f"{diag.settled_since_diag} evaluated node(s) settled since its last update"
+                    if diag.settled_since_diag > 0
+                    else f"older than frontier `#{fid}` settlement"
+                )
+                lines.append(
+                    f"On-disk diagnostics vs current frontier `#{fid}`: `{diag.latest_diag_rel}` "
+                    f"is behind `#{fid}` ({lag_note}); `shared/` currently holds {helper_scripts} script(s)."
+                )
+            else:
+                lines.append(
+                    f"On-disk diagnostics vs current frontier `#{fid}`: `{diag.latest_diag_rel}` "
+                    f"is current with `#{fid}` (`shared/` holds {helper_scripts} script(s))."
+                )
+        else:
+            lines.append(
+                f"On-disk diagnostics vs current frontier `#{fid}`: `shared/` holds "
+                f"{helper_scripts} reusable script(s) and no separate diagnostic/profile file yet."
+            )
+        return lines
+
     def audit_frontier_infra_gaps(
         self,
         frontier_item: ExplorationItem,
         agent: ExperimenterAgent | None,
+        *,
+        pool_items: Sequence[ExplorationItem] | None = None,
+        _diag: _FrontierDiagnosticSnapshot | None = None,
     ) -> list[str]:
-        """Audit missing on-disk frontier evaluation, diagnostic, and warm-server acceleration artifacts."""
+        """Audit missing or stale on-disk frontier evaluation, diagnostic, and mounted-skill acceleration artifacts."""
         fid = frontier_item.exploration_id or BASELINE_ID
-        items = self.workflow.exploration_pool.list()
+        items = (
+            list(pool_items) if pool_items is not None else self.workflow.exploration_pool.list()
+        )
         gaps: list[str] = []
 
         # 1. Missing `#0` fast-screen `status='reference'` baselines for screen conditions used in pool.
@@ -1173,11 +1386,10 @@ class ExperimentLeaseTable:
             for cand in items:
                 if cand.exploration_id == BASELINE_ID or cand.status == "rejected":
                     continue
-                all_rows = [
+                for row in (
                     *cand.measurements,
                     *(m for st in cand.prior_stage_evaluations for m in st.measurements),
-                ]
-                for row in all_rows:
+                ):
                     pair = (row.condition, row.metric)
                     if (
                         row.status == "reference"
@@ -1208,25 +1420,9 @@ class ExperimentLeaseTable:
             return gaps
 
         shared_dir = self.workflow.shared_directory
-        frontier_dir = self.workflow.exploration_pool.item_directory(fid, frontier_item.name)
-        frontier_artifacts = frontier_dir / ARTIFACTS_DIR_NAME
-        shared_names: list[str] = []
-        if shared_dir.is_dir():
-            with suppress(OSError):
-                shared_names = [
-                    p.relative_to(shared_dir).as_posix().lower()
-                    for p in shared_dir.rglob("*")
-                    if p.is_file() and not p.name.startswith(".")
-                ]
-        artifact_names: list[str] = []
-        if frontier_artifacts.is_dir():
-            with suppress(OSError):
-                artifact_names = [
-                    p.relative_to(frontier_artifacts).as_posix().lower()
-                    for p in frontier_artifacts.rglob("*")
-                    if p.is_file() and not p.name.startswith(".")
-                ]
-        all_names = (*shared_names, *artifact_names)
+        diag = _diag or self._inspect_frontier_diagnostic_freshness(frontier_item, items)
+        all_names = (*diag.shared_names, *diag.artifact_names)
+        diag_stale_for_frontier = diag.is_stale_for(fid)
 
         findings_skills: list[str] = []
         profile_skills: list[str] = []
@@ -1257,29 +1453,33 @@ class ExperimentLeaseTable:
                 f"but `{shared_dir / 'findings.json'}` has not been produced on disk yet for "
                 f"frontier `#{fid}`."
             )
-        elif profile_skills and not any(
-            any(tok in name for tok in ("findings", "inventory", "profile", "trace", "bottleneck"))
-            and name.endswith((".json", ".csv", ".txt", ".md"))
-            and name
-            not in {
-                "target_profile.md",
-                "experiment_runbook.md",
-                "operator_intent.md",
-                "decision_ledger.md",
-                "research_corpus.md",
-                "reference_landmarks.json",
-            }
-            for name in all_names
-        ):
+        elif findings_skills and diag_stale_for_frontier:
+            lag_clause = (
+                f" ({diag.settled_since_diag} evaluated node(s) settled since `{diag.latest_diag_rel}` was updated)"
+                if diag.settled_since_diag > 0
+                else ""
+            )
             gaps.append(
-                f"Mounted profiling skill(s) {', '.join(profile_skills)} have no stage/kernel "
+                f"Mounted diagnostic skill(s) {', '.join(findings_skills)} have stale diagnostic "
+                f"output `{diag.latest_diag_rel}` predating current frontier `#{fid}`{lag_clause}; "
+                f"re-profile `#{fid}` into `{shared_dir / 'findings.json'}` so Explorers target "
+                "live bottleneck shares."
+            )
+        elif profile_skills and diag.latest_diag_rel is None:
+            gaps.append(
+                f"Mounted profiling skill(s) {', '.join(profile_skills)} have no stage/hotspot "
                 f"profile output staged in `{shared_dir}/` for frontier `#{fid}` yet."
+            )
+        elif profile_skills and diag_stale_for_frontier:
+            gaps.append(
+                f"Mounted profiling skill(s) {', '.join(profile_skills)} output `{diag.latest_diag_rel}` "
+                f"predates current frontier `#{fid}`; refresh the profile against `#{fid}`."
             )
 
         exec_eff = summarize_execution_efficiency(items)
         has_hot_harness = any(
             any(tok in name for tok in ("hot_hook", "hot_rebind", "hot_extension", "hot_reload"))
-            for name in shared_names
+            for name in diag.shared_names
         )
         if hot_skills and (
             not has_hot_harness
@@ -1289,13 +1489,13 @@ class ExperimentLeaseTable:
                 f"Mounted live hot-reload skill(s) {', '.join(hot_skills)} have "
                 f"{exec_eff.warm_or_hot_runs}/{max(1, exec_eff.classified_runs)} warm/hot runs "
                 f"and hot_harness_staged={has_hot_harness}; stage and end-to-end verify a live "
-                f"multi-rank hot-reload or resident warm-reuse harness in `{shared_dir}/` against "
-                f"frontier `#{fid}`."
+                f"hot-reload or resident warm-reuse harness in `{shared_dir}/` against "
+                f"frontier `#{fid}` (keeping healthy warm services alive across queue lulls)."
             )
 
         if replay_skills:
             has_replay = any(
-                any(tok in name for tok in ("capture", "replay")) for name in shared_names
+                any(tok in name for tok in ("capture", "replay")) for name in diag.shared_names
             )
             if not has_replay and self.workflow.shared_cache.root.is_dir():
                 with suppress(OSError):
@@ -1307,7 +1507,7 @@ class ExperimentLeaseTable:
             if not has_replay:
                 gaps.append(
                     f"Mounted sublayer replay skill(s) {', '.join(replay_skills)} have no staged "
-                    f"`<5s` capture/replay script or tensor snapshot in `{shared_dir}/` or "
+                    f"`<5s` capture/replay script or snapshot in `{shared_dir}/` or "
                     f"`{self.workflow.shared_cache.root}/` yet."
                 )
 
@@ -1475,58 +1675,6 @@ class ExperimentLeaseTable:
             key=lambda pair: self._queue_priority_tier(pair[0], pair[1]),
         )
         return [eid for eid, _ in ordered]
-
-    def snapshot_status_for_agent(self, agent_name: str) -> dict[str, object]:
-        """Return structured status for `list_experiments` MCP tool calls."""
-        pool_snapshot = self.workflow.exploration_pool.list()
-        rec_batch, ready_peers, _ = self.recommended_batch_claim_limit(owner=agent_name)
-        queued_entries = [
-            {
-                "exploration_id": entry["exploration_id"],
-                "name": entry["name"],
-                "required_units": entry["exploration_item"].required_units,
-                "code_workspace_path": str(entry["code_workspace_path"] or ""),
-                "exploration_record_path": str(entry["exploration_record_path"]),
-                "evaluation_mode": entry["evaluation_mode"],
-                "queue_priority_tier": entry["queue_priority_tier"],
-                "has_prior_screen_evidence": entry["has_prior_screen_evidence"],
-                "declared_expected_summary": entry["declared_expected_summary"],
-                "superseded_parents": entry["superseded_parents"],
-            }
-            for entry in self._queued_menu_entries(
-                self._ordered_queued_ids(), pool_items=pool_snapshot
-            )
-        ]
-        active_entries = []
-        for eid, lease in list(self.active_leases.items()):
-            if lease.owner == agent_name or not lease.owner:
-                with suppress(FileNotFoundError):
-                    entry = self.build_item_prompt_entry(eid, pool_items=pool_snapshot)
-                    active_entries.append(
-                        {
-                            "exploration_id": eid,
-                            "name": entry["name"],
-                            "leased_units": list(lease.units),
-                            "pid": lease.pid,
-                            "pid_running": entry["pid_running"],
-                            "cleanup_command": lease.cleanup_command,
-                            "interrupted": lease.interrupted,
-                            "last_cleanup_status": lease.last_cleanup_status,
-                            "code_workspace_path": str(entry["code_workspace_path"] or ""),
-                            "artifacts_directory": str(entry["artifacts_directory"]),
-                            "exploration_record_path": str(entry["exploration_record_path"]),
-                            "report_path": str(entry["report_path"]),
-                            "report_markdown_path": str(entry["report_markdown_path"]),
-                        }
-                    )
-        return {
-            "free_resources": self.free_units(),
-            "resource_inventory": dict(self.resource_units),
-            "recommended_batch_limit": rec_batch,
-            "ready_peer_experimenter_groups": ready_peers,
-            "queued_items": queued_entries,
-            "active_runs": active_entries,
-        }
 
     def render_worker_prompt(
         self,
