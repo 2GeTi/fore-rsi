@@ -1064,11 +1064,7 @@ def render_synthesis_reference_lines(
         shown_unabs = unabsorbed_mature_nodes[:MAX_FRONTIER_UNMERGED_LEAVES]
         unabs_tags = ", ".join(
             f"`#{it.exploration_id}` ({it.name}{leaf_source_tag(it)}"
-            + (
-                f"; {'; '.join(it.reusable_contributions[:2])}"
-                if it.reusable_contributions
-                else ""
-            )
+            + (f"; {'; '.join(it.reusable_contributions[:2])}" if it.reusable_contributions else "")
             + ")"
             for it in shown_unabs
         )

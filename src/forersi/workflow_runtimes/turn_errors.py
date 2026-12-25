@@ -6,10 +6,12 @@
 from __future__ import annotations
 
 import re
+import sqlite3
 import subprocess
 import tempfile
 from collections.abc import Mapping
 from contextlib import suppress
+from dataclasses import dataclass
 from pathlib import Path
 from subprocess import CalledProcessError
 from typing import TYPE_CHECKING
@@ -60,6 +62,7 @@ __all__ = [
     "GENERIC_QUOTA_EXCEEDED_RE",
     "INVALID_API_KEY_RE",
     "INVALID_MODEL_RE",
+    "MISSING_NATIVE_SESSION_RE",
     "NON_RETRYABLE_TURN_RE",
     "QUOTA_EXHAUSTED_RE",
     "SESSION_AUTH_EXPIRED_RE",
@@ -70,13 +73,18 @@ __all__ = [
     "AgentKickedTurnError",
     "AgentNonRetryableTurnError",
     "AgentQuotaExhaustedError",
+    "AgentStepSubmissionError",
     "AgentTransientTurnError",
     "AgentTurnError",
+    "MemberTurnFaultGuard",
     "archive_and_reset_git_workspace",
     "classify_turn_error",
     "extract_quota_errors",
     "first_recoverable_fault",
     "is_closed_runtime_turn_race",
+    "is_conversation_local_turn_fault",
+    "is_missing_native_session_error",
+    "isolate_local_worker_fault",
     "snapshot_git_workspace_patch",
 ]
 
@@ -123,6 +131,12 @@ CONTEXT_OVERFLOW_RE = re.compile(
     re.IGNORECASE,
 )
 
+MISSING_NATIVE_SESSION_RE = re.compile(
+    r"\b(?:thread|conversation|trajectory|session)\s+(?:id\s+)?['\"]?[0-9a-f-]{8,}['\"]?\s+not found\b"
+    r"|no conversation found with session id",
+    re.IGNORECASE,
+)
+
 NON_RETRYABLE_TURN_RE = re.compile(
     r"turn ended: USER_CANCELED"
     r"|paused on an interactive tool confirmation"
@@ -140,6 +154,21 @@ NON_RETRYABLE_TURN_RE = re.compile(
 _MODEL_ACCESS_DENIED_RE = re.compile(
     r"do not have access to (?:the )?model\b"
     r"|\bis not available on the [^\n]{1,60} plan\b",
+    re.IGNORECASE,
+)
+_GLOBAL_LOCATION_OR_ACCESS_ABORT_RE = re.compile(
+    r"not available in your current location"
+    r"|user location is not supported"
+    r"|country, region, or territory not supported"
+    r"|\bunsupported_country_region_territory\b"
+    r"|do not have access to (?:the )?model\b"
+    r"|\bis not available on the [^\n]{1,60} plan\b",
+    re.IGNORECASE,
+)
+_OPERATOR_INTERACTIVE_ABORT_RE = re.compile(
+    r"turn ended: USER_CANCELED"
+    r"|paused on an interactive tool confirmation"
+    r"|\binput_required\b",
     re.IGNORECASE,
 )
 _UNRECOGNIZED_MODEL_TOKEN_RE = re.compile(
@@ -169,6 +198,24 @@ class AgentContextOverflowError(AgentTurnError):
 
 class AgentNonRetryableTurnError(AgentTurnError):
     """Raised immediately when a turn aborts due to operator cancellation, confirmation, or invalid IDs."""
+
+
+class AgentStepSubmissionError(AgentTurnError):
+    """Raised when an agent settles all step attempts without completing `ExpectedToolCalls`."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        agent: BaseAgent | None = None,
+        step: str = "",
+        expected_tools: tuple[str, ...] = (),
+    ) -> None:
+        """Record `message`, offending `agent`, `step`, and missing `expected_tools`."""
+        super().__init__(message)
+        self.agent = agent
+        self.step = step
+        self.expected_tools = tuple(expected_tools)
 
 
 class AgentQuotaExhaustedError(AgentTurnError):
@@ -336,6 +383,108 @@ def is_closed_runtime_turn_race(
     if "cannot receive workflow prompts" in detail:
         return agent is None or agent.agent_runtime.closed or agent.state.is_terminal
     return False
+
+
+def is_missing_native_session_error(error: BaseException) -> bool:
+    """Return `True` when `error` indicates a saved native conversation/thread/session ID is absent."""
+    detail = str(error).strip()
+    return bool(detail and MISSING_NATIVE_SESSION_RE.search(detail))
+
+
+def is_conversation_local_turn_fault(
+    error: BaseException,
+    *,
+    model_verified: bool = False,
+    include_exhausted_transient: bool = False,
+) -> bool:
+    """Return `True` when `error` is scoped to one poisoned conversation rather than global auth, quota, or model configuration."""
+    if isinstance(error, (AgentQuotaExhaustedError, AgentKickedTurnError)):
+        return False
+    if isinstance(error, (AgentStepSubmissionError, AgentContextOverflowError)):
+        return True
+    detail = str(error).strip()
+    if isinstance(error, AgentNonRetryableTurnError):
+        if _GLOBAL_LOCATION_OR_ACCESS_ABORT_RE.search(
+            detail
+        ) or _OPERATOR_INTERACTIVE_ABORT_RE.search(detail):
+            return False
+        return bool(model_verified or not INVALID_MODEL_RE.search(detail))
+    if include_exhausted_transient and isinstance(error, AgentTransientTurnError):
+        if INVALID_API_KEY_RE.search(detail) or SESSION_AUTH_EXPIRED_RE.search(detail):
+            return False
+        if _GLOBAL_LOCATION_OR_ACCESS_ABORT_RE.search(detail):
+            return False
+        return bool(model_verified or not INVALID_MODEL_RE.search(detail))
+    return False
+
+
+@dataclass(slots=True)
+class MemberTurnFaultGuard:
+    """Bounded per-slot/worker tracker separating transient backoff from local circuit breaking."""
+
+    transient_streak: int = 0
+    local_key: str | None = None
+    local_streak: int = 0
+
+    def reset(self) -> None:
+        """Clear both transient and local fault streaks after a clean step settlement or kick."""
+        self.transient_streak = 0
+        self.local_key = None
+        self.local_streak = 0
+
+    def should_backoff_transient(self, *, max_attempts: int) -> bool:
+        """Increment `transient_streak` and return `True` while below `max(2, max_attempts)`."""
+        self.transient_streak += 1
+        if self.transient_streak < max(2, max_attempts):
+            return True
+        self.transient_streak = 0
+        return False
+
+    def record_local_fault(self, key: str) -> int:
+        """Record one conversation-local turn fault on `key` and return its consecutive streak."""
+        self.transient_streak = 0
+        if self.local_key == key:
+            self.local_streak += 1
+        else:
+            self.local_key = key
+            self.local_streak = 1
+        return self.local_streak
+
+
+async def isolate_local_worker_fault(
+    agent: BaseAgent,
+    *,
+    reason: str,
+    arm_turn1_briefing: bool = True,
+) -> bool:
+    """Archive `agent`'s spend/transcript in place without renaming its seat or killing live leases."""
+    from forersi.workflow_runtimes.base_agent import AgentState
+    from forersi.workflow_runtimes.turn1_briefing import write_pending_turn1_briefing
+
+    bound_nodes = agent.active_usage_node_ids() or agent.temporary_bound_node_ids
+    with suppress(OSError, ValueError, sqlite3.Error):
+        agent.base_workflow.record_member_turn_usage(agent, node_ids=bound_nodes)
+    if agent.state == AgentState.FAILED and not agent.agent_runtime.closed:
+        agent.state = AgentState.READY
+    reset_ok = False
+    with suppress(*TURN_RUNTIME_EXCEPTIONS):
+        reset_ok = await agent.reset_conversation()
+    with suppress(OSError, ValueError, sqlite3.Error):
+        agent.base_workflow.record_member_turn_usage(agent, node_ids=bound_nodes)
+    agent.clear_prompt_observation_state()
+    if arm_turn1_briefing and agent.role_name != "Checker" and not agent.agent_runtime.closed:
+        write_pending_turn1_briefing(
+            agent.base_workflow.workflow_runtime_directory,
+            agent.get_full_name(),
+            kind="boundary",
+            reason=reason[:200],
+            role=agent.role_name,
+            planned=False,
+        )
+    if agent.state in (AgentState.RUNNING, AgentState.FAILED) and not agent.agent_runtime.closed:
+        await agent.set_state(agent.idle_state)
+    agent.base_workflow.publish_agent_states()
+    return reset_ok
 
 
 def extract_quota_errors(error: BaseException) -> list[AgentQuotaExhaustedError]:

@@ -80,7 +80,11 @@ from forersi.workflow_runtimes.turn1_briefing import (
 from forersi.workflow_runtimes.turn_errors import (
     AgentKickedTurnError,
     AgentQuotaExhaustedError,
+    AgentStepSubmissionError,
+    AgentTurnError,
     is_closed_runtime_turn_race,
+    is_conversation_local_turn_fault,
+    isolate_local_worker_fault,
 )
 from forersi.workflow_runtimes.types import RequiredText, SingleLineText
 from forersi.workflow_runtimes.watchdog_reports import WatchdogReports
@@ -906,6 +910,7 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
 
         rev_num = workflow.checkpoint.review_number + 1
         decision_applied = False
+        suppress_watermark_rollback = False
         dispatched_feedback: str | None = None
         try:
             auditor = await workflow.ensure_lead_member(workspace_id)
@@ -1122,6 +1127,12 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
                         "`submit_watchdog_audit` directly now without repeating your prose."
                     ),
                 )
+                if not ok or auditor.pending_decision is None:
+                    raise AgentStepSubmissionError(
+                        f"{auditor.get_full_name()} did not call `submit_watchdog_audit`.",
+                        agent=auditor,
+                        step=auditor.audit_tools.step,
+                    )
             except AgentKickedTurnError:
                 continue
             except AgentQuotaExhaustedError as quota_error:
@@ -1131,6 +1142,36 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
                 ):
                     continue
                 raise
+            except AgentTurnError as turn_err:
+                if not is_conversation_local_turn_fault(
+                    turn_err,
+                    model_verified=auditor.ensure_model_verified_from_history(),
+                    include_exhausted_transient=True,
+                ):
+                    raise
+                await isolate_local_worker_fault(auditor, reason=f"watchdog_review: {turn_err}")
+                if standalone_one_shot:
+                    raise
+                suppress_watermark_rollback = True
+                cooldown_sec = int(
+                    max(
+                        60.0,
+                        float(
+                            derive_watchdog_checkin_horizon_seconds(
+                                workflow,
+                                target_dir,
+                                inner_dir=inner_target_dir,
+                            )
+                            or 120.0
+                        ),
+                    )
+                )
+                now_wall = time.time()
+                workflow.checkpoint.next_check_after_seconds = cooldown_sec
+                workflow.checkpoint.next_check_at_epoch = now_wall + float(cooldown_sec)
+                workflow.checkpoint.quiet_until_epoch = now_wall + float(min(60, cooldown_sec))
+                workflow.save_checkpoint()
+                continue
             except RuntimeError as rt_err:
                 if is_closed_runtime_turn_race(
                     rt_err,
@@ -1232,7 +1273,7 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
                 workflow.checkpoint.last_reviewed_file_digests = current_file_digests
                 workflow.save_checkpoint()
         finally:
-            if not decision_applied:
+            if not decision_applied and not suppress_watermark_rollback:
                 for field_name, prior_val in pre_wait_watermarks.items():
                     setattr(workflow.checkpoint, field_name, prior_val)
                 workflow.alerted_zero_probe_keys = pre_wait_zero_probe_keys

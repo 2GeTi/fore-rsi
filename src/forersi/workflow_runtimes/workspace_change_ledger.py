@@ -19,8 +19,10 @@ import subprocess
 from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from forersi.config import WorkflowConfig
+from forersi.reporting import BASELINE_ID
 from forersi.workflow_runtimes.oversight_spend import resolve_session_reference_directory
 from forersi.workflow_runtimes.session_location import read_session_workflow_record
 from forersi.workflow_runtimes.shared_docs import (
@@ -37,18 +39,27 @@ from forersi.workflow_runtimes.workspace_provisioning import (
     run_git,
 )
 
+if TYPE_CHECKING:
+    from forersi.workflow_runtimes.exploration_pool import ExplorationItem, ExplorationPool
+
 MAX_DIFFABLE_TEXT_BYTES = 2 * 1024 * 1024
 REFERENCE_SHARED_ARCHIVE_DIR_NAME = "reference_shared_archive"
 WORKSPACE_PATCH_FILENAME = "workspace.patch"
+_UNIFIED_HUNK_HEADER_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+_MAX_COORDINATE_FILES = 24
+_MAX_SPANS_PER_FILE = 8
+_MAX_ARTIFACT_INVENTORY_ENTRIES = 24
 
 __all__ = [
     "WORKSPACE_PATCH_FILENAME",
+    "collect_candidate_diff_coordinates",
     "collect_session_shared_diff_lines",
     "collect_subsystem_caller_graph",
     "collect_workspace_file_deltas",
     "collect_workspace_numstat_lines",
     "compute_session_tree_review_digest",
     "resolve_clean_parent_git_commit",
+    "summarize_artifacts_inventory",
 ]
 
 
@@ -976,3 +987,280 @@ def compute_session_tree_review_digest(
     for key, val in sorted(file_digests.items()):
         overall_hasher.update(f"{key}={val}\n".encode())
     return overall_hasher.hexdigest()[:16], file_digests
+
+
+def collect_candidate_diff_coordinates(
+    pool: ExplorationPool,
+    item: ExplorationItem,
+    checkout: Path,
+) -> dict[str, object]:
+    """Compute zero-prose parent workspace paths and changed-file line coordinates inside `checkout`."""
+    eid = item.exploration_id or ""
+    parent_ids = list(dict.fromkeys(item.parent_exploration_ids))
+    anchor_ids = list(parent_ids)
+    if eid != BASELINE_ID and BASELINE_ID not in anchor_ids:
+        anchor_ids.append(BASELINE_ID)
+
+    parent_coordinates: list[str] = []
+    resolved_anchors: dict[str, tuple[ExplorationItem, Path | None, Path | None]] = {}
+    for pid in anchor_ids:
+        with suppress(FileNotFoundError):
+            p_item = pool.get(pid)
+            p_dir = pool.item_directory(pid, p_item.name)
+            p_ws = (
+                Path(p_item.code_workspace_path).resolve()
+                if p_item.code_workspace_path and Path(p_item.code_workspace_path).is_dir()
+                else None
+            )
+            p_patch = p_dir / WORKSPACE_PATCH_FILENAME
+            p_patch_resolved = p_patch.resolve() if p_patch.is_file() else None
+            resolved_anchors[pid] = (p_item, p_ws, p_patch_resolved)
+            role_tag = (
+                "baseline `#0`"
+                if pid == BASELINE_ID and pid not in parent_ids
+                else f"parent `#{pid}`"
+            )
+            if p_ws is not None:
+                parent_coordinates.append(f"{role_tag} (`{p_item.name}`): `{p_ws}`")
+            elif p_patch_resolved is not None:
+                parent_coordinates.append(
+                    f"{role_tag} (`{p_item.name}`): reclaimed checkout (archived patch `{p_patch_resolved}`)"
+                )
+
+    base_id = (
+        item.provisioned_from_parent_id
+        if item.provisioned_from_parent_id in resolved_anchors
+        else (
+            parent_ids[0]
+            if parent_ids and parent_ids[0] in resolved_anchors
+            else (BASELINE_ID if eid != BASELINE_ID and BASELINE_ID in resolved_anchors else None)
+        )
+    )
+    base_ws: Path | None = None
+    base_fp: str | None = None
+    if base_id is not None:
+        b_item, base_ws, _ = resolved_anchors[base_id]
+        base_fp = b_item.verified_workspace_fingerprint or b_item.submitted_workspace_fingerprint
+
+    item_dir = pool.item_directory(eid, item.name) if eid else checkout
+    archived_patch = item_dir / WORKSPACE_PATCH_FILENAME
+    patch_arg = archived_patch if archived_patch.is_file() else None
+    deltas = collect_workspace_file_deltas(
+        checkout if checkout.is_dir() else None,
+        baseline_workspace_path=base_ws,
+        baseline_fingerprint=base_fp,
+        archived_patch_path=patch_arg,
+    )
+    base_label = f"`#{base_id}`" if base_id is not None else "`HEAD`"
+    if not deltas:
+        summary = (
+            f"0 modified or new files in `{checkout}` vs {base_label}"
+            if checkout.is_dir()
+            else f"checkout `{checkout}` unavailable on disk"
+        )
+        return {
+            "parent_coordinates": tuple(parent_coordinates),
+            "changed_files_summary": summary,
+            "changed_file_coordinates": (),
+        }
+
+    total_added = sum(add for _, add, _ in deltas)
+    total_deleted = sum(rem for _, _, rem in deltas)
+    clean_commit = (
+        resolve_clean_parent_git_commit(
+            checkout,
+            baseline_workspace_path=base_ws,
+            baseline_fingerprint=base_fp,
+        )
+        if checkout.is_dir()
+        else None
+    )
+    git_spans_by_rel: dict[str, tuple[str, ...]] = {}
+    if clean_commit is not None:
+        with suppress(OSError, subprocess.SubprocessError):
+            proc = run_git(
+                checkout, ["diff", "--unified=0", "--no-color", clean_commit], timeout=4.0
+            )
+            if proc.returncode == 0:
+                git_spans_by_rel = _parse_unified_diff_line_spans(proc.stdout)
+    patch_spans_by_rel: dict[str, tuple[str, ...]] = {}
+    if not git_spans_by_rel and base_ws is None and patch_arg is not None:
+        with suppress(OSError):
+            patch_spans_by_rel = _parse_unified_diff_line_spans(
+                patch_arg.read_text(encoding="utf-8", errors="replace")
+            )
+
+    ordered_deltas = sorted(deltas, key=lambda row: (-(row[1] + row[2]), row[0]))
+    coord_rows: list[str] = []
+    for rel_posix, added, deleted in ordered_deltas[:_MAX_COORDINATE_FILES]:
+        cand_file = (checkout / rel_posix).resolve() if checkout.is_dir() else Path(rel_posix)
+        cand_exists = checkout.is_dir() and cand_file.is_file()
+        cur_lines = read_file_text_line_count(cand_file) if cand_exists else 0
+        if base_ws is not None:
+            base_file = base_ws / rel_posix
+            parent_lines = read_file_text_line_count(base_file) if base_file.is_file() else 0
+        elif checkout.is_dir() and clean_commit is not None:
+            cat_ok = False
+            with suppress(OSError, subprocess.SubprocessError):
+                cat_ok = (
+                    run_git(
+                        checkout, ["cat-file", "-t", f"{clean_commit}:{rel_posix}"], timeout=2.0
+                    ).returncode
+                    == 0
+                )
+            parent_lines = (
+                max(0, cur_lines - added + deleted)
+                if (cat_ok and cand_exists)
+                else (deleted if cat_ok else 0)
+            )
+        else:
+            parent_lines = max(0, cur_lines - added + deleted) if cand_exists else deleted
+
+        spans = git_spans_by_rel.get(rel_posix)
+        if (
+            spans is None
+            and base_ws is not None
+            and cand_exists
+            and (base_ws / rel_posix).is_file()
+        ):
+            spans = _diff_two_files_line_spans(base_ws / rel_posix, cand_file)
+        if spans is None:
+            spans = patch_spans_by_rel.get(rel_posix)
+        span_txt = f"; changed spans: {', '.join(spans)}" if spans else ""
+        if not cand_exists and deleted > 0:
+            coord_rows.append(
+                f"`{rel_posix}` (deleted vs {base_label}: `{parent_lines} -> 0` lines, `-{deleted}`)"
+            )
+        elif parent_lines == 0 and added > 0 and deleted == 0:
+            coord_rows.append(f"`{cand_file}` (new file: `0 -> {cur_lines}` lines, `+{added}`)")
+        else:
+            coord_rows.append(
+                f"`{cand_file}` (`{parent_lines} -> {cur_lines}` lines, `+{added}/-{deleted}`{span_txt})"
+            )
+    if len(ordered_deltas) > _MAX_COORDINATE_FILES:
+        coord_rows.append(
+            f"... +{len(ordered_deltas) - _MAX_COORDINATE_FILES} additional changed file(s) under `{checkout}`"
+        )
+    return {
+        "parent_coordinates": tuple(parent_coordinates),
+        "changed_files_summary": f"{len(deltas)} file(s) changed vs {base_label} (`+{total_added}/-{total_deleted}` lines)",
+        "changed_file_coordinates": tuple(coord_rows),
+    }
+
+
+def _parse_unified_diff_line_spans(diff_text: str) -> dict[str, tuple[str, ...]]:
+    """Extract bounded per-file post-edit `Lstart-Lend` spans from unified-0 diff output."""
+    spans_by_file: dict[str, list[str]] = {}
+    current_rel: str | None = None
+    for raw_line in diff_text.splitlines():
+        if raw_line.startswith("diff --git "):
+            tokens = raw_line.split()
+            current_rel = tokens[3].removeprefix("b/") if len(tokens) >= 4 else None
+        elif raw_line.startswith("+++ "):
+            target = raw_line.removeprefix("+++ ").split("\t", 1)[0].strip()
+            current_rel = None if target == "/dev/null" else target.removeprefix("b/")
+        elif current_rel is not None and raw_line.startswith("@@ "):
+            if (match := _UNIFIED_HUNK_HEADER_RE.match(raw_line)) is None:
+                continue
+            new_start = int(match.group(3))
+            new_count = int(match.group(4)) if match.group(4) is not None else 1
+            file_spans = spans_by_file.setdefault(current_rel, [])
+            if new_count <= 0:
+                file_spans.append(f"L{max(1, new_start)} (deletion)")
+            elif new_count == 1:
+                file_spans.append(f"L{new_start}")
+            else:
+                file_spans.append(f"L{new_start}-L{new_start + new_count - 1}")
+    return {
+        rel: (
+            (*spans[:_MAX_SPANS_PER_FILE], f"+{len(spans) - _MAX_SPANS_PER_FILE} hunks")
+            if len(spans) > _MAX_SPANS_PER_FILE
+            else tuple(spans)
+        )
+        for rel, spans in spans_by_file.items()
+        if spans
+    }
+
+
+def _diff_two_files_line_spans(base_file: Path, cand_file: Path) -> tuple[str, ...]:
+    """Compute post-edit `Lstart-Lend` spans between two text files up to `MAX_DIFFABLE_TEXT_BYTES`."""
+    try:
+        if (
+            base_file.stat().st_size > MAX_DIFFABLE_TEXT_BYTES
+            or cand_file.stat().st_size > MAX_DIFFABLE_TEXT_BYTES
+        ):
+            return ()
+        old_bytes = base_file.read_bytes()
+        new_bytes = cand_file.read_bytes()
+    except OSError:
+        return ()
+    if b"\x00" in old_bytes[:4096] or b"\x00" in new_bytes[:4096]:
+        return ()
+    matcher = difflib.SequenceMatcher(
+        a=old_bytes.decode("utf-8", errors="replace").splitlines(),
+        b=new_bytes.decode("utf-8", errors="replace").splitlines(),
+        autojunk=False,
+    )
+    spans: list[str] = []
+    for tag, _, _, j1, j2 in matcher.get_opcodes():
+        if tag == "equal":
+            continue
+        start_line = j1 + 1
+        count = j2 - j1
+        spans.append(
+            f"L{max(1, start_line)} (deletion)"
+            if count <= 0
+            else (f"L{start_line}" if count == 1 else f"L{start_line}-L{j2}")
+        )
+    return (
+        (*spans[:_MAX_SPANS_PER_FILE], f"+{len(spans) - _MAX_SPANS_PER_FILE} hunks")
+        if len(spans) > _MAX_SPANS_PER_FILE
+        else tuple(spans)
+    )
+
+
+def summarize_artifacts_inventory(artifacts_dir: Path) -> tuple[str, ...]:
+    """List existing files under `artifacts_dir` with physical byte sizes and text line counts."""
+    if not artifacts_dir.is_dir():
+        return ()
+    entries: list[tuple[str, int, int, bool]] = []
+    stack = [artifacts_dir]
+    while stack:
+        current = stack.pop()
+        try:
+            children = sorted(current.iterdir(), key=lambda p: p.name)
+        except OSError:
+            continue
+        for child in children:
+            if child.name.startswith(".") or child.is_symlink():
+                continue
+            if child.is_dir():
+                stack.append(child)
+            elif child.is_file():
+                try:
+                    size_bytes = child.stat().st_size
+                except OSError:
+                    continue
+                line_count, is_binary = classify_file_text_line_count(child)
+                entries.append(
+                    (child.relative_to(artifacts_dir).as_posix(), size_bytes, line_count, is_binary)
+                )
+    entries.sort(key=lambda row: (row[0].count("/"), row[0]))
+    formatted: list[str] = []
+    for rel_posix, size_bytes, line_count, is_binary in entries[:_MAX_ARTIFACT_INVENTORY_ENTRIES]:
+        size_txt = (
+            f"{size_bytes}B"
+            if size_bytes < 1024
+            else (
+                f"{size_bytes / 1024:.1f}KB"
+                if size_bytes < 1024 * 1024
+                else f"{size_bytes / (1024 * 1024):.1f}MB"
+            )
+        )
+        detail = f"{size_txt}, binary/large" if is_binary else f"{line_count}L, {size_txt}"
+        formatted.append(f"`{(artifacts_dir / rel_posix).resolve()}` ({detail})")
+    if len(entries) > _MAX_ARTIFACT_INVENTORY_ENTRIES:
+        formatted.append(
+            f"... +{len(entries) - _MAX_ARTIFACT_INVENTORY_ENTRIES} more file(s) under `{artifacts_dir.resolve()}`"
+        )
+    return tuple(formatted)

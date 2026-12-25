@@ -35,7 +35,12 @@ from forersi.agent_runtimes.usage_store import (
 from forersi.utils.paths import write_private_text
 
 from .acp import decode_transcript_arg
-from .record_file import AGY_BRAIN_STORES, can_use_native_agy_brain, is_link_or_junction
+from .record_file import (
+    AGY_BRAIN_STORES,
+    can_use_native_agy_brain,
+    is_link_or_junction,
+    iter_unlinked_agy_profile_brain_dirs,
+)
 
 __all__ = [
     "AGY_SUBAGENT_CREATED_RE",
@@ -468,8 +473,11 @@ def find_agy_transcript(
                     owned_match = match.resolve()
                     break
     native_root = resolve_host_home() / ".gemini"
-    for store in AGY_BRAIN_STORES:
-        native_brain = native_root / store / "brain" / conversation_id
+    candidate_brains = [
+        *(native_root / store / "brain" / conversation_id for store in AGY_BRAIN_STORES),
+        *(brain_root / conversation_id for brain_root in iter_unlinked_agy_profile_brain_dirs()),
+    ]
+    for native_brain in candidate_brains:
         if not can_use_native_agy_brain(conversation_id, native_brain, agy_dir=agy_dir):
             continue
         if owned_match is not None and is_link_or_junction(native_brain):

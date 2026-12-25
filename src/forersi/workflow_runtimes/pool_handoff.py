@@ -319,9 +319,7 @@ def collect_recent_dead_end_autopsies(
                     attempted_route=route,
                     physical_falsification=falsification,
                     archived_patch_path=(
-                        str(patch_file)
-                        if patch_file is not None and patch_file.is_file()
-                        else None
+                        str(patch_file) if patch_file is not None and patch_file.is_file() else None
                     ),
                 )
             )

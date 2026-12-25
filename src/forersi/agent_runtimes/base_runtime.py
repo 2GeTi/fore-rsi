@@ -248,6 +248,15 @@ class AgentRuntime(ABC):
         )
         self.config_restart_pending = False
         self.profile_reload_pending = False
+        self.pending_missing_session_briefing_reason: str | None = None
+
+    def consume_missing_session_briefing_reason(self) -> str | None:
+        """Pop and return any proactive missing-conversation rotation reason queued for Turn 1."""
+        reason, self.pending_missing_session_briefing_reason = (
+            self.pending_missing_session_briefing_reason,
+            None,
+        )
+        return reason
 
     def bind_terminal_scope(
         self,

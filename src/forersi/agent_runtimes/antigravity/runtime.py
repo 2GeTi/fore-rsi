@@ -21,6 +21,8 @@ from forersi.agent_runtimes.account_profiles import (
     apply_harness_profile_environment,
     describe_session_auth,
     harness_launch_environment_overrides,
+    resolve_host_home,
+    resolve_profile_config_dir,
     select_ephemeral_session_api_key,
     session_key_launch_overrides,
 )
@@ -292,6 +294,7 @@ class AntigravityAgentRuntime(AgentRuntime):
         self.active_process_started_wall = time.time()
         if not self.server_name:
             self.server_name = self.ensure_mcp_server_name()
+        self._ensure_active_conversation_resumable()
         if self.id_file.is_file():
             self.conversation_id = str(UUID(self.id_file.read_text(encoding="utf-8").strip()))
         self.transcript_published = False
@@ -549,6 +552,7 @@ class AntigravityAgentRuntime(AgentRuntime):
         """Materialize `.agents/` rules/hooks and read any saved `.id` UUID before dormant mount."""
         if not self.server_name:
             self.server_name = self.ensure_mcp_server_name()
+        self._ensure_active_conversation_resumable()
         if self.id_file.is_file():
             with suppress(OSError, ValueError):
                 self.conversation_id = str(UUID(self.id_file.read_text(encoding="utf-8").strip()))
@@ -556,6 +560,40 @@ class AntigravityAgentRuntime(AgentRuntime):
         self.prepare_member_customizations(
             system_prompt=system_prompt if system_prompt is not None else self.system_prompt_text
         )
+
+    def _ensure_active_conversation_resumable(self) -> None:
+        """Archive `.id` cleanly if its native `.db`/`.pb` store is absent under the active profile."""
+        if not self.id_file.is_file():
+            return
+        try:
+            saved_id = str(UUID(self.id_file.read_text(encoding="utf-8").strip()))
+        except (OSError, ValueError):
+            return
+        adc_enabled = os.environ.get("AGY_ADC_AUTH", "").strip().lower() == "true"
+        if adc_enabled:
+            host_gem = resolve_host_home() / ".gemini"
+            candidate_stores = (
+                host_gem / "antigravity-cli" / "conversations",
+                host_gem / "antigravity" / "conversations",
+            )
+        else:
+            candidate_stores = (resolve_profile_config_dir("antigravity") / "conversations",)
+        has_active_db = any(
+            (store_dir / f"{saved_id}{suffix}").is_file()
+            for store_dir in candidate_stores
+            for suffix in (".db", ".pb")
+        )
+        if has_active_db:
+            return
+        owned_conv_dir = agy_member_conversations_dir(self.id_file) / saved_id
+        legacy_conv_dir = resolve_host_home() / ".gemini" / "antigravity" / "conversations"
+        had_prior_agy_conversation = owned_conv_dir.is_dir() or any(
+            (legacy_conv_dir / f"{saved_id}{suffix}").is_file() for suffix in (".db", ".pb")
+        )
+        if not had_prior_agy_conversation:
+            return
+        if self.archive_active_id_file(saved_id):
+            self.pending_missing_session_briefing_reason = "account_profile_conversation_rotation"
 
     async def open_headless_turn(self) -> bool:
         """Prepare PTY-less `agy --print --output-format stream-json` execution for background turns."""

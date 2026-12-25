@@ -67,10 +67,12 @@ from forersi.workflow_runtimes.turn1_briefing import (
 )
 from forersi.workflow_runtimes.turn_errors import (
     AgentQuotaExhaustedError,
+    AgentStepSubmissionError,
     AgentTransientTurnError,
     AgentTurnError,
     first_recoverable_fault,
     is_closed_runtime_turn_race,
+    is_conversation_local_turn_fault,
 )
 from forersi.workflow_runtimes.types import BASELINE_ID
 from forersi.workflow_runtimes.watchdog_reports import WatchdogReports
@@ -942,8 +944,9 @@ class LeadCheckerPoolWorkflow[
         explicit_checker: CheckerT | None = None,
         retry_delay_seconds: float = 30.0,
     ) -> tuple[CheckerT, VerdictT]:
-        """Execute `invoke(checker)` with in-place transient backoff and quota failover."""
+        """Execute `invoke(checker)` with transient backoff, 1-shot fresh blank-slate respawn, and quota failover."""
         transient_failures = 0
+        local_respawns = 0
         lead_label = self.lead_role_cls.role_name
         while True:
             active_checker = explicit_checker or await self.ensure_checker_member(workspace_id)
@@ -954,6 +957,17 @@ class LeadCheckerPoolWorkflow[
                 transient_failures += 1
                 self.save_checkpoint()
                 if transient_failures >= self.config.max_attempts:
+                    if explicit_checker is None and local_respawns < 1:
+                        local_respawns += 1
+                        transient_failures = 0
+                        await self._retire_faulted_checker_member(
+                            active_checker,
+                            reason=(
+                                f"Transient fault exhausted on {active_checker.get_full_name()}: "
+                                f"{transient_error}"
+                            ),
+                        )
+                        continue
                     raise
                 logger.warning(
                     "Checker audit interrupted by transient error (recovery {}/{}); retrying in {:.0f}s without rerunning {}: {}",
@@ -970,6 +984,24 @@ class LeadCheckerPoolWorkflow[
                     required_roles=(self.checker_role_cls,),
                 ):
                     raise
+            except AgentTurnError as turn_error:
+                if (
+                    explicit_checker is None
+                    and local_respawns < 1
+                    and is_conversation_local_turn_fault(turn_error)
+                ):
+                    local_respawns += 1
+                    logger.warning(
+                        "Checker {} hit conversation-local turn fault ({}); archiving spend and retrying once in a fresh blank-slate Checker conversation.",
+                        active_checker.get_full_name(),
+                        turn_error,
+                    )
+                    await self._retire_faulted_checker_member(
+                        active_checker,
+                        reason=f"Conversation-local Checker fault: {turn_error}",
+                    )
+                    continue
+                raise
             except RuntimeError as rt_err:
                 if explicit_checker is None and is_closed_runtime_turn_race(
                     rt_err,
@@ -982,6 +1014,32 @@ class LeadCheckerPoolWorkflow[
                         await active_checker.workgroup.discard_member(active_checker)
                     continue
                 raise
+
+    async def _retire_faulted_checker_member(
+        self,
+        checker: BaseAgent,
+        *,
+        reason: str,
+    ) -> None:
+        """Archive `checker` transcript and token spend onto `retired_records` and advance `checker_name`."""
+        _ = AgentStepSubmissionError
+        prior_name = checker.agent_name
+        workgroup = checker.workgroup
+        if prior_name in workgroup.agents and not checker.state.is_terminal:
+            successor_name = await retire_agent_onto_successor_seat(
+                checker,
+                reason=reason,
+                planned=False,
+            )
+        else:
+            successor_name = workgroup.allocate_successor_member_name(prior_name)
+            if prior_name in workgroup.agents:
+                await workgroup.discard_member(checker, forget_saved_name=True)
+        if self.checkpoint.checker_name in (None, prior_name):
+            self.checkpoint.checker_name = successor_name
+        workgroup.saved_agent_names[self.checker_role_cls.role_name] = successor_name
+        self.save_checkpoint()
+        self.publish_agent_states()
 
     # ------------------------------------------------------------------
     # Standby, operator steering, stop handling, and checkpoint helpers

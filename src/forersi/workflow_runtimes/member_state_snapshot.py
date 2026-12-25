@@ -223,10 +223,9 @@ def build_saved_member_state_entry(
             effort_val: str | None = resolved_effort or (
                 role_cfg.effort if role_cfg is not None else None
             )
-        elif (
-            role_cfg is not None
-            and canonical_harness_name(role_cfg.harness) == canonical_harness_name(raw_harness)
-        ):
+        elif role_cfg is not None and canonical_harness_name(
+            role_cfg.harness
+        ) == canonical_harness_name(raw_harness):
             model_val = role_cfg.model
             effort_val = role_cfg.effort
         else:

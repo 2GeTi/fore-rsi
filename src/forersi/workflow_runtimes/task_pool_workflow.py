@@ -111,6 +111,7 @@ from forersi.workflow_runtimes.turn1_briefing import (
 )
 from forersi.workflow_runtimes.turn_errors import (
     TURN_RUNTIME_EXCEPTIONS,
+    AgentStepSubmissionError,
     extract_quota_errors,
     first_recoverable_fault,
 )
@@ -2136,8 +2137,10 @@ class BaseCoordinatorAgent(BaseAgent):
                 raise
         if not submitted:
             attempts = min(self.workflow_config.max_attempts, 2)
-            raise RuntimeError(
-                f"{self.agent_name} did not submit {startup_task_file} after {attempts} attempts."
+            raise AgentStepSubmissionError(
+                f"{self.agent_name} did not submit {startup_task_file} after {attempts} attempts.",
+                agent=self,
+                step=self.parse_task_tools.step,
             )
         self.workflow.subworkflow_reparse_task = False
 

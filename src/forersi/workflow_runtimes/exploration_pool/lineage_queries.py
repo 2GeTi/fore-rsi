@@ -1280,22 +1280,31 @@ def _infer_primary_mature_leader_id(items: Sequence[ExplorationItem]) -> str:
         adopted_valid = [
             obs
             for obs in obs_rows
-            if obs.adopted and obs.measurement.status == "valid" and obs.measurement.value is not None
+            if obs.adopted
+            and obs.measurement.status == "valid"
+            and obs.measurement.value is not None
         ]
         if not adopted_valid:
             continue
         best_val = (
-            max(float(o.measurement.value) for o in adopted_valid if o.measurement.value is not None)
+            max(
+                float(o.measurement.value) for o in adopted_valid if o.measurement.value is not None
+            )
             if direction == "higher"
             else min(
                 float(o.measurement.value) for o in adopted_valid if o.measurement.value is not None
             )
         )
         for obs in adopted_valid:
-            if obs.measurement.value is not None and abs(float(obs.measurement.value) - best_val) <= 1e-12:
+            if (
+                obs.measurement.value is not None
+                and abs(float(obs.measurement.value) - best_val) <= 1e-12
+            ):
                 best_wins[obs.exploration_id] = best_wins.get(obs.exploration_id, 0) + 1
 
-    def rank_key(pair: tuple[int, ExplorationItem]) -> tuple[int, int, float, tuple[int, float, int]]:
+    def rank_key(
+        pair: tuple[int, ExplorationItem],
+    ) -> tuple[int, int, float, tuple[int, float, int]]:
         idx, cand = pair
         cid = cand.exploration_id or ""
         adopted_set = set(cand.adopted_conditions)

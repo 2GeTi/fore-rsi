@@ -6,8 +6,11 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import suppress
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+
+from loguru import logger
 
 from forersi.agent_runtimes import canonical_harness_name
 from forersi.config import WorkflowConfig
@@ -187,7 +190,30 @@ async def run_attached_watchdog_sidecar(parent: TaskPoolWorkflow) -> None:
                     mounted[0].request_operator_stop("Parent session stopping")
                 await run_task
             elif run_task in done:
-                await run_task
+                try:
+                    await run_task
+                except Exception as sidecar_err:
+                    if callable(mark_running):
+                        mark_running(running=False)
+                    if (
+                        parent.shutting_down
+                        or parent.task.should_stop
+                        or parent.stop_requested.is_set()
+                    ):
+                        return
+                    logger.warning(
+                        "Attached sidecar-watchdog exited with fault ({}); cooling down 30s without interrupting parent workers.",
+                        sidecar_err,
+                    )
+                    with suppress(TimeoutError):
+                        await asyncio.wait_for(
+                            parent.wait_for_first_signal(
+                                parent.stop_requested.wait(),
+                                parent.task.wait_for_stop(),
+                            ),
+                            timeout=30.0,
+                        )
+                    continue
                 if callable(mark_running):
                     mark_running(running=False)
                 if not parent.shutting_down and not parent.task.should_stop:

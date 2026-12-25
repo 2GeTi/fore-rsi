@@ -77,8 +77,11 @@ from forersi.workflow_runtimes.turn_errors import (
     AgentKickedTurnError,
     AgentNonRetryableTurnError,
     AgentQuotaExhaustedError,
+    AgentStepSubmissionError,
     archive_and_reset_git_workspace,
     classify_turn_error,
+    is_conversation_local_turn_fault,
+    is_missing_native_session_error,
     snapshot_git_workspace_patch,
 )
 from forersi.workflow_runtimes.types import RoleActivityKind
@@ -298,6 +301,11 @@ class BaseAgent:
     # ------------------------------------------------------------------
     # Read-only role queries, state properties, and inbox snapshots
     # ------------------------------------------------------------------
+
+    @property
+    def is_starting(self) -> bool:
+        """Return whether this member is still completing Stage-2 `agent_runtime.start(...)`."""
+        return self.agent_scheduler.is_agent_starting(self)
 
     def has_inflight_external_wait(self) -> bool:
         """Return whether this member is waiting at zero tokens on live external or downstream work."""
@@ -657,7 +665,12 @@ class BaseAgent:
                 return result
             if allow_incomplete:
                 return None
-            raise RuntimeError(f"{self.agent_name} failed to complete `{tool_name}`.")
+            raise AgentStepSubmissionError(
+                f"{self.get_full_name()} failed to complete `{tool_name}`.",
+                agent=self,
+                step=expected.step,
+                expected_tools=(tool_name,),
+            )
         finally:
             self.active_step_validators.pop(response_model, None)
             self.active_step_result = None
@@ -720,12 +733,15 @@ class BaseAgent:
             self.step_tool_calls = None
 
         started = time.monotonic()
+        effective_limit = limit
         active_prompt = prompt
         settled_prompt_after_turn = prompt
         prompt_accepted = False
         transient_failures = 0
         sent_this_attempt = False
         overflow_recoveries = 0
+        missing_session_recoveries = 0
+        local_self_heals = 0
         dispatched_inbox_for_overflow: list[InboxMessage] = []
         status: ToolSubmissionStatus = "not_submitted"
         self.active_step_name = expected.step
@@ -738,6 +754,7 @@ class BaseAgent:
                 turn_profile: str | None = None
                 while status == "not_submitted":
                     attempt_started = time.monotonic()
+                    had_saved_conversation = self.agent_runtime.has_saved_conversation()
                     try:
                         (
                             sent_this_attempt,
@@ -766,6 +783,9 @@ class BaseAgent:
                             already_completed,
                             transient_failures,
                             overflow_recoveries,
+                            missing_session_recoveries,
+                            local_self_heals,
+                            effective_limit,
                             sent_this_attempt,
                             prompt_accepted,
                             active_prompt,
@@ -779,8 +799,12 @@ class BaseAgent:
                             is_step_complete=is_step_complete,
                             sent_this_attempt=sent_this_attempt,
                             prompt_accepted=prompt_accepted,
+                            had_saved_conversation=had_saved_conversation,
                             transient_failures=transient_failures,
                             overflow_recoveries=overflow_recoveries,
+                            missing_session_recoveries=missing_session_recoveries,
+                            local_self_heals=local_self_heals,
+                            effective_limit=effective_limit,
                             dispatched_inbox_for_overflow=dispatched_inbox_for_overflow,
                         )
                         if already_completed:
@@ -789,11 +813,11 @@ class BaseAgent:
 
                     transient_failures = 0
                     sent_this_attempt = False
-                    status = self.tool_submission_status(max_attempts=limit)
+                    status = self.tool_submission_status(max_attempts=effective_limit)
                     self.log_step_attempt(
                         expected,
                         status=status,
-                        limit=limit,
+                        limit=effective_limit,
                         attempt_elapsed=time.monotonic() - attempt_started,
                         total_elapsed=time.monotonic() - started,
                     )
@@ -807,6 +831,21 @@ class BaseAgent:
                         settled_prompt_after_turn = next_prompt
                         prompt_accepted = False
                         active_prompt = next_prompt
+                    elif (
+                        status == "exceed_limit_try"
+                        and await self._try_self_heal_local_submission_fault(
+                            reason=f"missing_step_submission:{expected.step}",
+                            recoveries=local_self_heals,
+                            step=expected.step,
+                        )
+                    ):
+                        local_self_heals += 1
+                        effective_limit = 1
+                        self.step_tool_calls = None
+                        status = "not_submitted"
+                        prompt_accepted = False
+                        active_prompt = prompt
+                        settled_prompt_after_turn = prompt
                 return status == "submitted"
         finally:
             self.finalize_foreground_turn(expected.step, active_generation, expected=expected)
@@ -822,10 +861,14 @@ class BaseAgent:
         is_step_complete: Callable[[], bool] | None,
         sent_this_attempt: bool,
         prompt_accepted: bool,
+        had_saved_conversation: bool,
         transient_failures: int,
         overflow_recoveries: int,
+        missing_session_recoveries: int,
+        local_self_heals: int,
+        effective_limit: int,
         dispatched_inbox_for_overflow: list[InboxMessage],
-    ) -> tuple[bool, int, int, bool, bool, str, str]:
+    ) -> tuple[bool, int, int, int, int, int, bool, bool, str, str]:
         """Recover from a runtime error during `execute_locked_submission` and return next loop state."""
         calls = self.step_tool_calls
         if (
@@ -904,10 +947,42 @@ class BaseAgent:
                 True,
                 transient_failures,
                 overflow_recoveries,
+                missing_session_recoveries,
+                local_self_heals,
+                effective_limit,
                 False,
                 prompt_accepted,
                 active_prompt,
                 settled_prompt_after_turn,
+            )
+        if await self.try_recover_missing_native_session(
+            error,
+            recoveries=missing_session_recoveries,
+            had_saved_conversation=(
+                had_saved_conversation or self.agent_runtime.has_saved_conversation()
+            ),
+            step=expected.step,
+        ):
+            if (
+                sent_this_attempt
+                and calls is not None
+                and calls.expected is expected
+                and calls.outcome is None
+            ):
+                calls.outcome = "interrupted"
+            self.restore_overflow_inbox(dispatched_inbox_for_overflow)
+            dispatched_inbox_for_overflow.clear()
+            return (
+                False,
+                0,
+                overflow_recoveries,
+                missing_session_recoveries + 1,
+                local_self_heals,
+                effective_limit,
+                False,
+                False,
+                initial_prompt,
+                initial_prompt,
             )
         is_wall_clock_timeout = isinstance(error, _TurnWallClockTimeoutError)
         if is_wall_clock_timeout:
@@ -942,17 +1017,49 @@ class BaseAgent:
                     False,
                     0,
                     overflow_recoveries + 1,
+                    missing_session_recoveries,
+                    local_self_heals,
+                    effective_limit,
                     False,
                     False,
                     initial_prompt,
                     initial_prompt,
                 )
             raise
+        except AgentNonRetryableTurnError as non_retryable_err:
+            if is_conversation_local_turn_fault(
+                non_retryable_err,
+                model_verified=self.ensure_model_verified_from_history(),
+            ):
+                self.restore_overflow_inbox(dispatched_inbox_for_overflow)
+                dispatched_inbox_for_overflow.clear()
+                if await self._try_self_heal_local_submission_fault(
+                    reason=f"local_turn_abort:{expected.step}",
+                    recoveries=local_self_heals,
+                    step=expected.step,
+                ):
+                    self.step_tool_calls = None
+                    return (
+                        False,
+                        0,
+                        overflow_recoveries,
+                        missing_session_recoveries,
+                        local_self_heals + 1,
+                        1,
+                        False,
+                        False,
+                        initial_prompt,
+                        initial_prompt,
+                    )
+            raise
         if sent_this_attempt and resume:
             return (
                 False,
                 transient_failures,
                 overflow_recoveries,
+                missing_session_recoveries,
+                local_self_heals,
+                effective_limit,
                 True,
                 prompt_accepted,
                 active_prompt,
@@ -978,6 +1085,9 @@ class BaseAgent:
             False,
             transient_failures,
             overflow_recoveries,
+            missing_session_recoveries,
+            local_self_heals,
+            effective_limit,
             False,
             prompt_accepted,
             active_prompt,
@@ -1012,6 +1122,7 @@ class BaseAgent:
         transient_failures = 0
         sent_this_attempt = False
         overflow_recoveries = 0
+        missing_session_recoveries = 0
         dispatched_inbox_for_overflow: list[InboxMessage] = []
         self.active_step_name = step
         self.turn_attempt_generation += 1
@@ -1022,6 +1133,7 @@ class BaseAgent:
                 turn_started_epoch = time.time()
                 turn_profile: str | None = None
                 while True:
+                    had_saved_conversation = self.agent_runtime.has_saved_conversation()
                     try:
                         (
                             sent_this_attempt,
@@ -1044,6 +1156,23 @@ class BaseAgent:
                     except TURN_RUNTIME_EXCEPTIONS as error:
                         sent_this_attempt = sent_this_attempt or self._last_attempt_dispatched
                         await self.raise_if_turn_kicked(active_generation, cause=error)
+                        if await self.try_recover_missing_native_session(
+                            error,
+                            recoveries=missing_session_recoveries,
+                            had_saved_conversation=(
+                                had_saved_conversation
+                                or self.agent_runtime.has_saved_conversation()
+                            ),
+                            step=step,
+                        ):
+                            missing_session_recoveries += 1
+                            transient_failures = 0
+                            sent_this_attempt = False
+                            prompt_accepted = False
+                            self.restore_overflow_inbox(dispatched_inbox_for_overflow)
+                            dispatched_inbox_for_overflow.clear()
+                            active_prompt = prompt
+                            continue
                         is_wall_clock_timeout = isinstance(error, _TurnWallClockTimeoutError)
                         if is_wall_clock_timeout:
                             self.restore_overflow_inbox(dispatched_inbox_for_overflow)
@@ -1217,6 +1346,20 @@ class BaseAgent:
         pending_handoff: str | None = None
         intent_context_block = ""
         if mode == "queue":
+            if (
+                proactive_rotation_reason
+                := self.agent_runtime.consume_missing_session_briefing_reason()
+            ) is not None:
+                self.clear_prompt_observation_state()
+                if self.role_name != "Checker":
+                    write_pending_turn1_briefing(
+                        self.base_workflow.workflow_runtime_directory,
+                        self.get_full_name(),
+                        kind="boundary",
+                        reason=proactive_rotation_reason,
+                        role=self.role_name,
+                        planned=False,
+                    )
             self.last_dispatched_inbox = pending
             self.agent_runtime.last_prompt_accepted = False
             has_saved_conversation = self.agent_runtime.has_saved_conversation()
@@ -1898,6 +2041,103 @@ class BaseAgent:
         )
         return True
 
+    async def _try_self_heal_local_submission_fault(
+        self,
+        *,
+        reason: str,
+        recoveries: int,
+        step: str,
+    ) -> bool:
+        """Archive a degraded worker conversation once in place and retry `step` on a fresh Turn 1."""
+        if (
+            recoveries >= 1
+            or self.role_name == "Checker"
+            or self.agent_runtime.operator_chat_owned
+            or self.base_workflow.shutting_down
+            or self.agent_runtime.closed
+            or self.state == AgentState.RETIRED
+        ):
+            return False
+        if self.state == AgentState.FAILED:
+            self.state = AgentState.READY
+        bound_nodes = self.active_usage_node_ids() or self.temporary_bound_node_ids
+        with suppress(OSError, ValueError, sqlite3.Error):
+            self.base_workflow.record_member_turn_usage(self, node_ids=bound_nodes)
+        reset_ok = False
+        with suppress(*TURN_RUNTIME_EXCEPTIONS):
+            reset_ok = await self.reset_conversation()
+        with suppress(OSError, ValueError, sqlite3.Error):
+            self.base_workflow.record_member_turn_usage(self, node_ids=bound_nodes)
+        if not reset_ok and self.agent_runtime.has_saved_conversation():
+            await self.set_state(AgentState.FAILED)
+            return False
+        self.clear_prompt_observation_state()
+        write_pending_turn1_briefing(
+            self.base_workflow.workflow_runtime_directory,
+            self.get_full_name(),
+            kind="boundary",
+            reason=reason,
+            role=self.role_name,
+            planned=False,
+        )
+        if self.state == AgentState.RUNNING:
+            await self.set_state(AgentState.READY)
+        logger.warning(
+            "{agent} hit conversation-local step fault during {step} ({reason}); archived spend and retrying once in a fresh Turn-1 conversation.",
+            agent=self.get_full_name(),
+            step=step,
+            reason=reason,
+        )
+        return True
+
+    async def try_recover_missing_native_session(
+        self,
+        error: BaseException,
+        *,
+        recoveries: int,
+        had_saved_conversation: bool,
+        step: str,
+    ) -> bool:
+        """Archive a missing/cross-profile native session once, arm `Turn1Briefing`, and continue."""
+        if (
+            recoveries >= 1
+            or not had_saved_conversation
+            or not is_missing_native_session_error(error)
+            or self.base_workflow.shutting_down
+            or self.state in (AgentState.RETIRED, AgentState.FAILED)
+        ):
+            return False
+        bound_nodes = self.active_usage_node_ids() or self.temporary_bound_node_ids
+        with suppress(OSError, ValueError, sqlite3.Error):
+            self.base_workflow.record_member_turn_usage(self, node_ids=bound_nodes)
+        reset_ok = False
+        with suppress(*TURN_RUNTIME_EXCEPTIONS):
+            reset_ok = await self.reset_conversation(allow_operator_chat_reset=True)
+        with suppress(OSError, ValueError, sqlite3.Error):
+            self.base_workflow.record_member_turn_usage(self, node_ids=bound_nodes)
+        if not reset_ok and self.agent_runtime.has_saved_conversation():
+            return False
+        self.clear_prompt_observation_state()
+        if self.role_name != "Checker":
+            write_pending_turn1_briefing(
+                self.base_workflow.workflow_runtime_directory,
+                self.get_full_name(),
+                kind="boundary",
+                reason="missing_native_conversation_recovery",
+                role=self.role_name,
+                planned=False,
+            )
+        if self.state == AgentState.RUNNING:
+            await self.set_state(AgentState.READY)
+        logger.warning(
+            "{agent} saved conversation is unavailable under the active profile during {step}; "
+            "archived prior history and continuing on a fresh conversation: {error}",
+            agent=self.get_full_name(),
+            step=step,
+            error=error,
+        )
+        return True
+
     async def try_recover_context_overflow(
         self,
         overflow_error: AgentContextOverflowError,
@@ -2254,6 +2494,7 @@ class BaseAgent:
         """
         if (
             self.base_workflow.shutting_down
+            or self.is_starting
             or self.agent_runtime.operator_chat_owned
             or self.agent_runtime.is_entry_pane
             or self.foreground_turn_lock.locked()

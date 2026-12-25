@@ -85,8 +85,13 @@ from forersi.workflow_runtimes.turn1_briefing import (
 from forersi.workflow_runtimes.turn_errors import (
     AgentKickedTurnError,
     AgentQuotaExhaustedError,
+    AgentStepSubmissionError,
     AgentTransientTurnError,
+    AgentTurnError,
+    MemberTurnFaultGuard,
     is_closed_runtime_turn_race,
+    is_conversation_local_turn_fault,
+    isolate_local_worker_fault,
 )
 from forersi.workflow_runtimes.working_register import (
     append_working_register_reminder,
@@ -145,6 +150,7 @@ class ExplorerPoolDriver:
         self.has_published_blocker: bool = False
         self._slot_tasks: dict[int, asyncio.Task[None]] = {}
         self._slot_locks: dict[int, asyncio.Lock] = {}
+        self._checker_faulted_nodes: set[str] = set()
 
     def _slot_lock(self, slot_index: int) -> asyncio.Lock:
         """Return the per-slot agent lifecycle lock so one waiting slot never blocks peer retirements."""
@@ -170,6 +176,7 @@ class ExplorerPoolDriver:
         draft_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         record_draft = draft_dir / "record_draft.md"
         spec_draft = draft_dir / "spec_draft.md"
+        fault_guard = MemberTurnFaultGuard()
 
         while not self.workflow.should_stop_execution():
             if slot not in self.slots:
@@ -487,7 +494,7 @@ class ExplorerPoolDriver:
                 prior_bound = agent.temporary_bound_node_ids
                 agent.temporary_bound_node_ids = usage_nodes
                 try:
-                    await agent.request_submission(
+                    submitted = await agent.request_submission(
                         prompt,
                         spec.expected_tool_calls(),
                         retry_prompt=(
@@ -498,7 +505,14 @@ class ExplorerPoolDriver:
                     )
                 finally:
                     agent.temporary_bound_node_ids = prior_bound
-                next_state = agent.step_next_state or ExplorerStep.SELECT_DIRECTION
+                if not submitted or agent.step_next_state is None:
+                    raise AgentStepSubmissionError(
+                        f"{agent.get_full_name()} did not call {sorted(spec.exit_tools)} in `{slot.state}`.",
+                        agent=agent,
+                        step=str(slot.state),
+                    )
+                fault_guard.reset()
+                next_state = agent.step_next_state
                 EXPLORER_STATE_GRAPH.validate_transition(
                     slot.state,
                     next_state,
@@ -534,6 +548,7 @@ class ExplorerPoolDriver:
                     await self._rotate_slot_agent_if_needed(slot, agent)
 
             except AgentKickedTurnError as kick:
+                fault_guard.reset()
                 self.apply_in_flight_kick_reset(slot, kick)
                 if slot.state == ExplorerStep.STUDY_PRIMARY:
                     if self.primary_study_owner_slot in (None, slot.slot_index):
@@ -546,13 +561,43 @@ class ExplorerPoolDriver:
                 elif self.baseline_claim_owner_slot == slot.slot_index:
                     self.baseline_claim_owner_slot = None
                 self.workflow.save_checkpoint()
-            except AgentTransientTurnError:
-                await asyncio.sleep(1.0)
+            except AgentTransientTurnError as transient_err:
+                if fault_guard.should_backoff_transient(
+                    max_attempts=self.workflow.config.max_attempts
+                ):
+                    await asyncio.sleep(1.0)
+                    continue
+                if not is_conversation_local_turn_fault(
+                    transient_err,
+                    model_verified=agent.ensure_model_verified_from_history(),
+                    include_exhausted_transient=True,
+                ):
+                    raise
+                await self._isolate_slot_turn_fault(
+                    slot,
+                    agent,
+                    transient_err,
+                    record_draft=record_draft,
+                    spec_draft=spec_draft,
+                )
             except AgentQuotaExhaustedError as quota_err:
                 await self.handle_explorer_quota_failover(
                     slot,
                     agent,
                     quota_err,
+                    record_draft=record_draft,
+                    spec_draft=spec_draft,
+                )
+            except AgentTurnError as turn_err:
+                if not is_conversation_local_turn_fault(
+                    turn_err,
+                    model_verified=agent.ensure_model_verified_from_history(),
+                ):
+                    raise
+                await self._isolate_slot_turn_fault(
+                    slot,
+                    agent,
+                    turn_err,
                     record_draft=record_draft,
                     spec_draft=spec_draft,
                 )
@@ -1711,10 +1756,20 @@ class ExplorerPoolDriver:
             knowledge_note=pending.knowledge_note,
             working_mode_reflection=pending.working_mode_reflection,
         )
-        check, checker_name, checker_model = await self.workflow.checker_sidecar.review_publication(
-            [spec],
-            author=agent,
-        )
+        try:
+            (
+                check,
+                checker_name,
+                checker_model,
+            ) = await self.workflow.checker_sidecar.review_publication([spec], author=agent)
+            self._checker_faulted_nodes.discard(eid)
+        except AgentTurnError as checker_err:
+            if not is_conversation_local_turn_fault(checker_err, include_exhausted_transient=True):
+                raise
+            await self._isolate_blind_check_fault(
+                slot, item=item, pending=pending, error=checker_err
+            )
+            return
         verdict = check.verdicts[0]
         if verdict.falsified_landmark_labels:
             record_checker_falsified_landmarks(
@@ -1958,6 +2013,108 @@ class ExplorerPoolDriver:
         EXPLORER_STATE_GRAPH.validate_transition(ExplorerStep.BLIND_CHECK, next_step)
         slot.state = next_step
         self.wake_all()
+
+    async def _isolate_blind_check_fault(
+        self,
+        slot: ExplorerSlot,
+        *,
+        item: ExplorationItem,
+        pending: Any,
+        error: AgentTurnError,
+    ) -> None:
+        """Bound repeated blind `Checker` submission faults locally without halting peer seats."""
+        eid = item.exploration_id or pending.exploration_id
+        if eid not in self._checker_faulted_nodes:
+            self._checker_faulted_nodes.add(eid)
+            slot.pending_conclusion = None
+            slot.feedback = f"Blind Checker verification on `#{eid}` did not complete ({error}); verify artifacts and re-submit `submit_next_action`."
+            self.workflow.exploration_pool.update(eid, status="exploring")
+            slot.state = ExplorerStep.CONCLUDE_EXPLORATION
+            self.workflow.request_watchdog_review(f"blind_checker_fault(node=#{eid})", urgent=True)
+            return
+        self._checker_faulted_nodes.discard(eid)
+        if eid == BASELINE_ID:
+            slot.pending_conclusion = None
+            self.workflow.exploration_pool.update(eid, status="exploring")
+            slot.state = ExplorerStep.CONCLUDE_EXPLORATION
+            raise error
+        reason = (
+            f"Retired locally after 2 blind Checker verification rounds failed to submit ({error})."
+        )
+        await self.settle_retired_candidate(
+            slot,
+            item,
+            reason=reason,
+            reusable_contributions=pending.reusable_contributions,
+            outcome="retired (checker turn fault)",
+            analysis_summary=pending.analysis_summary,
+        )
+        slot.state = ExplorerStep.SELECT_DIRECTION
+        self.workflow.request_watchdog_review(
+            f"blind_checker_fault_retired(node=#{eid})", urgent=True
+        )
+
+    async def _isolate_slot_turn_fault(
+        self,
+        slot: ExplorerSlot,
+        agent: ExplorerAgent,
+        error: AgentTurnError,
+        *,
+        record_draft: Path,
+        spec_draft: Path,
+    ) -> None:
+        """Isolate a persistent single-slot turn fault after `BaseAgent`'s fresh Turn-1 retry."""
+        await isolate_local_worker_fault(agent, reason=f"{slot.state}: {error}")
+        active_eid = slot.active_item_id
+        if active_eid and active_eid != BASELINE_ID:
+            with suppress(FileNotFoundError):
+                bound_item = self.workflow.exploration_pool.get(active_eid)
+                if bound_item.status in ACTIVE_EXPLORATION_STATUSES:
+                    await self.settle_retired_candidate(
+                        slot,
+                        bound_item,
+                        reason=f"Retired locally after repeated turn faults in `{slot.state}` ({error}).",
+                        outcome="retired (slot turn fault)",
+                    )
+            slot.active_item_id = None
+            slot.pending_conclusion = None
+            slot.prose_fix_used = False
+            slot.feedback = None
+            record_draft.unlink(missing_ok=True)
+            spec_draft.unlink(missing_ok=True)
+            slot.state = self.default_reset_origin()
+            self.workflow.request_watchdog_review(
+                f"explorer_slot_fault_retired(node=#{active_eid})", urgent=True
+            )
+            self.workflow.save_checkpoint()
+            return
+        if slot.state == ExplorerStep.STUDY_PRIMARY and self.is_foundation_ready():
+            if self.primary_study_owner_slot == slot.slot_index:
+                self.primary_study_owner_slot = None
+            self.workflow.checkpoint.impasse_restudy_pending = False
+            slot.study_mode = None
+            slot.state = ExplorerStep.SELECT_DIRECTION
+            self.workflow.save_checkpoint()
+            self.wake_all()
+            return
+        if (
+            slot.state == ExplorerStep.SELECT_DIRECTION
+            and active_eid is None
+            and self._session_has_other_live_progress(slot)
+        ):
+            self._return_direction(slot)
+            slot.no_viable_direction_parked = True
+            self.workflow.request_watchdog_review(
+                f"explorer_slot_parked_on_fault(slot={slot.slot_index})", urgent=True
+            )
+            self.workflow.save_checkpoint()
+            return
+        if self.primary_study_owner_slot == slot.slot_index:
+            self.primary_study_owner_slot = None
+        if self.baseline_claim_owner_slot == slot.slot_index:
+            self.baseline_claim_owner_slot = None
+        self.workflow.save_checkpoint()
+        raise error
 
     async def fast_promote_unmodified_baseline(
         self,

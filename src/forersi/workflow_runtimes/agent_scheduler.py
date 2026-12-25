@@ -212,7 +212,12 @@ class AgentScheduler:
         self.waiting_requests: deque[AgentCreationRequest] = deque()
         self.active_agents: dict[BaseAgent, Slot] = {}
         self.dormant_agents: dict[BaseAgent, Slot] = {}
+        self._starting_agents: set[BaseAgent] = set()
         self.scheduler_condition = asyncio.Condition()
+
+    def is_agent_starting(self, agent: BaseAgent) -> bool:
+        """Return `True` while `agent` is still completing Stage-2 `agent_runtime.start(...)`."""
+        return agent in self._starting_agents
 
     async def create_agent[AgentT: BaseAgent](
         self,
@@ -232,6 +237,7 @@ class AgentScheduler:
         preferred_exclude_family: str | None = None,
         required_family: str | None = None,
         allow_over_quota: bool = False,
+        on_constructed: Callable[[AgentT], None] | None = None,
     ) -> AgentT:
         """Reserve an eligible role slot, construct the agent, and start its native runtime.
 
@@ -458,6 +464,9 @@ class AgentScheduler:
                     agent.state = initial_state
                 workgroup.agents[agent_name] = agent
                 self.active_agents[agent] = (agent_class, settings)
+                self._starting_agents.add(agent)
+                if on_constructed is not None:
+                    on_constructed(agent)
                 workflow.publish_agent_states()
             finally:
                 self.waiting_requests.remove(request)
@@ -469,81 +478,85 @@ class AgentScheduler:
             max(1, workflow.config.max_attempts),
             BaseAgent.TRANSIENT_TURN_RETRY_LIMIT,
         )
-        while True:
-            try:
-                if self.on_capacity_change is not None:
-                    self.on_capacity_change()
-                await agent.agent_runtime.start(
-                    workspace_id,
-                    initial_state=agent.state.value,
-                    is_entry=is_entry_agent,
-                    focus_pane=focus_pane,
-                    dormant=dormant,
-                    system_prompt=agent.system_prompt,
-                )
-                workgroup.consume_saved_member_name(agent_name)
-                workflow.publish_agent_states()
-                break
-            except BaseException as error:
-                classified_error: AgentTurnError | None = None
-                retry_delay = 0.0
-                if isinstance(error, AgentQuotaExhaustedError):
-                    if error.agent is None:
-                        error.agent = agent
-                    is_quota_error = True
-                elif (
-                    not workflow.shutting_down
-                    and isinstance(error, TURN_RUNTIME_EXCEPTIONS)
-                    and not isinstance(error, AgentTurnError)
-                ):
-                    label = (
-                        f"{agent.get_full_name()} ({agent.agent_runtime.agent_config.model})"
-                        if agent.agent_runtime.agent_config.model
-                        else agent.get_full_name()
-                    )
-                    classified_error, retry_delay = classify_turn_error(
-                        label,
-                        error,
-                        model_verified=agent.ensure_model_verified_from_history(),
-                        configured_model=agent.agent_runtime.agent_config.model,
-                        harness=agent.agent_runtime.harness_name,
-                    )
-                    is_quota_error = isinstance(classified_error, AgentQuotaExhaustedError)
-                    if isinstance(classified_error, AgentQuotaExhaustedError):
-                        classified_error.agent = agent
-                else:
-                    is_quota_error = False
-
-                if (
-                    isinstance(classified_error, AgentTransientTurnError)
-                    and not workflow.shutting_down
-                    and startup_transient_failures + 1 < startup_retry_limit
-                ):
-                    startup_transient_failures += 1
-                    delay = retry_delay * (2 ** (startup_transient_failures - 1))
-                    logger.warning(
-                        "Retrying transient startup error on {} (attempt {}/{}, backoff {:.1f}s): {}",
-                        agent.get_full_name(),
-                        startup_transient_failures,
-                        startup_retry_limit - 1,
-                        delay,
-                        error,
-                    )
-                    await asyncio.sleep(delay)
-                    continue
-
-                workgroup.agents.pop(agent_name, None)
-                if unread := agent.take_inbox():
-                    workgroup.stash_saved_inbox(agent_name, unread, prepend=True)
+        try:
+            while True:
                 try:
-                    await agent.set_state(
-                        AgentState.QUOTA_EXHAUSTED if is_quota_error else AgentState.FAILED
+                    if self.on_capacity_change is not None:
+                        self.on_capacity_change()
+                    await agent.agent_runtime.start(
+                        workspace_id,
+                        initial_state=agent.state.value,
+                        is_entry=is_entry_agent,
+                        focus_pane=focus_pane,
+                        dormant=dormant,
+                        system_prompt=agent.system_prompt,
                     )
-                finally:
-                    await self.release(agent)
-                if classified_error is not None:
-                    raise classified_error from error
-                raise
+                    workgroup.consume_saved_member_name(agent_name)
+                    workflow.publish_agent_states()
+                    break
+                except BaseException as error:
+                    classified_error: AgentTurnError | None = None
+                    retry_delay = 0.0
+                    if isinstance(error, AgentQuotaExhaustedError):
+                        if error.agent is None:
+                            error.agent = agent
+                        is_quota_error = True
+                    elif (
+                        not workflow.shutting_down
+                        and isinstance(error, TURN_RUNTIME_EXCEPTIONS)
+                        and not isinstance(error, AgentTurnError)
+                    ):
+                        label = (
+                            f"{agent.get_full_name()} ({agent.agent_runtime.agent_config.model})"
+                            if agent.agent_runtime.agent_config.model
+                            else agent.get_full_name()
+                        )
+                        classified_error, retry_delay = classify_turn_error(
+                            label,
+                            error,
+                            model_verified=agent.ensure_model_verified_from_history(),
+                            configured_model=agent.agent_runtime.agent_config.model,
+                            harness=agent.agent_runtime.harness_name,
+                        )
+                        is_quota_error = isinstance(classified_error, AgentQuotaExhaustedError)
+                        if isinstance(classified_error, AgentQuotaExhaustedError):
+                            classified_error.agent = agent
+                    else:
+                        is_quota_error = False
+
+                    if (
+                        isinstance(classified_error, AgentTransientTurnError)
+                        and not workflow.shutting_down
+                        and startup_transient_failures + 1 < startup_retry_limit
+                    ):
+                        startup_transient_failures += 1
+                        delay = retry_delay * (2 ** (startup_transient_failures - 1))
+                        logger.warning(
+                            "Retrying transient startup error on {} (attempt {}/{}, backoff {:.1f}s): {}",
+                            agent.get_full_name(),
+                            startup_transient_failures,
+                            startup_retry_limit - 1,
+                            delay,
+                            error,
+                        )
+                        await asyncio.sleep(delay)
+                        continue
+
+                    self._starting_agents.discard(agent)
+                    workgroup.agents.pop(agent_name, None)
+                    if unread := agent.take_inbox():
+                        workgroup.stash_saved_inbox(agent_name, unread, prepend=True)
+                    try:
+                        await agent.set_state(
+                            AgentState.QUOTA_EXHAUSTED if is_quota_error else AgentState.FAILED
+                        )
+                    finally:
+                        await self.release(agent)
+                    if classified_error is not None:
+                        raise classified_error from error
+                    raise
+        finally:
+            self._starting_agents.discard(agent)
 
         return agent
 

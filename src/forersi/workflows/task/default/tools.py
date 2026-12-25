@@ -56,6 +56,10 @@ from forersi.workflow_runtimes.task_state import (
     read_reference_landmarks,
     write_discovered_landmarks,
 )
+from forersi.workflow_runtimes.turn_errors import (
+    AgentTurnError,
+    is_conversation_local_turn_fault,
+)
 from forersi.workflow_runtimes.types import RequiredText
 from forersi.workflow_runtimes.workgroup import Workgroup
 from forersi.workflow_runtimes.workspace_provisioning import compute_workspace_fingerprint
@@ -677,12 +681,21 @@ class ExplorerAgent(BaseAgent):
             raise ToolError(str(error)) from error
 
         plan_text = format_adoption_plan_for_review(plan)
-        (
-            approved,
-            checker_reason,
-            checker_name,
-            checker_model,
-        ) = await self.workflow.checker_sidecar.review_reference_adoption(self, plan_text)
+        try:
+            (
+                approved,
+                checker_reason,
+                checker_name,
+                checker_model,
+            ) = await self.workflow.checker_sidecar.review_reference_adoption(self, plan_text)
+        except AgentTurnError as checker_err:
+            if is_conversation_local_turn_fault(checker_err, include_exhausted_transient=True):
+                raise ToolError(
+                    f"Blind Checker failed to complete `--reference` adoption verification after "
+                    f"a fresh blank-slate retry ({checker_err}); retry `submit_reference_adoption` "
+                    "or register `#0` directly via `submit_exploration_item`."
+                ) from checker_err
+            raise
         if not approved:
             raise ToolError(f"Blind Checker rejected `--reference` adoption: {checker_reason}")
 

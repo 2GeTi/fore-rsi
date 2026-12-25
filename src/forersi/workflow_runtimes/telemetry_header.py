@@ -198,7 +198,12 @@ def build_zero_prose_telemetry_header(
     )
     lines = [
         f"Here is the live on-disk picture for session `{ctx.session_dir.name}` (please open the {hint} directly before reading any author narrative).{wake_txt}",
-        *_build_screen1_footprint_lines(ctx, pulses=pulses, review_tree_delta=review_tree_delta),
+        *_build_screen1_footprint_lines(
+            ctx,
+            candidate_ids=candidate_ids,
+            pulses=pulses,
+            review_tree_delta=review_tree_delta,
+        ),
         f"- {runtime_txt}. Settled candidate promotions: {promo}.",
     ]
     if ctx.pool_read_error:
@@ -1738,6 +1743,7 @@ def _item_deltas(
 def _build_screen1_footprint_lines(
     ctx: _SessionTelemetryContext,
     *,
+    candidate_ids: Sequence[str] = (),
     pulses: Sequence[MemberInFlightPulse],
     review_tree_delta: Mapping[str, object] | None,
 ) -> list[str]:
@@ -1764,17 +1770,28 @@ def _build_screen1_footprint_lines(
     base_item = ctx.items_by_id.get(BASELINE_ID)
     base_files, base_lines = item_totals(base_item)
     lead_statuses = ("mature", "exploring", "queued_for_experiment", "experimenting")
-    lead_item = base_item
-    for cand in reversed(ctx.items):
-        c_ws = cand.code_workspace_path
+    lead_item: ExplorationItem | None = None
+    for raw_cid in candidate_ids:
+        cand_target = ctx.items_by_id.get(str(raw_cid).strip())
         if (
-            cand.exploration_id != BASELINE_ID
-            and cand.status in lead_statuses
-            and c_ws
-            and Path(c_ws).is_dir()
+            cand_target is not None
+            and cand_target.code_workspace_path
+            and Path(cand_target.code_workspace_path).is_dir()
         ):
-            lead_item = cand
+            lead_item = cand_target
             break
+    if lead_item is None:
+        lead_item = base_item
+        for cand in reversed(ctx.items):
+            c_ws = cand.code_workspace_path
+            if (
+                cand.exploration_id != BASELINE_ID
+                and cand.status in lead_statuses
+                and c_ws
+                and Path(c_ws).is_dir()
+            ):
+                lead_item = cand
+                break
     shared_dir = ctx.session_dir / SHARED_DIR_NAME
 
     if lead_item and lead_item.code_workspace_path and Path(lead_item.code_workspace_path).is_dir():

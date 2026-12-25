@@ -58,8 +58,13 @@ from forersi.workflow_runtimes.turn1_briefing import (
 from forersi.workflow_runtimes.turn_errors import (
     AgentKickedTurnError,
     AgentQuotaExhaustedError,
+    AgentStepSubmissionError,
     AgentTransientTurnError,
+    AgentTurnError,
+    MemberTurnFaultGuard,
     is_closed_runtime_turn_race,
+    is_conversation_local_turn_fault,
+    isolate_local_worker_fault,
 )
 from forersi.workflow_runtimes.working_register import (
     append_working_register_reminder,
@@ -196,6 +201,7 @@ class ExperimentLeaseTable:
             else ExperimenterStep.AWAIT_QUEUE
         )
         agent: ExperimenterAgent | None = None
+        fault_guard = MemberTurnFaultGuard()
 
         while not self.workflow.should_stop_execution():
             wake_signal = self.queue_wake
@@ -296,7 +302,7 @@ class ExperimentLeaseTable:
                             self._live_worker_agents.pop(worker_index, None)
                         agent = None
                         continue
-                    await agent.request_submission(
+                    submitted = await agent.request_submission(
                         study_prompt,
                         spec.expected_tool_calls(),
                         retry_prompt=(
@@ -306,6 +312,12 @@ class ExperimentLeaseTable:
                         ),
                         is_step_complete=self.workflow.runbook_path.is_file,
                     )
+                    if not submitted and not self.workflow.runbook_path.is_file():
+                        raise AgentStepSubmissionError(
+                            f"{agent.get_full_name()} did not complete `STUDY_ENVIRONMENT`.",
+                            agent=agent,
+                            step=str(ExperimenterStep.STUDY_ENVIRONMENT),
+                        )
                     self.runbook_ready = self.workflow.runbook_path.is_file()
                     self.workflow.explorers.wake_all()
                     EXPERIMENTER_STATE_GRAPH.validate_transition(
@@ -324,6 +336,19 @@ class ExperimentLeaseTable:
                         else None
                     )
                     agent = await self.handle_experimenter_quota_failover(live_ag, quota_err)
+                except AgentTurnError as turn_err:
+                    if agent is not None and is_conversation_local_turn_fault(
+                        turn_err,
+                        model_verified=agent.ensure_model_verified_from_history(),
+                    ):
+                        await isolate_local_worker_fault(
+                            agent, reason=f"study_environment: {turn_err}"
+                        )
+                        if self.workflow.runbook_path.is_file():
+                            self.runbook_ready = True
+                            state = ExperimenterStep.AWAIT_QUEUE
+                            continue
+                    raise
                 except RuntimeError as rt_err:
                     if is_closed_runtime_turn_race(
                         rt_err,
@@ -473,7 +498,7 @@ class ExperimentLeaseTable:
                                     self._live_worker_agents.pop(worker_index, None)
                                 agent = None
                                 continue
-                            await agent.request_submission(
+                            submitted_infra = await agent.request_submission(
                                 infra_prompt,
                                 spec.expected_tool_calls(),
                                 retry_prompt=(
@@ -482,6 +507,12 @@ class ExperimentLeaseTable:
                                     "`complete_environment_study` directly without repeating prose."
                                 ),
                             )
+                            if not submitted_infra and not self._proactive_infra_preempted:
+                                raise AgentStepSubmissionError(
+                                    f"{agent.get_full_name()} did not call `complete_environment_study`.",
+                                    agent=agent,
+                                    step="proactive_frontier_infra",
+                                )
                             if self._proactive_infra_preempted:
                                 infra_settled = False
                             else:
@@ -526,6 +557,19 @@ class ExperimentLeaseTable:
                             agent = await self.handle_experimenter_quota_failover(
                                 live_ag,
                                 quota_err,
+                            )
+                        except AgentTurnError as turn_err:
+                            if agent is None or not is_conversation_local_turn_fault(
+                                turn_err,
+                                model_verified=agent.ensure_model_verified_from_history(),
+                            ):
+                                raise
+                            self.last_infra_frontier_id = target_frontier_id
+                            self.proactive_infra_ready = True
+                            self.workflow.checkpoint.last_infra_frontier_id = target_frontier_id
+                            self.workflow.checkpoint.proactive_infra_ready = True
+                            await isolate_local_worker_fault(
+                                agent, reason=f"proactive_infra: {turn_err}"
                             )
                         except RuntimeError as rt_err:
                             if is_closed_runtime_turn_race(
@@ -742,7 +786,7 @@ class ExperimentLeaseTable:
                             )
 
                         try:
-                            await agent.request_submission(
+                            submitted_run = await agent.request_submission(
                                 run_prompt,
                                 spec.expected_tool_calls(),
                                 retry_prompt=(
@@ -753,8 +797,15 @@ class ExperimentLeaseTable:
                                 ),
                                 is_step_complete=_run_turn_all_claims_handled,
                             )
+                            if not submitted_run and not _run_turn_all_claims_handled():
+                                raise AgentStepSubmissionError(
+                                    f"{agent.get_full_name()} did not settle or track claimed runs in `RUN_EXPERIMENT`.",
+                                    agent=agent,
+                                    step=str(ExperimenterStep.RUN_EXPERIMENT),
+                                )
                         finally:
                             agent.run_turn_started_monotonic = None
+                            self._release_untracked_turn_claims(agent)
                             self._requeue_unreported_runs_for_owner(agent.agent_name)
                     finally:
                         self._workers_in_run_step.discard(worker_index)
@@ -875,7 +926,7 @@ class ExperimentLeaseTable:
                         )
 
                     try:
-                        await agent.request_submission(
+                        submitted_check = await agent.request_submission(
                             check_prompt,
                             spec.expected_tool_calls(),
                             retry_prompt=(
@@ -886,11 +937,19 @@ class ExperimentLeaseTable:
                             ),
                             is_step_complete=_check_turn_all_due_and_claimed_handled,
                         )
+                        if not submitted_check and not _check_turn_all_due_and_claimed_handled():
+                            raise AgentStepSubmissionError(
+                                f"{agent.get_full_name()} did not settle or re-track due runs in `CHECK_EXPERIMENTS`.",
+                                agent=agent,
+                                step=str(ExperimenterStep.CHECK_EXPERIMENTS),
+                            )
                     finally:
                         agent.run_turn_started_monotonic = None
+                        self._release_untracked_turn_claims(agent)
                         self._requeue_unreported_runs_for_owner(agent.agent_name)
 
                 self._requeue_unreported_runs_for_owner(agent.agent_name)
+                fault_guard.reset()
                 still_owned = [
                     eid
                     for eid, lease in self.active_leases.items()
@@ -915,13 +974,45 @@ class ExperimentLeaseTable:
                     requeue=True,
                 )
                 state = ExperimenterStep.AWAIT_QUEUE
-            except AgentTransientTurnError:
+            except AgentTransientTurnError as transient_err:
                 self._requeue_unreported_runs_for_owner(agent.agent_name)
-                await asyncio.sleep(1.0)
+                if fault_guard.should_backoff_transient(
+                    max_attempts=self.workflow.config.max_attempts
+                ):
+                    await asyncio.sleep(1.0)
+                    continue
+                self._release_untracked_turn_claims(agent)
+                if not is_conversation_local_turn_fault(
+                    transient_err,
+                    model_verified=agent.ensure_model_verified_from_history(),
+                    include_exhausted_transient=True,
+                ):
+                    raise
+                streak = fault_guard.record_local_fault(str(state))
+                await isolate_local_worker_fault(agent, reason=f"{state}: {transient_err}")
+                state = ExperimenterStep.AWAIT_QUEUE
+                if streak >= 2:
+                    fault_guard.reset()
+                    raise
             except AgentQuotaExhaustedError as quota_err:
+                self._release_untracked_turn_claims(agent)
                 self._requeue_unreported_runs_for_owner(agent.agent_name)
                 agent = await self.handle_experimenter_quota_failover(agent, quota_err)
                 state = ExperimenterStep.AWAIT_QUEUE
+            except AgentTurnError as turn_err:
+                self._release_untracked_turn_claims(agent)
+                self._requeue_unreported_runs_for_owner(agent.agent_name)
+                if not is_conversation_local_turn_fault(
+                    turn_err,
+                    model_verified=agent.ensure_model_verified_from_history(),
+                ):
+                    raise
+                streak = fault_guard.record_local_fault(str(state))
+                await isolate_local_worker_fault(agent, reason=f"{state}: {turn_err}")
+                state = ExperimenterStep.AWAIT_QUEUE
+                if streak >= 2:
+                    fault_guard.reset()
+                    raise
             except RuntimeError as rt_err:
                 if is_closed_runtime_turn_race(
                     rt_err,
@@ -2195,6 +2286,15 @@ class ExperimentLeaseTable:
         self.workflow.publish_agent_states()
         self.notify_queue()
         return freed_units
+
+    def _release_untracked_turn_claims(self, agent: ExperimenterAgent) -> None:
+        """Re-queue any candidate claimed in the current turn that exited without a live `pid`."""
+        for cid in tuple(agent.claimed_in_turn):
+            if cid in agent.tracked_in_turn or cid in agent.settled_in_turn:
+                continue
+            lease = self.active_leases.get(cid)
+            if lease is not None and lease.owner == agent.agent_name and lease.pid is None:
+                self.release_item_lease(cid, requeue=True)
 
     def _requeue_unreported_runs_for_owner(self, owner: str) -> None:
         """Re-queue any run whose units were released mid-turn if the turn exited before `submit_experiment_report`."""

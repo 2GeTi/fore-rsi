@@ -549,8 +549,7 @@ def collect_seat_lineage_transcripts(
         return ((f"{workgroup_name}/{agent_name}", tuple(sole_files)),)
 
     return tuple(
-        (f"{workgroup_name}/{cand_agent}", files)
-        for _, _, cand_agent, files in matched_generations
+        (f"{workgroup_name}/{cand_agent}", files) for _, _, cand_agent, files in matched_generations
     )
 
 
