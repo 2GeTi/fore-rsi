@@ -968,25 +968,25 @@ class ExperimentLeaseTable:
         current = time.monotonic() if now is None else now
         return lease.due_at_monotonic <= current
 
-    def count_claimable_queued_experiments(self) -> int:
-        """Count distinct non-deferred `queued_for_experiment` items fitting within `free_units()`."""
-        free_count = len(self.free_units())
-        if free_count <= 0 or not self.fifo_queue:
-            return 0
+    def _queued_unit_requirements(self) -> dict[str, int]:
+        """Read each non-deferred queued item's unit demand once per scheduling decision."""
         total_units = max(1, len(self.resource_units))
-        count = 0
-        seen: set[str] = set()
-        for eid in list(self.fifo_queue):
-            if eid in seen or eid in self.deferred_until_queue_change:
+        requirements: dict[str, int] = {}
+        for eid in dict.fromkeys(self.fifo_queue):
+            if eid in self.deferred_until_queue_change:
                 continue
-            seen.add(eid)
             with suppress(FileNotFoundError):
                 item = self.workflow.exploration_pool.get(eid)
                 if item.status == "queued_for_experiment":
-                    needed = max(1, min(int(item.required_units or 1), total_units))
-                    if free_count >= needed:
-                        count += 1
-        return count
+                    requirements[eid] = max(1, min(int(item.required_units or 1), total_units))
+        return requirements
+
+    def count_claimable_queued_experiments(self) -> int:
+        """Count distinct non-deferred `queued_for_experiment` items fitting within `free_units()`."""
+        free_count = len(self.free_units())
+        if not free_count:
+            return 0
+        return sum(needed <= free_count for needed in self._queued_unit_requirements().values())
 
     def has_claimable_queued_experiment(self) -> bool:
         """Return `True` when a non-deferred `queued_for_experiment` item fits in `self.free_units()`."""
@@ -997,19 +997,25 @@ class ExperimentLeaseTable:
         *,
         owner: str | None = None,
         first_item_units: int = 1,
+        target_ids: Sequence[str] = (),
     ) -> tuple[int, int, int]:
         """Compute `(new_claim_allowance, ready_peer_groups, claimable_queue_len)` across parallel groups.
 
         When unleased peer `Experimenter` worker slots and spare free hardware units can run in
-        parallel (`ready_peer_groups > 0`), caps default (`resource_ids=None`) batch claims to the
+        parallel (`ready_peer_groups > 0`), caps automatic batch claims to the
         fair parallel share `min(5, ceil((owner_active + claimable_queue_len) / (1 + ready_peer_groups)))`
         so multi-unit hardware saturates concurrently before surplus candidates co-lease onto one group.
         """
         max_exp = self.workflow.authorized_experimenter_slots()
         total_units = max(1, len(self.resource_units))
         desired_workers = min(max(1, max_exp), total_units)
-        queued_ids = self._ordered_queued_ids(exclude_deferred=True)
-        claimable_q = len(queued_ids)
+        requirements = self._queued_unit_requirements()
+        claimable_q = len(requirements)
+        # A peer may have claimed the leading target since the menu was rendered.
+        # Reserve capacity for the first still-queued target in the caller's order.
+        first_item_units = next(
+            (requirements[eid] for eid in target_ids if eid in requirements), first_item_units
+        )
 
         owner_clean = (owner or "").strip()
         active_owners = {
@@ -1026,15 +1032,7 @@ class ExperimentLeaseTable:
         unleased_peer_slots = max(0, desired_workers - other_leased_owners - 1)
 
         free_u = len(self.free_units())
-        min_peer_unit = 1
-        if queued_ids:
-            req_list: list[int] = []
-            for qid in queued_ids:
-                with suppress(FileNotFoundError):
-                    q_it = self.workflow.exploration_pool.get(qid)
-                    req_list.append(max(1, min(int(q_it.required_units or 1), total_units)))
-            if req_list:
-                min_peer_unit = min(req_list)
+        min_peer_unit = min(requirements.values(), default=1)
 
         units_for_peers = (
             free_u if owner_active_count > 0 else max(0, free_u - max(1, int(first_item_units)))
@@ -1801,18 +1799,7 @@ class ExperimentLeaseTable:
         if idle_peer_workers <= 0:
             return True
 
-        non_deferred_units: list[int] = []
-        seen: set[str] = set()
-        for qid in list(self.fifo_queue):
-            if qid in seen or qid in self.deferred_until_queue_change:
-                continue
-            seen.add(qid)
-            with suppress(FileNotFoundError):
-                q_item = self.workflow.exploration_pool.get(qid)
-                if q_item.status == "queued_for_experiment":
-                    non_deferred_units.append(
-                        max(1, min(int(q_item.required_units or 1), total_units))
-                    )
+        non_deferred_units = self._queued_unit_requirements().values()
         if not non_deferred_units:
             return False
         spare_free_units = max(0, len(self.free_units()) - 1)

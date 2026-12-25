@@ -1759,7 +1759,11 @@ class ExperimenterAgent(BaseAgent):
         resource_ids: list[str] | None = None,
         reason: str = "",
     ) -> dict[str, object]:
-        """Claim one or a batch (`exploration_ids=[...]`) of queued nodes onto free or co-leased hardware units without ending the turn."""
+        """Claim one or more queued nodes without ending the turn.
+
+        Omit `resource_ids` or pass `[]` to share work fairly with idle peers.
+        Explicit IDs select units for the batch, including units you already hold.
+        """
         calls = self.active_step_calls
         if calls is None or calls.expected.step not in (
             ExperimenterStep.RUN_EXPERIMENT,
@@ -1785,17 +1789,14 @@ class ExperimenterAgent(BaseAgent):
             )
 
         experiments = self.workflow.experiments
-        first_needed = 1
-        with suppress(FileNotFoundError):
-            first_item = self.workflow.exploration_pool.get(targets[0])
-            first_needed = max(
-                1,
-                min(int(first_item.required_units or 1), max(1, len(experiments.resource_units))),
+        automatic = not resource_ids
+        automatic_limit: int | None = None
+        if automatic:
+            allowance, ready_peers, _ = experiments.recommended_batch_claim_limit(
+                owner=self.agent_name, target_ids=targets
             )
-        fair_allowance, ready_peer_groups, _ = experiments.recommended_batch_claim_limit(
-            owner=self.agent_name,
-            first_item_units=first_needed,
-        )
+            if ready_peers:
+                automatic_limit = allowance
 
         leases = []
         already_claimed_by_peer: list[str] = []
@@ -1806,7 +1807,7 @@ class ExperimenterAgent(BaseAgent):
         for target_eid in targets:
             existing_lease = experiments.active_leases.get(target_eid)
             if existing_lease is not None and existing_lease.owner == self.agent_name:
-                if not resource_ids:
+                if automatic:
                     self.claimed_in_turn.add(existing_lease.item_id)
                     leases.append(existing_lease)
                     continue
@@ -1814,11 +1815,7 @@ class ExperimenterAgent(BaseAgent):
                 already_claimed_by_peer.append(target_eid)
                 continue
 
-            if (
-                resource_ids is None
-                and ready_peer_groups > 0
-                and newly_claimed_count >= fair_allowance
-            ):
+            if automatic_limit is not None and newly_claimed_count >= automatic_limit:
                 deferred_for_idle_peers.append(target_eid)
                 continue
 
