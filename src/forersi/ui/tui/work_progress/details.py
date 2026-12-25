@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import re
-from collections import defaultdict
+from collections import OrderedDict, defaultdict
 from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
@@ -48,8 +48,12 @@ from .detail_widgets import (
     syntax_theme_for_light,
 )
 from .i18n import COLOR_BLUE, localize_knowledge_category, localize_workgroup_name
-from .node_tabs import render_experiments_view, render_proposal_view
-from .overview_tab import OVERVIEW_NOTE_CELLS, render_overview_view
+from .node_tabs import (
+    clean_inline_record_markdown,
+    render_experiments_view,
+    render_proposal_view,
+)
+from .overview_tab import OVERVIEW_NOTE_CELLS, active_prenode_activities, render_overview_view
 
 if TYPE_CHECKING:
     from forersi.workflow_runtimes.knowledge_base import KnowledgeEntry
@@ -144,7 +148,7 @@ class ProgressDetails(Vertical):
         self.expanded_shared_keys: set[str] = set()
         self.toggled_shared_keys: set[str] = set()
         self.file_cache: dict[Path, tuple[int, int, str, RenderableType | None]] = {}
-        self.markdown_cache: dict[str, Markdown] = {}
+        self.markdown_cache: OrderedDict[str, Markdown] = OrderedDict()
         self.disclosed_lines_cache: dict[tuple[object, ...], list[list[Segment]]] = {}
         self.pane_signatures: dict[str, object] = {}
         self.pane_render_history: dict[str, list[tuple[object, int, RenderableType]]] = {}
@@ -358,6 +362,16 @@ class ProgressDetails(Vertical):
                 for key, base in sorted(self.app.baselines.items())
             )
             avail_width = self.available_content_width()
+            prenode_sig = tuple(active_prenode_activities(self))
+            exploring_subphase_sig = (
+                tuple(
+                    (it.exploration_id, self.app.live_exploring_subphase(it))
+                    for it in self.app.items
+                    if it.status == "exploring" and it.exploration_id is not None
+                )
+                if self.app.show_live_progress
+                else ()
+            )
             sig = (
                 lang,
                 avail_width,
@@ -368,7 +382,8 @@ class ProgressDetails(Vertical):
                 pause_sig,
                 self.app.has_task_report,
                 self.app.session_progress,
-                self.app.team_snapshot.members,
+                prenode_sig,
+                exploring_subphase_sig,
                 tuple(self.app.items),
                 self.app.root_inner_sessions,
                 getattr(self.app, "inner_experiment_pulse", None),
@@ -1037,15 +1052,16 @@ class ProgressDetails(Vertical):
         return self.app.pool.exploration_record_path(item.exploration_id, name=item.name)
 
     def cached_markdown(self, source: str) -> Markdown:
-        """Return a cached `CleanMarkdown` instance for `source`, bounding cache size."""
+        """Return an LRU-cached `CleanMarkdown` instance for `source` across node switches."""
         normalized = normalize_prose_markdown(source)
         cached = self.markdown_cache.get(normalized)
         if cached is not None:
+            self.markdown_cache.move_to_end(normalized)
             return cached
-        if len(self.markdown_cache) >= 64:
-            self.markdown_cache.clear()
         rendered = CleanMarkdown(normalized)
         self.markdown_cache[normalized] = rendered
+        while len(self.markdown_cache) > 256:
+            self.markdown_cache.popitem(last=False)
         return rendered
 
     async def cache_markdown_file(
@@ -1054,8 +1070,9 @@ class ProgressDetails(Vertical):
         root: Path | None,
         *,
         allow_binary: bool = False,
+        record_item: ExplorationItem | None = None,
     ) -> tuple[bool, str]:
-        """Update `self.file_cache[path]` when `(mtime_ns, size)` changes, returning `(changed, error)`."""
+        """Update `self.file_cache[path]` off-thread when `(mtime_ns, size)` changes."""
         try:
             stat = path.stat()
             signature = (stat.st_mtime_ns, stat.st_size)
@@ -1067,41 +1084,67 @@ class ProgressDetails(Vertical):
         if cached is not None and cached[:2] == signature:
             return (False, "")
 
-        try:
+        is_light = not self.app.current_theme.dark
+
+        def load_and_parse() -> tuple[str, RenderableType | None, tuple[str, Markdown] | None]:
             if allow_binary:
-                text, is_binary = await asyncio.to_thread(read_companion_preview, path, root)
+                raw_text, is_binary = read_companion_preview(path, root)
                 if is_binary:
-                    rendered_doc: RenderableType | None = CleanMarkdown(
-                        f"*({stat.st_size:,} bytes binary file)*"
+                    return (
+                        "",
+                        CleanMarkdown(f"*({stat.st_size:,} bytes binary file)*"),
+                        None,
                     )
-                    self.file_cache[path] = (signature[0], signature[1], "", rendered_doc)
-                    return (True, "")
             else:
-                text = await asyncio.to_thread(read_document, path, root)
-            stripped = text.strip()
-            if not stripped:
-                rendered_doc = None
-            elif path.suffix.lower() in (".md", ".markdown"):
-                rendered_doc = CleanMarkdown(stripped)
+                raw_text = read_document(path, root)
+            stripped_text = raw_text.strip()
+            if not stripped_text:
+                return (raw_text, None, None)
+            if record_item is not None:
+                cleaned_record = clean_inline_record_markdown(
+                    raw_text,
+                    exploration_id=record_item.exploration_id,
+                    name=record_item.name,
+                    description=record_item.description,
+                )
+                norm_record = normalize_prose_markdown(cleaned_record)
+                prewarmed_record = (
+                    (norm_record, CleanMarkdown(norm_record)) if norm_record.strip() else None
+                )
+                return (raw_text, None, prewarmed_record)
+            if path.suffix.lower() in (".md", ".markdown"):
+                return (raw_text, CleanMarkdown(stripped_text), None)
+            lexer = SYNTAX_LEXERS_BY_SUFFIX.get(path.suffix.lower(), "text")
+            code_lines = stripped_text.splitlines()
+            max_preview_lines = 240
+            if len(code_lines) > max_preview_lines:
+                omitted = len(code_lines) - max_preview_lines
+                preview_text = (
+                    "\n".join(code_lines[:max_preview_lines])
+                    + f"\n\n# … ({omitted} more lines in {path.name})"
+                )
             else:
-                lexer = SYNTAX_LEXERS_BY_SUFFIX.get(path.suffix.lower(), "text")
-                code_lines = stripped.splitlines()
-                max_preview_lines = 240
-                if len(code_lines) > max_preview_lines:
-                    omitted = len(code_lines) - max_preview_lines
-                    preview_text = (
-                        "\n".join(code_lines[:max_preview_lines])
-                        + f"\n\n# … ({omitted} more lines in {path.name})"
-                    )
-                else:
-                    preview_text = stripped
-                rendered_doc = Syntax(
+                preview_text = stripped_text
+            return (
+                raw_text,
+                Syntax(
                     preview_text,
                     lexer,
-                    theme=syntax_theme_for_light(not self.app.current_theme.dark),
+                    theme=syntax_theme_for_light(is_light),
                     word_wrap=True,
                     background_color="default",
-                )
+                ),
+                None,
+            )
+
+        try:
+            text, rendered_doc, prewarmed = await asyncio.to_thread(load_and_parse)
+            if prewarmed is not None:
+                norm_key, md_obj = prewarmed
+                self.markdown_cache[norm_key] = md_obj
+                self.markdown_cache.move_to_end(norm_key)
+                while len(self.markdown_cache) > 256:
+                    self.markdown_cache.popitem(last=False)
             self.file_cache[path] = (signature[0], signature[1], text, rendered_doc)
             return (True, "")
         except (OSError, UnicodeError) as exc:
@@ -1116,20 +1159,18 @@ class ProgressDetails(Vertical):
         if self.tab == "knowledge-tab":
             await self.refresh_expanded_knowledge_files()
             return
-        for entry in self.app.shared_entries:
-            if self.is_shared_entry_expanded(entry) and entry.path not in self.file_cache:
-                await self.cache_markdown_file(entry.path, entry.root)
         selected = self.app.selected
         if isinstance(selected, ExplorationItem):
-            record_path = self.item_record_path(selected)
-            if record_path is not None and (
-                self.tab == "proposal-tab" or record_path not in self.file_cache
-            ):
-                changed, _ = await self.cache_markdown_file(
-                    record_path, self.app.pool.directory.resolve()
-                )
-                if changed and self.app.selected == selected and self.tab == "proposal-tab":
-                    self.show_selection()
+            if self.tab == "proposal-tab":
+                record_path = self.item_record_path(selected)
+                if record_path is not None:
+                    changed, _ = await self.cache_markdown_file(
+                        record_path,
+                        self.app.pool.directory.resolve(),
+                        record_item=selected,
+                    )
+                    if changed and self.app.selected == selected and self.tab == "proposal-tab":
+                        self.show_selection()
             return
         if not isinstance(selected, Path):
             return

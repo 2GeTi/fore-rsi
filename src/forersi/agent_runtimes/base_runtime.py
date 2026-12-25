@@ -15,7 +15,7 @@ from contextlib import AsyncExitStack, suppress
 from dataclasses import replace
 from pathlib import Path
 from typing import ClassVar, Literal, Protocol, TypedDict, cast
-from urllib.parse import quote
+from urllib.parse import quote, unquote
 
 from loguru import logger
 from mcp.server.mcpserver.exceptions import ToolError
@@ -95,6 +95,7 @@ __all__ = [
     "MessageDeliveryMode",
     "PromptStartTimeout",
     "member_pane_key",
+    "parse_member_pane_key",
 ]
 
 
@@ -240,6 +241,8 @@ class AgentRuntime(ABC):
         self.last_headless_preview_at = 0.0
         self.headless_preview_dirty = False
         self.headless_preview_task: asyncio.Task[None] | None = None
+        self._pushed_dormant_signature: tuple[object, ...] | None = None
+        self._pushed_placeholder_live = False
         self._launched_session_key_entry: SessionApiKeyEntry | None = (
             self.resolve_member_api_key_entry()
         )
@@ -625,7 +628,9 @@ class AgentRuntime(ABC):
                 return
             if not self.is_entry_pane:
                 pane = await self.mount_dormant_pane(
-                    self.workspace_id, initial_state=self.current_pane_state
+                    self.workspace_id,
+                    initial_state=self.current_pane_state,
+                    force_full_text=True,
                 )
                 self.pane_id, self.terminal_id = pane["pane_id"], pane["terminal_id"]
                 get_pane_activation_manager(self.terminal_session_name).register(self)
@@ -662,10 +667,11 @@ class AgentRuntime(ABC):
         try:
             if self.workspace_id:
                 if self.headless_active:
-                    self.headless_active = False
                     try:
                         await self.stop_agent_runtime(fast=True)
                     finally:
+                        self.dormant = True
+                        self.headless_active = False
                         pane = await self.mount_dormant_pane(
                             self.workspace_id, initial_state=self.current_pane_state
                         )
@@ -693,9 +699,10 @@ class AgentRuntime(ABC):
         """Stop any active headless runner or live PTY before rotating member session files."""
         if self.headless_active:
             try:
-                self.headless_active = False
                 await self.stop_agent_runtime(fast=True)
             finally:
+                self.dormant = True
+                self.headless_active = False
                 get_pane_activation_manager(self.terminal_session_name).release_turn_permit(self)
         elif not self.dormant:
             await self.suspend_to_dormant_pane()
@@ -766,6 +773,9 @@ class AgentRuntime(ABC):
             self.turn_in_progress = False
             self.live_model_selection = None
             self.reset_step_completion()
+            if not self.is_entry_pane:
+                self.dormant = True
+                self.headless_active = False
             if self.workspace_id and not self.is_entry_pane and not self.closed:
                 with suppress(OSError, subprocess.CalledProcessError, RuntimeError):
                     pane = await self.mount_dormant_pane(
@@ -1642,11 +1652,13 @@ class AgentRuntime(ABC):
         workspace_id: str,
         *,
         initial_state: str,
+        force_full_text: bool = False,
     ) -> PaneLocation:
         """Create or update this member's zero-PTY dormant sidebar pane with its saved transcript."""
         from forersi.agent_runtimes.saved_transcript import (
-            format_dormant_member_transcript,
+            member_transcript_signature,
             normalize_transcript_model_label,
+            sync_dormant_member_pane,
             workgroup_order,
         )
 
@@ -1663,26 +1675,61 @@ class AgentRuntime(ABC):
         live_headless = (
             self.headless_active and self.turn_in_progress and initial_state == "running"
         )
-        rendered = await asyncio.to_thread(
-            format_dormant_member_transcript,
-            self.workflow_directory,
-            self.workgroup_name,
-            self.agent_name,
-            model_label=model_label,
-            live_headless=live_headless,
+        is_viewed = force_full_text or get_pane_activation_manager(
+            self.terminal_session_name
+        ).is_pane_viewed(self.pane_id)
+        existing_ready = bool(
+            self.pane_id is not None
+            and self.terminal_id is not None
+            and (self.dormant or self.headless_active)
         )
-        pane = await ensure_terminal_pane(
+        desired_sig: tuple[object, ...] | None = None
+        if is_viewed:
+            tx_sig = await asyncio.to_thread(
+                member_transcript_signature,
+                self.workflow_directory,
+                self.workgroup_name,
+                self.agent_name,
+            )
+            desired_sig = (tx_sig, model_label, live_headless)
+            if existing_ready and self._pushed_dormant_signature == desired_sig:
+                is_viewed = False
+
+        keep_existing = bool(
+            self.pane_id is not None and self._pushed_dormant_signature is not None
+        )
+        can_skip_pane_ensure = existing_ready and (
+            keep_existing or self._pushed_placeholder_live == live_headless
+        )
+        pane = await sync_dormant_member_pane(
             self.terminal_session_name,
-            key=self.pane_key,
+            pane_key=self.pane_key,
             working_directory=self.effective_working_directory(),
             workspace_id=workspace_id,
             label=self.pane_label,
             tokens=pane_metadata,
-            dormant=True,
-            dormant_text=rendered,
+            session_directory=self.workflow_directory,
+            workgroup_name=self.workgroup_name,
+            agent_name=self.agent_name,
+            model_label=model_label,
+            live_headless=live_headless,
+            hydrate_full=is_viewed,
+            existing_pane_id=self.pane_id,
+            existing_terminal_id=self.terminal_id,
+            existing_dormant_ready=can_skip_pane_ensure,
+            keep_existing_text=keep_existing,
         )
+        if desired_sig is not None:
+            self._pushed_dormant_signature = desired_sig
+            self._pushed_placeholder_live = False
+        elif not keep_existing:
+            self._pushed_dormant_signature = None
+            self._pushed_placeholder_live = live_headless
         if pane.get("created"):
             self.failed_pane_id = pane["terminal_id"]
+            if desired_sig is None:
+                self._pushed_dormant_signature = None
+                self._pushed_placeholder_live = live_headless
         return pane
 
     async def launch_agent_pane(
@@ -1784,6 +1831,8 @@ class AgentRuntime(ABC):
         self.pane_id, self.terminal_id = pane["pane_id"], target
         self.dormant = False
         self.headless_active = False
+        self._pushed_dormant_signature = None
+        self._pushed_placeholder_live = False
         if is_entry and self.inner_session_name is None:
             await report_terminal_metadata(
                 self.terminal_session_name,
@@ -1907,6 +1956,7 @@ class AgentRuntime(ABC):
                     await self.mount_dormant_pane(
                         self.workspace_id,
                         initial_state="retired",
+                        force_full_text=True,
                     )
                     self.failed_pane_id = None
                     kept_retired_pane = True
@@ -1926,6 +1976,8 @@ class AgentRuntime(ABC):
             self.pane_id = self.terminal_id = None
             self.dormant = False
             self.headless_active = False
+            self._pushed_dormant_signature = None
+            self._pushed_placeholder_live = False
             self.acknowledge_profile_reload()
         finally:
             await self.tool_mcp_host.unpublish(self.tool_mcp)
@@ -2276,6 +2328,16 @@ class AgentRuntime(ABC):
 def member_pane_key(workgroup_name: str, agent_name: str) -> str:
     """Return the canonical managed pane key shared across live, dormant, and saved member views."""
     return f"forersi.agent/{quote(workgroup_name, safe='')}/{quote(agent_name, safe='')}"
+
+
+def parse_member_pane_key(pane_key: str) -> tuple[str, str] | None:
+    """Decode `(workgroup_name, agent_name)` from a canonical `member_pane_key` string."""
+    if not pane_key.startswith("forersi.agent/"):
+        return None
+    raw_group, sep, raw_agent = pane_key.removeprefix("forersi.agent/").partition("/")
+    if not sep or not raw_group or not raw_agent or "/" in raw_agent:
+        return None
+    return (unquote(raw_group), unquote(raw_agent))
 
 
 def tail_has_closing_assistant_reply(path: Path, *, max_bytes: int = 32768) -> bool:

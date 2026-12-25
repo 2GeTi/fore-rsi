@@ -3,33 +3,39 @@
 
 """Terminal-pane registration and embedded entry point for the `Work progress` viewer."""
 
+from __future__ import annotations
+
+import atexit
 import os
+import signal
 import sys
 import time
+from contextlib import suppress
 from pathlib import Path
 
+import psutil
 from loguru import logger
 
-from forersi.config import Config
+from forersi.config import Config, user_state_dir
 from forersi.sessions.manager import get_workflow_session_directory
-from forersi.utils.terminal import ensure_terminal_pane
+from forersi.utils.paths import write_private_text
+from forersi.utils.process import process_create_time
+from forersi.utils.terminal import ensure_terminal_pane, terminal_socket_path
 
 __all__ = [
     "RESUMABLE_STATES",
+    "enclosing_viewer_pane_alive",
     "ensure_work_progress_pane",
     "run_embedded_page",
 ]
 
 RESUMABLE_STATES = frozenset({"stopped", "completed", "failed", "interrupted"})
+_VIEWER_INSTANCE_FILENAME = ".work-progress-viewer.pid"
+_SHUTDOWN_SIGNAL_RECEIVED = False
 
 
 async def ensure_work_progress_pane(session_name: str, archive: Path | None) -> str:
-    """Create or reuse the session's `Work progress` pane and return its `workspace_id`.
-
-    Called by `TuiRunner.prepare()`. Runs Python with `-P` (`sys.flags.safe_path`) so user-site
-    packages remain importable without prepending the project's working directory to `sys.path`,
-    using `archive` (`work-progress-runtime/`) on macOS when provided by `prepare_progress_runtime()`.
-    """
+    """Create or reuse the session's `Work progress` pane and return its `workspace_id`."""
     from forersi.workflow_runtimes.task_state import read_task_stop
     from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 
@@ -39,9 +45,8 @@ async def ensure_work_progress_pane(session_name: str, archive: Path | None) -> 
     workflow = WorkflowRunner.read_workflow_session(session_dir)
     state = str(workflow.get("state")) if workflow is not None else ""
     task_stop = read_task_stop(session_dir)
-    has_task_stop = task_stop is not None
     can_resume = state in RESUMABLE_STATES
-    can_pause = state == "running" and not has_task_stop
+    can_pause = state == "running" and task_stop is None
     can_finish = (task_stop is None or task_stop.is_budget_limit) and state in {
         "running",
         "stopped",
@@ -66,30 +71,83 @@ async def ensure_work_progress_pane(session_name: str, archive: Path | None) -> 
     return pane["workspace_id"]
 
 
-def run_embedded_page() -> None:
-    """Run `WorkProgressApp` inside a ForeRSI terminal pane.
+def enclosing_viewer_pane_alive(
+    session_name: str,
+    initial_ppid: int,
+    *,
+    in_managed_pane: bool = True,
+    require_tty: bool = False,
+) -> bool:
+    """Return `True` while the owning terminal server, PTY, and single-viewer lock stay valid."""
+    if require_tty and not (os.isatty(0) and os.isatty(1)):
+        return False
+    if not in_managed_pane:
+        return True
+    if initial_ppid > 1 and os.getppid() != initial_ppid:
+        return False
+    herdr_session = os.environ.get("HERDR_SESSION") or session_name
+    if os.name != "nt" and not terminal_socket_path(herdr_session).exists():
+        return False
+    owner = _read_viewer_owner(
+        user_state_dir() / "sessions" / herdr_session / _VIEWER_INSTANCE_FILENAME
+    )
+    return owner is None or owner[0] == os.getpid()
 
-    Invoked either via `python -P -m forersi.ui.tui.work_progress.work_progress_runner ...`
-    or from the macOS `work-progress-runtime` `__main__.py` bootstrap. Clears
-    `TEXTUAL_ALLOW_SIGNALS` so `Ctrl+C` is handled by the enclosing ForeRSI terminal client.
-    """
+
+def run_embedded_page() -> None:
+    """Run `WorkProgressApp` inside a ForeRSI terminal pane with strict single-instance lifecycle."""
     import sqlite3
 
     from pydantic import ValidationError
 
     from forersi.__main__ import configure_utf8_stdio
+    from forersi.ui.tui.tui_runner import inside_forersi_pane
     from forersi.ui.tui.work_progress.app import WorkProgressApp
     from forersi.ui.tui.work_progress.work_progress_runtime import resolve_active_progress_runtime
 
     configure_utf8_stdio()
     (session_name,) = sys.argv[1:]
     os.environ.pop("TEXTUAL_ALLOW_SIGNALS", None)
+
+    def _on_shutdown(_signum: int, _frame: object) -> None:
+        global _SHUTDOWN_SIGNAL_RECEIVED
+        _SHUTDOWN_SIGNAL_RECEIVED = True
+        raise SystemExit(0)
+
+    for sig in (signal.SIGTERM, *([signal.SIGHUP] if hasattr(signal, "SIGHUP") else [])):
+        with suppress(OSError, ValueError):
+            signal.signal(sig, _on_shutdown)
+
+    initial_ppid = os.getppid()
+    had_tty = os.isatty(0) and os.isatty(1)
+    in_managed_pane = inside_forersi_pane()
+    herdr_session = os.environ.get("HERDR_SESSION") or session_name
+    if in_managed_pane:
+        pid_file = _claim_viewer_instance(herdr_session)
+        atexit.register(
+            lambda: (
+                pid_file.unlink(missing_ok=True)
+                if (_read_viewer_owner(pid_file) or (os.getpid(),))[0] == os.getpid()
+                else None
+            )
+        )
+
+    def host_alive() -> bool:
+        return not _SHUTDOWN_SIGNAL_RECEIVED and enclosing_viewer_pane_alive(
+            session_name,
+            initial_ppid,
+            in_managed_pane=in_managed_pane,
+            require_tty=had_tty,
+        )
+
     session_dir = get_workflow_session_directory(session_name)
     entry_path = resolve_active_progress_runtime()
-    while True:
+    while host_alive():
         try:
             app = WorkProgressApp(session_dir)
             result = app.run()
+        except SystemExit:
+            break
         except (ValidationError, sqlite3.Error, ValueError, KeyError, IndexError):
             logger.exception(
                 "Session {!r} uses an incompatible or corrupted format; stopping viewer.",
@@ -97,12 +155,16 @@ def run_embedded_page() -> None:
             )
             break
         except Exception:
+            if not host_alive():
+                break
             logger.exception("Work progress viewer crashed; restarting in place.")
             time.sleep(1.0)
-            if is_valid_runtime_entry(entry_path):
+            if host_alive() and is_valid_runtime_entry(entry_path):
                 ensure_runtime_entry_pythonpath(entry_path)
                 os.execv(sys.executable, [sys.executable, "-P", *sys.argv])
             continue
+        if not host_alive():
+            break
         if result == "reload" or app.return_code not in (None, 0):
             if app.return_code not in (None, 0):
                 logger.warning(
@@ -110,12 +172,54 @@ def run_embedded_page() -> None:
                     app.return_code,
                 )
                 time.sleep(0.5)
+                if not host_alive():
+                    break
             if entry_path is None or is_valid_runtime_entry(entry_path):
                 ensure_runtime_entry_pythonpath(entry_path)
                 os.execv(sys.executable, [sys.executable, "-P", *sys.argv])
             time.sleep(0.3)
             continue
         break
+
+
+def _read_viewer_owner(record_path: Path) -> tuple[int, float] | None:
+    with suppress(OSError, ValueError, IndexError):
+        parts = record_path.read_text(encoding="utf-8").split()
+        if (pid := int(parts[0])) > 0:
+            return (pid, float(parts[1]) if len(parts) > 1 else 0.0)
+    return None
+
+
+def _is_viewer_process(proc: psutil.Process) -> bool:
+    """Return `True` when `proc` is an embedded `Work progress` viewer process."""
+    with suppress(psutil.Error, OSError):
+        return any(
+            "work-progress-runtime" in arg or "work_progress_runner" in arg
+            for arg in proc.cmdline()
+        )
+    return False
+
+
+def _claim_viewer_instance(herdr_session: str) -> Path:
+    record_path = user_state_dir() / "sessions" / herdr_session / _VIEWER_INSTANCE_FILENAME
+    my_pid = os.getpid()
+    if (prior := _read_viewer_owner(record_path)) is not None and prior[0] != my_pid:
+        with suppress(psutil.Error, OSError):
+            proc = psutil.Process(prior[0])
+            if _is_viewer_process(proc) and (
+                prior[1] <= 0.0 or abs(process_create_time(proc) - prior[1]) <= 2.0
+            ):
+                proc.terminate()
+                _, alive = psutil.wait_procs([proc], timeout=0.3)
+                for p in alive:
+                    p.kill()
+    my_ctime = 0.0
+    with suppress(psutil.Error, OSError):
+        my_ctime = process_create_time(psutil.Process(my_pid))
+    with suppress(OSError):
+        record_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        write_private_text(record_path, f"{my_pid} {my_ctime:.6f}\n")
+    return record_path
 
 
 def is_valid_runtime_entry(entry_path: Path | None) -> bool:

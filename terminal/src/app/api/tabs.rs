@@ -133,7 +133,9 @@ impl App {
         let Some((ws_idx, tab_idx)) = self.parse_tab_id(&target.tab_id) else {
             return tab_not_found(id, &target.tab_id);
         };
+        let previous_tab = self.active_tab_focus_surface();
         self.state.switch_workspace_tab(ws_idx, tab_idx);
+        self.reset_active_tab_scroll_if_switched(previous_tab);
         let tab = self.tab_info(ws_idx, tab_idx).unwrap();
 
         encode_success(id, ResponseResult::TabInfo { tab })

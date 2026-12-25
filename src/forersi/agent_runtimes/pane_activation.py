@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import os
 import subprocess
+import time
 from collections.abc import Coroutine
 from contextlib import suppress
 from typing import TYPE_CHECKING, Any
@@ -15,6 +16,7 @@ from typing import TYPE_CHECKING, Any
 from loguru import logger
 
 from forersi.utils.terminal import (
+    PANE_FOCUS_SUBSCRIPTIONS,
     can_subscribe_terminal_events,
     subscribe_terminal_events,
     terminal_session_snapshot,
@@ -75,6 +77,8 @@ class PaneActivationManager:
         self.headless_permit_holders: set[AgentRuntime] = set()
         self.listener_task: asyncio.Task[None] | None = None
         self.background_tasks: set[asyncio.Task[None]] = set()
+        self._snapshot_refresh_lock = asyncio.Lock()
+        self._last_snapshot_refresh_at = 0.0
         self.closed = False
 
     @staticmethod
@@ -154,63 +158,74 @@ class PaneActivationManager:
 
     async def settle_idle_member(self, runtime: AgentRuntime) -> None:
         """Release turn permits and render idle background runtimes as zero-PTY transcript views."""
-        await self.refresh_snapshot_views()
+        await self.refresh_snapshot_views(min_interval=0.2)
         await runtime.suspend_if_idle()
 
-    async def handle_pane_focused(self, pane_id: str) -> None:
-        """Refresh client view state on `pane.focused` and refresh or wake the focused member."""
-        await self.refresh_snapshot_views()
-        if not self.is_pane_viewed(pane_id):
+    async def handle_focus_change(self, focused_pane_id: str = "") -> None:
+        """Refresh client view state on focus change and hydrate all newly visible member panes."""
+        prior_viewed = set(self.viewed_pane_ids)
+        await self.refresh_snapshot_views(min_interval=0.0)
+        if self.attached_clients <= 0:
             return
-        runtime = self.runtimes_by_pane.get(pane_id)
-        if runtime is not None and not runtime.closed:
-            self.schedule_task(runtime.activate_for_viewer())
+        targets = set(self.viewed_pane_ids - prior_viewed)
+        if focused_pane_id and focused_pane_id in self.viewed_pane_ids:
+            targets.add(focused_pane_id)
+        for target_id in targets:
+            runtime = self.runtimes_by_pane.get(target_id)
+            if runtime is not None and not runtime.closed:
+                self.schedule_task(runtime.activate_for_viewer())
 
-    async def refresh_snapshot_views(self) -> None:
+    async def refresh_snapshot_views(self, *, min_interval: float = 0.0) -> None:
         """Sync `attached_clients` and `viewed_pane_ids` from `session.snapshot` across platforms."""
-        with suppress(OSError, subprocess.CalledProcessError, RuntimeError, ValueError):
-            snapshot = await terminal_session_snapshot(self.terminal_session_name)
-            if snapshot is None:
+        if (
+            min_interval > 0.0
+            and (time.monotonic() - self._last_snapshot_refresh_at) < min_interval
+        ):
+            return
+        async with self._snapshot_refresh_lock:
+            if (
+                min_interval > 0.0
+                and (time.monotonic() - self._last_snapshot_refresh_at) < min_interval
+            ):
                 return
-            raw_attached = snapshot.get("attached_clients")
-            self.attached_clients = (
-                int(raw_attached)
-                if isinstance(raw_attached, int | float | str) and raw_attached != ""
-                else 0
-            )
-            raw_viewed = snapshot.get("viewed_pane_ids")
-            if isinstance(raw_viewed, list):
-                self.viewed_pane_ids = {str(item) for item in raw_viewed if item}
-            else:
-                self.viewed_pane_ids = set()
+            with suppress(OSError, subprocess.CalledProcessError, RuntimeError, ValueError):
+                snapshot = await terminal_session_snapshot(self.terminal_session_name)
+                if snapshot is None:
+                    return
+                raw_attached = snapshot.get("attached_clients")
+                self.attached_clients = (
+                    int(raw_attached)
+                    if isinstance(raw_attached, int | float | str) and raw_attached != ""
+                    else 0
+                )
+                raw_viewed = snapshot.get("viewed_pane_ids")
+                if isinstance(raw_viewed, list):
+                    self.viewed_pane_ids = {str(item) for item in raw_viewed if item}
+                else:
+                    self.viewed_pane_ids = set()
+                self._last_snapshot_refresh_at = time.monotonic()
 
     async def watch_focus_events(self) -> None:
-        """Watch `pane.focused` events via `herdr.sock` or cross-platform snapshot polling."""
+        """Watch focus events via `herdr.sock` or cross-platform snapshot polling."""
         await self.refresh_snapshot_views()
         while not self.closed and self.runtimes_by_pane:
             try:
                 if can_subscribe_terminal_events(self.terminal_session_name):
                     async for envelope in subscribe_terminal_events(
                         self.terminal_session_name,
-                        [{"type": "pane.focused"}, {"type": "pane.closed"}],
+                        PANE_FOCUS_SUBSCRIPTIONS,
                     ):
                         if self.closed or not self.runtimes_by_pane:
                             return
                         event_type = envelope.get("event")
                         data = envelope.get("data")
                         pane_id = str(data.get("pane_id") or "") if isinstance(data, dict) else ""
-                        if event_type == "pane_focused" and pane_id:
-                            await self.handle_pane_focused(pane_id)
+                        if event_type in ("pane_focused", "tab_focused", "workspace_focused"):
+                            await self.handle_focus_change(pane_id)
                         elif event_type == "pane_closed" and pane_id:
                             self.viewed_pane_ids.discard(pane_id)
                 else:
-                    prior_viewed = set(self.viewed_pane_ids)
-                    await self.refresh_snapshot_views()
-                    if self.attached_clients > 0:
-                        for pane_id in self.viewed_pane_ids - prior_viewed:
-                            runtime = self.runtimes_by_pane.get(pane_id)
-                            if runtime is not None and not runtime.closed:
-                                self.schedule_task(runtime.activate_for_viewer())
+                    await self.handle_focus_change()
             except asyncio.CancelledError:
                 raise
             except Exception as error:

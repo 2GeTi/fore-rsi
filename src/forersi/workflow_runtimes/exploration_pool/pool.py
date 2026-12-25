@@ -120,6 +120,8 @@ class ExplorationPool:
         self.active_work_span_counts: dict[str, int] = {}
         self.closed_active_work_spans: dict[str, list[tuple[float, float]]] = {}
         self.progress_field_cache: dict[str, tuple[object, tuple[object, ...] | None]] = {}
+        self._cached_progress_token: tuple[object, ...] | None = None
+        self._cached_session_progress: SessionProgress = SessionProgress()
         if not read_only:
             self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
             self.initialize_schema()
@@ -212,24 +214,53 @@ class ExplorationPool:
 
     def read_progress(self) -> tuple[builtins.list[ExplorationItem], SessionProgress]:
         """Read a single transactional snapshot of all items and team scheduling metadata."""
-        try:
-            with self.connection() as database, database:
-                database.execute("BEGIN")
-                validate_exploration_schema(database)
-                items = read_items(database, session_directory=self.directory.parent)
-                row = database.execute("SELECT * FROM session_progress").fetchone()
-                slots = (
-                    None
-                    if row["explorer_quota"] is None
-                    else (row["active_explorers"], row["explorer_quota"])
-                )
-                return items, SessionProgress(
-                    slots,
-                    row["experiment_blocker"],
-                    frozenset(json.loads(row["blocked_experiments"])),
-                )
-        except FileNotFoundError:
-            return [], SessionProgress()
+        with self.cache_lock:
+            token = database_commit_token(self.database_path)
+            if token is None and not self.database_path.exists():
+                return [], SessionProgress()
+            if (
+                token is not None
+                and token == self.cached_token
+                and token == self._cached_progress_token
+            ):
+                return list(self.cached_all_items), self._cached_session_progress
+            try:
+                with self.connection() as database, database:
+                    database.execute("BEGIN")
+                    validate_exploration_schema(database)
+                    if token is not None and token == self.cached_token:
+                        items_tuple = self.cached_all_items
+                    else:
+                        items_tuple = tuple(
+                            read_items(database, session_directory=self.directory.parent)
+                        )
+                    row = database.execute("SELECT * FROM session_progress").fetchone()
+                    slots = (
+                        None
+                        if row["explorer_quota"] is None
+                        else (row["active_explorers"], row["explorer_quota"])
+                    )
+                    progress = SessionProgress(
+                        slots,
+                        row["experiment_blocker"],
+                        frozenset(json.loads(row["blocked_experiments"])),
+                    )
+                    post_token = database_commit_token(self.database_path)
+            except FileNotFoundError:
+                return [], SessionProgress()
+            self.cached_all_items = items_tuple
+            self.cached_items_by_id = {
+                item.exploration_id: item
+                for item in items_tuple
+                if item.exploration_id is not None
+            }
+            self.cached_catalog = None
+            self.cached_catalog_landmarks = None
+            valid_token = post_token if post_token == token else None
+            self.cached_token = valid_token
+            self._cached_progress_token = valid_token
+            self._cached_session_progress = progress
+            return list(items_tuple), progress
 
     def changes(self) -> Generator[bool]:
         """Yield True whenever another connection commits to the SQLite pool, or False if unchanged.
@@ -1419,6 +1450,7 @@ class ExplorationPool:
                     pre_data_version is None or post_data_version != pre_data_version
                 )
         with self.cache_lock:
+            self._cached_progress_token = None
             if invalidate_items or external_write_seen:
                 self.cached_token = None
                 self.cached_catalog = None

@@ -1016,7 +1016,11 @@ def _build_benchmark_skeleton(
 ) -> _BenchmarkSkeleton:
     """Precompute Y-mode-independent labels, node colors, and ancestor gain tiers once per snapshot."""
     app = details.app
-    items_by_id = {it.exploration_id: it for it in items if it.exploration_id is not None}
+    items_by_id = (
+        app.items_by_id
+        if (items is app.items and app.items_by_id)
+        else {it.exploration_id: it for it in items if it.exploration_id is not None}
+    )
     metric_labels = {
         key: _format_overview_metric_label(key, is_zh=is_zh)
         for _, cond_series in active_conditions
@@ -1571,7 +1575,9 @@ def append_overview_branch_rows(
 ) -> None:
     """Append formatted exploration rows onto `blocks` with smart vertical rhythm."""
     app = details.app
-    items_by_id = {it.exploration_id: it for it in app.items if it.exploration_id is not None}
+    items_by_id = app.items_by_id or {
+        it.exploration_id: it for it in app.items if it.exploration_id is not None
+    }
     prev_had_body = False
     for idx, item in enumerate(branch_items):
         eid = item.exploration_id or ""

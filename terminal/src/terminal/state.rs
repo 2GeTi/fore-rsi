@@ -188,13 +188,40 @@ enum DormantTranscriptEntry {
     Fold {
         id: u32,
         summary: String,
-        detail_lines: Vec<String>,
+        detail_b64: Box<str>,
+        decoded_lines: std::sync::OnceLock<Vec<String>>,
     },
 }
 
-fn parse_dormant_transcript_entries(raw: &str) -> Vec<DormantTranscriptEntry> {
-    use base64::{engine::general_purpose::STANDARD, Engine as _};
+fn is_plausible_fold_base64(b64_str: &str) -> bool {
+    !b64_str.is_empty()
+        && b64_str.len().is_multiple_of(4)
+        && b64_str
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
+}
 
+fn decode_dormant_fold_detail<'a>(
+    detail_b64: &str,
+    cache: &'a std::sync::OnceLock<Vec<String>>,
+) -> &'a [String] {
+    cache
+        .get_or_init(|| {
+            use base64::{engine::general_purpose::STANDARD, Engine as _};
+
+            let Ok(bytes) = STANDARD.decode(detail_b64) else {
+                return Vec::new();
+            };
+            let decoded = String::from_utf8_lossy(&bytes);
+            decoded
+                .split('\n')
+                .map(|ln| ln.strip_suffix('\r').unwrap_or(ln).to_string())
+                .collect()
+        })
+        .as_slice()
+}
+
+fn parse_dormant_transcript_entries(raw: &str) -> Vec<DormantTranscriptEntry> {
     let mut raw_lines: Vec<&str> = raw.split('\n').collect();
     if raw_lines.len() > 1 && raw_lines.last().is_some_and(|line| line.is_empty()) {
         raw_lines.pop();
@@ -205,17 +232,13 @@ fn parse_dormant_transcript_entries(raw: &str) -> Vec<DormantTranscriptEntry> {
         if let Some(after_prefix) = clean.strip_prefix(DORMANT_FOLD_OSC_PREFIX) {
             if let Some((osc_body, summary_rest)) = after_prefix.split_once('\x07') {
                 if let Some((id_str, b64_str)) = osc_body.split_once(';') {
-                    if let (Ok(id), Ok(bytes)) = (id_str.parse::<u32>(), STANDARD.decode(b64_str)) {
-                        let decoded = String::from_utf8_lossy(&bytes);
-                        let detail_lines = decoded
-                            .split('\n')
-                            .map(|ln| ln.strip_suffix('\r').unwrap_or(ln).to_string())
-                            .collect::<Vec<_>>();
-                        if !detail_lines.is_empty() {
+                    if let Ok(id) = id_str.parse::<u32>() {
+                        if is_plausible_fold_base64(b64_str) {
                             entries.push(DormantTranscriptEntry::Fold {
                                 id,
                                 summary: summary_rest.to_string(),
-                                detail_lines,
+                                detail_b64: b64_str.into(),
+                                decoded_lines: std::sync::OnceLock::new(),
                             });
                             continue;
                         }
@@ -396,13 +419,14 @@ impl TerminalState {
                 DormantTranscriptEntry::Fold {
                     id,
                     summary,
-                    detail_lines,
+                    detail_b64,
+                    decoded_lines,
                 } => {
                     let is_open = self.dormant_expanded_folds.contains(id);
                     out_lines.push(format_dormant_fold_summary(summary));
                     fold_ids.push(Some(*id));
                     if is_open {
-                        for detail in detail_lines {
+                        for detail in decode_dormant_fold_detail(detail_b64, decoded_lines) {
                             if detail.is_empty() {
                                 out_lines.push(String::new());
                             } else if detail.starts_with("    ") {

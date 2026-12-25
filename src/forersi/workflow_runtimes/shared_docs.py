@@ -155,22 +155,6 @@ class SharedDocEntry:
         return f"{self.scope}:{self.audience}"
 
 
-@dataclass(frozen=True, slots=True)
-class _VisibleSharedCandidate:
-    """Lightweight stat metadata for one visible file under `<session>/shared/`."""
-
-    rel_posix: str
-    path: Path
-    suffix: str
-    is_markdown: bool
-    scope: SharedVisibilityScope
-    audience: str
-    is_message_channel: bool
-    group: str
-    mtime_ns: int
-    size: int
-
-
 class SharedDocs:
     """Manage `<session>/shared/` files and scoped team message boards (`global`, `workgroup`, `member`).
 
@@ -186,6 +170,7 @@ class SharedDocs:
         """Bind `<session>/shared/` for `session_directory`."""
         self.session_directory = session_directory.resolve()
         self.directory = self.session_directory / SHARED_DIR_NAME
+        self._entry_cache: dict[tuple[Path, int, int, str, str], SharedDocEntry] = {}
 
     def append_message(
         self,
@@ -226,80 +211,6 @@ class SharedDocs:
         write_private_text(channel_path, existing + block)
         return channel_path.resolve()
 
-    def _scan_visible_candidates(
-        self,
-        *,
-        viewer_workgroup: str | None = None,
-        viewer_member: str | None = None,
-        include_messages: bool = True,
-    ) -> list[_VisibleSharedCandidate]:
-        """Scan `<session>/shared/` via `stat()` without reading full file bodies."""
-        found: list[_VisibleSharedCandidate] = []
-        if not self.directory.is_dir():
-            return found
-
-        oversight_view = viewer_workgroup is None and viewer_member is None
-        paths = sorted(
-            (p for p in self.directory.rglob("*") if p.is_file()),
-            key=lambda p: p.relative_to(self.directory).as_posix(),
-        )
-        for path in paths:
-            resolved = path.resolve()
-            if not resolved.is_relative_to(self.directory):
-                continue
-            rel = resolved.relative_to(self.directory)
-            if any(
-                part.startswith(".")
-                or part == "__pycache__"
-                or part.lower() in EPHEMERAL_SHARED_DIRS
-                for part in rel.parts[:-1]
-            ) or resolved.name.startswith("."):
-                continue
-            suffix = resolved.suffix.lower()
-            if suffix not in TEXT_EXTENSIONS:
-                continue
-            if suffix in SHELL_WRAPPER_EXTENSIONS and PER_ITEM_WRAPPER_RE.search(resolved.stem):
-                continue
-            try:
-                st = resolved.stat()
-            except OSError:
-                continue
-            if st.st_size == 0:
-                continue
-
-            scope, audience, is_msg, group = classify_shared_path(rel)
-            is_md = suffix in (".md", ".markdown")
-            if (
-                not is_msg
-                and not is_md
-                and suffix not in CODE_EXTENSIONS
-                and st.st_size > MAX_SHARED_PREVIEW_BYTES
-            ):
-                continue
-            if is_msg and not include_messages:
-                continue
-            if not oversight_view:
-                if scope == "workgroup" and audience != viewer_workgroup:
-                    continue
-                if scope == "member" and (viewer_member is None or audience != viewer_member):
-                    continue
-
-            found.append(
-                _VisibleSharedCandidate(
-                    rel_posix=rel.as_posix(),
-                    path=resolved,
-                    suffix=suffix,
-                    is_markdown=is_md,
-                    scope=scope,
-                    audience=audience,
-                    is_message_channel=is_msg,
-                    group=group,
-                    mtime_ns=st.st_mtime_ns,
-                    size=st.st_size,
-                )
-            )
-        return found
-
     def list_entries(
         self,
         *,
@@ -307,33 +218,78 @@ class SharedDocs:
         viewer_member: str | None = None,
         include_messages: bool = True,
     ) -> list[SharedDocEntry]:
-        """List readable files in `<session>/shared/` filtered by the viewer's visibility scope.
+        """List readable files in `<session>/shared/` filtered by the viewer's visibility scope."""
+        if not self.directory.is_dir():
+            return []
+        if len(self._entry_cache) > 2048:
+            self._entry_cache.clear()
 
-        When `viewer_workgroup` and `viewer_member` are both `None` (oversight roles and the
-        `Work progress -> Message space` UI), all entries across global, workgroup, and direct
-        scopes are returned. Otherwise, only `global` entries, same-`workgroup` entries matching
-        `viewer_workgroup`, and `member` entries matching `viewer_member` are returned.
-        """
-        candidates = self._scan_visible_candidates(
-            viewer_workgroup=viewer_workgroup,
-            viewer_member=viewer_member,
-            include_messages=include_messages,
-        )
+        oversight_view = viewer_workgroup is None and viewer_member is None
         entries: list[SharedDocEntry] = []
-        for cand in candidates:
-            scope_tag = "global" if cand.scope == "global" else f"{cand.scope}:{cand.audience}"
-            entries.append(
-                build_shared_entry(
-                    key=f"shared/{cand.rel_posix}",
-                    group=cand.group,
-                    badge=f"{scope_tag} · shared/{cand.rel_posix} · {format_byte_size(cand.size)}",
-                    path=cand.path,
-                    root=self.directory,
-                    scope=cand.scope,
-                    audience=cand.audience,
-                    is_message_channel=cand.is_message_channel,
-                )
+        for root_str, dirnames, filenames in os.walk(self.directory):
+            dirnames[:] = sorted(
+                d
+                for d in dirnames
+                if not d.startswith(".")
+                and d != "__pycache__"
+                and d.lower() not in EPHEMERAL_SHARED_DIRS
             )
+            root_path = Path(root_str)
+            for fname in sorted(filenames):
+                if fname.startswith("."):
+                    continue
+                path = root_path / fname
+                suffix = path.suffix.lower()
+                if suffix not in TEXT_EXTENSIONS or (
+                    suffix in SHELL_WRAPPER_EXTENSIONS and PER_ITEM_WRAPPER_RE.search(path.stem)
+                ):
+                    continue
+                try:
+                    resolved = path.resolve()
+                    if not resolved.is_relative_to(self.directory):
+                        continue
+                    st = resolved.stat()
+                except OSError:
+                    continue
+                if st.st_size == 0:
+                    continue
+                rel = resolved.relative_to(self.directory)
+                scope, audience, is_msg, group = classify_shared_path(rel)
+                is_md = suffix in (".md", ".markdown")
+                if (
+                    (is_msg and not include_messages)
+                    or (
+                        not is_msg
+                        and not is_md
+                        and suffix not in CODE_EXTENSIONS
+                        and st.st_size > MAX_SHARED_PREVIEW_BYTES
+                    )
+                    or (
+                        not oversight_view
+                        and (
+                            (scope == "workgroup" and audience != viewer_workgroup)
+                            or (scope == "member" and audience != viewer_member)
+                        )
+                    )
+                ):
+                    continue
+                rel_posix = rel.as_posix()
+                scope_tag = "global" if scope == "global" else f"{scope}:{audience}"
+                cache_key = (resolved, st.st_mtime_ns, st.st_size, scope_tag, group)
+                cached_entry = self._entry_cache.get(cache_key)
+                if cached_entry is None:
+                    cached_entry = build_shared_entry(
+                        key=f"shared/{rel_posix}",
+                        group=group,
+                        badge=f"{scope_tag} · shared/{rel_posix} · {format_byte_size(st.st_size)}",
+                        path=resolved,
+                        root=self.directory,
+                        scope=scope,
+                        audience=audience,
+                        is_message_channel=is_msg,
+                    )
+                    self._entry_cache[cache_key] = cached_entry
+                entries.append(cached_entry)
 
         entries.sort(
             key=lambda e: (

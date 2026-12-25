@@ -71,6 +71,7 @@ if TYPE_CHECKING:
     from .details import ProgressDetails
 
 __all__ = [
+    "clean_inline_record_markdown",
     "render_experiments_view",
     "render_proposal_view",
 ]
@@ -200,7 +201,9 @@ def render_proposal_expected_targets(
         return []
     app = details.app
     is_zh = app.language == "zh"
-    items_by_id = {it.exploration_id: it for it in app.items if it.exploration_id is not None}
+    items_by_id = app.items_by_id or {
+        it.exploration_id: it for it in app.items if it.exploration_id is not None
+    }
     by_condition: dict[str, list[ExperimentMetricResult]] = defaultdict(list)
     for target in targets:
         assert target.expected_value is not None
@@ -1263,14 +1266,15 @@ def format_node_phase_timing_line(
     return line
 
 
-def extract_inline_record_markdown(details: ProgressDetails, item: ExplorationItem) -> str:
-    """Return cleaned `record.md` technical logic for inline display below `item.description`."""
-    record_path = details.item_record_path(item)
-    if record_path is None:
-        return ""
-    cached = details.file_cache.get(record_path)
-    raw = cached[2] if cached is not None else ""
-    cleaned = raw.lstrip("\ufeff").strip()
+def clean_inline_record_markdown(
+    raw_text: str,
+    *,
+    exploration_id: str | None,
+    name: str | None,
+    description: str,
+) -> str:
+    """Clean `record.md` prose into the canonical single-owner Markdown string rendered inline."""
+    cleaned = raw_text.lstrip("\ufeff").strip()
     if not cleaned:
         return ""
 
@@ -1285,21 +1289,37 @@ def extract_inline_record_markdown(details: ProgressDetails, item: ExplorationIt
     first_line, _, rest = cleaned.partition("\n")
     if heading_match := re.match(r"^#{1,3}[ \t]+(.+)$", first_line.strip()):
         heading_title = heading_match.group(1).strip()
-        item_title = (item.name or "").strip()
+        item_title = (name or "").strip()
         if item_title and (
             heading_title == item_title
             or heading_title.startswith((f"{item_title}（", f"{item_title} ("))
             or (
-                bool(item.exploration_id)
-                and f"#{item.exploration_id}" in heading_title
+                bool(exploration_id)
+                and f"#{exploration_id}" in heading_title
                 and item_title in heading_title
             )
         ):
             cleaned = rest.strip()
 
-    if not cleaned or " ".join(cleaned.split()) == " ".join(item.description.split()):
+    if not cleaned or " ".join(cleaned.split()) == " ".join(description.split()):
         return ""
     return cleaned
+
+
+def extract_inline_record_markdown(details: ProgressDetails, item: ExplorationItem) -> str:
+    """Return cleaned `record.md` technical logic for inline display below `item.description`."""
+    record_path = details.item_record_path(item)
+    if record_path is None:
+        return ""
+    cached = details.file_cache.get(record_path)
+    if cached is None:
+        return ""
+    return clean_inline_record_markdown(
+        cached[2],
+        exploration_id=item.exploration_id,
+        name=item.name,
+        description=item.description,
+    )
 
 
 def compact_workspace_path(details: ProgressDetails, raw_path: str) -> str:

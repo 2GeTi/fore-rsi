@@ -38,6 +38,7 @@ from .chart_animation import enrich_animated_svg
 from .chart_cache import (
     build_chart_pair_keys,
     chart_cache_key_digest,
+    is_target_chart_pair_on_disk_fresh,
     lookup_cached_chart_bundle,
     lookup_disk_chart_bundle,
     read_disk_chart_manifest,
@@ -306,94 +307,122 @@ def _render_chart_pair(
         viewport_aspect=viewport_aspect,
     )
 
-    from matplotlib import rc_context
-
     disk_cache_dir = cache_directory if cache_directory is not None else directory
     milestones_digest = chart_cache_key_digest(milestones_key)
     search_digest = chart_cache_key_digest(search_key)
     want_milestones = only_kind in (None, "milestones")
     want_search = only_kind in (None, "search")
 
-    m_encoder: Callable[[], tuple[bytes, bytes]] | None = None
-    s_encoder: Callable[[], tuple[bytes, bytes]] | None = None
+    if disk_cache_dir == directory and is_target_chart_pair_on_disk_fresh(
+        directory,
+        milestones_name=milestones_name if want_milestones else None,
+        milestones_digest=milestones_digest,
+        search_name=search_name if want_search else None,
+        search_digest=search_digest,
+        write_svg=write_svg,
+    ):
+        return milestones_name, search_name
+
     cached_milestones: tuple[bytes, bytes] | None = None
     cached_search: tuple[bytes, bytes] | None = None
-    with _CHART_RENDER_LOCK:
-        if want_milestones:
-            cached_milestones = lookup_cached_chart_bundle(
-                milestones_key
-            ) or lookup_disk_chart_bundle(
+    if want_milestones:
+        cached_milestones = lookup_cached_chart_bundle(milestones_key)
+        if cached_milestones is None:
+            cached_milestones = lookup_disk_chart_bundle(
                 disk_cache_dir, milestones_name, milestones_digest, write_svg=write_svg
             )
             if cached_milestones is not None:
                 store_cached_chart_bundle(milestones_key, cached_milestones)
-        if want_search:
-            cached_search = lookup_cached_chart_bundle(search_key) or lookup_disk_chart_bundle(
+    if want_search:
+        cached_search = lookup_cached_chart_bundle(search_key)
+        if cached_search is None:
+            cached_search = lookup_disk_chart_bundle(
                 disk_cache_dir, search_name, search_digest, write_svg=write_svg
             )
             if cached_search is not None:
                 store_cached_chart_bundle(search_key, cached_search)
 
-        need_m = want_milestones and cached_milestones is None
-        need_s = want_search and cached_search is None
-        if need_m or need_s:
-            families = _resolve_chart_fonts()
-            scale = build_chart_scale(
-                direction,
-                baseline,
-                render_meta,
-                y_mode=effective_y_mode,
-                observations=observations,
-            )
-            with (
-                rc_context(
-                    {
-                        "font.family": "sans-serif",
-                        "font.sans-serif": families,
-                        "axes.unicode_minus": False,
-                        "mathtext.fontset": "dejavusans",
-                        "mathtext.default": "regular",
-                        "svg.fonttype": "none",
-                    }
-                ),
-                warnings.catch_warnings(),
-            ):
-                warnings.filterwarnings(
-                    "ignore", message=r"Glyph .* missing from font", category=UserWarning
+    m_encoder: Callable[[], tuple[bytes, bytes]] | None = None
+    s_encoder: Callable[[], tuple[bytes, bytes]] | None = None
+    if (want_milestones and cached_milestones is None) or (want_search and cached_search is None):
+        from matplotlib import rc_context
+
+        with _CHART_RENDER_LOCK:
+            if want_milestones and cached_milestones is None:
+                cached_milestones = lookup_cached_chart_bundle(
+                    milestones_key
+                ) or lookup_disk_chart_bundle(
+                    disk_cache_dir, milestones_name, milestones_digest, write_svg=write_svg
                 )
-                if need_m:
-                    m_encoder = _render_milestones_chart(
-                        milestones_path.stem,
-                        title,
-                        direction,
-                        observations,
-                        baseline_index,
-                        baseline,
-                        scale,
-                        render_meta,
-                        x_axis=milestones_axis,
-                        animate=animate,
-                        write_svg=write_svg,
-                        dpi=dpi,
-                        wide_layout=wide_layout,
-                        viewport_aspect=viewport_aspect,
+                if cached_milestones is not None:
+                    store_cached_chart_bundle(milestones_key, cached_milestones)
+            if want_search and cached_search is None:
+                cached_search = lookup_cached_chart_bundle(search_key) or lookup_disk_chart_bundle(
+                    disk_cache_dir, search_name, search_digest, write_svg=write_svg
+                )
+                if cached_search is not None:
+                    store_cached_chart_bundle(search_key, cached_search)
+
+            need_m = want_milestones and cached_milestones is None
+            need_s = want_search and cached_search is None
+            if need_m or need_s:
+                families = _resolve_chart_fonts()
+                scale = build_chart_scale(
+                    direction,
+                    baseline,
+                    render_meta,
+                    y_mode=effective_y_mode,
+                    observations=observations,
+                )
+                with (
+                    rc_context(
+                        {
+                            "font.family": "sans-serif",
+                            "font.sans-serif": families,
+                            "axes.unicode_minus": False,
+                            "mathtext.fontset": "dejavusans",
+                            "mathtext.default": "regular",
+                            "svg.fonttype": "none",
+                        }
+                    ),
+                    warnings.catch_warnings(),
+                ):
+                    warnings.filterwarnings(
+                        "ignore", message=r"Glyph .* missing from font", category=UserWarning
                     )
-                if need_s:
-                    s_encoder = _render_search_chart(
-                        search_path.stem,
-                        title,
-                        direction,
-                        observations,
-                        baseline,
-                        scale,
-                        render_meta,
-                        x_axis=search_axis,
-                        animate=animate,
-                        write_svg=write_svg,
-                        dpi=dpi,
-                        wide_layout=wide_layout,
-                        viewport_aspect=viewport_aspect,
-                    )
+                    if need_m:
+                        m_encoder = _render_milestones_chart(
+                            milestones_path.stem,
+                            title,
+                            direction,
+                            observations,
+                            baseline_index,
+                            baseline,
+                            scale,
+                            render_meta,
+                            x_axis=milestones_axis,
+                            animate=animate,
+                            write_svg=write_svg,
+                            dpi=dpi,
+                            wide_layout=wide_layout,
+                            viewport_aspect=viewport_aspect,
+                        )
+                    if need_s:
+                        s_encoder = _render_search_chart(
+                            search_path.stem,
+                            title,
+                            direction,
+                            observations,
+                            baseline,
+                            scale,
+                            render_meta,
+                            x_axis=search_axis,
+                            animate=animate,
+                            write_svg=write_svg,
+                            dpi=dpi,
+                            wide_layout=wide_layout,
+                            viewport_aspect=viewport_aspect,
+                        )
 
     digest_updates: dict[str, str] = {}
     for wanted, png_path, png_name, digest, cache_key, cached, encoder in (

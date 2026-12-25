@@ -28,6 +28,7 @@ __all__ = [
     "CHART_MANIFEST_FILENAME",
     "build_chart_pair_keys",
     "chart_cache_key_digest",
+    "is_target_chart_pair_on_disk_fresh",
     "lookup_cached_chart_bundle",
     "lookup_disk_chart_bundle",
     "read_disk_chart_manifest",
@@ -38,9 +39,11 @@ __all__ = [
 
 CHART_MANIFEST_FILENAME = ".chart-manifest.json"
 _MAX_CACHED_CHART_BUNDLES = 512
+_MAX_CACHED_DISK_MANIFESTS = 64
 
 _CHART_CACHE_LOCK = threading.Lock()
 _CHART_BUNDLE_CACHE: OrderedDict[tuple[object, ...], tuple[bytes, bytes]] = OrderedDict()
+_DISK_MANIFEST_CACHE: OrderedDict[Path, tuple[tuple[int, int], dict[str, str]]] = OrderedDict()
 
 
 def build_chart_pair_keys(
@@ -145,20 +148,66 @@ def store_cached_chart_bundle(key: tuple[object, ...], bundle: tuple[bytes, byte
             _CHART_BUNDLE_CACHE.popitem(last=False)
 
 
+def is_target_chart_pair_on_disk_fresh(
+    directory: Path,
+    *,
+    milestones_name: str | None,
+    milestones_digest: str,
+    search_name: str | None,
+    search_digest: str,
+    write_svg: bool,
+) -> bool:
+    """Return `True` when `directory` already holds non-empty PNG (+ optional SVG) files matching digests."""
+    if milestones_name is None and search_name is None:
+        return True
+    manifest = read_disk_chart_manifest(directory)
+    if milestones_name is not None and manifest.get(milestones_name) != milestones_digest:
+        return False
+    if search_name is not None and manifest.get(search_name) != search_digest:
+        return False
+    for png_name in (milestones_name, search_name):
+        if png_name is None:
+            continue
+        png_path = directory / png_name
+        try:
+            if png_path.stat().st_size <= 0:
+                return False
+            if write_svg and png_path.with_suffix(".svg").stat().st_size <= 0:
+                return False
+        except OSError:
+            return False
+    return True
+
+
 def read_disk_chart_manifest(directory: Path) -> dict[str, str]:
-    """Read `<directory>/.chart-manifest.json`, returning `{png_filename: digest}`."""
+    """Read `<directory>/.chart-manifest.json`, cached in memory by `(mtime_ns, size)`."""
     manifest_path = directory / CHART_MANIFEST_FILENAME
-    if not manifest_path.is_file():
+    try:
+        st = manifest_path.stat()
+    except OSError:
         return {}
+    sig = (st.st_mtime_ns, st.st_size)
+    resolved_dir = directory.resolve()
+    with _CHART_CACHE_LOCK:
+        cached = _DISK_MANIFEST_CACHE.get(resolved_dir)
+        if cached is not None and cached[0] == sig:
+            _DISK_MANIFEST_CACHE.move_to_end(resolved_dir)
+            return dict(cached[1])
+    parsed_map: dict[str, str] = {}
     with suppress(OSError, UnicodeError, json.JSONDecodeError):
         parsed = json.loads(manifest_path.read_text(encoding="utf-8"))
         if isinstance(parsed, dict):
-            return {
+            parsed_map = {
                 str(k): str(v)
                 for k, v in parsed.items()
                 if isinstance(k, str) and isinstance(v, str)
             }
-    return {}
+    with _CHART_CACHE_LOCK:
+        _DISK_MANIFEST_CACHE[resolved_dir] = (sig, parsed_map)
+        _DISK_MANIFEST_CACHE.move_to_end(resolved_dir)
+        while len(_DISK_MANIFEST_CACHE) > _MAX_CACHED_DISK_MANIFESTS:
+            _DISK_MANIFEST_CACHE.popitem(last=False)
+    return dict(parsed_map)
 
 
 def lookup_disk_chart_bundle(
@@ -200,19 +249,28 @@ def record_disk_chart_digests(
     updates: dict[str, str],
 ) -> None:
     """Persist live `{png_filename: digest}` entries into `<staging_dir>/.chart-manifest.json`."""
-    with _CHART_CACHE_LOCK:
-        merged = (
-            read_disk_chart_manifest(fallback_dir)
-            if staging_dir == fallback_dir
-            else read_disk_chart_manifest(staging_dir)
+    manifest_path = staging_dir / CHART_MANIFEST_FILENAME
+    existing = (
+        read_disk_chart_manifest(fallback_dir)
+        if staging_dir == fallback_dir
+        else read_disk_chart_manifest(staging_dir)
+    )
+    if all(existing.get(k) == v for k, v in updates.items()) and manifest_path.is_file():
+        return
+    merged = dict(existing)
+    merged.update(updates)
+    live = {name: digest for name, digest in merged.items() if (staging_dir / name).is_file()}
+    resolved_staging = staging_dir.resolve()
+    with _CHART_CACHE_LOCK, suppress(OSError):
+        write_private_text(
+            manifest_path,
+            json.dumps(live, sort_keys=True) + "\n",
         )
-        merged.update(updates)
-        live = {name: digest for name, digest in merged.items() if (staging_dir / name).is_file()}
-        with suppress(OSError):
-            write_private_text(
-                staging_dir / CHART_MANIFEST_FILENAME,
-                json.dumps(live, sort_keys=True) + "\n",
-            )
+        st = manifest_path.stat()
+        _DISK_MANIFEST_CACHE[resolved_staging] = ((st.st_mtime_ns, st.st_size), dict(live))
+        _DISK_MANIFEST_CACHE.move_to_end(resolved_staging)
+        while len(_DISK_MANIFEST_CACHE) > _MAX_CACHED_DISK_MANIFESTS:
+            _DISK_MANIFEST_CACHE.popitem(last=False)
 
 
 # ---------------------------------------------------------------------------

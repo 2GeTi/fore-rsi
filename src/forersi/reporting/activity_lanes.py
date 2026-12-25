@@ -208,7 +208,6 @@ def extract_session_activity_timeline(
             _TIMELINE_CACHE.move_to_end(cache_key)
             return cached[1]
 
-    digest = hashlib.blake2s(repr(sig).encode("utf-8"), digest_size=8).hexdigest()
     primary = _load_session_inputs(
         primary_dir,
         items=items,
@@ -234,7 +233,6 @@ def extract_session_activity_timeline(
                 outer_dir=two_layer_pair[0],
                 inner_dirs=two_layer_pair[1],
                 is_zh=is_zh,
-                cache_digest=digest,
             )
         if timeline is None:
             single_lanes = _extract_session_lanes(
@@ -251,7 +249,12 @@ def extract_session_activity_timeline(
                 end_seconds=primary.end_seconds,
                 lanes=bounded,
                 pause_seams=primary.pause_seams,
-                cache_digest=digest if bounded else "",
+                cache_digest=_visual_timeline_digest(
+                    bounded,
+                    primary.pause_seams,
+                    end_seconds=primary.end_seconds,
+                    is_zh=is_zh,
+                ),
             )
 
     with _TIMELINE_CACHE_LOCK:
@@ -268,7 +271,6 @@ def _assemble_two_layer_timeline(
     outer_dir: Path,
     inner_dirs: Sequence[Path],
     is_zh: bool,
-    cache_digest: str,
 ) -> SessionActivityTimeline | None:
     """Project `outer_dir` and `inner_dirs` onto `target`'s active clock and bound both pools."""
 
@@ -317,14 +319,24 @@ def _assemble_two_layer_timeline(
         is_zh=is_zh,
     )
     combined = tuple([*kept_outer, *kept_inner])
+    outer_lbl = session_logical_name(outer_dir)
+    inner_lbl = session_logical_name(inner_dirs[-1])
     return SessionActivityTimeline(
         end_seconds=target.end_seconds,
         is_two_layer=True,
-        outer_label=session_logical_name(outer_dir),
-        inner_label=session_logical_name(inner_dirs[-1]),
+        outer_label=outer_lbl,
+        inner_label=inner_lbl,
         lanes=combined,
         pause_seams=target.pause_seams,
-        cache_digest=cache_digest if combined else "",
+        cache_digest=_visual_timeline_digest(
+            combined,
+            target.pause_seams,
+            end_seconds=target.end_seconds,
+            is_two_layer=True,
+            outer_label=outer_lbl,
+            inner_label=inner_lbl,
+            is_zh=is_zh,
+        ),
     )
 
 
@@ -1032,6 +1044,106 @@ def _read_json_object(path: Path) -> dict[str, Any] | None:
         if isinstance(parsed, dict):
             return parsed
     return None
+
+
+def _visual_timeline_digest(
+    lanes: Sequence[ActivityLane],
+    pause_seams: Sequence[PauseSeam],
+    *,
+    end_seconds: float,
+    is_two_layer: bool = False,
+    outer_label: str = "",
+    inner_label: str = "",
+    is_zh: bool = False,
+) -> str:
+    """Hash quantized plotted lane geometry and right-gutter display buckets (free of raw `mtime_ns`)."""
+    if not lanes:
+        return ""
+    if end_seconds < 120.0:
+        horizon_bucket, span_q = max(30, int(end_seconds // 30.0) * 30), 5.0
+    elif end_seconds < 7200.0:
+        horizon_bucket, span_q = max(120, int(end_seconds // 120.0) * 120), 15.0
+    else:
+        horizon_bucket = max(7200, int(end_seconds // 600.0) * 600)
+        span_q = max(30.0, float(horizon_bucket) / 240.0)
+
+    def dur_tag(sec: float) -> tuple[str, int] | None:
+        if sec <= 0.0:
+            return None
+        if sec < 60.0:
+            return ("s", max(1, round(sec / 5.0) * 5))
+        if sec < 3600.0:
+            step_m = 1 if horizon_bucket < 1800 else 5
+            return ("m", max(1, round(sec / 60.0 / step_m) * step_m))
+        hrs = sec / 3600.0
+        return ("h10", round(hrs)) if hrs >= 10.0 else ("h1", round(hrs * 10.0))
+
+    cap = float(horizon_bucket)
+    visual_lanes: list[tuple[object, ...]] = []
+    for ln in lanes:
+        fg_s = bg_s = 0.0
+        spans_sig: list[tuple[object, ...]] = []
+        for sp in ln.spans:
+            if sp.start_seconds > cap:
+                continue
+            s0, s1 = min(sp.start_seconds, cap), min(sp.end_seconds, cap)
+            if sp.is_background_compute:
+                bg_s += max(0.0, s1 - s0)
+            else:
+                fg_s += max(0.0, s1 - s0)
+            spans_sig.append(
+                (
+                    round(s0 / span_q),
+                    round(s1 / span_q),
+                    sp.kind,
+                    sp.node_id,
+                    sp.node_outcome,
+                    sp.is_background_compute,
+                    sp.is_intervention,
+                )
+            )
+        eff_work = max(fg_s, bg_s) if ln.spans else ln.active_work_seconds
+        cost_str = (
+            ""
+            if (not ln.has_cost or ln.cost_usd <= 0.0)
+            else (
+                f"{ln.cost_usd:.0f}"
+                if ln.cost_usd >= 100
+                else (
+                    f"{ln.cost_usd:.1f}"
+                    if ln.cost_usd >= 10
+                    else (f"{ln.cost_usd:.2f}" if ln.cost_usd >= 0.1 else f"{ln.cost_usd:.3f}")
+                )
+            )
+        )
+        visual_lanes.append(
+            (
+                ln.lane_id,
+                ln.label,
+                ln.group_label,
+                ln.role,
+                ln.kind,
+                ln.is_configured_idle,
+                ln.intervention_count,
+                dur_tag(eff_work),
+                cost_str,
+                tuple(spans_sig),
+            )
+        )
+
+    payload = (
+        is_zh,
+        is_two_layer,
+        outer_label,
+        inner_label,
+        horizon_bucket,
+        tuple(
+            (round(sm.active_seconds / span_q), dur_tag(sm.wall_pause_seconds))
+            for sm in pause_seams
+        ),
+        tuple(visual_lanes),
+    )
+    return hashlib.blake2s(repr(payload).encode("utf-8"), digest_size=8).hexdigest()
 
 
 def _single_dir_stat_signature(session_dir: Path) -> tuple[object, ...]:

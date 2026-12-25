@@ -34,9 +34,9 @@ from loguru import logger
 from forersi.agent_runtimes.base_runtime import AGENT_STATE_METADATA_KEY, member_pane_key
 from forersi.agent_runtimes.saved_transcript import (
     discover_saved_members,
-    format_dormant_member_transcript,
-    list_saved_member_transcript_files,
+    member_transcript_signature,
     resolve_external_session_member_roster,
+    sync_dormant_member_pane,
     workgroup_order,
 )
 from forersi.config import WorkflowConfig, read_ui_language, ui_language_path, user_state_dir
@@ -45,6 +45,8 @@ from forersi.sessions.remote_responder import INNER_MIRROR_PREFIX, REMOTE_PROTOC
 from forersi.utils.paths import remove_directory_tree, replace_path, write_private_bytes
 from forersi.utils.process import read_stream_line
 from forersi.utils.terminal import (
+    PANE_FOCUS_EVENTS,
+    PANE_FOCUS_SUBSCRIPTIONS,
     can_subscribe_terminal_events,
     ensure_terminal_pane,
     subscribe_terminal_events,
@@ -491,7 +493,10 @@ class RemoteSessionMirror:
         if (
             "runtime/workflow.json" not in changed_paths
             and "runtime/agent_states.json" not in changed_paths
-            and not any(path.startswith("runtime/harnesses/") for path in changed_paths)
+            and not any(
+                path.startswith(("runtime/harnesses/", "runtime/turn_senders/"))
+                for path in changed_paths
+            )
         ):
             return
         self.schedule_member_pane_sync()
@@ -516,11 +521,11 @@ class RemoteSessionMirror:
                 if can_subscribe_terminal_events(self.local_session_name):
                     async for envelope in subscribe_terminal_events(
                         self.local_session_name,
-                        [{"type": "pane.focused"}, {"type": "pane.closed"}],
+                        PANE_FOCUS_SUBSCRIPTIONS,
                     ):
                         if self.mounted_workspace_id is None or self.process is None:
                             return
-                        if envelope.get("event") in ("pane_focused", "pane_closed"):
+                        if envelope.get("event") in PANE_FOCUS_EVENTS:
                             self.schedule_member_pane_sync()
                 else:
                     await asyncio.sleep(0.6)
@@ -580,7 +585,7 @@ class RemoteSessionMirror:
         }
         if self.entry_archive_path is not None:
             console_environment["PYTHONPATH"] = str(self.entry_archive_path)
-        working_directory = Path(tempfile.gettempdir())
+        working_directory = self.mirror_directory
 
         for (
             workgroup_name,
@@ -602,25 +607,23 @@ class RemoteSessionMirror:
                 and not (session_live and member_state == "running")
             ):
                 continue
-            attach_live_now = bool(
-                is_live_coordinator and existing_pane_id and existing_pane_id in viewed_pane_ids
-            )
+            is_pane_viewed = bool(existing_pane_id and existing_pane_id in viewed_pane_ids)
+            attach_live_now = bool(is_live_coordinator and is_pane_viewed)
+            hydrate_full_dormant = (not session_live) or is_pane_viewed
             transcript_signature: object = None
-            if not attach_live_now:
-                saved_files = await asyncio.to_thread(
-                    list_saved_member_transcript_files,
+            if hydrate_full_dormant and not attach_live_now:
+                transcript_signature = await asyncio.to_thread(
+                    member_transcript_signature,
                     self.mirror_directory,
                     workgroup_name,
                     agent_name,
-                )
-                transcript_signature = (
-                    len(saved_files),
-                    *(mirror_file_stat_signature(path) for path in saved_files[-4:]),
+                    is_zh=(language == "zh"),
                 )
             member_signature = (
                 session_live,
                 is_live_coordinator,
                 attach_live_now,
+                hydrate_full_dormant,
                 member_state,
                 model_badge,
                 language,
@@ -660,24 +663,23 @@ class RemoteSessionMirror:
                     self.member_pane_signatures[workgroup_name, agent_name] = member_signature
                     continue
 
-                live_headless = session_live and (member_state == "running" or is_live_coordinator)
-                rendered_transcript = await asyncio.to_thread(
-                    format_dormant_member_transcript,
-                    self.mirror_directory,
-                    workgroup_name,
-                    agent_name,
-                    model_label=model_badge,
-                    live_headless=live_headless,
-                )
-                await ensure_terminal_pane(
+                await sync_dormant_member_pane(
                     self.local_session_name,
-                    key=pane_key,
+                    pane_key=pane_key,
                     working_directory=working_directory,
                     workspace_id=self.mounted_workspace_id,
                     label=f"{workgroup_name}/{agent_name}",
                     tokens=pane_tokens,
-                    dormant=True,
-                    dormant_text=rendered_transcript,
+                    session_directory=self.mirror_directory,
+                    workgroup_name=workgroup_name,
+                    agent_name=agent_name,
+                    model_label=model_badge,
+                    live_headless=session_live
+                    and (member_state == "running" or is_live_coordinator),
+                    hydrate_full=hydrate_full_dormant,
+                    existing_pane_id=existing_pane_id,
+                    existing_terminal_id=existing_pane[1] if existing_pane else None,
+                    existing_dormant_ready=server_matches_mode and existing_pane is not None,
                 )
                 self.member_pane_signatures[workgroup_name, agent_name] = member_signature
             except (OSError, subprocess.CalledProcessError) as error:
@@ -1007,15 +1009,6 @@ def iter_mirror_workflow_roots(mirror_directory: Path) -> list[tuple[str, Path]]
                     if child.is_dir():
                         roots.append((f"{inner_scope}/subworkflows/{child.name}", child))
     return roots
-
-
-def mirror_file_stat_signature(file_path: Path) -> tuple[int, int] | None:
-    """Return `(st_mtime_ns, st_size)` for `file_path`, or `None` when missing."""
-    try:
-        stat_result = file_path.stat()
-    except OSError:
-        return None
-    return (stat_result.st_mtime_ns, stat_result.st_size)
 
 
 def is_mirrored_task_revision_path(relative_posix: str) -> bool:

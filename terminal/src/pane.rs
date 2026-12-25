@@ -1709,9 +1709,68 @@ pub enum WheelRouting {
     AlternateScroll,
 }
 
+fn active_pane_reapers() -> &'static Mutex<Vec<std::thread::JoinHandle<()>>> {
+    static REAPERS: OnceLock<Mutex<Vec<std::thread::JoinHandle<()>>>> = OnceLock::new();
+    REAPERS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn spawn_background_pane_reaper(
+    pane_id: PaneId,
+    child_pid: u32,
+    initial_pids: Vec<u32>,
+    child_wait_completed: Option<Arc<AtomicBool>>,
+) {
+    if let Ok(mut guard) = active_pane_reapers().lock() {
+        let mut remaining = Vec::with_capacity(guard.len());
+        for handle in guard.drain(..) {
+            if handle.is_finished() {
+                let _ = handle.join();
+            } else {
+                remaining.push(handle);
+            }
+        }
+        *guard = remaining;
+    }
+    let wait_flag = child_wait_completed.clone();
+    let fallback_pids = initial_pids.clone();
+    match crate::thread_spawn::spawn_named("herdr-pane-reap", move || {
+        shutdown_pane_processes(pane_id, child_pid, initial_pids, wait_flag.as_deref());
+    }) {
+        Ok(handle) => {
+            if let Ok(mut guard) = active_pane_reapers().lock() {
+                guard.push(handle);
+            }
+        }
+        Err(err) => {
+            warn!(
+                pane = pane_id.raw(),
+                pid = child_pid,
+                err = %err,
+                "failed to spawn background pane reaper; falling back to synchronous reap"
+            );
+            shutdown_pane_processes(
+                pane_id,
+                child_pid,
+                fallback_pids,
+                child_wait_completed.as_deref(),
+            );
+        }
+    }
+}
+
+pub(crate) fn join_pending_pane_reapers() {
+    let handles = active_pane_reapers()
+        .lock()
+        .map(|mut guard| std::mem::take(&mut *guard))
+        .unwrap_or_default();
+    for handle in handles {
+        let _ = handle.join();
+    }
+}
+
 impl Drop for PaneRuntime {
     fn drop(&mut self) {
-        self.teardown_runtime();
+        self.teardown_runtime(false);
     }
 }
 
@@ -2261,10 +2320,14 @@ fn publish_reported_cwd(
 
 impl PaneRuntime {
     pub fn shutdown(mut self) {
-        self.teardown_runtime();
+        self.teardown_runtime(false);
     }
 
-    fn teardown_runtime(&mut self) {
+    pub fn shutdown_in_background(mut self) {
+        self.teardown_runtime(true);
+    }
+
+    fn teardown_runtime(&mut self, background_reap: bool) {
         if let Some(handle) = self.detect_handle.take() {
             handle.abort();
         }
@@ -2280,13 +2343,22 @@ impl PaneRuntime {
             Vec::new()
         };
         self.io.shutdown();
-        if terminate_processes {
-            shutdown_pane_processes(
-                self.pane_id,
-                child_pid,
-                initial_pids,
-                self.child_wait_completed.as_deref(),
-            );
+        if terminate_processes && child_pid != 0 {
+            if background_reap {
+                spawn_background_pane_reaper(
+                    self.pane_id,
+                    child_pid,
+                    initial_pids,
+                    self.child_wait_completed.clone(),
+                );
+            } else {
+                shutdown_pane_processes(
+                    self.pane_id,
+                    child_pid,
+                    initial_pids,
+                    self.child_wait_completed.as_deref(),
+                );
+            }
         }
         self.preserve_processes_on_drop = true;
     }

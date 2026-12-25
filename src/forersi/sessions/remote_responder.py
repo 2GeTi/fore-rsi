@@ -65,7 +65,6 @@ REMOTE_PROTOCOL_PREFIX = "FORERSI_SYNC:"
 INNER_MIRROR_PREFIX = "@inner/"
 REMOTE_HOST_RESOURCES_RELATIVE_PATH = "runtime/remote_host_resources.json"
 HOST_RESOURCES_POLL_INTERVAL_SECONDS = 5.0
-TRANSCRIPT_TAIL_BYTE_CAP = 524_288
 APPEND_STREAM_CHUNK_BYTES = 524_288
 MAX_SYNCED_FILE_BYTES = 2_097_152
 MAX_DELTA_FRAME_ENCODED_BYTES = 1_048_576
@@ -164,7 +163,6 @@ EXCLUDED_SUFFIXES: tuple[str, ...] = (
     ".dll",
     ".exe",
 )
-TEXT_TRANSCRIPT_SUFFIXES: tuple[str, ...] = (".jsonl", ".log", ".txt", ".md")
 
 
 def run_remote_stdio_responder(encoded_argument: str | None = None) -> None:
@@ -265,7 +263,7 @@ def run_remote_stdio_responder(encoded_argument: str | None = None) -> None:
     threading.Thread(target=read_stdin_lines, daemon=True).start()
 
     known_signatures: dict[str, tuple[int, ...]] = {}
-    streamed_offsets: dict[str, tuple[int, int, int]] = {}
+    streamed_offsets: dict[str, tuple[int, int, int, int, int]] = {}
     codex_rollout_cache: dict[str, tuple[Path | None, float]] = {}
     host_resources_bytes = _serialize_host_resources(session_directory)
     last_host_sample_at = time.monotonic()
@@ -456,7 +454,7 @@ def drain_pending_commands(
 def collect_session_delta(
     session_directory: Path,
     known_signatures: dict[str, tuple[int, ...]],
-    streamed_offsets: dict[str, tuple[int, int, int]],
+    streamed_offsets: dict[str, tuple[int, int, int, int, int]],
     codex_rollout_cache: dict[str, tuple[Path | None, float]],
     host_resources_bytes: bytes | None = None,
 ) -> tuple[dict[str, str], list[tuple[str, str]], list[str]]:
@@ -553,16 +551,20 @@ def collect_session_delta(
             rollout_stat = rollout_path.stat()
         except OSError:
             continue
-        virtual_parts = tuple(virtual_posix.split("/"))
         rollout_signature = (rollout_stat.st_mtime_ns, rollout_stat.st_size)
         current_paths.add(virtual_posix)
         if known_signatures.get(virtual_posix) == rollout_signature:
             continue
-        rollout_bytes = read_syncable_file_bytes(rollout_path, virtual_parts, rollout_stat.st_size)
-        if rollout_bytes is None:
+        streamed_rollout = read_append_stream_chunks(
+            rollout_path, virtual_posix, rollout_stat.st_size, streamed_offsets
+        )
+        if streamed_rollout is None:
             continue
+        base_blob, extra_chunks = streamed_rollout
+        if base_blob is not None:
+            updates[virtual_posix] = base_blob
+        appends.extend(extra_chunks)
         known_signatures[virtual_posix] = rollout_signature
-        updates[virtual_posix] = encode_compressed_blob(rollout_bytes)
 
     if host_resources_bytes is not None:
         host_signature = (len(host_resources_bytes), zlib.crc32(host_resources_bytes))
@@ -589,56 +591,87 @@ def encode_compressed_blob(raw_bytes: bytes) -> str:
 
 
 def is_append_stream_path(relative_parts: Sequence[str]) -> bool:
-    """Return `True` for append-only `runtime/activity.jsonl` ledgers across root and sidecars."""
-    return (
-        len(relative_parts) >= 2
-        and relative_parts[-1] == "activity.jsonl"
-        and relative_parts[-2] == "runtime"
-    )
+    """Return `True` for append-only `.jsonl` transcripts and ledgers across root, inner, and sidecars."""
+    tail = tuple(relative_parts)
+    if len(tail) >= 2 and tail[0] == "@inner":
+        tail = tail[2:]
+    if len(tail) >= 2 and tail[0] == "subworkflows":
+        tail = tail[2:]
+    if len(tail) < 2 or tail[0] != "runtime" or not tail[-1].endswith(".jsonl"):
+        return False
+    if len(tail) == 2:
+        return tail[1] == "activity.jsonl"
+    if len(tail) == 3 and tail[1] == "turn_senders":
+        return True
+    return len(tail) >= 4 and tail[1] == "harnesses"
 
 
 def read_append_stream_chunks(
     full_path: Path,
     relative_posix: str,
     file_size: int,
-    streamed_offsets: dict[str, tuple[int, int, int]],
+    streamed_offsets: dict[str, tuple[int, int, int, int, int]],
 ) -> tuple[str | None, list[tuple[str, str]]] | None:
-    """Read incremental or chunked-initial compressed slices for an append-only ledger."""
+    """Read incremental or chunked-initial compressed slices for an append-only `.jsonl` stream."""
     try:
         with full_path.open("rb") as handle:
-            head_bytes = handle.read(min(256, max(0, file_size)))
-            head_crc = zlib.crc32(head_bytes)
-            head_len = len(head_bytes)
             prev = streamed_offsets.get(relative_posix)
-            can_append = False
             if prev is not None:
-                prev_offset, prev_crc, prev_hlen = prev
-                can_append = file_size >= prev_offset and (
+                prev_offset, prev_hcrc, prev_hlen, prev_tcrc, prev_tlen = prev
+                head_bytes = handle.read(min(256, max(0, file_size)))
+                head_ok = file_size >= prev_offset and (
                     prev_hlen == 0
-                    or (head_len >= prev_hlen and zlib.crc32(head_bytes[:prev_hlen]) == prev_crc)
-                )
-            if can_append and prev is not None:
-                prev_offset, prev_crc, prev_hlen = prev
-                if file_size == prev_offset:
-                    return (None, [])
-                handle.seek(prev_offset)
-                extra_chunks: list[tuple[str, str]] = []
-                added = 0
-                while added < file_size - prev_offset:
-                    chunk = handle.read(
-                        min(APPEND_STREAM_CHUNK_BYTES, file_size - prev_offset - added)
+                    or (
+                        len(head_bytes) >= prev_hlen
+                        and zlib.crc32(head_bytes[:prev_hlen]) == prev_hcrc
                     )
-                    if not chunk:
-                        break
-                    extra_chunks.append((relative_posix, encode_compressed_blob(chunk)))
-                    added += len(chunk)
-                eff_crc = head_crc if prev_hlen == 0 else prev_crc
-                eff_hlen = head_len if prev_hlen == 0 else prev_hlen
-                streamed_offsets[relative_posix] = (prev_offset + added, eff_crc, eff_hlen)
-                return (None, extra_chunks)
+                )
+                seam_bytes = b""
+                seam_ok = head_ok
+                if head_ok and prev_tlen > 0:
+                    handle.seek(prev_offset - prev_tlen)
+                    seam_bytes = handle.read(prev_tlen)
+                    seam_ok = len(seam_bytes) == prev_tlen and zlib.crc32(seam_bytes) == prev_tcrc
+                if seam_ok:
+                    if file_size == prev_offset:
+                        return (None, [])
+                    handle.seek(prev_offset)
+                    extra_chunks: list[tuple[str, str]] = []
+                    rolling_tail = seam_bytes
+                    added = 0
+                    while True:
+                        chunk = handle.read(APPEND_STREAM_CHUNK_BYTES)
+                        if not chunk:
+                            break
+                        extra_chunks.append((relative_posix, encode_compressed_blob(chunk)))
+                        added += len(chunk)
+                        rolling_tail = (
+                            chunk[-256:] if len(chunk) >= 256 else (rolling_tail + chunk)[-256:]
+                        )
+                    if added == 0:
+                        return (None, [])
+                    new_offset = prev_offset + added
+                    if prev_hlen == 0:
+                        handle.seek(0)
+                        new_head = handle.read(min(256, new_offset))
+                        eff_hcrc = zlib.crc32(new_head)
+                        eff_hlen = len(new_head)
+                    else:
+                        eff_hcrc = prev_hcrc
+                        eff_hlen = prev_hlen
+                    streamed_offsets[relative_posix] = (
+                        new_offset,
+                        eff_hcrc,
+                        eff_hlen,
+                        zlib.crc32(rolling_tail),
+                        len(rolling_tail),
+                    )
+                    return (None, extra_chunks)
 
             handle.seek(0)
             first_chunk = handle.read(APPEND_STREAM_CHUNK_BYTES)
+            head_slice = first_chunk[:256]
+            rolling_tail = first_chunk[-256:]
             base_blob = encode_compressed_blob(first_chunk)
             total_read = len(first_chunk)
             extra_chunks = []
@@ -648,7 +681,14 @@ def read_append_stream_chunks(
                     break
                 extra_chunks.append((relative_posix, encode_compressed_blob(chunk)))
                 total_read += len(chunk)
-            streamed_offsets[relative_posix] = (total_read, head_crc, head_len)
+                rolling_tail = chunk[-256:] if len(chunk) >= 256 else (rolling_tail + chunk)[-256:]
+            streamed_offsets[relative_posix] = (
+                total_read,
+                zlib.crc32(head_slice),
+                len(head_slice),
+                zlib.crc32(rolling_tail),
+                len(rolling_tail),
+            )
             return (base_blob, extra_chunks)
     except OSError:
         return None
@@ -1118,7 +1158,7 @@ def read_syncable_file_bytes(
     relative_parts: Sequence[str],
     file_size: int,
 ) -> bytes | None:
-    """Read consistent SQLite backup bytes, reconciled workflow JSON, transcript tails, or metadata."""
+    """Read consistent SQLite backup bytes, reconciled workflow JSON, or bounded metadata files."""
     try:
         if full_path.name == "lineage.sqlite3":
             return snapshot_sqlite_database_bytes(full_path)
@@ -1139,16 +1179,6 @@ def read_syncable_file_bytes(
             return (json.dumps(reconciled_record, indent=2, ensure_ascii=False) + "\n").encode(
                 "utf-8"
             )
-        if (
-            "harnesses" in relative_parts
-            and full_path.name.endswith(TEXT_TRANSCRIPT_SUFFIXES)
-            and file_size > TRANSCRIPT_TAIL_BYTE_CAP
-        ):
-            with full_path.open("rb") as handle:
-                handle.seek(max(0, file_size - TRANSCRIPT_TAIL_BYTE_CAP))
-                tail_chunk = handle.read()
-            newline_offset = tail_chunk.find(b"\n")
-            return tail_chunk[newline_offset + 1 :] if newline_offset != -1 else tail_chunk
         if file_size <= MAX_SYNCED_FILE_BYTES:
             return full_path.read_bytes()
     except (OSError, sqlite3.Error, UnicodeError, ValueError):

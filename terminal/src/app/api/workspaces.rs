@@ -91,7 +91,9 @@ impl App {
         if self.state.workspaces.get(index).is_none() {
             return workspace_not_found(id, &target.workspace_id);
         }
+        let previous_tab = self.active_tab_focus_surface();
         self.state.switch_workspace(index);
+        self.reset_active_tab_scroll_if_switched(previous_tab);
 
         encode_success(
             id,

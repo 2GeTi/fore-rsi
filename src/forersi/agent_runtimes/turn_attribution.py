@@ -21,12 +21,14 @@ from __future__ import annotations
 
 import hashlib
 import json
+import threading
+from collections import OrderedDict
 from collections.abc import Mapping
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 
-from forersi.agent_runtimes.usage_store import encode_member_stem
+from forersi.agent_runtimes.usage_store import encode_member_stem, stat_sig
 from forersi.config import WorkflowConfig
 
 __all__ = [
@@ -50,7 +52,13 @@ _HANDOFF_HEADLINE_PREFIXES: tuple[str, ...] = (
     "Context compaction recovery",
     "Your earlier conversation context was just compacted",
 )
-_TURN1_VERIFICATION_MARKER = "Turn-1 disk reality check:"
+_TURN_1_VERIFICATION_MARKER = "Turn-1 disk reality check:"
+_MAX_CACHED_ATTRIBUTION_INDICES = 256
+_ATTRIBUTION_CACHE_LOCK = threading.Lock()
+_ATTRIBUTION_CACHE: OrderedDict[
+    tuple[Path, str],
+    tuple[tuple[tuple[int, int] | None, tuple[int, int] | None], TurnAttributionIndex],
+] = OrderedDict()
 
 
 @dataclass(frozen=True, slots=True)
@@ -61,6 +69,18 @@ class TurnAttributionIndex:
     is_operator_entry: bool
     by_fingerprint: Mapping[str, str]
     by_body_fingerprint: Mapping[str, str]
+    signature_token: tuple[object, ...] = ()
+
+    def cache_signature(self) -> tuple[object, ...]:
+        """Return a stable lightweight cache key representing this attribution ledger snapshot."""
+        if self.signature_token:
+            return self.signature_token
+        return (
+            self.has_ledger,
+            self.is_operator_entry,
+            len(self.by_fingerprint),
+            len(self.by_body_fingerprint),
+        )
 
     def resolve_speaker(self, raw_text: str) -> str | None:
         """Return the recorded speaker identifier, `'you'` for direct entry input, or `None` on pre-ledger runs."""
@@ -99,8 +119,8 @@ def extract_turn_step_body(raw_text: str) -> str:
     if not body:
         return ""
 
-    if _TURN1_VERIFICATION_MARKER in body:
-        marker_pos = body.rfind(_TURN1_VERIFICATION_MARKER)
+    if _TURN_1_VERIFICATION_MARKER in body:
+        marker_pos = body.rfind(_TURN_1_VERIFICATION_MARKER)
         after_marker = body[marker_pos:]
         split_parts = after_marker.split("\n\n", 1)
         if len(split_parts) == 2 and split_parts[1].strip():
@@ -199,10 +219,22 @@ def load_turn_attribution_index(
             by_body_fingerprint={},
         )
 
-    senders_dir = session_directory / WorkflowConfig.RUNTIME_DIR_NAME / TURN_SENDERS_DIRNAME
+    resolved_session = session_directory.resolve()
+    senders_dir = resolved_session / WorkflowConfig.RUNTIME_DIR_NAME / TURN_SENDERS_DIRNAME
     has_ledger = senders_dir.is_dir()
     entry_file = senders_dir / _ENTRY_MEMBERS_FILENAME
-    if entry_file.is_file():
+    ledger_path = senders_dir / f"{member_stem}.jsonl"
+    entry_sig = stat_sig(entry_file)
+    ledger_sig = stat_sig(ledger_path)
+    combined_sig = (entry_sig, ledger_sig)
+    cache_key = (resolved_session, member_stem)
+    with _ATTRIBUTION_CACHE_LOCK:
+        cached = _ATTRIBUTION_CACHE.get(cache_key)
+        if cached is not None and cached[0] == combined_sig and has_ledger == cached[1].has_ledger:
+            _ATTRIBUTION_CACHE.move_to_end(cache_key)
+            return cached[1]
+
+    if entry_sig is not None:
         with suppress(OSError):
             entry_stems = {
                 ln.strip()
@@ -214,8 +246,7 @@ def load_turn_attribution_index(
         is_entry = default_is_entry
     by_fp: dict[str, str] = {}
     by_body_fp: dict[str, str] = {}
-    ledger_path = senders_dir / f"{member_stem}.jsonl"
-    if ledger_path.is_file():
+    if ledger_sig is not None:
         with suppress(OSError):
             for raw_line in ledger_path.read_text(encoding="utf-8", errors="replace").splitlines():
                 stripped = raw_line.strip()
@@ -237,12 +268,19 @@ def load_turn_attribution_index(
                         if stripped_fp:
                             by_body_fp[stripped_fp] = sender
 
-    return TurnAttributionIndex(
+    built = TurnAttributionIndex(
         has_ledger=has_ledger,
         is_operator_entry=is_entry,
         by_fingerprint=by_fp,
         by_body_fingerprint=by_body_fp,
+        signature_token=(has_ledger, is_entry, entry_sig, ledger_sig),
     )
+    with _ATTRIBUTION_CACHE_LOCK:
+        _ATTRIBUTION_CACHE[cache_key] = (combined_sig, built)
+        _ATTRIBUTION_CACHE.move_to_end(cache_key)
+        while len(_ATTRIBUTION_CACHE) > _MAX_CACHED_ATTRIBUTION_INDICES:
+            _ATTRIBUTION_CACHE.popitem(last=False)
+    return built
 
 
 def display_speaker_label(raw_speaker: str | None, *, is_zh: bool) -> str:

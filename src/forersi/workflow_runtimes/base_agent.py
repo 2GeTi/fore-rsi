@@ -29,6 +29,7 @@ from forersi.agent_runtimes.account_profiles import (
     select_healthy_backup_profile,
 )
 from forersi.agent_runtimes.base_runtime import MessageDeliveryMode, PromptStartTimeout
+from forersi.agent_runtimes.saved_transcript import list_saved_member_transcript_files
 from forersi.agent_runtimes.tool_mcp import register_agent_tool
 from forersi.agent_runtimes.turn_attribution import (
     init_turn_senders_ledger,
@@ -2670,12 +2671,23 @@ class BaseAgent:
         self.step_tool_calls = None
         fast = self.base_workflow.shutting_down
         pausing = fast and bool(self.base_workflow.stop_reason)
-        preserve_retired_pane = (
+        can_preserve_pane = (
             not fast
             and not pausing
             and not self.agent_runtime.is_entry_pane
             and bool(self.agent_runtime.workspace_id)
-            and bool(self.agent_runtime.conversation_files())
+        )
+        preserve_retired_pane = can_preserve_pane and (
+            bool(self.agent_runtime.conversation_files())
+            or self.agent_runtime.has_saved_conversation()
+            or bool(
+                await asyncio.to_thread(
+                    list_saved_member_transcript_files,
+                    self.base_workflow.session_directory,
+                    self.workgroup.workgroup_name,
+                    self.agent_name,
+                )
+            )
         )
         async with AsyncExitStack() as cleanup:
             cleanup.push_async_callback(self.agent_scheduler.release, self)

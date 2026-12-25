@@ -37,6 +37,7 @@ from .canvas_view import (
     LINE_LEFT,
     LINE_RIGHT,
     LINE_UP,
+    BakedCometBox,
     CanvasPanScrollView,
     VirtualizedCardCanvas,
     compose_box_and_wire_row,
@@ -153,6 +154,8 @@ class ExplorationGraph(VirtualizedCardCanvas[RenderedCard]):
         self.edge_arrows: set[tuple[int, int]] = set()
         self.node_boxes: dict[tuple[int, int], tuple[int, Text]] = {}
         self.initial_viewport_centered = False
+        self._body_rows_cache: dict[tuple[object, ...], tuple[Text, ...]] = {}
+        self._baked_card_cache: dict[tuple[object, ...], BakedCometBox] = {}
 
     def show_items(
         self,
@@ -184,7 +187,13 @@ class ExplorationGraph(VirtualizedCardCanvas[RenderedCard]):
         watchdog_height = WATCHDOG_CARD_HEIGHT
         row_gap = 1 if scale <= 1 else max(1, round(ROW_GAP * scale))
 
-        by_id = {item.exploration_id: item for item in items if item.exploration_id is not None}
+        by_id = self.app.items_by_id or {
+            item.exploration_id: item for item in items if item.exploration_id is not None
+        }
+        if len(self._body_rows_cache) > 4096:
+            self._body_rows_cache.clear()
+        if len(self._baked_card_cache) > 2048:
+            self._baked_card_cache.clear()
         statuses: dict[str, DisplayStatus] = {
             key: self.app.display_status(item) for key, item in by_id.items()
         }
@@ -737,11 +746,37 @@ class ExplorationGraph(VirtualizedCardCanvas[RenderedCard]):
 
     def paint_card(self, card: RenderedCard) -> None:
         """Rasterize `card`'s pre-baked box rows into `self.node_boxes` in O(1)."""
-        if card.baked is None:
-            card.baked = bake_node_card(card)
+        baked = card.baked
+        if baked is None:
+            bake_key = (
+                card.id_prefix,
+                card.title,
+                card.status_label,
+                card.status_glyph,
+                card.lineage_tag,
+                card.lineage_style,
+                card.color,
+                card.muted,
+                card.selected,
+                card.working,
+                card.width,
+                card.height,
+                card.mini,
+                card.header_left,
+                card.header_right,
+                card.header_right_style,
+                card.title_lines,
+                tuple(row.markup for row in card.body_rows),
+            )
+            cached_baked = self._baked_card_cache.get(bake_key)
+            if cached_baked is None:
+                cached_baked = bake_node_card(card)
+                self._baked_card_cache[bake_key] = cached_baked
+            baked = cached_baked
+            card.baked = baked
         tick = self.anim_tick if card.working else None
         card.painted_tick = tick
-        for offset, line in enumerate(card.baked.frame(tick)):
+        for offset, line in enumerate(baked.frame(tick)):
             self.node_boxes[card.x, card.y + offset] = (card.width, line)
 
     def record_cell_lineages(
@@ -979,7 +1014,7 @@ class ExplorationGraph(VirtualizedCardCanvas[RenderedCard]):
         if key == BASELINE_ID:
             return (left, self.app.tr("Baseline"), "dim")
 
-        items_by_id = {
+        items_by_id = self.app.items_by_id or {
             it.exploration_id: it for it in self.app.items if it.exploration_id is not None
         }
         reference_measured = [
@@ -1058,6 +1093,40 @@ class ExplorationGraph(VirtualizedCardCanvas[RenderedCard]):
         node_sessions = (
             self.app.node_inner_sessions.get(item.exploration_id, ()) if item.exploration_id else ()
         )
+        baseline_sig = tuple(
+            (k, b.value, b.source.exploration_id) for k, b in sorted(self.app.baselines.items())
+        )
+        meas_sig = tuple(
+            (
+                m.condition,
+                m.metric,
+                m.value,
+                m.unit,
+                m.direction,
+                m.status,
+                tuple((p.exploration_id, p.value) for p in m.parents),
+            )
+            for m in item.measurements
+        )
+        cache_key = (
+            item.exploration_id,
+            item.status,
+            item.branch_stop_reason,
+            item.cleanup_pending,
+            item.estimated_seconds,
+            tuple(item.parent_exploration_ids),
+            meas_sig,
+            status,
+            resolved_width,
+            language,
+            self.app.show_live_progress,
+            node_sessions,
+            baseline_sig,
+            len(self.app.items) if item.exploration_id == BASELINE_ID else 0,
+        )
+        cached = self._body_rows_cache.get(cache_key)
+        if cached is not None:
+            return cached
         detail_rows = layout_card_rows(
             self.card_metric_or_stage_rows(
                 item,
@@ -1067,14 +1136,20 @@ class ExplorationGraph(VirtualizedCardCanvas[RenderedCard]):
             ),
             inner_width=inner_width,
         )
-        if node_sessions:
-            session_row = format_node_sessions_card_row(
-                node_sessions,
-                language=language,
-                inner_width=inner_width,
+        result = (
+            (
+                format_node_sessions_card_row(
+                    node_sessions,
+                    language=language,
+                    inner_width=inner_width,
+                ),
+                *detail_rows,
             )
-            return (session_row, *detail_rows)
-        return detail_rows
+            if node_sessions
+            else detail_rows
+        )
+        self._body_rows_cache[cache_key] = result
+        return result
 
     def card_metric_row(
         self,
@@ -1189,7 +1264,7 @@ class ExplorationGraph(VirtualizedCardCanvas[RenderedCard]):
         is_baseline = item.exploration_id == BASELINE_ID
 
         if valid_measured or reference_measured:
-            items_by_id = {
+            items_by_id = self.app.items_by_id or {
                 it.exploration_id: it for it in self.app.items if it.exploration_id is not None
             }
             condition_rank: dict[str, int] = {}
