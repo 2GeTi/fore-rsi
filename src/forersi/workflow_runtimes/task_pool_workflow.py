@@ -1481,6 +1481,9 @@ class TaskPoolWorkflow(BaseWorkflow):
         try:
             while not self.shutting_down:
                 self.report_requested.clear()
+                if self.storage_abandoned or self.task.current_task is None:
+                    await self.report_requested.wait()
+                    continue
                 ok = await self.publish_task_report(min_seq=max(1, self.report_dirty_seq))
                 if self.shutting_down:
                     return
@@ -1499,10 +1502,10 @@ class TaskPoolWorkflow(BaseWorkflow):
     ) -> bool:
         """Render `<session>/report.md`, `explorations/frontier_brief.md`, `runtime/usage.json`, and charts."""
         if self.storage_abandoned:
-            return True
+            return False
         revision = self.task.current_task
         if revision is None:
-            return True
+            return False
         effective_outcome = outcome if outcome is not None else self.report_outcome
 
         async with self.report_lock:
