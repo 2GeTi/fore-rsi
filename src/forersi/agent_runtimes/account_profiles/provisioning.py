@@ -43,6 +43,8 @@ from .inspection import (
     default_harness_config_dir,
     find_claude_cli,
     inspect_profile_directory,
+    parse_agy_oauth_token_dict,
+    read_desktop_agy_oauth_payload,
     read_json_dict,
     resolve_host_home,
 )
@@ -53,6 +55,7 @@ __all__ = [
     "active_account_profile_id",
     "active_account_profile_stamp",
     "apply_harness_profile_environment",
+    "ensure_agy_onboarding_complete",
     "ensure_agy_wrapper_home",
     "harness_launch_environment_overrides",
     "is_known_local_claude_profile",
@@ -338,23 +341,45 @@ def run_claude_isolated_logout(profile_dir: Path, *, home: Path | None = None) -
         )
 
 
-def seed_default_agy_file_token(default_dir: Path) -> None:
-    """Seed `antigravity-oauth-token` once from `antigravity-oauth-token-unified` without mutating it.
+def seed_default_agy_file_token(default_dir: Path, *, home: Path | None = None) -> None:
+    """Seed `antigravity-oauth-token` once from Desktop `Antigravity.app` OAuth without mutating it.
 
     Enables `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true` on the `default` profile out of the box so
-    existing host CLI sign-ins remain active while staying completely decoupled from Desktop
+    existing host sign-ins remain active while staying completely decoupled from subsequent Desktop
     `Antigravity.app` Keychain switches.
     """
     file_token = default_dir / AGY_FILE_TOKEN_FILENAME
-    unified_token = default_dir / AGY_UNIFIED_TOKEN_FILENAME
-    if file_token.is_file() or not unified_token.is_file():
+    if file_token.is_file():
         return
     with suppress(OSError):
-        parsed = read_json_dict(unified_token)
-        nested = parsed.get("token")
-        token_obj = nested if isinstance(nested, Mapping) else parsed
-        if str(token_obj.get("access_token") or token_obj.get("refresh_token") or "").strip():
+        if (
+            default_dir.resolve() == default_harness_config_dir("antigravity", home=home).resolve()
+            and (payload := read_desktop_agy_oauth_payload(home=home)) is not None
+        ):
+            write_private_bytes(file_token, payload[0])
+            return
+        unified_token = default_dir / AGY_UNIFIED_TOKEN_FILENAME
+        if unified_token.is_file() and parse_agy_oauth_token_dict(read_json_dict(unified_token))[0]:
             write_private_bytes(file_token, unified_token.read_bytes())
+
+
+def ensure_agy_onboarding_complete(profile_dir: Path) -> None:
+    """Idempotently ensure `<profile_dir>/cache/onboarding.json` marks onboarding complete.
+
+    Prevents interactive `agy` TUI panes launched inside a newly created or imported isolated
+    profile directory from blocking on the first-run welcome wizard, while leaving any existing
+    `onboarding.json` untouched.
+    """
+    onboarding_path = profile_dir / "cache" / "onboarding.json"
+    if onboarding_path.is_file():
+        return
+    with suppress(OSError):
+        if onboarding_path.is_symlink():
+            onboarding_path.unlink(missing_ok=True)
+        write_private_text(
+            onboarding_path,
+            json.dumps({"onboardingComplete": True}, indent=2) + "\n",
+        )
 
 
 def ensure_agy_wrapper_home(
@@ -443,6 +468,7 @@ def sync_isolated_profile_links(harness_key: str, profile_dir: Path, default_dir
                 )
         shared_dirs = ("builtin", "plugin_bin", "plugin_cli_shims", "plugin_data")
         sync_sanitized_agy_settings(profile_dir / "settings.json", default_dir / "settings.json")
+        ensure_agy_onboarding_complete(profile_dir)
     elif harness_key == "codex":
         for session_subdir in ("sessions", "archived_sessions"):
             with suppress(OSError):
@@ -602,7 +628,8 @@ def _agy_launch_environment_overrides(
 
     effective_id = resolve_effective_profile_id("antigravity", profile_id, host_home)
     if effective_id == "default":
-        seed_default_agy_file_token(default_dir)
+        seed_default_agy_file_token(default_dir, home=host_home)
+        ensure_agy_onboarding_complete(default_dir)
         overrides: dict[str, str | None] = {AGY_FORCE_FILE_TOKEN_ENV: "true"}
         with suppress(OSError):
             if Path.home().expanduser().resolve() != host_home:

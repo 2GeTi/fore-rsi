@@ -138,6 +138,9 @@ Screen * {
     link-color-hover: #2f6fed;
     link-style-hover: underline;
 }
+Screen Input {
+    scrollbar-size-horizontal: 0;
+}
 Tooltip, Tooltip:ansi, Toast, Toast:ansi {
     background: $surface;
     color: $text;

@@ -12,16 +12,20 @@ from dataclasses import dataclass, replace
 from hashlib import sha256
 from pathlib import Path
 
-from forersi.utils.paths import write_private_text
+from forersi.utils.paths import write_private_bytes, write_private_text
 from forersi.workflow_runtimes.task_state import normalize_budget_harness_key
 
 from .inspection import (
+    AGY_FILE_TOKEN_FILENAME,
     ISOLATED_PROFILE_HARNESSES,
     SIGNED_OUT_PROFILE_ID,
     LocalHarnessAccountSnapshot,
+    compute_agy_oauth_digest,
     configured_pi_providers,
     default_harness_config_dir,
     inspect_profile_directory,
+    parse_agy_oauth_token_dict,
+    read_desktop_agy_oauth_payload,
     read_json_dict,
     resolve_harness_cli_installed,
 )
@@ -30,6 +34,7 @@ from .provisioning import (
     active_account_profile_id,
     is_promoted_profile_dir,
     isolated_profiles_directory,
+    prepare_staged_login_directory,
     remove_isolated_profile_storage,
     resolve_effective_profile_id,
     resolve_profile_config_dir,
@@ -44,12 +49,15 @@ from .quota_state import (
 )
 
 __all__ = [
+    "DesktopAgyAccountStatus",
     "SavedAccountProfile",
     "account_key",
     "activate_account_profile",
     "delete_account_profile",
     "earliest_profile_quota_reset",
     "finalize_staged_account_profile",
+    "import_desktop_agy_account",
+    "inspect_desktop_agy_account",
     "inspect_local_harness_account",
     "list_account_profiles",
     "maybe_prefer_healthy_pi_oauth_profile",
@@ -69,6 +77,19 @@ class SavedAccountProfile:
     is_active: bool = False
     config_directory: Path | None = None
     exhausted_models: tuple[tuple[str, float | None], ...] = ()
+    fingerprint: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class DesktopAgyAccountStatus:
+    """Read-only comparison of Desktop `Antigravity.app` login against saved CLI `agy` profiles."""
+
+    signed_in: bool
+    identity: str
+    fingerprint: str
+    matched_profile_id: str | None = None
+    matched_label: str = ""
+    is_active_in_cli: bool = False
 
 
 def inspect_local_harness_account(
@@ -171,6 +192,7 @@ def list_account_profiles(
                 active_id == entry_dir.name,
                 resolved_entry,
                 exhausted,
+                info.fingerprint,
             )
             isolated.append((profile, info.fingerprint))
 
@@ -212,6 +234,7 @@ def list_account_profiles(
                 active_id == "default",
                 default_dir,
                 shared_exhaustion,
+                default_info.fingerprint,
             )
         )
     for profile, fingerprint in isolated:
@@ -359,11 +382,121 @@ def earliest_profile_quota_reset(
     return best
 
 
+def inspect_desktop_agy_account(
+    *,
+    home: Path | None = None,
+    now: float | None = None,
+) -> DesktopAgyAccountStatus:
+    """Inspect Desktop `Antigravity.app`'s live OAuth login read-only against saved CLI profiles.
+
+    Reads the unified Desktop OAuth payload via `read_desktop_agy_oauth_payload` (macOS Keychain
+    `-s gemini -a antigravity-unified` on host runs, falling back to `antigravity-oauth-token-unified`).
+    Called strictly for UI display and one-click import/switch discovery without mutating `active.json`
+    or participating in `active_account_profile_stamp`.
+    """
+    payload = read_desktop_agy_oauth_payload(home=home, use_cache=True)
+    if payload is None:
+        return DesktopAgyAccountStatus(False, "", "")
+    _, token_data = payload
+    has_oauth, email, access_token, refresh_token = parse_agy_oauth_token_dict(token_data)
+    if not has_oauth:
+        return DesktopAgyAccountStatus(False, "", "")
+    fingerprint, _ = compute_agy_oauth_digest(email, refresh_token, access_token)
+    profiles = list_account_profiles("antigravity", home=home, now=now)
+    email_lower = email.strip().lower() if "@" in email else ""
+    matched = next(
+        (
+            profile
+            for profile in profiles
+            if (fingerprint and profile.fingerprint == fingerprint)
+            or (email_lower and profile.label.strip().lower() == email_lower)
+        ),
+        None,
+    )
+    identity = email or (matched.label if matched is not None else "Desktop OAuth")
+    return DesktopAgyAccountStatus(
+        signed_in=True,
+        identity=identity,
+        fingerprint=fingerprint,
+        matched_profile_id=matched.profile_id if matched is not None else None,
+        matched_label=matched.label if matched is not None else "",
+        is_active_in_cli=bool(matched is not None and matched.is_active),
+    )
+
+
+def import_desktop_agy_account(
+    *,
+    activate: bool = True,
+    custom_label: str | None = None,
+    home: Path | None = None,
+) -> SavedAccountProfile | None:
+    """Import or sync Desktop `Antigravity.app`'s live OAuth credentials into an isolated CLI profile.
+
+    Import lifecycle:
+        read fresh Desktop OAuth payload (macOS Keychain `antigravity-unified`, fallback `unified` file)
+          +-- matching `default` profile --> pin `antigravity-oauth-token` on `default` (optional activate)
+          +-- matching isolated profile  --> refresh its `antigravity-oauth-token` (optional activate)
+          +-> brand-new Desktop account  --> allocate isolated `acct-<hex>` dir, write `0o600`
+                                             `antigravity-oauth-token`, and promote `.forersi-profile.json`
+    """
+    payload = read_desktop_agy_oauth_payload(home=home, use_cache=False)
+    if payload is None:
+        return None
+    unified_bytes, token_data = payload
+    has_oauth, email, access_token, refresh_token = parse_agy_oauth_token_dict(token_data)
+    if not has_oauth:
+        return None
+
+    default_dir = default_harness_config_dir("antigravity", home=home)
+    fingerprint, _ = compute_agy_oauth_digest(email, refresh_token, access_token)
+    profiles = list_account_profiles("antigravity", home=home)
+    email_lower = email.strip().lower() if "@" in email else ""
+    matched = next(
+        (
+            profile
+            for profile in profiles
+            if (fingerprint and profile.fingerprint == fingerprint)
+            or (email_lower and profile.label.strip().lower() == email_lower)
+        ),
+        None,
+    )
+    if matched is not None:
+        target_dir = default_dir if matched.profile_id == "default" else matched.config_directory
+        if target_dir is not None:
+            try:
+                write_private_bytes(target_dir / AGY_FILE_TOKEN_FILENAME, unified_bytes)
+            except OSError:
+                return None
+        if activate and not activate_account_profile("antigravity", matched.profile_id, home=home):
+            return None
+        refreshed = list_account_profiles("antigravity", home=home)
+        return next(
+            (item for item in refreshed if item.profile_id == matched.profile_id),
+            matched,
+        )
+
+    staging_dir = prepare_staged_login_directory("antigravity", home=home)
+    try:
+        write_private_bytes(staging_dir / AGY_FILE_TOKEN_FILENAME, unified_bytes)
+    except OSError:
+        remove_isolated_profile_storage("antigravity", staging_dir, home=home)
+        return None
+    resolved_label = (custom_label or "").strip() or (email if "@" in email else None)
+    return finalize_staged_account_profile(
+        "antigravity",
+        staging_dir,
+        custom_label=resolved_label,
+        activate=activate,
+        home=home,
+    )
+
+
 def finalize_staged_account_profile(
     harness_key: str,
     staging_dir: Path,
     *,
     custom_label: str | None = None,
+    activate: bool = True,
     home: Path | None = None,
 ) -> SavedAccountProfile | None:
     """Promote `staging_dir` in place without renaming it, preserving OS Keychain path hashes."""
@@ -430,6 +563,10 @@ def finalize_staged_account_profile(
         if matched_dir
         else ""
     )
+    was_matched_active = (
+        matched_dir is not None
+        and active_account_profile_id(normalized, home=home) == matched_dir.name
+    )
     if matched_dir is not None:
         clear_profile_quota_exhaustion(normalized, matched_dir.name)
         remove_isolated_profile_storage(normalized, matched_dir, home=home)
@@ -464,8 +601,19 @@ def finalize_staged_account_profile(
     )
     sync_isolated_profile_links(normalized, final_dir, default_dir)
     clear_profile_quota_exhaustion(normalized, profile_id)
-    write_active_profile_marker(normalized, profile_id)
-    return SavedAccountProfile(normalized, profile_id, label, now, True, final_dir, ())
+    should_activate = activate or was_matched_active
+    if should_activate:
+        write_active_profile_marker(normalized, profile_id)
+    return SavedAccountProfile(
+        normalized,
+        profile_id,
+        label,
+        now,
+        should_activate,
+        final_dir,
+        (),
+        staged_info.fingerprint,
+    )
 
 
 def activate_account_profile(

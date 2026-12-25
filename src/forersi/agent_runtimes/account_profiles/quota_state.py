@@ -408,12 +408,13 @@ def clear_profile_quota_exhaustion(
     profile_id: str,
     *,
     model: str | None = None,
+    exact_key: str | None = None,
     only_unknown_reset: bool = False,
     only_expired_reset: bool = False,
     max_exhausted_at: float | None = None,
     now: float | None = None,
 ) -> None:
-    """Clear recorded exhaustion on `(harness_key, profile_id)` (all models or matching `model`)."""
+    """Clear recorded exhaustion on `(harness_key, profile_id)` (all models, `exact_key`, or matching `model`)."""
     normalized = normalize_budget_harness_key(harness_key)
     clean_profile = profile_id.strip() or "default"
     base_now = time.time() if now is None else now
@@ -423,7 +424,8 @@ def clear_profile_quota_exhaustion(
             raw_reset = bucket[key].get("resets_at")
             exhausted_epoch = valid_epoch(bucket[key].get("exhausted_at"))
             if (
-                (model is not None and not models_match_quota_key(model, key))
+                (exact_key is not None and key != exact_key)
+                or (model is not None and not models_match_quota_key(model, key))
                 or (only_unknown_reset and raw_reset is not None)
                 or (
                     only_expired_reset
@@ -542,9 +544,15 @@ def load_pruned_quota_state(
                 mutated = True
                 continue
             reset_epoch = valid_epoch(entry.get("resets_at"), after=-1.0)
-            if reset_epoch is not None and reset_epoch + 86400.0 <= now:
-                mutated = True
-                continue
+            if reset_epoch is not None:
+                if reset_epoch + 86400.0 <= now:
+                    mutated = True
+                    continue
+            else:
+                exhausted_epoch = valid_epoch(entry.get("exhausted_at"), after=-1.0)
+                if exhausted_epoch is None or exhausted_epoch + 86400.0 <= now:
+                    mutated = True
+                    continue
             if profile_id == "default":
                 recorded_identity = str(entry.get("identity") or "").strip().lower()
                 if recorded_identity:

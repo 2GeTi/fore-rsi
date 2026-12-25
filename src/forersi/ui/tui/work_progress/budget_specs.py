@@ -6,19 +6,29 @@
 from __future__ import annotations
 
 import re
+import time
 from collections.abc import Mapping, Sequence
+from contextlib import suppress
 from datetime import datetime
-from typing import Any, cast
+from typing import Any, Literal, cast
+
+from rich.text import Text
 
 from forersi.agent_runtimes import canonical_harness_name
-from forersi.agent_runtimes.quota_monitor import AccountQuota
+from forersi.agent_runtimes.account_profiles import (
+    SavedAccountProfile,
+    configured_pi_providers,
+    format_compact_eta_seconds,
+)
+from forersi.agent_runtimes.quota_monitor import AccountQuota, QuotaReading
 from forersi.config import AgentHarness, ReasoningEffort
 from forersi.workflow_runtimes.agent_scheduler import AgentAllocation
 from forersi.workflow_runtimes.exploration_pool import format_seconds
+from forersi.workflow_runtimes.task import TaskRevision
 from forersi.workflow_runtimes.task_state import normalize_budget_harness_key
 
 from .detail_widgets import display_cell_len
-from .i18n import display_harness_badge
+from .i18n import COLOR_AMBER, COLOR_GREEN, COLOR_ROSE, display_harness_badge
 
 __all__ = [
     "ALL_HARNESS_KEYS",
@@ -28,11 +38,14 @@ __all__ = [
     "append_standby_harness_spec",
     "build_agy_hybrid_role_spec",
     "build_backend_preset_role_spec",
+    "bump_budget_limit_value",
     "count_active_role_slots",
     "format_account_quota",
     "format_allocation_spec",
+    "format_backup_profile_quota",
     "format_duration_input",
     "format_token_input",
+    "infer_active_harness_model",
     "parse_duration_input",
     "parse_role_allocations_spec",
     "parse_token_input",
@@ -258,6 +271,63 @@ def resolve_migrated_entry_harness_updates(
     }
 
 
+def infer_active_harness_model(
+    revision: TaskRevision | None,
+    harness_key: str,
+    *,
+    default_harness: str,
+) -> str | None:
+    """Return the first active (`quota != 0`) model configured for `harness_key` in `revision`."""
+    if revision is None:
+        return None
+    for allocations in revision.task_submission.agent_team.roles.values():
+        for allocation in allocations:
+            allocation_harness = normalize_budget_harness_key(allocation.harness or default_harness)
+            if allocation.quota != 0 and allocation_harness == harness_key and allocation.model:
+                return allocation.model
+    return None
+
+
+def bump_budget_limit_value(
+    action_id: str,
+    raw_value: str,
+    *,
+    elapsed_seconds: float,
+    spent_usd: float,
+    used_tokens: int,
+) -> tuple[Literal["time", "cost", "token"], str] | None:
+    """Compute the next input text for quick budget bump and clear actions, or `None` if unmatched."""
+    clear_kinds: dict[str, Literal["time", "cost", "token"]] = {
+        "clear-time": "time",
+        "clear-cost": "cost",
+        "clear-token": "token",
+    }
+    if clear_kind := clear_kinds.get(action_id):
+        return clear_kind, ""
+    if action_id in ("bump-time-2h", "bump-time-6h"):
+        delta_hours = 2.0 if action_id == "bump-time-2h" else 6.0
+        parsed_seconds: float | None = None
+        with suppress(ValueError):
+            parsed_seconds = parse_duration_input(raw_value)
+        base_seconds = max(parsed_seconds or 0.0, elapsed_seconds)
+        return "time", format_duration_input(base_seconds + delta_hours * 3600.0)
+    if action_id in ("bump-cost-200", "bump-cost-500"):
+        delta_usd = 200.0 if action_id == "bump-cost-200" else 500.0
+        parsed_usd: float | None = None
+        with suppress(ValueError):
+            parsed_usd = parse_usd_input(raw_value)
+        base_usd = max(parsed_usd or 0.0, spent_usd)
+        return "cost", f"{round(base_usd + delta_usd, 2):g}"
+    if action_id in ("bump-token-500m", "bump-token-2b"):
+        delta_tokens = 500_000_000 if action_id == "bump-token-500m" else 2_000_000_000
+        parsed_tokens: int | None = None
+        with suppress(ValueError):
+            parsed_tokens = parse_token_input(raw_value)
+        base_tokens = max(parsed_tokens or 0, used_tokens)
+        return "token", format_token_input(base_tokens + delta_tokens)
+    return None
+
+
 def parse_duration_input(raw: str) -> float | None:
     """Parse human duration text (`6h`, `90m`, `1h30m`, `21600`, or blank/`不限`) into seconds."""
     cleaned = raw.strip().lower()
@@ -335,42 +405,267 @@ def format_token_input(tokens: int | None) -> str:
     return str(tokens)
 
 
-def format_account_quota(quota: AccountQuota, *, is_zh: bool) -> str:
-    """Align local timestamps and native units under each account, including CJK labels."""
+PI_PROVIDER_LABELS: dict[str, str] = {
+    "google-ai-ultra": "Google AI Ultra OAuth",
+    "google": "Google Gemini API Key",
+    "openai-codex": "OpenAI Codex OAuth",
+    "openai": "OpenAI API Key",
+    "anthropic": "Anthropic API Key",
+    "openrouter": "OpenRouter API Key",
+    "deepseek": "DeepSeek API Key",
+    "moonshot": "Moonshot API Key",
+    "moonshotai": "Moonshot API Key",
+    "moonshotai-cn": "Moonshot CN API Key",
+}
+
+
+def format_account_quota(
+    quota: AccountQuota,
+    *,
+    is_zh: bool,
+    narrow: bool = False,
+) -> str:
+    """Align local timestamps and native units under each account, ordering weekly windows first."""
+    if not quota.readings:
+        return ""
     checked = datetime.fromtimestamp(quota.checked).strftime("%H:%M")
     rows = []
-    for row in quota.readings:
-        pool = row.pool
-        if pool in ("codex", "claude"):
-            pool = ""
-        elif pool.startswith(("gemini-", "3p-")):
-            pool = "Gemini" if pool.startswith("gemini-") else "Claude/GPT"
-        duration = ""
-        if minutes := row.minutes:
-            if minutes % 1440 == 0:
-                duration = f"{minutes // 1440}天" if is_zh else f"{minutes // 1440}d"
-            elif minutes % 60 == 0:
-                duration = f"{minutes // 60}小时" if is_zh else f"{minutes // 60}h"
-            else:
-                duration = f"{minutes}分钟" if is_zh else f"{minutes}m"
-        if row.unit == "%":
-            amount = f"{row.remaining:g}%"
-        else:
-            amount = f"{f'{row.remaining:,.8f}'.rstrip('0').rstrip('.')} {row.unit}"
-        balance = f"剩余 {amount}" if is_zh else f"{amount} left"
+    for row in sorted(quota.readings, key=_reading_sort_key):
+        pool = _display_pool_family(row.pool)
+        duration = _format_window_duration(row.minutes, is_zh=is_zh)
+        amount = _format_reading_amount(row)
+        balance = amount if narrow else (f"剩余 {amount}" if is_zh else f"{amount} left")
         reset = ""
         if row.resets_at:
             stamp = datetime.fromtimestamp(row.resets_at).strftime("%m-%d %H:%M")
             reset = f"{stamp} 重置" if is_zh else f"reset {stamp}"
-        rows.append(
-            (pool, duration, balance, reset, f"查询于 {checked}" if is_zh else f"checked {checked}")
-        )
+        checked_col = "" if narrow else (f"查询于 {checked}" if is_zh else f"checked {checked}")
+        rows.append((pool, duration, balance, reset, checked_col))
+    sep = " " if narrow else "  "
     widths = [max(map(display_cell_len, column)) for column in zip(*rows, strict=True)]
     return "\n".join(
-        "  ".join(
+        sep.join(
             cell + " " * (width - display_cell_len(cell))
             for cell, width in zip(row, widths, strict=True)
             if width
-        )
+        ).rstrip()
         for row in rows
     )
+
+
+def format_backup_profile_quota(
+    profile: SavedAccountProfile,
+    quota: AccountQuota | None,
+    *,
+    is_zh: bool,
+    narrow: bool = False,
+    checking: bool = False,
+    now: float | None = None,
+) -> Text:
+    """Format a backup profile's per-window remaining quota and reset times for wide or narrow panes."""
+    if quota is not None and quota.readings:
+        ordered = sorted(quota.readings, key=_reading_sort_key)
+        if narrow:
+            return _render_narrow_backup_readings(ordered, is_zh=is_zh)
+        return _render_wide_backup_readings(ordered, is_zh=is_zh)
+
+    if checking:
+        return Text("正在查询额度…" if is_zh else "Checking quota…", style="dim")
+
+    if profile.harness == "pi" and profile.config_directory is not None:
+        providers = sorted(
+            configured_pi_providers(
+                profile.config_directory,
+                include_ambient=(profile.profile_id == "default"),
+            ),
+            key=lambda item: (0 if item == "google-ai-ultra" else 1, item),
+        )
+        if providers and not (
+            set(providers) & {"deepseek", "openrouter", "moonshot", "moonshotai", "moonshotai-cn"}
+        ):
+            provider_summary = ", ".join(
+                PI_PROVIDER_LABELS.get(item, item) for item in providers[:2]
+            )
+            line = Text()
+            line.append(provider_summary, style="dim")
+            line.append("  ")
+            _append_profile_exhaustion_or_ready(line, profile, is_zh=is_zh, now=now)
+            return line
+
+    if profile.exhausted_models:
+        line = Text()
+        _append_profile_exhaustion_or_ready(line, profile, is_zh=is_zh, now=now)
+        return line
+
+    return Text(
+        "暂无额度读数（点刷新状态查询）" if is_zh else "No cached quota (click Refresh)",
+        style="dim",
+    )
+
+
+def _reading_sort_key(row: QuotaReading) -> tuple[int, int, str]:
+    """Order `Gemini` before `Claude/GPT`, and longer rolling windows (`7d`) before shorter (`5h`)."""
+    pool_lower = row.pool.lower()
+    if pool_lower.startswith("gemini-"):
+        family_rank = 0
+    elif pool_lower.startswith("3p-"):
+        family_rank = 1
+    elif pool_lower in ("codex", "claude"):
+        family_rank = 2
+    else:
+        family_rank = 3
+    return (family_rank, -(row.minutes or 0), pool_lower)
+
+
+def _display_pool_family(pool: str) -> str:
+    """Translate raw provider bucket IDs into concise human model-family labels."""
+    if pool in ("codex", "claude"):
+        return ""
+    if pool.startswith("gemini-"):
+        return "Gemini"
+    if pool.startswith("3p-"):
+        return "Claude/GPT"
+    return pool
+
+
+def _format_window_duration(minutes: int | None, *, is_zh: bool) -> str:
+    """Format window duration minutes into readable `7天`/`5小时` or `7d`/`5h` labels."""
+    if not minutes:
+        return ""
+    if minutes % 1440 == 0:
+        return f"{minutes // 1440}天" if is_zh else f"{minutes // 1440}d"
+    if minutes % 60 == 0:
+        return f"{minutes // 60}小时" if is_zh else f"{minutes // 60}h"
+    return f"{minutes}分钟" if is_zh else f"{minutes}m"
+
+
+def _format_reading_amount(row: QuotaReading) -> str:
+    """Format percentage or currency balance readings cleanly without float-noise tails."""
+    if row.unit == "%":
+        return f"{round(row.remaining, 1):g}%"
+    return f"{f'{row.remaining:,.8f}'.rstrip('0').rstrip('.')} {row.unit}"
+
+
+def _reading_amount_style(row: QuotaReading) -> str:
+    """Return semantic color for a quota reading (`rose` when depleted, `amber` when low, `green` when healthy)."""
+    if row.unit == "%":
+        if row.remaining <= 0.5:
+            return f"bold {COLOR_ROSE}"
+        if row.remaining <= 20.0:
+            return f"bold {COLOR_AMBER}"
+        return COLOR_GREEN
+    return f"bold {COLOR_ROSE}" if row.remaining <= 0.0 else COLOR_GREEN
+
+
+def _append_padded(target: Text, content: str, width: int, *, style: str = "") -> None:
+    """Append `content` right-padded with spaces to `width` terminal display cells."""
+    target.append(content, style=style)
+    pad = max(0, width - display_cell_len(content))
+    if pad:
+        target.append(" " * pad)
+
+
+def _render_wide_backup_readings(ordered: Sequence[QuotaReading], *, is_zh: bool) -> Text:
+    """Render aligned wide-viewport backup quota lines grouped by model family (weekly first)."""
+    if all(row.unit != "%" for row in ordered):
+        line = Text()
+        for idx, row in enumerate(ordered):
+            if idx:
+                line.append("   ")
+            amount = _format_reading_amount(row)
+            balance = f"剩余 {amount}" if is_zh else f"{amount} left"
+            line.append(f"{row.pool} ", style="dim")
+            line.append(balance, style=_reading_amount_style(row))
+        return line
+
+    grouped: list[tuple[str, list[QuotaReading]]] = []
+    index_by_family: dict[str, int] = {}
+    for row in ordered:
+        family = _display_pool_family(row.pool)
+        if family not in index_by_family:
+            index_by_family[family] = len(grouped)
+            grouped.append((family, [row]))
+        else:
+            grouped[index_by_family[family]][1].append(row)
+
+    has_family = any(family for family, _ in grouped)
+    family_width = 12 if has_family else 0
+    dur0_width = 5 if is_zh else 4
+    bal0_width = 11
+    rst0_width = 19
+
+    out = Text()
+    for row_idx, (family, items) in enumerate(grouped):
+        if row_idx:
+            out.append("\n")
+        if family_width:
+            _append_padded(out, family, family_width, style="bold" if family else "")
+        for col_idx, row in enumerate(items):
+            if col_idx:
+                out.append("   ")
+            duration = _format_window_duration(row.minutes, is_zh=is_zh)
+            amount = _format_reading_amount(row)
+            balance = f"剩余 {amount}" if is_zh else f"{amount} left"
+            reset = ""
+            if row.resets_at:
+                stamp = datetime.fromtimestamp(row.resets_at).strftime("%m-%d %H:%M")
+                reset = f"({stamp} 重置)" if is_zh else f"(reset {stamp})"
+
+            if col_idx == 0 and len(items) > 1:
+                if duration:
+                    _append_padded(out, duration, dur0_width, style="dim")
+                _append_padded(out, balance, bal0_width, style=_reading_amount_style(row))
+                _append_padded(out, reset, rst0_width, style="dim")
+            else:
+                if duration:
+                    out.append(f"{duration} ", style="dim")
+                out.append(balance, style=_reading_amount_style(row))
+                if reset:
+                    out.append(f" {reset}", style="dim")
+    return out
+
+
+def _render_narrow_backup_readings(ordered: Sequence[QuotaReading], *, is_zh: bool) -> Text:
+    """Render one quota window per line (`<= 40` cells) so `375px` viewports never wrap mid-reset."""
+    out = Text()
+    for idx, row in enumerate(ordered):
+        if idx:
+            out.append("\n")
+        family = _display_pool_family(row.pool)
+        duration = _format_window_duration(row.minutes, is_zh=is_zh)
+        amount = _format_reading_amount(row)
+        if family:
+            out.append(f"{family} ")
+        if duration:
+            out.append(f"{duration} ", style="dim")
+        out.append(amount, style=_reading_amount_style(row))
+        if row.resets_at:
+            stamp = datetime.fromtimestamp(row.resets_at).strftime("%m-%d %H:%M")
+            reset = f" ({stamp} 重置)" if is_zh else f" (reset {stamp})"
+            out.append(reset, style="dim")
+    return out
+
+
+def _append_profile_exhaustion_or_ready(
+    target: Text,
+    profile: SavedAccountProfile,
+    *,
+    is_zh: bool,
+    now: float | None = None,
+) -> None:
+    """Append recorded exhaustion countdown or healthy status onto `target`."""
+    if not profile.exhausted_models:
+        target.append("可用" if is_zh else "ready", style=COLOR_GREEN)
+        return
+    base_now = time.time() if now is None else now
+    future = [
+        reset for _, reset in profile.exhausted_models if reset is not None and reset > base_now
+    ]
+    if future:
+        eta = format_compact_eta_seconds(max(future) - base_now)
+        target.append(
+            f"额度耗尽（约 {eta} 后重置）" if is_zh else f"quota out (resets in {eta})",
+            style=f"bold {COLOR_AMBER}",
+        )
+    else:
+        target.append("额度耗尽" if is_zh else "quota out", style=f"bold {COLOR_AMBER}")

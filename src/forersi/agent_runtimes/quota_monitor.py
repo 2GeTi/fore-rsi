@@ -22,12 +22,23 @@ from loguru import logger
 from pydantic import BaseModel, Field
 
 from forersi.agent_runtimes.account_profiles import (
+    ISOLATED_PROFILE_HARNESSES,
+    SIGNED_OUT_PROFILE_ID,
     account_key,
     apply_harness_profile_environment,
+    clear_profile_quota_exhaustion,
+    default_harness_config_dir,
     find_claude_cli,
     find_pi_cli,
+    isolated_profiles_directory,
+    profile_exhausted_models,
     read_json_dict,
     resolve_profile_config_dir,
+)
+from forersi.agent_runtimes.account_profiles.inspection import inspect_profile_directory
+from forersi.agent_runtimes.account_profiles.provisioning import (
+    is_promoted_profile_dir,
+    resolve_effective_profile_id,
 )
 from forersi.agent_runtimes.antigravity.auth_gate import agy_probe_environment
 from forersi.agent_runtimes.ephemeral import run_headless_cli
@@ -40,7 +51,9 @@ from forersi.workflow_runtimes.task_state import normalize_budget_harness_key
 
 __all__ = [
     "AccountQuota",
+    "QuotaReading",
     "parse_account_windows",
+    "peek_cached_account_quota",
     "query_depleted_profile_reset_at",
     "quota_pool_matches_model",
     "refresh_account",
@@ -89,11 +102,12 @@ async def refresh_account(
     key, credentials = await asyncio.to_thread(quota_login, normalized, profile_id)
     if not key:
         return None
-    stem = (
-        normalized if not profile_id or profile_id == "default" else f"{normalized}--{profile_id}"
-    )
+    stem = _quota_snapshot_stem(normalized, profile_id)
     path = user_state_dir() / "subscription_quota" / f"{stem}.json"
     if cached := await asyncio.to_thread(read_snapshot, path, key, requested):
+        await asyncio.to_thread(
+            _reconcile_quota_state_from_readings, normalized, profile_id, cached
+        )
         return cached
     if on_checking:
         on_checking()
@@ -109,6 +123,9 @@ async def refresh_account(
         if waited and key != (await asyncio.to_thread(quota_login, normalized, profile_id))[0]:
             return None
         if cached := await asyncio.to_thread(read_snapshot, path, key, requested):
+            await asyncio.to_thread(
+                _reconcile_quota_state_from_readings, normalized, profile_id, cached
+            )
             return cached
         try:
             if normalized == "pi":
@@ -127,9 +144,49 @@ async def refresh_account(
         valid = [row for row in readings if row.resets_at is None or row.resets_at > now]
         result = AccountQuota(account=key, checked=now, readings=valid)
         await asyncio.to_thread(write_private_text, path, result.model_dump_json())
+        await asyncio.to_thread(
+            _reconcile_quota_state_from_readings, normalized, profile_id, result
+        )
         return result
     finally:
         await asyncio.shield(asyncio.to_thread(close_account_lock, handle, locked))
+
+
+def peek_cached_account_quota(
+    harness: str,
+    *,
+    profile_id: str | None = None,
+) -> AccountQuota | None:
+    """Read `<user_state_dir>/subscription_quota/<stem>.json` in `<0.3ms` without subprocesses.
+
+    Returns any on-disk `AccountQuota` matching `(harness, profile_id)`'s current login digest
+    whose windows have not yet passed `resets_at` (even when older than the 5-minute TTL) so the
+    Accounts & Budgets modal renders last-known readings on frame 1 while background workers refresh.
+    """
+    normalized = normalize_budget_harness_key(harness)
+    key, _ = quota_login(normalized, profile_id)
+    if not key:
+        return None
+    path = (
+        user_state_dir()
+        / "subscription_quota"
+        / f"{_quota_snapshot_stem(normalized, profile_id)}.json"
+    )
+    with suppress(OSError, ValueError):
+        snapshot = AccountQuota.model_validate_json(path.read_bytes())
+        now = time()
+        if snapshot.account != key or not (0.0 < snapshot.checked <= now + 5.0):
+            return None
+        valid = [row for row in snapshot.readings if row.resets_at is None or row.resets_at > now]
+        if valid:
+            return (
+                snapshot
+                if len(valid) == len(snapshot.readings)
+                else snapshot.model_copy(update={"readings": valid})
+            )
+        if not snapshot.readings and now - snapshot.checked < CACHE_SECONDS:
+            return snapshot
+    return None
 
 
 def quota_pool_matches_model(pool: str, model: str | None) -> bool:
@@ -383,7 +440,13 @@ async def query_account_windows(
             return []
     environment = (
         apply_harness_profile_environment(
-            "antigravity", agy_probe_environment(os.environ), profile_id=profile_id
+            "antigravity",
+            {
+                key: val
+                for key, val in agy_probe_environment(os.environ).items()
+                if key not in ("GEMINI_API_KEY", "GEMINI_API_KEYS")
+            },
+            profile_id=profile_id,
         )
         if harness == "antigravity"
         else claude_env
@@ -415,3 +478,101 @@ def reset_timestamp(value: object) -> int | None:
         if isinstance(value, str) and (stamp := datetime.fromisoformat(value)).tzinfo is not None:
             return int(stamp.timestamp())
     return None
+
+
+def _quota_snapshot_stem(normalized: str, profile_id: str | None) -> str:
+    """Return the `subscription_quota/<stem>.json` filename stem for `(normalized, profile_id)`."""
+    return (
+        normalized if not profile_id or profile_id == "default" else f"{normalized}--{profile_id}"
+    )
+
+
+def _currency_pool_matches_key(pool: str, recorded_key: str) -> bool:
+    """Return whether a currency balance `pool` (`deepseek`, `openrouter/key`) covers `recorded_key`."""
+    provider = pool.split("/", 1)[0].strip().lower()
+    key_lower = recorded_key.strip().lower()
+    if not provider or not key_lower:
+        return False
+    if provider in ("moonshotai", "moonshotai-cn"):
+        return key_lower in ("moonshot", "moonshotai", "moonshotai-cn") or key_lower.startswith(
+            ("moonshot/", "moonshotai/", "moonshotai-cn/")
+        )
+    return key_lower == provider or key_lower.startswith(f"{provider}/")
+
+
+def _readings_prove_key_recovered(readings: list[QuotaReading], recorded_key: str) -> bool:
+    """Return `True` when every matching window in `readings` is non-depleted (`> 0.5%` or `> 0`)."""
+    pct_matches = [
+        row
+        for row in readings
+        if row.unit == "%"
+        and (recorded_key == "*" or quota_pool_matches_model(row.pool, recorded_key))
+    ]
+    if pct_matches:
+        return all(row.remaining > 0.5 for row in pct_matches)
+    bal_matches = [
+        row
+        for row in readings
+        if row.unit != "%"
+        and (recorded_key == "*" or _currency_pool_matches_key(row.pool, recorded_key))
+    ]
+    if bal_matches:
+        return all(row.remaining > 0.0 for row in bal_matches)
+    return False
+
+
+def _reconcile_quota_state_from_readings(
+    normalized: str,
+    profile_id: str | None,
+    quota: AccountQuota,
+) -> None:
+    """Clear stale `quota_state.json` exhaustion keys proven recovered (`> 0.5%`) by `quota`."""
+    if not quota.readings:
+        return
+    effective_id = resolve_effective_profile_id(normalized, profile_id, None)
+    if effective_id == SIGNED_OUT_PROFILE_ID:
+        return
+    target_ids = [effective_id]
+    if normalized in ISOLATED_PROFILE_HARNESSES:
+        profile_dir = resolve_profile_config_dir(normalized, effective_id)
+        fingerprint = inspect_profile_directory(
+            normalized,
+            profile_dir,
+            is_default=(effective_id == "default"),
+        ).fingerprint
+        if fingerprint:
+            if (
+                effective_id != "default"
+                and inspect_profile_directory(
+                    normalized,
+                    default_harness_config_dir(normalized),
+                    is_default=True,
+                ).fingerprint
+                == fingerprint
+            ):
+                target_ids.append("default")
+            if (profiles_dir := isolated_profiles_directory(normalized)).is_dir():
+                for entry_dir in sorted(profiles_dir.iterdir()):
+                    if (
+                        entry_dir.is_dir()
+                        and entry_dir.name not in target_ids
+                        and is_promoted_profile_dir(entry_dir)
+                        and inspect_profile_directory(
+                            normalized,
+                            entry_dir.resolve(),
+                            is_default=False,
+                        ).fingerprint
+                        == fingerprint
+                    ):
+                        target_ids.append(entry_dir.name)
+
+    for target_pid in target_ids:
+        for recorded_key, _ in profile_exhausted_models(normalized, target_pid, now=quota.checked):
+            if _readings_prove_key_recovered(quota.readings, recorded_key):
+                clear_profile_quota_exhaustion(
+                    normalized,
+                    target_pid,
+                    exact_key=recorded_key,
+                    max_exhausted_at=quota.checked,
+                    now=quota.checked,
+                )

@@ -9,6 +9,9 @@ import base64
 import json
 import os
 import re
+import subprocess
+import sys
+import time
 from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
@@ -34,6 +37,7 @@ __all__ = [
     "adapt_pi_google_model_provider",
     "agy_profile_credential_paths",
     "claude_account_file_for_dir",
+    "compute_agy_oauth_digest",
     "configured_pi_providers",
     "default_harness_config_dir",
     "find_claude_cli",
@@ -41,7 +45,10 @@ __all__ = [
     "has_local_pi_credentials",
     "infer_harnesses_from_quota_text",
     "inspect_profile_directory",
+    "parse_agy_oauth_token_dict",
+    "parse_agy_oauth_token_file",
     "profile_config",
+    "read_desktop_agy_oauth_payload",
     "read_json_dict",
     "resolve_harness_cli_installed",
     "resolve_host_home",
@@ -51,6 +58,11 @@ AUTH_PROBE_CACHE_FILENAME = "auth_probe_cache.json"
 AGY_FORCE_FILE_TOKEN_ENV = "AGY_CLI_FORCE_FILE_TOKEN_STORAGE"
 AGY_FILE_TOKEN_FILENAME = "antigravity-oauth-token"
 AGY_UNIFIED_TOKEN_FILENAME = "antigravity-oauth-token-unified"
+AGY_KEYCHAIN_SERVICE = "gemini"
+AGY_KEYCHAIN_UNIFIED_ACCOUNT = "antigravity-unified"
+GO_KEYRING_BASE64_PREFIX = "go-keyring-base64:"
+_DESKTOP_AGY_KEYCHAIN_TTL_SECONDS = 1.5
+_DESKTOP_AGY_KEYCHAIN_CACHE: tuple[float, tuple[bytes, dict[str, object]] | None] | None = None
 SIGNED_OUT_PROFILE_ID = "none"
 ISOLATED_PROFILE_HARNESSES: frozenset[str] = frozenset({"antigravity", "codex", "claude", "pi"})
 HARNESS_DIR_ENV_VAR: dict[str, str] = {
@@ -150,10 +162,19 @@ def resolve_host_home(home: Path | None = None) -> Path:
         return home.expanduser()
     candidate = Path.home().expanduser()
     if host_home := os.environ.get("FORERSI_HOST_HOME", "").strip():
+        host_path = Path(host_home).expanduser()
+        profile_roots = [
+            user_state_dir() / "account_profiles",
+            host_path / ".local" / "state" / "forersi" / "account_profiles",
+        ]
+        if os.name == "nt":
+            profile_roots.append(host_path / "AppData" / "Local" / "forersi" / "account_profiles")
         with suppress(OSError):
-            profiles_root = (user_state_dir() / "account_profiles").resolve()
-            if candidate.resolve().is_relative_to(profiles_root):
-                return Path(host_home).expanduser()
+            resolved_candidate = candidate.resolve()
+            for root in profile_roots:
+                with suppress(OSError):
+                    if resolved_candidate.is_relative_to(root.resolve()):
+                        return host_path
     return candidate
 
 
@@ -225,11 +246,201 @@ def resolve_harness_cli_installed(harness_key: str, *, home: Path | None = None)
 
 
 def agy_profile_credential_paths(config_dir: Path, *, is_default: bool) -> tuple[Path, ...]:
-    """Return CLI-only OAuth token file candidates for an Antigravity `config_dir`."""
+    """Return CLI-only OAuth token file candidates for an Antigravity `config_dir`.
+
+    Once `antigravity-oauth-token` exists on `default`, `agy` with
+    `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true` reads only `antigravity-oauth-token`, so excluding
+    `antigravity-oauth-token-unified` prevents Desktop `Antigravity.app` refreshes from busting
+    CLI auth caches.
+    """
     file_token = config_dir / AGY_FILE_TOKEN_FILENAME
-    if is_default:
+    if is_default and not file_token.is_file():
         return (file_token, config_dir / AGY_UNIFIED_TOKEN_FILENAME)
     return (file_token,)
+
+
+def parse_agy_oauth_token_dict(token_data: Mapping[str, object]) -> tuple[bool, str, str, str]:
+    """Parse `(has_oauth, email, access_token, refresh_token)` from an Antigravity OAuth JSON mapping."""
+    raw_nested = token_data.get("token")
+    nested = raw_nested if isinstance(raw_nested, Mapping) else {}
+    access_token = str(nested.get("access_token") or token_data.get("access_token") or "").strip()
+    refresh_token = str(
+        nested.get("refresh_token") or token_data.get("refresh_token") or ""
+    ).strip()
+    if not access_token and not refresh_token:
+        return (False, "", "", "")
+    email = ""
+    for source in (token_data, nested):
+        for key in ("id_token_email", "email", "user_email"):
+            candidate = str(source.get(key) or "").strip()
+            if "@" in candidate:
+                email = candidate
+                break
+        if "@" in email:
+            break
+    if "@" not in email:
+        email = read_jwt_email_claim(nested.get("id_token") or token_data.get("id_token"))
+    return (True, email, access_token, refresh_token)
+
+
+def parse_agy_oauth_token_file(token_path: Path) -> tuple[bool, str, str, str]:
+    """Parse `(has_oauth, email, access_token, refresh_token)` from one Antigravity token JSON file."""
+    if not token_path.is_file():
+        return (False, "", "", "")
+    return parse_agy_oauth_token_dict(read_json_dict(token_path))
+
+
+def read_desktop_agy_oauth_payload(
+    *,
+    home: Path | None = None,
+    use_cache: bool = True,
+) -> tuple[bytes, dict[str, object]] | None:
+    """Read Desktop `Antigravity.app`'s live unified OAuth JSON (`(raw_bytes, parsed_dict)`).
+
+    On macOS host runs (`home` resolving to the OS user's real home outside test sandboxes),
+    `Antigravity.app` writes account switches directly to the macOS Keychain item
+    `(-s gemini, -a antigravity-unified)` with a `go-keyring-base64:` prefix while leaving on-disk
+    `antigravity-oauth-token-unified` untouched. Queries Keychain first with a `1.5s` timeout and
+    short in-memory TTL cache (`use_cache=False` forces a fresh read on explicit import/switch),
+    falling back to `<default_dir>/antigravity-oauth-token-unified` when absent or on non-macOS /
+    explicit sandbox `home` paths.
+    """
+    resolved_home = resolve_host_home(home)
+    if (real_host_home := _resolve_live_macos_host_home(resolved_home)) is not None:
+        keychain_payload = _read_macos_desktop_agy_keychain(
+            real_host_home=real_host_home,
+            use_cache=use_cache,
+        )
+        if keychain_payload is not None:
+            return keychain_payload
+
+    unified_path = (
+        default_harness_config_dir("antigravity", home=resolved_home) / AGY_UNIFIED_TOKEN_FILENAME
+    )
+    if not unified_path.is_file():
+        return None
+    with suppress(OSError, UnicodeError, json.JSONDecodeError):
+        raw_bytes = unified_path.read_bytes()
+        parsed = json.loads(raw_bytes.decode("utf-8"))
+        if isinstance(parsed, dict) and parse_agy_oauth_token_dict(parsed)[0]:
+            normalized = raw_bytes if raw_bytes.endswith(b"\n") else (raw_bytes + b"\n")
+            return (normalized, parsed)
+    return None
+
+
+def _resolve_live_macos_host_home(resolved_home: Path) -> Path | None:
+    """Return the real macOS login user's home when `resolved_home` targets it outside sandboxes."""
+    if sys.platform != "darwin":
+        return None
+    if (
+        os.environ.get("FORERSI_SANDBOX_ID", "").strip()
+        or os.environ.get("FORERSI_TEST_SANDBOX_ID", "").strip()
+        or os.environ.get("FORERSI_VERIFY_LOCAL_ONLY", "").strip() == "1"
+    ):
+        return None
+    import pwd
+
+    with suppress(KeyError, OSError):
+        real_user_home = Path(pwd.getpwuid(os.getuid()).pw_dir).expanduser().resolve()
+        if resolved_home.expanduser().resolve() == real_user_home:
+            return real_user_home
+    return None
+
+
+def _read_macos_desktop_agy_keychain(
+    *,
+    real_host_home: Path,
+    use_cache: bool,
+) -> tuple[bytes, dict[str, object]] | None:
+    """Query macOS `login.keychain-db` (`-s gemini -a antigravity-unified`) under `real_host_home`."""
+    global _DESKTOP_AGY_KEYCHAIN_CACHE
+    now_mono = time.monotonic()
+    if (
+        use_cache
+        and _DESKTOP_AGY_KEYCHAIN_CACHE is not None
+        and (now_mono - _DESKTOP_AGY_KEYCHAIN_CACHE[0]) < _DESKTOP_AGY_KEYCHAIN_TTL_SECONDS
+    ):
+        return _DESKTOP_AGY_KEYCHAIN_CACHE[1]
+
+    security_bin = "/usr/bin/security" if Path("/usr/bin/security").is_file() else "security"
+    base_cmd = [
+        security_bin,
+        "find-generic-password",
+        "-s",
+        AGY_KEYCHAIN_SERVICE,
+        "-a",
+        AGY_KEYCHAIN_UNIFIED_ACCOUNT,
+        "-w",
+    ]
+    commands: list[list[str]] = []
+    for kc_name in ("login.keychain-db", "login.keychain"):
+        kc_path = real_host_home / "Library" / "Keychains" / kc_name
+        if kc_path.is_file():
+            commands.append([*base_cmd, str(kc_path)])
+            break
+    commands.append(base_cmd)
+    security_env = {**os.environ, "HOME": str(real_host_home)}
+
+    payload: tuple[bytes, dict[str, object]] | None = None
+    for cmd in commands:
+        with suppress(OSError, subprocess.SubprocessError):
+            result = subprocess.run(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                env=security_env,
+                timeout=1.5,
+                check=False,
+            )
+            if result.returncode == 0 and (raw_secret := result.stdout.strip()):
+                payload = _decode_agy_keychain_secret(raw_secret)
+                if payload is not None:
+                    break
+    _DESKTOP_AGY_KEYCHAIN_CACHE = (now_mono, payload)
+    return payload
+
+
+def _decode_agy_keychain_secret(raw_secret: str) -> tuple[bytes, dict[str, object]] | None:
+    """Decode `go-keyring-base64:<b64>`, plain JSON, or hex-encoded Keychain output into OAuth JSON."""
+    candidate = raw_secret.strip()
+    if (
+        not candidate.startswith(("{", GO_KEYRING_BASE64_PREFIX))
+        and len(candidate) % 2 == 0
+        and all(ch in "0123456789abcdefABCDEF" for ch in candidate)
+    ):
+        with suppress(ValueError, UnicodeError):
+            candidate = bytes.fromhex(candidate).decode("utf-8").strip()
+    with suppress(ValueError, UnicodeError, json.JSONDecodeError):
+        if candidate.startswith(GO_KEYRING_BASE64_PREFIX):
+            encoded = candidate.removeprefix(GO_KEYRING_BASE64_PREFIX).strip()
+            decoded_bytes = base64.b64decode(encoded + ("=" * (-len(encoded) % 4)))
+        else:
+            decoded_bytes = candidate.encode("utf-8")
+        parsed = json.loads(decoded_bytes.decode("utf-8"))
+        if isinstance(parsed, dict) and parse_agy_oauth_token_dict(parsed)[0]:
+            normalized = decoded_bytes if decoded_bytes.endswith(b"\n") else (decoded_bytes + b"\n")
+            return (normalized, parsed)
+    return None
+
+
+def compute_agy_oauth_digest(
+    email: str,
+    refresh_token: str,
+    access_token: str,
+) -> tuple[str, str]:
+    """Compute `(fingerprint, quota_account_seed)` for a signed-in Antigravity OAuth account."""
+    if "@" in email:
+        seed = f"agy-oauth:{email.lower()}"
+    elif refresh_token:
+        seed = f"agy-oauth-rt:{refresh_token}"
+    elif access_token:
+        seed = f"agy-oauth-at:{access_token}"
+    else:
+        seed = "agy-oauth:verified"
+    digest = sha256(seed.encode()).hexdigest()
+    quota_seed = email.lower() if "@" in email else digest
+    return (digest, quota_seed)
 
 
 def inspect_profile_directory(
@@ -328,32 +539,13 @@ def _inspect_agy_profile_directory(
     access_token = ""
     refresh_token = ""
     for token_path in agy_profile_credential_paths(config_dir, is_default=is_default):
-        if not token_path.is_file():
-            continue
-        token_data = read_json_dict(token_path)
-        raw_nested = token_data.get("token")
-        nested = raw_nested if isinstance(raw_nested, Mapping) else {}
-        cand_access = str(
-            nested.get("access_token") or token_data.get("access_token") or ""
-        ).strip()
-        cand_refresh = str(
-            nested.get("refresh_token") or token_data.get("refresh_token") or ""
-        ).strip()
-        if not cand_access and not cand_refresh:
+        cand_oauth, cand_email, cand_access, cand_refresh = parse_agy_oauth_token_file(token_path)
+        if not cand_oauth:
             continue
         has_oauth = True
+        email = cand_email
         access_token = cand_access
         refresh_token = cand_refresh
-        for source in (token_data, nested):
-            for key in ("id_token_email", "email", "user_email"):
-                candidate = str(source.get(key) or "").strip()
-                if "@" in candidate:
-                    email = candidate
-                    break
-            if "@" in email:
-                break
-        if "@" not in email:
-            email = read_jwt_email_claim(nested.get("id_token") or token_data.get("id_token"))
         break
 
     if has_oauth and "@" not in email:
@@ -390,19 +582,9 @@ def _inspect_agy_profile_directory(
             or str(ambient.get("GEMINI_API_KEYS") or "").strip()
         )
     )
-    if has_oauth:
-        if "@" in email:
-            seed = f"agy-oauth:{email.lower()}"
-        elif refresh_token:
-            seed = f"agy-oauth-rt:{refresh_token}"
-        elif access_token:
-            seed = f"agy-oauth-at:{access_token}"
-        else:
-            seed = "agy-oauth:verified"
-    else:
-        seed = ""
-    digest = sha256(seed.encode()).hexdigest() if seed else ""
-    quota_seed = email.lower() if (has_oauth and "@" in email) else (digest if has_oauth else "")
+    digest, quota_seed = (
+        compute_agy_oauth_digest(email, refresh_token, access_token) if has_oauth else ("", "")
+    )
     return ProfileDirectoryInspection(
         has_oauth or has_api_key,
         has_oauth,
