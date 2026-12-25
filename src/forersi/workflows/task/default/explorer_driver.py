@@ -883,6 +883,18 @@ class ExplorerPoolDriver:
             ):
                 self.workflow.record_baseline_measured_profile_digest()
             item = self.workflow.exploration_pool.get(slot.active_item_id)
+            if (
+                slot.state == ExplorerStep.IMPLEMENT_AND_PROBE
+                and slot.active_item_id != BASELINE_ID
+                and not item.prior_stage_evaluations
+                and not item.experiment_result
+            ):
+                ctx["active_peer_summaries"] = [
+                    f"`#{peer.exploration_id}` {peer.name} ({peer.status})"
+                    for peer in pool_items_all
+                    if peer.exploration_id not in (None, BASELINE_ID, slot.active_item_id)
+                    and peer.status in ACTIVE_EXPLORATION_STATUSES
+                ]
             item_dir = self.workflow.exploration_pool.item_directory(slot.active_item_id, item.name)
             parent_ws: list[tuple[str, str]] = []
             for pid in item.parent_exploration_ids:
@@ -3370,6 +3382,8 @@ def _collect_peer_slot_activities(
                     skills_tag += f", knowledge_bases: {', '.join(mounted_kbs)}"
         if peer.active_item_id and peer.active_item_id in items_by_id:
             active_it = items_by_id[peer.active_item_id]
+            if active_it.status not in ACTIVE_EXPLORATION_STATUSES:
+                continue
             fam_txt = (
                 f", family `{active_it.mechanism_family}`" if active_it.mechanism_family else ""
             )
@@ -3382,6 +3396,15 @@ def _collect_peer_slot_activities(
             )
         elif peer.live_focus:
             activities.append(f"`{label}` selecting direction{skills_tag}: {peer.live_focus}")
+        elif (
+            peer.state == ExplorerStep.SELECT_DIRECTION
+            and peer.active_item_id is None
+            and not peer.no_viable_direction_parked
+            and peer.suggested_direction
+        ):
+            request = " ".join(peer.suggested_direction.split())
+            preview = request[:140] + ("..." if len(request) > 140 else "")
+            activities.append(f"`{label}` considering a request (unregistered){skills_tag}: {preview}")
     return activities
 
 
