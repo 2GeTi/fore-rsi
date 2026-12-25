@@ -120,6 +120,7 @@ class TaskDefaultWorkflowCheckpoint(BaseModel):
     experiment_resource_units: dict[str, str] = Field(default_factory=dict)
     experiment_resource_units_revision: int = 0
     explorer_pool_slots: list[ExplorerSlotCheckpoint] = Field(default_factory=list)
+    queued_experiments: list[tuple[str, EvaluationMode]] = Field(default_factory=list)
     interrupted_runs: dict[str, InterruptedRunCheckpoint] = Field(default_factory=dict)
     pending_agent_inboxes: dict[str, list[InboxNoticeCheckpoint]] = Field(default_factory=dict)
     retired_records: dict[str, list[str]] = Field(default_factory=dict)

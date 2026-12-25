@@ -1169,6 +1169,7 @@ class ExplorerAgent(BaseAgent):
         *,
         adopted_conditions: list[str] | None = None,
         publish: bool = False,
+        queue_directly: EvaluationMode | None = None,
         queue_full_directly: bool = False,
         required_units: int | None = None,
         target_metrics: list[MetricTarget] | None = None,
@@ -1226,48 +1227,50 @@ class ExplorerAgent(BaseAgent):
         if clean_reusable is not None:
             pre_updates["reusable_contributions"] = list(clean_reusable)
         continuing = action in ("retry_experiment", "advance_experiment") and not publish
-        direct_full_queue = bool(
+        # Older prompts and resumed conversations use the full-only flag.
+        if queue_full_directly:
+            if queue_directly == "screen":
+                raise ToolError("Choose one evaluation mode for the next stage.")
+            queue_directly = "full"
+        if not (
             continuing
             and action == "advance_experiment"
-            and queue_full_directly
             and eid != BASELINE_ID
             and self.workflow.has_team_experimenter()
-        )
-        if direct_full_queue:
-            if required_units is not None and required_units >= 1:
-                pre_updates["required_units"] = self._validate_requested_experiment_units(
-                    required_units,
-                    is_baseline=False,
-                    enforce_inventory_bound=True,
-                )
-            else:
-                self._validate_requested_experiment_units(
-                    item.required_units,
-                    is_baseline=False,
-                    enforce_inventory_bound=True,
-                )
+        ):
+            queue_directly = None
+        if queue_directly is not None:
+            pre_updates["required_units"] = self._validate_requested_experiment_units(
+                required_units
+                if required_units is not None and required_units >= 1
+                else item.required_units,
+                is_baseline=False,
+                enforce_inventory_bound=True,
+            )
             if target_metrics is not None:
                 pre_updates["target_metrics"] = target_metrics
             if spec_md:
                 pre_updates["experiment_spec"] = spec_md
-            if item.code_workspace_path and Path(item.code_workspace_path).is_dir():
-                pre_updates["submitted_workspace_fingerprint"] = await asyncio.to_thread(
-                    compute_workspace_fingerprint,
-                    Path(item.code_workspace_path),
+            fingerprint = (
+                await asyncio.to_thread(
+                    compute_workspace_fingerprint, Path(item.code_workspace_path)
                 )
-            item_for_full = item.model_copy(
-                update={
-                    "required_units": pre_updates.get("required_units", item.required_units),
-                    "target_metrics": pre_updates.get("target_metrics", item.target_metrics),
-                    "experiment_spec": spec_md,
-                }
+                if item.code_workspace_path
+                else None
             )
+            if not fingerprint or fingerprint != item.verified_workspace_fingerprint:
+                raise ToolError(
+                    "Direct evaluation needs the measured checkout. Omit direct queue options "
+                    "to implement and probe the changed workspace before resubmitting."
+                )
+            pre_updates["submitted_workspace_fingerprint"] = fingerprint
+            next_item = item.model_copy(update=pre_updates)
             try:
                 self.workflow.validate_exploration_submission(
-                    item_for_full,
+                    next_item,
                     record_markdown=record_md or item.description,
                     experiment_spec=spec_md,
-                    evaluation_mode="full",
+                    evaluation_mode=queue_directly,
                 )
             except ValueError as error:
                 raise ToolError(str(error)) from error
@@ -1287,14 +1290,14 @@ class ExplorerAgent(BaseAgent):
             except DOMAIN_TOOL_ERRORS as error:
                 raise ToolError(str(error)) from error
 
-        if direct_full_queue:
+        if queue_directly is not None:
             slot.feedback = None
-            self.workflow.experiments.enqueue_experiment(eid, evaluation_mode="full")
+            self.workflow.experiments.enqueue_experiment(eid, evaluation_mode=queue_directly)
             self.step_next_state = ExplorerStep.AWAIT_EXPERIMENT
             return {
                 "exploration_id": eid,
                 "status": "queued_for_experiment",
-                "evaluation_mode": "full",
+                "evaluation_mode": queue_directly,
                 "next_step": "await_experiment",
             }
 

@@ -336,6 +336,7 @@ async def teardown_saved_checkpoint_leases(
                 with suppress(FileNotFoundError, OSError, ValueError):
                     if pool.get(eid).status == "experimenting":
                         pool.update(eid, status="queued_for_experiment")
+                        ckpt.queued_experiments.append((eid, saved.evaluation_mode or "full"))
         else:
             saved.interrupted = True
             saved.last_cleanup_status = summary
