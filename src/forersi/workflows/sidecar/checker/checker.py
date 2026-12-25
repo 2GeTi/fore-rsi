@@ -19,7 +19,6 @@ from forersi.config import AgentConfig
 from forersi.reporting import BASELINE_ID
 from forersi.utils.paths import write_private_text
 from forersi.utils.prompt_renderer import format_human_list, merge_prompts
-from forersi.utils.research_fetch import build_research_mcp_tools
 from forersi.workflow_runtimes.base_agent import BaseAgent, ExpectedToolCalls
 from forersi.workflow_runtimes.exploration_pool import ExplorationItem, ExplorationPool
 from forersi.workflow_runtimes.knowledge_base import KnowledgeKind, validate_knowledge_markdown
@@ -263,6 +262,7 @@ class CheckerAgent(BaseAgent):
 
     role_name = "Checker"
     mounts_session_skills = False
+    mounts_session_knowledge_bases = False
     allows_team_messaging = False
     turn_timeout_seconds = UNATTENDED_CHECKER_TURN_TIMEOUT_SECONDS
     turn_timeout_retry_limit = 0
@@ -293,10 +293,6 @@ class CheckerAgent(BaseAgent):
         tools = [
             register_agent_tool(self.submit_reference_check),
             register_agent_tool(self.submit_publication_check),
-            *build_research_mcp_tools(
-                literature_dir=workflow.shared_cache.literature_dir,
-                repos_dir=workflow.shared_cache.repos_dir,
-            ),
         ]
         super().__init__(agent_name, workgroup, agent_config, workflow=workflow, tools=tools)
         self.refresh_system_prompt()
@@ -341,6 +337,7 @@ class CheckerAgent(BaseAgent):
             else build_zero_prose_telemetry_header(
                 target_dir,
                 candidate_ids=[s.exploration_id for s in specs],
+                include_spend=False,
             )
         )
         ref_frame_items = collect_shared_reference_frame_paths(target_dir)
@@ -440,6 +437,7 @@ class CheckerAgent(BaseAgent):
             build_zero_prose_telemetry_header,
             target_dir,
             candidate_ids=[s.exploration_id for s in specs],
+            include_spend=False,
         )
         prompt = self.build_publication_verification_prompt(
             specs,
@@ -485,7 +483,9 @@ class CheckerAgent(BaseAgent):
         standards = ", ".join(
             f"`{p}`" for p in resolve_principle_paths(("eval", "code_review", "oversight"))
         )
-        telemetry_hdr = await asyncio.to_thread(build_zero_prose_telemetry_header, target_dir)
+        telemetry_hdr = await asyncio.to_thread(
+            build_zero_prose_telemetry_header, target_dir, include_spend=False
+        )
         prompt = self.workflow.render_role_prompt(
             "checker/verify_reference_adoption.j2",
             {

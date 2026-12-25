@@ -44,6 +44,11 @@ if TYPE_CHECKING:
         validate_knowledge_markdown,
         validate_knowledge_tree,
     )
+    from forersi.workflow_runtimes.knowledge_bases import (
+        ResolvedKnowledgeBase,
+        SnapshottedKnowledgeBase,
+        resolve_knowledge_base_specs,
+    )
     from forersi.workflow_runtimes.lead_checker_workflow import (
         LeadCheckerCheckpoint,
         LeadCheckerPoolWorkflow,
@@ -114,6 +119,7 @@ LAZY_EXPORTS = {
     "PricingTier": "forersi.agent_runtimes.pricing:PricingTier",
     "Quota": "forersi.workflow_runtimes.agent_scheduler:Quota",
     "ReasoningEffort": "forersi.config:ReasoningEffort",
+    "ResolvedKnowledgeBase": "forersi.workflow_runtimes.knowledge_bases:ResolvedKnowledgeBase",
     "RsiDefaultWorkflow": "forersi.workflows.rsi.default.workflow:RsiDefaultWorkflow",
     "SessionUsageSummary": "forersi.agent_runtimes.usage:SessionUsageSummary",
     "SharedCache": "forersi.workflow_runtimes.base_workflow:SharedCache",
@@ -123,6 +129,7 @@ LAZY_EXPORTS = {
     "SidecarCheckerWorkflow": "forersi.workflows.sidecar.checker.workflow:SidecarCheckerWorkflow",
     "SidecarKnowledgeWorkflow": "forersi.workflows.sidecar.knowledge.workflow:SidecarKnowledgeWorkflow",
     "SidecarWatchdogWorkflow": "forersi.workflows.sidecar.watchdog.workflow:SidecarWatchdogWorkflow",
+    "SnapshottedKnowledgeBase": "forersi.workflow_runtimes.knowledge_bases:SnapshottedKnowledgeBase",
     "SubworkflowBinding": "forersi.workflow_runtimes.subworkflows:SubworkflowBinding",
     "SubworkflowResult": "forersi.workflow_runtimes.subworkflows:SubworkflowResult",
     "TaskDefaultWorkflow": "forersi.workflows.task.default.workflow:TaskDefaultWorkflow",
@@ -140,6 +147,7 @@ LAZY_EXPORTS = {
     "knowledge_template_path": "forersi.workflow_runtimes.knowledge_base:knowledge_template_path",
     "load_workflow_class_from_directory": "forersi.workflow_runtimes.loader:load_workflow_class_from_directory",
     "register_agent_tool": "forersi.agent_runtimes.tool_mcp:register_agent_tool",
+    "resolve_knowledge_base_specs": "forersi.workflow_runtimes.knowledge_bases:resolve_knowledge_base_specs",
     "validate_knowledge_markdown": "forersi.workflow_runtimes.knowledge_base:validate_knowledge_markdown",
     "validate_knowledge_tree": "forersi.workflow_runtimes.knowledge_base:validate_knowledge_tree",
 }
@@ -172,6 +180,7 @@ __all__ = [
     "PricingTier",
     "Quota",
     "ReasoningEffort",
+    "ResolvedKnowledgeBase",
     "RsiDefaultWorkflow",
     "SessionUsageSummary",
     "SharedCache",
@@ -181,6 +190,7 @@ __all__ = [
     "SidecarCheckerWorkflow",
     "SidecarKnowledgeWorkflow",
     "SidecarWatchdogWorkflow",
+    "SnapshottedKnowledgeBase",
     "SubworkflowBinding",
     "SubworkflowResult",
     "TaskDefaultWorkflow",
@@ -198,6 +208,7 @@ __all__ = [
     "knowledge_template_path",
     "load_workflow_class_from_directory",
     "register_agent_tool",
+    "resolve_knowledge_base_specs",
     "validate_knowledge_markdown",
     "validate_knowledge_tree",
 ]

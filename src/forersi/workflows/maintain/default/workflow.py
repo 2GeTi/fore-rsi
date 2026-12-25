@@ -17,7 +17,7 @@ from forersi.config import WorkflowConfig
 from forersi.reporting import BASELINE_ID
 from forersi.utils.paths import prune_covered_directories
 from forersi.workflow_runtimes.agent_scheduler import AgentAllocation
-from forersi.workflow_runtimes.base_agent import BaseAgent
+from forersi.workflow_runtimes.base_agent import AgentState, BaseAgent
 from forersi.workflow_runtimes.lead_checker_workflow import LeadCheckerPoolWorkflow
 from forersi.workflow_runtimes.task import (
     TaskRevision,
@@ -60,6 +60,7 @@ class ForersiMaintainWorkflow(
 
     workflow_name = "forersi-maintain"
     prompts_dirs: ClassVar[tuple[Path, ...]] = (PROMPTS_DIR,)
+    knowledge_bases: ClassVar[tuple[str | Path, ...]] = ("forersi-maintain",)
     knowledge_base_dirs: ClassVar[tuple[Path, ...]] = (KNOWLEDGE_BASE_DIR,)
     agent_roles: ClassVar[Mapping[str, type[BaseAgent]]] = {
         CoordinatorAgent.role_name: CoordinatorAgent,
@@ -390,13 +391,15 @@ class ForersiMaintainWorkflow(
         steers: Mapping[str, str],
         *,
         sender: str,
+        preempt: bool = True,
     ) -> list[str]:
-        """Deliver objective `Watchdog` preemption notices to live `Maintainer` members."""
+        """Deliver `Watchdog` guidance via queued `inbox` or urgent `preempt_and_steer`."""
         delivered: list[str] = []
         woke_sleeping_maintainer = False
         group = self.workgroups.workgroups_by_name.get(self.lead_workgroup_name)
         if group is None:
             return delivered
+        root_wf = self.team_root_workflow()
         for raw_target, text in steers.items():
             target = raw_target.strip().strip("\"'`").strip()
             member = next(
@@ -409,10 +412,29 @@ class ForersiMaintainWorkflow(
                 None,
             )
             if member is not None:
-                steered_in_turn = await member.preempt_and_steer(text, sender=sender)
-                delivered.append(member.get_full_name())
-                if not steered_in_turn:
-                    woke_sleeping_maintainer = True
+                full_name = member.get_full_name()
+                if preempt:
+                    steered_in_turn = await member.preempt_and_steer(text, sender=sender)
+                    delivered.append(full_name)
+                    if not steered_in_turn:
+                        woke_sleeping_maintainer = True
+                else:
+                    root_wf.shared_docs.append_message(
+                        sender=sender,
+                        scope="member",
+                        audience=full_name,
+                        message=text,
+                    )
+                    if await self.deliver_agent_notice(
+                        member,
+                        text,
+                        sender=sender,
+                        steer=False,
+                        recipient=full_name,
+                    ):
+                        delivered.append(full_name)
+                        if member.state != AgentState.RUNNING:
+                            woke_sleeping_maintainer = True
         if woke_sleeping_maintainer:
             self.operator_interrupt.set()
         return delivered
@@ -487,9 +509,7 @@ class ForersiMaintainWorkflow(
                     chosen_base = parent_wt or base_repo
                     if chosen_base is not None:
                         base_ws = str(chosen_base)
-                    attempts_dir = (
-                        self.exploration_pool.item_directory(cid, cand.name) / "attempts"
-                    )
+                    attempts_dir = self.exploration_pool.item_directory(cid, cand.name) / "attempts"
                     seq = (
                         len(list(attempts_dir.glob("attempt-*.patch"))) + 1
                         if attempts_dir.is_dir()
@@ -553,68 +573,10 @@ class ForersiMaintainWorkflow(
             demote_mature_node_ids=demote_mature_node_ids,
             reason=reason,
         )
-        updated_quotas: dict[str, int | Literal["unlimited"]] = {}
-        rev = self.task.current_task
-        if role_quotas and rev is not None:
-            allowed_roles = {*self.agent_roles, *self.companion_role_names} - {
-                CoordinatorAgent.role_name
-            }
-            roles_map = self.effective_team_roles(rev.task_submission.agent_team.roles)
-            for raw_role, raw_quota in role_quotas.items():
-                role_name = str(raw_role).strip()
-                if role_name not in allowed_roles:
-                    continue
-                min_quota = (
-                    1 if role_name in (MaintainerAgent.role_name, CheckerAgent.role_name) else 0
-                )
-                norm_quota: int | Literal["unlimited"] = (
-                    "unlimited" if raw_quota == "unlimited" else max(min_quota, int(raw_quota))
-                )
-                existing = roles_map.get(role_name, [])
-                if existing:
-                    roles_map[role_name] = [
-                        existing[0].model_copy(update={"quota": norm_quota}),
-                        *existing[1:],
-                    ]
-                else:
-                    donor = next(
-                        (
-                            alloc
-                            for allocs in roles_map.values()
-                            for alloc in allocs
-                            if alloc.quota != 0
-                        ),
-                        None,
-                    )
-                    if donor is not None:
-                        roles_map[role_name] = [
-                            donor.model_copy(
-                                update={"quota": norm_quota, "specialty": "", "skills": ()}
-                            )
-                        ]
-                    else:
-                        roles_map[role_name] = [
-                            AgentAllocation.model_validate(
-                                {
-                                    "model": self.config.entry_model or "gpt-5.4",
-                                    "effort": self.config.entry_effort or "high",
-                                    "quota": norm_quota,
-                                }
-                            )
-                        ]
-                updated_quotas[role_name] = norm_quota
-            if updated_quotas:
-                team = rev.task_submission.agent_team
-                effective = await self.with_standby_harness_allocations(
-                    roles_map,
-                    constraints=rev.task_submission.constraints,
-                )
-                async with self.agent_scheduler.role_quota_update(
-                    effective,
-                    auto_compact_tokens=team.effective_auto_compact_tokens,
-                    elastic_slots=team.elastic_slots,
-                ):
-                    pass
+        updated_quotas = await self.apply_watchdog_role_quotas(
+            role_quotas,
+            required_role_names=(MaintainerAgent.role_name, CheckerAgent.role_name),
+        )
         if invalidated or demoted or updated_quotas:
             await asyncio.to_thread(self.save_checkpoint)
             self.operator_interrupt.set()
@@ -638,8 +600,16 @@ class ForersiMaintainWorkflow(
             eid = raw_id.strip().lstrip("#")
             if eid and eid != BASELINE_ID:
                 with suppress(FileNotFoundError):
-                    self.exploration_pool.update(eid, measurements=[])
+                    self.exploration_pool.invalidate_measurements(
+                        eid,
+                        f"Watchdog invalidated measurements: {reason}",
+                    )
                     invalidated.append(eid)
+                    if (
+                        self.checkpoint.active_candidate_id == eid
+                        and self.exploration_pool.get(eid).status != "mature"
+                    ):
+                        self.checkpoint.active_candidate_id = None
         for raw_id in demote_mature_node_ids:
             eid = raw_id.strip().lstrip("#")
             if eid and eid != BASELINE_ID:
@@ -649,6 +619,7 @@ class ForersiMaintainWorkflow(
                         self.exploration_pool.update(
                             eid,
                             status="retired",
+                            adopted_conditions=[],
                             branch_stop_reason=f"Demoted by Watchdog: {reason}",
                         )
                         demoted.append(eid)
@@ -678,7 +649,9 @@ class ForersiMaintainWorkflow(
         usage_snapshot = self.collect_usage() if require_priced else None
 
         for raw_wd in effective_roles.get("Watchdog", ()):
-            candidate = raw_wd.model_copy(update={"quota": 1, "specialty": "", "skills": ()})
+            candidate = raw_wd.model_copy(
+                update={"quota": 1, "specialty": "", "skills": (), "knowledge_bases": ()}
+            )
             pair = (
                 canonical_harness_name(candidate.harness)
                 if candidate.harness is not None
@@ -699,7 +672,9 @@ class ForersiMaintainWorkflow(
         for donor_role in (CheckerAgent.role_name, MaintainerAgent.role_name):
             for alloc in effective_roles.get(donor_role, ()):
                 if alloc.quota != 0:
-                    return alloc.model_copy(update={"quota": 1, "specialty": "", "skills": ()})
+                    return alloc.model_copy(
+                        update={"quota": 1, "specialty": "", "skills": (), "knowledge_bases": ()}
+                    )
         return None
 
     async def _retire_kicked_candidate(

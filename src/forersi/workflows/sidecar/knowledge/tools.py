@@ -20,7 +20,6 @@ from forersi.agent_runtimes.tool_mcp import register_agent_tool
 from forersi.config import AgentConfig
 from forersi.reporting import BASELINE_ID
 from forersi.utils.prompt_renderer import merge_prompts
-from forersi.utils.research_fetch import build_research_mcp_tools
 from forersi.workflow_runtimes.base_agent import BaseAgent
 from forersi.workflow_runtimes.exploration_pool import (
     ExplorationItem,
@@ -285,10 +284,6 @@ class CuratorAgent(BaseAgent):
         self.last_validated_diff: KnowledgeTreeDiff | None = None
         tools = [
             register_agent_tool(create_knowledge_batch, curator=self),
-            *build_research_mcp_tools(
-                literature_dir=workflow.shared_cache.literature_dir,
-                repos_dir=workflow.shared_cache.repos_dir,
-            ),
         ]
         super().__init__(agent_name, workgroup, agent_config, workflow=workflow, tools=tools)
         self.system_prompt = merge_prompts(
@@ -431,6 +426,7 @@ class CheckerAgent(BaseAgent):
 
     role_name = "Checker"
     mounts_session_skills = False
+    mounts_session_knowledge_bases = False
     allows_team_messaging = False
     turn_timeout_seconds = UNATTENDED_KNOWLEDGE_CHECK_TIMEOUT_SECONDS
     turn_timeout_retry_limit = 0
@@ -447,13 +443,7 @@ class CheckerAgent(BaseAgent):
     ) -> None:
         self.workflow = workflow
         self.active_candidate_id: str | None = None
-        tools = list(
-            build_research_mcp_tools(
-                literature_dir=workflow.shared_cache.literature_dir,
-                repos_dir=workflow.shared_cache.repos_dir,
-            )
-        )
-        super().__init__(agent_name, workgroup, agent_config, workflow=workflow, tools=tools)
+        super().__init__(agent_name, workgroup, agent_config, workflow=workflow, tools=())
         self.system_prompt = merge_prompts(
             [
                 workflow.render_role_prompt("common/system.j2", {"role_name": self.role_name}),
@@ -993,18 +983,36 @@ def effective_sync_target_dir(
 
 
 def resolve_sync_target_path(raw_target: str) -> Path:
-    """Validate an optional formal `knowledge_base/` write-back target directory path."""
+    """Validate an optional formal `knowledge_base/` or `knowledge_bases/<pkg>` write-back target path."""
+    from forersi.workflow_runtimes.knowledge_bases import (
+        PUBLIC_KNOWLEDGE_BASES_DIR_NAME,
+        is_knowledge_tree_leaf_dir,
+        resolve_knowledge_base_specs,
+    )
+
     cleaned = raw_target.strip()
     if not cleaned:
         raise ToolError("`sync_target_dir` must not be blank when supplied.")
-    target = Path(cleaned).expanduser().resolve()
+    candidate = Path(cleaned).expanduser()
+    if not candidate.exists() and "/" not in cleaned and "\\" not in cleaned:
+        with suppress(ValueError):
+            resolved_pkgs = resolve_knowledge_base_specs((cleaned,))
+            if len(resolved_pkgs) == 1:
+                return resolved_pkgs[0].source_directory
+    target = candidate.resolve()
     if target.is_file():
         raise ToolError(f"`sync_target_dir` must be a directory path, not a file: {target}")
     if (target / "workflow.py").is_file() and target.name != KNOWLEDGE_BASE_DIR_NAME:
         target = (target / KNOWLEDGE_BASE_DIR_NAME).resolve()
-    if target.name != KNOWLEDGE_BASE_DIR_NAME:
+    is_named_package_target = (
+        target.name == KNOWLEDGE_BASE_DIR_NAME
+        or is_knowledge_tree_leaf_dir(target)
+        or PUBLIC_KNOWLEDGE_BASES_DIR_NAME in target.parent.parts
+    )
+    if not is_named_package_target:
         raise ToolError(
-            f"`sync_target_dir` must point to a `{KNOWLEDGE_BASE_DIR_NAME}` directory "
+            f"`sync_target_dir` must point to a `{KNOWLEDGE_BASE_DIR_NAME}` directory, an existing "
+            f"knowledge package, or a package under `{PUBLIC_KNOWLEDGE_BASES_DIR_NAME}/` "
             f"(or a workflow directory containing `workflow.py`), got `{target}`."
         )
     if not target.parent.is_dir():

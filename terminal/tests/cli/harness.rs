@@ -218,12 +218,17 @@ pub(super) fn spawn_herdr_with_path(
     socket_path: &Path,
     path_override: Option<&Path>,
 ) -> SpawnedHerdr {
+    let config_toml = if path_override.is_some() {
+        "onboarding = false\n[terminal]\nshell_mode = \"non_login\"\n"
+    } else {
+        "onboarding = false\n"
+    };
     spawn_herdr_with_config(
         config_home,
         runtime_dir,
         socket_path,
         path_override,
-        "onboarding = false\n",
+        config_toml,
     )
 }
 

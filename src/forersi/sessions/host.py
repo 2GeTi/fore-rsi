@@ -820,6 +820,7 @@ def serialize_host_config(config: Config) -> str:
     )
     raw["workflow"]["references"] = list(config.workflow.references)
     raw["workflow"]["skills"] = list(config.workflow.skills)
+    raw["workflow"]["knowledge_bases"] = list(config.workflow.knowledge_bases)
     raw["logging"]["file"] = str(config.logging.file) if config.logging.file is not None else None
     return json.dumps(raw)
 
@@ -843,6 +844,7 @@ def deserialize_host_config(payload: str) -> Config:
             ),
             references=tuple(workflow_payload.get("references") or ()),
             skills=tuple(workflow_payload.get("skills") or ()),
+            knowledge_bases=tuple(workflow_payload.get("knowledge_bases") or ()),
             harness=workflow_payload.get("harness"),
             entry_model=workflow_payload.get("entry_model"),
             entry_effort=workflow_payload.get("entry_effort"),

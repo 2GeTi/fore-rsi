@@ -143,7 +143,7 @@ forersi --session my-serving \
 
 - 选对 `--workflow`：代码工程、算法竞赛与表格建模单层直跑传 `--workflow task-default`；大模型推理优化单层直跑传 `--workflow task-inference`（自动挂载内置五项推理加速技能）；省略 `--workflow` 则运行双层 `rsi-default`，由外层监督团队在遇到共性流程瓶颈时在线改进工作流提示词与钩子。
 - 写好 `my-task.md`：写清目标指标与不可退让的公平边界、结果写入 `$ARTIFACTS_DIR` 的评测命令、本地显卡配额或通过免密 `ssh` 与 `rsync` 驱动远端常驻容器的方式，以及角色并发和时长或费用预算（见[编写任务说明](docs/guide_zh.md#编写任务说明)与[示例任务](tasks/README_zh.md)）。
-- 用 `--skill` 挂载技能：只在 `my-task.md` 正文里提技能名字不会加载技能。在命令行传入 `--skill` 指定目录路径，或指定放在 Git 忽略目录 `local/skills/` 及用户技能目录里的技能名，ForeRSI 会把技能快照进会话 `runtime/skills/`。挂载后即可在任务书中按角色或 `Explorer` 分组分配不同技能子集（见[挂载自定义与私有技能](docs/guide_zh.md#挂载自定义与私有技能)）。
+- 挂载技能与知识包：只在 `my-task.md` 正文里提名字不会加载外部路径。在命令行传入 `--skill` 或 `--knowledge-base` 指定目录路径，或指定放在 Git 忽略目录 `local/skills/`、`local/knowledge_bases/` 及用户配置目录里的名称，ForeRSI 会将它们快照进会话 `runtime/skills/` 与 `runtime/knowledge_bases/`。挂载后即可在任务书中按角色或 `Explorer` 分组分配专属子集（见[挂载自定义与私有技能](docs/guide_zh.md#挂载自定义与私有技能)与[挂载自定义与私有知识包](docs/guide_zh.md#挂载自定义与私有知识包)）。
 - 单队列多方向开 `--elastic-slots`：多条 `Explorer` 探索分支共用单台实验机或单个远端容器排队评测时，加上 `--elastic-slots` 允许角色在前序分支等待评测期间扩展至最高 2 倍槽位继续写新方案，防止实验排队堵住探索。
 
 ### 查看进展与控制会话
@@ -251,11 +251,12 @@ ForeRSI 把自主改进拆成三个衔接的层次，并从效果（目标指标
 
 | 文档 | 内容说明 |
 | --- | --- |
-| [用户指南](docs/guide_zh.md) | 选型工作流、编写任务书、挂载私有技能、配置四大后端凭据、管理后台与弹性并发会话及阅读报告 |
+| [用户指南](docs/guide_zh.md) | 选型工作流、编写任务书、挂载私有技能与知识包、配置四大后端凭据、管理后台与弹性并发会话及阅读报告 |
 | [CLI 参考](docs/cli_zh.md) | 命令语法、`list` 状态表、启动与日志参数、退出码与目录结构 |
 | [自定义工作流](docs/workflows_zh.md) | 内置工作流包导航，以及使用 Python 编写、预检、运行与打包自定义工作流的完整教程 |
 | [示例任务](tasks/README_zh.md) | 可直接通过 `--task` 运行的 CPU 房价预测、SGLang 推理优化与工作流演进示例 |
 | [可选技能目录](skills/README_zh.md) | 公共 `skills/` 与私有 `local/skills/` 目录结构及 `--skill` 按需挂载说明 |
+| [知识包目录](knowledge_bases/README_zh.md) | 公共 `knowledge_bases/` 与私有 `local/knowledge_bases/` 目录结构及 `--knowledge-base` 分席位挂载说明 |
 | [贡献指南](CONTRIBUTING_zh.md) | 源码编译环境、本地检查脚本、发行包构建与 Pull Request 流程 |
 
 ## 社区与参与贡献

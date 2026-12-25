@@ -383,7 +383,7 @@ def check_repo_hygiene(root_directory: Path) -> list[str]:
     violations: list[str] = []
     python_and_template_targets = [
         target
-        for rel in ("src/forersi", "scripts", "tests")
+        for rel in ("src/forersi", "scripts", "tests", "knowledge_bases")
         if (target := (resolved_root / rel)).exists()
     ]
     hygiene_report = check_workflow_hygiene(
@@ -423,6 +423,7 @@ def check_spdx_headers(resolved_root: Path) -> list[str]:
         ("scripts", (".py",)),
         ("tests", (".py",)),
         ("docs", (".md",)),
+        ("knowledge_bases", (".md", ".py")),
         ("src/forersi/workflows/principles", (".md",)),
         ("terminal/src/client/shell/sidebar_fore_rsi", (".rs",)),
     )
@@ -530,6 +531,17 @@ def check_bilingual_counterparts(resolved_root: Path) -> list[str]:
                 violations.append(
                     f"`{rel_path}` is missing its bilingual counterpart `{rel_counterpart}`."
                 )
+    for top_dir in ("skills", "knowledge_bases"):
+        readme_en = resolved_root / top_dir / "README.md"
+        readme_zh = resolved_root / top_dir / "README_zh.md"
+        if readme_en.is_file() and not readme_zh.is_file():
+            violations.append(
+                f"`{top_dir}/README.md` is missing its bilingual counterpart `{top_dir}/README_zh.md`."
+            )
+        elif readme_zh.is_file() and not readme_en.is_file():
+            violations.append(
+                f"`{top_dir}/README_zh.md` is missing its bilingual counterpart `{top_dir}/README.md`."
+            )
     return list(dict.fromkeys(violations))
 
 

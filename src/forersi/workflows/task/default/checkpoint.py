@@ -78,14 +78,17 @@ class InterruptedRunCheckpoint(BaseModel):
 
     owner: str | None = None
     units: list[str] = Field(default_factory=list)
+    unit_descriptions: dict[str, str] = Field(default_factory=dict)
     pid: int | None = None
     note: str = ""
     cleanup_command: str = ""
     interrupted: bool = False
     last_cleanup_status: str = ""
     evaluation_mode: EvaluationMode | None = None
+    started_at_epoch: float | None = None
     experiment_commands: list[str] = Field(default_factory=list)
     estimated_seconds: int | None = None
+    shared_pipeline: bool = False
 
 
 class TaskDefaultWorkflowCheckpoint(BaseModel):
@@ -104,6 +107,10 @@ class TaskDefaultWorkflowCheckpoint(BaseModel):
     study_rounds: int = 0
     network_reachability: str = ""
     last_impasse_restudy_settled_count: int = 0
+    max_inflight_syntheses_override: int | None = None
+    min_non_merge_nodes_between_syntheses_override: int | None = None
+    impasse_restudy_streak_override: int | None = None
+    exploration_policy_revision: int = 0
     suggested_orthogonal_tracks: int = 0
     last_infra_frontier_id: str | None = None
     proactive_infra_ready: bool = False

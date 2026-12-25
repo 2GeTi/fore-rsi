@@ -7,7 +7,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 English | [简体中文](guide_zh.md)
 
-Use this guide to choose the right workflow, write practical task files, mount custom or private skills, sign in to all four CLI backends, manage detached or elastic runs, and inspect results in `Work progress` and `report.md`.
+Use this guide to choose the right workflow, write practical task files, mount custom or private skills and knowledge bases, sign in to all four CLI backends, manage detached or elastic runs, and inspect results in `Work progress` and `report.md`.
 
 - First install and starter demo: see [Quick start](../README.md#quick-start)
 - Commands, flags, exit codes, and files: see the [CLI Reference](cli.md)
@@ -138,7 +138,7 @@ forersi check --workflow task-inference --task my-task.md --skill ./my-skills
 
 ## Mount custom and private skills
 
-Writing a skill name inside `my-task.md` does not load or expose that skill on its own. Pass `--skill` on the command line so ForeRSI locates each folder containing `SKILL.md` and snapshots it into `<session>/runtime/skills/`, while keeping each CLI backend's default global skills intact. Custom Python workflows can also pre-mount skills through `BaseWorkflow.skills`, which is how `task-inference` bundles the built-in inference toolkit automatically.
+Pass `--skill` on the command line to copy each leaf `SKILL.md` directory into `<session>/runtime/skills/`, while keeping each CLI backend's default global skills intact. You can also list discoverable skill names from `local/skills/` or `skills/` under your task's team section so the Coordinator snapshots them on startup, and follow-up `--reference` runs and managed inner sessions inherit snapshotted skills automatically. Custom Python workflows can pre-mount skills through `BaseWorkflow.skills`, which is how `task-inference` bundles the built-in inference toolkit.
 
 ForeRSI resolves `--skill` targets in priority order across four common locations (see [Optional Skills](../skills/README.md) for `SKILL.md` frontmatter and the five packaged inference tools):
 
@@ -187,6 +187,52 @@ Describe per-group focus areas and skill assignments plainly under `## Agent tea
 - Experimenter (1 slot): mount only `cache-compile-and-warm-load`,
   `hot-reload-live-server`, and `priv-cluster-runner`
 - Checker (1 slot, cross-family model) and Watchdog (1 slot)
+```
+
+## Mount custom and private knowledge bases
+
+Pass `--knowledge-base` on the command line to snapshot read-only knowledge packages into `<session>/runtime/knowledge_bases/`, keeping curated domain and methodology references separate from the session's writable `<output-dir>/<session>/knowledge_base/` output folder. The Coordinator also discovers unmounted packages under `local/knowledge_bases/` and `knowledge_bases/` so your task file can request them dynamically, and `--reference` continuations inherit snapshotted packages automatically. Built-in workflows pre-mount their matching packages through `BaseWorkflow.knowledge_bases` (`task-default` mounts `task-default`, and `task-inference` mounts `task-inference` and `task-default`).
+
+ForeRSI searches five locations in priority order when resolving `--knowledge-base` targets (see [Knowledge Bases](../knowledge_bases/README.md) for the two-branch `knowledge/index.md` and `meta-knowledge/index.md` article structure):
+
+| Location | Git tracking | Typical use |
+| --- | --- | --- |
+| Explicit path (`./my-kb` or `/abs/path/to/kbs`) | Caller-managed | Mount a local knowledge package or expand a parent category folder to all leaf packages inside it |
+| `local/knowledge_bases/` | Ignored by `.gitignore` | Store proprietary hardware bounds, internal architecture notes, and private lessons without committing them (overrides same-named public packages) |
+| `knowledge_bases/` (project checkout) | Caller-managed | Share team knowledge packages inside your own project repository |
+| `~/.config/forersi/knowledge_bases/` (`%APPDATA%\forersi\knowledge_bases` on Windows) | Outside repo | Reuse personal or team private knowledge packages across projects on one machine |
+| Packaged `knowledge_bases/` | Bundled with ForeRSI | Built-in `task-default`, `task-inference`, `rsi-default`, and `forersi-maintain` packages |
+
+Mount extra knowledge packages at launch or append new ones onto a saved session during `forersi resume`:
+
+```bash
+forersi --session serving-opt \
+  --workflow task-inference \
+  --task my-task.md \
+  --knowledge-base sm90-serving \
+  --knowledge-base ./project-kb \
+  --detach
+```
+
+```bash
+forersi resume --session serving-opt --knowledge-base ./new-comm-kb --detach
+```
+
+### Differentiate knowledge bases across Explorer groups
+
+Just like skills, the Coordinator can shard mounted knowledge packages across working seats (`Checker` blind reviews and `forersi check` walkthroughs stay unmounted):
+
+- Unfiltered seats see every session package: Leaving a role or `Explorer` group without a knowledge filter exposes all session-mounted knowledge indexes alongside `<session>/knowledge_base/`.
+- Filtered seats focus on assigned packages: Listing specific package names on an `Explorer` group restricts its Turn-1 briefing and step-prompt built-in knowledge views to only those assigned packages plus `<session>/knowledge_base/`, preventing unrelated large catalogs from crowding that seat's context and carrying the assignment forward across `-2` and `-3` context rotations.
+
+State per-group knowledge assignments alongside skills under `## Agent team`:
+
+```markdown
+## Agent team
+- Explorer (3 slots):
+    - 1 first-principles slot: mount only `task-default` knowledge base
+    - 1 kernel slot: mount `task-inference` and `sm90-serving` knowledge bases
+    - 1 full-context synthesis slot: mount all session knowledge bases
 ```
 
 ## Configure agent backends
@@ -346,7 +392,7 @@ You do not need to wait for a round to finish before changing course. Message th
 <details>
 <summary>Run manual external experiments or clear unconfirmed cleanup</summary>
 
-When benchmarks must run manually on an external cluster, ask the Coordinator to set Experimenter quota to 0 after in-flight runs finish. Once a candidate enters the experiment queue, check `<output-dir>/<session>/explorations/<id>-<name>/record.md` for its workspace path and benchmark request. After running the benchmark and stopping all test processes, write notes to `experiment_report.md` (up to 1 MiB) and structured results to `experiment_report.json` in that node folder, then tell the Coordinator in chat to record the report.
+When benchmarks must run manually on an external cluster, ask the Coordinator to set Experimenter quota to 0 after in-flight runs finish. Once a candidate enters the experiment queue, check `<output-dir>/<session>/explorations/<id>-<name>/record.md` for its workspace path and benchmark request. After running the benchmark and stopping all test processes, write structured results to `experiment_report.json` (plus optional notes in `experiment_report.md`, up to 1 MiB) in that node folder, then tell the Coordinator in chat to record the report.
 
 Use these `status` values for each entry in `experiment_report.json`:
 
@@ -359,13 +405,18 @@ Use these `status` values for each entry in `experiment_report.json`:
 
 If an interrupted benchmark reports `resources_released: false`, ForeRSI holds the hardware lease and marks the node as waiting for cleanup confirmation so queued runs do not collide with stray processes. Once you verify on the host that processes, GPUs, and ports are free, tell the Coordinator in chat to confirm cleanup and release the queue without re-running valid measurements.
 
-Sample `experiment_report.json`:
+Sample `experiment_report.json` recording launch mode, startup-load versus active-evaluation seconds, on-disk diagnostic files, and the executed benchmark commands:
 
 ```json
 {
   "exploration_id": "1",
   "experiment_summary": "C16 throughput +14.2% vs #0",
   "resources_released": true,
+  "execution_mode": "hot_reload",
+  "startup_load_seconds": 3.2,
+  "active_eval_seconds": 28.5,
+  "profile_paths": ["artifacts/iter-1/trace_summary.json"],
+  "experiment_commands": ["python shared/run_bench.py --concurrency 16"],
   "measurements": [
     {
       "condition": "random, concurrency 16",
@@ -395,7 +446,7 @@ Attach to any active or saved session to explore the live `Work progress` canvas
 
 ### Work progress workspace
 
-The left sidebar lists every agent pane, lifecycle controls, the Accounts & Budgets button, and active or saved inner sessions, while the top-right masthead badge displays cumulative spend alongside active runtime and any configured USD, token, or time budget caps. Both the sidebar and `Work progress` Agent team cards distinguish `running` (executing an LLM turn), `waiting` (0-token event wait on an in-flight background experiment, queued evaluation, blind `Checker` review, or live inner session), and `sleeping` (truly idle with no pending downstream work). Exploration cards and benchmark tables render full-workload `"valid"` gains in green and fast-screen `"reference"` gains in amber (ordered uniformly by `#0`'s condition sequence) so multi-tier screening progress stands out clearly without obscuring unmodified guard checks. Click any sidebar entry to switch panes; selecting a dormant or background member opens a foldable conversation history from Turn 1 with single-line speaker attribution, and selecting the Coordinator of a live child session or `--ssh` remote session connects directly to its native interactive CLI.
+The left sidebar lists every agent pane, lifecycle controls, the Accounts & Budgets button, and active or saved inner sessions, while the top-right masthead badge displays cumulative spend alongside active runtime and any configured USD, token, or time budget caps. Both the sidebar and `Work progress` Agent team cards distinguish `running` (executing an LLM turn), `waiting` (0-token event wait on an in-flight background experiment, queued evaluation, blind `Checker` review, or live inner session), and `sleeping` (truly idle with no pending downstream work). Exploration cards list up to three metrics in aligned columns (ordered by `#0`'s condition sequence), each led by its net change against the strongest measured parent (or `#0`), and color every measured row by meaning alone, even on unadopted cards: full `"valid"` evaluations read green when they rise, rose when they drop, and sky when flat, while fast-screen `"reference"` rows stay amber with a rose change on a drop. When a row compares against a parent other than `#0`, a right-hand column adds its semantically colored cumulative change against `#0` (for example `+1.03% #47  +20.8% #0`), and narrow cards fold that column first. A node's `Proposal` page shows its expected targets in the same aligned table as `Experiments`, comparing each target against its parents (strongest first) and `#0`; with several conditions, each condition name gets its own heading line and the numbers stay aligned across conditions, so long condition names never squeeze values into ellipses. Click any sidebar entry to switch panes; selecting a dormant or background member opens a foldable conversation history from Turn 1 with single-line speaker attribution, and selecting the Coordinator of a live child session or `--ssh` remote session connects directly to its native interactive CLI.
 
 Keyboard shortcuts when `Work progress` is focused:
 
@@ -410,13 +461,13 @@ Keyboard shortcuts when `Work progress` is focused:
 | `Esc` or `Backspace` | Return from an inner session view to its parent session |
 | `Ctrl+B` then `q` | Detach back to your shell while keeping active agents running |
 
-Inside Progress charts, the default active-runtime view pairs the score curve (with an aligned upper-right key-metric summary rail on widescreen viewports) with time-aligned member activity lanes underneath, showing which member worked on each node, benchmark compute windows, configured roles that stayed idle, Watchdog checks and interventions, offline pause boundaries, and outer-plus-inner lanes on two-layer workflow runs. You can also switch the X-axis across evaluation step, USD cost, LLM calls, total tokens, or experiment compute time, and click the PNG button to open a high-resolution chart in your OS viewer. On terminals without Kitty graphics (such as macOS Terminal.app or iTerm2), click any metric row in the Overview benchmark table to open its PNG chart directly.
+Inside Progress charts, the default active-runtime view pairs the score curve (with an aligned upper-right key-metric summary rail on widescreen viewports) with time-aligned member activity lanes underneath (one lane per seat, so a rotated `watchdog-1-2` continues on the `watchdog-1` lane), showing which member worked on each node, benchmark compute windows, configured roles that stayed idle, Watchdog checks and interventions, offline pause boundaries, and outer-plus-inner lanes on two-layer workflow runs. You can also switch the X-axis across evaluation step, USD cost, LLM calls, total tokens, or experiment compute time, and click the PNG button to open a high-resolution chart in your OS viewer. On terminals without Kitty graphics (such as macOS Terminal.app or iTerm2), click any metric name in the Overview benchmark table to open its PNG chart directly. The table keeps `#0` first and lays nodes out as columns while they fit the pane, then stacks `#0, #1, #2...` as rows with one column per metric once many nodes are measured, reflowing whenever you resize the terminal.
 
 ### Live report.md and charts
 
 ForeRSI refreshes `<output-dir>/<session>/report.md` and `report_assets/` automatically whenever nodes record measurements or branches settle:
 
 - Overview and metric progress: Summarizes the task goal, latest Watchdog report link, and baseline versus strongest verified score per condition.
-- Efficiency and cost: Breaks down active runtime, experiment compute time, deduplicated token usage across branch forks, call counts, and estimated USD spend by role, model, and node.
+- Efficiency and cost: Breaks down active runtime, experiment compute time, hot-reload and warm-reuse launch counts versus cold starts, startup-load versus active-evaluation seconds, deduplicated token usage across branch forks, call counts, and estimated USD spend by role, model, and node.
 - Explorations, knowledge, and measurements: Lists baseline, active, leading, mature, and recent nodes (full unpruned history lives in `explorations/lineage.sqlite3`), promoted knowledge articles, condition-grouped benchmark tables, and any pending resource cleanup notices.
 - Milestone and trajectory charts: Renders adopted milestone progression alongside the full search trajectory in animated SVG and high-DPI PNG formats, pairing active-runtime curves with synchronized per-member activity and spend lanes underneath and providing collapsible alternate views across active runtime and evaluation steps.

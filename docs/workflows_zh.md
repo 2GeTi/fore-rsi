@@ -38,7 +38,7 @@ BaseWorkflow（异步 Python 主循环）
 ```
 
 - `BaseWorkflow`：在异步 Python 中控制全局节奏，决定何时启动角色、下一轮发什么指令、何时结束会话。
-- `Workgroup`：把一组角色实例编入同一工作组，统一管理终端窗格、组内消息广播（`scope="workgroup"`）、成员身份与收件箱持久化以及成组回收（代码副本隔离则由独立目录或 `ExplorationPool` 检出路径负责）。
+- `Workgroup`：把一组角色实例编入同一工作组，统一管理终端窗格、`shared/messages/` 消息板记录与点对点 `scope="member"` 收件箱投递、成员身份与收件箱持久化以及成组回收（代码副本隔离则由独立目录或 `ExplorationPool` 检出路径负责）。
 - `step_models`：绑定在 `BaseAgent` 上的 Pydantic 数据模型。每轮执行时，ForeRSI 自动把目标模型暴露为本地回环 MCP 工具，校验提交字段并把类型化结果返回给 `await agent.ask(...)`。
 
 ## 编写并运行第一个工作流
@@ -187,7 +187,7 @@ super().__init__(
 )
 ```
 
-传入 `register_agent_tool` 的关键字参数（如 `author=self`）留在 Python 进程内，模型看到的工具参数只有 `note: str`。参数不符合要求时抛出 `ToolError`，模型会在同一轮内看到报错并修正重试。
+传入 `register_agent_tool` 的关键字参数（如 `author=self`）留在 Python 进程内，模型看到的工具参数只有 `note: str`。参数不符合要求时抛出 `ToolError`，模型会在同一轮内看到原因并修正重试；处理函数内抛出的常规参数校验、查找与文件读写异常也会自动保留异常类型和提示文本转为工具错误返回。
 
 ## 文件写到哪里
 
@@ -203,7 +203,7 @@ super().__init__(
 
 ## 基于 `TaskDefaultWorkflow` 定制领域工作流
 
-如果任务符合“多路并行探索 + 实验评测 + 盲审晋级”的模式，直接继承 `TaskDefaultWorkflow` 就能复用整套工作池。子类自带零密钥文献与代码检索工具（`research_search` 与 `research_fetch_fulltext`）、写入 `shared/research_corpus.md` 与 `shared/reference_landmarks.json` 的 `complete_primary_study` 流程、基于 `shared/` 的能力探针约定和节点反思机制，只需几行代码即可叠加领域提示词模板、内置知识库和提交校验：
+如果任务符合“多路并行探索 + 实验评测 + 盲审晋级”的模式，直接继承 `TaskDefaultWorkflow` 就能复用整套工作池。子类直接利用宿主原生搜索与命令行权限配合 `SharedCache` 拉取一手文献与仓库源码，并自带写入 `shared/research_corpus.md` 与 `shared/reference_landmarks.json` 的 `complete_primary_study` 流程、同主多单异步共租与秒级 `experiment_report.json` 交单、基于 `shared/` 的能力探针约定和节点反思机制，只需几行代码即可叠加领域提示词模板、内置知识库和提交校验：
 
 ```python
 from pathlib import Path
@@ -219,6 +219,9 @@ class KernelTaskWorkflow(TaskDefaultWorkflow):
     prompts_dirs: ClassVar[tuple[Path, ...]] = (
         PACKAGE_DIR / "prompts",
         *TaskDefaultWorkflow.prompts_dirs,
+    )
+    knowledge_bases: ClassVar[tuple[str | Path, ...]] = (
+        *TaskDefaultWorkflow.knowledge_bases,
     )
     knowledge_base_dirs: ClassVar[tuple[Path, ...]] = (
         PACKAGE_DIR / "knowledge_base",
@@ -242,9 +245,9 @@ class KernelTaskWorkflow(TaskDefaultWorkflow):
             raise WorkflowValidationError("请补充简明的实验结果摘要。")
 ```
 
-放在 `PACKAGE_DIR / "prompts"` 下的模板可以通过 `{% extends "task-default/explorer/exploration.j2" %}` 按需覆盖指定模板块。内置现场简报会在首屏对比前沿 `mature` 节点相对 `#0` 的累计净增删行数、最大修改模块体量变化以及各活跃槽位的实时增删行数与未跟踪文件数，支持等价减法梳理分支（`adopted_conditions=[]`）抑制多代膨胀。每个探索节点还会记录方法家族、外部一手引用，以及通过 `reusable_contributions` 留下的可复用资产（无论节点最终晋升或退役，也无需局限于专门的基础设施节点，涵盖 C/CUDA/Rust 重写、不同数学或算法写法、解耦模块、数据管线与诊断脚本路径），并在 `explorations/frontier_brief.md` 的全量历史中直接展示。基类的四个阶段提交钩子默认已校验父节点锚点、评测资源释放状态、`"valid"` 测量对应的非空 `artifacts/` 目录以及采纳工况的有效测量支撑。在子类中覆盖提交钩子时，先调用 `super()` 再对不合规提交抛出 `WorkflowValidationError`，即可让智能体在同一轮内修正重试；未捕获的运行期异常（包括 `json.JSONDecodeError` 等意外 `ValueError` 解析报错）则会在 1 ms 内把在线热切换的工作流回滚到上一版已验证快照。
+放在 `PACKAGE_DIR / "prompts"` 下的模板可以通过 `{% extends "task-default/explorer/exploration.j2" %}` 按需覆盖指定模板块。内置现场简报会在首屏并列展示前沿 `mature` 节点相对 `#0` 的累计净增删行数、最大修改模块体量变化、各活跃槽位的实时增删行数、当前生效的搜索树合流与卡点重学动态策略（`TaskConstraints` 中的 `max_inflight_syntheses`、`min_non_merge_nodes_between_syntheses` 与 `impasse_restudy_streak`，支持 `Coordinator` 与 `Watchdog` 按赛程态势在线调节），以及事前 `expected_value` 与实验测量值的直接对账。通过 `adopted_conditions=[]` 晋升的 `mature` 垫脚石节点（涵盖正确性与评测保真度 `fix bug` 修复、可复用诊断与评测基建、行为等价减法解耦，以及高上限新求解范式的首版干净骨架）会在 `explorations/frontier_brief.md` 中单独标注供后代继承，同时不会覆盖各正式工况的最高分领跑锚点；多组评测硬件并发时，`Experimenter` 优先把多组并行度吃满，再将富余候选共租到各自已持有的单元流水线上。每个探索节点还会记录方法家族、外部一手引用，以及通过 `reusable_contributions` 留下的可复用资产（无论节点最终晋升或退役，也无需局限于专门的基础设施节点，涵盖 C/CUDA/Rust 重写、不同数学或算法写法、解耦模块、数据管线与诊断脚本路径），并在 `explorations/frontier_brief.md` 的全量历史中直接展示。基类的四个阶段提交钩子默认已校验父节点锚点、评测资源释放状态、`"valid"` 测量对应的非空 `artifacts/` 目录以及采纳工况的有效测量支撑。在子类中覆盖提交钩子时，先调用 `super()` 再对不合规提交抛出 `WorkflowValidationError`，即可让智能体在同一轮内修正重试；未捕获的运行期异常（包括 `json.JSONDecodeError` 等意外 `ValueError` 解析报错）则会在 1 ms 内把在线热切换的工作流回滚到上一版已验证快照。
 
-如果某个 `BaseWorkflow` 子类需要默认携带可选的 Agent Skill，可以在类属性 `skills: ClassVar[tuple[str | Path, ...]] = (...)` 中声明技能短名、分类路径或相对目录，也可以在单次运行时通过命令行 `--skill` 传入。ForeRSI 会按显式路径、项目私有 `local/skills/`、用户私有 `~/.config/forersi/skills/` 与随包公共 `skills/` 的顺序解析目标，将技能物理快照至 `<session>/runtime/skills/`，并在保留用户本机默认技能的前提下原生挂载到 Pi、Claude Code、Codex、Antigravity 以及 `delegate_subagent` 中。在 `agent_team.roles` 配置里，`AgentAllocation` 还支持可选的 `specialty` 与 `skills` 字段，方便 Coordinator 为攻坚特定瓶颈的 `Explorer` 槽位分片挂载技能子集，同时让通用槽位保持开放；运行时会把各成员与各节点实际挂载的技能短名列表投影到 `runtime/agent_states.json` 与现场简报中，方便 `sidecar-watchdog` 直接对照 `<session>/runtime/skills/skills/` 下的 `SKILL.md` 核验团队是否真正用好了已挂载的方法，而独立盲审 `Checker`（`mounts_session_skills = False`）与 `forersi check` 只读走查不会挂载任务技能。
+如果某个 `BaseWorkflow` 子类需要默认携带可选技能或只读知识包，可在类属性 `skills` 与 `knowledge_bases` 中声明短名或相对目录（同时保留 `knowledge_base_dirs` 供包内 `knowledge_base/` 覆盖目录使用），也可在单次运行时通过 `--skill` 与 `--knowledge-base` 传入。ForeRSI 按显式路径、项目私有 `local/skills/` 与 `local/knowledge_bases/`、项目公共目录、用户配置目录及随包内置目录的五级顺序解析目标，将它们物理快照至 `<session>/runtime/skills/` 与 `<session>/runtime/knowledge_bases/`，并在 `--reference` 接力会话（以及托管内层会话的技能和额外非 `rsi-default` 知识包）中自动继承已有快照。编排团队时，Coordinator 可通过 `submit_task` 动态增挂可发现知识包，并按角色与分组点名分配 `skills` 和 `knowledge_bases` 子集，把评测、常驻环境复用或热加载以及性能诊断技能挂载给管理评测资源单元的 `Experimenter`，同时让专项探索分组只聚焦对应的技能与知识包索引（在 `-2`、`-3` 席位轮换时自动继承）。现场简报首屏会并列展示各角色已挂载的技能与知识包、`shared/` 下的诊断产物文件以及全场环境热复用与冷重启次数，方便主理人和巡检角色核对产物是否落盘；独立盲审 `Checker` 与 `forersi check` 只读走查始终不挂载任务技能与可选知识包。当进程内挂载巡检或盲审子工作流时，`send_team_message` 原生支持向子工作流成员收发消息，挂载态子工作流也会自动继承父工作流通过 `extra_role_tools` 提供的只读检查工具。
 
 如果任务需要在盲审通过之后再更新全局最佳产物，可以在 `<session>/shared/on_mature_promoted.py` 放置发布脚本，或在 `TaskDefaultWorkflow` 子类中覆盖 `async def on_mature_promoted(self, item: ExplorationItem) -> Path | None`。节点通过 `Checker` 盲审并在 `lineage.sqlite3` 中提交为 `mature` 后，默认实现会以会话目录为工作目录执行 `python <session>/shared/on_mature_promoted.py --session-dir <session_dir> --exploration-id <id> --workspace <workspace>`（同时传入环境变量 `FRSI_SESSION_DIR`、`FRSI_EXPLORATION_ID`、`FRSI_WORKSPACE` 与 `FRSI_ADOPTED_CONDITIONS`），并将标准输出与错误写入 `<session>/runtime/hooks/on_mature_promoted-<id>.log`。常规中途晋级会在后台串行执行该脚本，不阻塞 `Explorer` 槽位继续探索；带 `finish` 结项的最终晋级则会在会话写入结束状态前同步等待脚本跑完。当探索池中已经存在采纳了评测工况的 `mature` 领跑节点时，仅作为基础铺垫晋级的纯垫脚石节点（`adopted_conditions=[]`）会跳过该全局交付导出，避免覆盖当前最高分领跑者的交付产物；无标量工况的开放任务则每次晋级都会照常触发。脚本返回非零退出码时不会回滚 `mature` 状态，而是记录日志并通知 `Watchdog` 与 `Experimenter`。更多可覆盖方法可直接查看 `src/forersi/workflows/task/default/workflow.py` 中的 `TaskDefaultWorkflow` 类定义。
 

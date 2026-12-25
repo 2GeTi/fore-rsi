@@ -7,7 +7,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 [English](guide.md) | 简体中文
 
-本指南按实际上手顺序说明如何选对工作流、编写可复现的任务书、挂载自定义或私有技能、配置四个 CLI 后端、管理后台会话与弹性并发，以及阅读 `Work progress` 与 `report.md`。
+本指南按实际上手顺序说明如何选对工作流、编写可复现的任务书、挂载自定义或私有技能与知识包、配置四个 CLI 后端、管理后台会话与弹性并发，以及阅读 `Work progress` 与 `report.md`。
 
 - 初次安装与示例试跑：见[快速开始](../README_zh.md#快速开始)
 - 命令语法、参数默认值、退出码与目录结构：见 [CLI 参考](cli_zh.md)
@@ -136,7 +136,7 @@ forersi check --workflow task-inference --task my-task.md --skill ./my-skills
 
 ## 挂载自定义与私有技能
 
-只在 `my-task.md` 正文里提技能名字不会加载该技能。启动时在命令行传入 `--skill`，ForeRSI 才会定位各叶子目录下的 `SKILL.md` 并完整快照到会话目录 `<session>/runtime/skills/`，同时保留本机各 CLI 后端原有的全局默认技能。自定义 Python 工作流也可通过 `BaseWorkflow.skills` 预挂载技能，`task-inference` 就是用这种方式自动带上内置推理加速技能的。
+启动时在命令行传入 `--skill`，ForeRSI 会将对应叶子技能目录完整快照到 `<session>/runtime/skills/`，同时保留本机各 CLI 后端原有的全局默认技能。你也可以在任务书的团队分工中点名分配 `local/skills/` 或 `skills/` 下的可发现技能由 Coordinator 自动快照，通过 `--reference` 接力的新会话与托管内层会话也会自动继承已有快照。自定义 Python 工作流可通过 `BaseWorkflow.skills` 预挂载技能，`task-inference` 就是用这种方式自动带上内置推理加速技能的。
 
 ForeRSI 按以下优先级查找 `--skill` 目标（`SKILL.md` 头部写法与内置五项推理加速技能说明见[可选技能目录](../skills/README_zh.md)）：
 
@@ -185,6 +185,52 @@ forersi resume --session serving-opt --skill ./new-trace-skill --detach
 - Experimenter（1 槽位）：仅挂载 `cache-compile-and-warm-load`、
   `hot-reload-live-server` 与 `priv-cluster-runner`
 - Checker（1 槽位，跨家族模型）与 Watchdog（1 槽位）
+```
+
+## 挂载自定义与私有知识包
+
+启动时在命令行传入 `--knowledge-base`，ForeRSI 会将对应只读知识包物理快照至 `<session>/runtime/knowledge_bases/`，与单场会话运行期可写产出的 `<output-dir>/<session>/knowledge_base/` 清晰分开。Coordinator 在解析任务书时也会自动发现 `local/knowledge_bases/` 与 `knowledge_bases/` 下尚未挂载的可选知识包按需快照，`--reference` 接力会话则自动继承前序快照。内置工作流通过 `BaseWorkflow.knowledge_bases` 默认挂载配套知识包（`task-default` 挂载 `task-default`，`task-inference` 挂载 `task-inference` 与 `task-default`）。
+
+ForeRSI 按以下五级顺序查找 `--knowledge-base` 目标（双分支 `knowledge/index.md` 与 `meta-knowledge/index.md` 五段式结构说明见[知识包目录](../knowledge_bases/README_zh.md)）：
+
+| 存放位置 | Git 跟踪策略 | 典型用途 |
+| --- | --- | --- |
+| 显式路径（`./my-kb` 或 `/abs/path/to/kbs`） | 由调用方管理 | 直接挂载本地知识包目录，或传入父级分类目录自动展开其下全部叶子知识包 |
+| `local/knowledge_bases/` | 已由 `.gitignore` 忽略 | 在项目工作区内放置内部芯片参数、私有架构总结与调优经验，避免误提交（同名优先覆盖公共与内置包） |
+| 项目 `knowledge_bases/` | 由调用方管理 | 在自有项目仓库内共享团队公共知识包 |
+| `~/.config/forersi/knowledge_bases/`（Windows 为 `%APPDATA%\forersi\knowledge_bases`） | 仓库外部 | 在同一台机器的多个项目间复用个人或团队私有知识包 |
+| 随包内置 `knowledge_bases/` | 随仓库或安装包发行 | ForeRSI 内置的 `task-default`、`task-inference`、`rsi-default` 与 `forersi-maintain` 四套知识包 |
+
+启动时可按包名或目录路径同时挂载多个知识包，也可在 `forersi resume` 恢复时向已有会话增量追加：
+
+```bash
+forersi --session serving-opt \
+  --workflow task-inference \
+  --task my-task.md \
+  --knowledge-base sm90-serving \
+  --knowledge-base ./project-kb \
+  --detach
+```
+
+```bash
+forersi resume --session serving-opt --knowledge-base ./new-comm-kb --detach
+```
+
+### 按角色与 Explorer 分组差异化挂载知识包
+
+与技能分流对称，Coordinator 支持将已快照的知识包按探索席位差异化分配（独立盲审 `Checker` 与 `forersi check` 只读走查始终不挂载可选知识包）：
+
+- 未限定范围的席位默认全挂：角色或某组 `Explorer` 未指定知识包列表时，可读取当前会话挂载的全部知识包索引与 `<session>/knowledge_base/`。
+- 指定知识包列表的席位聚焦对应子集：为某组 `Explorer` 点名列出知识包名称后，该席位在首轮简报与各执行步骤只看到所分配知识包的索引加本场可写的 `<session>/knowledge_base/`，避免其他大型无关知识包分散注意力，并在上下文达到水位轮换至 `-2`、`-3` 继任席位时完整继承绑定。
+
+在 `my-task.md` 的团队分工小节与技能一并写明即可：
+
+```markdown
+## 团队分工
+- Explorer（共 3 槽位）：
+    - 1 名第一性原理槽位：仅挂载 `task-default` 知识包
+    - 1 名算子专项槽位：挂载 `task-inference` 与 `sm90-serving` 知识包
+    - 1 名全局综合槽位：挂载会话全部知识包
 ```
 
 ## 配置 Agent 后端
@@ -344,7 +390,7 @@ forersi resume --session /data/runs/sglang-round1
 <details>
 <summary>手动执行外部集群实验与解除资源清理受阻状态</summary>
 
-如果评测必须在隔离集群上由人工手动运行，可在当前在跑实验结束后让 Coordinator 将 Experimenter 配额设为 0。候选节点进入排队待测状态后，打开 `<output-dir>/<session>/explorations/<id>-<name>/record.md` 查看其代码目录与评测要求。跑完评测并确认测试进程退出后，在同目录写入实验说明 `experiment_report.md`（不超过 1 MiB）与结构化数据 `experiment_report.json`，随后在聊天窗通知 Coordinator 录入结果。
+如果评测必须在隔离集群上由人工手动运行，可在当前在跑实验结束后让 Coordinator 将 Experimenter 配额设为 0。候选节点进入排队待测状态后，打开 `<output-dir>/<session>/explorations/<id>-<name>/record.md` 查看其代码目录与评测要求。跑完评测并确认测试进程退出后，在同目录写入结构化数据 `experiment_report.json`（可选补充不超过 1 MiB 的实验说明 `experiment_report.md`），随后在聊天窗通知 Coordinator 录入结果。
 
 `experiment_report.json` 中每条测量记录的 `status` 取值含义如下：
 
@@ -357,13 +403,18 @@ forersi resume --session /data/runs/sglang-round1
 
 若某次实验中断时上报了 `resources_released: false`，系统会保留硬件占用标记并将节点标为待确认资源清理，防止后续实验撞上残留进程。登录机器确认进程、显卡与端口均已释放后，在聊天窗告知 Coordinator 已清理完毕即可放行排队实验，已有合格数据无需重跑。
 
-`experiment_report.json` 示例：
+包含启动复用模式、加载与有效压测耗时、磁盘剖析文件路径及实际执行命令的 `experiment_report.json` 示例：
 
 ```json
 {
   "exploration_id": "1",
   "experiment_summary": "C16 吞吐较 #0 提升 +14.2%",
   "resources_released": true,
+  "execution_mode": "hot_reload",
+  "startup_load_seconds": 3.2,
+  "active_eval_seconds": 28.5,
+  "profile_paths": ["artifacts/iter-1/trace_summary.json"],
+  "experiment_commands": ["python shared/run_bench.py --concurrency 16"],
   "measurements": [
     {
       "condition": "random, concurrency 16",
@@ -393,7 +444,7 @@ forersi resume --session /data/runs/sglang-round1
 
 ### Work progress 界面与快捷键
 
-左侧边栏列出所有角色对话窗格、运行状态按钮、账号与预算入口，以及内嵌或关联的子会话列表；右上角状态徽标同步展示累计花费、活跃运行时长及已配置的费用、Token 或时间预算上限。左侧边栏与 `Work progress` 的 Agent 团队拓扑卡片会明确区分 `运行中`（当前正在执行大模型回合）、`等待中`（零 Token 挂起等待后台在途实验、排队评测、独立 `Checker` 盲审或运行中的内层子会话唤醒）与 `休眠`（名下无任何在途等待工作的真正空闲态）。探索图节点卡片与实验对比表按 `#0` 声明的统一工况顺序排列，用绿色标示全量 `"valid"` 评测提升，用橘黄色标示 `"reference"` 快筛数值与相对 `#0` 或父节点的提升幅度。点击侧栏任意条目即可切换窗格：点击休眠或后台成员可从第 1 轮起按单行说话人前缀折叠浏览完整对话与工具记录，选中运行中的子会话或 `--ssh` 远端会话的 Coordinator 时则会按需直连其原生交互终端。
+左侧边栏列出所有角色对话窗格、运行状态按钮、账号与预算入口，以及内嵌或关联的子会话列表；右上角状态徽标同步展示累计花费、活跃运行时长及已配置的费用、Token 或时间预算上限。左侧边栏与 `Work progress` 的 Agent 团队拓扑卡片会明确区分 `运行中`（当前正在执行大模型回合）、`等待中`（零 Token 挂起等待后台在途实验、排队评测、独立 `Checker` 盲审或运行中的内层子会话唤醒）与 `休眠`（名下无任何在途等待工作的真正空闲态）。探索图节点卡片按 `#0` 声明的统一工况顺序，把最多三项指标排成对齐的几列，每行先给出相对最强已测父节点（或 `#0`）的净涨跌幅，并且只靠颜色表达含义，未采纳节点也一样：全量 `"valid"` 评测上升为绿色、下降为玫红、持平为青色，`"reference"` 快筛数值保持琥珀色，下降时涨跌幅转为玫红。当这一行比较的父节点不是 `#0` 时，最右侧还会按同一套配色对齐列出相对 `#0` 的累计变化（例如 `+1.03% #47  +20.8% #0`），卡片变窄时这一列最先收起。节点方案页的预期目标与实验数据页使用同一种对齐表格，依次对比各父节点（最强的排在最前）和 `#0`；多个工况时工况名单独占一行标题，各工况下的数值列上下严格对齐，再长的工况名也不会把数值挤成省略号。点击侧栏任意条目即可切换窗格：点击休眠或后台成员可从第 1 轮起按单行说话人前缀折叠浏览完整对话与工具记录，选中运行中的子会话或 `--ssh` 远端会话的 Coordinator 时则会按需直连其原生交互终端。
 
 在 `Work progress` 焦点下可直接使用的快捷键：
 
@@ -408,13 +459,13 @@ forersi resume --session /data/runs/sglang-round1
 | `Esc` 或 `Backspace` | 从子会话视图返回上一级父会话 |
 | `Ctrl+B` 松开再按 `q` | 退回当前 Shell 并保持运行中的团队继续在后台工作 |
 
-在进展曲线页中，默认的活跃时间视图会在得分曲线（宽屏下右上角对齐展示最优值、较基线涨幅、参考线与有效点数摘要栏）正下方对齐展示各角色成员的活动泳道，直观呈现每位成员负责的节点区间、实验评测占用窗口、已配置但未运行的角色、Watchdog 定期巡查与干预节点、离线暂停恢复边界，以及双层演进会话中的外层监督与内层任务联动轨迹。你也可以将横轴切换为评测步数、美元花费、模型调用次数、Token 总量或实验算力耗时，点击右上角高清图按钮即可用系统看图工具打开高清 PNG 图表。若当前终端不支持内联图形（如 macOS 自带 Terminal.app 或 iTerm2），点击概览页实验对比表的任意指标行即可直接打开对应 PNG 图表。
+在进展曲线页中，默认的活跃时间视图会在得分曲线（宽屏下右上角对齐展示最优值、较基线涨幅、参考线与有效点数摘要栏）正下方对齐展示各角色成员的活动泳道（同一席位一条泳道，轮换后的 `watchdog-1-2` 接在 `watchdog-1` 泳道上继续画），直观呈现每位成员负责的节点区间、实验评测占用窗口、已配置但未运行的角色、Watchdog 定期巡查与干预节点、离线暂停恢复边界，以及双层演进会话中的外层监督与内层任务联动轨迹。你也可以将横轴切换为评测步数、美元花费、模型调用次数、Token 总量或实验算力耗时，点击右上角高清图按钮即可用系统看图工具打开高清 PNG 图表。若当前终端不支持内联图形（如 macOS 自带 Terminal.app 或 iTerm2），点击概览页实验对比表里的任意指标名即可直接打开对应 PNG 图表。实验对比表始终把 `#0` 放在第一位：节点少、能在面板宽度内放下时节点作列；节点多到横排放不下时改为 `#0、#1、#2…` 竖排成行、每个指标一列，调整终端大小后自动重排。
 
 ### 实时 report.md 与进展图表
 
 每当节点测出新数据或分支结项时，ForeRSI 都会自动更新 `<output-dir>/<session>/report.md` 与 `report_assets/` 目录：
 
 - 任务概览与核心指标进展：汇总当前优化目标、最新巡查报告链接，以及各评测工况相对基线 `#0` 的最优成绩。
-- 效率与成本明细：按角色、模型与探索节点统计活跃运行时长、实验算力耗时、跨分支去重后的 Token 消耗、调用次数和预估美元花费。
+- 效率与成本明细：按角色、模型与探索节点统计活跃运行时长、实验算力耗时、热加载与常驻热复用相对冷启动的命中次数、启动加载与有效压测耗时占比、跨分支去重后的 Token 消耗、调用次数和预估美元花费。
 - 探索节点、知识库与实验对比：列出基线、活跃、领先、已晋升及近期尝试的关键节点（完整未裁剪历史保存在 `explorations/lineage.sqlite3`），连同已入库的知识条目、按工况分组的测量对比表，以及待确认资源清理提示。
 - 里程碑与搜索轨迹图：同时生成动态 SVG 与高清 PNG 图表，对比采纳主干里程碑与全量搜索轨迹，在按活跃时间展开的曲线下方同步绘出各成员工作区间与花费泳道，并在折叠块内附带按活跃时间和按评测步数排列的双横轴视图。

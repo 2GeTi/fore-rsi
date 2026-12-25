@@ -1,15 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Workflow-neutral non-compressed Live Working Register (`runtime/working_register.md`).
+"""Workflow-neutral non-compressed Live Working Register (`runtime/registers/<member>.md`).
 
 Maintains an in-place overwritten (zero chronological diary bloat, zero arbitrary line-count
-caps) live working register per session and appends a plain conversational closing note at the
-three 100% prefix-KV-cache-safe physical boundaries across all four CLI harnesses (`codex`,
-`claude_code`, `antigravity`, `pi`):
+caps) live working register isolated per active member (falling back to `runtime/working_register.md`
+when no member is specified) and appends a plain conversational closing note at the three 100%
+prefix-KV-cache-safe physical boundaries across all four CLI harnesses (`codex`, `claude_code`,
+`antigravity`, `pi`):
   1. The end of every small-step `StateGraph` prompt (`ExplorerPoolDriver`, `RsiDefaultWorkflow`,
      `ForersiMaintainWorkflow`);
-  2. The end of the next prompt dispatched after context compaction or reconnect (`BaseAgent`);
+  2. The end of the next prompt dispatched after context compaction (`BaseAgent`);
   3. The end of any mid-turn `BaseAgent.preempt_and_steer` factual update.
 """
 
@@ -25,25 +26,25 @@ from pathlib import Path
 
 from forersi.config import WorkflowConfig
 from forersi.utils.paths import write_private_text
-from forersi.utils.research_fetch import (
-    count_cached_corpus_entries,
-    extract_session_untested_leads,
-)
 from forersi.workflow_runtimes.exploration_pool import (
-    ACTIVE_EXPLORATION_STATUSES,
     EXPLORATION_DB_FILENAME,
     EXPLORATIONS_DIR_NAME,
     ExplorationItem,
     ExplorationPool,
     collect_workspace_code_footprint,
 )
-from forersi.workflow_runtimes.shared_docs import SHARED_DIR_NAME
+from forersi.workflow_runtimes.shared_docs import (
+    SHARED_DIR_NAME,
+    count_cached_corpus_entries,
+    extract_session_untested_leads,
+)
 from forersi.workflow_runtimes.telemetry_header import resolve_cache_subdirs
 from forersi.workflow_runtimes.types import BASELINE_ID
 from forersi.workflows.principles import PrincipleTopic, resolve_principle_paths
 
 __all__ = [
     "OPERATOR_INTENT_CONTEXT_HEADING",
+    "OPERATOR_INTENT_DELTA_HEADING",
     "PERIODIC_PRINCIPLE_REPLENISH_STRIDE",
     "STAGNATION_PRINCIPLE_REPLENISH_STEP",
     "WORKING_REGISTER_FILENAME",
@@ -53,33 +54,45 @@ __all__ = [
     "build_and_persist_working_register",
     "build_operator_intent_pointer_lines",
     "format_operator_intent_context_block",
+    "format_operator_intent_delta_block",
     "format_working_register_reminder",
     "match_sensitive_principle_paths",
     "read_active_operator_intent_lines",
+    "read_operator_intent_block_signatures",
     "read_operator_intent_snapshot",
     "should_replenish_full_principles",
     "working_register_path",
 ]
 
 OPERATOR_INTENT_CONTEXT_HEADING = WorkflowConfig.OPERATOR_INTENT_CONTEXT_HEADING
+OPERATOR_INTENT_DELTA_HEADING = "# Task Requirements Update (`shared/operator_intent.md` delta)"
 PERIODIC_PRINCIPLE_REPLENISH_STRIDE = 6
 STAGNATION_PRINCIPLE_REPLENISH_STEP = 4
 WORKING_REGISTER_FILENAME = "working_register.md"
+_WORKING_REGISTERS_DIR_NAME = "registers"
 WORKING_REGISTER_NOTE_FILENAME = "working_register_notes.md"
 WORKING_REGISTER_HEADING = WorkflowConfig.WORKING_REGISTER_HEADING
+_MEMBER_SLUG_SANITIZE_RE = re.compile(r"[^A-Za-z0-9_.-]+")
 PROBE_CMD_RE = re.compile(
     r"`([^`\n]{6,220})`|(?:^|\n)\s*(?:\$\s*)?((?:pytest|uv run|python|bash|mpirun|cargo|bench|eval|\./)[^\n]{2,200})",
     re.IGNORECASE,
 )
 
 
-def working_register_path(session_directory: Path) -> Path:
-    """Return `<session>/runtime/working_register.md`."""
-    return (
-        session_directory.expanduser().resolve()
-        / WorkflowConfig.RUNTIME_DIR_NAME
-        / WORKING_REGISTER_FILENAME
-    )
+def working_register_path(
+    session_directory: Path,
+    active_member: str | None = None,
+) -> Path:
+    """Return `<session>/runtime/registers/<member>.md` when `active_member` is given, else `runtime/working_register.md`."""
+    runtime_dir = session_directory.expanduser().resolve() / WorkflowConfig.RUNTIME_DIR_NAME
+    if active_member and active_member.strip():
+        slug = _MEMBER_SLUG_SANITIZE_RE.sub(
+            "--",
+            active_member.strip().strip("/"),
+        ).strip("-")
+        if slug:
+            return runtime_dir / _WORKING_REGISTERS_DIR_NAME / f"{slug}.md"
+    return runtime_dir / WORKING_REGISTER_FILENAME
 
 
 def match_sensitive_principle_paths(
@@ -227,8 +240,21 @@ def read_operator_intent_snapshot(session_dir: Path) -> tuple[Path, str, int, st
     return intent_path, digest, revision, raw_text
 
 
+_TASK_REVISION_UPDATE_HEADING_RE = re.compile(
+    r"^##\s+\[[^\]]+\]\s+Task revision #(\d+) update\b",
+    flags=re.IGNORECASE,
+)
+_REVISION_FILE_NUM_RE = re.compile(r"^revision_(\d+)$")
+_GENERIC_INTENT_BOILERPLATE_HEADINGS = frozenset(
+    {
+        "### follow-up checks",
+        "### required downstream expansion",
+    }
+)
+
+
 def read_active_operator_intent_lines(shared_dir: Path) -> list[str]:
-    """Read root task requirements plus active user updates across revisions without dropping middle sections."""
+    """Read root task requirements, active revision state, and live user notes without superseded revision bloat."""
     intent_path = shared_dir / "operator_intent.md"
     if not intent_path.is_file():
         return []
@@ -236,37 +262,274 @@ def read_active_operator_intent_lines(shared_dir: Path) -> list[str]:
         raw = intent_path.read_text(encoding="utf-8", errors="replace").strip()
         if not raw:
             return []
-        sections = [sec.strip() for sec in re.split(r"\n(?=##\s+)", raw) if sec.strip()]
-        kept_lines: list[str] = []
-        seen_directive_norms: set[str] = set()
-        for sec_idx, section in enumerate(sections):
-            sec_lines = [line.rstrip() for line in section.splitlines() if line.strip()]
-            if not sec_lines:
+        preamble, blocks = _split_intent_sections(raw)
+        if not blocks:
+            return [line.rstrip() for line in raw.splitlines() if line.strip()]
+
+        kept_lines: list[str] = [line.rstrip() for line in preamble.splitlines() if line.strip()]
+        seen_boilerplate_norms: set[str] = set()
+        root_block, _ = blocks[0]
+        kept_lines.extend(
+            _strip_duplicate_intent_boilerplate(
+                root_block,
+                seen_boilerplate_norms=seen_boilerplate_norms,
+            )
+        )
+        if len(blocks) == 1:
+            return kept_lines
+
+        rev_block_indices: list[tuple[int, int]] = []
+        for idx in range(1, len(blocks)):
+            head_line = blocks[idx][0].splitlines()[0].strip()
+            if rev_match := _TASK_REVISION_UPDATE_HEADING_RE.match(head_line):
+                rev_block_indices.append((idx, int(rev_match.group(1))))
+
+        latest_rev = _read_latest_task_revision_submission(shared_dir.parent)
+        anchor_rev_idx = rev_block_indices[-1][0] if rev_block_indices else -1
+        collapsed_nums = [num for _, num in rev_block_indices]
+        rev_index_map = dict(rev_block_indices)
+
+        raw_rev_bytes = sum(len(blocks[idx][0].encode("utf-8")) for idx, _ in rev_block_indices)
+        consolidated_rev_lines: list[str] | None = None
+        if len(rev_block_indices) > 1:
+            if latest_rev is not None:
+                candidate_lines = _format_consolidated_task_revision_lines(
+                    latest_rev_num=latest_rev[0],
+                    latest_submission=latest_rev[1],
+                    collapsed_rev_nums=collapsed_nums,
+                    root_text=root_block,
+                )
+                candidate_bytes = sum(len(ln.encode("utf-8")) + 1 for ln in candidate_lines)
+                if candidate_lines and candidate_bytes < raw_rev_bytes:
+                    consolidated_rev_lines = candidate_lines
+            else:
+                latest_rev_lines = _strip_duplicate_intent_boilerplate(
+                    blocks[anchor_rev_idx][0],
+                    seen_boilerplate_norms=set(seen_boilerplate_norms),
+                )
+                consolidated_rev_lines = [
+                    (
+                        f"- (Superseded intermediate task revisions #{collapsed_nums[0]}..#{collapsed_nums[-2]} "
+                        "omitted; full audit history remains on disk in `shared/operator_intent.md`.)"
+                    ),
+                    *latest_rev_lines,
+                ]
+
+        latest_goal_rev_idx = -1
+        if consolidated_rev_lines is None and len(rev_block_indices) > 1:
+            for idx, _ in rev_block_indices:
+                if any(
+                    ln.lstrip().startswith("- Updated `goal`:")
+                    for ln in blocks[idx][0].splitlines()
+                ):
+                    latest_goal_rev_idx = idx
+
+        seen_non_rev_bodies: set[str] = {" ".join(root_block.partition("\n")[2].split()).lower()}
+
+        for idx in range(1, len(blocks)):
+            full_block, _ = blocks[idx]
+            if idx in rev_index_map:
+                if consolidated_rev_lines is not None:
+                    if idx == anchor_rev_idx:
+                        kept_lines.extend(consolidated_rev_lines)
+                else:
+                    cleaned_rev = _strip_duplicate_intent_boilerplate(
+                        full_block,
+                        seen_boilerplate_norms=seen_boilerplate_norms,
+                    )
+                    if latest_goal_rev_idx != -1 and idx != latest_goal_rev_idx:
+                        cleaned_rev = [
+                            ln
+                            for ln in cleaned_rev
+                            if not ln.lstrip().startswith("- Updated `goal`:")
+                        ]
+                    if len(cleaned_rev) > 1:
+                        kept_lines.extend(cleaned_rev)
                 continue
-            if sec_idx == 0:
-                kept_lines.extend(sec_lines)
-                for ln in sec_lines:
-                    if not ln.lstrip().startswith("#"):
-                        seen_directive_norms.add(" ".join(ln.lstrip("-* ").split()).lower())
+
+            cleaned_block_lines = _strip_duplicate_intent_boilerplate(
+                full_block,
+                seen_boilerplate_norms=seen_boilerplate_norms,
+            )
+            if len(cleaned_block_lines) <= 1:
                 continue
-            sec_heading = sec_lines[0]
-            unique_body: list[str] = []
-            for ln in sec_lines[1:]:
-                stripped = ln.strip()
-                if stripped.startswith("###"):
-                    unique_body.append(ln)
-                    continue
-                norm = " ".join(stripped.lstrip("-* ").split()).lower()
-                if not norm or norm in seen_directive_norms:
-                    continue
-                seen_directive_norms.add(norm)
-                unique_body.append(ln)
-            non_subhead = [ln for ln in unique_body if not ln.strip().startswith("###")]
-            if non_subhead:
-                kept_lines.append(sec_heading)
-                kept_lines.extend(unique_body)
+            body_norm = " ".join(" ".join(ln.split()) for ln in cleaned_block_lines[1:]).lower()
+            if not body_norm or body_norm in seen_non_rev_bodies:
+                continue
+            seen_non_rev_bodies.add(body_norm)
+            kept_lines.extend(cleaned_block_lines)
         return kept_lines
     return []
+
+
+def _read_latest_task_revision_submission(
+    session_dir: Path,
+) -> tuple[int, Mapping[str, object]] | None:
+    """Return `(revision_number, task_submission_mapping)` for the latest `runtime/task/revision_*.json`."""
+    task_dir = session_dir / WorkflowConfig.RUNTIME_DIR_NAME / "task"
+    if not task_dir.is_dir():
+        return None
+    numbered: list[tuple[int, Path]] = []
+    for path in task_dir.glob("revision_*.json"):
+        if match := _REVISION_FILE_NUM_RE.match(path.stem):
+            numbered.append((int(match.group(1)), path))
+    if not numbered:
+        return None
+    rev_num, latest_path = max(numbered, key=lambda item: item[0])
+    with suppress(OSError, UnicodeDecodeError, json.JSONDecodeError):
+        payload = json.loads(latest_path.read_text(encoding="utf-8"))
+        if isinstance(payload, Mapping):
+            nested = payload.get("task_submission")
+            sub = nested if isinstance(nested, Mapping) else payload
+            if isinstance(sub, Mapping):
+                return rev_num, sub
+    return None
+
+
+def _strip_duplicate_intent_boilerplate(
+    block_text: str,
+    *,
+    seen_boilerplate_norms: set[str],
+) -> list[str]:
+    """Drop repeated generic `Follow-up checks` / `Required downstream expansion` template tails."""
+    raw_lines = [ln.rstrip() for ln in block_text.splitlines() if ln.strip()]
+    if not raw_lines:
+        return []
+    kept: list[str] = []
+    idx = 0
+    while idx < len(raw_lines):
+        line = raw_lines[idx]
+        low = line.strip().lower()
+        if low in _GENERIC_INTENT_BOILERPLATE_HEADINGS:
+            tail: list[str] = []
+            cursor = idx + 1
+            while cursor < len(raw_lines) and not raw_lines[cursor].lstrip().startswith("### "):
+                tail.append(raw_lines[cursor])
+                cursor += 1
+            norm_tail = " ".join(" ".join(t.split()) for t in tail).lower()
+            if not norm_tail or norm_tail in seen_boilerplate_norms:
+                idx = cursor
+                continue
+            seen_boilerplate_norms.add(norm_tail)
+            kept.append(line)
+            kept.extend(tail)
+            idx = cursor
+            continue
+        kept.append(line)
+        idx += 1
+    return kept
+
+
+def _format_consolidated_task_revision_lines(
+    *,
+    latest_rev_num: int,
+    latest_submission: Mapping[str, object],
+    collapsed_rev_nums: Sequence[int],
+    root_text: str,
+) -> list[str]:
+    """Render one authoritative active-revision block replacing superseded intermediate revision deltas."""
+    ordered = sorted(set(collapsed_rev_nums))
+    superseded = [num for num in ordered if num < latest_rev_num] or ordered[:-1]
+    if len(superseded) >= 2:
+        sup_clause = (
+            f" (superseding intermediate task revisions #{superseded[0]}..#{superseded[-1]})"
+        )
+    elif len(superseded) == 1:
+        sup_clause = f" (superseding intermediate task revision #{superseded[0]})"
+    else:
+        sup_clause = ""
+
+    root_norm = " ".join(root_text.split())
+    root_line_norms = {
+        " ".join(ln.lstrip("-* ").split())
+        for ln in root_text.splitlines()
+        if ln.strip() and not ln.strip().startswith("```")
+    }
+    body_lines: list[str] = []
+    goal_now = str(latest_submission.get("goal") or "").strip()
+    if goal_now and " ".join(goal_now.split()) not in root_norm:
+        body_lines.append(f"- Active `goal`: {goal_now}")
+
+    constraints = latest_submission.get("constraints")
+    if isinstance(constraints, Mapping):
+        stops = constraints.get("stop_conditions")
+        if isinstance(stops, list) and stops:
+            for cond in stops:
+                cond_str = str(cond).strip()
+                if cond_str and " ".join(cond_str.split()) not in root_norm:
+                    body_lines.append(f"- Active stop condition: {cond_str}")
+        common = constraints.get("common_constraints")
+        if isinstance(common, Mapping) and common:
+            for key, val in common.items():
+                val_str = str(val).strip()
+                if val_str and " ".join(val_str.split()) not in root_norm:
+                    body_lines.append(f"- Active constraint (`{key}`): {val_str}")
+
+    raw_comments = latest_submission.get("task_comments")
+    comment_items: list[str] = []
+    if isinstance(raw_comments, str) and raw_comments.strip():
+        comment_items = [raw_comments.strip()]
+    elif isinstance(raw_comments, Sequence) and not isinstance(raw_comments, str | bytes):
+        comment_items = [
+            item.strip() for item in raw_comments if isinstance(item, str) and item.strip()
+        ]
+    new_comments: list[str] = []
+    for item in comment_items:
+        if " ".join(item.split()) in root_norm:
+            continue
+        substantive_lines = [
+            " ".join(sub.lstrip("-* ").split())
+            for sub in item.splitlines()
+            if sub.strip() and not sub.strip().startswith("```")
+        ]
+        if len(substantive_lines) >= 4:
+            overlap = sum(1 for ln in substantive_lines if ln in root_line_norms)
+            if overlap / len(substantive_lines) >= 0.85:
+                continue
+        new_comments.append(item)
+    if new_comments:
+        body_lines.append("Active `task_comments`:")
+        for item in new_comments:
+            body_lines.extend(
+                f"- {sub}" if sub_idx == 0 else f"  {sub}"
+                for sub_idx, sub in enumerate(item.splitlines())
+                if sub.strip()
+            )
+
+    if not body_lines:
+        return []
+    heading = (
+        f"## [Active revision #{latest_rev_num}] Consolidated task revision updates{sup_clause}"
+    )
+    return [heading, *body_lines]
+
+
+def _split_intent_sections(raw_text: str) -> tuple[str, list[tuple[str, str]]]:
+    """Split `operator_intent.md` into `(preamble, [(full_section_block, body_signature), ...])`."""
+    parts = re.split(r"(?m)(?=^## \[)", raw_text)
+    preamble = ""
+    blocks: list[tuple[str, str]] = []
+    for part in parts:
+        cleaned = part.strip()
+        if not cleaned:
+            continue
+        if cleaned.startswith("## ["):
+            _, _, body = cleaned.partition("\n")
+            blocks.append((cleaned, " ".join(body.split())))
+        elif not preamble:
+            preamble = cleaned
+    return preamble, blocks
+
+
+def read_operator_intent_block_signatures(raw_text: str) -> tuple[str, ...]:
+    """Return normalized body signatures for all `## [...]` entries in `operator_intent.md`."""
+    if not raw_text.strip():
+        return ()
+    preamble, blocks = _split_intent_sections(raw_text)
+    if blocks:
+        return tuple(sig for _, sig in blocks if sig)
+    norm_preamble = " ".join(preamble.split())
+    return (norm_preamble,) if norm_preamble else ()
 
 
 def format_operator_intent_context_block(session_dir: Path) -> tuple[str, str]:
@@ -287,6 +550,37 @@ def format_operator_intent_context_block(session_dir: Path) -> tuple[str, str]:
         f"{body}"
     )
     return block, digest
+
+
+def format_operator_intent_delta_block(
+    session_dir: Path,
+    *,
+    delivered_blocks: Sequence[str],
+) -> tuple[str, str, tuple[str, ...]]:
+    """Render only newly added or modified `## [...]` blocks for mid-session uncompacted updates."""
+    intent_path, digest, revision, full_text = read_operator_intent_snapshot(session_dir)
+    if not full_text:
+        return "", "", ()
+    current_sigs = read_operator_intent_block_signatures(full_text)
+    if not delivered_blocks:
+        full_block, _ = format_operator_intent_context_block(session_dir)
+        return full_block, digest, current_sigs
+    _, blocks = _split_intent_sections(full_text)
+    if not blocks:
+        full_block, _ = format_operator_intent_context_block(session_dir)
+        return full_block, digest, current_sigs
+    delivered_set = set(delivered_blocks)
+    delta_sections = [full_sec for full_sec, sig in blocks if sig and sig not in delivered_set]
+    if not delta_sections:
+        return "", digest, current_sigs
+    rev_clause = f"revision={revision}, " if revision > 0 else ""
+    delta_body = "\n\n".join(delta_sections).strip()
+    rendered = (
+        f"{OPERATOR_INTENT_DELTA_HEADING}\n"
+        f"- Source: `{intent_path}` ({rev_clause}sha256=`{digest}`)\n\n"
+        f"{delta_body}"
+    )
+    return rendered, digest, current_sigs
 
 
 def build_operator_intent_pointer_lines(session_dir: Path) -> list[str]:
@@ -355,15 +649,30 @@ def collect_pool_register_state(
             baseline_lines = raw_total
 
     target_ws = active_workspace_override
+    target_prefix = "Active workspace"
     target_label = "worktree"
     target_static_fp: str | None = None
-    if target_ws is None:
+    if target_ws is not None:
+        resolved_override = target_ws.expanduser().resolve()
+        matched_item = next(
+            (
+                it
+                for it in reversed(items)
+                if it.exploration_id is not None
+                and it.code_workspace_path
+                and Path(it.code_workspace_path).expanduser().resolve() == resolved_override
+            ),
+            None,
+        )
+        if matched_item is not None and matched_item.exploration_id is not None:
+            target_label = f"#{matched_item.exploration_id}"
+    else:
         lead_item = next(
             (
                 it
                 for it in reversed(items)
                 if it.exploration_id != BASELINE_ID
-                and it.status in (*ACTIVE_EXPLORATION_STATUSES, "mature")
+                and it.status == "mature"
                 and it.code_workspace_path
                 and Path(it.code_workspace_path).is_dir()
             ),
@@ -371,6 +680,11 @@ def collect_pool_register_state(
         )
         if lead_item is not None and lead_item.code_workspace_path:
             target_ws = Path(lead_item.code_workspace_path)
+            target_prefix = (
+                "Baseline workspace"
+                if lead_item.exploration_id == BASELINE_ID
+                else "Latest mature frontier workspace"
+            )
             target_label = f"#{lead_item.exploration_id}"
             if lead_item.status in ("mature", "retired"):
                 target_static_fp = (
@@ -398,7 +712,7 @@ def collect_pool_register_state(
             else ""
         )
         footprint_lines.append(
-            f"- Workspace `{target_label}` (`{target_ws}`): {fp['source_files']} source files, "
+            f"- {target_prefix} `{target_label}` (`{target_ws}`): {fp['source_files']} source files, "
             f"{fp['total_lines']} total lines{delta_clause} | Largest files: {top_desc}"
         )
 
@@ -551,7 +865,7 @@ def build_and_persist_working_register(
             lines.append(f"- `{std_path}`")
 
     rendered = "\n".join(lines).rstrip() + "\n"
-    reg_file = working_register_path(resolved_session)
+    reg_file = working_register_path(resolved_session, active_member)
     with suppress(OSError):
         reg_file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         write_private_text(reg_file, rendered)
@@ -589,6 +903,7 @@ def format_working_register_reminder(
     *,
     reanchor_paths: Sequence[Path] = (),
     require_self_read: bool = False,
+    compacted: bool = False,
 ) -> str:
     """Render `register_markdown` as a clean tail section preserving prefix KV-cache."""
     cleaned = register_markdown.strip()
@@ -597,16 +912,63 @@ def format_working_register_reminder(
     self_check_line = ""
     if require_self_read and reanchor_paths:
         joined = ", ".join(f"`{p}`" for p in reanchor_paths)
-        self_check_line = (
-            "\n\nBefore you settle this step: because context compacted or you are touching "
-            "core code, prompt, or doc files, use `git diff` only to locate changed paths and "
-            f"read {joined} in full alongside `shared/operator_intent.md`, the complete post-edit "
-            "target modules (plus their callers and consumers), full rendered prompts or doc "
-            "sections outside the diff, and raw runtime outputs in `artifacts/`. Share your "
-            "concrete findings and budget-versus-gap judgment plainly in your reply, then call "
-            "the active step exit tool in this same turn."
-        )
+        if compacted:
+            self_check_line = (
+                "\n\nBefore you settle this step: because your context just compacted (with active "
+                "`shared/operator_intent.md` requirements included inline above), use `git diff` "
+                f"only to locate changed paths and re-open {joined} as needed alongside the "
+                "complete post-edit target modules (plus their callers and consumers), full "
+                "rendered prompts or doc sections outside the diff, and raw runtime outputs in "
+                "`artifacts/`. Share your concrete technical findings plainly in your reply, then "
+                "call the active step exit tool in this same turn."
+            )
+        else:
+            self_check_line = (
+                "\n\nBefore you settle this step: because you are touching core code, prompt, or "
+                f"doc files, use `git diff` only to locate changed paths and read {joined} in full "
+                "(plus `shared/operator_intent.md` if not already fresh in context), the complete "
+                "post-edit target modules (plus their callers and consumers), full rendered "
+                "prompts or doc sections outside the diff, and raw runtime outputs in "
+                "`artifacts/`. Share your concrete technical findings plainly in your reply, then "
+                "call the active step exit tool in this same turn."
+            )
     return f"{cleaned}{self_check_line}"
+
+
+def _build_compact_working_register_pointer(
+    session_directory: Path,
+    *,
+    active_step: str | None,
+    active_member: str | None,
+    compaction_events: int,
+    dynamic_sections: Sequence[tuple[str, Sequence[str]]],
+) -> str:
+    """Build a 2-4 line disk-pointer tail for uncompacted ordinary intermediate steps."""
+    resolved_session = session_directory.expanduser().resolve()
+    reg_file = working_register_path(resolved_session, active_member)
+    focus_bits: list[str] = [f"session=`{resolved_session.name}`"]
+    if active_member:
+        focus_bits.append(f"member=`{active_member}`")
+    if active_step:
+        focus_bits.append(f"step=`{active_step}`")
+    focus_bits.append(f"compactions={compaction_events}")
+    focus_bits.append(f"register=`{reg_file}`")
+    lines: list[str] = [
+        WORKING_REGISTER_HEADING,
+        "- Live focus: " + " | ".join(focus_bits),
+    ]
+    intent_lines = build_operator_intent_pointer_lines(resolved_session)
+    if intent_lines:
+        lines.extend(intent_lines)
+    for _, sec_rows in dynamic_sections[:1]:
+        added = 0
+        for row in sec_rows:
+            if row and row.strip():
+                lines.append(row.rstrip())
+                added += 1
+                if added >= 2:
+                    break
+    return "\n".join(lines)
 
 
 def append_working_register_reminder(
@@ -626,7 +988,7 @@ def append_working_register_reminder(
     default_topics: Sequence[PrincipleTopic] = (),
     items: Sequence[ExplorationItem] | None = None,
 ) -> str:
-    """Build/persist the session working register and append it to the tail of `prompt`."""
+    """Persist `runtime/working_register.md` on disk and append full or compact pointer tail."""
     if WORKING_REGISTER_HEADING in prompt:
         return prompt
     register_md, reanchor_paths = build_and_persist_working_register(
@@ -644,11 +1006,24 @@ def append_working_register_reminder(
         default_topics=default_topics,
         items=items,
     )
+    has_steers = any(s and s.strip() for s in latest_steers)
+    tail_body = (
+        register_md
+        if (compaction_reanchor_due or has_steers)
+        else _build_compact_working_register_pointer(
+            session_directory,
+            active_step=active_step,
+            active_member=active_member,
+            compaction_events=compaction_events,
+            dynamic_sections=dynamic_sections,
+        )
+    )
     require_read = bool(compaction_reanchor_due or touched_paths or planned_paths)
     reminder = format_working_register_reminder(
-        register_md,
+        tail_body,
         reanchor_paths=reanchor_paths,
         require_self_read=require_read,
+        compacted=compaction_reanchor_due,
     )
     if not reminder:
         return prompt

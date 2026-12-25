@@ -194,6 +194,7 @@ def build_maintain_blind_check_header(
     base_header = build_zero_prose_telemetry_header(
         workflow.session_directory,
         candidate_ids=candidate_ids,
+        include_spend=False,
     )
     orphan_summary = (
         format_human_list(orphan_new_files, empty="none", code=True) if orphan_new_files else "none"
@@ -215,6 +216,7 @@ def build_slice_relay_turn1_briefing(
     candidate_id: str,
     worktree_path: Path,
     summary_of_evidence: str,
+    active_member: str | None = None,
 ) -> Turn1Briefing:
     """Build a 4-section clean-boundary `Turn1Briefing` (zero code recipes) for same-worktree relay."""
     planned = load_planned_slices(workflow)
@@ -225,7 +227,9 @@ def build_slice_relay_turn1_briefing(
             fact=f"Preserved active candidate `#{candidate_id}` Git worktree with completed slice edits intact.",
         ),
     ]
-    register_file = working_register_path(workflow.session_directory)
+    register_file = working_register_path(workflow.session_directory, active_member)
+    if not register_file.is_file():
+        register_file = working_register_path(workflow.session_directory)
     if register_file.is_file():
         facts.append(
             VerifiedFact(

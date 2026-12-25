@@ -65,8 +65,8 @@ CORE_HANDOFF_PRINCIPLES: tuple[str, ...] = (
     "`shared/operator_intent.md`, complete post-edit target modules (`<= 800` lines in parallel) "
     "plus upstream callers and downstream consumers end to end, full rendered prompts and doc "
     "chapters outside the diff, raw `artifacts/` behavior distributions and logs, and primary "
-    "principle/style files; share your concrete findings and budget-versus-gap pacing against the "
-    "session budget (default `$80`) plainly and call the step exit tool in that same turn.",
+    "principle/style files; share your concrete technical findings plainly and call the step exit "
+    "tool in that same turn.",
     "Study official framework tutorials first, stand on the highest permissible floor, and train "
     "thoroughly to the expected target level: before coding or reviewing, study the target language, "
     "framework, or solver's official tutorial and flagship ecosystem primitives rather than inventing "
@@ -418,21 +418,28 @@ def render_turn1_briefing_markdown(
 
 
 def build_agent_compaction_note(agent: BaseAgent, *, max_bytes: int = 1024) -> str:
-    """Build a compact (`<= 1 KB`) natural on-disk re-anchor reminder after compaction or reconnect."""
+    """Build a compact (`<= 1 KB`) natural re-anchor reminder after genuine context compaction."""
     msg = (
-        "Your earlier conversation context was just compacted or reconnected. Re-open "
-        "`shared/operator_intent.md`, the primary source/artifact/log files you are working on, "
-        "and the relevant principle guides on disk before acting so no task requirements or "
-        "verified facts are lost."
+        "Your earlier conversation context was just compacted. Active task requirements from "
+        "`shared/operator_intent.md` are included inline below; re-open as needed the primary "
+        "source, artifact, or log files you are working on and the relevant principle guides on "
+        "disk before acting so verified facts stay exact."
     )
     head = format_agent_focus_headline(agent, msg)
-    return render_turn1_briefing_markdown(
-        head,
-        (),
-        agent.compaction_reanchor_paths(),
-        include_core_principles=False,
-        max_bytes=max_bytes,
-    )
+    refs = list(agent.compaction_reanchor_paths())
+    if not refs:
+        return utf8_clip(head, max_bytes)
+    prefix = "Session reference files on disk (open as needed): "
+    head_bytes = len(head.encode("utf-8"))
+    if head_bytes + 2 + len(prefix.encode("utf-8")) >= max_bytes:
+        return utf8_clip(head, max_bytes)
+    footer_cap = max_bytes - head_bytes - 2
+    kept = list(refs)
+    footer = prefix + ", ".join(f"`{p}`" for p in kept)
+    while len(kept) > 1 and len(footer.encode("utf-8")) > footer_cap:
+        kept.pop()
+        footer = prefix + ", ".join(f"`{p}`" for p in kept) + f" (+{len(refs) - len(kept)} more)"
+    return utf8_clip(f"{head}\n\n{utf8_clip(footer, footer_cap)}", max_bytes)
 
 
 def observe_agent_prompt_tokens(
@@ -858,6 +865,10 @@ def extract_probe_and_cache_anchors(agent: BaseAgent) -> tuple[str, ...]:
         repos = getattr(cache, "repos_dir", None)
         if lit is not None or repos is not None:
             anchors.append(f"- Cache anchors: literature=`{lit}`, repos=`{repos}`")
+    mounted_kbs = agent.mounted_knowledge_bases()
+    if mounted_kbs:
+        kb_items = ", ".join(f"`{kb.slug}` (`{kb.directory}`)" for kb in mounted_kbs)
+        anchors.append(f"- Mounted seat knowledge bases: {kb_items}")
 
     cmd_re = re.compile(
         r"`([^`\n]{6,160})`|(?:^|\n)\s*(?:\$\s*)?((?:pytest|uv run|python|bash|mpirun|cargo|bench|eval|\./)[^\n]{2,140})",

@@ -14,7 +14,7 @@ impl App {
     }
 
     pub(crate) fn session_snapshot(&self) -> SessionSnapshot {
-        self.session_snapshot_with_pane_info(Self::pane_info)
+        self.session_snapshot_with_pane_info(Self::pane_runtime_info)
     }
 
     pub(crate) fn session_metadata_snapshot(&self) -> SessionSnapshot {

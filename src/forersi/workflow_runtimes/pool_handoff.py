@@ -152,8 +152,9 @@ def extract_recent_operator_intent_lines(intent_path: Path) -> list[str]:
             (
                 f"- Task requirements (`{resolved}`, {rev_clause}"
                 f"sha256=`{digest}`, {len(raw_bytes):,} bytes{entries_clause}): "
-                f"read `{resolved}` in full on Turn 1 and after any compaction or "
-                "task update so the user's exact goal, context, and acceptance checks stay clear."
+                "delivered in full on Turn 1 and re-injected automatically after any context "
+                "compaction, rotation, reset, or task update; re-open on disk anytime you want "
+                "to check exact wording."
             )
         ]
     return []

@@ -1303,6 +1303,18 @@ fn fore_rsi_sidebar_footer_actions_and_bilingual_chrome() {
             })
             .collect()
     };
+    // Row index of a sidebar member showing `name` followed by `state`, plus the terminal cell
+    // where `state` starts, so assertions check the shared state column rather than spacing.
+    let member_row = |rows: &[String], name: &str, state: &str| -> Option<(usize, usize)> {
+        rows.iter().enumerate().find_map(|(index, row)| {
+            let name_end = row.find(&format!("{name} "))? + name.len();
+            let state_start = name_end + row[name_end..].find(state)?;
+            row[name_end..state_start]
+                .chars()
+                .all(|ch| ch == ' ')
+                .then(|| (index, UnicodeWidthStr::width(&row[..state_start])))
+        })
+    };
 
     super::render::sidebar_fore_rsi::with_test_ui_language_path(&ui_lang_path, || {
         let mut config = ClientShellConfig::from_config(&Config::default());
@@ -1485,13 +1497,18 @@ fn fore_rsi_sidebar_footer_actions_and_bilingual_chrome() {
         assert!(state.hits.sidebar_detach.right() < state.hits.global_launcher.x);
         let en_text = en_rows.join("\n");
         assert!(en_text.contains("global"));
-        assert!(en_text.contains("coordinator  running"));
-        assert!(en_text.contains("○ designer-1  waiting"), "{en_text}");
+        let (_, coordinator_state_x) =
+            member_row(&en_rows, "coordinator", "running").expect("coordinator row");
+        let (designer_row, designer_state_x) =
+            member_row(&en_rows, "designer-1", "waiting").expect("designer-1 row");
+        assert_eq!(coordinator_state_x, designer_state_x, "{en_text}");
+        assert!(en_rows[designer_row].contains("○ designer-1"), "{en_text}");
+        // A name too long for the space left of the state column is ellipsized; the column holds.
+        let (_, experimenter_state_x) =
+            member_row(&en_rows, "experimente…", "waiting").expect("truncated experimenter row");
+        assert_eq!(experimenter_state_x, designer_state_x, "{en_text}");
         let en_buf = en_frame.to_ratatui_buffer().expect("english buffer");
-        let designer_row = en_rows
-            .iter()
-            .position(|row| row.contains("designer-1  waiting"))
-            .expect("designer-1 row") as u16;
+        let designer_row = designer_row as u16;
         assert_eq!(en_buf[(2, designer_row)].fg, state.config.palette.teal);
         assert!(en_text.contains("[EN/中]"), "{en_text}");
         assert!(en_text.contains("[detach]"), "{en_text}");
@@ -1541,31 +1558,40 @@ fn fore_rsi_sidebar_footer_actions_and_bilingual_chrome() {
         let zh_rows = rendered_lines(&zh_frame);
         let zh_text = zh_rows.join("\n");
         let zh_buf = zh_frame.to_ratatui_buffer().expect("chinese buffer");
-        let watchdog_row = zh_rows
-            .iter()
-            .position(|row| row.contains("watchdog-1  休眠"))
-            .expect("watchdog-1 row") as u16;
+        // At the default width every name still fits beside the full words, so all rows share one
+        // full-word column.
+        let (watchdog_row, watchdog_state_x) =
+            member_row(&zh_rows, "watchdog-1", "休眠").expect("watchdog-1 row");
+        let watchdog_row = watchdog_row as u16;
         assert_eq!(zh_buf[(2, watchdog_row)].fg, state.config.palette.mauve);
         assert_eq!(zh_buf[(5, watchdog_row)].fg, state.config.palette.mauve);
         assert!(zh_text.contains("◈ 工作进展"), "{zh_text}");
         assert!(zh_text.contains("全局"), "{zh_text}");
-        assert!(zh_text.contains("coordinator  运行中"), "{zh_text}");
         assert!(zh_text.contains("巡检池"), "{zh_text}");
-        assert!(zh_text.contains("watchdog-1  休眠"), "{zh_text}");
         assert!(zh_text.contains("监督池"), "{zh_text}");
-        assert!(zh_text.contains("supervisor-1  运行中"), "{zh_text}");
         assert!(zh_text.contains("设计池"), "{zh_text}");
-        assert!(zh_text.contains("○ designer-1  等待中"), "{zh_text}");
         assert!(zh_text.contains("实验池"), "{zh_text}");
-        let exp1_pos = zh_text
-            .find("experimenter-1  休眠")
-            .expect("experimenter-1 row");
-        let exp2_pos = zh_text
-            .find("experimenter-2 等待中")
-            .expect("experimenter-2 row");
-        assert!(exp1_pos < exp2_pos, "{zh_text}");
         assert!(zh_text.contains("探索池"), "{zh_text}");
-        assert!(zh_text.contains("explorer-1  就绪"), "{zh_text}");
+        let zh_members = [
+            ("coordinator", "运行中"),
+            ("supervisor-1", "运行中"),
+            ("designer-1", "等待中"),
+            ("experimenter-1", "休眠"),
+            ("experimenter-2", "等待中"),
+            ("explorer-1", "就绪"),
+        ];
+        let mut zh_member_rows = Vec::new();
+        for (name, full_state) in zh_members {
+            let (row, state_x) = member_row(&zh_rows, name, full_state)
+                .unwrap_or_else(|| panic!("{name} row:\n{zh_text}"));
+            assert_eq!(state_x, watchdog_state_x, "{name}:\n{zh_text}");
+            zh_member_rows.push(row);
+        }
+        assert!(zh_member_rows[3] < zh_member_rows[4], "{zh_text}");
+        assert!(
+            zh_rows[zh_member_rows[2]].contains("○ designer-1"),
+            "{zh_text}"
+        );
         assert!(zh_text.contains("[EN/中文]"), "{zh_text}");
         assert!(zh_text.contains("[后台]"), "{zh_text}");
         assert!(zh_text.contains("[菜单]"), "{zh_text}");
@@ -1580,18 +1606,21 @@ fn fore_rsi_sidebar_footer_actions_and_bilingual_chrome() {
             .compose(106, 30)
             .expect("compose wide chinese footer")
             .frame;
-        let zh_wide_text = rendered_lines(&zh_wide_frame).join("\n");
+        let zh_wide_rows = rendered_lines(&zh_wide_frame);
+        let zh_wide_text = zh_wide_rows.join("\n");
         assert!(zh_wide_text.contains("[EN/中文]"), "{zh_wide_text}");
         assert!(zh_wide_text.contains("[后台运行]"), "{zh_wide_text}");
         assert!(zh_wide_text.contains("[菜单]"), "{zh_wide_text}");
-        assert!(
-            zh_wide_text.contains("experimenter-2  等待中"),
-            "{zh_wide_text}"
-        );
+        // Once every name fits beside them, the full words return in the same aligned column.
+        let (_, wide_experimenter_x) =
+            member_row(&zh_wide_rows, "experimenter-2", "等待中").expect("wide experimenter-2 row");
+        let (_, wide_coordinator_x) =
+            member_row(&zh_wide_rows, "coordinator", "运行中").expect("wide coordinator row");
+        assert_eq!(wide_experimenter_x, wide_coordinator_x, "{zh_wide_text}");
         state.sidebar_width = 26;
         state.sidebar_width_manual = false;
 
-        // Expired login projects `"auth_required"` (`coordinator  需登录`) onto Coordinator in sidebar.
+        // Expired login projects `"auth_required"` (`需登录`) onto Coordinator in sidebar.
         let mut auth_snap = snap.clone();
         auth_snap.panes[1]
             .tokens
@@ -1607,8 +1636,12 @@ fn fore_rsi_sidebar_footer_actions_and_bilingual_chrome() {
             .compose(106, 30)
             .expect("compose auth-required sidebar")
             .frame;
-        let auth_text = rendered_lines(&auth_frame).join("\n");
-        assert!(auth_text.contains("coordinator  需登录"), "{auth_text}");
+        let auth_rows = rendered_lines(&auth_frame);
+        let auth_text = auth_rows.join("\n");
+        assert!(
+            member_row(&auth_rows, "coordinator", "需登录").is_some(),
+            "{auth_text}"
+        );
 
         // When `forersi_session_dir` is present (`⚙ 账号与预算` visible), `auth_required` routes
         // `(需登录)` exclusively onto `! 账号与预算 (需登录)` rather than member rows.
@@ -1635,10 +1668,11 @@ fn fore_rsi_sidebar_footer_actions_and_bilingual_chrome() {
             .compose(106, 30)
             .expect("compose budget-bar auth-required sidebar")
             .frame;
-        let budget_auth_text = rendered_lines(&budget_auth_frame).join("\n");
+        let budget_auth_rows = rendered_lines(&budget_auth_frame);
+        let budget_auth_text = budget_auth_rows.join("\n");
         assert!(
             budget_auth_text.contains("! 账号与预算 (需登录)")
-                && !budget_auth_text.contains("coordinator  需登录"),
+                && member_row(&budget_auth_rows, "coordinator", "需登录").is_none(),
             "{budget_auth_text}"
         );
 
@@ -1669,14 +1703,17 @@ fn fore_rsi_sidebar_footer_actions_and_bilingual_chrome() {
             .compose(106, 24)
             .expect("compose focused progress")
             .frame;
-        let focused_zh_text = rendered_lines(&focused_zh_frame).join("\n");
+        let focused_zh_rows = rendered_lines(&focused_zh_frame);
+        let focused_zh_text = focused_zh_rows.join("\n");
         assert!(focused_zh_text.contains("◉ 工作进展"), "{focused_zh_text}");
         assert!(
             focused_zh_text.contains("|| 当前状态：已暂停"),
             "{focused_zh_text}"
         );
         assert!(
-            focused_zh_text.contains("experimenter-2 暂停"),
+            member_row(&focused_zh_rows, "experimenter-2", "已暂停")
+                .or_else(|| member_row(&focused_zh_rows, "experimenter-2", "暂停"))
+                .is_some(),
             "{focused_zh_text}"
         );
         assert!(
@@ -1770,10 +1807,10 @@ fn fore_rsi_sidebar_footer_actions_and_bilingual_chrome() {
             .expect("light buffer");
         let pause_cell = &light_buf[(state.hits.sidebar_pause.x + 2, state.hits.sidebar_pause.y)];
         assert_eq!(pause_cell.fg, ratatui::style::Color::Rgb(146, 64, 14));
-        assert_eq!(pause_cell.bg, state.config.palette.active_row_bg);
+        assert_eq!(pause_cell.bg, state.config.palette.sidebar_bg);
 
-        // Under `Palette::terminal()` (ANSI `DarkGray`) + `HostAppearance::Light`, pills must use
-        // a guaranteed soft light RGB fill (`#e6e9ef`) rather than dark-on-dark `Color::DarkGray`.
+        // Under `Palette::terminal()` + `HostAppearance::Light`, bracketed sidebar buttons inherit
+        // `Color::Reset` from the clean sidebar background rather than painting muddy gray boxes.
         state.config.palette = Palette::terminal();
         let ansi_light_frame = state
             .compose(106, 24)
@@ -1785,10 +1822,7 @@ fn fore_rsi_sidebar_footer_actions_and_bilingual_chrome() {
         let ansi_pause_cell =
             &ansi_light_buf[(state.hits.sidebar_pause.x + 2, state.hits.sidebar_pause.y)];
         assert_eq!(ansi_pause_cell.fg, ratatui::style::Color::Rgb(146, 64, 14));
-        assert_eq!(
-            ansi_pause_cell.bg,
-            ratatui::style::Color::Rgb(230, 233, 239)
-        );
+        assert_eq!(ansi_pause_cell.bg, ratatui::style::Color::Reset);
 
         state.config.palette = prev_palette;
         state.host_appearance = None;
@@ -1916,11 +1950,17 @@ fn fore_rsi_sidebar_footer_actions_and_bilingual_chrome() {
         state.set_snapshot(Box::new(rsi_snap));
         state.set_pane_surface(rsi_surface);
         let rsi_frame = state.compose(106, 40).expect("compose nested rsi").frame;
-        let rsi_text = rendered_lines(&rsi_frame).join("\n");
+        let rsi_rows = rendered_lines(&rsi_frame);
+        let rsi_text = rsi_rows.join("\n");
         assert!(rsi_text.contains("子会话"), "{rsi_text}");
         assert!(rsi_text.contains("▾ ● inner-live"), "{rsi_text}");
         assert!(rsi_text.contains("#1"), "{rsi_text}");
-        assert!(rsi_text.contains("explorer-9  运行中"), "{rsi_text}");
+        assert!(
+            member_row(&rsi_rows, "explorer-9", "运行中")
+                .or_else(|| member_row(&rsi_rows, "explorer-9", "运行"))
+                .is_some(),
+            "{rsi_text}"
+        );
         assert!(rsi_text.contains("▸ ○ inner-old"), "{rsi_text}");
         assert!(!rsi_text.contains("explorer-7"), "{rsi_text}");
 
@@ -1972,22 +2012,21 @@ fn fore_rsi_sidebar_footer_actions_and_bilingual_chrome() {
             .compose(106, 48)
             .expect("compose expanded old inner")
             .frame;
-        let expanded_old_text = rendered_lines(&expanded_old_frame).join("\n");
-        let pos_7 = expanded_old_text
-            .find("explorer-7  已退役")
+        let expanded_old_rows = rendered_lines(&expanded_old_frame);
+        let expanded_old_text = expanded_old_rows.join("\n");
+        let (pos_7, x_7) = member_row(&expanded_old_rows, "explorer-7", "已退役")
+            .or_else(|| member_row(&expanded_old_rows, "explorer-7", "退役"))
             .expect("explorer-7 retired row");
-        let pos_7_2 = expanded_old_text
-            .find("explorer-7-2 休眠")
-            .or_else(|| expanded_old_text.find("explorer-7-2  休眠"))
+        let (pos_7_2, x_7_2) = member_row(&expanded_old_rows, "explorer-7-2", "休眠")
             .expect("explorer-7-2 successor row");
-        let pos_8 = expanded_old_text
-            .find("explorer-8 额度耗尽")
-            .or_else(|| expanded_old_text.find("explorer-8  额度耗尽"))
+        let (pos_8, x_8) = member_row(&expanded_old_rows, "explorer-8", "额度耗尽")
+            .or_else(|| member_row(&expanded_old_rows, "explorer-8", "缺额度"))
             .expect("explorer-8 quota_exhausted row");
         assert!(
             pos_7 < pos_7_2 && pos_7_2 < pos_8,
             "expected explorer-7-2 directly below explorer-7 and above explorer-8:\n{expanded_old_text}"
         );
+        assert!(x_7 == x_7_2 && x_7_2 == x_8, "{expanded_old_text}");
 
         // Clicking the top outer `◈ 工作进展` writes `root\n` and restores top `◉ 工作进展`.
         let root_switch = state

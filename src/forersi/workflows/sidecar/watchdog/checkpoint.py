@@ -41,6 +41,9 @@ class SidecarWatchdogCheckpoint(LeadCheckerCheckpoint):
     seen_reference_lag_watermark: int = 0
     seen_self_retire_streak_watermark: int = 0
     seen_zero_hardware_retire_watermark: int = 0
+    seen_closed_door_streak_watermark: int = 0
+    seen_idle_queue_gap_watermark: int = 0
+    seen_queue_backlog_watermark: int = 0
     seen_experiment_blocker: str = ""
     seen_target_settled_turns: int = 0
     seen_inner_watchdog_stopped_state: str = ""
@@ -49,6 +52,7 @@ class SidecarWatchdogCheckpoint(LeadCheckerCheckpoint):
     seen_inner_reference_lag_watermark: int = 0
     seen_inner_self_retire_streak_watermark: int = 0
     seen_inner_zero_hardware_retire_watermark: int = 0
+    seen_inner_closed_door_streak_watermark: int = 0
     initial_checkin_done: bool = False
     next_check_after_seconds: int | None = None
     next_check_at_epoch: float | None = None

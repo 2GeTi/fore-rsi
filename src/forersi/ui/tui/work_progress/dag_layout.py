@@ -16,6 +16,7 @@ from rich.text import Text
 
 from forersi.config import UiLanguage
 from forersi.reporting import (
+    BASELINE_ID,
     ComparisonKey,
     MeasuredBaseline,
     comparison_key,
@@ -30,14 +31,11 @@ from forersi.workflow_runtimes.exploration_pool import (
 
 from .canvas_view import BakedCometBox, bake_comet_box, node_midpoint, padded_card_line
 from .i18n import (
-    COLOR_AMBER,
     COLOR_GREEN,
     COLOR_LAVENDER,
     COLOR_LIME,
-    COLOR_ROSE,
     COLOR_SKY,
     DisplayStatus,
-    GainTier,
     compact_metric_unit,
 )
 from .subworkflow_sessions import NodeInnerSession
@@ -58,18 +56,20 @@ __all__ = [
     "WATCHDOG_BOX_WIDTH",
     "WATCHDOG_CARD_HEIGHT",
     "WATCHDOG_GUTTER_WIDTH",
+    "CardMetricRow",
     "GraphNode",
     "RenderedCard",
     "abbreviate_metric_name",
     "bake_node_card",
     "compact_condition_label",
+    "format_card_delta",
     "format_card_metric",
+    "format_compact_metric_row",
     "format_node_sessions_card_row",
     "format_parent_lineage_tag",
-    "format_scored_metric_row",
     "format_status_with_duration",
-    "format_unscored_card_footer",
     "layout",
+    "layout_card_rows",
     "measure_card_natural_width",
     "merge_branch_rows",
     "nodes_equal",
@@ -82,7 +82,7 @@ type GraphNode = ExplorationItem | Path
 
 BOX_WIDTH = 38
 INNER_WIDTH = BOX_WIDTH - 4
-MAX_ELASTIC_BOX_WIDTH = 54
+MAX_ELASTIC_BOX_WIDTH = 60
 CARD_HEIGHT = 5
 MAX_CARD_METRIC_ROWS = 3
 MAX_BASELINE_CARD_METRIC_ROWS = 8
@@ -149,6 +149,40 @@ FALLBACK_WORD_ABBREVIATIONS: dict[str, str] = {
 FILLER_METRIC_WORDS: frozenset[str] = frozenset(
     {"at", "by", "for", "full", "in", "of", "per", "response", "the", "to"}
 )
+# `(column_gap, significant_figures, show_unit, show_anchor, show_baseline)` tried in order until
+# rows fit: the trailing cumulative `#0` column folds first so the net parent change always stays.
+CARD_ROW_FIT_STEPS: tuple[tuple[int, int, bool, bool, bool], ...] = (
+    (2, 4, True, True, True),
+    (1, 4, True, True, True),
+    (2, 4, True, True, False),
+    (1, 4, True, True, False),
+    (1, 3, True, True, False),
+    (1, 3, False, True, False),
+    (1, 3, False, False, False),
+)
+
+
+@dataclass(frozen=True, slots=True)
+class CardMetricRow:
+    """One measured metric line on an exploration card, styled but not yet column-aligned.
+
+    `delta` is the net change that colors the row (vs the strongest measured parent, else `#0`)
+    and `anchor_id` names what it compares against; `baseline_delta` is the cumulative change vs
+    `#0`, filled only when `anchor_id` is a non-`#0` parent so `#0` never prints twice.
+    `value_style` colors the condition, metric, and value, `delta_style` colors the signed net
+    delta, and `baseline_delta_style` colors the cumulative `#0` delta on the same semantic scale.
+    """
+
+    condition: str
+    metric: str
+    value: float | None
+    unit: str
+    delta: str
+    anchor_id: str
+    baseline_delta: str
+    value_style: str
+    delta_style: str
+    baseline_delta_style: str = "dim"
 
 
 @dataclass(slots=True)
@@ -168,7 +202,7 @@ class RenderedCard:
     status_glyph: str
     lineage_tag: str
     lineage_style: str
-    body_rows: tuple[tuple[str, str], ...]
+    body_rows: tuple[Text, ...]
     working: bool
     width: int = BOX_WIDTH
     mini: bool = False
@@ -663,7 +697,7 @@ def measure_card_natural_width(
     status_label: str,
     lineage_tag: str,
     owner_tag: str,
-    body_rows: Sequence[tuple[str, str]],
+    body_rows: Sequence[Text],
     min_width: int,
     max_width: int,
 ) -> int:
@@ -674,10 +708,7 @@ def measure_card_natural_width(
     status_left = Text(f"{status_glyph} {status_label}".strip(), no_wrap=True).cell_len
     lineage_cells = Text(lineage_tag, no_wrap=True).cell_len if lineage_tag else 0
     status_inner = status_left + (2 + lineage_cells if lineage_cells else 0)
-    body_inner = max(
-        (Text(" ".join(text.split()), no_wrap=True).cell_len for text, _ in body_rows if text),
-        default=0,
-    )
+    body_inner = max((row.cell_len for row in body_rows), default=0)
     owner_outer = (Text(owner_tag, no_wrap=True).cell_len + 6) if owner_tag else 0
     desired_outer = max(
         title_inner + 4,
@@ -945,17 +976,124 @@ def format_card_metric(value: float | None, unit: str, *, sig_figs: int = 4) -> 
     return f"{num} {compact_unit}" if compact_unit else num
 
 
-def format_metric_tag(
-    measurement: ExperimentMetricResult,
+def format_card_delta(direction: str, gain: float) -> str:
+    """Format one signed card delta (`+0.92%`, `↓12.4%` for a faster lower-is-better metric, `0%`)."""
+    if abs(gain) <= 0.05:
+        return "0%"
+    if direction == "lower":
+        arrow = "↓" if gain > 0 else "↑"
+        return f"{arrow}{format_improvement_percent(abs(gain)).lstrip('+')}"
+    return format_improvement_percent(gain)
+
+
+def layout_card_rows(
+    rows: Sequence[CardMetricRow | Text],
     *,
-    multi_condition: bool,
-    language: UiLanguage,
-) -> tuple[str, str]:
-    """Return `(full_tag, metric_only)` combining compact condition (when needed) and short metric."""
-    short_metric = abbreviate_metric_name(measurement.metric, language)
-    cond = compact_condition_label(measurement.condition) if multi_condition else ""
-    full_tag = f"{cond} {short_metric}".strip() if cond else short_metric
-    return full_tag, short_metric
+    inner_width: int = INNER_WIDTH,
+) -> tuple[Text, ...]:
+    """Align one card's metric rows into `<label>  <value>  <delta> #anchor  <cumulative> #0` columns.
+
+    Called by `ExplorationGraph.card_body_rows` once per card so the 1-3 rows share column
+    widths. Anchor IDs appear only when some row compares against a non-`#0` node, and the
+    right-aligned cumulative `#0` column only on rows whose anchor is such a parent (other rows
+    leave it blank). When rows overflow `inner_width`, columns shrink in readability order
+    (`CARD_ROW_FIT_STEPS`: gaps, the cumulative column, significant figures, units, anchors) and
+    finally the metric label is ellipsized, so the signed net delta always survives narrow 75%
+    cards. Plain stage or status `Text` rows pass through as-is.
+    """
+    metric_rows = [row for row in rows if isinstance(row, CardMetricRow)]
+    if not metric_rows:
+        return tuple(row for row in rows if isinstance(row, Text))
+    show_anchor = any(row.anchor_id not in ("", BASELINE_ID) for row in metric_rows)
+    condition_width = max(cell_width(row.condition) for row in metric_rows)
+    labels = [
+        f"{pad_cells(row.condition, condition_width)} {row.metric}"
+        if condition_width
+        else row.metric
+        for row in metric_rows
+    ]
+    label_width = max(cell_width(label) for label in labels)
+    delta_width = max(cell_width(row.delta) for row in metric_rows)
+    baseline_delta_width = max(cell_width(row.baseline_delta) for row in metric_rows)
+    baseline_suffix = f" #{BASELINE_ID}"
+
+    gap, values, anchors, fixed_width, baseline_column_width = 0, [""], [""], 0, 0
+    for gap, sig_figs, with_unit, with_anchor, with_baseline in CARD_ROW_FIT_STEPS:
+        values = [
+            format_card_metric(row.value, row.unit if with_unit else "", sig_figs=sig_figs)
+            for row in metric_rows
+        ]
+        anchors = [
+            f"#{row.anchor_id}" if (with_anchor and show_anchor and row.anchor_id) else ""
+            for row in metric_rows
+        ]
+        anchor_width = max(cell_width(anchor) for anchor in anchors)
+        baseline_column_width = (
+            baseline_delta_width + cell_width(baseline_suffix)
+            if with_baseline and anchor_width and baseline_delta_width
+            else 0
+        )
+        fixed_width = (
+            gap
+            + max(cell_width(value) for value in values)
+            + (gap + delta_width if delta_width else 0)
+            + (1 + anchor_width if anchor_width else 0)
+            + (gap + baseline_column_width if baseline_column_width else 0)
+        )
+        if label_width + fixed_width <= inner_width:
+            break
+    value_width = max(cell_width(value) for value in values)
+    anchor_width = max(cell_width(anchor) for anchor in anchors)
+    label_budget = max(0, min(label_width, inner_width - fixed_width))
+
+    aligned: list[Text] = []
+    for row, label, value, anchor in zip(metric_rows, labels, values, anchors, strict=True):
+        fitted_label = Text(label, no_wrap=True)
+        fitted_label.truncate(label_budget, overflow="ellipsis")
+        line = Text(no_wrap=True)
+        line.append(pad_cells(fitted_label.plain, label_budget), style=row.value_style)
+        line.append(" " * gap + pad_cells(value, value_width, right=True), style=row.value_style)
+        if delta_width:
+            line.append(" " * gap)
+            line.append(pad_cells(row.delta, delta_width, right=True), style=row.delta_style)
+        if anchor_width:
+            line.append(f" {pad_cells(anchor, anchor_width)}", style="dim")
+        if baseline_column_width and row.baseline_delta:
+            line.append(
+                " " * gap + pad_cells(row.baseline_delta, baseline_delta_width, right=True),
+                style=row.baseline_delta_style,
+            )
+            line.append(baseline_suffix, style="dim")
+        line.rstrip()
+        aligned.append(line)
+    laid_out = iter(aligned)
+    return tuple(next(laid_out) if isinstance(row, CardMetricRow) else row for row in rows)
+
+
+def format_compact_metric_row(row: CardMetricRow) -> Text:
+    """Format `row` unaligned (`c32 输出吞吐 2155 tok/s +5.2% #14  +20.8% #0`) for `Overview` lines."""
+    line = Text(no_wrap=True)
+    label = f"{row.condition} {row.metric}".strip()
+    line.append(f"{label} {format_card_metric(row.value, row.unit)}", style=row.value_style)
+    if row.delta:
+        line.append(f" {row.delta}", style=row.delta_style)
+    if row.anchor_id not in ("", BASELINE_ID):
+        line.append(f" #{row.anchor_id}", style="dim")
+        if row.baseline_delta:
+            line.append(f"  {row.baseline_delta}", style=row.baseline_delta_style)
+            line.append(f" #{BASELINE_ID}", style="dim")
+    return line
+
+
+def cell_width(text: str) -> int:
+    """Return the terminal cell width of `text` (CJK glyphs count as two cells)."""
+    return Text(text, no_wrap=True).cell_len
+
+
+def pad_cells(text: str, width: int, *, right: bool = False) -> str:
+    """Pad `text` with spaces to `width` terminal cells, right-aligning when `right` is set."""
+    fill = " " * max(0, width - cell_width(text))
+    return f"{fill}{text}" if right else f"{text}{fill}"
 
 
 def fit_card_candidates(
@@ -982,142 +1120,12 @@ def fit_card_candidates(
     return fallback
 
 
-def format_scored_metric_row(
-    measurement: ExperimentMetricResult,
-    gain: float,
-    *,
-    tier: GainTier | None = None,
-    is_reference: bool = False,
-    multi_condition: bool,
-    language: UiLanguage,
-    inner_width: int = INNER_WIDTH,
-) -> tuple[str, str]:
-    """Build `<cond> <metric> <value unit> (<change>)` with 4-color valid (green/red) vs ref (amber/lavender) semantics."""
-    if is_reference or measurement.status == "reference":
-        if gain > 0.05:
-            style = f"bold {COLOR_AMBER}"
-        elif gain < -0.05:
-            style = COLOR_LAVENDER
-        else:
-            style = COLOR_AMBER
-    else:
-        resolved_tier: GainTier = (
-            tier
-            if tier is not None
-            else ("parent" if gain > 0.05 else ("regressed" if gain < -0.05 else "neutral"))
-        )
-        if resolved_tier == "parent":
-            style = f"bold {COLOR_GREEN}"
-        elif resolved_tier in ("baseline_only", "parent_only"):
-            style = COLOR_LIME
-        elif resolved_tier == "regressed":
-            style = COLOR_ROSE
-        else:
-            style = COLOR_GREEN
-
-    if gain > 0.05:
-        change = (
-            f"(↓{format_improvement_percent(abs(gain)).lstrip('+')})"
-            if measurement.direction == "lower"
-            else f"({format_improvement_percent(gain)})"
-        )
-    elif gain < -0.05:
-        change = (
-            f"(↑{format_improvement_percent(abs(gain)).lstrip('+')})"
-            if measurement.direction == "lower"
-            else f"({format_improvement_percent(gain)})"
-        )
-    else:
-        change = "(0%)"
-
-    full_tag, short_metric = format_metric_tag(
-        measurement, multi_condition=multi_condition, language=language
-    )
-    val_full = format_card_metric(measurement.value, measurement.unit, sig_figs=4)
-    val_compact = format_card_metric(measurement.value, measurement.unit, sig_figs=3)
-    num_full = format_card_metric(measurement.value, "", sig_figs=4)
-    num_compact = format_card_metric(measurement.value, "", sig_figs=3)
-    text = fit_card_candidates(
-        (
-            f"{full_tag} {val_full} {change}",
-            f"{full_tag} {val_compact} {change}",
-            f"{full_tag} {val_compact}{change}",
-            f"{short_metric} {val_compact} {change}",
-            f"{full_tag} {num_full} {change}",
-            f"{short_metric} {num_compact} {change}",
-            f"{full_tag} {change}",
-            f"{short_metric} {change}",
-        ),
-        inner_width=inner_width,
-        preserve_suffix=change,
-    )
-    return text, style
-
-
-def format_unscored_card_footer(
-    measurement: ExperimentMetricResult,
-    *,
-    total_count: int,
-    multi_condition: bool,
-    language: UiLanguage,
-    inner_width: int = INNER_WIDTH,
-    parenthesized_tag: str = "",
-) -> str:
-    """Build a baseline or unscored footer (`C=16 输出吞吐 64.8 tok/s · 12项`) within `inner_width`."""
-    full_tag, short_metric = format_metric_tag(
-        measurement, multi_condition=multi_condition, language=language
-    )
-    val_full = format_card_metric(measurement.value, measurement.unit, sig_figs=4)
-    val_compact = format_card_metric(measurement.value, measurement.unit, sig_figs=3)
-    num_full = format_card_metric(measurement.value, "", sig_figs=4)
-    num_compact = format_card_metric(measurement.value, "", sig_figs=3)
-    if parenthesized_tag:
-        return fit_card_candidates(
-            (
-                f"{full_tag} {val_full} {parenthesized_tag}",
-                f"{full_tag} {val_compact} {parenthesized_tag}",
-                f"{full_tag} {val_compact}{parenthesized_tag}",
-                f"{short_metric} {val_compact} {parenthesized_tag}",
-                f"{full_tag} {num_full} {parenthesized_tag}",
-                f"{short_metric} {num_compact} {parenthesized_tag}",
-            ),
-            inner_width=inner_width,
-            preserve_suffix=parenthesized_tag,
-        )
-    if total_count <= 1:
-        return fit_card_candidates(
-            (
-                f"{full_tag} {val_full}",
-                f"{full_tag} {val_compact}",
-                f"{short_metric} {val_compact}",
-                f"{full_tag} {num_full}",
-                f"{short_metric} {num_compact}",
-            ),
-            inner_width=inner_width,
-            preserve_suffix=num_compact,
-        )
-    more = f"· {total_count}项" if language == "zh" else f"(+{total_count - 1})"
-    return fit_card_candidates(
-        (
-            f"{full_tag} {val_full} {more}",
-            f"{full_tag} {val_compact} {more}",
-            f"{short_metric} {val_compact} {more}",
-            f"{full_tag} {num_full} {more}",
-            f"{short_metric} {num_compact} {more}",
-            f"{full_tag} {val_compact}",
-            f"{short_metric} {num_compact}",
-        ),
-        inner_width=inner_width,
-        preserve_suffix=num_compact,
-    )
-
-
 def format_node_sessions_card_row(
     sessions: Sequence[NodeInnerSession],
     *,
     language: UiLanguage,
     inner_width: int = INNER_WIDTH,
-) -> tuple[str, str]:
+) -> Text:
     """Format clickable subordinate task sessions (`● 任务 sglang-a100-r9 →`) within `inner_width`."""
     any_live = any(sess.live for sess in sessions)
     style = f"bold {COLOR_SKY}" if any_live else "dim"
@@ -1127,26 +1135,26 @@ def format_node_sessions_card_row(
         prefix = "● run " if any_live else "run "
     names = [sess.name for sess in sessions]
     if len(names) == 1:
-        return (
+        return Text(
             fit_card_candidates(
                 (f"{prefix}{names[0]} →",),
                 inner_width=inner_width,
                 preserve_suffix="→",
             ),
-            style,
+            style=style,
         )
     extra_one = f"+{len(names) - 1} →"
     candidates: list[str] = [f"{prefix}{', '.join(names)} →"]
     if len(names) >= 3:
         candidates.append(f"{prefix}{names[0]}, {names[1]} +{len(names) - 2} →")
     candidates.append(f"{prefix}{names[0]} {extra_one}")
-    return (
+    return Text(
         fit_card_candidates(
             candidates,
             inner_width=inner_width,
             preserve_suffix=extra_one,
         ),
-        style,
+        style=style,
     )
 
 
@@ -1174,10 +1182,9 @@ def bake_node_card(card: RenderedCard) -> BakedCometBox:
         )
 
     title_row = format_title_row(card)
-    rendered_body = [
-        format_body_row(text, style, width=card.width, muted=card.muted, selected=card.selected)
-        for text, style in card.body_rows
-    ]
+    # Metric rows carry their own semantic colors, so unadopted (`muted`) cards dim only their frame,
+    # title, and status line while measured rows still show official/screen and rise/drop at a glance.
+    rendered_body = [padded_card_line(row, card.width) for row in card.body_rows]
 
     def build_interior(spinner: str | None) -> list[Text]:
         return [title_row, format_status_row(card, spinner), *rendered_body]
@@ -1253,9 +1260,3 @@ def format_status_row(card: RenderedCard, spinner: str | None) -> Text:
     gap = max(2, inner_width - left.cell_len - right.cell_len)
     combined = Text.assemble(left, " " * gap, right)
     return padded_card_line(combined, card.width)
-
-
-def format_body_row(text: str, style: str, *, width: int, muted: bool, selected: bool) -> Text:
-    """Format one metric or stage line inside an exploration card."""
-    row_style = "dim" if (muted and not selected) else style
-    return padded_card_line(Text(" ".join(text.split()), style=row_style, no_wrap=True), width)

@@ -22,6 +22,12 @@ from forersi.config import user_state_dir
 from forersi.utils.paths import write_private_text
 from forersi.workflow_runtimes.task_state import normalize_budget_harness_key
 
+from .inspection import (
+    default_harness_config_dir,
+    inspect_profile_directory,
+    read_agy_account_email,
+)
+
 __all__ = [
     "BURST_RATE_LIMIT_RE",
     "GENERIC_QUOTA_EXCEEDED_RE",
@@ -321,6 +327,32 @@ def models_match_quota_key(configured_model: str | None, recorded_key: str) -> b
     ) or recorded_normalized.endswith(f"/{configured_normalized}")
 
 
+def _current_default_profile_identity(
+    normalized_harness: str,
+    *,
+    home: Path | None = None,
+) -> str:
+    """Return a normalized non-empty identity/fingerprint for the live `default` login, or `''`."""
+    resolved_home = (home or Path.home()).expanduser()
+    if normalized_harness == "antigravity":
+        return read_agy_account_email(
+            resolved_home,
+            explicit_home=(home is not None),
+        ).strip().lower()
+    if normalized_harness in ("codex", "claude", "pi"):
+        default_dir = default_harness_config_dir(normalized_harness, home=resolved_home)
+        info = inspect_profile_directory(
+            normalized_harness,
+            default_dir,
+            is_default=True,
+            home=resolved_home,
+        )
+        if not info.signed_in:
+            return ""
+        return (info.fingerprint or info.identity).strip().lower()
+    return ""
+
+
 def record_profile_quota_exhausted(
     harness_key: str,
     profile_id: str,
@@ -329,13 +361,30 @@ def record_profile_quota_exhausted(
     reason: str,
     resets_at: float | None,
     runtime_model: str | None = None,
+    identity: str | None = None,
+    home: Path | None = None,
     now: float | None = None,
 ) -> float | None:
     """Record exhaustion for `(harness_key, profile_id, model)` with deterministic `resets_at` or `None`."""
     normalized = normalize_budget_harness_key(harness_key)
+    clean_profile = profile_id.strip() or "default"
     base_now = time.time() if now is None else now
-    state, _ = load_pruned_quota_state(normalized, now=base_now)
-    bucket = state.setdefault(profile_id.strip() or "default", {})
+    state, _ = load_pruned_quota_state(normalized, now=base_now, home=home)
+    bucket = state.setdefault(clean_profile, {})
+    resolved_identity = (
+        identity.strip().lower()
+        if identity is not None
+        else (
+            _current_default_profile_identity(normalized, home=home)
+            if clean_profile == "default"
+            else ""
+        )
+    )
+    if clean_profile == "default" and resolved_identity:
+        for existing_key in list(bucket):
+            prior_id = str(bucket[existing_key].get("identity") or "").strip().lower()
+            if prior_id and prior_id != resolved_identity:
+                bucket.pop(existing_key, None)
     model_key = resolve_quota_exhaustion_key(
         normalized,
         model,
@@ -349,6 +398,8 @@ def record_profile_quota_exhausted(
         "resets_at": valid_reset,
         "reason": reason.strip()[:500],
     }
+    if resolved_identity:
+        entry["identity"] = resolved_identity
     bucket[model_key] = entry
     if model is not None and not models_match_quota_key(model, model_key):
         bucket[normalize_quota_model_key(model)] = dict(entry)
@@ -403,12 +454,16 @@ def clear_profile_quota_exhaustion(
 
 
 def profile_exhausted_models(
-    harness_key: str, profile_id: str, *, now: float | None = None
+    harness_key: str,
+    profile_id: str,
+    *,
+    now: float | None = None,
+    home: Path | None = None,
 ) -> tuple[tuple[str, float | None], ...]:
     """Return active `(model_key, resets_at)` entries (`resets_at is None` or `> now`) for `profile_id`."""
     normalized = normalize_budget_harness_key(harness_key)
     base_now = time.time() if now is None else now
-    state, mutated = load_pruned_quota_state(normalized, now=base_now)
+    state, mutated = load_pruned_quota_state(normalized, now=base_now, home=home)
     if mutated:
         persist_quota_state(normalized, state)
     bucket = state.get(profile_id.strip() or "default", {})
@@ -436,12 +491,17 @@ def merge_exhausted_models(
 
 
 def is_profile_model_exhausted(
-    harness_key: str, profile_id: str, model: str | None, *, now: float | None = None
+    harness_key: str,
+    profile_id: str,
+    model: str | None,
+    *,
+    now: float | None = None,
+    home: Path | None = None,
 ) -> bool:
     """Return whether `(harness_key, profile_id)` currently has an unexpired exhaustion blocking `model`."""
     return any(
         models_match_quota_key(model, key)
-        for key, _ in profile_exhausted_models(harness_key, profile_id, now=now)
+        for key, _ in profile_exhausted_models(harness_key, profile_id, now=now, home=home)
     )
 
 
@@ -464,30 +524,43 @@ def read_raw_quota_file(normalized_harness: str) -> dict[str, object]:
 
 
 def load_pruned_quota_state(
-    normalized_harness: str, *, now: float
+    normalized_harness: str,
+    *,
+    now: float,
+    home: Path | None = None,
 ) -> tuple[dict[str, dict[str, dict[str, object]]], bool]:
-    """Load `quota_state.json`, garbage-collecting entries expired for over 24 hours."""
+    """Load `quota_state.json`, dropping entries expired >24h or left by a switched `default` login."""
     profiles = read_raw_quota_file(normalized_harness).get("profiles")
     if not isinstance(profiles, Mapping):
         return {}, False
     cleaned: dict[str, dict[str, dict[str, object]]] = {}
     mutated = False
+    live_default_identity: str | None = None
     for profile_id, bucket in profiles.items():
         if not isinstance(profile_id, str) or not isinstance(bucket, Mapping):
             mutated = True
             continue
-        kept = {
-            model_key: dict(entry)
-            for model_key, entry in bucket.items()
-            if isinstance(model_key, str)
-            and isinstance(entry, Mapping)
-            and not (
-                (reset_epoch := valid_epoch(entry.get("resets_at"), after=-1.0)) is not None
-                and reset_epoch + 86400.0 <= now
-            )
-        }
-        if len(kept) != len(bucket):
-            mutated = True
+        kept: dict[str, dict[str, object]] = {}
+        for model_key, entry in bucket.items():
+            if not isinstance(model_key, str) or not isinstance(entry, Mapping):
+                mutated = True
+                continue
+            reset_epoch = valid_epoch(entry.get("resets_at"), after=-1.0)
+            if reset_epoch is not None and reset_epoch + 86400.0 <= now:
+                mutated = True
+                continue
+            if profile_id == "default":
+                recorded_identity = str(entry.get("identity") or "").strip().lower()
+                if recorded_identity:
+                    if live_default_identity is None:
+                        live_default_identity = _current_default_profile_identity(
+                            normalized_harness,
+                            home=home,
+                        )
+                    if live_default_identity and live_default_identity != recorded_identity:
+                        mutated = True
+                        continue
+            kept[model_key] = dict(entry)
         if kept:
             cleaned[profile_id] = kept
     return cleaned, mutated

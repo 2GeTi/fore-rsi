@@ -26,6 +26,7 @@ from pydantic import (
 from rich.cells import cell_len
 
 from forersi.workflow_runtimes.experiment_report import (
+    ExecutionMode,
     ExperimentMetricResult,
     MetricTarget,
     StageEvaluationRecord,
@@ -39,16 +40,19 @@ __all__ = [
     "EXPLORATION_RECORD_FILENAME",
     "PROGRESS_FILENAME",
     "SETTLED_EXPLORATION_STATUSES",
+    "ExecutionEfficiencySummary",
     "ExplorationItem",
     "ExplorationItemStatus",
     "ExplorationSubmission",
     "SessionProgress",
     "claim_uncovered_active_work_window",
     "format_compact_duration",
+    "format_item_execution_efficiency",
     "format_seconds",
     "latest_closed_overlap_end",
     "merge_closed_active_work_interval",
     "progress_markdown",
+    "summarize_execution_efficiency",
 ]
 
 EXPLORATIONS_DIR_NAME = "explorations"
@@ -115,12 +119,14 @@ class ExplorationSubmission(BaseModel):
 
     description: RequiredText = Field(
         description=(
-            "Concise Markdown executive lead displayed at the top of `Work progress -> Proposal` "
-            "(directly above the full detailed technical logic from `record.md`). Write 2-3 clear "
-            "bullets or short sentences stating: (1) the concrete bottleneck or problem addressed, "
-            "(2) the core mechanism change and intuitive reason it helps, and (3) how it is "
-            "verified, while writing the full quantitative reasoning, architecture/algorithm logic, "
-            "invariants, and stage-by-stage design in `record.md`."
+            "Concise Markdown executive summary displayed at the top of `Work progress -> Proposal -> "
+            "Proposal summary` (`方案说明`). For non-baseline nodes, state directly in 2-4 plain "
+            "sentences: (1) the concrete bottleneck or correctness bug addressed and core mechanism "
+            "change, (2) the expected quantitative net delta vs the strongest parent (and `#0`) plus "
+            "concrete target value on the actual requested evaluation condition (`screen` or `full`, "
+            "matching `target_metrics[i].expected_value`), and (3) the targeted sub-component's "
+            "measured cost/loss ceiling from `target_profile.md`, diagnostic artifacts, or `<5-15s` "
+            "probes bounding that prediction, keeping full derivations and iteration logs in `record.md`."
         )
     )
     parent_exploration_ids: list[RequiredText] = Field(
@@ -266,6 +272,24 @@ class ExplorationItem(ExplorationSubmission):
         ge=0,
         description="Measured resource-unit-seconds (`wall_seconds * leased_units`) of the latest completed run.",
     )
+    execution_mode: ExecutionMode | None = Field(
+        default=None,
+        description="Execution launch mode ('hot_reload', 'warm_reuse', or 'cold_start') of the latest evaluation.",
+    )
+    startup_load_seconds: FiniteFloat | None = Field(
+        default=None,
+        ge=0,
+        description="Wall-clock startup/load seconds before active scoring on the latest evaluation.",
+    )
+    active_eval_seconds: FiniteFloat | None = Field(
+        default=None,
+        ge=0,
+        description="Wall-clock active benchmark evaluation seconds on the latest evaluation.",
+    )
+    profile_paths: list[RequiredText] = Field(
+        default_factory=list,
+        description="On-disk profiling, trace, or diagnostic artifact paths recorded on the latest evaluation.",
+    )
     experiment_result: RequiredText | None = Field(
         default=None, description="The Experimenter's report for this evaluation."
     )
@@ -329,9 +353,13 @@ class ExplorationItem(ExplorationSubmission):
         """Return cumulative measured resource-unit-seconds across all evaluations on this node."""
         unit_scale = max(1, self.required_units)
         prior_units = sum(
-            stage.duration_seconds * unit_scale
+            (
+                stage.unit_seconds
+                if stage.unit_seconds is not None
+                else stage.duration_seconds * unit_scale
+            )
             for stage in self.prior_stage_evaluations
-            if stage.duration_seconds > 0
+            if (stage.unit_seconds or stage.duration_seconds) > 0
         )
         latest_units = (
             self.experiment_unit_seconds
@@ -404,6 +432,188 @@ class ExplorationItem(ExplorationSubmission):
         if lifespan_secs is not None:
             return max(experiment_seconds, lifespan_secs)
         return experiment_seconds if experiment_seconds > 0 else None
+
+
+@dataclass(frozen=True, slots=True)
+class ExecutionEfficiencySummary:
+    """Session-wide `hot_reload / warm_reuse / cold_start` hit counts and load-vs-eval time split."""
+
+    total_runs: int = 0
+    hot_reload_runs: int = 0
+    warm_reuse_runs: int = 0
+    cold_start_runs: int = 0
+    unclassified_runs: int = 0
+    timed_runs: int = 0
+    startup_load_seconds: float = 0.0
+    active_eval_seconds: float = 0.0
+
+    @property
+    def warm_or_hot_runs(self) -> int:
+        """Return runs avoiding cold service/weight reloads (`hot_reload + warm_reuse`)."""
+        return self.hot_reload_runs + self.warm_reuse_runs
+
+    @property
+    def classified_runs(self) -> int:
+        """Return runs with an explicit `execution_mode` tag."""
+        return self.hot_reload_runs + self.warm_reuse_runs + self.cold_start_runs
+
+    @property
+    def warm_or_hot_pct(self) -> float | None:
+        """Return percentage (`0..100`) of classified runs using `hot_reload` or `warm_reuse`."""
+        if self.classified_runs <= 0:
+            return None
+        return round(self.warm_or_hot_runs / self.classified_runs * 100.0, 1)
+
+    @property
+    def load_share_pct(self) -> float | None:
+        """Return percentage (`0..100`) of timed benchmark runtime spent in startup/load."""
+        span = self.startup_load_seconds + self.active_eval_seconds
+        if span <= 0.0:
+            return None
+        return round(self.startup_load_seconds / span * 100.0, 1)
+
+    def format_summary(self, *, is_zh: bool = False) -> str:
+        """Format a compact human-readable execution-mode and startup-vs-eval split clause."""
+        if self.total_runs <= 0:
+            return "暂无已记录的评测运行" if is_zh else "0 evaluation runs recorded"
+        counts_clause = (
+            f"hot_reload {self.hot_reload_runs} / warm_reuse {self.warm_reuse_runs} / "
+            f"cold_start {self.cold_start_runs}"
+        )
+        hit_pct = self.warm_or_hot_pct
+        if hit_pct is not None:
+            uncls = (
+                (
+                    f"，另 {self.unclassified_runs} 次未标注模式"
+                    if is_zh
+                    else f", +{self.unclassified_runs} unrecorded"
+                )
+                if self.unclassified_runs > 0
+                else ""
+            )
+            rate_clause = (
+                f"（热加载/常驻连测命中率 {hit_pct:.0f}%{uncls}）"
+                if is_zh
+                else f" ({hit_pct:.0f}% warm/hot reuse{uncls})"
+            )
+        else:
+            rate_clause = (
+                f"（共 {self.total_runs} 次评测未标注启动模式）"
+                if is_zh
+                else f" (execution_mode unrecorded across {self.total_runs} run(s))"
+            )
+        span = self.startup_load_seconds + self.active_eval_seconds
+        if self.timed_runs > 0 and span > 0.0:
+            load_pct = round(self.startup_load_seconds / span * 100.0)
+            eval_pct = max(0, 100 - load_pct)
+            load_lbl = format_seconds(round(self.startup_load_seconds))
+            eval_lbl = format_seconds(round(self.active_eval_seconds))
+            time_clause = (
+                f"；启动加载 {load_lbl}（{load_pct}%）vs 有效压测 {eval_lbl}（{eval_pct}%）"
+                if is_zh
+                else f"; startup/load {load_lbl} ({load_pct}%) vs active eval {eval_lbl} ({eval_pct}%)"
+            )
+        else:
+            time_clause = ""
+        return f"{counts_clause}{rate_clause}{time_clause}"
+
+
+def summarize_execution_efficiency(
+    items: Sequence[ExplorationItem],
+) -> ExecutionEfficiencySummary:
+    """Aggregate session-native `hot_reload / warm_reuse / cold_start` counts and load/eval times."""
+    total_runs = 0
+    hot_n = 0
+    warm_n = 0
+    cold_n = 0
+    uncls_n = 0
+    timed_n = 0
+    load_secs = 0.0
+    eval_secs = 0.0
+
+    def tally(
+        mode: ExecutionMode | None,
+        load_s: float | None,
+        active_s: float | None,
+    ) -> None:
+        nonlocal total_runs, hot_n, warm_n, cold_n, uncls_n, timed_n, load_secs, eval_secs
+        total_runs += 1
+        if mode == "hot_reload":
+            hot_n += 1
+        elif mode == "warm_reuse":
+            warm_n += 1
+        elif mode == "cold_start":
+            cold_n += 1
+        else:
+            uncls_n += 1
+        if load_s is not None or active_s is not None:
+            timed_n += 1
+            if load_s is not None and load_s > 0.0:
+                load_secs += float(load_s)
+            if active_s is not None and active_s > 0.0:
+                eval_secs += float(active_s)
+
+    for item in items:
+        if item.reused_from is not None or item.status == "rejected":
+            continue
+        for stage in item.prior_stage_evaluations:
+            if (
+                stage.measurements
+                or stage.duration_seconds > 0
+                or stage.execution_mode is not None
+                or stage.startup_load_seconds is not None
+                or stage.active_eval_seconds is not None
+            ):
+                tally(
+                    stage.execution_mode,
+                    stage.startup_load_seconds,
+                    stage.active_eval_seconds,
+                )
+        has_current_eval = bool(
+            item.experiment_result is not None
+            or item.measurements
+            or item.execution_mode is not None
+            or item.startup_load_seconds is not None
+            or item.active_eval_seconds is not None
+            or (item.experiment_duration_seconds or 0) > 0
+        )
+        if has_current_eval:
+            tally(
+                item.execution_mode,
+                item.startup_load_seconds,
+                item.active_eval_seconds,
+            )
+
+    return ExecutionEfficiencySummary(
+        total_runs=total_runs,
+        hot_reload_runs=hot_n,
+        warm_reuse_runs=warm_n,
+        cold_start_runs=cold_n,
+        unclassified_runs=uncls_n,
+        timed_runs=timed_n,
+        startup_load_seconds=round(load_secs, 2),
+        active_eval_seconds=round(eval_secs, 2),
+    )
+
+
+def format_item_execution_efficiency(
+    item: ExplorationItem,
+    *,
+    is_zh: bool = False,
+) -> str:
+    """Format a compact per-node execution mode and startup/active-eval timing tag."""
+    parts: list[str] = []
+    if item.execution_mode:
+        parts.append(item.execution_mode)
+    if item.startup_load_seconds is not None or item.active_eval_seconds is not None:
+        load_s = round(float(item.startup_load_seconds or 0.0), 1)
+        act_s = round(float(item.active_eval_seconds or 0.0), 1)
+        parts.append(
+            f"加载 {load_s:g}s / 压测 {act_s:g}s"
+            if is_zh
+            else f"load {load_s:g}s / eval {act_s:g}s"
+        )
+    return ", ".join(parts)
 
 
 @dataclass(frozen=True)
@@ -483,6 +693,8 @@ def progress_markdown(item: ExplorationItem) -> str:
     exp_secs = item.total_experiment_seconds()
     if item.experiment_duration_seconds is not None or exp_secs > 0:
         timing_details.append(f"actual: {format_seconds(exp_secs)}")
+    if eff_tag := format_item_execution_efficiency(item, is_zh=False):
+        timing_details.append(eff_tag)
     timing_line = f"- Experiment duration: {', '.join(timing_details)}\n" if timing_details else ""
     summary = f"- Experiment: {item.experiment_summary}\n" if item.experiment_summary else ""
     reusable_line = (
@@ -525,11 +737,17 @@ def progress_markdown(item: ExplorationItem) -> str:
     if item.experiment_commands:
         commands_text = "\n".join(item.experiment_commands)
         sections.append(f"\n## Executed commands\n\n```sh\n{commands_text}\n```\n")
+    if item.profile_paths:
+        profile_lines = "".join(f"- `{p}`\n" for p in item.profile_paths)
+        sections.append(f"\n## Profile & diagnostic artifacts\n\n{profile_lines}")
     if item.target_metrics and not item.measurements:
         sections.append("\n## Target metrics\n\n")
         for target in item.target_metrics:
+            exp_clause = (
+                f"expected {target.expected_value:g} " if target.expected_value is not None else ""
+            )
             sections.append(
-                f"- `{target.condition} / {target.metric}`: "
+                f"- `{target.condition} / {target.metric}`: {exp_clause}"
                 f"({target.unit}; {target.direction} is better)\n"
             )
     if item.measurements:

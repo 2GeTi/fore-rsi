@@ -27,7 +27,7 @@ from forersi.config import WorkflowConfig
 from forersi.reporting import BASELINE_ID
 from forersi.sessions.manager import stop_session
 from forersi.utils.paths import prune_covered_directories, write_private_text
-from forersi.workflow_runtimes.base_agent import BaseAgent
+from forersi.workflow_runtimes.base_agent import AgentState, BaseAgent
 from forersi.workflow_runtimes.base_workflow import BaseWorkflow
 from forersi.workflow_runtimes.exploration_pool import ExplorationItem
 from forersi.workflow_runtimes.lead_checker_workflow import (
@@ -58,7 +58,7 @@ from forersi.workflow_runtimes.session_monitor import (
     resolve_monitored_session_target,
 )
 from forersi.workflow_runtimes.subworkflows import discover_session_subworkflows
-from forersi.workflow_runtimes.task import AgentAllocation, Task, TaskRevision
+from forersi.workflow_runtimes.task import Task, TaskRevision
 from forersi.workflow_runtimes.task_pool_workflow import (
     bump_operator_intent_revision,
     decision_ledger_file_path,
@@ -66,7 +66,11 @@ from forersi.workflow_runtimes.task_pool_workflow import (
     operator_intent_file_path,
     split_operator_intent_document,
 )
-from forersi.workflow_runtimes.task_state import read_latest_task_revision, read_task_stop
+from forersi.workflow_runtimes.task_state import (
+    read_latest_task_revision,
+    read_task_stop,
+    resolve_exploration_cadence_policy,
+)
 from forersi.workflow_runtimes.turn1_briefing import KickDirective, Turn1Briefing
 from forersi.workflow_runtimes.turn_errors import first_recoverable_fault
 from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
@@ -97,6 +101,7 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
 
     workflow_name = "rsi-default"
     prompts_dirs: ClassVar[tuple[Path, ...]] = (PROMPTS_DIR,)
+    knowledge_bases: ClassVar[tuple[str | Path, ...]] = ("rsi-default",)
     knowledge_base_dirs: ClassVar[tuple[Path, ...]] = (KNOWLEDGE_BASE_DIR,)
     uses_resident_coordinator: ClassVar[bool] = True
     agent_roles: ClassVar[Mapping[str, type[BaseAgent]]] = {
@@ -650,12 +655,27 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
         self.checkpoint.observing_candidate_id = None
 
     def extra_prompt_context(self) -> dict[str, object]:
-        """Expose outer `operator_intent_path` and `decision_ledger_path` across all `rsi-default` prompts."""
+        """Expose outer intent paths and active inner exploration cadence policy across `rsi-default` prompts."""
         intent_file = operator_intent_file_path(self.session_directory)
+        policy_root = self.session_directory
+        active_ref = self.canonical_inner_session_key(self.checkpoint.active_inner_session)
+        if active_ref:
+            with suppress(OSError, ValueError, RuntimeError):
+                _, _, candidate_inner = resolve_monitored_session_target(
+                    self.session_directory.parent.resolve(),
+                    active_ref,
+                )
+                if candidate_inner.resolve().is_dir():
+                    policy_root = candidate_inner.resolve()
+        policy = resolve_exploration_cadence_policy(policy_root)
         return {
             "operator_intent_path": intent_file,
             "operator_intent_exists": intent_file.is_file(),
             "decision_ledger_path": decision_ledger_file_path(self.session_directory),
+            "exploration_policy": policy,
+            "max_inflight_syntheses": policy.max_inflight_syntheses,
+            "min_non_merge_nodes_between_syntheses": policy.min_non_merge_nodes_between_syntheses,
+            "impasse_restudy_streak": policy.impasse_restudy_streak,
         }
 
     def reference_session_directories(self) -> frozenset[Path]:
@@ -746,12 +766,11 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
                             kind="intent_notice",
                             source="outer-rsi/coordinator",
                             summary=(
-                                f"Outer task requirements synced into `{inner_intent_path.resolve()}`. "
-                                f"Re-read `{inner_intent_path.resolve()}` in full and align running work:\n"
+                                f"Outer task requirements synced into `{inner_intent_path.resolve()}`:\n"
                                 f"{latest_preview}"
                             ),
                             coalesce_key="outer_operator_intent_sync",
-                            relay_to_team=True,
+                            relay_to_team=False,
                         )
                     continue
                 existing_inner = inner_intent_path.read_text(encoding="utf-8")
@@ -793,12 +812,11 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
                         kind="intent_notice",
                         source="outer-rsi/coordinator",
                         summary=(
-                            f"Outer task requirements updated in `{inner_intent_path.resolve()}`. "
-                            f"Re-read `{inner_intent_path.resolve()}` in full and align running work "
-                            f"and active verification checks:\n{latest_preview}"
+                            f"Outer task requirements updated in `{inner_intent_path.resolve()}`:\n"
+                            f"{latest_preview}"
                         ),
                         coalesce_key="outer_operator_intent_sync",
-                        relay_to_team=True,
+                        relay_to_team=False,
                     )
 
     async def deliver_lead_steering(
@@ -816,10 +834,16 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
         )
         self.sync_outer_operator_intent_to_inner()
 
-    async def notify_task_revision_updated(self, revision: TaskRevision) -> None:
-        """Sync updated outer task requirements to managed inner sessions and wake `Supervisor`."""
-        self.sync_outer_operator_intent_to_inner()
-        await super().notify_task_revision_updated(revision)
+    async def notify_task_revision_updated(
+        self,
+        revision: TaskRevision,
+        *,
+        previous: TaskRevision | None = None,
+    ) -> None:
+        """Sync updated outer task requirements to managed inner sessions and wake `Supervisor` on requirement deltas."""
+        if previous is None or not self.same_task_requirements(previous, revision):
+            self.sync_outer_operator_intent_to_inner()
+        await super().notify_task_revision_updated(revision, previous=previous)
 
     def bind_active_inner_session(self, session_ref: str) -> None:
         """Set `checkpoint.active_inner_session` and sync outer `operator_intent.md` if the inner session exists."""
@@ -1225,13 +1249,15 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
         steers: Mapping[str, str],
         *,
         sender: str,
+        preempt: bool = True,
     ) -> list[str]:
-        """Deliver objective outer `Watchdog` preemption notices to live `Supervisor` members."""
+        """Deliver outer `Watchdog` guidance via queued `inbox` or urgent `preempt_and_steer`."""
         delivered: list[str] = []
         woke_sleeping_supervisor = False
         group = self.workgroups.workgroups_by_name.get(self.lead_workgroup_name)
         if group is None:
             return delivered
+        root_wf = self.team_root_workflow()
         for raw_target, text in steers.items():
             target = raw_target.strip().strip("\"'`").strip()
             member = next(
@@ -1244,10 +1270,29 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
                 None,
             )
             if member is not None:
-                steered_in_turn = await member.preempt_and_steer(text, sender=sender)
-                delivered.append(member.get_full_name())
-                if not steered_in_turn:
-                    woke_sleeping_supervisor = True
+                full_name = member.get_full_name()
+                if preempt:
+                    steered_in_turn = await member.preempt_and_steer(text, sender=sender)
+                    delivered.append(full_name)
+                    if not steered_in_turn:
+                        woke_sleeping_supervisor = True
+                else:
+                    root_wf.shared_docs.append_message(
+                        sender=sender,
+                        scope="member",
+                        audience=full_name,
+                        message=text,
+                    )
+                    if await self.deliver_agent_notice(
+                        member,
+                        text,
+                        sender=sender,
+                        steer=False,
+                        recipient=full_name,
+                    ):
+                        delivered.append(full_name)
+                        if member.state != AgentState.RUNNING:
+                            woke_sleeping_supervisor = True
         if woke_sleeping_supervisor:
             self.operator_interrupt.set()
         return delivered
@@ -1307,13 +1352,20 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
         """Invalidate flawed outer workflow measurements, demote bad `mature` candidates, or update quotas."""
         invalidated: list[str] = []
         demoted: list[str] = []
-        updated_quotas: dict[str, int | Literal["unlimited"]] = {}
         for raw_id in invalidate_node_ids:
             eid = raw_id.strip().lstrip("#")
             if eid and eid != BASELINE_ID:
                 with suppress(FileNotFoundError):
-                    self.exploration_pool.update(eid, measurements=[])
+                    self.exploration_pool.invalidate_measurements(
+                        eid,
+                        f"Watchdog invalidated measurements: {reason}",
+                    )
                     invalidated.append(eid)
+                    if (
+                        self.checkpoint.observing_candidate_id == eid
+                        and self.exploration_pool.get(eid).status != "mature"
+                    ):
+                        self.checkpoint.observing_candidate_id = None
         for raw_id in demote_mature_node_ids:
             eid = raw_id.strip().lstrip("#")
             if eid and eid != BASELINE_ID:
@@ -1323,72 +1375,16 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
                         self.exploration_pool.update(
                             eid,
                             status="retired",
+                            adopted_conditions=[],
                             branch_stop_reason=f"Demoted by Watchdog: {reason}",
                         )
                         demoted.append(eid)
                         if self.checkpoint.observing_candidate_id == eid:
                             self.checkpoint.observing_candidate_id = None
-        rev = self.task.current_task
-        if role_quotas and rev is not None:
-            allowed_roles = {*self.agent_roles, *self.companion_role_names} - {
-                CoordinatorAgent.role_name
-            }
-            roles_map = self.effective_team_roles(rev.task_submission.agent_team.roles)
-            for raw_role, raw_quota in role_quotas.items():
-                role_name = str(raw_role).strip()
-                if role_name not in allowed_roles:
-                    continue
-                min_quota = (
-                    1 if role_name in (SupervisorAgent.role_name, CheckerAgent.role_name) else 0
-                )
-                norm_quota: int | Literal["unlimited"] = (
-                    "unlimited" if raw_quota == "unlimited" else max(min_quota, int(raw_quota))
-                )
-                existing = roles_map.get(role_name, [])
-                if existing:
-                    roles_map[role_name] = [
-                        existing[0].model_copy(update={"quota": norm_quota}),
-                        *existing[1:],
-                    ]
-                else:
-                    donor = next(
-                        (
-                            alloc
-                            for allocs in roles_map.values()
-                            for alloc in allocs
-                            if alloc.quota != 0
-                        ),
-                        None,
-                    )
-                    if donor is not None:
-                        roles_map[role_name] = [
-                            donor.model_copy(
-                                update={"quota": norm_quota, "specialty": "", "skills": ()}
-                            )
-                        ]
-                    else:
-                        roles_map[role_name] = [
-                            AgentAllocation.model_validate(
-                                {
-                                    "model": self.config.entry_model or "gpt-5.4",
-                                    "effort": self.config.entry_effort or "high",
-                                    "quota": norm_quota,
-                                }
-                            )
-                        ]
-                updated_quotas[role_name] = norm_quota
-            if updated_quotas:
-                team = rev.task_submission.agent_team
-                effective = await self.with_standby_harness_allocations(
-                    roles_map,
-                    constraints=rev.task_submission.constraints,
-                )
-                async with self.agent_scheduler.role_quota_update(
-                    effective,
-                    auto_compact_tokens=team.effective_auto_compact_tokens,
-                    elastic_slots=team.elastic_slots,
-                ):
-                    pass
+        updated_quotas = await self.apply_watchdog_role_quotas(
+            role_quotas,
+            required_role_names=(SupervisorAgent.role_name, CheckerAgent.role_name),
+        )
         if invalidated or demoted or updated_quotas:
             self.save_checkpoint()
             self.operator_interrupt.set()
@@ -1397,3 +1393,41 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
             "demoted_mature_node_ids": demoted,
             "updated_role_quotas": updated_quotas,
         }
+
+    def apply_watchdog_exploration_policy(
+        self,
+        *,
+        max_inflight_syntheses: int | None = None,
+        min_non_merge_nodes_between_syntheses: int | None = None,
+        impasse_restudy_streak: int | None = None,
+    ) -> dict[str, int]:
+        """Forward outer `Watchdog` cadence updates atomically to the active managed inner `Task`."""
+        active_ref = self.canonical_inner_session_key(self.checkpoint.active_inner_session)
+        if not active_ref:
+            return {}
+        applied: dict[str, int] = {}
+        if max_inflight_syntheses is not None:
+            applied["max_inflight_syntheses"] = max(0, int(max_inflight_syntheses))
+        if min_non_merge_nodes_between_syntheses is not None:
+            applied["min_non_merge_nodes_between_syntheses"] = max(
+                0, int(min_non_merge_nodes_between_syntheses)
+            )
+        if impasse_restudy_streak is not None:
+            applied["impasse_restudy_streak"] = max(1, int(impasse_restudy_streak))
+        if not applied:
+            return {}
+        output_root = self.session_directory.parent.resolve()
+        with suppress(OSError, ValueError, RuntimeError):
+            _, _, inner_dir = resolve_monitored_session_target(output_root, active_ref)
+            resolved_inner = inner_dir.resolve()
+            if resolved_inner != self.session_directory.resolve() and resolved_inner.is_dir():
+                inner_task = Task(resolved_inner, auto_start_clock=False)
+                inner_task.update_runtime_preferences(
+                    max_inflight_syntheses=applied.get("max_inflight_syntheses"),
+                    min_non_merge_nodes_between_syntheses=applied.get(
+                        "min_non_merge_nodes_between_syntheses"
+                    ),
+                    impasse_restudy_streak=applied.get("impasse_restudy_streak"),
+                )
+                return applied
+        return {}

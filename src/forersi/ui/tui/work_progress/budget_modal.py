@@ -27,6 +27,7 @@ from forersi.agent_runtimes.account_profiles import (
     ApiKeyProbeError,
     activate_account_profile,
     active_account_profile_id,
+    active_account_profile_stamp,
     clear_session_auth_override,
     configure_session_oauth_mode,
     delete_account_profile,
@@ -555,6 +556,13 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
             )
             for harness_key in ALL_HARNESS_KEYS
         }
+        self._account_quota_stamps: dict[str, tuple[tuple[str, int, int], str]] = {
+            harness_key: (
+                active_account_profile_stamp(harness_key),
+                self.account_statuses[harness_key].status_badge,
+            )
+            for harness_key in ALL_HARNESS_KEYS
+        }
 
     @property
     def is_zh(self) -> bool:
@@ -630,6 +638,19 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
         """Consult the quota cache only when this panel is opened and fit preset rows."""
         self.sync_preset_bar_layout()
         self.query_subscription_quota()
+        if not self.is_remote_ssh:
+            self.set_interval(2.0, self._poll_external_account_changes)
+
+    async def _poll_external_account_changes(self) -> None:
+        """Auto-refresh badges and subscription quota when an external CLI or Desktop switch occurs."""
+        if self.is_remote_ssh:
+            return
+        if any(
+            active_account_profile_stamp(harness_key)
+            != self._account_quota_stamps.get(harness_key, (None, ""))[0]
+            for harness_key in ALL_HARNESS_KEYS
+        ):
+            await self.refresh_account_statuses()
 
     def on_resize(self, event: events.Resize) -> None:
         """Stack role-preset button clusters cleanly on narrow panes (`width < 98`)."""
@@ -1372,6 +1393,13 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
             self.query_one(f"#acct-head-{harness_key}", Static).update(
                 self.render_account_status(harness_key)
             )
+            next_stamp = (
+                active_account_profile_stamp(harness_key),
+                account_status.status_badge,
+            )
+            if next_stamp != self._account_quota_stamps.get(harness_key):
+                self._account_quota_stamps[harness_key] = next_stamp
+                self.query_account_quota(harness_key, force=False)
             self.query_one(
                 f"#btn-login-{harness_key}", Button
             ).label = self.primary_login_button_label(
@@ -1599,7 +1627,7 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
         )
 
     def apply_agy_hybrid_preset(self) -> None:
-        """Configure Explorers as `1 Carbon@medium + (N-1) Neon@high` and other roles on `agy`."""
+        """Configure Explorers as `1 Carbon@medium + (N-1) Neon@medium` and other roles on `agy`."""
         self.map_role_inputs(build_agy_hybrid_role_spec)
 
     def apply_limit_action(self, button_id: str) -> bool:

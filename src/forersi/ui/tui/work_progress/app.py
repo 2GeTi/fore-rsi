@@ -979,10 +979,13 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
                 self.details.show_selection()
 
         await self.sync_sidebar_resume_metadata()
-        self.presence_poll_tick += 1
-        if self.presence_poll_tick >= 3:
-            self.presence_poll_tick = 0
-            await self.sync_terminal_client_presence()
+        if self.show_live_progress:
+            self.presence_poll_tick += 1
+            if self.presence_poll_tick >= 3:
+                self.presence_poll_tick = 0
+                await self.sync_terminal_client_presence()
+        else:
+            self.presence_poll_tick = 2
         if (
             self.root_inner_sessions
             or self.inner_panes.has_mounted_panes

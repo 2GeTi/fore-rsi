@@ -467,7 +467,10 @@ def collect_session_delta(
     managed_inners = discover_remote_managed_inner_directories(session_directory)
     scan_targets: list[tuple[Path, str]] = [
         (session_directory, ""),
-        *((inner_dir, f"{INNER_MIRROR_PREFIX}{inner_name}/") for inner_name, inner_dir in managed_inners),
+        *(
+            (inner_dir, f"{INNER_MIRROR_PREFIX}{inner_name}/")
+            for inner_name, inner_dir in managed_inners
+        ),
     ]
     rollout_files, history_payloads = collect_codex_virtual_entries(
         scan_targets, codex_rollout_cache
@@ -799,7 +802,10 @@ def collect_codex_virtual_entries(
                 for child_directory in sorted(subworkflows_directory.iterdir()):
                     if child_directory.is_dir():
                         workflow_roots.append(
-                            (child_directory, f"{virtual_prefix}subworkflows/{child_directory.name}/")
+                            (
+                                child_directory,
+                                f"{virtual_prefix}subworkflows/{child_directory.name}/",
+                            )
                         )
 
     (
@@ -1684,10 +1690,16 @@ def remote_path_has_session_internal_marker(raw_path: str, session_root: Path) -
         "/runtime/workflow_archive/",
         "/runtime/task/",
         "/runtime/skills/",
+        "/runtime/knowledge_bases/",
     ):
         if marker in normalized and normalized.rsplit(marker, 1)[1]:
             return True
-    for portable_dir in ("portable_active_workflow", "portable_workflow", "skills"):
+    for portable_dir in (
+        "portable_active_workflow",
+        "portable_workflow",
+        "skills",
+        "knowledge_bases",
+    ):
         exact_marker = f"/runtime/{portable_dir}"
         if normalized.endswith(exact_marker) or f"{exact_marker}/" in normalized:
             return True

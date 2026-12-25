@@ -55,6 +55,78 @@ const WORK_PROGRESS_LABEL: &str = "Work progress";
 const WORK_PROGRESS_LABEL_ZH: &str = "工作进展";
 const TERMINAL_LABEL: &str = "Terminal";
 const TERMINAL_LABEL_ZH: &str = "终端";
+/// Blank cells kept between the longest member name and the shared state column, which ends flush
+/// against the sidebar divider or scrollbar.
+const MEMBER_STATE_GAP: u16 = 1;
+
+/// Sidebar-wide column that every member's state word (`运行中`, `paused`) starts at.
+///
+/// Appending the state right after each name made the words jump left and right with name
+/// length. One shared column keeps them aligned; full words are used when every name still fits
+/// beside them, otherwise the compact words (`运行`, `quota out`) leave more room for names.
+#[derive(Clone, Copy, Default)]
+struct MemberStateColumn {
+    width: u16,
+    compact: bool,
+}
+
+impl MemberStateColumn {
+    /// Measure every member row once so scrolling never shifts the column.
+    fn measure<'a>(
+        rows: impl Iterator<Item = (&'a NavigationRow<'a>, &'a ClientShellSnapshot)>,
+        row_width: u16,
+        config: &ClientShellConfig,
+    ) -> Self {
+        let is_zh = config.fore_rsi && ui_language_is_chinese();
+        let mut full_width = 0;
+        let mut compact_width = 0;
+        // (cells before the name, name width) for rows that show a state word.
+        let mut names = Vec::new();
+        for (row, snapshot) in rows {
+            let NavigationRow::Member {
+                member,
+                depth,
+                inner_rail,
+            } = row
+            else {
+                continue;
+            };
+            let Some(state) = member_agent_state(*member, snapshot) else {
+                continue;
+            };
+            full_width = full_width.max(display_width(localized_agent_state(state, is_zh)));
+            compact_width = compact_width.max(display_width(compact_agent_state(state, is_zh)));
+            // Status icons are one cell wide and followed by one blank cell.
+            let name_x = member_indent(*depth, *inner_rail).saturating_add(2);
+            names.push((name_x, display_width(member_label(*member, is_zh))));
+        }
+        let names_fit = |column_width: u16| {
+            let reserved = column_width.saturating_add(MEMBER_STATE_GAP);
+            names.iter().all(|(name_x, name_width)| {
+                name_x.saturating_add(*name_width).saturating_add(reserved) <= row_width
+            })
+        };
+        if names_fit(full_width) || full_width == compact_width {
+            Self {
+                width: full_width,
+                compact: false,
+            }
+        } else {
+            Self {
+                width: compact_width,
+                compact: true,
+            }
+        }
+    }
+
+    fn state_text(self, state: &str, is_zh: bool) -> &str {
+        if self.compact {
+            compact_agent_state(state, is_zh)
+        } else {
+            localized_agent_state(state, is_zh)
+        }
+    }
+}
 
 /// Pane identity is available before the harness has been detected as an agent.
 #[derive(Clone, Copy)]
@@ -242,6 +314,11 @@ pub(crate) fn render_sidebar(
     hits.workspace_max_scroll = metrics.max_offset_from_bottom;
     let show_scrollbar = metrics.max_offset_from_bottom > 0 && body.width > 1;
     let content_width = body.width.saturating_sub(u16::from(show_scrollbar));
+    let state_column = MemberStateColumn::measure(
+        rows.iter().map(|row| (row, snapshot)),
+        content_width,
+        config,
+    );
     let mut y = body.y;
     for (index, row) in rows.iter().enumerate().skip(*state.workspace_scroll) {
         let height = heights[index].min(body.height);
@@ -270,6 +347,7 @@ pub(crate) fn render_sidebar(
             navigating: state.selected_workspace_id.is_some(),
             selected_workspace,
             dragged_workspace,
+            state_column,
         };
         render_row(
             buffer,
@@ -451,6 +529,16 @@ pub(crate) fn render_endpoint_sidebar(
     hits.workspace_max_scroll = metrics.max_offset_from_bottom;
     let show_scrollbar = metrics.max_offset_from_bottom > 0 && body.width > 1;
     let content_width = body.width.saturating_sub(u16::from(show_scrollbar));
+    let state_column = MemberStateColumn::measure(
+        rows.iter().filter_map(|row| match row {
+            EndpointNavigationRow::Content { endpoint, row } => {
+                endpoint.snapshot.as_deref().map(|snapshot| (row, snapshot))
+            }
+            EndpointNavigationRow::Endpoint { .. } => None,
+        }),
+        content_width,
+        config,
+    );
     let mut y = body.y;
     for (index, row) in rows.iter().enumerate().skip(*state.workspace_scroll) {
         let height = heights[index].min(body.height);
@@ -513,6 +601,7 @@ pub(crate) fn render_endpoint_sidebar(
                     navigating: state.selected_workspace_id.is_some(),
                     selected_workspace: selected,
                     dragged_workspace: false,
+                    state_column,
                 };
                 render_row(
                     buffer,
@@ -1020,6 +1109,7 @@ struct RowRenderContext<'a> {
     navigating: bool,
     selected_workspace: bool,
     dragged_workspace: bool,
+    state_column: MemberStateColumn,
 }
 
 /// Draw one tree row and register its existing Herdr interaction target.
@@ -1113,11 +1203,7 @@ fn render_row(
             inner_rail,
         } => {
             let is_zh = context.config.fore_rsi && ui_language_is_chinese();
-            let Member {
-                pane,
-                agent,
-                tab_label,
-            } = *member;
+            let Member { pane, agent, .. } = *member;
             if *inner_rail {
                 put_segment(
                     buffer,
@@ -1130,83 +1216,15 @@ fn render_row(
                         .add_modifier(Modifier::DIM),
                 );
             }
-            let indent = if *inner_rail {
-                4
-            } else if *depth <= 1 {
-                depth.saturating_mul(2)
-            } else {
-                3 + depth.saturating_sub(2).saturating_mul(2)
-            };
-            let x = rect.x.saturating_add(indent);
+            let x = rect.x.saturating_add(member_indent(*depth, *inner_rail));
             let content = Rect::new(
                 x,
                 rect.y,
                 rect.width.saturating_sub(x.saturating_sub(rect.x)),
                 rect.height,
             );
-            let default_terminal_label = if is_zh {
-                TERMINAL_LABEL_ZH
-            } else {
-                TERMINAL_LABEL
-            };
-            let label = member
-                .token(MEMBER_TOKEN)
-                .or_else(|| {
-                    agent.and_then(|agent| {
-                        agent
-                            .display_agent
-                            .as_deref()
-                            .or(agent.name.as_deref())
-                            .or(agent.agent.as_deref())
-                            .or(agent.title.as_deref())
-                    })
-                })
-                .or(pane.label.as_deref())
-                .or(tab_label)
-                .unwrap_or(default_terminal_label);
-            let raw_agent_state = member.token(AGENT_STATE_METADATA_KEY);
-            let session_wf_status = if member.token(INNER_SESSION_TOKEN).is_none() {
-                workflow_status_token(context.snapshot)
-            } else {
-                None
-            };
-            let is_global_entry = member.token(GROUP_TOKEN) == Some("global");
-            let has_budget_entry = budget_button_target(context.snapshot).is_some();
-            let agent_state = match (raw_agent_state, session_wf_status) {
-                (Some("auth_required"), _) if has_budget_entry => Some("sleeping"),
-                (
-                    Some(
-                        "running" | "queued" | "ready" | "waiting" | "sleeping" | "pausing"
-                        | "paused" | "quota_exhausted",
-                    ),
-                    Some("completed" | "stopped_condition"),
-                ) if !is_global_entry => Some("retired"),
-                (
-                    Some("running" | "queued" | "ready" | "waiting" | "sleeping" | "pausing"),
-                    Some(
-                        "paused" | "stopped" | "stopped_budget" | "stopped_deadline"
-                        | "interrupted" | "failed",
-                    ),
-                ) if !is_global_entry => Some("paused"),
-                (
-                    Some("running" | "queued" | "ready" | "pausing"),
-                    Some(
-                        "paused" | "stopped" | "stopped_budget" | "stopped_deadline"
-                        | "interrupted" | "failed" | "completed" | "stopped_condition",
-                    ),
-                ) if is_global_entry => {
-                    if agent.is_none() || pane.terminal_id.is_empty() {
-                        if matches!(session_wf_status, Some("completed" | "stopped_condition")) {
-                            Some("retired")
-                        } else {
-                            Some("paused")
-                        }
-                    } else {
-                        Some("ready")
-                    }
-                }
-                (state, _) => state,
-            };
+            let label = member_label(*member, is_zh);
+            let agent_state = member_agent_state(*member, context.snapshot);
             let state_color = match agent_state {
                 Some("ready") => palette.blue,
                 Some("running") => palette.green,
@@ -1241,21 +1259,16 @@ fn render_row(
             };
             let status_icon = status_icon(status, context.config.status_indicators);
             let status_icon_width = display_width(status_icon);
-            let avail_text_w = content
-                .width
-                .saturating_sub(status_icon_width.saturating_add(1));
-            let label_with_state = agent_state.map(|state| {
-                let full_state = localized_agent_state(state, is_zh);
-                let double_spaced = format!("{label}  {full_state}");
-                if display_width(&double_spaced) <= avail_text_w {
-                    return double_spaced;
-                }
-                let single_spaced = format!("{label} {full_state}");
-                if display_width(&single_spaced) <= avail_text_w {
-                    return single_spaced;
-                }
-                format!("{label} {}", compact_agent_state(state, is_zh))
-            });
+            let name_x = content.x.saturating_add(status_icon_width + 1);
+            // The state word sits in the sidebar-wide column so every row shares one left edge;
+            // only the member name yields width (with an ellipsis) when the row is too narrow.
+            let state_text = agent_state.map(|state| context.state_column.state_text(state, is_zh));
+            let state_x = rect.right().saturating_sub(context.state_column.width);
+            let name_limit = match state_text {
+                Some(_) if state_x > name_x => state_x.saturating_sub(MEMBER_STATE_GAP),
+                _ => rect.right(),
+            };
+            let name_width = name_limit.saturating_sub(name_x);
             if context.endpoint_active && pane.focused {
                 let hl_rect = if *inner_rail && rect.width > 2 {
                     Rect::new(rect.x + 2, rect.y, rect.width - 2, rect.height)
@@ -1274,12 +1287,22 @@ fn render_row(
             );
             put_text(
                 buffer,
-                content.x.saturating_add(status_icon_width + 1),
+                name_x,
                 content.y,
-                avail_text_w,
-                label_with_state.as_deref().unwrap_or(label),
+                name_width,
+                &crate::ui::truncate_end(label, usize::from(name_width)),
                 Style::default().fg(state_color),
             );
+            if let Some(state_text) = state_text.filter(|_| state_x > name_x) {
+                put_text(
+                    buffer,
+                    state_x,
+                    content.y,
+                    rect.right().saturating_sub(state_x),
+                    state_text,
+                    Style::default().fg(state_color),
+                );
+            }
             if context.multi_endpoint {
                 hits.endpoint_agents.push((
                     rect,
@@ -1464,6 +1487,93 @@ fn snapshot_for(endpoint: &ClientShellEndpoint) -> &ClientShellSnapshot {
         .snapshot
         .as_deref()
         .expect("endpoint navigation content requires a snapshot")
+}
+
+/// Cells between the row's left edge and a member's status icon at `depth`.
+fn member_indent(depth: u16, inner_rail: bool) -> u16 {
+    if inner_rail {
+        4
+    } else if depth <= 1 {
+        depth.saturating_mul(2)
+    } else {
+        3 + depth.saturating_sub(2).saturating_mul(2)
+    }
+}
+
+/// Name shown for a member row: workflow member, detected agent, pane label, or tab name.
+fn member_label<'a>(member: Member<'a>, is_zh: bool) -> &'a str {
+    member
+        .token(MEMBER_TOKEN)
+        .or_else(|| {
+            member.agent.and_then(|agent| {
+                agent
+                    .display_agent
+                    .as_deref()
+                    .or(agent.name.as_deref())
+                    .or(agent.agent.as_deref())
+                    .or(agent.title.as_deref())
+            })
+        })
+        .or(member.pane.label.as_deref())
+        .or(member.tab_label)
+        .unwrap_or(if is_zh {
+            TERMINAL_LABEL_ZH
+        } else {
+            TERMINAL_LABEL
+        })
+}
+
+/// State word key for a member row, reconciling the member's own state with the session status.
+///
+/// A stopped or completed session pauses or retires members still advertising live states, while
+/// the global Coordinator entry stays `ready` whenever its terminal can still be attached.
+fn member_agent_state<'a>(
+    member: Member<'a>,
+    snapshot: &'a ClientShellSnapshot,
+) -> Option<&'a str> {
+    let raw_agent_state = member.token(AGENT_STATE_METADATA_KEY);
+    let session_wf_status = if member.token(INNER_SESSION_TOKEN).is_none() {
+        workflow_status_token(snapshot)
+    } else {
+        None
+    };
+    let is_global_entry = member.token(GROUP_TOKEN) == Some("global");
+    let has_budget_entry = budget_button_target(snapshot).is_some();
+    match (raw_agent_state, session_wf_status) {
+        (Some("auth_required"), _) if has_budget_entry => Some("sleeping"),
+        (
+            Some(
+                "running" | "queued" | "ready" | "waiting" | "sleeping" | "pausing" | "paused"
+                | "quota_exhausted",
+            ),
+            Some("completed" | "stopped_condition"),
+        ) if !is_global_entry => Some("retired"),
+        (
+            Some("running" | "queued" | "ready" | "waiting" | "sleeping" | "pausing"),
+            Some(
+                "paused" | "stopped" | "stopped_budget" | "stopped_deadline" | "interrupted"
+                | "failed",
+            ),
+        ) if !is_global_entry => Some("paused"),
+        (
+            Some("running" | "queued" | "ready" | "pausing"),
+            Some(
+                "paused" | "stopped" | "stopped_budget" | "stopped_deadline" | "interrupted"
+                | "failed" | "completed" | "stopped_condition",
+            ),
+        ) if is_global_entry => {
+            if member.agent.is_none() || member.pane.terminal_id.is_empty() {
+                if matches!(session_wf_status, Some("completed" | "stopped_condition")) {
+                    Some("retired")
+                } else {
+                    Some("paused")
+                }
+            } else {
+                Some("ready")
+            }
+        }
+        (state, _) => state,
+    }
 }
 
 fn parse_workflow_member_name(name: &str) -> (&str, u64, u64) {

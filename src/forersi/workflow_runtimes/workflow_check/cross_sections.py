@@ -60,8 +60,6 @@ _PLATFORM_RUNTIME_TOOLS: frozenset[str] = frozenset(
         "list_team_members",
         "send_team_message",
         "rotate_coordinator_session",
-        "research_search",
-        "research_fetch_fulltext",
         "list_experiments",
     ]
 )

@@ -667,7 +667,7 @@ impl App {
     }
 
     pub(crate) fn emit_pane_updated(&mut self, ws_idx: usize, pane_id: crate::layout::PaneId) {
-        if let Some(pane) = self.pane_info(ws_idx, pane_id) {
+        if let Some(pane) = self.pane_runtime_info(ws_idx, pane_id) {
             self.emit_event(crate::api::types::EventEnvelope {
                 event: crate::api::types::EventKind::PaneUpdated,
                 data: crate::api::types::EventData::PaneUpdated { pane },
@@ -1299,12 +1299,15 @@ mod tests {
         let reset_notify = runtime.agent_detection_reset_notify_for_test();
         app.terminal_runtimes.insert(terminal_id.clone(), runtime);
 
-        let response = app.handle_api_request(crate::api::types::Request {
-            id: "reload_manifests".into(),
-            method: crate::api::types::Method::ServerReloadAgentManifests(
-                crate::api::types::EmptyParams::default(),
-            ),
-        });
+        let response = {
+            let _guard = crate::config::test_config_env_lock().lock().unwrap();
+            app.handle_api_request(crate::api::types::Request {
+                id: "reload_manifests".into(),
+                method: crate::api::types::Method::ServerReloadAgentManifests(
+                    crate::api::types::EmptyParams::default(),
+                ),
+            })
+        };
         let response: serde_json::Value = serde_json::from_str(&response).unwrap();
         assert_eq!(response["result"]["type"], "agent_manifest_reload");
         assert!(!response["result"]["manifests"]

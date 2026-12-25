@@ -18,7 +18,6 @@ from forersi.agent_runtimes.usage import (
     normalize_harness_usage_map,
 )
 from forersi.utils.paths import write_private_text
-from forersi.utils.research_fetch import extract_untested_corpus_leads
 from forersi.utils.text import contains_cjk
 from forersi.workflow_runtimes.exploration_pool import (
     ACTIVE_EXPLORATION_STATUSES,
@@ -27,7 +26,10 @@ from forersi.workflow_runtimes.exploration_pool import (
     ExplorationItemStatus,
     ExplorationPool,
     collect_workspace_code_footprint,
+    format_item_execution_efficiency,
     format_seconds,
+    format_synthesis_cadence_summary,
+    summarize_execution_efficiency,
 )
 from forersi.workflow_runtimes.knowledge_base import (
     KNOWLEDGE_KIND,
@@ -38,10 +40,15 @@ from forersi.workflow_runtimes.metric_comparisons import (
     FRONTIER_BRIEF_FILENAME,
 )
 from forersi.workflow_runtimes.oversight_spend import resolve_effective_session_budget_and_usage
-from forersi.workflow_runtimes.shared_docs import PER_ITEM_WRAPPER_RE, SharedDocs
+from forersi.workflow_runtimes.shared_docs import (
+    PER_ITEM_WRAPPER_RE,
+    SharedDocs,
+    extract_untested_corpus_leads,
+)
 from forersi.workflow_runtimes.task_state import (
     CostBudgetRemaining,
     compute_cost_budget_remaining,
+    resolve_exploration_cadence_policy,
 )
 from forersi.workflow_runtimes.workspace_provisioning import (
     is_imported_code_snapshot,
@@ -66,6 +73,7 @@ from .frontier_lineage import (
     FrontierMetricSummary,
     format_mature_brief_metrics,
     is_foundation_milestone,
+    is_stepping_stone_mature,
     rank_mature_frontier_nodes,
     render_frontier_lineage_graph,
     summarize_frontier_metrics,
@@ -134,6 +142,22 @@ def write_frontier_brief(
     counts = Counter(item.status for item in resolved_items)
     active_count = sum(counts[st] for st in ACTIVE_EXPLORATION_STATUSES)
     budget_line = format_budget_brief_line(directory, pool=pool, usage=usage, is_zh=is_zh)
+    exec_eff = summarize_execution_efficiency(resolved_items)
+    exec_eff_line = (
+        (
+            f"实验启动与热复用：{exec_eff.format_summary(is_zh=True)}"
+            if is_zh
+            else f"Evaluation launch & reuse: {exec_eff.format_summary(is_zh=False)}"
+        )
+        if exec_eff.total_runs > 0
+        else None
+    )
+    cadence_policy = resolve_exploration_cadence_policy(directory)
+    cadence_policy_line = (
+        f"探索与合流节律策略：{cadence_policy.format_summary(is_zh=True)}"
+        if is_zh
+        else f"Exploration cadence policy: {cadence_policy.format_summary(is_zh=False)}"
+    )
     catalog_entries = parse_catalog_entries(pool.comparison_catalog())
     valid_leader_ids, reference_leader_ids = resolve_catalog_leader_ids(catalog_entries)
     catalog_leader_ids = valid_leader_ids | reference_leader_ids
@@ -211,6 +235,8 @@ def write_frontier_brief(
             counts=counts,
             active_count=active_count,
             budget_line=budget_line,
+            exec_eff_line=exec_eff_line,
+            cadence_policy_line=cadence_policy_line,
             outcome=outcome,
             goal_max_chars=profile.goal_max_chars,
             is_zh=is_zh,
@@ -379,6 +405,8 @@ def render_brief_header_lines(
     counts: Counter[ExplorationItemStatus],
     active_count: int,
     budget_line: str | None,
+    exec_eff_line: str | None = None,
+    cadence_policy_line: str | None = None,
     outcome: str | None,
     goal_max_chars: int | None,
     is_zh: bool,
@@ -409,6 +437,10 @@ def render_brief_header_lines(
     lines = [title, "", goal_line, summary_line, layout_line]
     if budget_line:
         lines.append(budget_line)
+    if exec_eff_line:
+        lines.append(exec_eff_line)
+    if cadence_policy_line:
+        lines.append(cadence_policy_line)
     if outcome:
         prefix = "当前状态：" if is_zh else "Outcome: "
         lines.append(f"{prefix}{compact_report_cell(outcome, max_chars=180)}")
@@ -438,11 +470,12 @@ def render_brief_catalog_lines(
             style="brief",
         )
         base_val_unit = f"{entry.baseline_value} {unit}".strip()
-        base_note = (
-            f"{base_val_unit}{open_p}{entry.baseline_source}{close_p}"
-            if entry.baseline_value is not None
-            else ("待 #0 实验" if is_zh else "pending #0")
-        )
+        if entry.baseline_value is not None:
+            base_note = f"{base_val_unit}{open_p}{entry.baseline_source}{close_p}"
+        elif entry.baseline_settled:
+            base_note = "#0 未测此项" if is_zh else "not measured on #0"
+        else:
+            base_note = "待 #0 实验" if is_zh else "pending #0"
         ref_clause = ""
         if entry.best_reference_value is not None and entry.best_reference_source is not None:
             ref_val = f"{entry.best_reference_value} {unit}".strip()
@@ -686,6 +719,10 @@ def format_mature_node_bullet(
         )
     elif is_foundation_milestone(item):
         badges.append("里程碑" if is_zh else "milestone")
+    elif is_stepping_stone_mature(item):
+        badges.append("垫脚石: adopted=[]" if is_zh else "stepping-stone: adopted=[]")
+    if eff_tag := format_item_execution_efficiency(item, is_zh=is_zh):
+        badges.append(eff_tag)
     badge_str = f" [{' | '.join(badges)}]" if badges else ""
     metrics_text = format_mature_brief_metrics(eid, item=item, metrics=metrics, is_zh=is_zh)
     brief_desc = compact_report_cell(
@@ -712,8 +749,8 @@ def format_mature_node_bullet(
 
 
 def _format_settled_node_summary(item: ExplorationItem) -> str:
-    """Prioritize causal `analysis_summary` / `branch_stop_reason` while retaining concise experiment context."""
-    causal_note = (item.analysis_summary or item.branch_stop_reason or "").strip()
+    """Prioritize `branch_stop_reason` over unaccepted `analysis_summary` on settled `retired`/`rejected` nodes."""
+    causal_note = (item.branch_stop_reason or item.analysis_summary or "").strip()
     exp_note = (item.experiment_summary or "").strip()
     if causal_note:
         if exp_note and exp_note not in causal_note and len(exp_note) <= 96:
@@ -957,6 +994,8 @@ def render_synthesis_reference_lines(
         parts: list[str] = []
         if is_foundation_milestone(leaf):
             parts.append("里程碑" if is_zh else "milestone")
+        elif is_stepping_stone_mature(leaf):
+            parts.append("垫脚石" if is_zh else "stepping-stone")
         if is_populated_checkout_directory(leaf.code_workspace_path):
             parts.append("代码可用" if is_zh else "live checkout")
         elif pool is not None and leaf.exploration_id is not None:
@@ -973,6 +1012,18 @@ def render_synthesis_reference_lines(
         return f", {', '.join(parts)}" if parts else ""
 
     out: list[str] = ["## 合流参考" if is_zh else "## Synthesis Reference", ""]
+    if pool is not None:
+        cadence_policy = resolve_exploration_cadence_policy(pool.directory.parent)
+        cadence_line = format_synthesis_cadence_summary(
+            resolved_items,
+            max_inflight_merges=cadence_policy.max_inflight_syntheses,
+            min_non_merge_spacing=cadence_policy.min_non_merge_nodes_between_syntheses,
+        )
+        out.append(
+            f"- 当前合流节律策略：{cadence_policy.format_summary(is_zh=True)}（{cadence_line}）。"
+            if is_zh
+            else f"- Active synthesis cadence: {cadence_line}."
+        )
     if len(unmerged_leaves) >= 2:
         shown_leaves = unmerged_leaves[-MAX_FRONTIER_UNMERGED_LEAVES:]
         leaf_tags = ", ".join(

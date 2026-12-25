@@ -62,6 +62,8 @@ __all__ = [
     "compact_node_owner_badge",
     "display_harness_badge",
     "format_model_effort_badge",
+    "gain_tier",
+    "gain_tier_styles",
     "localize_knowledge_category",
     "localize_role_noun",
     "localize_system_summary",
@@ -273,34 +275,56 @@ def classify_measurement_gain(
     baselines: Mapping[ComparisonKey, MeasuredBaseline],
     items_by_id: Mapping[str, ExplorationItem],
 ) -> GainTier:
-    """Distinguish genuine forward gain over parent(s) (`COLOR_GREEN`) from baseline-only gain (`COLOR_LIME`)."""
+    """Classify an official measurement by its net delta over the strongest measured parent branch."""
     if (
         item.exploration_id == BASELINE_ID
         or measurement.status != "valid"
         or measurement.value is None
     ):
         return "neutral"
-    key = comparison_key(measurement)
-    base_gain = improvement_percent(measurement, baselines.get(key))
+    base_gain = improvement_percent(measurement, baselines.get(comparison_key(measurement)))
     parent_gains = measurement_parent_gains(
         item, measurement, baselines=baselines, items_by_id=items_by_id
     )
-    beat_base = base_gain is not None and base_gain > 0.05
-    lost_base = base_gain is not None and base_gain < -0.05
-    beat_parents = (bool(parent_gains) and min(parent_gains) > 0.05) or (
-        not parent_gains and beat_base
-    )
-    lost_parents = bool(parent_gains) and min(parent_gains) < -0.05
+    return gain_tier(min(parent_gains) if parent_gains else base_gain, base_gain)
 
-    if beat_parents and not lost_base:
-        return "parent"
-    if beat_base and not beat_parents:
-        return "baseline_only"
-    if beat_parents and lost_base:
-        return "parent_only"
-    if (lost_base and not beat_parents) or (base_gain is None and lost_parents):
+
+def gain_tier(primary_gain: float | None, baseline_gain: float | None) -> GainTier:
+    """Classify a delta led by `primary_gain` (vs the strongest measured parent, else `#0`).
+
+    A real drop against the strongest parent is a regression even while ancestors keep the node
+    above `#0`; `#0` only decides rows that stay flat against their parent (`baseline_only` above
+    `#0`) and flags forward steps that still trail `#0` (`parent_only`).
+    """
+    lost_base = baseline_gain is not None and baseline_gain < -0.05
+    if primary_gain is not None and primary_gain > 0.05:
+        return "parent_only" if lost_base else "parent"
+    if primary_gain is not None and primary_gain < -0.05:
         return "regressed"
-    return "neutral"
+    if baseline_gain is not None and baseline_gain > 0.05:
+        return "baseline_only"
+    return "regressed" if lost_base else "neutral"
+
+
+def gain_tier_styles(tier: GainTier, *, is_reference: bool) -> tuple[str, str]:
+    """Return `(value_style, delta_style)` for a row whose shown delta produced `tier`.
+
+    Speaks the legend's language (green improved, amber screen reference, rose regressed): screen
+    rows keep amber values so they never pass for official evaluations and turn only their delta
+    rose on a drop, while official rows color the whole line, with sky marking finished official
+    runs that stay flat or have nothing to compare against.
+    """
+    if is_reference:
+        if tier in ("parent", "parent_only"):
+            return COLOR_AMBER, f"bold {COLOR_AMBER}"
+        return COLOR_AMBER, (COLOR_ROSE if tier == "regressed" else COLOR_AMBER)
+    if tier in ("parent", "parent_only"):
+        return COLOR_GREEN, f"bold {COLOR_GREEN}"
+    if tier == "baseline_only":
+        return COLOR_LIME, COLOR_LIME
+    if tier == "regressed":
+        return COLOR_ROSE, COLOR_ROSE
+    return COLOR_SKY, COLOR_SKY
 
 
 def resolve_node_display_color(
@@ -622,6 +646,7 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Task knowledge": "任务知识库",
     "Domain knowledge": "领域知识",
     "Meta-knowledge": "元知识",
+    "Session entry": "本场新增",
     "+{count} files": "+{count} 个文件",
     "Companion files ({count})": "配套文件（{count}）",
     "No knowledge entries yet": "暂无知识条目",
@@ -661,6 +686,7 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Click for cost & usage details": "点击查看成本与用量明细",
     "Proposal": "节点方案",
     "Proposal summary": "方案说明",
+    "Expected targets": "预期目标",
     "Experiments": "实验数据",
     "Watchdog report": "巡查报告",
     "Watchdog #{number}": "巡查报告 #{number}",
@@ -780,7 +806,9 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Metric": "指标",
     "Measured value": "实验值",
     "Baseline": "基线",
-    "vs #{id}": "较 #{id}",
+    "vs #{id}": "相比 #{id}",
+    "vs strongest #{id}": "相比最强 #{id}",
+    "Expected value": "预期值",
     "Control baseline": "对照基线",
     "Failed": "失败",
     "Improved": "有效提升",

@@ -38,6 +38,7 @@ __all__ = [
     "list_team_members",
     "send_team_message",
     "step_model_tool_name",
+    "strip_self_speaker_prefix",
 ]
 
 
@@ -45,6 +46,7 @@ class InboxMessage(RuntimeInboxMessage):
     """Workflow notice queued for native delivery on an agent's next turn."""
 
     coalesce_key: NotRequired[str]
+    recipient: NotRequired[str]
 
 
 @dataclass(frozen=True)
@@ -157,6 +159,35 @@ def is_direct_oversight_sender(sender: str) -> bool:
     )
 
 
+def strip_self_speaker_prefix(sender: str, message: str) -> str:
+    """Strip redundant leading `{sender}:` or `{short_sender}：` tags from `message`."""
+    cleaned = message.strip()
+    if not cleaned:
+        return ""
+    raw_sender = sender.strip()
+    short_name = raw_sender.rsplit("/", 1)[-1].strip()
+    candidates = sorted(
+        {cand for cand in (raw_sender, short_name) if cand},
+        key=len,
+        reverse=True,
+    )
+    while candidates and cleaned:
+        low = cleaned.lower()
+        matched_len = 0
+        for candidate_prefix in candidates:
+            cand_low = candidate_prefix.lower()
+            if low.startswith((f"{cand_low}:", f"{cand_low}：")):
+                matched_len = len(candidate_prefix) + 1
+                break
+        if matched_len == 0:
+            break
+        remainder = cleaned[matched_len:].lstrip()
+        if not remainder:
+            break
+        cleaned = remainder
+    return cleaned
+
+
 def format_direct_speaker_note(
     sender: str,
     message: str,
@@ -164,21 +195,14 @@ def format_direct_speaker_note(
     multi_speaker: bool = False,
 ) -> str:
     """Format `message` without path prefixes, tagging short peer names only across mixed batches."""
-    cleaned = message.strip()
+    cleaned = strip_self_speaker_prefix(sender, message)
     if not cleaned:
         return ""
     raw_sender = sender.strip()
     short_name = raw_sender.rsplit("/", 1)[-1].strip()
-    for candidate_prefix in (raw_sender, short_name):
-        if candidate_prefix:
-            for sep in (":\n", ": "):
-                tag = f"{candidate_prefix}{sep}"
-                if cleaned.startswith(tag):
-                    cleaned = cleaned[len(tag) :].lstrip()
-                    break
     if not multi_speaker or is_direct_oversight_sender(raw_sender) or not short_name:
         return cleaned
-    if short_name.lower() in cleaned[:48].lower():
+    if re.match(rf"(?i)^{re.escape(short_name)}\s*[:：]", cleaned):
         return cleaned
     return f"{short_name}: {cleaned}"
 
@@ -380,21 +404,23 @@ async def list_team_members(
 
 
 async def send_team_message(
-    scope: SharedVisibilityScope,
     message: str,
     target: str | None = None,
+    scope: SharedVisibilityScope = "member",
     urgent: bool = False,
     *,
     caller: BaseAgent,
 ) -> dict[str, object]:
-    """Send a high-signal technical note to teammates with scoped visibility (`global`, `workgroup`, or `member`).
+    """Send a 1-to-1 `scope="member"` note when a specific teammate's concrete action is required.
 
-    Scopes:
-      - `scope="workgroup"`: visible to same-group teammates (defaults to your own workgroup when `target` is omitted; persisted to `shared/messages/workgroups/<workgroup>.md`).
-      - `scope="global"`: visible across all working roles (`Explorer`, `Experimenter`, `Watchdog`, `Supervisor`; persisted to `shared/messages/global.md`).
-      - `scope="member"`: visible to one teammate (`target="<workgroup>/<agent>"` or `"<agent>"`; persisted to `shared/messages/direct/<workgroup>--<agent>.md`).
-
-    Write in the natural language of the user's task with zero artificial sentence-count caps: state clearly what changed, what was proven or falsified, and which `shared/` files or numbers teammates can act on directly (saving large tables or runbooks to `shared/` files and passing paths rather than pasting raw dumps, and leaving `urgent=False` unless running recipients need mid-turn notice).
+    Worker roles (`Explorer`, `Experimenter`, `Maintainer`, `Curator`) support `scope="member"`
+    exclusively (`target="<workgroup>/<agent>"` or unambiguous `"<agent>"`), keeping routine
+    progress, falsifications, promotions, and evaluation pre-syncs at zero chat messages (write
+    shared technical truth to `record.md`, `shared/target_profile.md`, or
+    `shared/experiment_runbook.md` instead). Peer worker notes always queue cleanly into the
+    recipient's `inbox` for the next step/turn boundary without interrupting active tool execution;
+    orchestration/oversight roles must also leave `urgent=False` unless an immediate mid-turn stop
+    is required to prevent a hard constraint violation or wasted expensive evaluation.
     """
     from mcp.server.mcpserver.exceptions import ToolError
 

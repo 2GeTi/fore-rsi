@@ -3,18 +3,19 @@
 
 """Structured experiment report models and local evidence citation verification.
 
-Experimenters and external operators write structured metrics to `experiment_report.json`
-(`ExperimentReportSubmission`) and detailed narrative notes to `experiment_report.md` in an
-item's pool directory. `ExperimentSubflow` converts and validates them into an `ExperimentReport`
-before persisting `ExperimentMetricResult` rows into `ExplorationPool`, where `write_task_report`
-and `WorkProgressApp` compare candidates against baseline `#0` and ancestor explorations.
+Experimenters and external operators write structured metrics, profiling artifact paths, and
+executed commands directly to `experiment_report.json` (`ExperimentReportSubmission`), with
+`experiment_report.md` optional (auto-synthesizing a concise factual receipt when omitted).
+`ExperimentLeaseTable` validates them into an `ExperimentReport` before persisting rows into
+`ExplorationPool`, where `write_task_report` and `WorkProgressApp` compare candidates against
+baseline `#0` and ancestor explorations.
 """
 
 import re
 from collections.abc import Collection, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Literal, Self
+from typing import Annotated, Literal, Self
 
 from pydantic import (
     BaseModel,
@@ -30,6 +31,7 @@ from forersi.workflow_runtimes.types import RequiredText, SingleLineText
 __all__ = [
     "EXPERIMENT_REPORT_FILENAME",
     "EXPERIMENT_REPORT_MARKDOWN_FILENAME",
+    "ExecutionMode",
     "ExperimentMetricResult",
     "ExperimentReport",
     "ExperimentReportSubmission",
@@ -37,6 +39,9 @@ __all__ = [
     "ParentMetricValue",
     "StageEvaluationRecord",
 ]
+
+type ExecutionMode = Literal["hot_reload", "warm_reuse", "cold_start"]
+type NonNegativeSeconds = Annotated[FiniteFloat, Field(ge=0)]
 
 EXPERIMENT_REPORT_FILENAME = "experiment_report.json"
 EXPERIMENT_REPORT_MARKDOWN_FILENAME = "experiment_report.md"
@@ -59,9 +64,13 @@ class MetricTarget(BaseModel):
     expected_value: FiniteFloat | None = Field(
         default=None,
         description=(
-            "Optional pre-run predicted metric outcome for this specific candidate node "
-            "(used to diagnose predicted-vs-measured mechanism deltas; omit on baseline #0, "
-            "as whole-task optimization always pushes toward physical limits without a preset cap)."
+            "Optional pre-run predicted metric outcome for this specific candidate node on the "
+            "condition actually requested for evaluation (`evaluation_mode='screen'` aligns to "
+            "the fast-screen `reference` baseline; `evaluation_mode='full'` aligns to canonical "
+            "full baselines), bounded by the targeted sub-component's measured cost or loss share "
+            "in `target_profile.md`, diagnostic outputs (`shared/findings.json`), or `<5-15s` "
+            "probes (omit on baseline #0; bugfix or parity-decoupling nodes state honest expected "
+            "post-fix or parity values)."
         ),
     )
 
@@ -153,8 +162,13 @@ class StageEvaluationRecord(BaseModel):
 
     stage: PositiveInt
     duration_seconds: int = Field(default=0, ge=0)
+    unit_seconds: int | None = Field(default=None, ge=0)
     measured_at_seconds: FiniteFloat | None = Field(default=None, ge=0)
     evaluation_step: PositiveInt | None = None
+    execution_mode: ExecutionMode | None = None
+    startup_load_seconds: NonNegativeSeconds | None = None
+    active_eval_seconds: NonNegativeSeconds | None = None
+    profile_paths: list[RequiredText] = Field(default_factory=list)
     measurements: list[ExperimentMetricResult] = Field(default_factory=list)
 
 
@@ -168,6 +182,10 @@ class ExperimentReport:
     measurements: list[ExperimentMetricResult] = field(default_factory=list)
     experiment_commands: list[str] = field(default_factory=list)
     estimated_seconds: int | None = None
+    execution_mode: ExecutionMode | None = None
+    startup_load_seconds: float | None = None
+    active_eval_seconds: float | None = None
+    profile_paths: list[str] = field(default_factory=list)
 
     def validate_measurements(
         self,
@@ -213,6 +231,12 @@ class ExperimentReport:
                 validate_local_evidence(
                     parent.evidence, local_roots=local_roots, relative_base=relative_base
                 )
+        for profile_path in self.profile_paths:
+            validate_local_profile_path(
+                profile_path,
+                local_roots=local_roots,
+                relative_base=relative_base,
+            )
 
     def parent_record_entries(self) -> dict[str, str]:
         """Format measured parent observations as attributed Markdown bullets keyed by `parent_id`.
@@ -231,47 +255,106 @@ class ExperimentReport:
 
 
 class ExperimentReportSubmission(BaseModel):
-    """JSON schema for `experiment_report.json` paired with `experiment_report.md`."""
+    """JSON schema for `experiment_report.json` (with optional companion `experiment_report.md`)."""
 
     model_config = ConfigDict(extra="forbid", strict=True)
 
     exploration_id: RequiredText
     experiment_commands: list[RequiredText] = Field(
         default_factory=list,
-        description="Concrete shell commands executed for this experiment, in execution order.",
+        description="Concrete shell commands actually executed (or adjusted) for this experiment, in execution order.",
     )
     estimated_seconds: PositiveInt | None = Field(
         default=None,
         description="Pre-run wall-clock estimate in seconds determined by the Experimenter.",
     )
+    execution_mode: ExecutionMode | None = Field(
+        default=None,
+        description=(
+            "How this benchmark run launched: 'hot_reload' (in-place operator, hook, or weight "
+            "hot-swap on a live resident service), 'warm_reuse' (back-to-back evaluation reusing "
+            "an already-loaded resident service/container without cold reload), or 'cold_start' "
+            "(full process launch and cold model/asset initialization)."
+        ),
+    )
+    startup_load_seconds: NonNegativeSeconds | None = Field(
+        default=None,
+        description=(
+            "Wall-clock seconds spent starting processes, compiling, or loading weights/assets "
+            "before active benchmark scoring began (0.0 when already resident)."
+        ),
+    )
+    active_eval_seconds: NonNegativeSeconds | None = Field(
+        default=None,
+        description=(
+            "Wall-clock seconds spent in active benchmark workload execution after startup/load."
+        ),
+    )
+    profile_paths: list[RequiredText] = Field(
+        default_factory=list,
+        description=(
+            "Optional paths to profiling, trace, or diagnostic artifacts produced or updated "
+            "during this evaluation (such as `artifacts/...` or `shared/findings.json`)."
+        ),
+    )
     experiment_summary: SingleLineText
     resources_released: bool
     measurements: list[ExperimentMetricResult]
+
+    def synthesize_report_text(self) -> str:
+        """Format a concise factual receipt when `experiment_report.md` is omitted or empty."""
+        lines: list[str] = [self.experiment_summary.strip()]
+        exec_bits: list[str] = []
+        if self.execution_mode:
+            exec_bits.append(f"mode `{self.execution_mode}`")
+        if self.startup_load_seconds is not None:
+            exec_bits.append(f"startup/load {float(self.startup_load_seconds):g}s")
+        if self.active_eval_seconds is not None:
+            exec_bits.append(f"active eval {float(self.active_eval_seconds):g}s")
+        if exec_bits:
+            lines.append("- Execution: " + ", ".join(exec_bits))
+        if self.profile_paths:
+            lines.append(
+                "- Profile & diagnostic artifacts: "
+                + ", ".join(f"`{p}`" for p in self.profile_paths)
+            )
+        if self.experiment_commands:
+            lines.append(
+                "- Executed commands: " + "; ".join(f"`{cmd}`" for cmd in self.experiment_commands)
+            )
+        for row in self.measurements:
+            val_txt = "failed" if row.value is None else f"{row.value} {row.unit}".strip()
+            lines.append(
+                f"- `{row.condition} / {row.metric}`: {val_txt} "
+                f"(`{row.status}`, evidence: `{row.evidence}`)"
+            )
+        return "\n".join(lines)
 
     def report_for(
         self,
         exploration_id: str,
         *,
-        report_markdown_path: Path,
+        report_markdown_path: Path | None = None,
     ) -> ExperimentReport:
-        """Convert this JSON submission and companion `experiment_report.md` into an `ExperimentReport`."""
+        """Convert this JSON submission (plus optional `experiment_report.md`) into an `ExperimentReport`."""
         if self.exploration_id != exploration_id:
             raise ValueError(
                 f"This file must describe exploration {exploration_id!r}, not {self.exploration_id!r}."
             )
-        if report_markdown_path.is_symlink():
-            raise ValueError(f"Expected a regular file, not a symlink: {report_markdown_path}")
-        if not report_markdown_path.is_file():
-            raise ValueError(f"Write the Markdown report to {EXPERIMENT_REPORT_MARKDOWN_FILENAME}.")
-        size = report_markdown_path.stat().st_size
-        if size > MAX_EXPERIMENT_REPORT_MARKDOWN_BYTES:
-            raise ValueError(
-                f"{report_markdown_path.name} ({size} bytes) exceeds the 1 MiB limit; "
-                "keep raw logs in artifacts/ or remote storage."
-            )
-        report_text = report_markdown_path.read_text(encoding="utf-8").strip()
+        report_text = ""
+        if report_markdown_path is not None:
+            if report_markdown_path.is_symlink():
+                raise ValueError(f"Expected a regular file, not a symlink: {report_markdown_path}")
+            if report_markdown_path.is_file():
+                size = report_markdown_path.stat().st_size
+                if size > MAX_EXPERIMENT_REPORT_MARKDOWN_BYTES:
+                    raise ValueError(
+                        f"{report_markdown_path.name} ({size} bytes) exceeds the 1 MiB limit; "
+                        "keep raw logs in artifacts/ or remote storage."
+                    )
+                report_text = report_markdown_path.read_text(encoding="utf-8").strip()
         if not report_text:
-            raise ValueError(f"{report_markdown_path.name} must not be empty.")
+            report_text = self.synthesize_report_text()
         return ExperimentReport(
             report_text,
             self.experiment_summary,
@@ -279,6 +362,10 @@ class ExperimentReportSubmission(BaseModel):
             self.measurements,
             self.experiment_commands,
             self.estimated_seconds,
+            self.execution_mode,
+            float(self.startup_load_seconds) if self.startup_load_seconds is not None else None,
+            float(self.active_eval_seconds) if self.active_eval_seconds is not None else None,
+            list(self.profile_paths),
         )
 
 
@@ -320,6 +407,60 @@ def validate_local_evidence(
 
     if missing is not None:
         raise ValueError(f"Evidence path does not exist: {missing}")
+
+
+REMOTE_LOCATOR_RE = re.compile(r"^(?:[A-Za-z][A-Za-z0-9+.-]*://|[A-Za-z0-9._@-]{2,}:(?![\\/]))")
+
+
+def validate_local_profile_path(
+    profile_path: str,
+    *,
+    local_roots: Sequence[Path],
+    relative_base: Path | None = None,
+) -> None:
+    """Verify that local `profile_paths` entries (`artifacts/...`, `shared/...`, or local roots) exist."""
+    raw = strip_evidence_locator(profile_path.strip().strip("`\"'"))
+    if not raw or REMOTE_LOCATOR_RE.match(raw):
+        return
+    resolved_roots = tuple(root.resolve() for root in local_roots)
+    resolved_base = relative_base.resolve() if relative_base is not None else None
+    path = Path(raw)
+    if path.is_absolute():
+        candidate = path.resolve()
+        if (
+            any(candidate.is_relative_to(root) for root in resolved_roots)
+            and not candidate.exists()
+        ):
+            raise ValueError(f"Profile path does not exist: {candidate}")
+        return
+
+    allowed_bases: list[Path] = []
+    if resolved_base is not None:
+        allowed_bases.append(resolved_base)
+    for root in resolved_roots:
+        if root not in allowed_bases:
+            allowed_bases.append(root)
+    if not allowed_bases:
+        return
+
+    if resolved_base is not None and path.parts and path.parts[0] == "artifacts":
+        candidate = (resolved_base / path).resolve()
+        if not candidate.is_relative_to(resolved_base):
+            raise ValueError(f"Profile path escapes the item directory: {profile_path}")
+        if not candidate.exists():
+            raise ValueError(f"Profile path does not exist: {candidate}")
+        return
+
+    in_bounds_candidates: list[Path] = []
+    for base in allowed_bases:
+        candidate = (base / path).resolve()
+        if any(candidate.is_relative_to(b) for b in allowed_bases):
+            if candidate.exists():
+                return
+            in_bounds_candidates.append(candidate)
+    if not in_bounds_candidates:
+        raise ValueError(f"Profile path escapes session directories: {profile_path}")
+    raise ValueError(f"Profile path does not exist: {in_bounds_candidates[0]}")
 
 
 # ------------------------------------------------------------------

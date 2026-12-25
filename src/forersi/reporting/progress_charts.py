@@ -1148,9 +1148,13 @@ def attach_score_right_summary_rail(
             )
         )
 
+    # Stage: pack rows at a typographic line pitch (about two text heights, matching the lane rows
+    # below) from the top, instead of stretching a few rows across the whole score height.
     n = len(rows)
     top_y = 0.88
-    step_y = min(0.18, 0.74 / max(1, n - 1)) if n > 1 else 0.0
+    axis_height_in = max(1e-6, float(axis.bbox.height) / max(1.0, float(axis.figure.dpi)))
+    line_pitch = (8.45 * 2.2 / 72.0) / axis_height_in
+    step_y = min(line_pitch, 0.74 / max(1, n - 1)) if n > 1 else 0.0
     for idx, (lbl, val_txt, col, weight) in enumerate(rows):
         ry = top_y - idx * step_y
         lbl_artist = axis.text(

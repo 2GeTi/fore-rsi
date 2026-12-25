@@ -14,15 +14,18 @@ from __future__ import annotations
 
 import math
 from collections import defaultdict
-from collections.abc import Sequence
-from dataclasses import dataclass
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
 from decimal import Decimal
 from typing import TYPE_CHECKING, Literal
 
 from forersi.workflow_runtimes.types import BASELINE_ID
 
 if TYPE_CHECKING:
-    from forersi.workflow_runtimes.experiment_report import ExperimentMetricResult
+    from forersi.workflow_runtimes.experiment_report import (
+        ExperimentMetricResult,
+        ParentMetricValue,
+    )
     from forersi.workflow_runtimes.exploration_pool import ExplorationItem
     from forersi.workflow_runtimes.task_state import ReferenceLandmark
 
@@ -40,6 +43,8 @@ __all__ = [
     "ComparisonKey",
     "MeasuredBaseline",
     "Observation",
+    "ParentComparisonSummary",
+    "ParentMetricAnchor",
     "build_reference_match_tokens",
     "comparable_groups",
     "comparison_baseline",
@@ -55,6 +60,7 @@ __all__ = [
     "match_landmarks_for_key",
     "node_references_token",
     "relative_improvement_percent",
+    "resolve_parent_metric_anchors",
 ]
 
 
@@ -108,7 +114,9 @@ class AnchorDelta:
         delta_txt = format_landmark_number(self.signed_delta, signed=True)
         pct_txt = (
             "0%"
-            if (self.relative_vs_anchor_pct is not None and abs(self.relative_vs_anchor_pct) < 0.005)
+            if (
+                self.relative_vs_anchor_pct is not None and abs(self.relative_vs_anchor_pct) < 0.005
+            )
             else (
                 f"{self.relative_vs_anchor_pct:+.2f}%"
                 if self.relative_vs_anchor_pct is not None
@@ -187,6 +195,27 @@ class AnchorGapSummary:
     vs_floor: AnchorDelta | None = None
     vs_target: AnchorDelta | None = None
     all_deltas: tuple[AnchorDelta, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class ParentMetricAnchor:
+    """Resolved non-`#0` parent (or nearest measured non-`#0` ancestor) benchmark on one `ComparisonKey`."""
+
+    direct_parent_id: str
+    resolved_id: str
+    value: float
+    status: Literal["valid", "reference"]
+    is_ancestor_fallback: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class ParentComparisonSummary:
+    """Deduplicated parent/ancestor anchors, per-direct-parent lookup, and strongest parent on `key`."""
+
+    key: ComparisonKey
+    anchors: tuple[ParentMetricAnchor, ...] = ()
+    by_direct_parent: Mapping[str, ParentMetricAnchor] = field(default_factory=dict)
+    strongest_parent: ParentMetricAnchor | None = None
 
 
 WILDCARD_LANDMARK_CONDITIONS: frozenset[str] = frozenset({"", "default", "*"})
@@ -557,11 +586,12 @@ def group_measurements(
                 stage_duration = (
                     stage_record.duration_seconds if stage_record.duration_seconds > 0 else None
                 )
-                stage_unit_seconds = (
-                    stage_record.duration_seconds * unit_scale
-                    if stage_record.duration_seconds > 0
-                    else None
+                raw_stage_units = (
+                    stage_record.unit_seconds
+                    if stage_record.unit_seconds is not None
+                    else stage_record.duration_seconds * unit_scale
                 )
+                stage_unit_seconds = raw_stage_units if raw_stage_units > 0 else None
                 for result in stage_record.measurements:
                     groups[comparison_key(result)].append(
                         Observation(
@@ -727,3 +757,150 @@ def comparable_groups(
 def comparison_key(result: ExperimentMetricResult) -> ComparisonKey:
     """Return `(condition, metric, unit, direction)` identifying comparable measurements."""
     return result.condition, result.metric, result.unit, result.direction
+
+
+def _select_item_key_measurement(
+    candidate: ExplorationItem,
+    key: ComparisonKey,
+    *,
+    allow_reference: bool,
+) -> tuple[float, Literal["valid", "reference"]] | None:
+    """Return `(value, status)` on `candidate` for `key`, preferring `'valid'` over `'reference'`."""
+    matches = [
+        m for m in candidate.measurements if comparison_key(m) == key and m.value is not None
+    ]
+    for m in matches:
+        if m.status == "valid" and m.value is not None:
+            return float(m.value), "valid"
+    if allow_reference:
+        for m in matches:
+            if m.status == "reference" and m.value is not None:
+                return float(m.value), "reference"
+    return None
+
+
+def resolve_parent_metric_anchors(
+    item: ExplorationItem,
+    key: ComparisonKey,
+    items_by_id: Mapping[str, ExplorationItem],
+    *,
+    same_run_controls: Sequence[ParentMetricValue] = (),
+    allow_reference: bool = False,
+    candidate_is_reference: bool = False,
+) -> ParentComparisonSummary:
+    """Resolve non-`#0` parent benchmarks (with nearest non-`#0` ancestor fallback) and strongest parent.
+
+    For each non-`#0` ID in `item.parent_exploration_ids`:
+      1. Prefer an explicit same-run `ParentControlResult` for that parent ID.
+      2. Otherwise check the direct parent's recorded measurements on `key`.
+      3. When a direct parent never measured `key` (for instance a fast-screen sub-condition),
+         walk BFS level-by-level up `parent_exploration_ids` (stopping before `#0`) to find the
+         nearest measured non-`#0` ancestor, picking the strongest value if siblings tie in hop depth.
+    """
+    if item.exploration_id == BASELINE_ID:
+        return ParentComparisonSummary(key=key, by_direct_parent={})
+
+    higher_is_better = key[3] == "higher"
+    control_by_id = {c.exploration_id: float(c.value) for c in same_run_controls}
+    control_status: Literal["valid", "reference"] = (
+        "reference" if (candidate_is_reference and allow_reference) else "valid"
+    )
+
+    def rank_pair(val: float, st: Literal["valid", "reference"]) -> tuple[int, float]:
+        return (1 if st == "valid" else 0, val if higher_is_better else -val)
+
+    by_direct: dict[str, ParentMetricAnchor] = {}
+    for direct_pid in dict.fromkeys(item.parent_exploration_ids):
+        if not direct_pid or direct_pid == BASELINE_ID:
+            continue
+        if direct_pid in control_by_id:
+            by_direct[direct_pid] = ParentMetricAnchor(
+                direct_parent_id=direct_pid,
+                resolved_id=direct_pid,
+                value=control_by_id[direct_pid],
+                status=control_status,
+                is_ancestor_fallback=False,
+            )
+            continue
+        direct_item = items_by_id.get(direct_pid)
+        if direct_item is None:
+            continue
+        direct_hit = _select_item_key_measurement(
+            direct_item,
+            key,
+            allow_reference=allow_reference,
+        )
+        if direct_hit is not None:
+            by_direct[direct_pid] = ParentMetricAnchor(
+                direct_parent_id=direct_pid,
+                resolved_id=direct_pid,
+                value=direct_hit[0],
+                status=direct_hit[1],
+                is_ancestor_fallback=False,
+            )
+            continue
+        if any(comparison_key(m) == key and m.status == "failed" for m in direct_item.measurements):
+            continue
+
+        frontier_ids = [
+            pid
+            for pid in dict.fromkeys(direct_item.parent_exploration_ids)
+            if pid and pid != BASELINE_ID
+        ]
+        visited: set[str] = {direct_pid}
+        best_anc: tuple[str, float, Literal["valid", "reference"]] | None = None
+        while frontier_ids and best_anc is None:
+            next_frontier: list[str] = []
+            hop_hits: list[tuple[str, float, Literal["valid", "reference"]]] = []
+            for anc_id in frontier_ids:
+                if anc_id in visited or anc_id == BASELINE_ID:
+                    continue
+                visited.add(anc_id)
+                if anc_id in control_by_id:
+                    hop_hits.append((anc_id, control_by_id[anc_id], control_status))
+                    continue
+                anc_item = items_by_id.get(anc_id)
+                if anc_item is None:
+                    continue
+                hit = _select_item_key_measurement(
+                    anc_item,
+                    key,
+                    allow_reference=allow_reference,
+                )
+                if hit is not None:
+                    hop_hits.append((anc_id, hit[0], hit[1]))
+                else:
+                    next_frontier.extend(
+                        p
+                        for p in dict.fromkeys(anc_item.parent_exploration_ids)
+                        if p and p != BASELINE_ID and p not in visited
+                    )
+            if hop_hits:
+                best_anc = max(hop_hits, key=lambda row: rank_pair(row[1], row[2]))
+            else:
+                frontier_ids = next_frontier
+        if best_anc is not None:
+            by_direct[direct_pid] = ParentMetricAnchor(
+                direct_parent_id=direct_pid,
+                resolved_id=best_anc[0],
+                value=best_anc[1],
+                status=best_anc[2],
+                is_ancestor_fallback=True,
+            )
+
+    dedup_by_resolved: dict[str, ParentMetricAnchor] = {}
+    for anchor in by_direct.values():
+        existing = dedup_by_resolved.get(anchor.resolved_id)
+        if existing is None or (existing.is_ancestor_fallback and not anchor.is_ancestor_fallback):
+            dedup_by_resolved[anchor.resolved_id] = anchor
+
+    unique_anchors = tuple(dedup_by_resolved.values())
+    strongest = (
+        max(unique_anchors, key=lambda a: rank_pair(a.value, a.status)) if unique_anchors else None
+    )
+    return ParentComparisonSummary(
+        key=key,
+        anchors=unique_anchors,
+        by_direct_parent=by_direct,
+        strongest_parent=strongest,
+    )

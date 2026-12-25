@@ -15,6 +15,8 @@ from forersi.workflow_runtimes.metric_comparisons import (
     ComparisonKey,
     MeasuredBaseline,
     Observation,
+    ParentComparisonSummary,
+    ParentMetricAnchor,
     comparable_groups,
     comparison_baseline,
     comparison_key,
@@ -26,6 +28,7 @@ from forersi.workflow_runtimes.metric_comparisons import (
     improvement_percent,
     match_active_landmarks_for_key,
     relative_improvement_percent,
+    resolve_parent_metric_anchors,
 )
 
 __all__ = [
@@ -36,6 +39,8 @@ __all__ = [
     "ComparisonKey",
     "MeasuredBaseline",
     "Observation",
+    "ParentComparisonSummary",
+    "ParentMetricAnchor",
     "compact_report_cell",
     "comparable_groups",
     "comparison_baseline",
@@ -52,6 +57,7 @@ __all__ = [
     "parse_catalog_entries",
     "relative_improvement_percent",
     "resolve_catalog_leader_ids",
+    "resolve_parent_metric_anchors",
 ]
 
 
@@ -73,6 +79,7 @@ class CatalogMetricEntry:
     best_reference_value: object
     best_reference_source: str | None
     best_reference_vs_baseline: str | None
+    baseline_settled: bool = False
     strongest_floor: Mapping[str, object] | None = None
     strongest_target: Mapping[str, object] | None = None
     best_vs_floor: Mapping[str, object] | None = None
@@ -143,6 +150,7 @@ def parse_catalog_entries(
                 best_reference_value=raw.get("best_reference_value"),
                 best_reference_source=str(ref_src) if ref_src is not None else None,
                 best_reference_vs_baseline=str(ref_delta) if ref_delta else None,
+                baseline_settled=bool(raw.get("baseline_settled")),
                 strongest_floor=raw_floor if isinstance(raw_floor, Mapping) else None,
                 strongest_target=raw_target if isinstance(raw_target, Mapping) else None,
                 best_vs_floor=raw_vs_floor if isinstance(raw_vs_floor, Mapping) else None,

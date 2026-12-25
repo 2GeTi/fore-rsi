@@ -47,6 +47,7 @@ WAKE_REASON_LABELS: Mapping[str, str] = {
     "inner_session_stopped": "the managed inner session stopped",
     "periodic_supervision": "periodic supervision check-in",
     "initial_curation": "initial knowledge curation pass",
+    "team_message_received": "a teammate sent a direct message to Watchdog",
 }
 PARENTHETICAL_WAKE_RE = re.compile(r"^([a-z0-9_]+)\((.*)\)$", re.IGNORECASE)
 
@@ -290,13 +291,8 @@ def format_single_wake_reason(raw_reason: str) -> str:
             )
         if head == "inflight_idle_lease_churn":
             return (
-                "an in-flight worker is holding idle leased hardware while running repeated "
+                "an in-flight worker is holding idle leased evaluation units while running repeated "
                 f"read or slice-read calls in one turn ({detail})"
-            )
-        if head == "inflight_workspace_growth_review":
-            return (
-                "an active workspace grew in added lines or untracked files and is due for a "
-                f"mid-turn code craft check ({detail})"
             )
         if head == "explorer_reported_no_viable_direction":
             return f"an Explorer slot parked via report_no_viable_direction ({detail})"
@@ -311,6 +307,21 @@ def format_single_wake_reason(raw_reason: str) -> str:
             return (
                 "Explorers keep retiring their own candidates without ever asking the blind "
                 f"Checker ({detail})"
+            )
+        if head == "closed_door_zero_external_ref_streak":
+            return (
+                "Explorers ran consecutive non-advancing candidates with zero external primary "
+                f"sources ({detail})"
+            )
+        if head == "idle_units_with_queued_experiments":
+            return (
+                "queued experiment candidates are waiting while evaluation units sit idle without "
+                f"an active launch ({detail})"
+            )
+        if head == "experiment_queue_backlog_pressure":
+            return (
+                "the evaluation queue accumulated significant backlog pressure needing batch "
+                f"co-leasing or queue triage ({detail})"
             )
         readable_head = head.replace("_", " ")
         return f"{readable_head} ({detail})" if detail else readable_head
@@ -463,9 +474,12 @@ def format_human_catalog_summary(value: object) -> str:
         base_v = entry.get("baseline_value")
         best_v = entry.get("best_value")
         best_id = entry.get("best_item_id", "?")
-        base_clause = (
-            f"#0 baseline {base_v}{unit_s}" if base_v is not None else "no #0 baseline yet"
-        )
+        if base_v is not None:
+            base_clause = f"#0 baseline {base_v}{unit_s}"
+        elif entry.get("baseline_settled"):
+            base_clause = "not measured on #0"
+        else:
+            base_clause = "pending #0"
         best_clause = f"current best {best_v}{unit_s} on #{best_id}"
         extras: list[str] = []
         floor = entry.get("strongest_floor")

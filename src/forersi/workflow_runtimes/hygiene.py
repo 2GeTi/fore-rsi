@@ -32,6 +32,7 @@ __all__ = [
 ]
 
 KNOWLEDGE_BASE_DIR_NAME = "knowledge_base"
+KNOWLEDGE_BASES_DIR_NAME = "knowledge_bases"
 EXCLUDED_WALK_DIRECTORIES: frozenset[str] = frozenset(
     {
         ".git",
@@ -147,7 +148,10 @@ def check_workflow_hygiene(
             except SyntaxError as error:
                 violations.append(f"`{rel_path}:{error.lineno}` Python SyntaxError: {error.msg}")
                 continue
-            in_knowledge_base = f"/{KNOWLEDGE_BASE_DIR_NAME}/" in f"/{rel_path}"
+            in_knowledge_base = (
+                f"/{KNOWLEDGE_BASE_DIR_NAME}/" in f"/{rel_path}"
+                or f"/{KNOWLEDGE_BASES_DIR_NAME}/" in f"/{rel_path}"
+            )
             if not in_knowledge_base:
                 check_module_dunder_all_exports(rel_path, tree, violations=violations)
 
@@ -299,28 +303,54 @@ def has_excluded_directory(path: Path, *, relative_to: Path) -> bool:
     return any(part in EXCLUDED_WALK_DIRECTORIES for part in rel_parts)
 
 
+def _is_knowledge_tree_root(directory: Path, *, rel_base: Path) -> bool:
+    """Return `True` when `directory` is a non-template `knowledge_base/` dir or leaf knowledge package."""
+    if (
+        not directory.is_dir()
+        or directory.is_symlink()
+        or directory.parent.name == "templates"
+        or has_excluded_directory(directory, relative_to=rel_base)
+    ):
+        return False
+    if directory.name == KNOWLEDGE_BASE_DIR_NAME:
+        return True
+    return (directory / "knowledge" / "index.md").is_file() or (
+        directory / "meta-knowledge" / "index.md"
+    ).is_file()
+
+
 def discover_knowledge_base_roots(
     resolved_root: Path,
     *,
     target_paths: Sequence[str | Path] | None,
     files: Sequence[Path],
 ) -> list[Path]:
-    """Find all non-template `knowledge_base/` roots under `resolved_root` or `target_paths`.
+    """Find all non-template `knowledge_base/` roots and `knowledge_bases/<pkg>/` trees.
 
     Scans directory entries directly rather than inferring roots solely from `.py`/`.j2` files so
-    Markdown-only `knowledge_base/` trees (such as `task/default`, `rsi/default`, and
-    `maintain/default`) are always validated.
+    Markdown-only knowledge packages (under top-level `knowledge_bases/` or custom workflow
+    `knowledge_base/` directories) are always validated.
     """
     discovered: set[Path] = set()
 
     def record_kb_root(kb_dir: Path, *, rel_base: Path) -> None:
-        if (
-            kb_dir.name == KNOWLEDGE_BASE_DIR_NAME
-            and kb_dir.is_dir()
-            and kb_dir.parent.name != "templates"
-            and not has_excluded_directory(kb_dir, relative_to=rel_base)
-        ):
+        if _is_knowledge_tree_root(kb_dir, rel_base=rel_base):
             discovered.add(kb_dir.resolve())
+
+    def scan_subtree(base_dir: Path, *, rel_base: Path) -> None:
+        record_kb_root(base_dir, rel_base=rel_base)
+        for kb_dir in sorted(base_dir.rglob(KNOWLEDGE_BASE_DIR_NAME)):
+            record_kb_root(kb_dir, rel_base=rel_base)
+        kbs_containers = [
+            *([base_dir] if base_dir.name == KNOWLEDGE_BASES_DIR_NAME else []),
+            *sorted(base_dir.rglob(KNOWLEDGE_BASES_DIR_NAME)),
+        ]
+        for container in kbs_containers:
+            if not container.is_dir() or has_excluded_directory(container, relative_to=rel_base):
+                continue
+            for index_file in sorted(container.rglob("index.md")):
+                if index_file.parent.name in ("knowledge", "meta-knowledge"):
+                    record_kb_root(index_file.parent.parent, rel_base=rel_base)
 
     if target_paths:
         for entry in target_paths:
@@ -332,28 +362,25 @@ def discover_knowledge_base_roots(
             )
             if candidate.is_dir():
                 rel_base = resolved_root if candidate.is_relative_to(resolved_root) else candidate
-                record_kb_root(candidate, rel_base=rel_base)
-                for kb_dir in sorted(candidate.rglob(KNOWLEDGE_BASE_DIR_NAME)):
-                    record_kb_root(kb_dir, rel_base=rel_base)
+                scan_subtree(candidate, rel_base=rel_base)
             elif candidate.is_file():
                 rel_base = (
                     resolved_root if candidate.is_relative_to(resolved_root) else candidate.parent
                 )
                 for ancestor in candidate.parents:
-                    if ancestor.name == KNOWLEDGE_BASE_DIR_NAME:
-                        if ancestor.is_relative_to(resolved_root) or ancestor.is_relative_to(
-                            rel_base
-                        ):
-                            record_kb_root(ancestor, rel_base=rel_base)
+                    if _is_knowledge_tree_root(ancestor, rel_base=rel_base) and (
+                        ancestor.is_relative_to(resolved_root) or ancestor.is_relative_to(rel_base)
+                    ):
+                        record_kb_root(ancestor, rel_base=rel_base)
                         break
     else:
-        record_kb_root(resolved_root, rel_base=resolved_root)
-        for kb_dir in sorted(resolved_root.rglob(KNOWLEDGE_BASE_DIR_NAME)):
-            record_kb_root(kb_dir, rel_base=resolved_root)
+        scan_subtree(resolved_root, rel_base=resolved_root)
 
     for file_path in files:
         for ancestor in (file_path, *file_path.parents):
-            if ancestor.name == KNOWLEDGE_BASE_DIR_NAME and ancestor.is_relative_to(resolved_root):
+            if ancestor.is_relative_to(resolved_root) and _is_knowledge_tree_root(
+                ancestor, rel_base=resolved_root
+            ):
                 record_kb_root(ancestor, rel_base=resolved_root)
                 break
     return sorted(discovered)

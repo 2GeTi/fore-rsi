@@ -546,15 +546,16 @@ def build_usage_table(
             pair[0],
         ),
     )
+    # Hug the content: a stretched label column left short role or model names floating far from
+    # their numbers, while long node titles still shrink with an ellipsis on narrow panes.
     table = Table(
-        expand=True,
         padding=(0, 2),
         border_style="dim",
         header_style="bold dim",
         pad_edge=False,
         box=None,
     )
-    table.add_column(label_header, ratio=2, no_wrap=True, overflow="ellipsis")
+    table.add_column(label_header, no_wrap=True, overflow="ellipsis")
     if show_rates:
         table.add_column(app.tr("Rate ($/1M)"), justify="right")
     table.add_column(app.tr("Share"), width=17, no_wrap=True)
@@ -701,17 +702,16 @@ def render_collapsible_members(
     bar_color = COLOR_GREEN if use_cost_share else COLOR_BLUE
 
     table = Table(
-        expand=True,
         padding=(0, 2),
         border_style="dim",
         header_style="bold dim",
         pad_edge=False,
         box=None,
     )
-    table.add_column(app.tr("Member"), ratio=2, no_wrap=True, overflow="ellipsis")
-    table.add_column(app.tr("Role"), ratio=1, no_wrap=True, overflow="ellipsis")
+    table.add_column(app.tr("Member"), no_wrap=True, overflow="ellipsis")
+    table.add_column(app.tr("Role"), no_wrap=True, overflow="ellipsis")
     table.add_column(app.tr("Share"), width=17, no_wrap=True)
-    table.add_column(app.tr("Model"), ratio=2, no_wrap=True, overflow="ellipsis")
+    table.add_column(app.tr("Model"), no_wrap=True, overflow="ellipsis")
     table.add_column(app.tr("Calls"), justify="right")
     table.add_column(app.tr("Total"), justify="right")
     table.add_column(app.tr("Est. cost"), justify="right")

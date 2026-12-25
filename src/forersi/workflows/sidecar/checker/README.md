@@ -25,7 +25,7 @@ Custom Python workflows built on `BaseWorkflow` can also attach `AttachedChecker
 
 - Inputs: Target session from an attached parent or `--reference` directory containing candidate checkouts, shared charters and runbooks, and raw `artifacts/`. Standalone runs verify specific `#<id>` candidates named in `--task` or live steering notes; otherwise they audit unsettled pending confirmations and promoted mature nodes in fresh-context batches.
 - Isolated verification snapshots: Temporary read-only checkouts created under `workspaces/` during standalone or attached checks so live candidate directories stay untouched.
-- Verdicts and reports: Structured pass or reject decisions distinguishing clean passes, prose-only wording fixes, and `premise_or_bloat` rejections that retire flawed directions, plus published standalone verification reports under `watchdog/`.
+- Verdicts and reports: Structured pass or reject decisions reconciling actual measurements against pre-run condition-aligned `expected_value`, approving condition-adopting `"valid"` advances as well as verified `adopted_conditions=[]` `mature` foundations (correctness or evaluation-fidelity `fix bug` repairs, external-floor reproductions, reusable evaluation/diagnostic infrastructure, behavior-preserving net-subtractive decoupling, and clean first-generation foundations of higher-ceiling solver paradigms verified in raw `artifacts/`), and distinguishing `prose_only` wording fixes from `premise_or_bloat` rejections that retire failed same-approach tweaks, half-trained runs, or wrapper bloat, plus published standalone verification reports under `watchdog/`.
 
 ## Operating boundaries
 

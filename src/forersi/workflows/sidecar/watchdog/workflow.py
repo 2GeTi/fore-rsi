@@ -21,6 +21,11 @@ from forersi.workflow_runtimes import HandoffSection
 from forersi.workflow_runtimes.base_agent import AgentState, BaseAgent
 from forersi.workflow_runtimes.exploration_pool import EXPLORATIONS_DIR_NAME
 from forersi.workflow_runtimes.knowledge_base import KnowledgeBase
+from forersi.workflow_runtimes.knowledge_bases import (
+    SnapshottedKnowledgeBase,
+    load_snapshotted_session_knowledge_bases,
+    session_knowledge_bases_root,
+)
 from forersi.workflow_runtimes.lead_checker_workflow import LeadCheckerPoolWorkflow
 from forersi.workflow_runtimes.metric_comparisons import FRONTIER_BRIEF_FILENAME
 from forersi.workflow_runtimes.pool_handoff import (
@@ -46,6 +51,7 @@ from forersi.workflow_runtimes.task_pool_workflow import (
     decision_ledger_file_path,
     operator_intent_file_path,
 )
+from forersi.workflow_runtimes.task_state import resolve_exploration_cadence_policy
 
 from . import PROMPTS_DIR
 from .checkpoint import (
@@ -62,6 +68,9 @@ from .watchdog_loop import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
+    from forersi.agent_runtimes.tool_mcp import AgentTool
     from forersi.workflow_runtimes.task_pool_workflow import TaskPoolWorkflow
 
 __all__ = [
@@ -236,7 +245,7 @@ class SidecarWatchdogWorkflow(
         return prune_covered_directories(dirs)
 
     def compaction_reanchor_paths(self, agent: BaseAgent) -> tuple[Path, ...]:
-        """Prioritize monitored `<target_session>` (and managed inner) requirements and frontier files."""
+        """Prioritize monitored `<target_session>` (and managed inner) ledger and frontier files."""
         base_paths = list(super().compaction_reanchor_paths(agent))
         priority: list[Path] = []
         target_dir = self.resolve_target_session_dir()
@@ -247,12 +256,14 @@ class SidecarWatchdogWorkflow(
             if inner_dir is not None and inner_dir != target_dir:
                 scan_roots.append(inner_dir)
         for root_dir in scan_roots:
-            for candidate in (
-                operator_intent_file_path(root_dir),
+            candidates: list[Path] = [
                 decision_ledger_file_path(root_dir),
                 (root_dir / "shared" / "target_profile.md").resolve(),
                 (root_dir / EXPLORATIONS_DIR_NAME / FRONTIER_BRIEF_FILENAME).resolve(),
-            ):
+            ]
+            if target_dir is not None and root_dir != target_dir:
+                candidates.insert(0, operator_intent_file_path(root_dir))
+            for candidate in candidates:
                 if candidate.is_file() and candidate not in priority:
                     priority.append(candidate)
         for extra in base_paths:
@@ -330,6 +341,33 @@ class SidecarWatchdogWorkflow(
                 )
         return None, ()
 
+    def target_session_knowledge_bases(
+        self,
+        target_dir: Path | None = None,
+        *,
+        inner_dir: Path | None = None,
+    ) -> tuple[Path | None, tuple[SnapshottedKnowledgeBase, ...]]:
+        """Return `(knowledge_bases_directory, snapshotted_knowledge_bases)` mounted on the target session."""
+        resolved_target = (
+            target_dir or self.resolve_target_session_dir() or self.session_directory
+        ).resolve()
+        parent = self.attached_parent
+        if (
+            parent is not None
+            and parent.session_directory.resolve() == resolved_target
+            and parent.session_knowledge_bases
+        ):
+            return (
+                parent.session_knowledge_bases_root.resolve(),
+                parent.session_knowledge_bases,
+            )
+        for candidate_root in (resolved_target, inner_dir):
+            if candidate_root is None or not candidate_root.is_dir():
+                continue
+            if loaded := load_snapshotted_session_knowledge_bases(candidate_root):
+                return session_knowledge_bases_root(candidate_root).resolve(), loaded
+        return None, ()
+
     def extra_prompt_context(self) -> dict[str, Any]:
         """Expose target-session paths, mounted skills, and inherited parent overlay prompt variables."""
         parent = self.attached_parent
@@ -342,6 +380,7 @@ class SidecarWatchdogWorkflow(
         target_root = (self.resolve_target_session_dir() or self.session_directory).resolve()
         inner_dir = self.resolve_managed_inner_session_dir(target_root)
         skills_dir, target_skills = self.target_session_skills(target_root, inner_dir=inner_dir)
+        kbs_dir, target_kbs = self.target_session_knowledge_bases(target_root, inner_dir=inner_dir)
         intent_path = operator_intent_file_path(target_root)
         local_intent = operator_intent_file_path(self.session_directory)
         local_intent_path = (
@@ -352,6 +391,7 @@ class SidecarWatchdogWorkflow(
         raw_decl_path = resolve_target_task_declaration_path(target_root) or (
             target_root / WorkflowConfig.RUNTIME_DIR_NAME / "task" / "revision_1.json"
         )
+        policy = resolve_exploration_cadence_policy(inner_dir or target_root)
         return {
             **inherited,
             "session_directory": self.session_directory,
@@ -374,6 +414,12 @@ class SidecarWatchdogWorkflow(
             "frontier_brief_path": (target_root / "explorations" / "frontier_brief.md").resolve(),
             "target_session_skills": target_skills,
             "target_session_skills_directory": skills_dir,
+            "target_session_knowledge_bases": target_kbs,
+            "target_session_knowledge_bases_directory": kbs_dir,
+            "exploration_policy": policy,
+            "max_inflight_syntheses": policy.max_inflight_syntheses,
+            "min_non_merge_nodes_between_syntheses": policy.min_non_merge_nodes_between_syntheses,
+            "impasse_restudy_streak": policy.impasse_restudy_streak,
             "active_wake_policy_summary": format_active_wake_policy_summary(
                 self.checkpoint.wake_policy,
                 snoozed_member_steps=self.checkpoint.snoozed_member_steps,
@@ -411,8 +457,24 @@ class SidecarWatchdogWorkflow(
         self.checkpoint.target_session = str(resolved)
         return resolved
 
+    def extra_role_tools(self, agent: BaseAgent) -> Sequence[AgentTool]:
+        """Forward read-only inspection tools from `attached_parent.extra_role_tools` onto `Watchdog`."""
+        from .attach import resolve_attached_watchdog_extra_tools
+
+        if self.attached_parent is not None and isinstance(agent, AuditorAgent):
+            return resolve_attached_watchdog_extra_tools(self.attached_parent, agent)
+        return super().extra_role_tools(agent)
+
+    def notify_team_message_received(self, *, direct: bool, urgent: bool) -> None:
+        """Wake attached `Watchdog` immediately when teammates send a direct or urgent message."""
+        if not (direct or urgent):
+            return
+        if "team_message_received" not in self.checkpoint.pending_wake_reasons:
+            self.checkpoint.pending_wake_reasons.append("team_message_received")
+        self.notify_operator_interrupt()
+
     async def sync_from_attached_parent(self) -> None:
-        """Synchronize `TaskRevision`, `Watchdog` allocations, exhaustion, and overlay prompts."""
+        """Synchronize `TaskRevision`, `Watchdog` allocations, exhaustion, extra tools, and overlay prompts."""
         from .attach import build_watchdog_sidecar_submission
 
         parent = self.attached_parent
@@ -426,14 +488,17 @@ class SidecarWatchdogWorkflow(
             prompts_dirs = tuple(Path(p).resolve() for p in active_prompts_hook())
         else:
             prompts_dirs = tuple(Path(p).resolve() for p in parent.prompts_dirs)
-        if prompts_dirs != self.synced_parent_prompts:
+        prompts_changed = prompts_dirs != self.synced_parent_prompts
+        if prompts_changed:
             self.parent_prompts_dirs = prompts_dirs
             self.synced_parent_prompts = prompts_dirs
-            for member in (
-                *self.agent_scheduler.active_agents,
-                *self.agent_scheduler.dormant_agents,
-            ):
-                if isinstance(member, AuditorAgent) and member.state != AgentState.RUNNING:
+        for member in (
+            *tuple(self.agent_scheduler.active_agents),
+            *tuple(self.agent_scheduler.dormant_agents),
+        ):
+            if isinstance(member, AuditorAgent) and member.state != AgentState.RUNNING:
+                member.sync_extra_role_tools(self.extra_role_tools(member))
+                if prompts_changed:
                     member.refresh_system_prompt()
 
         if parent_revision.revision_number != self.synced_parent_revision:

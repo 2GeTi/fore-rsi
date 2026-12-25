@@ -122,14 +122,20 @@ fn spawn_herdr_with_options(
     path_override: Option<&Path>,
     shell: &str,
 ) -> SpawnedHerdr {
-    fs::create_dir_all(config_home.join("herdr")).unwrap();
+    let app_dir = if cfg!(debug_assertions) {
+        "herdr-dev"
+    } else {
+        "herdr"
+    };
+    fs::create_dir_all(config_home.join(app_dir)).unwrap();
     fs::create_dir_all(runtime_dir).unwrap();
     register_runtime_dir(runtime_dir);
-    fs::write(
-        config_home.join("herdr/config.toml"),
-        "onboarding = false\n",
-    )
-    .unwrap();
+    let config_toml = if path_override.is_some() {
+        "onboarding = false\n[terminal]\nshell_mode = \"non_login\"\n"
+    } else {
+        "onboarding = false\n"
+    };
+    fs::write(config_home.join(app_dir).join("config.toml"), config_toml).unwrap();
 
     let pair = native_pty_system()
         .openpty(PtySize {

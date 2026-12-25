@@ -566,8 +566,14 @@ def bake_comet_box(
             col += fill_len
         if right_text.plain:
             r_lbl = f" {header_right} "
-            r_style = header_right_style or (f"bold {color}" if color != "default" else "bold")
-            row.append(r_lbl, style="dim" if muted and not selected else r_style)
+            # An explicit `header_right_style` (owner badge `dim`, 50% mini-card metric delta color)
+            # is semantic and survives `muted`; only the unstyled fallback quiets with the frame.
+            r_style = header_right_style or (
+                "dim"
+                if muted and not selected
+                else (f"bold {color}" if color != "default" else "bold")
+            )
+            row.append(r_lbl, style=r_style)
             col += Text(r_lbl).cell_len
             row.append(
                 horiz,

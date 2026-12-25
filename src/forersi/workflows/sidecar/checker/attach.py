@@ -19,13 +19,14 @@ from typing import TYPE_CHECKING, Any
 from forersi.agent_runtimes import canonical_harness_name
 from forersi.config import WorkflowConfig
 from forersi.reporting import BASELINE_ID
-from forersi.workflow_runtimes.agent_scheduler import infer_model_family
+from forersi.workflow_runtimes.agent_scheduler import AgentAllocation, infer_model_family
 from forersi.workflow_runtimes.base_agent import AgentState, BaseAgent
 from forersi.workflow_runtimes.subworkflows import subworkflows_directory
 from forersi.workflow_runtimes.task import TaskRevision, TaskSubmission
 from forersi.workflow_runtimes.turn_errors import (
     AgentQuotaExhaustedError,
     AgentTransientTurnError,
+    is_closed_runtime_turn_race,
 )
 from forersi.workflow_runtimes.workspace_provisioning import remove_provisioned_workspace
 
@@ -79,6 +80,7 @@ class AttachedCheckerSidecar:
         self.busy_checkers: set[CheckerAgent] = set()
         self.spawning_checkers = 0
         self.synced_revision_number = -1
+        self.synced_checker_allocations: tuple[AgentAllocation, ...] = ()
         self.synced_prompts_dirs: tuple[Path, ...] = ()
         self.verification_seq = 0
         self.fast_approval_streak = 0
@@ -252,6 +254,9 @@ class AttachedCheckerSidecar:
 
             assert self.subworkflow is not None
             self.synced_revision_number = revision.revision_number
+            self.synced_checker_allocations = tuple(
+                submission.agent_team.roles.get(CheckerAgent.role_name, ())
+            )
             self.synced_prompts_dirs = prompts_dirs
             await self.sync_with_parent(revision)
             return self.subworkflow
@@ -268,8 +273,14 @@ class AttachedCheckerSidecar:
                 if prompts_dirs != self.synced_prompts_dirs:
                     sub_wf.parent_prompts_dirs = prompts_dirs
                     self.synced_prompts_dirs = prompts_dirs
-                if active_rev.revision_number != self.synced_revision_number:
-                    new_sub = build_checker_sidecar_submission(self.parent, active_rev)
+                new_sub = build_checker_sidecar_submission(self.parent, active_rev)
+                next_checker_allocs = tuple(
+                    new_sub.agent_team.roles.get(CheckerAgent.role_name, ())
+                )
+                if (
+                    active_rev.revision_number != self.synced_revision_number
+                    or next_checker_allocs != self.synced_checker_allocations
+                ):
                     sub_wf.cached_standby_targets = self.parent.cached_standby_targets
                     effective = await sub_wf.with_standby_harness_allocations(
                         sub_wf.effective_team_roles(new_sub.agent_team.roles),
@@ -282,6 +293,7 @@ class AttachedCheckerSidecar:
                     ):
                         sub_wf.task.publish_task(new_sub)
                     self.synced_revision_number = active_rev.revision_number
+                    self.synced_checker_allocations = next_checker_allocs
             await sub_wf.agent_scheduler.sync_exhaustion_from(self.parent.agent_scheduler)
             if (
                 group := sub_wf.workgroups.workgroups_by_name.get(sub_wf.checker_workgroup_name)
@@ -293,6 +305,7 @@ class AttachedCheckerSidecar:
                         if m not in self.busy_checkers
                     ]
                 for member in idle_members:
+                    member.sync_extra_role_tools(sub_wf.extra_role_tools(member))
                     prior_name = member.agent_name
                     if await member.retire_if_over_quota():
                         max_cap = sub_wf.agent_scheduler.max_concurrent_role(CheckerAgent)
@@ -322,6 +335,7 @@ class AttachedCheckerSidecar:
                     m
                     for m in list(group.members_of_role(CheckerAgent))
                     if m not in self.busy_checkers
+                    and not m.agent_runtime.closed
                     and not m.state.is_terminal
                     and m.state != AgentState.RUNNING
                 ]
@@ -330,7 +344,9 @@ class AttachedCheckerSidecar:
                 if await member.retire_if_over_quota():
                     max_cap = sub_wf.agent_scheduler.max_concurrent_role(CheckerAgent)
                     live_count = sum(
-                        1 for m in group.members_of_role(CheckerAgent) if not m.state.is_terminal
+                        1
+                        for m in group.members_of_role(CheckerAgent)
+                        if not m.agent_runtime.closed and not m.state.is_terminal
                     )
                     if max_cap == "unlimited" or live_count < max(1, int(max_cap)):
                         next_name = group.allocate_successor_member_name(prior_name)
@@ -340,7 +356,9 @@ class AttachedCheckerSidecar:
                 candidates = [
                     m
                     for m in group.members_of_role(CheckerAgent)
-                    if m not in self.busy_checkers and m.state.is_dispatchable_idle
+                    if m not in self.busy_checkers
+                    and not m.agent_runtime.closed
+                    and m.state.is_dispatchable_idle
                 ]
                 if candidates:
                     chosen = next(
@@ -363,7 +381,8 @@ class AttachedCheckerSidecar:
                 live_members = [
                     m
                     for m in group.members_of_role(CheckerAgent)
-                    if m.state not in (AgentState.RETIRED, AgentState.FAILED)
+                    if not m.agent_runtime.closed
+                    and m.state not in (AgentState.RETIRED, AgentState.FAILED)
                 ]
                 current_count = len(live_members) + self.spawning_checkers
                 can_spawn = max_cap == "unlimited" or current_count < max(1, int(max_cap))
@@ -450,6 +469,18 @@ class AttachedCheckerSidecar:
                     before_replace=assign_checker_successor,
                 ):
                     raise
+            except RuntimeError as rt_err:
+                if is_closed_runtime_turn_race(
+                    rt_err,
+                    checker,
+                    workflow_stopping=(
+                        self.closing or sub_wf.shutting_down or sub_wf.stop_requested.is_set()
+                    ),
+                ):
+                    if checker.agent_name in checker.workgroup.agents:
+                        await checker.workgroup.discard_member(checker)
+                    continue
+                raise
             finally:
                 await self.release_checker(checker)
 
@@ -502,13 +533,41 @@ def build_checker_sidecar_submission(
     """Derive a budget-neutral `TaskSubmission` for `SidecarCheckerWorkflow` from `parent`."""
     parent_sub = revision.task_submission
     effective_roles = parent.effective_team_roles(parent_sub.agent_team.roles)
-    checker_allocs = [a for a in effective_roles.get("Checker", ()) if a.quota != 0]
+    live_companion_checker = parent.agent_scheduler.companion_allocations.get("Checker", ())
+    source_checker = live_companion_checker or effective_roles.get("Checker", ())
+    checker_allocs = [a for a in source_checker if a.quota != 0]
     if not checker_allocs:
         for fallback_role in ("Explorer", "Supervisor", "Watchdog"):
             candidates = [a for a in effective_roles.get(fallback_role, ()) if a.quota != 0]
             if candidates:
                 checker_allocs = [candidates[0].model_copy(update={"quota": 1})]
                 break
+    default_harness = canonical_harness_name(parent.default_agent_config.harness)
+    seen_models = {
+        (
+            canonical_harness_name(a.harness) if a.harness is not None else default_harness,
+            a.model,
+            a.effort,
+        )
+        for a in checker_allocs
+    }
+    for donor_role, donor_allocs in effective_roles.items():
+        if donor_role in ("Coordinator", "Checker"):
+            continue
+        for donor in donor_allocs:
+            donor_key = (
+                canonical_harness_name(donor.harness)
+                if donor.harness is not None
+                else default_harness,
+                donor.model,
+                donor.effort,
+            )
+            if donor_key in seen_models:
+                continue
+            seen_models.add(donor_key)
+            checker_allocs.append(
+                donor.model_copy(update={"quota": 0, "specialty": "", "skills": ()})
+            )
     sidecar_team = parent_sub.agent_team.model_copy(
         update={"roles": {CheckerAgent.role_name: checker_allocs}}
     )

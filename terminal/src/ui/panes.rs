@@ -648,8 +648,8 @@ struct DormantWrappedDoc {
     prefix_rows: Vec<usize>,
 }
 
-const MAX_DORMANT_PARSED_CACHE: usize = 16;
-const MAX_DORMANT_WRAPPED_CACHE: usize = 32;
+const MAX_DORMANT_PARSED_CACHE: usize = 256;
+const MAX_DORMANT_WRAPPED_CACHE: usize = 512;
 
 type DormantParsedCacheEntry = ((u64, usize), Arc<DormantParsedDoc>);
 type DormantWrappedCacheEntry = ((u64, usize, u16), Arc<DormantWrappedDoc>);
@@ -702,8 +702,15 @@ fn cached_dormant_parsed(raw: &str, key: (u64, usize)) -> Arc<DormantParsedDoc> 
 }
 
 fn cached_dormant_wrapped(raw: &str, width: u16) -> Arc<DormantWrappedDoc> {
+    cached_dormant_wrapped_with_key(raw, hash_dormant_raw(raw), width)
+}
+
+fn cached_dormant_wrapped_with_key(
+    raw: &str,
+    text_key: (u64, usize),
+    width: u16,
+) -> Arc<DormantWrappedDoc> {
     let w = width.max(1);
-    let text_key = hash_dormant_raw(raw);
     let wrap_key = (text_key.0, text_key.1, w);
     if let Some(hit) = DORMANT_WRAPPED_CACHE.with(|cache| {
         let mut guard = cache.borrow_mut();
@@ -826,7 +833,8 @@ pub(crate) fn dormant_pane_layout_and_metrics(
             },
         );
     }
-    let full_doc = cached_dormant_wrapped(raw, pane_inner.width);
+    let text_key = hash_dormant_raw(raw);
+    let full_doc = cached_dormant_wrapped_with_key(raw, text_key, pane_inner.width);
     let (_, _, full_metrics) = dormant_doc_metrics(
         &full_doc,
         pane_inner.width,
@@ -846,7 +854,7 @@ pub(crate) fn dormant_pane_layout_and_metrics(
             1,
             pane_inner.height,
         );
-        let gutter_doc = cached_dormant_wrapped(raw, inner_rect.width);
+        let gutter_doc = cached_dormant_wrapped_with_key(raw, text_key, inner_rect.width);
         let (_, _, gutter_metrics) = dormant_doc_metrics(
             &gutter_doc,
             inner_rect.width,

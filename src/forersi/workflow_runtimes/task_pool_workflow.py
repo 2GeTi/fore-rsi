@@ -19,8 +19,9 @@ import json
 import os
 import re
 import sqlite3
+import subprocess
 import time
-from collections.abc import Awaitable, Callable, Coroutine, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Collection, Coroutine, Mapping, Sequence
 from contextlib import suppress
 from datetime import UTC, datetime
 from pathlib import Path
@@ -73,7 +74,10 @@ from forersi.workflow_runtimes.exploration_pool import (
     EXPLORATIONS_DIR_NAME,
     ExplorationPool,
 )
-from forersi.workflow_runtimes.knowledge_base import KnowledgeBase
+from forersi.workflow_runtimes.knowledge_base import (
+    KnowledgeBase,
+    discover_persisted_session_knowledge_roots,
+)
 from forersi.workflow_runtimes.member_state_snapshot import sync_workflow_sidebar_panes
 from forersi.workflow_runtimes.metric_comparisons import FRONTIER_BRIEF_FILENAME
 from forersi.workflow_runtimes.oversight_spend import (
@@ -130,7 +134,11 @@ SCHEDULING_TASK_FIELDS: dict[str, Any] = {
         "token_budget": True,
         "cost_budget": True,
         "harness_budgets": True,
+        "max_inflight_syntheses": True,
+        "min_non_merge_nodes_between_syntheses": True,
+        "impasse_restudy_streak": True,
     },
+    "extra_knowledge_bases": True,
 }
 DECISION_LEDGER_FILENAME = "decision_ledger.md"
 OPERATOR_INTENT_STATE_FILENAME = ".operator-intent-revision.json"
@@ -224,7 +232,7 @@ class TaskPoolWorkflow(BaseWorkflow):
         ).resolve()
         self.knowledge_base = KnowledgeBase(
             self.session_directory,
-            builtin_roots=self.knowledge_base_dirs,
+            builtin_roots=(self.effective_knowledge_base_roots() or self.knowledge_base_dirs),
         )
         self.coordinator: Any = None
         self.coordinator_wake_event = asyncio.Event()
@@ -245,11 +253,35 @@ class TaskPoolWorkflow(BaseWorkflow):
         self.last_published_kb_sig: tuple[tuple[str, int, int], ...] = ()
         self.report_outcome: str | None = None
         self.cached_standby_targets: tuple[tuple[CanonicalHarness, str, str], ...] | None = None
+        self._watchdog_quota_overrides: tuple[int, dict[str, int | Literal["unlimited"]]] = (0, {})
+        self._workspace_reclaim_dirty = False
+        self._workspace_reclaim_task: asyncio.Task[None] | None = None
         self._event_loop: asyncio.AbstractEventLoop | None = None
         with suppress(RuntimeError):
             self._event_loop = asyncio.get_running_loop()
         self.exploration_pool.on_update = self.request_report_refresh
+        if self.owns_exploration_pool and not self.exploration_pool.read_only:
+            self.exploration_pool.on_settled = self.request_workspace_reclamation
         self.knowledge_base.on_update = self.request_report_refresh
+
+    def on_session_knowledge_bases_refreshed(self) -> None:
+        """Refresh `self.knowledge_base.builtin_roots`, `runtime/workflow.json`, and `report.md` after dynamic knowledge-base snapshotting."""
+        if hasattr(self, "knowledge_base"):
+            self.knowledge_base.builtin_roots = (
+                self.effective_knowledge_base_roots() or self.knowledge_base_dirs
+            )
+        record_path = (
+            WorkflowRunner.runtime_directory(self.session_directory)
+            / WorkflowConfig.SESSION_RECORD_NAME
+        )
+        if record_path.is_file():
+            with suppress(OSError, UnicodeError, json.JSONDecodeError):
+                record = json.loads(record_path.read_text(encoding="utf-8"))
+                if isinstance(record, dict):
+                    record["knowledge_bases"] = [kb.slug for kb in self.session_knowledge_bases]
+                    write_private_text(record_path, json.dumps(record, indent=2) + "\n")
+        if hasattr(self, "report_requested"):
+            self.request_report_refresh()
 
     async def start_coordinator_or_standby(
         self,
@@ -398,13 +430,11 @@ class TaskPoolWorkflow(BaseWorkflow):
         self.subflow_tasks.create_task(self.prompt_coordinator_for_resume_decision())
 
     def compaction_reanchor_paths(self, agent: BaseAgent) -> tuple[Path, ...]:
-        """Return existing task-pool session reference files for non-blind roles after compaction."""
+        """Return existing task-pool session reference files (excluding inline `operator_intent.md`)."""
         if agent.role_name == "Checker":
             return ()
         paths: list[Path] = []
         intent_path = operator_intent_file_path(self.session_directory)
-        if intent_path.is_file():
-            paths.append(intent_path)
         ledger_path = decision_ledger_file_path(self.session_directory)
         if ledger_path.is_file() and ledger_path not in paths:
             paths.append(ledger_path)
@@ -412,7 +442,12 @@ class TaskPoolWorkflow(BaseWorkflow):
         if shared_dir.is_dir():
             with suppress(OSError):
                 for doc in sorted(shared_dir.glob("*.md")):
-                    if doc.is_file() and not doc.name.startswith(".") and doc not in paths:
+                    if (
+                        doc.is_file()
+                        and not doc.name.startswith(".")
+                        and doc.name != OPERATOR_INTENT_FILENAME
+                        and doc not in paths
+                    ):
                         paths.append(doc)
                         if len(paths) >= 6:
                             break
@@ -541,15 +576,112 @@ class TaskPoolWorkflow(BaseWorkflow):
                     AgentAllocation(
                         harness=hk,
                         model=chosen_model,
-                        effort="high",
+                        effort="medium",
                         quota=0,
                     )
                 )
                 present.add(hk)
         return normalized
 
+    def _repair_role_quota(
+        self,
+        roles: dict[str, list[AgentAllocation]],
+        role: str,
+        quota: int | Literal["unlimited"],
+    ) -> None:
+        """Apply one Watchdog total across the role's ordered model allocations.
+
+        Shrink from the tail and grow the last active allocation, as in the budget UI.
+        Keep standby rows and their specialties available for backend failover.
+        """
+        allocations = roles.get(role)
+        if not allocations:
+            donor = next((a for group in roles.values() for a in group if a.quota != 0), None)
+            roles[role] = [
+                donor.model_copy(
+                    update={"quota": quota, "specialty": "", "skills": (), "knowledge_bases": ()}
+                )
+                if donor is not None
+                else AgentAllocation(
+                    model=self.config.entry_model or "gpt-5.4",
+                    effort=self.config.entry_effort or "medium",
+                    quota=quota,
+                )
+            ]
+            return
+
+        updated = list(allocations)
+        last_active = 0
+        remaining = quota
+        for index, allocation in enumerate(allocations):
+            current = allocation.quota
+            if current == 0:
+                continue
+            last_active = index
+            if remaining == "unlimited":
+                if current == "unlimited":
+                    return
+                continue
+            assigned = remaining if current == "unlimited" else min(remaining, current)
+            remaining -= assigned
+            if assigned != current:
+                updated[index] = allocation.model_copy(update={"quota": assigned})
+        if remaining:
+            target = updated[last_active]
+            total = "unlimited" if remaining == "unlimited" else int(target.quota) + remaining
+            updated[last_active] = target.model_copy(update={"quota": total})
+        roles[role] = updated
+
+    async def apply_watchdog_role_quotas(
+        self,
+        role_quotas: Mapping[str, int | Literal["unlimited"]],
+        *,
+        required_role_names: Collection[str] = (),
+    ) -> dict[str, int | Literal["unlimited"]]:
+        """Apply Watchdog role quota overrides across multi-model allocations on the active revision."""
+        rev = self.task.current_task
+        if not role_quotas or rev is None:
+            return {}
+        allowed_roles = {*self.agent_roles, *self.companion_role_names} - {"Coordinator"}
+        required_set = set(required_role_names)
+        prior_rev, prior_overrides = self._watchdog_quota_overrides
+        merged_overrides: dict[str, int | Literal["unlimited"]] = (
+            dict(prior_overrides) if prior_rev == rev.revision_number else {}
+        )
+        updated_quotas: dict[str, int | Literal["unlimited"]] = {}
+        for raw_role, raw_quota in role_quotas.items():
+            role_name = str(raw_role).strip()
+            if role_name not in allowed_roles:
+                continue
+            min_quota = 1 if role_name in required_set else 0
+            norm_quota: int | Literal["unlimited"] = (
+                "unlimited" if raw_quota == "unlimited" else max(min_quota, int(raw_quota))
+            )
+            merged_overrides[role_name] = norm_quota
+            updated_quotas[role_name] = norm_quota
+        if not updated_quotas:
+            return {}
+        self._watchdog_quota_overrides = (rev.revision_number, merged_overrides)
+        roles_map = self.effective_team_roles(rev.task_submission.agent_team.roles)
+        for role_name, target_quota in merged_overrides.items():
+            if role_name in allowed_roles:
+                self._repair_role_quota(roles_map, role_name, target_quota)
+        team = rev.task_submission.agent_team
+        effective = await self.with_standby_harness_allocations(
+            roles_map,
+            constraints=rev.task_submission.constraints,
+        )
+        async with self.agent_scheduler.role_quota_update(
+            effective,
+            auto_compact_tokens=team.effective_auto_compact_tokens,
+            elastic_slots=team.elastic_slots,
+        ):
+            pass
+        return updated_quotas
+
     async def apply_saved_task_quotas(self, revision: TaskRevision) -> None:
         """Restore `AgentScheduler` role quotas and context thresholds from `revision`."""
+        self._watchdog_quota_overrides = (0, {})
         sub = revision.task_submission
         team = sub.agent_team
         if sub.constraints.auto_resume_on_quota_reset is not None:
@@ -808,10 +940,21 @@ class TaskPoolWorkflow(BaseWorkflow):
             "session_skills_directory": (
                 (self.session_skills_root / "skills").resolve() if self.session_skills else None
             ),
+            "session_knowledge_bases": self.session_knowledge_bases,
+            "session_knowledge_bases_directory": (
+                self.session_knowledge_bases_root.resolve()
+                if self.session_knowledge_bases
+                else None
+            ),
             **self.extra_prompt_context(),
         }
         if template.startswith("coordinator/"):
             merged.setdefault("global_situation_snapshot", self.global_situation_snapshot())
+            merged.setdefault("discoverable_skills", self.discoverable_optional_skills())
+            merged.setdefault(
+                "discoverable_knowledge_bases",
+                self.discoverable_optional_knowledge_bases(),
+            )
         if context:
             merged.update(context)
         return render_prompt_from_dirs(template, self.prompts_dirs, merged)
@@ -837,6 +980,7 @@ class TaskPoolWorkflow(BaseWorkflow):
             await self.coordinator.set_state(AgentState.READY)
         self.was_activated = True
         self.active_event.set()
+        self.request_workspace_reclamation()
         self.save_checkpoint()
         self.publish_agent_states()
         await sync_workflow_sidebar_panes(self)
@@ -900,12 +1044,79 @@ class TaskPoolWorkflow(BaseWorkflow):
         return mode
 
     async def close_workflow(self) -> None:
-        """Close `Task` submission intake and wake pooled background monitors on shutdown."""
+        """Close `Task` submission intake, drain single-flight workspace reclamation, and wake monitors."""
         self.task.close_submissions()
         self.stop_requested.set()
         self.coordinator_wake_event.set()
         self.active_event.set()
         self.report_requested.set()
+        self._workspace_reclaim_dirty = False
+        if self._workspace_reclaim_task is not None and not self._workspace_reclaim_task.done():
+            await asyncio.gather(self._workspace_reclaim_task, return_exceptions=True)
+        self._workspace_reclaim_task = None
+
+    def live_protected_workspace_ids(self) -> set[str]:
+        """Return candidate IDs whose checkouts are actively bound to runtime tasks or hooks."""
+        protected: set[str] = set()
+        pending_closeout = getattr(self, "pending_closeout_candidate_id", None)
+        if callable(pending_closeout) and (cid := pending_closeout()):
+            protected.add(str(cid))
+        return protected
+
+    def request_workspace_reclamation(self) -> None:
+        """Schedule single-flight coalesced background reclamation of settled workspaces (thread-safe)."""
+        if not self.owns_exploration_pool or self.exploration_pool.read_only:
+            return
+        self._workspace_reclaim_dirty = True
+        try:
+            running_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            running_loop = None
+        if running_loop is not None:
+            self._event_loop = running_loop
+            self._ensure_workspace_reclaim_task(running_loop)
+            return
+        loop = self._event_loop
+        if loop is not None and not loop.is_closed():
+            with suppress(RuntimeError):
+                loop.call_soon_threadsafe(self._ensure_workspace_reclaim_task, loop)
+
+    def _ensure_workspace_reclaim_task(self, loop: asyncio.AbstractEventLoop) -> None:
+        """Spawn at most one background `_drain_workspace_reclamation` coroutine while active."""
+        if self.shutting_down or self.standby or self.storage_abandoned:
+            return
+        if self._workspace_reclaim_task is None or self._workspace_reclaim_task.done():
+            self._workspace_reclaim_task = loop.create_task(
+                self._drain_workspace_reclamation(),
+                name="reclaim-retired-workspaces",
+            )
+
+    async def _drain_workspace_reclamation(self) -> None:
+        """Archive `workspace.patch` and reclaim eligible retired/historical checkouts off the event loop."""
+        while (
+            self._workspace_reclaim_dirty
+            and not self.shutting_down
+            and not self.standby
+            and not self.storage_abandoned
+        ):
+            self._workspace_reclaim_dirty = False
+            protected = frozenset(self.live_protected_workspace_ids())
+            reclaim_call = asyncio.create_task(
+                asyncio.to_thread(
+                    reclaim_retired_workspaces,
+                    self.exploration_pool,
+                    self.workspaces_directory,
+                    protected_parent_ids=protected,
+                    shared_cache=self.shared_cache,
+                )
+            )
+            try:
+                await asyncio.shield(reclaim_call)
+            except asyncio.CancelledError:
+                await asyncio.gather(reclaim_call, return_exceptions=True)
+                raise
+            except (OSError, sqlite3.Error, ValueError, subprocess.SubprocessError) as error:
+                logger.warning("Background retired-workspace reclamation skipped: {}", error)
 
     async def watch_stop_requests(self) -> None:
         """Watch `<session>/runtime/.stop-request`, external task revisions, coupled budgets, and events."""
@@ -915,6 +1126,7 @@ class TaskPoolWorkflow(BaseWorkflow):
             if ext_rev is not None and self.active_event.is_set() and not self.shutting_down:
                 await self.on_external_task_revision(ext_rev)
             if self.active_event.is_set() and not self.shutting_down:
+                await self.reconcile_live_quota_recovery()
                 self._check_coupled_session_budget_limit()
             if not self.shutting_down:
                 if self.is_resident_coordinator_enabled():
@@ -1205,7 +1417,7 @@ class TaskPoolWorkflow(BaseWorkflow):
         background publisher is active or during shutdown/finalization, flushes `publish_task_report`
         synchronously.
         """
-        kb_dirty = self.knowledge_base.session_signature() != self.last_published_kb_sig
+        kb_dirty = self.knowledge_base.combined_signature() != self.last_published_kb_sig
         report_missing = not self.overview_report_path.is_file()
         is_dirty = self.task.current_task is not None and (
             self.report_requested.is_set()
@@ -1422,7 +1634,7 @@ class TaskPoolWorkflow(BaseWorkflow):
                         save_session_usage(self.session_directory, merged_summary)
                 await self.refresh_frontier_brief(outcome=effective_outcome)
                 self.report_flushed_seq = max(self.report_flushed_seq, captured_seq)
-                self.last_published_kb_sig = self.knowledge_base.session_signature()
+                self.last_published_kb_sig = self.knowledge_base.combined_signature()
                 self.notify_usage_listeners(merged_summary)
                 return True
 
@@ -1450,11 +1662,15 @@ class TaskPoolWorkflow(BaseWorkflow):
             pool,
             (session_directory / cls.WORKSPACES_DIR_NAME).resolve(),
         )
+        persisted_roots = discover_persisted_session_knowledge_roots(session_directory)
         cls.render_session_report(
             pool,
             goal,
             outcome=stop_reason,
-            knowledge_base=KnowledgeBase(session_directory, builtin_roots=cls.knowledge_base_dirs),
+            knowledge_base=KnowledgeBase(
+                session_directory,
+                builtin_roots=persisted_roots or cls.knowledge_base_dirs,
+            ),
         )
 
     @staticmethod
@@ -1556,6 +1772,11 @@ class BaseCoordinatorAgent(BaseAgent):
         )
         if clarified_intent_update and clarified_intent_update.strip():
             clarified = clarified_intent_update.strip()
+            record_operator_intent(
+                self.workflow.session_directory,
+                source="Coordinator escalation arbitration",
+                note=clarified,
+            )
             append_decision_ledger_entry(
                 self.workflow.session_directory,
                 candidate_id="coord",
@@ -1976,6 +2197,145 @@ def resolve_coordinator_task_submission(
         raise ToolError(f"Invalid task submission in `{resolved}`: {error}") from error
 
 
+_ELASTIC_SLOTS_USER_TOKENS: tuple[str, ...] = (
+    "elastic_slots",
+    "elastic-slots",
+    "elastic slots",
+    "弹性槽",
+    "弹性并发",
+    "弹性扩容",
+)
+_AUTO_RESUME_USER_TOKENS: tuple[str, ...] = (
+    "auto_resume_on_quota_reset",
+    "auto-resume-on-quota-reset",
+    "auto_resume",
+    "auto-resume",
+    "自动续跑",
+    "额度重置自动恢复",
+    "配额重置自动恢复",
+)
+
+
+def _extract_operator_raw_texts(workflow: TaskPoolWorkflow) -> str:
+    """Collect raw `--task` file text and operator user turns (excluding Coordinator tool args)."""
+    chunks: list[str] = []
+    candidate_files: list[Path] = []
+    if workflow.config.task is not None:
+        candidate_files.append(workflow.config.task.expanduser())
+    portable_source = (
+        workflow.session_directory / WorkflowConfig.RUNTIME_DIR_NAME / "task" / "source_task.md"
+    )
+    candidate_files.append(portable_source)
+    for task_path in candidate_files:
+        if task_path.is_file():
+            with suppress(OSError, UnicodeDecodeError):
+                chunks.append(task_path.read_text(encoding="utf-8", errors="replace"))
+    for tx_raw in coordinator_transcript_paths(workflow.session_directory):
+        tx_path = Path(tx_raw)
+        if not tx_path.is_file():
+            continue
+        with suppress(OSError, UnicodeDecodeError):
+            for raw_line in tx_path.read_text(encoding="utf-8", errors="replace").splitlines():
+                stripped = raw_line.strip()
+                if not stripped.startswith("{"):
+                    continue
+                with suppress(json.JSONDecodeError):
+                    rec = json.loads(stripped)
+                    if not isinstance(rec, Mapping):
+                        continue
+                    rtype = str(rec.get("type") or "")
+                    if rtype == "USER_INPUT" and isinstance(rec.get("content"), str):
+                        chunks.append(rec["content"])
+                    elif (
+                        isinstance(msg := rec.get("message"), Mapping) and msg.get("role") == "user"
+                    ):
+                        content = msg.get("content")
+                        if isinstance(content, str):
+                            chunks.append(content)
+                        elif isinstance(content, list):
+                            for blk in content:
+                                if isinstance(blk, Mapping) and blk.get("type") == "text":
+                                    chunks.append(str(blk.get("text") or ""))
+                    elif (
+                        rtype == "event_msg"
+                        and isinstance(pl := rec.get("payload"), Mapping)
+                        and pl.get("type") == "user_message"
+                    ):
+                        chunks.append(str(pl.get("message") or ""))
+    return "\n".join(chunks).lower()
+
+
+def _scrub_unauthorized_quota_switches(
+    workflow: TaskPoolWorkflow,
+    task_submission: TaskSubmission,
+    effective_roles: Mapping[str, list[AgentAllocation]],
+    *,
+    disk_auto_resume: bool | None,
+) -> tuple[TaskSubmission, dict[str, list[AgentAllocation]]]:
+    """Keep default-off `elastic_slots` and `auto_resume_on_quota_reset` off unless user-authorized."""
+    team = task_submission.agent_team
+    has_model_elastic = team.elastic_slots is True or any(
+        alloc.elastic_slots is True
+        for allocs in (*team.roles.values(), *effective_roles.values())
+        for alloc in allocs
+    )
+    has_model_auto_resume = (
+        disk_auto_resume is None
+        and not workflow.config.auto_resume_on_quota_reset
+        and task_submission.constraints.auto_resume_on_quota_reset is True
+    )
+    if not (not workflow.config.elastic_slots and has_model_elastic) and not has_model_auto_resume:
+        return task_submission, {k: list(v) for k, v in effective_roles.items()}
+
+    operator_text = _extract_operator_raw_texts(workflow)
+    cleaned_effective = {k: list(v) for k, v in effective_roles.items()}
+    updated_sub = task_submission
+
+    if (
+        not workflow.config.elastic_slots
+        and has_model_elastic
+        and not any(tok in operator_text for tok in _ELASTIC_SLOTS_USER_TOKENS)
+    ):
+        scrubbed_team_roles = {
+            rname: [
+                alloc.model_copy(update={"elastic_slots": None})
+                if alloc.elastic_slots is True
+                else alloc
+                for alloc in rallocs
+            ]
+            for rname, rallocs in team.roles.items()
+        }
+        cleaned_effective = {
+            rname: [
+                alloc.model_copy(update={"elastic_slots": None})
+                if alloc.elastic_slots is True
+                else alloc
+                for alloc in rallocs
+            ]
+            for rname, rallocs in cleaned_effective.items()
+        }
+        updated_sub = updated_sub.model_copy(
+            update={
+                "agent_team": team.model_copy(
+                    update={
+                        "elastic_slots": None if team.elastic_slots is True else team.elastic_slots,
+                        "roles": scrubbed_team_roles,
+                    }
+                )
+            }
+        )
+
+    if has_model_auto_resume and not any(tok in operator_text for tok in _AUTO_RESUME_USER_TOKENS):
+        updated_sub = updated_sub.model_copy(
+            update={
+                "constraints": updated_sub.constraints.model_copy(
+                    update={"auto_resume_on_quota_reset": None}
+                )
+            }
+        )
+    return updated_sub, cleaned_effective
+
+
 async def commit_coordinator_task_submission(
     workflow: TaskPoolWorkflow,
     task_submission: TaskSubmission,
@@ -1987,8 +2347,19 @@ async def commit_coordinator_task_submission(
     # Break import cycle with quota_recovery -> workflow_runtimes.
     from forersi.workflow_runtimes.quota_recovery import quota_auto_resume_preference
 
+    disk_auto_resume = (
+        quota_auto_resume_preference(workflow.session_directory)
+        if workflow.task.current_task is None
+        else (True if workflow.config.auto_resume_on_quota_reset else None)
+    )
+    task_submission, effective_roles = _scrub_unauthorized_quota_switches(
+        workflow,
+        task_submission,
+        effective_roles,
+        disk_auto_resume=disk_auto_resume,
+    )
+
     if workflow.task.current_task is None:
-        disk_auto_resume = quota_auto_resume_preference(workflow.session_directory)
         if disk_auto_resume is not None:
             workflow.config.auto_resume_on_quota_reset = disk_auto_resume
             if task_submission.constraints.auto_resume_on_quota_reset is None:
@@ -2055,6 +2426,66 @@ async def commit_coordinator_task_submission(
     if problem := await check_team_backends_ready(workflow, effective_roles):
         raise ToolError(f"Task declaration was not accepted: {problem}")
 
+    requested_skill_specs = list(
+        dict.fromkeys(
+            cleaned
+            for allocs in effective_roles.values()
+            for alloc in allocs
+            for raw_skill in alloc.skills
+            if raw_skill and (cleaned := raw_skill.strip())
+        )
+    )
+    missing_skills = [
+        spec
+        for spec in requested_skill_specs
+        if spec not in workflow.agent_scheduler.available_session_skill_names
+    ]
+    if missing_skills:
+        try:
+            workflow.refresh_session_skills(
+                missing_skills,
+                working_directory=workflow.working_directory,
+            )
+        except ValueError as error:
+            raise ToolError(f"Task declaration was not accepted: {error}") from error
+
+    explicit_extra_kbs = [
+        cleaned
+        for raw_kb in task_submission.extra_knowledge_bases
+        if raw_kb and (cleaned := raw_kb.strip())
+    ]
+    alloc_kb_specs = [
+        cleaned
+        for allocs in effective_roles.values()
+        for alloc in allocs
+        for raw_kb in alloc.knowledge_bases
+        if raw_kb and (cleaned := raw_kb.strip())
+    ]
+    available_kbs_lower = {
+        item.lower() for item in workflow.agent_scheduler.available_session_knowledge_base_names
+    }
+    kbs_to_snapshot = list(
+        dict.fromkeys(
+            [
+                *explicit_extra_kbs,
+                *(
+                    spec
+                    for spec in alloc_kb_specs
+                    if spec not in workflow.agent_scheduler.available_session_knowledge_base_names
+                    and spec.lower() not in available_kbs_lower
+                ),
+            ]
+        )
+    )
+    if kbs_to_snapshot:
+        try:
+            workflow.refresh_session_knowledge_bases(
+                kbs_to_snapshot,
+                working_directory=workflow.working_directory,
+            )
+        except ValueError as error:
+            raise ToolError(f"Task declaration was not accepted: {error}") from error
+
     try:
         team = task_submission.agent_team
         scheduler_roles = await workflow.with_standby_harness_allocations(
@@ -2066,6 +2497,7 @@ async def commit_coordinator_task_submission(
             auto_compact_tokens=team.effective_auto_compact_tokens,
             elastic_slots=team.elastic_slots,
         ):
+            workflow._watchdog_quota_overrides = (0, {})
             previous = workflow.task.current_task
             revision = workflow.task.publish_task(
                 task_submission,
@@ -2463,16 +2895,30 @@ def record_task_submission_intent(
     if added_comment_items:
         deltas.append(f"Task notes (`task_comments`):\n{format_task_comments(added_comment_items)}")
     if submission.constraints.stop_conditions != previous_submission.constraints.stop_conditions:
-        deltas.append(
-            f"- Updated `stop_conditions`: {list(submission.constraints.stop_conditions)}"
-        )
+        prev_stops = list(previous_submission.constraints.stop_conditions)
+        curr_stops = list(submission.constraints.stop_conditions)
+        added_stops = [s for s in curr_stops if s not in prev_stops]
+        removed_stops = [s for s in prev_stops if s not in curr_stops]
+        if added_stops:
+            deltas.append(f"- Added `stop_conditions`: {added_stops}")
+        if removed_stops:
+            deltas.append(f"- Removed `stop_conditions`: {removed_stops}")
+        if not added_stops and not removed_stops:
+            deltas.append(f"- Reordered `stop_conditions`: {curr_stops}")
     if (
         submission.constraints.common_constraints
         != previous_submission.constraints.common_constraints
     ):
-        deltas.append(
-            f"- Updated `common_constraints`: {dict(submission.constraints.common_constraints)}"
-        )
+        prev_cc = dict(previous_submission.constraints.common_constraints)
+        curr_cc = dict(submission.constraints.common_constraints)
+        for key, val in curr_cc.items():
+            if key not in prev_cc:
+                deltas.append(f"- Added `common_constraints[{key!r}]`: {val}")
+            elif prev_cc[key] != val:
+                deltas.append(f"- Updated `common_constraints[{key!r}]`: {val}")
+        for key in prev_cc:
+            if key not in curr_cc:
+                deltas.append(f"- Removed `common_constraints[{key!r}]`")
     if deltas:
         record_operator_intent(
             session_directory,

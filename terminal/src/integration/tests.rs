@@ -187,13 +187,11 @@ fn unique_base() -> PathBuf {
 }
 
 fn unique_base_without_clearing_env() -> PathBuf {
+    static NEXT_BASE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     std::env::temp_dir().join(format!(
         "herdr-integration-install-test-{}-{}",
         std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
+        NEXT_BASE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     ))
 }
 

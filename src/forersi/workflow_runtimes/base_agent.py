@@ -82,12 +82,16 @@ from forersi.workflow_runtimes.types import RoleActivityKind
 from forersi.workflow_runtimes.working_register import (
     append_working_register_reminder,
     format_operator_intent_context_block,
+    format_operator_intent_delta_block,
     read_active_operator_intent_lines,
+    read_operator_intent_block_signatures,
     read_operator_intent_snapshot,
 )
 
 if TYPE_CHECKING:
     from forersi.workflow_runtimes.base_workflow import BaseWorkflow
+    from forersi.workflow_runtimes.knowledge_base import KnowledgeBase
+    from forersi.workflow_runtimes.knowledge_bases import SnapshottedKnowledgeBase
     from forersi.workflow_runtimes.skills import SnapshottedSkill
     from forersi.workflow_runtimes.workgroup import Workgroup
 
@@ -160,6 +164,7 @@ class BaseAgent:
     activity_kind: ClassVar[RoleActivityKind] = "working"
     operator_chat_owned: ClassVar[bool] = False
     mounts_session_skills: ClassVar[bool] = True
+    mounts_session_knowledge_bases: ClassVar[bool] = True
     allows_team_messaging: ClassVar[bool] = True
     turn_timeout_seconds: ClassVar[float | None] = None
     turn_timeout_retry_limit: ClassVar[int] = 1
@@ -191,6 +196,7 @@ class BaseAgent:
         self.workflow_config = workflow.config
         self.specialty: str = agent_config.specialty.strip()
         self._allocated_skill_names: tuple[str, ...] = agent_config.skills
+        self._allocated_knowledge_base_names: tuple[str, ...] = agent_config.knowledge_bases
         self.system_prompt: str | None = None
         self.model_verified = False
         self.state = AgentState.READY
@@ -206,6 +212,8 @@ class BaseAgent:
         self.last_dispatched_handoff: bool = False
         self.delivered_operator_intent_digest: str = ""
         self.last_dispatched_operator_intent_digest: str = ""
+        self.delivered_operator_intent_blocks: tuple[str, ...] = ()
+        self.last_dispatched_operator_intent_blocks: tuple[str, ...] = ()
         self.last_unexpected_tool_error: str | None = None
         self.inbox: list[InboxMessage] = workgroup.pop_saved_inbox(
             agent_name,
@@ -347,6 +355,82 @@ class BaseAgent:
         """Return physical `<session>/runtime/skills/skills/<slug>` directories mounted onto this member."""
         return tuple(skill.directory for skill in self.mounted_skills())
 
+    def mounted_knowledge_bases(self) -> tuple["SnapshottedKnowledgeBase", ...]:
+        """Return session knowledge packages mounted onto this member (empty when `mounts_session_knowledge_bases` is `False`)."""
+        if not self.mounts_session_knowledge_bases:
+            return ()
+        all_kbs = self.base_workflow.session_knowledge_bases
+        if not all_kbs:
+            return ()
+        requested = (
+            self.agent_runtime.agent_config.knowledge_bases
+            if hasattr(self, "agent_runtime")
+            else self._allocated_knowledge_base_names
+        )
+        if not requested:
+            return all_kbs
+        requested_exact = set(requested)
+        requested_lower = {item.lower() for item in requested}
+        return tuple(
+            kb
+            for kb in all_kbs
+            if kb.slug in requested_exact
+            or kb.name in requested_exact
+            or kb.slug.lower() in requested_lower
+            or kb.name.lower() in requested_lower
+        )
+
+    def mounted_knowledge_base_directories(self) -> tuple[Path, ...]:
+        """Return physical `<session>/runtime/knowledge_bases/<slug>` directories mounted onto this member."""
+        return tuple(kb.directory for kb in self.mounted_knowledge_bases())
+
+    def seat_knowledge_base(self, base_kb: "KnowledgeBase") -> "KnowledgeBase":
+        """Return a `KnowledgeBase` view scoped to this member's allocated `knowledge_bases` plus `<session>/knowledge_base/`."""
+        from forersi.workflow_runtimes.knowledge_base import KnowledgeBase
+
+        if not self.mounts_session_knowledge_bases:
+            return KnowledgeBase(base_kb.session_directory, builtin_roots=())
+        requested = (
+            self.agent_runtime.agent_config.knowledge_bases
+            if hasattr(self, "agent_runtime")
+            else self._allocated_knowledge_base_names
+        )
+        if not requested:
+            return base_kb
+        snap_root = self.base_workflow.session_knowledge_bases_root.resolve()
+        overlay_roots = tuple(
+            root for root in base_kb.builtin_roots if root.resolve().parent != snap_root
+        )
+        return KnowledgeBase(
+            base_kb.session_directory,
+            builtin_roots=(*overlay_roots, *self.mounted_knowledge_base_directories()),
+        )
+
+    def seat_prompt_knowledge_context(self, base_kb: "KnowledgeBase") -> dict[str, Any]:
+        """Build per-seat `knowledge_base` and `mounted_knowledge_bases` prompt variables."""
+        mounted_kbs = self.mounted_knowledge_bases()
+        scoped_kb = self.seat_knowledge_base(base_kb)
+        out: dict[str, Any] = {
+            "knowledge_base": scoped_kb,
+            "mounted_knowledge_bases": mounted_kbs,
+        }
+        requested = (
+            self.agent_runtime.agent_config.knowledge_bases
+            if hasattr(self, "agent_runtime")
+            else self._allocated_knowledge_base_names
+        )
+        if not self.mounts_session_knowledge_bases or requested:
+            inf_dir = next(
+                (
+                    kb.directory
+                    for kb in mounted_kbs
+                    if kb.slug == "task-inference" or kb.name == "task-inference"
+                ),
+                None,
+            )
+            out["inference_kb_dir"] = inf_dir
+        return out
+
     def active_subagent_count(self) -> int:
         """Return total live ephemeral + native CLI subagents running under this member."""
         return self.active_ephemeral_subagents + self.agent_runtime.native_active_subagents()
@@ -374,7 +458,7 @@ class BaseAgent:
 
     @property
     def reanchor_due(self) -> bool:
-        """Return `True` when a new compaction, reconnect, or pending `Turn1Briefing` requires full principle & `operator_intent.md` re-anchoring."""
+        """Return `True` when a new compaction or pending `Turn1Briefing` requires full principle & `operator_intent.md` re-anchoring."""
         return (
             self.observed_compaction_events > self.last_reanchored_compaction_events
             or self.compaction_detected_since_last_step
@@ -384,13 +468,20 @@ class BaseAgent:
     def compaction_reanchor_paths(self) -> tuple[Path, ...]:
         """Return workflow reference files this role may re-read after compaction or rotation.
 
-        Blind `Checker` roles always return `()` so derived briefs or author state cards never
-        leak into fresh zero-poisoning verification passes.
+        Excludes `shared/operator_intent.md` because active task requirements are already
+        inlined directly into the post-compaction or Turn-1 prompt. Blind `Checker` roles
+        always return `()` so derived briefs or author state cards never leak into fresh
+        zero-poisoning verification passes.
         """
         if self.role_name == "Checker":
             return ()
+        inlined_intent = (
+            self.resolve_operator_intent_session_dir() / "shared" / "operator_intent.md"
+        ).resolve()
         return tuple(
-            path for path in self.base_workflow.compaction_reanchor_paths(self) if path.is_file()
+            path
+            for path in self.base_workflow.compaction_reanchor_paths(self)
+            if path.is_file() and path.resolve() != inlined_intent
         )
 
     def handoff_state_lines(self) -> tuple[str, ...]:
@@ -719,6 +810,9 @@ class BaseAgent:
             if self.last_dispatched_operator_intent_digest:
                 self.delivered_operator_intent_digest = self.last_dispatched_operator_intent_digest
                 self.last_dispatched_operator_intent_digest = ""
+            if self.last_dispatched_operator_intent_blocks:
+                self.delivered_operator_intent_blocks = self.last_dispatched_operator_intent_blocks
+                self.last_dispatched_operator_intent_blocks = ()
             if self.last_dispatched_handoff:
                 clear_pending_turn1_briefing(
                     self.base_workflow.workflow_runtime_directory,
@@ -743,7 +837,11 @@ class BaseAgent:
             post_submit_quota_error: AgentQuotaExhaustedError | None = None
             if not rotated_expired_auth:
                 typed_error, _ = classify_turn_error(
-                    label, error, model_verified=self.model_verified
+                    label,
+                    error,
+                    model_verified=self.ensure_model_verified_from_history(),
+                    configured_model=self.agent_runtime.agent_config.model,
+                    harness=self.agent_runtime.harness_name,
                 )
                 if isinstance(typed_error, AgentQuotaExhaustedError):
                     if await self.agent_runtime.try_reload_mid_turn_credentials():
@@ -1031,9 +1129,7 @@ class BaseAgent:
                 if not await self.agent_runtime.try_reload_mid_turn_credentials():
                     await self.set_state(AgentState.QUOTA_EXHAUSTED)
                     raise pending_quota_error
-                self.base_workflow.set_harness_auth_required(
-                    self.agent_runtime.harness_name, False
-                )
+                self.base_workflow.set_harness_auth_required(self.agent_runtime.harness_name, False)
             self.sync_accessible_directories()
             await self.refresh_tools_if_needed()
             await self.agent_runtime.wait_for_operator_turn()
@@ -1085,6 +1181,7 @@ class BaseAgent:
         previous_prompt_accepted = self.agent_runtime.last_prompt_accepted
         previous_dispatched_handoff = self.last_dispatched_handoff
         previous_dispatched_intent_digest = self.last_dispatched_operator_intent_digest
+        previous_dispatched_intent_blocks = self.last_dispatched_operator_intent_blocks
         previous_reanchored_events = self.last_reanchored_compaction_events
         reanchor_triggered = False
         pending_handoff: str | None = None
@@ -1109,11 +1206,14 @@ class BaseAgent:
                     or self.observed_compaction_events > 0
                     or self.observed_call_count > 0
                 ):
-                    _, seeded_digest, _, _ = read_operator_intent_snapshot(
+                    _, seeded_digest, _, seeded_text = read_operator_intent_snapshot(
                         self.resolve_operator_intent_session_dir()
                     )
                     if seeded_digest:
                         self.delivered_operator_intent_digest = seeded_digest
+                        self.delivered_operator_intent_blocks = (
+                            read_operator_intent_block_signatures(seeded_text)
+                        )
             handoff_already_in_transcript = (
                 previous_prompt_accepted and previous_dispatched_handoff and has_saved_conversation
             )
@@ -1130,9 +1230,7 @@ class BaseAgent:
                     intent_session_dir
                 )
                 active_intent_lines = (
-                    read_active_operator_intent_lines(intent_path.parent)
-                    if current_digest
-                    else []
+                    read_active_operator_intent_lines(intent_path.parent) if current_digest else []
                 )
                 expected_intent_body = (
                     "\n".join(active_intent_lines).strip()
@@ -1158,29 +1256,46 @@ class BaseAgent:
                     expected_intent_body in message
                     or (pending_handoff is not None and expected_intent_body in pending_handoff)
                 )
+                current_intent_blocks = (
+                    read_operator_intent_block_signatures(full_intent_text)
+                    if current_digest
+                    else ()
+                )
+                needs_full_intent = (
+                    is_fresh_turn1 or pending_handoff is not None or reanchor_triggered
+                )
                 if (
                     current_digest
                     and not intent_already_in_transcript
                     and not payload_carries_full_intent
-                    and (
-                        is_fresh_turn1
-                        or pending_handoff is not None
-                        or reanchor_triggered
-                        or revision_changed
-                    )
+                    and (needs_full_intent or revision_changed)
                 ):
-                    intent_context_block, _ = format_operator_intent_context_block(
-                        intent_session_dir
-                    )
+                    if not needs_full_intent and self.delivered_operator_intent_digest:
+                        (
+                            intent_context_block,
+                            _,
+                            current_intent_blocks,
+                        ) = format_operator_intent_delta_block(
+                            intent_session_dir,
+                            delivered_blocks=self.delivered_operator_intent_blocks,
+                        )
+                    else:
+                        intent_context_block, _ = format_operator_intent_context_block(
+                            intent_session_dir
+                        )
                     self.last_dispatched_operator_intent_digest = current_digest
+                    self.last_dispatched_operator_intent_blocks = current_intent_blocks
                 elif current_digest and (
                     intent_already_in_transcript or payload_carries_full_intent
                 ):
                     self.last_dispatched_operator_intent_digest = current_digest
+                    self.last_dispatched_operator_intent_blocks = current_intent_blocks
                 else:
                     self.last_dispatched_operator_intent_digest = ""
+                    self.last_dispatched_operator_intent_blocks = ()
             else:
                 self.last_dispatched_operator_intent_digest = ""
+                self.last_dispatched_operator_intent_blocks = ()
             self.last_dispatched_compaction_reanchor = (
                 reanchor_triggered and pending_handoff is None
             )
@@ -1226,6 +1341,7 @@ class BaseAgent:
                 self.last_dispatched_compaction_reanchor = False
                 self.last_dispatched_handoff = previous_dispatched_handoff
                 self.last_dispatched_operator_intent_digest = previous_dispatched_intent_digest
+                self.last_dispatched_operator_intent_blocks = previous_dispatched_intent_blocks
                 if reanchor_triggered and pending_handoff is None:
                     self.compaction_detected_since_last_step = True
             self.inbox = coalesce_inbox_messages(
@@ -1582,7 +1698,11 @@ class BaseAgent:
                     return max(0, attempt - 1), False
                 self.base_workflow.set_harness_auth_required(self.agent_runtime.harness_name, True)
             typed_error, base_delay = classify_turn_error(
-                label, error, model_verified=self.model_verified
+                label,
+                error,
+                model_verified=self.ensure_model_verified_from_history(),
+                configured_model=self.agent_runtime.agent_config.model,
+                harness=self.agent_runtime.harness_name,
             )
             if isinstance(typed_error, AgentContextOverflowError):
                 raise typed_error from error
@@ -1591,7 +1711,8 @@ class BaseAgent:
                     self.base_workflow.set_harness_auth_required(
                         self.agent_runtime.harness_name, False
                     )
-                    self.compaction_detected_since_last_step = True
+                    if not self.agent_runtime.has_saved_conversation():
+                        self.clear_prompt_observation_state()
                     if self.state != AgentState.RUNNING:
                         self.state = AgentState.READY
                     logger.info(
@@ -1657,7 +1778,8 @@ class BaseAgent:
             if not reconnected:
                 await self.set_state(AgentState.FAILED)
                 raise typed_error from error
-            self.compaction_detected_since_last_step = True
+            if not self.agent_runtime.has_saved_conversation():
+                self.clear_prompt_observation_state()
             self.state = AgentState.READY
             return attempt, False
 
@@ -1724,7 +1846,8 @@ class BaseAgent:
         if not reconnected:
             return False
         self.base_workflow.set_harness_auth_required(self.agent_runtime.harness_name, False)
-        self.compaction_detected_since_last_step = True
+        if not self.agent_runtime.has_saved_conversation():
+            self.clear_prompt_observation_state()
         self.state = AgentState.READY
         logger.info(
             "Rotated {} account from {} to {} after session sign-in expired on {}",
@@ -2036,6 +2159,18 @@ class BaseAgent:
             conversation_key=conversation_key,
         )
 
+    def ensure_model_verified_from_history(self) -> bool:
+        """Return `self.model_verified`, hydrating from saved on-disk member usage across resumes first."""
+        if self.model_verified:
+            return True
+        if self.agent_runtime.has_saved_member(
+            self.base_workflow.session_directory,
+            self.workgroup.workgroup_name,
+            self.agent_name,
+        ):
+            self.base_workflow.hydrate_member_prompt_trace(self)
+        return self.model_verified
+
     def seed_active_prompt_trace(
         self,
         *,
@@ -2060,7 +2195,7 @@ class BaseAgent:
         self.observed_call_count = max(0, call_count)
 
     def consume_compaction_notice(self) -> bool:
-        """Return whether compaction or reconnect occurred since the previous step and clear the flag."""
+        """Return whether context compaction occurred since the previous step and clear the flag."""
         was_compacted = self.compaction_detected_since_last_step
         self.compaction_detected_since_last_step = False
         return was_compacted
@@ -2150,6 +2285,8 @@ class BaseAgent:
         self.last_dispatched_handoff = False
         self.delivered_operator_intent_digest = ""
         self.last_dispatched_operator_intent_digest = ""
+        self.delivered_operator_intent_blocks = ()
+        self.last_dispatched_operator_intent_blocks = ()
         member_key = self.get_full_name()
         self.base_workflow.shared_docs.reset_viewer(member_key)
         target_docs_fn = getattr(self.base_workflow, "target_shared_docs", None)
@@ -2220,10 +2357,21 @@ class BaseAgent:
         self.step_tool_calls = None
         fast = self.base_workflow.shutting_down
         pausing = fast and bool(self.base_workflow.stop_reason)
+        preserve_retired_pane = (
+            not fast
+            and not pausing
+            and not self.agent_runtime.is_entry_pane
+            and bool(self.agent_runtime.workspace_id)
+            and bool(self.agent_runtime.conversation_files())
+        )
         async with AsyncExitStack() as cleanup:
             cleanup.push_async_callback(self.agent_scheduler.release, self)
             cleanup.callback(self.collect_undelivered_messages)
-            cleanup.push_async_callback(self.agent_runtime.close, fast=fast)
+            cleanup.push_async_callback(
+                self.agent_runtime.close,
+                fast=fast,
+                preserve_retired_pane=preserve_retired_pane,
+            )
             if pausing:
                 if self.state != AgentState.QUOTA_EXHAUSTED:
                     await self.set_state(AgentState.PAUSED)
@@ -2241,11 +2389,15 @@ class BaseAgent:
         *,
         sender: "BaseAgent | str | None" = None,
         coalesce_key: str | None = None,
+        recipient: str | None = None,
     ) -> None:
         """Append or coalesce a workflow/teammate notice without interrupting an active turn."""
         sender_label = self.sender_label(sender)
         clean_key = (
             coalesce_key.strip() if isinstance(coalesce_key, str) and coalesce_key.strip() else None
+        )
+        clean_recipient = (
+            recipient.strip() if isinstance(recipient, str) and recipient.strip() else None
         )
         entry: InboxMessage
         if clean_key is not None:
@@ -2271,6 +2423,8 @@ class BaseAgent:
                 "sender": sender_label,
                 "message": message,
             }
+        if clean_recipient is not None:
+            entry["recipient"] = clean_recipient
         self.inbox.append(entry)
         if len(self.inbox) > self.MAX_INBOX_MESSAGES:
             del self.inbox[: -self.MAX_INBOX_MESSAGES]
@@ -2295,7 +2449,10 @@ class BaseAgent:
         if turn_settled:
             if accepted and self.last_dispatched_operator_intent_digest:
                 self.delivered_operator_intent_digest = self.last_dispatched_operator_intent_digest
+            if accepted and self.last_dispatched_operator_intent_blocks:
+                self.delivered_operator_intent_blocks = self.last_dispatched_operator_intent_blocks
             self.last_dispatched_operator_intent_digest = ""
+            self.last_dispatched_operator_intent_blocks = ()
             if accepted and self.last_dispatched_handoff:
                 clear_pending_turn1_briefing(
                     self.base_workflow.workflow_runtime_directory,
@@ -2304,6 +2461,7 @@ class BaseAgent:
             self.last_dispatched_handoff = False
         elif not accepted:
             self.last_dispatched_operator_intent_digest = ""
+            self.last_dispatched_operator_intent_blocks = ()
         self.last_dispatched_compaction_reanchor = False
         pending = self.pending_inbox()
         self.clear_pending_inbox()

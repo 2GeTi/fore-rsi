@@ -914,6 +914,32 @@ class WorkflowRunner:
             else:
                 if requested_skill_slugs != saved_skill_slugs:
                     conflicts.append("--skill")
+        if "--knowledge-base" in supplied_options:
+            from forersi.workflow_runtimes.knowledge_bases import (
+                load_snapshotted_session_knowledge_bases,
+                resolve_knowledge_base_specs,
+            )
+
+            saved_kb_slugs = tuple(
+                kb.slug for kb in load_snapshotted_session_knowledge_bases(session_root)
+            )
+            if not saved_kb_slugs and isinstance(record.get("knowledge_bases"), list):
+                saved_kb_slugs = tuple(
+                    str(entry).strip() for entry in record["knowledge_bases"] if str(entry).strip()
+                )
+            try:
+                requested_kb_slugs = tuple(
+                    kb.slug
+                    for kb in resolve_knowledge_base_specs(
+                        requested.knowledge_bases,
+                        working_directory=Path.cwd(),
+                    )
+                )
+            except (OSError, ValueError):
+                conflicts.append("--knowledge-base")
+            else:
+                if not set(requested_kb_slugs).issubset(set(saved_kb_slugs)):
+                    conflicts.append("--knowledge-base")
         return conflicts
 
     @staticmethod
@@ -1697,6 +1723,13 @@ class WorkflowRunner:
             ]
         if self.workflow.session_skills:
             record["skills"] = [skill.slug for skill in self.workflow.session_skills]
+        if self.workflow.session_knowledge_bases:
+            record["knowledge_bases"] = [kb.slug for kb in self.workflow.session_knowledge_bases]
+        custom_kb_dirs = [
+            str(Path(p).resolve()) for p in getattr(self.workflow, "custom_knowledge_base_dirs", ())
+        ]
+        if custom_kb_dirs:
+            record["knowledge_base_dirs"] = custom_kb_dirs
         if state != WorkflowState.RUNNING:
             if self.workflow.stop_reason:
                 record["stop_reason"] = self.workflow.stop_reason

@@ -48,6 +48,7 @@ _HANDOFF_HEADLINE_PREFIXES: tuple[str, ...] = (
     "Fresh restart after a mid-turn reset (",
     "Context overflow recovery (",
     "Context compaction recovery",
+    "Your earlier conversation context was just compacted",
 )
 _TURN1_VERIFICATION_MARKER = "Turn-1 disk reality check:"
 

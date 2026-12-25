@@ -58,6 +58,7 @@ from .checkpoint import (
 )
 
 if TYPE_CHECKING:
+    from forersi.agent_runtimes.tool_mcp import AgentTool
     from forersi.workflow_runtimes.task_pool_workflow import TaskPoolWorkflow
 
 __all__ = [
@@ -234,6 +235,12 @@ class SidecarCheckerWorkflow(
     def active_work_pool(self) -> ExplorationPool | None:
         """Attribute active verification spans onto the attached parent pool when mounted."""
         return self.effective_target_pool()
+
+    def extra_role_tools(self, agent: BaseAgent) -> Sequence[AgentTool]:
+        """Forward custom inspection tools from `attached_parent.extra_role_tools` onto `Checker`."""
+        if self.attached_parent is not None and isinstance(agent, CheckerAgent):
+            return self.attached_parent.extra_role_tools(agent)
+        return super().extra_role_tools(agent)
 
     def workflow_accessible_directories(self) -> tuple[Path, ...]:
         """Grant read access to `<session>`, `<target_session>`, and external checkouts."""
