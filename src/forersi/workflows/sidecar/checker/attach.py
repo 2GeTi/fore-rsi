@@ -358,6 +358,7 @@ class AttachedCheckerSidecar:
                         next_name = group.allocate_successor_member_name(prior_name)
                         if next_name not in group.saved_member_names:
                             group.saved_member_names.append(next_name)
+            evict_same_family: CheckerAgent | None = None
             async with self.pool_condition:
                 candidates = [
                     m
@@ -367,22 +368,25 @@ class AttachedCheckerSidecar:
                     and not m.agent_runtime.closed
                     and m.state.is_dispatchable_idle
                 ]
-                if candidates:
-                    chosen = next(
+                cross_family_idle = (
+                    next(
                         (
                             m
                             for m in candidates
-                            if author_family is None
-                            or infer_model_family(
+                            if infer_model_family(
                                 canonical_harness_name(m.agent_runtime.agent_config.harness),
                                 m.agent_runtime.agent_config.model,
                             )
                             != author_family
                         ),
-                        candidates[0],
+                        None,
                     )
-                    self.busy_checkers.add(chosen)
-                    return chosen
+                    if author_family is not None
+                    else (candidates[0] if candidates else None)
+                )
+                if cross_family_idle is not None:
+                    self.busy_checkers.add(cross_family_idle)
+                    return cross_family_idle
 
                 max_cap = sub_wf.agent_scheduler.max_concurrent_role(CheckerAgent)
                 live_members = [
@@ -392,10 +396,51 @@ class AttachedCheckerSidecar:
                 ]
                 current_count = len(live_members) + self._unconstructed_spawns
                 can_spawn = max_cap == "unlimited" or current_count < max(1, int(max_cap))
-                if not can_spawn:
-                    await self.pool_condition.wait()
-                    continue
-                self._unconstructed_spawns += 1
+                if author_family is not None:
+                    sched = sub_wf.agent_scheduler
+                    has_cross_slot = sched.has_healthy_cross_family_slot(
+                        CheckerAgent, author_family
+                    )
+                    if can_spawn and sched.has_free_cross_family_slot(CheckerAgent, author_family):
+                        self._unconstructed_spawns += 1
+                    else:
+                        has_live_cross = any(
+                            infer_model_family(
+                                canonical_harness_name(m.agent_runtime.agent_config.harness),
+                                m.agent_runtime.agent_config.model,
+                            )
+                            != author_family
+                            for m in live_members
+                        )
+                        if has_live_cross or (self._unconstructed_spawns > 0 and has_cross_slot):
+                            await self.pool_condition.wait()
+                            continue
+                        if not can_spawn and candidates and has_cross_slot:
+                            evict_same_family = candidates[0]
+                            self.busy_checkers.add(evict_same_family)
+                        elif candidates:
+                            chosen = candidates[0]
+                            self.busy_checkers.add(chosen)
+                            return chosen
+                        elif not can_spawn:
+                            await self.pool_condition.wait()
+                            continue
+                        else:
+                            self._unconstructed_spawns += 1
+                else:
+                    if not can_spawn:
+                        await self.pool_condition.wait()
+                        continue
+                    self._unconstructed_spawns += 1
+
+            if evict_same_family is not None:
+                try:
+                    await self._retire_faulted_checker_seat(sub_wf, evict_same_family)
+                finally:
+                    async with self.pool_condition:
+                        self.busy_checkers.discard(evict_same_family)
+                        self.pool_condition.notify_all()
+                continue
 
             constructed_holder: list[CheckerAgent] = []
             unconstructed_claimed = False
@@ -636,32 +681,67 @@ def build_checker_sidecar_submission(
     live_companion_checker = parent.agent_scheduler.companion_allocations.get("Checker", ())
     source_checker = live_companion_checker or effective_roles.get("Checker", ())
     checker_allocs = [a for a in source_checker if a.quota != 0]
-    if not checker_allocs:
-        for fallback_role in ("Explorer", "Supervisor", "Watchdog"):
-            candidates = [a for a in effective_roles.get(fallback_role, ()) if a.quota != 0]
-            if candidates:
-                checker_allocs = [candidates[0].model_copy(update={"quota": 1})]
-                break
+    default_harness = canonical_harness_name(parent.default_agent_config.harness)
     explorer_allocs = [a for a in effective_roles.get("Explorer", ()) if a.quota != 0]
-    if explorer_allocs and not all(a.elastic_slots is False for a in checker_allocs):
+    target_parallel = 1
+    if explorer_allocs:
         parallel_explorers = (
             MAX_ON_DEMAND_PARALLEL_CHECKERS
             if any(a.quota == "unlimited" for a in explorer_allocs)
             else sum(int(a.quota) for a in explorer_allocs)
         )
         target_parallel = min(MAX_ON_DEMAND_PARALLEL_CHECKERS, max(1, parallel_explorers))
-        if not any(a.quota == "unlimited" for a in checker_allocs):
-            current_total = sum(int(a.quota) for a in checker_allocs)
-            if 0 < current_total < target_parallel:
-                extra = target_parallel - current_total
-                quotas = [int(a.quota) for a in checker_allocs]
-                for idx in range(extra):
-                    quotas[idx % len(quotas)] += 1
-                checker_allocs = [
-                    alloc.model_copy(update={"quota": q})
-                    for alloc, q in zip(checker_allocs, quotas, strict=True)
-                ]
-    default_harness = canonical_harness_name(parent.default_agent_config.harness)
+    if not checker_allocs:
+        active_donors = [
+            a
+            for fallback_role in ("Explorer", "Supervisor", "Watchdog", "Experimenter")
+            for a in effective_roles.get(fallback_role, ())
+            if a.quota != 0
+        ]
+        if active_donors:
+            primary_family = infer_model_family(
+                canonical_harness_name(active_donors[0].harness)
+                if active_donors[0].harness is not None
+                else default_harness,
+                active_donors[0].model,
+            )
+            cross_seeds: list[AgentAllocation] = []
+            same_seed: list[AgentAllocation] = []
+            seen_families: set[str] = set()
+            for cand in active_donors:
+                fam = infer_model_family(
+                    canonical_harness_name(cand.harness)
+                    if cand.harness is not None
+                    else default_harness,
+                    cand.model,
+                )
+                if fam in seen_families:
+                    continue
+                seen_families.add(fam)
+                seed = cand.model_copy(
+                    update={"quota": 1, "specialty": "", "skills": (), "knowledge_bases": ()}
+                )
+                if fam != primary_family:
+                    cross_seeds.append(seed)
+                else:
+                    same_seed.append(seed)
+            ordered_seeds = [*cross_seeds, *same_seed]
+            checker_allocs = ordered_seeds[: max(1, target_parallel)]
+    if (
+        explorer_allocs
+        and not all(a.elastic_slots is False for a in checker_allocs)
+        and not any(a.quota == "unlimited" for a in checker_allocs)
+    ):
+        current_total = sum(int(a.quota) for a in checker_allocs)
+        if 0 < current_total < target_parallel:
+            extra = target_parallel - current_total
+            quotas = [int(a.quota) for a in checker_allocs]
+            for idx in range(extra):
+                quotas[idx % len(quotas)] += 1
+            checker_allocs = [
+                alloc.model_copy(update={"quota": q})
+                for alloc, q in zip(checker_allocs, quotas, strict=True)
+            ]
     seen_models = {
         (
             canonical_harness_name(a.harness) if a.harness is not None else default_harness,
@@ -670,23 +750,29 @@ def build_checker_sidecar_submission(
         )
         for a in checker_allocs
     }
-    for donor_role, donor_allocs in effective_roles.items():
-        if donor_role in ("Coordinator", "Checker"):
+    ordered_donors = sorted(
+        (
+            donor
+            for donor_role, donor_allocs in effective_roles.items()
+            if donor_role not in ("Coordinator", "Checker")
+            for donor in donor_allocs
+        ),
+        key=lambda d: 0 if d.quota != 0 else 1,
+    )
+    for donor in ordered_donors:
+        donor_key = (
+            canonical_harness_name(donor.harness) if donor.harness is not None else default_harness,
+            donor.model,
+            donor.effort,
+        )
+        if donor_key in seen_models:
             continue
-        for donor in donor_allocs:
-            donor_key = (
-                canonical_harness_name(donor.harness)
-                if donor.harness is not None
-                else default_harness,
-                donor.model,
-                donor.effort,
+        seen_models.add(donor_key)
+        checker_allocs.append(
+            donor.model_copy(
+                update={"quota": 0, "specialty": "", "skills": (), "knowledge_bases": ()}
             )
-            if donor_key in seen_models:
-                continue
-            seen_models.add(donor_key)
-            checker_allocs.append(
-                donor.model_copy(update={"quota": 0, "specialty": "", "skills": ()})
-            )
+        )
     sidecar_team = parent_sub.agent_team.model_copy(
         update={"roles": {CheckerAgent.role_name: checker_allocs}}
     )

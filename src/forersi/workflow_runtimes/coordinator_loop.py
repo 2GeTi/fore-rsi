@@ -751,6 +751,8 @@ async def _dispatch_coordinator_event_turn(
         "operator_intent_path": workflow.shared_directory / "operator_intent.md",
         "decision_ledger_path": workflow.shared_directory / "decision_ledger.md",
         "coordinator_register_path": coordinator_register_path(workflow.session_directory),
+        "open_watchpoints": tuple(workflow.coordinator_open_watchpoints),
+        "recent_decisions": tuple(workflow.coordinator_decision_log[-6:]),
         "situation_snapshot": build_global_situation_snapshot(workflow),
         "events": [ev.model_dump() for ev in events],
         "primary_summary": primary_summary,

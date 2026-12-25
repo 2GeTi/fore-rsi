@@ -34,7 +34,7 @@ from forersi.workflow_runtimes.task_pool_workflow import (
     resume_pool_workflow,
     stop_pool_workflow,
 )
-from forersi.workflow_runtimes.telemetry_header import build_zero_prose_telemetry_header
+from forersi.workflow_runtimes.telemetry_header import build_checker_telemetry_header
 from forersi.workflow_runtimes.turn_errors import AgentStepSubmissionError
 from forersi.workflow_runtimes.types import RequiredText, SingleLineText
 from forersi.workflow_runtimes.workgroup import Workgroup
@@ -362,13 +362,18 @@ class CheckerAgent(BaseAgent):
         )
         stops_txt = format_human_list(stop_conditions, empty="none declared", code=True)
 
+        verification_ws_map = {
+            s.exploration_id: s.verification_workspace
+            for s in specs
+            if s.verification_workspace is not None
+        }
         header = (
             telemetry_header_override
             if telemetry_header_override is not None
-            else build_zero_prose_telemetry_header(
+            else build_checker_telemetry_header(
                 target_dir,
                 candidate_ids=[s.exploration_id for s in specs],
-                include_spend=False,
+                verification_workspaces=verification_ws_map,
             )
         )
         ref_frame_items = collect_shared_reference_frame_paths(target_dir)
@@ -473,11 +478,16 @@ class CheckerAgent(BaseAgent):
                 s.exploration_id for s in specs if s.exploration_id != BASELINE_ID
             )
             try:
+                verification_ws_map = {
+                    s.exploration_id: s.verification_workspace
+                    for s in specs
+                    if s.verification_workspace is not None
+                }
                 precomputed_header = await asyncio.to_thread(
-                    build_zero_prose_telemetry_header,
+                    build_checker_telemetry_header,
                     target_dir,
                     candidate_ids=[s.exploration_id for s in specs],
-                    include_spend=False,
+                    verification_workspaces=verification_ws_map,
                 )
                 prompt = await asyncio.to_thread(
                     self.build_publication_verification_prompt,
@@ -524,9 +534,7 @@ class CheckerAgent(BaseAgent):
                 standards = ", ".join(
                     f"`{p}`" for p in resolve_principle_paths(("eval", "code_review", "oversight"))
                 )
-                telemetry_hdr = await asyncio.to_thread(
-                    build_zero_prose_telemetry_header, target_dir, include_spend=False
-                )
+                telemetry_hdr = await asyncio.to_thread(build_checker_telemetry_header, target_dir)
                 prompt = self.workflow.render_role_prompt(
                     "checker/verify_reference_adoption.j2",
                     {

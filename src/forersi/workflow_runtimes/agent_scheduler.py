@@ -1521,6 +1521,74 @@ class AgentScheduler:
             for role in Counter(roles)
         )
 
+    def has_healthy_cross_family_slot(
+        self,
+        role: type[BaseAgent],
+        excluded_family: str,
+    ) -> bool:
+        """Return whether `role` has any non-exhausted cross-family slot (including borrowable `Checker` donors)."""
+        if not self.has_healthy_role_quota(role):
+            return False
+        allow_zero_donor = role.role_name == "Checker"
+        return any(
+            not self.is_pair_exhausted(settings[0], settings[1])
+            and (allow_zero_donor or limit == "unlimited" or int(limit) > 0)
+            and infer_model_family(settings[0], settings[1]) != excluded_family
+            for settings, limit in tuple(self.quotas.get(role, {}).items())
+        )
+
+    def has_free_cross_family_slot(
+        self,
+        role: type[BaseAgent],
+        excluded_family: str,
+    ) -> bool:
+        """Return whether `role` can launch one more cross-family agent right now within role capacity."""
+        if not self.has_healthy_role_quota(role):
+            return False
+        occupied = Counter(self.active_agents.values())
+        role_cap = self.max_role_slots(role)
+        role_occupied = sum(count for (r, _), count in occupied.items() if r is role)
+        if role_cap is not None and role_occupied >= role_cap:
+            return False
+        allow_zero_donor = role.role_name == "Checker"
+        for settings, limit in tuple(self.quotas.get(role, {}).items()):
+            if self.is_pair_exhausted(settings[0], settings[1]):
+                continue
+            if infer_model_family(settings[0], settings[1]) == excluded_family:
+                continue
+            if limit == 0:
+                if allow_zero_donor:
+                    return True
+                continue
+            slot_cap = self.max_role_slots(role, limit, settings=settings)
+            if slot_cap is None or occupied[role, settings] < slot_cap:
+                return True
+        return False
+
+    def _is_valid_borrowed_checker_slot(
+        self,
+        role: type[BaseAgent],
+        settings: ModelSettings,
+        *,
+        occupied: Counter[Slot],
+    ) -> bool:
+        """Return whether an active `limit == 0` `Checker` seat fits cleanly inside `max_role_slots(role)`."""
+        if role.role_name != "Checker" or self.is_pair_exhausted(settings[0], settings[1]):
+            return False
+        if not self.has_healthy_role_quota(role):
+            return False
+        role_cap = self.max_role_slots(role)
+        role_occupied = sum(count for (r, _), count in occupied.items() if r is role)
+        if role_cap is not None and role_occupied > role_cap:
+            return False
+        slot_family = infer_model_family(settings[0], settings[1])
+        return not any(
+            not self.is_pair_exhausted(s[0], s[1])
+            and (lim == "unlimited" or int(lim) > 0)
+            and infer_model_family(s[0], s[1]) == slot_family
+            for s, lim in tuple(self.quotas.get(role, {}).items())
+        )
+
     def is_role_elastic(self, role: type[BaseAgent]) -> bool:
         """Return whether `role` has any healthy allocation expanding above its base `quota`."""
         role_quotas = tuple(self.quotas.get(role, {}).items())
@@ -1619,10 +1687,18 @@ class AgentScheduler:
         slot_cap = self.max_role_slots(role, limit, settings=settings)
         if slot_cap is None:
             return False
+        occupied = Counter(self.active_agents.values())
+        if limit == 0 and self._is_valid_borrowed_checker_slot(role, settings, occupied=occupied):
+            return False
+        role_cap = self.max_role_slots(role)
+        if (
+            role_cap is not None
+            and sum(c for (r, _), c in occupied.items() if r is role) > role_cap
+        ):
+            return True
         if slot_cap <= 0:
             return True
-        occupied = sum(1 for occupied_slot in self.active_agents.values() if occupied_slot == slot)
-        return occupied > slot_cap
+        return occupied[slot] > slot_cap
 
     def select_workgroup_to_retire(
         self,
@@ -1644,8 +1720,16 @@ class AgentScheduler:
                 if self.is_pair_exhausted(settings[0], settings[1])
                 else self.quotas.get(role, {}).get(settings, 0)
             )
+            if limit == 0 and self._is_valid_borrowed_checker_slot(
+                role, settings, occupied=occupied
+            ):
+                continue
             slot_cap = self.max_role_slots(role, limit, settings=settings)
-            if slot_cap is not None and count > slot_cap:
+            role_cap = self.max_role_slots(role)
+            role_occupied = sum(c for (r, _), c in occupied.items() if r is role)
+            if (slot_cap is not None and count > slot_cap) or (
+                role_cap is not None and role_occupied > role_cap
+            ):
                 over_quota.add(slot)
 
         retiring = idle_groups[-1] if capacity is not None and len(idle_groups) > capacity else None
@@ -1679,6 +1763,8 @@ class AgentScheduler:
             ):
                 continue
             role_quotas = self.quotas.get(request.role, {})
+            role_cap = self.max_role_slots(request.role)
+            role_occupied = sum(count for (r, _), count in occupied.items() if r is request.role)
             pref_rank = {h: idx for idx, h in enumerate(request.preferred_harnesses)}
             pref_settings = request.preferred_settings
             pref_family = (
@@ -1701,41 +1787,45 @@ class AgentScheduler:
                     continue
                 if pin_to_healthy_preferred and settings != pref_settings:
                     continue
-                if (
-                    request.required_family is not None
-                    and infer_model_family(settings[0], settings[1]) != request.required_family
-                ):
+                slot_family = infer_model_family(settings[0], settings[1])
+                if request.required_family is not None and slot_family != request.required_family:
                     continue
                 cur = occupied[request.role, settings]
                 slot_cap = self.max_role_slots(request.role, limit, settings=settings)
-                if not request.allow_over_quota and slot_cap is not None and cur >= slot_cap:
-                    continue
-                zero_limit_penalty = 1 if limit == 0 else 0
+                can_borrow_cross_family = (
+                    limit == 0
+                    and request.role.role_name == "Checker"
+                    and request.preferred_exclude_family is not None
+                    and slot_family != request.preferred_exclude_family
+                    and (role_cap is None or role_occupied < role_cap)
+                )
+                if not request.allow_over_quota:
+                    if role_cap is not None and role_occupied >= role_cap:
+                        continue
+                    if not can_borrow_cross_family and slot_cap is not None and cur >= slot_cap:
+                        continue
                 family_penalty = (
                     1
                     if request.preferred_exclude_family is not None
-                    and infer_model_family(settings[0], settings[1])
-                    == request.preferred_exclude_family
+                    and slot_family == request.preferred_exclude_family
                     else 0
                 )
+                zero_limit_penalty = 1 if limit == 0 else 0
                 if pref_settings is None or settings == pref_settings:
                     settings_penalty = 0
                 elif settings[:2] == pref_settings[:2] or (
                     pref_settings[1] is not None and settings[1] == pref_settings[1]
                 ):
                     settings_penalty = 1
-                elif (
-                    pref_family is not None
-                    and infer_model_family(settings[0], settings[1]) == pref_family
-                ):
+                elif pref_family is not None and slot_family == pref_family:
                     settings_penalty = 2
                 else:
                     settings_penalty = 3
                 harness_penalty = pref_rank.get(settings[0], len(pref_rank) + 1)
                 occ_ratio = float(cur) if limit == "unlimited" else (cur / max(1, int(limit)))
                 candidate_key = (
-                    zero_limit_penalty,
                     family_penalty,
+                    zero_limit_penalty,
                     settings_penalty,
                     harness_penalty,
                     occ_ratio,

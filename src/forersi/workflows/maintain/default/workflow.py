@@ -97,6 +97,7 @@ class ForersiMaintainWorkflow(
         self.watchdog_sidecar_running = False
         self.watchdog_wake = asyncio.Event()
         self._watchdog_wake_reasons: list[str] = []
+        self._watchdog_urgent_reasons: set[str] = set()
         self._watchdog_accountability_queue: list[tuple[str, str]] = []
 
     async def run_lead_subflow(self, workspace_id: str) -> None:
@@ -353,11 +354,14 @@ class ForersiMaintainWorkflow(
         """Record whether the attached `sidecar-watchdog` subworkflow is currently running."""
         self.watchdog_sidecar_running = running
 
-    def request_watchdog_review(self, reason: str) -> None:
-        """Wake attached `sidecar-watchdog` on a blind `Checker` directional rejection."""
+    def request_watchdog_review(self, reason: str, *, urgent: bool = False) -> None:
+        """Wake attached `sidecar-watchdog` on a blind `Checker` directional rejection or drift fault."""
         cleaned = reason.strip()
-        if cleaned and cleaned not in self._watchdog_wake_reasons:
-            self._watchdog_wake_reasons.append(cleaned)
+        if cleaned:
+            if cleaned not in self._watchdog_wake_reasons:
+                self._watchdog_wake_reasons.append(cleaned)
+            if urgent:
+                self._watchdog_urgent_reasons.add(cleaned)
         self.watchdog_wake.set()
 
     def consume_watchdog_wake_reasons(self) -> tuple[str, ...]:
@@ -367,13 +371,20 @@ class ForersiMaintainWorkflow(
         self._watchdog_wake_reasons.clear()
         return reasons
 
+    def consume_watchdog_urgent_reasons(self) -> frozenset[str]:
+        """Drain explicit wake reasons marked `urgent=True` since the last Watchdog poll."""
+        urgent_set = frozenset(self._watchdog_urgent_reasons)
+        self._watchdog_urgent_reasons.clear()
+        return urgent_set
+
     def record_checker_directional_rejection(self, exploration_id: str, reason: str) -> None:
         """Queue a `premise_or_bloat` `Checker` rejection for `Watchdog` missed-interception review."""
         self._watchdog_accountability_queue.append((exploration_id, reason))
         if self.watchdog_sidecar_running:
             self.request_watchdog_review(
                 f"Blind Checker rejected maintenance candidate #{exploration_id} on "
-                "premise_or_bloat; check joint accountability."
+                "premise_or_bloat; check joint accountability.",
+                urgent=True,
             )
 
     def consume_watchdog_accountability_faults(

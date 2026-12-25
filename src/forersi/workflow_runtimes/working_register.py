@@ -5,13 +5,10 @@
 
 Maintains an in-place overwritten (zero chronological diary bloat, zero arbitrary line-count
 caps) live working register isolated per active member (falling back to `runtime/working_register.md`
-when no member is specified) and appends a plain conversational closing note at the three 100%
-prefix-KV-cache-safe physical boundaries across all four CLI harnesses (`codex`, `claude_code`,
-`antigravity`, `pi`):
-  1. The end of every small-step `StateGraph` prompt (`ExplorerPoolDriver`, `RsiDefaultWorkflow`,
-     `ForersiMaintainWorkflow`);
-  2. The end of the next prompt dispatched after context compaction (`BaseAgent`);
-  3. The end of any mid-turn `BaseAgent.preempt_and_steer` factual update.
+when no member is specified), persists exact per-conversation `shared/operator_intent.md` delivery
+digests across host restarts so pause-time task edits dispatch strictly as deltas, and appends a
+conversational closing note at the three prefix-KV-cache-safe physical boundaries across all four
+CLI harnesses (`codex`, `claude_code`, `antigravity`, `pi`).
 """
 
 from __future__ import annotations
@@ -24,9 +21,14 @@ from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from pathlib import Path
 
-from forersi.agent_runtimes.transcript_heritage import resolve_logical_seat_identity
+from forersi.agent_runtimes.transcript_heritage import (
+    resolve_heritage_transcript_paths,
+    resolve_logical_seat_identity,
+)
+from forersi.agent_runtimes.usage_store import encode_member_stem
 from forersi.config import WorkflowConfig
 from forersi.utils.paths import write_private_text
+from forersi.workflow_runtimes import task_state
 from forersi.workflow_runtimes.exploration_pool import (
     EXPLORATION_DB_FILENAME,
     EXPLORATIONS_DIR_NAME,
@@ -55,13 +57,16 @@ __all__ = [
     "append_working_register_reminder",
     "build_and_persist_working_register",
     "build_operator_intent_pointer_lines",
+    "clear_operator_intent_delivery",
     "format_operator_intent_context_block",
     "format_operator_intent_delta_block",
     "format_working_register_reminder",
     "match_sensitive_principle_paths",
+    "persist_operator_intent_delivery",
     "read_active_operator_intent_lines",
     "read_operator_intent_block_signatures",
     "read_operator_intent_snapshot",
+    "restore_operator_intent_delivery",
     "should_replenish_full_principles",
     "working_register_path",
 ]
@@ -71,20 +76,57 @@ OPERATOR_INTENT_DELTA_HEADING = "# Task Requirements Update (`shared/operator_in
 PERIODIC_PRINCIPLE_REPLENISH_STRIDE = 6
 STAGNATION_PRINCIPLE_REPLENISH_STEP = 4
 WORKING_REGISTER_FILENAME = "working_register.md"
-_WORKING_REGISTERS_DIR_NAME = "registers"
 WORKING_REGISTER_NOTE_FILENAME = "working_register_notes.md"
 WORKING_REGISTER_HEADING = WorkflowConfig.WORKING_REGISTER_HEADING
+
+_WORKING_REGISTERS_DIR_NAME = "registers"
+_INTENT_DELIVERY_DIRNAME = "intent_delivery"
 _MEMBER_SLUG_SANITIZE_RE = re.compile(r"[^A-Za-z0-9_.-]+")
-PROBE_CMD_RE = re.compile(
+_PROBE_CMD_RE = re.compile(
     r"`([^`\n]{6,220})`|(?:^|\n)\s*(?:\$\s*)?((?:pytest|uv run|python|bash|mpirun|cargo|bench|eval|\./)[^\n]{2,200})",
     re.IGNORECASE,
 )
+_PROBE_CMD_TOKENS = (
+    "pytest",
+    "python",
+    "uv ",
+    "bench",
+    "eval",
+    "probe",
+    "cargo",
+    "./",
+    "bash",
+    "forersi ",
+)
+_DELIVERED_INTENT_SOURCE_RE = re.compile(
+    r"^- Source:\s+`[^`\n]+`\s+\((?:revision=\d+,\s+)?sha256=`([0-9a-f]{16})`\)",
+    re.MULTILINE,
+)
+_DELIVERED_INTENT_POINTER_RE = re.compile(
+    r"^- Task requirements\s+\(`[^`\n]*operator_intent\.md`,\s*(?:revision=(\d+),\s*)?"
+    r"sha256=`([0-9a-f]{16})`,\s*[\d,]+\s+bytes(?:;\s+latest entry\s+`([^\n]+?)`)?\):\s+delivered in full",
+    re.MULTILINE,
+)
+_CONSOLIDATED_SUPERSEDED_RE = re.compile(
+    r"^##\s+\[Active revision #(\d+)\]\s+Consolidated task revision updates\b",
+    re.IGNORECASE,
+)
+_TASK_REVISION_UPDATE_HEADING_RE = re.compile(
+    r"^##\s+\[[^\]]+\]\s+Task revision #(\d+) update\b",
+    flags=re.IGNORECASE,
+)
+_REVISION_FILE_NUM_RE = re.compile(r"^revision_(\d+)$")
+_GENERIC_INTENT_BOILERPLATE_HEADINGS = frozenset(
+    {"### follow-up checks", "### required downstream expansion"}
+)
 
 
-def working_register_path(
-    session_directory: Path,
-    active_member: str | None = None,
-) -> Path:
+# ------------------------------------------------------------------
+# Register paths, principle matching, and task/intent projection
+# ------------------------------------------------------------------
+
+
+def working_register_path(session_directory: Path, active_member: str | None = None) -> Path:
     """Return `<session>/runtime/registers/<seat>.md` canonicalized by logical seat across `-1..-k` rotations."""
     runtime_dir = session_directory.expanduser().resolve() / WorkflowConfig.RUNTIME_DIR_NAME
     if active_member and active_member.strip():
@@ -94,8 +136,7 @@ def working_register_path(
             _, qualified_seat, _ = resolve_logical_seat_identity(wg, short)
         else:
             qualified_seat, _, _ = resolve_logical_seat_identity("", raw_member)
-        slug = _MEMBER_SLUG_SANITIZE_RE.sub("--", qualified_seat).strip("-")
-        if slug:
+        if slug := _MEMBER_SLUG_SANITIZE_RE.sub("--", qualified_seat).strip("-"):
             return runtime_dir / _WORKING_REGISTERS_DIR_NAME / f"{slug}.md"
     return runtime_dir / WORKING_REGISTER_FILENAME
 
@@ -111,35 +152,29 @@ def match_sensitive_principle_paths(
     """Resolve full on-disk topic principle files triggered by compaction, planned, or touched surfaces."""
     topics: list[PrincipleTopic] = list(default_topics)
 
-    def add_topic(topic: PrincipleTopic) -> None:
-        if topic not in topics:
-            topics.append(topic)
+    def add_topics(*items: PrincipleTopic) -> None:
+        for topic in items:
+            if topic not in topics:
+                topics.append(topic)
 
     if compacted:
-        for base_topic in ("code_style", "code_review", "oversight", "eval"):
-            add_topic(base_topic)
-
+        add_topics("code_style", "code_review", "oversight", "eval")
     for raw_path in (*touched_paths, *planned_paths):
         norm = str(raw_path).strip().replace("\\", "/").lower()
         if not norm:
             continue
         if norm.endswith(".j2") or "/prompts/" in norm or "/workflows/" in norm:
-            add_topic("code_style")
-            add_topic("oversight")
-            add_topic("ui_copy")
+            add_topics("code_style", "oversight", "ui_copy")
         if (
             norm.endswith((".tsx", ".jsx", ".css", ".html", ".svg", ".png"))
             or "/ui/" in norm
             or "/site/" in norm
         ):
-            add_topic("ui_copy")
+            add_topics("ui_copy")
         if norm.endswith(".md") or "/docs/" in norm or "readme" in norm:
-            add_topic("doc_style")
-            add_topic("ui_copy")
+            add_topics("doc_style", "ui_copy")
         if norm.endswith((".py", ".rs")) or "verify_local" in norm:
-            add_topic("code_style")
-            add_topic("code_review")
-
+            add_topics("code_style", "code_review")
     return resolve_principle_paths(topics, repository_root=repository_root)
 
 
@@ -148,247 +183,178 @@ def extract_live_probe_commands(shared_dir: Path) -> list[str]:
     commands: list[str] = []
     seen: set[str] = set()
     for doc_name in ("target_profile.md", "experiment_runbook.md"):
-        doc_path = shared_dir / doc_name
-        if not doc_path.is_file():
+        if not (doc_path := shared_dir / doc_name).is_file():
             continue
         text = ""
         with suppress(OSError, UnicodeDecodeError):
             text = doc_path.read_text(encoding="utf-8", errors="replace")
-        if not text:
-            continue
-        for match in PROBE_CMD_RE.finditer(text):
+        for match in _PROBE_CMD_RE.finditer(text):
             cmd = (match.group(1) or match.group(2) or "").strip()
-            if not cmd or (" " not in cmd and "/" not in cmd):
-                continue
-            low = cmd.lower()
-            is_command = any(
-                token in low
-                for token in (
-                    "pytest",
-                    "python",
-                    "uv ",
-                    "bench",
-                    "eval",
-                    "probe",
-                    "cargo",
-                    "./",
-                    "bash",
-                    "forersi ",
-                )
-            )
-            if is_command and cmd not in seen:
+            if (
+                cmd
+                and (" " in cmd or "/" in cmd)
+                and cmd not in seen
+                and any(t in cmd.lower() for t in _PROBE_CMD_TOKENS)
+            ):
                 seen.add(cmd)
                 commands.append(f"`{doc_name}`: `{cmd}`")
-            if len(commands) >= 8:
-                return commands
+                if len(commands) >= 8:
+                    return commands
     return commands
+
+
+def _latest_task_submission(session_dir: Path) -> tuple[int, Mapping[str, object]] | None:
+    """Return `(revision_number, task_submission_mapping)` from `runtime/task/revision_*.json`."""
+    rev_num, payload = task_state.read_latest_task_revision_with_number(session_dir)
+    if (
+        payload is None
+        and (task_dir := session_dir / WorkflowConfig.RUNTIME_DIR_NAME / "task").is_dir()
+    ):
+        numbered = [
+            (int(m.group(1)), p)
+            for p in task_dir.glob("revision_*.json")
+            if (m := _REVISION_FILE_NUM_RE.match(p.stem))
+        ]
+        if numbered:
+            rev_num, latest_path = max(numbered, key=lambda item: item[0])
+            with suppress(OSError, UnicodeDecodeError, json.JSONDecodeError):
+                if isinstance(raw := json.loads(latest_path.read_text(encoding="utf-8")), Mapping):
+                    payload = raw
+    if not isinstance(payload, Mapping):
+        return None
+    sub = nested if isinstance(nested := payload.get("task_submission"), Mapping) else payload
+    return (rev_num, sub) if isinstance(sub, Mapping) else None
 
 
 def read_task_goal_and_constraints(session_dir: Path) -> tuple[str, list[str]]:
     """Read the latest `TaskRevision` goal and stop conditions without duplicating `operator_intent.md`."""
-    task_dir = session_dir / WorkflowConfig.RUNTIME_DIR_NAME / "task"
-    if not task_dir.is_dir():
+    if (loaded := _latest_task_submission(session_dir)) is None:
         return "", []
-    revisions = sorted(task_dir.glob("revision_*.json"))
-    if not revisions:
-        return "", []
-    with suppress(OSError, json.JSONDecodeError):
-        payload = json.loads(revisions[-1].read_text(encoding="utf-8"))
-        sub: Mapping[str, object] | None = None
-        if isinstance(payload, Mapping):
-            nested = payload.get("task_submission")
-            sub = nested if isinstance(nested, Mapping) else payload
-        if not isinstance(sub, Mapping):
-            return "", []
-        intent_exists = (session_dir / SHARED_DIR_NAME / "operator_intent.md").is_file()
-        goal = "" if intent_exists else " ".join(str(sub.get("goal") or "").split())
-        details: list[str] = []
-        constraints = sub.get("constraints")
-        if isinstance(constraints, Mapping):
-            stops = constraints.get("stop_conditions")
-            if isinstance(stops, list) and stops:
-                details.append(f"- Stop conditions: {stops}")
-            common = constraints.get("common_constraints")
-            if not intent_exists and isinstance(common, Mapping) and common:
-                details.append(f"- Common invariants: {dict(common)}")
-        return goal, details
-    return "", []
+    _, sub = loaded
+    intent_exists = (session_dir / SHARED_DIR_NAME / "operator_intent.md").is_file()
+    goal = "" if intent_exists else " ".join(str(sub.get("goal") or "").split())
+    details: list[str] = []
+    if isinstance(constraints := sub.get("constraints"), Mapping):
+        if isinstance(stops := constraints.get("stop_conditions"), list) and stops:
+            details.append(f"- Stop conditions: {stops}")
+        if (
+            not intent_exists
+            and isinstance(common := constraints.get("common_constraints"), Mapping)
+            and common
+        ):
+            details.append(f"- Common invariants: {dict(common)}")
+    return goal, details
 
 
 def read_operator_intent_snapshot(session_dir: Path) -> tuple[Path, str, int, str]:
     """Return `(resolved_path, sha256_prefix, revision, full_text)` for `shared/operator_intent.md`."""
-    intent_path = (
-        session_dir.expanduser().resolve() / SHARED_DIR_NAME / "operator_intent.md"
-    ).resolve()
+    resolved = session_dir.expanduser().resolve()
+    intent_path = (resolved / SHARED_DIR_NAME / "operator_intent.md").resolve()
     if not intent_path.is_file():
         return intent_path, "", 0, ""
     raw_bytes = b""
     with suppress(OSError):
         raw_bytes = intent_path.read_bytes()
-    if not raw_bytes:
-        return intent_path, "", 0, ""
-    raw_text = raw_bytes.decode("utf-8", errors="replace").strip()
+    raw_text = raw_bytes.decode("utf-8", errors="replace").strip() if raw_bytes else ""
     if not raw_text:
         return intent_path, "", 0, ""
     digest = hashlib.sha256(raw_bytes).hexdigest()[:16]
-    rev_state_path = (
-        session_dir.expanduser().resolve()
-        / WorkflowConfig.RUNTIME_DIR_NAME
-        / ".operator-intent-revision.json"
-    )
     revision = 0
-    if rev_state_path.is_file():
+    if (
+        rev_file := resolved / WorkflowConfig.RUNTIME_DIR_NAME / ".operator-intent-revision.json"
+    ).is_file():
         with suppress(OSError, UnicodeError, json.JSONDecodeError, ValueError, TypeError):
-            parsed = json.loads(rev_state_path.read_text(encoding="utf-8"))
+            parsed = json.loads(rev_file.read_text(encoding="utf-8"))
             if isinstance(parsed, Mapping) and isinstance(parsed.get("revision"), int):
                 revision = max(0, int(parsed["revision"]))
     return intent_path, digest, revision, raw_text
 
 
-_TASK_REVISION_UPDATE_HEADING_RE = re.compile(
-    r"^##\s+\[[^\]]+\]\s+Task revision #(\d+) update\b",
-    flags=re.IGNORECASE,
-)
-_REVISION_FILE_NUM_RE = re.compile(r"^revision_(\d+)$")
-_GENERIC_INTENT_BOILERPLATE_HEADINGS = frozenset(
-    {
-        "### follow-up checks",
-        "### required downstream expansion",
-    }
-)
-
-
-def read_active_operator_intent_lines(shared_dir: Path) -> list[str]:
+def read_active_operator_intent_lines(
+    shared_dir: Path, *, raw_text: str | None = None
+) -> list[str]:
     """Read root task requirements, active revision state, and live user notes without superseded revision bloat."""
-    intent_path = shared_dir / "operator_intent.md"
-    if not intent_path.is_file():
+    if raw_text is None and (intent_path := shared_dir / "operator_intent.md").is_file():
+        with suppress(OSError, UnicodeDecodeError):
+            raw_text = intent_path.read_text(encoding="utf-8", errors="replace")
+    if not (raw := (raw_text or "").strip()):
         return []
-    with suppress(OSError, UnicodeDecodeError):
-        raw = intent_path.read_text(encoding="utf-8", errors="replace").strip()
-        if not raw:
-            return []
-        preamble, blocks = _split_intent_sections(raw)
-        if not blocks:
-            return [line.rstrip() for line in raw.splitlines() if line.strip()]
+    preamble, blocks = _split_intent_sections(raw)
+    if not blocks:
+        return [ln.rstrip() for ln in raw.splitlines() if ln.strip()]
 
-        kept_lines: list[str] = [line.rstrip() for line in preamble.splitlines() if line.strip()]
-        seen_boilerplate_norms: set[str] = set()
-        root_block, _ = blocks[0]
-        kept_lines.extend(
-            _strip_duplicate_intent_boilerplate(
-                root_block,
-                seen_boilerplate_norms=seen_boilerplate_norms,
+    seen_bp: set[str] = set()
+    root_block, _ = blocks[0]
+    kept: list[str] = [
+        *(ln.rstrip() for ln in preamble.splitlines() if ln.strip()),
+        *_strip_duplicate_intent_boilerplate(root_block, seen_boilerplate_norms=seen_bp),
+    ]
+    if len(blocks) == 1:
+        return kept
+
+    rev_indices = [
+        (idx, int(m.group(1)))
+        for idx in range(1, len(blocks))
+        if (m := _TASK_REVISION_UPDATE_HEADING_RE.match(blocks[idx][0].splitlines()[0].strip()))
+    ]
+    rev_map = dict(rev_indices)
+    anchor_rev_idx = rev_indices[-1][0] if rev_indices else -1
+    collapsed_nums = [num for _, num in rev_indices]
+    consolidated: list[str] | None = None
+    if len(rev_indices) > 1:
+        if (latest_rev := _latest_task_submission(shared_dir.parent)) is not None:
+            cand = _format_consolidated_task_revision_lines(
+                latest_rev_num=latest_rev[0],
+                latest_submission=latest_rev[1],
+                collapsed_rev_nums=collapsed_nums,
+                root_text=root_block,
             )
-        )
-        if len(blocks) == 1:
-            return kept_lines
+            raw_bytes = sum(len(blocks[idx][0].encode("utf-8")) for idx, _ in rev_indices)
+            if cand and sum(len(ln.encode("utf-8")) + 1 for ln in cand) < raw_bytes:
+                consolidated = cand
+        else:
+            consolidated = [
+                f"- (Superseded intermediate task revisions #{collapsed_nums[0]}..#{collapsed_nums[-2]} omitted; full audit history remains on disk in `shared/operator_intent.md`.)",
+                *_strip_duplicate_intent_boilerplate(
+                    blocks[anchor_rev_idx][0], seen_boilerplate_norms=set(seen_bp)
+                ),
+            ]
 
-        rev_block_indices: list[tuple[int, int]] = []
-        for idx in range(1, len(blocks)):
-            head_line = blocks[idx][0].splitlines()[0].strip()
-            if rev_match := _TASK_REVISION_UPDATE_HEADING_RE.match(head_line):
-                rev_block_indices.append((idx, int(rev_match.group(1))))
+    latest_goal_idx = -1
+    if consolidated is None and len(rev_indices) > 1:
+        for idx, _ in rev_indices:
+            if any(
+                ln.lstrip().startswith("- Updated `goal`:") for ln in blocks[idx][0].splitlines()
+            ):
+                latest_goal_idx = idx
 
-        latest_rev = _read_latest_task_revision_submission(shared_dir.parent)
-        anchor_rev_idx = rev_block_indices[-1][0] if rev_block_indices else -1
-        collapsed_nums = [num for _, num in rev_block_indices]
-        rev_index_map = dict(rev_block_indices)
-
-        raw_rev_bytes = sum(len(blocks[idx][0].encode("utf-8")) for idx, _ in rev_block_indices)
-        consolidated_rev_lines: list[str] | None = None
-        if len(rev_block_indices) > 1:
-            if latest_rev is not None:
-                candidate_lines = _format_consolidated_task_revision_lines(
-                    latest_rev_num=latest_rev[0],
-                    latest_submission=latest_rev[1],
-                    collapsed_rev_nums=collapsed_nums,
-                    root_text=root_block,
-                )
-                candidate_bytes = sum(len(ln.encode("utf-8")) + 1 for ln in candidate_lines)
-                if candidate_lines and candidate_bytes < raw_rev_bytes:
-                    consolidated_rev_lines = candidate_lines
+    seen_bodies = {" ".join(root_block.partition("\n")[2].split()).lower()}
+    for idx in range(1, len(blocks)):
+        full_block, _ = blocks[idx]
+        if idx in rev_map:
+            if consolidated is not None:
+                if idx == anchor_rev_idx:
+                    kept.extend(consolidated)
             else:
-                latest_rev_lines = _strip_duplicate_intent_boilerplate(
-                    blocks[anchor_rev_idx][0],
-                    seen_boilerplate_norms=set(seen_boilerplate_norms),
+                cleaned_rev = _strip_duplicate_intent_boilerplate(
+                    full_block, seen_boilerplate_norms=seen_bp
                 )
-                consolidated_rev_lines = [
-                    (
-                        f"- (Superseded intermediate task revisions #{collapsed_nums[0]}..#{collapsed_nums[-2]} "
-                        "omitted; full audit history remains on disk in `shared/operator_intent.md`.)"
-                    ),
-                    *latest_rev_lines,
-                ]
-
-        latest_goal_rev_idx = -1
-        if consolidated_rev_lines is None and len(rev_block_indices) > 1:
-            for idx, _ in rev_block_indices:
-                if any(
-                    ln.lstrip().startswith("- Updated `goal`:")
-                    for ln in blocks[idx][0].splitlines()
-                ):
-                    latest_goal_rev_idx = idx
-
-        seen_non_rev_bodies: set[str] = {" ".join(root_block.partition("\n")[2].split()).lower()}
-
-        for idx in range(1, len(blocks)):
-            full_block, _ = blocks[idx]
-            if idx in rev_index_map:
-                if consolidated_rev_lines is not None:
-                    if idx == anchor_rev_idx:
-                        kept_lines.extend(consolidated_rev_lines)
-                else:
-                    cleaned_rev = _strip_duplicate_intent_boilerplate(
-                        full_block,
-                        seen_boilerplate_norms=seen_boilerplate_norms,
-                    )
-                    if latest_goal_rev_idx != -1 and idx != latest_goal_rev_idx:
-                        cleaned_rev = [
-                            ln
-                            for ln in cleaned_rev
-                            if not ln.lstrip().startswith("- Updated `goal`:")
-                        ]
-                    if len(cleaned_rev) > 1:
-                        kept_lines.extend(cleaned_rev)
-                continue
-
-            cleaned_block_lines = _strip_duplicate_intent_boilerplate(
-                full_block,
-                seen_boilerplate_norms=seen_boilerplate_norms,
-            )
-            if len(cleaned_block_lines) <= 1:
-                continue
-            body_norm = " ".join(" ".join(ln.split()) for ln in cleaned_block_lines[1:]).lower()
-            if not body_norm or body_norm in seen_non_rev_bodies:
-                continue
-            seen_non_rev_bodies.add(body_norm)
-            kept_lines.extend(cleaned_block_lines)
-        return kept_lines
-    return []
-
-
-def _read_latest_task_revision_submission(
-    session_dir: Path,
-) -> tuple[int, Mapping[str, object]] | None:
-    """Return `(revision_number, task_submission_mapping)` for the latest `runtime/task/revision_*.json`."""
-    task_dir = session_dir / WorkflowConfig.RUNTIME_DIR_NAME / "task"
-    if not task_dir.is_dir():
-        return None
-    numbered: list[tuple[int, Path]] = []
-    for path in task_dir.glob("revision_*.json"):
-        if match := _REVISION_FILE_NUM_RE.match(path.stem):
-            numbered.append((int(match.group(1)), path))
-    if not numbered:
-        return None
-    rev_num, latest_path = max(numbered, key=lambda item: item[0])
-    with suppress(OSError, UnicodeDecodeError, json.JSONDecodeError):
-        payload = json.loads(latest_path.read_text(encoding="utf-8"))
-        if isinstance(payload, Mapping):
-            nested = payload.get("task_submission")
-            sub = nested if isinstance(nested, Mapping) else payload
-            if isinstance(sub, Mapping):
-                return rev_num, sub
-    return None
+                if latest_goal_idx != -1 and idx != latest_goal_idx:
+                    cleaned_rev = [
+                        ln for ln in cleaned_rev if not ln.lstrip().startswith("- Updated `goal`:")
+                    ]
+                if len(cleaned_rev) > 1:
+                    kept.extend(cleaned_rev)
+            continue
+        cleaned = _strip_duplicate_intent_boilerplate(full_block, seen_boilerplate_norms=seen_bp)
+        if (
+            len(cleaned) > 1
+            and (body_norm := " ".join(" ".join(ln.split()) for ln in cleaned[1:]).lower())
+            and body_norm not in seen_bodies
+        ):
+            seen_bodies.add(body_norm)
+            kept.extend(cleaned)
+    return kept
 
 
 def _strip_duplicate_intent_boilerplate(
@@ -398,30 +364,23 @@ def _strip_duplicate_intent_boilerplate(
 ) -> list[str]:
     """Drop repeated generic `Follow-up checks` / `Required downstream expansion` template tails."""
     raw_lines = [ln.rstrip() for ln in block_text.splitlines() if ln.strip()]
-    if not raw_lines:
-        return []
     kept: list[str] = []
     idx = 0
     while idx < len(raw_lines):
-        line = raw_lines[idx]
-        low = line.strip().lower()
-        if low in _GENERIC_INTENT_BOILERPLATE_HEADINGS:
-            tail: list[str] = []
+        if raw_lines[idx].strip().lower() in _GENERIC_INTENT_BOILERPLATE_HEADINGS:
             cursor = idx + 1
             while cursor < len(raw_lines) and not raw_lines[cursor].lstrip().startswith("### "):
-                tail.append(raw_lines[cursor])
                 cursor += 1
-            norm_tail = " ".join(" ".join(t.split()) for t in tail).lower()
-            if not norm_tail or norm_tail in seen_boilerplate_norms:
-                idx = cursor
-                continue
-            seen_boilerplate_norms.add(norm_tail)
-            kept.append(line)
-            kept.extend(tail)
+            tail = raw_lines[idx + 1 : cursor]
+            if (
+                norm_tail := " ".join(" ".join(t.split()) for t in tail).lower()
+            ) and norm_tail not in seen_boilerplate_norms:
+                seen_boilerplate_norms.add(norm_tail)
+                kept.extend([raw_lines[idx], *tail])
             idx = cursor
-            continue
-        kept.append(line)
-        idx += 1
+        else:
+            kept.append(raw_lines[idx])
+            idx += 1
     return kept
 
 
@@ -434,93 +393,85 @@ def _format_consolidated_task_revision_lines(
 ) -> list[str]:
     """Render one authoritative active-revision block replacing superseded intermediate revision deltas."""
     ordered = sorted(set(collapsed_rev_nums))
-    superseded = [num for num in ordered if num < latest_rev_num] or ordered[:-1]
-    if len(superseded) >= 2:
-        sup_clause = (
-            f" (superseding intermediate task revisions #{superseded[0]}..#{superseded[-1]})"
-        )
-    elif len(superseded) == 1:
-        sup_clause = f" (superseding intermediate task revision #{superseded[0]})"
-    else:
-        sup_clause = ""
-
+    sup = [n for n in ordered if n < latest_rev_num] or ordered[:-1]
+    sup_clause = (
+        f" (superseding intermediate task revisions #{sup[0]}..#{sup[-1]})"
+        if len(sup) >= 2
+        else (f" (superseding intermediate task revision #{sup[0]})" if len(sup) == 1 else "")
+    )
     root_norm = " ".join(root_text.split())
     root_line_norms = {
         " ".join(ln.lstrip("-* ").split())
         for ln in root_text.splitlines()
         if ln.strip() and not ln.strip().startswith("```")
     }
-    body_lines: list[str] = []
-    goal_now = str(latest_submission.get("goal") or "").strip()
-    if goal_now and " ".join(goal_now.split()) not in root_norm:
-        body_lines.append(f"- Active `goal`: {goal_now}")
-
-    constraints = latest_submission.get("constraints")
-    if isinstance(constraints, Mapping):
-        stops = constraints.get("stop_conditions")
-        if isinstance(stops, list) and stops:
-            for cond in stops:
-                cond_str = str(cond).strip()
-                if cond_str and " ".join(cond_str.split()) not in root_norm:
-                    body_lines.append(f"- Active stop condition: {cond_str}")
-        common = constraints.get("common_constraints")
-        if isinstance(common, Mapping) and common:
-            for key, val in common.items():
-                val_str = str(val).strip()
-                if val_str and " ".join(val_str.split()) not in root_norm:
-                    body_lines.append(f"- Active constraint (`{key}`): {val_str}")
-
-    raw_comments = latest_submission.get("task_comments")
-    comment_items: list[str] = []
-    if isinstance(raw_comments, str) and raw_comments.strip():
-        comment_items = [raw_comments.strip()]
-    elif isinstance(raw_comments, Sequence) and not isinstance(raw_comments, str | bytes):
-        comment_items = [
-            item.strip() for item in raw_comments if isinstance(item, str) and item.strip()
-        ]
-    new_comments: list[str] = []
-    for item in comment_items:
+    body: list[str] = []
+    if (goal_now := str(latest_submission.get("goal") or "").strip()) and " ".join(
+        goal_now.split()
+    ) not in root_norm:
+        body.append(f"- Active `goal`: {goal_now}")
+    if isinstance(cons := latest_submission.get("constraints"), Mapping):
+        if isinstance(stops := cons.get("stop_conditions"), list):
+            body.extend(
+                f"- Active stop condition: {cs}"
+                for c in stops
+                if (cs := str(c).strip()) and " ".join(cs.split()) not in root_norm
+            )
+        if isinstance(common := cons.get("common_constraints"), Mapping):
+            body.extend(
+                f"- Active constraint (`{k}`): {vs}"
+                for k, v in common.items()
+                if (vs := str(v).strip()) and " ".join(vs.split()) not in root_norm
+            )
+    raw_c = latest_submission.get("task_comments")
+    c_items = (
+        [raw_c.strip()]
+        if isinstance(raw_c, str) and raw_c.strip()
+        else (
+            [it.strip() for it in raw_c if isinstance(it, str) and it.strip()]
+            if isinstance(raw_c, Sequence) and not isinstance(raw_c, str | bytes)
+            else []
+        )
+    )
+    new_c: list[str] = []
+    for item in c_items:
         if " ".join(item.split()) in root_norm:
             continue
-        substantive_lines = [
-            " ".join(sub.lstrip("-* ").split())
-            for sub in item.splitlines()
-            if sub.strip() and not sub.strip().startswith("```")
+        subs = [
+            " ".join(s.lstrip("-* ").split())
+            for s in item.splitlines()
+            if s.strip() and not s.strip().startswith("```")
         ]
-        if len(substantive_lines) >= 4:
-            overlap = sum(1 for ln in substantive_lines if ln in root_line_norms)
-            if overlap / len(substantive_lines) >= 0.85:
-                continue
-        new_comments.append(item)
-    if new_comments:
-        body_lines.append("Active `task_comments`:")
-        for item in new_comments:
-            body_lines.extend(
-                f"- {sub}" if sub_idx == 0 else f"  {sub}"
-                for sub_idx, sub in enumerate(item.splitlines())
+        if len(subs) >= 4 and sum(1 for ln in subs if ln in root_line_norms) / len(subs) >= 0.85:
+            continue
+        new_c.append(item)
+    if new_c:
+        body.append("Active `task_comments`:")
+        for item in new_c:
+            body.extend(
+                f"- {sub}" if i == 0 else f"  {sub}"
+                for i, sub in enumerate(item.splitlines())
                 if sub.strip()
             )
-
-    if not body_lines:
-        return []
-    heading = (
-        f"## [Active revision #{latest_rev_num}] Consolidated task revision updates{sup_clause}"
+    return (
+        [
+            f"## [Active revision #{latest_rev_num}] Consolidated task revision updates{sup_clause}",
+            *body,
+        ]
+        if body
+        else []
     )
-    return [heading, *body_lines]
 
 
 def _split_intent_sections(raw_text: str) -> tuple[str, list[tuple[str, str]]]:
     """Split `operator_intent.md` into `(preamble, [(full_section_block, body_signature), ...])`."""
-    parts = re.split(r"(?m)(?=^## \[)", raw_text)
     preamble = ""
     blocks: list[tuple[str, str]] = []
-    for part in parts:
-        cleaned = part.strip()
-        if not cleaned:
+    for part in re.split(r"(?m)(?=^## \[)", raw_text):
+        if not (cleaned := part.strip()):
             continue
         if cleaned.startswith("## ["):
-            _, _, body = cleaned.partition("\n")
-            blocks.append((cleaned, " ".join(body.split())))
+            blocks.append((cleaned, " ".join(cleaned.partition("\n")[2].split())))
         elif not preamble:
             preamble = cleaned
     return preamble, blocks
@@ -533,28 +484,21 @@ def read_operator_intent_block_signatures(raw_text: str) -> tuple[str, ...]:
     preamble, blocks = _split_intent_sections(raw_text)
     if blocks:
         return tuple(sig for _, sig in blocks if sig)
-    norm_preamble = " ".join(preamble.split())
-    return (norm_preamble,) if norm_preamble else ()
+    return (norm_p,) if (norm_p := " ".join(preamble.split())) else ()
 
 
 def format_operator_intent_context_block(session_dir: Path) -> tuple[str, str]:
-    """Render the complete verbatim `shared/operator_intent.md` block for key-moment injection.
-
-    Returns `(rendered_block, sha256_prefix)` when `shared/operator_intent.md` exists and is
-    non-empty, or `("", "")` otherwise.
-    """
+    """Render the complete active `shared/operator_intent.md` block for key-moment injection."""
     intent_path, digest, revision, full_text = read_operator_intent_snapshot(session_dir)
     if not full_text:
         return "", ""
-    rev_clause = f"revision={revision}, " if revision > 0 else ""
-    active_lines = read_active_operator_intent_lines(intent_path.parent)
+    rev_c = f"revision={revision}, " if revision > 0 else ""
+    active_lines = read_active_operator_intent_lines(intent_path.parent, raw_text=full_text)
     body = "\n".join(active_lines).strip() if active_lines else full_text
-    block = (
-        f"{OPERATOR_INTENT_CONTEXT_HEADING}\n"
-        f"- Source: `{intent_path}` ({rev_clause}sha256=`{digest}`)\n\n"
-        f"{body}"
+    return (
+        f"{OPERATOR_INTENT_CONTEXT_HEADING}\n- Source: `{intent_path}` ({rev_c}sha256=`{digest}`)\n\n{body}",
+        digest,
     )
-    return block, digest
 
 
 def format_operator_intent_delta_block(
@@ -567,25 +511,19 @@ def format_operator_intent_delta_block(
     if not full_text:
         return "", "", ()
     current_sigs = read_operator_intent_block_signatures(full_text)
-    if not delivered_blocks:
-        full_block, _ = format_operator_intent_context_block(session_dir)
-        return full_block, digest, current_sigs
     _, blocks = _split_intent_sections(full_text)
-    if not blocks:
-        full_block, _ = format_operator_intent_context_block(session_dir)
-        return full_block, digest, current_sigs
+    if not delivered_blocks or not blocks:
+        return format_operator_intent_context_block(session_dir)[0], digest, current_sigs
     delivered_set = set(delivered_blocks)
-    delta_sections = [full_sec for full_sec, sig in blocks if sig and sig not in delivered_set]
-    if not delta_sections:
+    deltas = [full_sec for full_sec, sig in blocks if sig and sig not in delivered_set]
+    if not deltas:
         return "", digest, current_sigs
-    rev_clause = f"revision={revision}, " if revision > 0 else ""
-    delta_body = "\n\n".join(delta_sections).strip()
-    rendered = (
-        f"{OPERATOR_INTENT_DELTA_HEADING}\n"
-        f"- Source: `{intent_path}` ({rev_clause}sha256=`{digest}`)\n\n"
-        f"{delta_body}"
+    rev_c = f"revision={revision}, " if revision > 0 else ""
+    return (
+        f"{OPERATOR_INTENT_DELTA_HEADING}\n- Source: `{intent_path}` ({rev_c}sha256=`{digest}`)\n\n{'\n\n'.join(deltas).strip()}",
+        digest,
+        current_sigs,
     )
-    return rendered, digest, current_sigs
 
 
 def build_operator_intent_pointer_lines(session_dir: Path) -> list[str]:
@@ -593,23 +531,315 @@ def build_operator_intent_pointer_lines(session_dir: Path) -> list[str]:
     intent_path, digest, revision, raw_text = read_operator_intent_snapshot(session_dir)
     if not raw_text:
         return []
-    raw_bytes_len = len(raw_text.encode("utf-8"))
     headings = [
-        line.strip()[3:].strip()
-        for line in raw_text.splitlines()
-        if line.strip().startswith("## [")
+        ln.strip()[3:].strip() for ln in raw_text.splitlines() if ln.strip().startswith("## [")
     ]
-    latest_clause = f"; latest entry `{headings[-1]}`" if headings else ""
-    rev_clause = f"revision={revision}, " if revision > 0 else ""
+    latest_c = f"; latest entry `{headings[-1]}`" if headings else ""
+    rev_c = f"revision={revision}, " if revision > 0 else ""
     return [
-        (
-            f"- Task requirements (`{intent_path}`, "
-            f"{rev_clause}sha256=`{digest}`, {raw_bytes_len:,} bytes{latest_clause}): "
-            "delivered in full on Turn 1 and re-injected automatically after any context "
-            "compaction, rotation, reset, or task update; re-open on disk anytime you want to "
-            "check exact wording."
-        ),
+        f"- Task requirements (`{intent_path}`, {rev_c}sha256=`{digest}`, {len(raw_text.encode('utf-8')):,} bytes{latest_c}): "
+        "delivered in full on Turn 1 and re-injected automatically after any context compaction, rotation, reset, or task update; "
+        "re-open on disk anytime you want to check exact wording."
     ]
+
+
+# ------------------------------------------------------------------
+# Per-conversation `operator_intent.md` delivery persistence & recovery
+# ------------------------------------------------------------------
+
+
+def _intent_delivery_ledger_path(
+    session_directory: Path, workgroup_name: str, agent_name: str
+) -> Path:
+    """Return `<session>/runtime/intent_delivery/<encoded_member>.json`."""
+    return (
+        session_directory.expanduser().resolve()
+        / WorkflowConfig.RUNTIME_DIR_NAME
+        / _INTENT_DELIVERY_DIRNAME
+        / f"{encode_member_stem(workgroup_name, agent_name)}.json"
+    )
+
+
+def _transcript_identity_tokens(transcript_files: Sequence[Path]) -> tuple[str, ...]:
+    """Extract stable active-conversation file and parent-UUID tokens from `transcript_files`."""
+    if not transcript_files:
+        return ()
+    latest = transcript_files[-1]
+    tokens = [latest.name]
+    for ancestor in latest.parents:
+        if ancestor.name in ("conversations", "harnesses", "runtime"):
+            break
+        if ancestor.name not in (".system_generated", "logs") and ancestor.name not in tokens:
+            tokens.append(ancestor.name)
+            break
+    return tuple(tokens)
+
+
+def persist_operator_intent_delivery(
+    session_directory: Path,
+    workgroup_name: str,
+    agent_name: str,
+    *,
+    delivered_digest: str,
+    delivered_blocks: Sequence[str],
+    conversation_key: str = "",
+    transcript_files: Sequence[Path] = (),
+) -> None:
+    """Persist the exact `(delivered_digest, delivered_blocks)` accepted by the active conversation."""
+    if not (clean_digest := delivered_digest.strip()):
+        return
+    target = _intent_delivery_ledger_path(session_directory, workgroup_name, agent_name)
+    payload = {
+        "conversation_key": conversation_key.strip(),
+        "transcript_tokens": list(_transcript_identity_tokens(transcript_files)),
+        "delivered_digest": clean_digest,
+        "delivered_blocks": [sig for sig in delivered_blocks if isinstance(sig, str) and sig],
+    }
+    with suppress(OSError):
+        target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        write_private_text(target, json.dumps(payload, ensure_ascii=False) + "\n")
+
+
+def clear_operator_intent_delivery(
+    session_directory: Path, workgroup_name: str, agent_name: str
+) -> None:
+    """Clear persisted intent-delivery state when a member archives or resets its conversation."""
+    with suppress(OSError):
+        _intent_delivery_ledger_path(session_directory, workgroup_name, agent_name).unlink(
+            missing_ok=True
+        )
+
+
+def _collect_intent_strings_from_json(node: object, out: list[str]) -> None:
+    """Recursively collect decoded string fields carrying injected `operator_intent.md` headings or pointers."""
+    if isinstance(node, str):
+        if (
+            OPERATOR_INTENT_CONTEXT_HEADING in node
+            or OPERATOR_INTENT_DELTA_HEADING in node
+            or ("- Task requirements (`" in node and "sha256=`" in node)
+        ):
+            out.append(node)
+    elif isinstance(node, Mapping):
+        for val in node.values():
+            _collect_intent_strings_from_json(val, out)
+    elif isinstance(node, list):
+        for item in node:
+            _collect_intent_strings_from_json(item, out)
+
+
+def _extract_delivered_intent_from_single_jsonl(
+    transcript_path: Path,
+    *,
+    intent_session_dir: Path,
+) -> tuple[str, tuple[str, ...]]:
+    """Recover `(last_delivered_digest, delivered_blocks)` from one JSONL transcript file."""
+    if not transcript_path.is_file():
+        return "", ()
+    candidates: list[str] = []
+    with suppress(OSError), transcript_path.open("r", encoding="utf-8", errors="replace") as stream:
+        for raw_line in stream:
+            if (
+                "operator_intent.md" not in raw_line
+                and OPERATOR_INTENT_CONTEXT_HEADING not in raw_line
+                and OPERATOR_INTENT_DELTA_HEADING not in raw_line
+            ):
+                continue
+            if (stripped := raw_line.strip()).startswith("{"):
+                with suppress(ValueError):
+                    if isinstance(record := json.loads(stripped), Mapping):
+                        _collect_intent_strings_from_json(record, candidates)
+    if not candidates:
+        return "", ()
+
+    last_digest = ""
+    pointer_digest = ""
+    pointer_latest_heading = ""
+    pointer_revision = 0
+    norm_segments: list[str] = []
+    consolidated_up_to_rev = 0
+    for text in candidates:
+        has_full = OPERATOR_INTENT_CONTEXT_HEADING in text
+        has_delta = OPERATOR_INTENT_DELTA_HEADING in text
+        if has_full or has_delta:
+            anchor = OPERATOR_INTENT_CONTEXT_HEADING if has_full else OPERATOR_INTENT_DELTA_HEADING
+            segment = text[text.find(anchor) :].split(f"\n{WORKING_REGISTER_HEADING}", 1)[0]
+            if (src_match := _DELIVERED_INTENT_SOURCE_RE.search(segment)) is not None:
+                last_digest = src_match.group(1)
+                if has_full:
+                    norm_segments.clear()
+                norm_segments.append(" ".join(segment.split()))
+                for full_sec, _ in _split_intent_sections(segment)[1]:
+                    head = full_sec.splitlines()[0].strip()
+                    for pat in (_CONSOLIDATED_SUPERSEDED_RE, _TASK_REVISION_UPDATE_HEADING_RE):
+                        if m := pat.match(head):
+                            consolidated_up_to_rev = max(consolidated_up_to_rev, int(m.group(1)))
+        if (
+            "\n## 2. Recent Task & Watchdog Notes\n" not in text
+            and (ptr_match := _DELIVERED_INTENT_POINTER_RE.search(text)) is not None
+        ):
+            pointer_revision = int(ptr_match.group(1)) if ptr_match.group(1) else 0
+            pointer_digest = ptr_match.group(2)
+            pointer_latest_heading = (ptr_match.group(3) or "").strip()
+
+    effective_digest = last_digest or pointer_digest
+    if not effective_digest:
+        return "", ()
+    _, current_digest, _, full_text = read_operator_intent_snapshot(intent_session_dir)
+    if current_digest and effective_digest == current_digest:
+        return effective_digest, read_operator_intent_block_signatures(full_text)
+
+    blocks = _split_intent_sections(full_text)[1] if full_text else []
+    if not norm_segments:
+        if not blocks or not pointer_latest_heading:
+            return effective_digest, ()
+        cutoff_idx = next(
+            (
+                i
+                for i in range(len(blocks) - 1, -1, -1)
+                if blocks[i][0].splitlines()[0].strip().removeprefix("## ").strip()
+                == pointer_latest_heading
+            ),
+            -1,
+        )
+        if cutoff_idx < 0:
+            return effective_digest, ()
+        delivered_ptr_sigs: list[str] = []
+        for full_sec, sig in blocks[: cutoff_idx + 1]:
+            if not sig or sig in delivered_ptr_sigs:
+                continue
+            rev_m = _TASK_REVISION_UPDATE_HEADING_RE.match(full_sec.splitlines()[0].strip())
+            if rev_m and pointer_revision > 0 and int(rev_m.group(1)) > pointer_revision:
+                continue
+            delivered_ptr_sigs.append(sig)
+        return effective_digest, tuple(delivered_ptr_sigs)
+
+    delivered_sigs: list[str] = []
+    corpus = "\n".join(norm_segments)
+    for idx, (full_sec, sig) in enumerate(blocks):
+        if not sig or sig in delivered_sigs:
+            continue
+        rev_m = _TASK_REVISION_UPDATE_HEADING_RE.match(full_sec.splitlines()[0].strip())
+        matched = (
+            idx == 0
+            or sig in corpus
+            or bool(rev_m and int(rev_m.group(1)) <= consolidated_up_to_rev)
+        )
+        if (
+            not matched
+            and len(
+                stripped_sec := _strip_duplicate_intent_boilerplate(
+                    full_sec, seen_boilerplate_norms=set()
+                )
+            )
+            > 1
+        ):
+            stripped_sig = " ".join(" ".join(stripped_sec[1:]).split())
+            matched = bool(stripped_sig and stripped_sig in corpus)
+        if matched:
+            delivered_sigs.append(sig)
+    return effective_digest, tuple(delivered_sigs)
+
+
+def _extract_delivered_intent_from_transcript(
+    transcript_path: Path,
+    *,
+    intent_session_dir: Path,
+) -> tuple[str, tuple[str, ...]]:
+    """Recover `(last_delivered_digest, delivered_blocks)` preferring untruncated `transcript_full.jsonl`."""
+    ordered_paths = resolve_heritage_transcript_paths([transcript_path])
+    if transcript_path.is_file():
+        raw_resolved = transcript_path.resolve()
+        if raw_resolved not in ordered_paths:
+            ordered_paths.append(raw_resolved)
+    for candidate_path in ordered_paths:
+        digest, blocks = _extract_delivered_intent_from_single_jsonl(
+            candidate_path,
+            intent_session_dir=intent_session_dir,
+        )
+        if digest:
+            return digest, blocks
+    return "", ()
+
+
+def restore_operator_intent_delivery(
+    session_directory: Path,
+    workgroup_name: str,
+    agent_name: str,
+    *,
+    intent_session_dir: Path,
+    conversation_key: str = "",
+    transcript_files: Sequence[Path] = (),
+) -> tuple[str, tuple[str, ...]]:
+    """Restore the exact `(delivered_digest, delivered_blocks)` for an active saved conversation."""
+    ledger_path = _intent_delivery_ledger_path(session_directory, workgroup_name, agent_name)
+    active_tokens = set(_transcript_identity_tokens(transcript_files))
+    clean_conv = conversation_key.strip()
+
+    if ledger_path.is_file():
+        with suppress(OSError, UnicodeDecodeError, json.JSONDecodeError):
+            if isinstance(parsed := json.loads(ledger_path.read_text(encoding="utf-8")), Mapping):
+                saved_digest = str(parsed.get("delivered_digest") or "").strip()
+                saved_conv = str(parsed.get("conversation_key") or "").strip()
+                raw_toks = parsed.get("transcript_tokens")
+                saved_tokens = (
+                    {str(t).strip() for t in raw_toks if str(t).strip()}
+                    if isinstance(raw_toks, list)
+                    else set()
+                )
+                matches_id = (
+                    bool(clean_conv and saved_conv and clean_conv == saved_conv)
+                    or bool(
+                        active_tokens
+                        and saved_tokens
+                        and not active_tokens.isdisjoint(saved_tokens)
+                    )
+                    or (
+                        not clean_conv and not saved_conv and not active_tokens and not saved_tokens
+                    )
+                )
+                if saved_digest and matches_id:
+                    raw_b = parsed.get("delivered_blocks")
+                    blocks = (
+                        tuple(str(b) for b in raw_b if isinstance(b, str) and b)
+                        if isinstance(raw_b, list)
+                        else ()
+                    )
+                    if not blocks:
+                        _, cur_digest, _, cur_text = read_operator_intent_snapshot(
+                            intent_session_dir
+                        )
+                        if cur_digest and saved_digest == cur_digest:
+                            blocks = read_operator_intent_block_signatures(cur_text)
+                    return saved_digest, blocks
+
+    if transcript_files:
+        rec_digest, rec_blocks = _extract_delivered_intent_from_transcript(
+            transcript_files[-1], intent_session_dir=intent_session_dir
+        )
+        if rec_digest:
+            persist_operator_intent_delivery(
+                session_directory,
+                workgroup_name,
+                agent_name,
+                delivered_digest=rec_digest,
+                delivered_blocks=rec_blocks,
+                conversation_key=clean_conv,
+                transcript_files=transcript_files,
+            )
+            return rec_digest, rec_blocks
+    return "", ()
+
+
+# ------------------------------------------------------------------
+# Live Working Register assembly and KV-cache-safe tail reminder
+# ------------------------------------------------------------------
+
+
+def _settled_item_fp(item: ExplorationItem | None) -> str | None:
+    """Return an immutable content fingerprint for settled `mature` or `retired` items."""
+    if item is None or item.status not in ("mature", "retired"):
+        return None
+    return item.verified_workspace_fingerprint or item.submitted_workspace_fingerprint
 
 
 def collect_pool_register_state(
@@ -620,72 +850,66 @@ def collect_pool_register_state(
 ) -> tuple[list[str], list[str], Path | None]:
     """Collect recent falsified dead ends, code footprint lines, and the active workspace path."""
     dead_ends: list[str] = []
-    seen_dead_keys: set[tuple[str, str]] = set()
+    seen_dead: set[tuple[str, str]] = set()
     for item in reversed(items):
+        why = (item.branch_stop_reason or item.analysis_summary or "").strip()
         if (
             item.exploration_id
             and item.exploration_id != BASELINE_ID
             and item.status == "retired"
-            and (item.branch_stop_reason or item.analysis_summary)
+            and why
         ):
-            why = (item.branch_stop_reason or item.analysis_summary or "").strip()
             dead_ends.append(f"- `#{item.exploration_id}` ({item.name}): {why}")
-            seen_dead_keys.add((item.exploration_id, " ".join(item.name.split()).lower()))
+            seen_dead.add((item.exploration_id, " ".join(item.name.split()).lower()))
             if len(dead_ends) >= 5:
                 break
     dead_ends.reverse()
     if len(dead_ends) < 5:
-        prior_dead_ends = [
-            formatted
-            for cand_id, title, _, formatted in extract_recent_retired_ledger_entries(
-                session_dir / SHARED_DIR_NAME / "decision_ledger.md",
-                max_entries=10,
+        prior = [
+            fmt
+            for cid, title, _, fmt in extract_recent_retired_ledger_entries(
+                session_dir / SHARED_DIR_NAME / "decision_ledger.md", max_entries=10
             )
-            if (cand_id, " ".join(title.split()).lower()) not in seen_dead_keys
+            if (cid, " ".join(title.split()).lower()) not in seen_dead
         ]
-        if prior_dead_ends:
-            dead_ends = prior_dead_ends[-(5 - len(dead_ends)) :] + dead_ends
+        if prior:
+            dead_ends = prior[-(5 - len(dead_ends)) :] + dead_ends
 
-    baseline_item = next((it for it in items if it.exploration_id == BASELINE_ID), None)
-    baseline_lines: int | None = None
-    if baseline_item and baseline_item.code_workspace_path:
-        base_static_fp = (
-            (
-                baseline_item.verified_workspace_fingerprint
-                or baseline_item.submitted_workspace_fingerprint
-            )
-            if baseline_item.status in ("mature", "retired")
-            else None
+    base_item = next((it for it in items if it.exploration_id == BASELINE_ID), None)
+    base_lines: int | None = None
+    if base_item and base_item.code_workspace_path:
+        bfp = collect_workspace_code_footprint(
+            Path(base_item.code_workspace_path), workspace_fingerprint=_settled_item_fp(base_item)
         )
-        base_fp = collect_workspace_code_footprint(
-            Path(baseline_item.code_workspace_path),
-            workspace_fingerprint=base_static_fp,
-        )
-        raw_files = base_fp.get("source_files")
-        raw_total = base_fp.get("total_lines")
-        if isinstance(raw_files, int) and raw_files > 0 and isinstance(raw_total, int):
-            baseline_lines = raw_total
+        if (
+            isinstance(sf := bfp.get("source_files"), int)
+            and sf > 0
+            and isinstance(rt := bfp.get("total_lines"), int)
+        ):
+            base_lines = rt
 
-    target_ws = active_workspace_override
-    target_prefix = "Active workspace"
-    target_label = "worktree"
-    target_static_fp: str | None = None
+    target_ws, target_prefix, target_label, target_fp = (
+        active_workspace_override,
+        "Active workspace",
+        "worktree",
+        None,
+    )
     if target_ws is not None:
-        resolved_override = target_ws.expanduser().resolve()
-        matched_item = next(
+        res_ovr = target_ws.expanduser().resolve()
+        matched = next(
             (
                 it
                 for it in reversed(items)
-                if it.exploration_id is not None
+                if it.exploration_id
                 and it.code_workspace_path
-                and Path(it.code_workspace_path).expanduser().resolve() == resolved_override
+                and Path(it.code_workspace_path).expanduser().resolve() == res_ovr
             ),
             None,
         )
-        if matched_item is not None and matched_item.exploration_id is not None:
-            target_label = f"#{matched_item.exploration_id}"
+        if matched and matched.exploration_id:
+            target_label = f"#{matched.exploration_id}"
     else:
-        lead_item = next(
+        lead = next(
             (
                 it
                 for it in reversed(items)
@@ -694,53 +918,44 @@ def collect_pool_register_state(
                 and it.code_workspace_path
                 and Path(it.code_workspace_path).is_dir()
             ),
-            baseline_item,
+            base_item,
         )
-        if lead_item is not None and lead_item.code_workspace_path:
-            target_ws = Path(lead_item.code_workspace_path)
+        if lead and lead.code_workspace_path:
+            target_ws = Path(lead.code_workspace_path)
             target_prefix = (
                 "Baseline workspace"
-                if lead_item.exploration_id == BASELINE_ID
+                if lead.exploration_id == BASELINE_ID
                 else "Latest mature frontier workspace"
             )
-            target_label = f"#{lead_item.exploration_id}"
-            if lead_item.status in ("mature", "retired"):
-                target_static_fp = (
-                    lead_item.verified_workspace_fingerprint
-                    or lead_item.submitted_workspace_fingerprint
-                )
+            target_label = f"#{lead.exploration_id}"
+            target_fp = _settled_item_fp(lead)
 
     footprint_lines: list[str] = []
     if target_ws is not None and target_ws.is_dir():
         fp = collect_workspace_code_footprint(
-            target_ws,
-            baseline_total_lines=baseline_lines,
-            workspace_fingerprint=target_static_fp,
+            target_ws, baseline_total_lines=base_lines, workspace_fingerprint=target_fp
         )
         raw_top = fp.get("top_largest_files")
-        top_desc = (
-            ", ".join(f"`{name}` ({cnt}L)" for name, cnt in raw_top)
+        top_txt = (
+            ", ".join(f"`{n}` ({c}L)" for n, c in raw_top)
             if isinstance(raw_top, list) and raw_top
             else "none"
         )
-        delta_val = fp.get("delta_vs_baseline_lines")
-        delta_clause = (
-            f" (vs `#0`: {'+' if delta_val >= 0 else ''}{delta_val}L)"
-            if isinstance(delta_val, int)
+        d_txt = (
+            f" (vs `#0`: {dv:+d}L)"
+            if isinstance(dv := fp.get("delta_vs_baseline_lines"), int)
             else ""
         )
         footprint_lines.append(
             f"- {target_prefix} `{target_label}` (`{target_ws}`): {fp['source_files']} source files, "
-            f"{fp['total_lines']} total lines{delta_clause} | Largest files: {top_desc}"
+            f"{fp['total_lines']} total lines{d_txt} | Largest files: {top_txt}"
         )
-
-    archive_root = session_dir / WorkflowConfig.RUNTIME_DIR_NAME / "reference_shared_archive"
-    if archive_root.is_dir():
-        archived_refs = sorted(p.name for p in archive_root.iterdir() if p.is_dir())
-        if archived_refs:
-            footprint_lines.append(
-                f"- Read-only `--reference` shared archive(s): `{archive_root}` ({', '.join(archived_refs)})"
-            )
+    if (
+        arch_root := session_dir / WorkflowConfig.RUNTIME_DIR_NAME / "reference_shared_archive"
+    ).is_dir() and (arch_refs := sorted(p.name for p in arch_root.iterdir() if p.is_dir())):
+        footprint_lines.append(
+            f"- Read-only `--reference` shared archive(s): `{arch_root}` ({', '.join(arch_refs)})"
+        )
     return dead_ends, footprint_lines, target_ws
 
 
@@ -760,138 +975,107 @@ def build_and_persist_working_register(
     default_topics: Sequence[PrincipleTopic] = (),
     items: Sequence[ExplorationItem] | None = None,
 ) -> tuple[str, tuple[Path, ...]]:
-    """Overwrite `<session>/runtime/working_register.md` in place with live non-compressed truths.
-
-    Eliminates chronological diary accumulation by overwriting the register cleanly each step while
-    preserving full active operator intent, pending obligations/slices, invariants, fast probes,
-    falsified dead ends, untested primary corpus leads, and code footprint telemetry without
-    arbitrary line-count or byte-count compression caps.
-    """
-    resolved_session = session_directory.expanduser().resolve()
+    """Overwrite `<session>/runtime/registers/<seat>.md` in place with live non-compressed truths."""
+    resolved = session_directory.expanduser().resolve()
     target_session = (
-        resolved_session.parents[1]
-        if not (resolved_session / SHARED_DIR_NAME).is_dir()
-        and resolved_session.parent.name == "subworkflows"
-        and (resolved_session.parents[1] / SHARED_DIR_NAME).is_dir()
-        else resolved_session
+        resolved.parents[1]
+        if not (resolved / SHARED_DIR_NAME).is_dir()
+        and resolved.parent.name == "subworkflows"
+        and (resolved.parents[1] / SHARED_DIR_NAME).is_dir()
+        else resolved
     )
     shared_dir = target_session / SHARED_DIR_NAME
-    db_path = target_session / EXPLORATIONS_DIR_NAME / EXPLORATION_DB_FILENAME
-    resolved_items: list[ExplorationItem]
     if items is not None:
         resolved_items = list(items)
     else:
         resolved_items = []
-        if db_path.is_file():
+        if (target_session / EXPLORATIONS_DIR_NAME / EXPLORATION_DB_FILENAME).is_file():
             with suppress(OSError, sqlite3.Error, ValueError):
                 resolved_items = ExplorationPool(target_session, read_only=True).list()
 
-    goal, task_constraint_lines = read_task_goal_and_constraints(target_session)
-    intent_pointer_lines = build_operator_intent_pointer_lines(target_session)
-    probe_cmds = extract_live_probe_commands(shared_dir)
+    goal, constraint_lines = read_task_goal_and_constraints(target_session)
+    intent_ptr = build_operator_intent_pointer_lines(target_session)
     dead_ends, footprint_lines, resolved_ws = collect_pool_register_state(
-        target_session,
-        resolved_items,
-        active_workspace_override=active_workspace,
+        target_session, resolved_items, active_workspace_override=active_workspace
     )
+    untested = extract_session_untested_leads(shared_dir / "research_corpus.md", resolved_items)
+    lit_dir, repos_dir = resolve_cache_subdirs(target_session)
+    papers_n, repos_n = count_cached_corpus_entries(literature_dir=lit_dir, repos_dir=repos_dir)
 
-    corpus_path = shared_dir / "research_corpus.md"
-    untested_leads = extract_session_untested_leads(corpus_path, resolved_items)
-    literature_dir, repos_dir = resolve_cache_subdirs(target_session)
-    cached_papers, cached_repos = count_cached_corpus_entries(
-        literature_dir=literature_dir,
-        repos_dir=repos_dir,
-    )
-
-    reg_file = working_register_path(resolved_session, active_member)
-    seat_note_file = reg_file.with_name(f"{reg_file.stem}.notes.md")
-    agent_note_candidates = [
-        seat_note_file,
-        resolved_session / WorkflowConfig.RUNTIME_DIR_NAME / WORKING_REGISTER_NOTE_FILENAME,
+    reg_file = working_register_path(resolved, active_member)
+    note_cands = [
+        reg_file.with_name(f"{reg_file.stem}.notes.md"),
+        resolved / WorkflowConfig.RUNTIME_DIR_NAME / WORKING_REGISTER_NOTE_FILENAME,
         shared_dir / WORKING_REGISTER_NOTE_FILENAME,
         target_session / WorkflowConfig.RUNTIME_DIR_NAME / WORKING_REGISTER_NOTE_FILENAME,
+        *([resolved_ws / ".git" / "forersi_register.md"] if resolved_ws is not None else []),
     ]
-    if resolved_ws is not None:
-        agent_note_candidates.append(resolved_ws / ".git" / "forersi_register.md")
     agent_notes = ""
-    for cand in agent_note_candidates:
+    for cand in note_cands:
         if cand.is_file():
             with suppress(OSError, UnicodeDecodeError):
-                raw_note = cand.read_text(encoding="utf-8", errors="replace").strip()
-                if raw_note:
+                if raw_note := cand.read_text(encoding="utf-8", errors="replace").strip():
                     agent_notes = f"Source `{cand}`:\n{raw_note}"
                     break
 
-    effective_repo = repository_root or (
-        resolved_ws if resolved_ws is not None and (resolved_ws / "docs").is_dir() else None
-    )
     reanchor_paths = match_sensitive_principle_paths(
         touched_paths,
         planned_paths=planned_paths,
-        repository_root=effective_repo,
+        repository_root=repository_root
+        or (resolved_ws if resolved_ws and (resolved_ws / "docs").is_dir() else None),
         compacted=compaction_reanchor_due,
         default_topics=default_topics,
     )
-
-    lines: list[str] = [
-        WORKING_REGISTER_HEADING,
+    focus_bits = [
+        f"session=`{resolved.name}`",
+        *([f"member=`{active_member}`"] if active_member else []),
+        *([f"step=`{active_step}`"] if active_step else []),
+        f"compactions={compaction_events}",
+        f"reanchor_due={'yes' if compaction_reanchor_due else 'no'}",
     ]
-    focus_bits: list[str] = [f"session=`{resolved_session.name}`"]
-    if active_member:
-        focus_bits.append(f"member=`{active_member}`")
-    if active_step:
-        focus_bits.append(f"step=`{active_step}`")
-    focus_bits.append(f"compactions={compaction_events}")
-    focus_bits.append(f"reanchor_due={'yes' if compaction_reanchor_due else 'no'}")
-    lines.append("- Live focus: " + " | ".join(focus_bits))
-
-    if goal or task_constraint_lines or intent_pointer_lines:
-        lines.append("\n## 1. Task Goal, Requirements & Invariants")
-        if goal:
-            lines.append(f"- Goal: {goal}")
-        lines.extend(task_constraint_lines)
-        lines.extend(intent_pointer_lines)
-
-    clean_steers = [s.strip() for s in latest_steers if s and s.strip()]
-    if clean_steers:
-        lines.append("\n## 2. Recent Task & Watchdog Notes")
-        for steer in clean_steers:
-            lines.append(f"- {steer}")
-
+    lines: list[str] = [WORKING_REGISTER_HEADING, "- Live focus: " + " | ".join(focus_bits)]
+    if goal or constraint_lines or intent_ptr:
+        lines.extend(
+            [
+                "\n## 1. Task Goal, Requirements & Invariants",
+                *([f"- Goal: {goal}"] if goal else []),
+                *constraint_lines,
+                *intent_ptr,
+            ]
+        )
+    if clean_steers := [s.strip() for s in latest_steers if s and s.strip()]:
+        lines.extend(["\n## 2. Recent Task & Watchdog Notes", *(f"- {s}" for s in clean_steers)])
     for sec_title, sec_rows in dynamic_sections:
-        clean_rows = [row.rstrip() for row in sec_rows if row and row.strip()]
-        if sec_title.strip() and clean_rows:
-            lines.append(f"\n## {sec_title.strip()}")
-            lines.extend(clean_rows)
-
+        if sec_title.strip() and (clean_rows := [r.rstrip() for r in sec_rows if r and r.strip()]):
+            lines.extend([f"\n## {sec_title.strip()}", *clean_rows])
     if agent_notes:
-        lines.append("\n## Agent / Maintainer Live Scratch Register")
-        lines.append(agent_notes)
+        lines.extend(["\n## Agent / Maintainer Live Scratch Register", agent_notes])
 
-    lines.append("\n## Verified Fast Probes, Code Footprint & Primary Research Anchors")
-    for cmd_entry in probe_cmds:
-        lines.append(f"- Fast probe / command anchor: {cmd_entry}")
-    lines.extend(footprint_lines)
-    lines.append(
-        f"- Primary cache inventory: literature=`{literature_dir}` ({cached_papers} unpacked) | "
-        f"repos=`{repos_dir}` ({cached_repos} cloned)"
+    lines.extend(
+        [
+            "\n## Verified Fast Probes, Code Footprint & Primary Research Anchors",
+            *(
+                f"- Fast probe / command anchor: {c}"
+                for c in extract_live_probe_commands(shared_dir)
+            ),
+            *footprint_lines,
+            f"- Primary cache inventory: literature=`{lit_dir}` ({papers_n} unpacked) | repos=`{repos_dir}` ({repos_n} cloned)",
+        ]
     )
-    if untested_leads:
+    if untested:
         lines.append(
             "- Untested primary leads in `shared/research_corpus.md`: "
-            + ", ".join(f"`{lead}`" for lead in untested_leads[:10])
+            + ", ".join(f"`{u}`" for u in untested[:10])
         )
-
     if dead_ends:
-        lines.append("\n## Recently Falsified Dead Ends (Do Not Repeat)")
-        lines.extend(dead_ends)
-
+        lines.extend(["\n## Recently Falsified Dead Ends (Do Not Repeat)", *dead_ends])
     if reanchor_paths:
-        lines.append(
-            "\n## Mandatory Self-Verification Standards on Disk (Full Modules, Callers, Rendered Prompts & Raw Outputs Beyond `git diff`)"
+        lines.extend(
+            [
+                "\n## Mandatory Self-Verification Standards on Disk (Full Modules, Callers, Rendered Prompts & Raw Outputs Beyond `git diff`)",
+                *(f"- `{p}`" for p in reanchor_paths),
+            ]
         )
-        for std_path in reanchor_paths:
-            lines.append(f"- `{std_path}`")
 
     rendered = "\n".join(lines).rstrip() + "\n"
     with suppress(OSError):
@@ -908,22 +1092,14 @@ def should_replenish_full_principles(
     stage_inflection: bool = False,
     stagnant_streak: int = 0,
 ) -> bool:
-    """Return `True` when a multi-turn conversation should receive a full 5-principle refresh.
-
-    Fires on periodic cadence (`turn_index > 1` and divisible by `stride`), immediately after any
-    context compaction or reconnect, on genuine stage inflections (such as bounce feedback or
-    ceiling/impasse restudy), or at stepped frontier-stall boundaries (`stagnant_streak > 0` and
-    divisible by `STAGNATION_PRINCIPLE_REPLENISH_STEP`), avoiding per-step prompt bloat while
-    preventing principle erosion over long unattended runs.
-    """
+    """Return `True` when a multi-turn conversation should receive a full 5-principle refresh."""
     if (
         compacted
         or stage_inflection
         or (stagnant_streak > 0 and stagnant_streak % STAGNATION_PRINCIPLE_REPLENISH_STEP == 0)
     ):
         return True
-    effective_stride = max(2, stride)
-    return turn_index > 1 and (turn_index % effective_stride == 0)
+    return turn_index > 1 and (turn_index % max(2, stride) == 0)
 
 
 def format_working_register_reminder(
@@ -934,33 +1110,22 @@ def format_working_register_reminder(
     compacted: bool = False,
 ) -> str:
     """Render `register_markdown` as a clean tail section preserving prefix KV-cache."""
-    cleaned = register_markdown.strip()
-    if not cleaned:
+    if not (cleaned := register_markdown.strip()):
         return ""
-    self_check_line = ""
-    if require_self_read and reanchor_paths:
-        joined = ", ".join(f"`{p}`" for p in reanchor_paths)
-        if compacted:
-            self_check_line = (
-                "\n\nBefore you settle this step: because your context just compacted (with active "
-                "`shared/operator_intent.md` requirements included inline above), use `git diff` "
-                f"only to locate changed paths and re-open {joined} as needed alongside the "
-                "complete post-edit target modules (plus their callers and consumers), full "
-                "rendered prompts or doc sections outside the diff, and raw runtime outputs in "
-                "`artifacts/`. Share your concrete technical findings plainly in your reply, then "
-                "call the active step exit tool in this same turn."
-            )
-        else:
-            self_check_line = (
-                "\n\nBefore you settle this step: because you are touching core code, prompt, or "
-                f"doc files, use `git diff` only to locate changed paths and read {joined} in full "
-                "(plus `shared/operator_intent.md` if not already fresh in context), the complete "
-                "post-edit target modules (plus their callers and consumers), full rendered "
-                "prompts or doc sections outside the diff, and raw runtime outputs in "
-                "`artifacts/`. Share your concrete technical findings plainly in your reply, then "
-                "call the active step exit tool in this same turn."
-            )
-    return f"{cleaned}{self_check_line}"
+    if not (require_self_read and reanchor_paths):
+        return cleaned
+    joined = ", ".join(f"`{p}`" for p in reanchor_paths)
+    lead = (
+        f"because your context just compacted (with active `shared/operator_intent.md` requirements included inline above), use `git diff` only to locate changed paths and re-open {joined} as needed alongside"
+        if compacted
+        else f"because you are touching core code, prompt, or doc files, use `git diff` only to locate changed paths and read {joined} in full (plus `shared/operator_intent.md` if not already fresh in context),"
+    )
+    return (
+        f"{cleaned}\n\nBefore you settle this step: {lead} the complete post-edit target modules "
+        "(plus their callers and consumers), full rendered prompts or doc sections outside the "
+        "diff, and raw runtime outputs in `artifacts/`. Share your concrete technical findings "
+        "plainly in your reply, then call the active step exit tool in this same turn."
+    )
 
 
 def _build_compact_working_register_pointer(
@@ -972,30 +1137,22 @@ def _build_compact_working_register_pointer(
     dynamic_sections: Sequence[tuple[str, Sequence[str]]],
 ) -> str:
     """Build a 2-4 line disk-pointer tail for uncompacted ordinary intermediate steps."""
-    resolved_session = session_directory.expanduser().resolve()
-    reg_file = working_register_path(resolved_session, active_member)
-    focus_bits: list[str] = [f"session=`{resolved_session.name}`"]
-    if active_member:
-        focus_bits.append(f"member=`{active_member}`")
-    if active_step:
-        focus_bits.append(f"step=`{active_step}`")
-    focus_bits.append(f"compactions={compaction_events}")
-    focus_bits.append(f"register=`{reg_file}`")
-    lines: list[str] = [
+    resolved = session_directory.expanduser().resolve()
+    reg_file = working_register_path(resolved, active_member)
+    focus_bits = [
+        f"session=`{resolved.name}`",
+        *([f"member=`{active_member}`"] if active_member else []),
+        *([f"step=`{active_step}`"] if active_step else []),
+        f"compactions={compaction_events}",
+        f"register=`{reg_file}`",
+    ]
+    lines = [
         WORKING_REGISTER_HEADING,
         "- Live focus: " + " | ".join(focus_bits),
+        *build_operator_intent_pointer_lines(resolved),
     ]
-    intent_lines = build_operator_intent_pointer_lines(resolved_session)
-    if intent_lines:
-        lines.extend(intent_lines)
     for _, sec_rows in dynamic_sections[:1]:
-        added = 0
-        for row in sec_rows:
-            if row and row.strip():
-                lines.append(row.rstrip())
-                added += 1
-                if added >= 2:
-                    break
+        lines.extend([r.rstrip() for r in sec_rows if r and r.strip()][:2])
     return "\n".join(lines)
 
 
@@ -1016,7 +1173,7 @@ def append_working_register_reminder(
     default_topics: Sequence[PrincipleTopic] = (),
     items: Sequence[ExplorationItem] | None = None,
 ) -> str:
-    """Persist `runtime/working_register.md` on disk and append full or compact pointer tail."""
+    """Persist `runtime/registers/<seat>.md` on disk and append full or compact pointer tail."""
     if WORKING_REGISTER_HEADING in prompt:
         return prompt
     register_md, reanchor_paths = build_and_persist_working_register(
@@ -1034,10 +1191,9 @@ def append_working_register_reminder(
         default_topics=default_topics,
         items=items,
     )
-    has_steers = any(s and s.strip() for s in latest_steers)
     tail_body = (
         register_md
-        if (compaction_reanchor_due or has_steers)
+        if (compaction_reanchor_due or any(s and s.strip() for s in latest_steers))
         else _build_compact_working_register_pointer(
             session_directory,
             active_step=active_step,
@@ -1046,13 +1202,10 @@ def append_working_register_reminder(
             dynamic_sections=dynamic_sections,
         )
     )
-    require_read = bool(compaction_reanchor_due or touched_paths or planned_paths)
     reminder = format_working_register_reminder(
         tail_body,
         reanchor_paths=reanchor_paths,
-        require_self_read=require_read,
+        require_self_read=bool(compaction_reanchor_due or touched_paths or planned_paths),
         compacted=compaction_reanchor_due,
     )
-    if not reminder:
-        return prompt
-    return f"{prompt.rstrip()}\n\n{reminder}"
+    return f"{prompt.rstrip()}\n\n{reminder}" if reminder else prompt

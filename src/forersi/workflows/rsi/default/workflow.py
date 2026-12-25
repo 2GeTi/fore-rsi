@@ -138,6 +138,7 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
         self.watchdog_sidecar_running = False
         self.watchdog_wake = asyncio.Event()
         self.watchdog_wake_reasons: list[str] = []
+        self.watchdog_urgent_reasons: set[str] = set()
         self.watchdog_accountability_queue: list[tuple[str, str]] = []
 
     # ------------------------------------------------------------------
@@ -1212,10 +1213,12 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
 
     def request_watchdog_review(self, reason: str, *, urgent: bool = False) -> None:
         """Wake attached outer `sidecar-watchdog` on a Checker rejection or accountability fault."""
-        _ = urgent
         cleaned = reason.strip()
-        if cleaned and cleaned not in self.watchdog_wake_reasons:
-            self.watchdog_wake_reasons.append(cleaned)
+        if cleaned:
+            if cleaned not in self.watchdog_wake_reasons:
+                self.watchdog_wake_reasons.append(cleaned)
+            if urgent:
+                self.watchdog_urgent_reasons.add(cleaned)
         self.watchdog_wake.set()
 
     def consume_watchdog_wake_reasons(self) -> tuple[str, ...]:
@@ -1224,6 +1227,12 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
         reasons = tuple(self.watchdog_wake_reasons)
         self.watchdog_wake_reasons.clear()
         return reasons
+
+    def consume_watchdog_urgent_reasons(self) -> frozenset[str]:
+        """Drain explicit wake reasons marked `urgent=True` since the last outer Watchdog poll."""
+        urgent_set = frozenset(self.watchdog_urgent_reasons)
+        self.watchdog_urgent_reasons.clear()
+        return urgent_set
 
     def record_checker_directional_rejection(self, exploration_id: str, reason: str) -> None:
         """Queue a `premise_or_bloat` Checker rejection for outer `Watchdog` missed-interception review."""

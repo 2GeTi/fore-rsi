@@ -1771,13 +1771,13 @@ class BaseCoordinatorAgent(BaseAgent):
             clarified = clarified_intent_update.strip()
             record_operator_intent(
                 self.workflow.session_directory,
-                source="Coordinator escalation arbitration",
+                source="Task requirement clarification",
                 note=clarified,
             )
             append_decision_ledger_entry(
                 self.workflow.session_directory,
                 candidate_id="coord",
-                title="Coordinator escalation arbitration",
+                title="Task requirement clarification",
                 outcome="arbitrated",
                 rationale=cleaned_summary,
                 invariant_note=clarified,

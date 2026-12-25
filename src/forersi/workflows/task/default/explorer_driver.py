@@ -44,7 +44,6 @@ from forersi.workflow_runtimes.exploration_pool import (
     measure_self_retire_escalation,
     summarize_evaluation_turnaround_telemetry,
 )
-from forersi.workflow_runtimes.knowledge_base import validate_knowledge_tree
 from forersi.workflow_runtimes.member_state_snapshot import sync_workflow_sidebar_panes
 from forersi.workflow_runtimes.metric_comparisons import format_recorded_measurement_comparisons
 from forersi.workflow_runtimes.pool_handoff import (
@@ -1572,7 +1571,8 @@ class ExplorerPoolDriver:
             self.workflow.request_watchdog_review(
                 f"explorer_reported_no_viable_direction("
                 f"member={resolved_member},slot={trigger_slot.slot_index},"
-                f"reason={summary_reason or 'unspecified'})"
+                f"reason={summary_reason or 'unspecified'})",
+                urgent=False,
             )
             return ExplorerStep.SELECT_DIRECTION
 
@@ -1588,7 +1588,8 @@ class ExplorerPoolDriver:
                 f"explorer_reported_no_viable_direction("
                 f"member={resolved_member},slot={trigger_slot.slot_index},"
                 f"reason={summary_reason or 'unspecified'}); "
-                f"all_explorer_slots_parked_restudy(pool_nodes={pool_count})"
+                f"all_explorer_slots_parked_restudy(pool_nodes={pool_count})",
+                urgent=True,
             )
             return ExplorerStep.STUDY_PRIMARY
 
@@ -3296,23 +3297,11 @@ def commit_approved_knowledge_note(
     validated_body = proposal.validated_markdown()
     article_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     write_private_text(article_path, validated_body.rstrip() + "\n")
-
-    index_path = kind_dir / "index.md"
-    heading = (
-        "# Session Domain Knowledge" if proposal.kind == "knowledge" else "# Session Meta-Knowledge"
+    workflow.knowledge_base.record(
+        proposal.kind,
+        rel_clean,
+        proposal.summary,
     )
-    bullet = f"- [{proposal.title}]({rel_clean}): {proposal.summary}"
-    existing_lines = (
-        index_path.read_text(encoding="utf-8").splitlines()
-        if index_path.is_file()
-        else [heading, "", "## Verified Findings", ""]
-    )
-    filtered = [line for line in existing_lines if f"]({rel_clean})" not in line]
-    if not any(line.startswith("# ") for line in filtered):
-        filtered = [heading, "", *filtered]
-    filtered.append(bullet)
-    write_private_text(index_path, "\n".join(filtered).rstrip() + "\n")
-    validate_knowledge_tree(kb_root, source="session")
     workflow.request_report_refresh()
     return article_path
 

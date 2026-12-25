@@ -5,13 +5,14 @@
 
 from __future__ import annotations
 
+import json
 import math
 import os
 import re
 from collections import Counter
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import nullcontext
+from contextlib import nullcontext, suppress
 from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -26,6 +27,7 @@ from forersi.agent_runtimes.usage import (
     format_usd,
     session_overhead_usage,
 )
+from forersi.config import WorkflowConfig
 from forersi.utils.paths import replace_path, write_private_text
 from forersi.utils.prompt_renderer import render_prompt
 from forersi.utils.text import contains_cjk
@@ -235,12 +237,21 @@ def write_task_report(
             if watchdog_paths
             else None
         )
+        formatted_outcome = format_report_outcome(outcome, is_zh=is_zh)
+        operator_blocker = _detect_live_operator_blocker(
+            directory,
+            pool=pool,
+            formatted_outcome=formatted_outcome,
+            is_zh=is_zh,
+        )
         contents = render_prompt(
             REPORT_TEMPLATE,
             {
                 "goal": goal.strip(),
                 "is_zh": is_zh,
-                "outcome": format_report_outcome(outcome, is_zh=is_zh),
+                "paused": paused,
+                "outcome": formatted_outcome,
+                "operator_blocker": operator_blocker,
                 "latest_watchdog": latest_watchdog,
                 "metric_progress": metric_progress,
                 "has_external_landmarks": has_external_landmarks,
@@ -1044,6 +1055,45 @@ def format_knowledge_report_entries(
             }
         )
     return rows
+
+
+def _detect_live_operator_blocker(
+    directory: Path,
+    *,
+    pool: ExplorationPool,
+    formatted_outcome: str | None,
+    is_zh: bool,
+) -> str | None:
+    """Return a concise external/user blocker notice when genuinely present on disk, else `None`."""
+    auth_harnesses: list[str] = []
+    states_file = directory / WorkflowConfig.RUNTIME_DIR_NAME / "agent_states.json"
+    if states_file.is_file():
+        with suppress(OSError, UnicodeDecodeError, json.JSONDecodeError):
+            payload = json.loads(states_file.read_text(encoding="utf-8"))
+            if isinstance(payload, Mapping) and isinstance(
+                raw_auth := payload.get("auth_required_harnesses"), list
+            ):
+                auth_harnesses = sorted({str(h).strip() for h in raw_auth if str(h).strip()})
+    parts: list[str] = []
+    if auth_harnesses and not (
+        formatted_outcome
+        and ("登录" in formatted_outcome or "sign-in" in formatted_outcome.lower())
+    ):
+        h_txt = ", ".join(f"`{h}`" for h in auth_harnesses)
+        parts.append(
+            f"需要外部操作：{h_txt} 登录授权已失效，重新登录后可恢复对应席位。"
+            if is_zh
+            else f"Waiting on external action: {h_txt} CLI sign-in expired; re-authenticate to restore affected seats."
+        )
+    blocker = ""
+    with suppress(OSError, ValueError):
+        _, progress = pool.read_progress()
+        blocker = (progress.experiment_blocker or "").strip()
+    if blocker and (not formatted_outcome or blocker not in formatted_outcome):
+        parts.append(f"当前待解阻塞：{blocker}" if is_zh else f"Active session blocker: {blocker}")
+    if not parts:
+        return None
+    return " ".join(parts)
 
 
 def escape_markdown_cell(text: str) -> str:

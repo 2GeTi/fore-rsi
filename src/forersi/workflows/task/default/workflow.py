@@ -268,6 +268,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
 
         self.watchdog_wake = asyncio.Event()
         self.watchdog_wake_reasons: list[str] = []
+        self.watchdog_urgent_reasons: set[str] = set()
         self.watchdog_accountability_queue: list[tuple[str, str]] = []
         self.watchdog_sidecar_running = False
         self.promotion_hooks = MaturePromotionHookRunner(self)
@@ -1187,9 +1188,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                     "required_units": max(1, int(q_item.required_units)),
                     "deferred": eid in self.experiments.deferred_until_queue_change,
                     "queued_at_epoch": round(q_since, 3) if q_since else None,
-                    "queued_at_elapsed": (
-                        round(q_since_el, 3) if q_since_el is not None else None
-                    ),
+                    "queued_at_elapsed": (round(q_since_el, 3) if q_since_el is not None else None),
                 }
             )
         busy_epoch = self.experiments.last_hardware_busy_epoch
@@ -1517,8 +1516,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                 "explorer_pool_slots": self.explorers.snapshot_slot_checkpoints(),
                 "queued_experiments": self.experiments.snapshot_queue(),
                 "queued_since_elapsed": {
-                    eid: round(sec, 3)
-                    for eid, sec in self.experiments.queued_since_elapsed.items()
+                    eid: round(sec, 3) for eid, sec in self.experiments.queued_since_elapsed.items()
                 },
                 "node_queued_seconds": {
                     eid: round(sec, 3)
@@ -1799,10 +1797,12 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
 
     def request_watchdog_review(self, reason: str, *, urgent: bool = False) -> None:
         """Wake `sidecar-watchdog` on an explicit anomaly signal (`Checker` drift, lease or hook fault)."""
-        _ = urgent
         cleaned = reason.strip()
-        if cleaned and cleaned not in self.watchdog_wake_reasons:
-            self.watchdog_wake_reasons.append(cleaned)
+        if cleaned:
+            if cleaned not in self.watchdog_wake_reasons:
+                self.watchdog_wake_reasons.append(cleaned)
+            if urgent:
+                self.watchdog_urgent_reasons.add(cleaned)
         self.watchdog_wake.set()
 
     def consume_watchdog_wake_reasons(self) -> tuple[str, ...]:
@@ -1811,6 +1811,12 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         reasons = tuple(self.watchdog_wake_reasons)
         self.watchdog_wake_reasons.clear()
         return reasons
+
+    def consume_watchdog_urgent_reasons(self) -> frozenset[str]:
+        """Drain explicit wake reasons marked `urgent=True` since the last Watchdog poll."""
+        urgent_set = frozenset(self.watchdog_urgent_reasons)
+        self.watchdog_urgent_reasons.clear()
+        return urgent_set
 
     def record_checker_directional_rejection(self, exploration_id: str, reason: str) -> None:
         """Queue a directional/bloat rejection for Watchdog missed-interception joint accountability."""

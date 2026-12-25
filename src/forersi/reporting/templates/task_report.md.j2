@@ -22,6 +22,9 @@
 
 {{ outcome }}
 {% endif %}
+{% if operator_blocker %}
+- {{ operator_blocker }}
+{% endif %}
 {% if latest_watchdog %}
 - {{ '最新独立巡查：' if is_zh else 'Latest independent review: ' }}{{ report_link(('巡查报告 #' if is_zh else 'Watchdog #') ~ latest_watchdog.number, latest_watchdog.url) }}
 {% endif %}
@@ -102,7 +105,7 @@
 {% if pending %}
 ## {{ '待确认资源清理' if is_zh else 'Experiment cleanup unconfirmed' }}
 
-{{ '复用相关资源前，请先核对以下实验作业是否已停止并释放设备：' if is_zh else "Verify each experiment's work has stopped before reusing its resources:" }}
+{{ ('复用相关资源前，请先核对以下实验作业是否已停止并释放设备：' if paused else '以下实验作业正在由场内实验席位收尾释放资源，手动介入或复用外部设备前请先核对进程状态：') if is_zh else ("Verify each experiment's work has stopped before reusing its resources:" if paused else "In-session experiment cleanup is still in flight on these nodes; verify process teardown before manually reusing external resources:") }}
 
 {% for item in pending -%}
 - {{ report_link('#' ~ item.id, item.record_url) }}: {{ markdown_cell(item.name) }}

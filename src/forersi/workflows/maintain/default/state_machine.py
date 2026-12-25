@@ -19,7 +19,7 @@ from forersi.workflow_runtimes.exploration_pool import ExplorationItem
 from forersi.workflow_runtimes.hygiene import EXCLUDED_WALK_DIRECTORIES
 from forersi.workflow_runtimes.state_graph import StateGraph, StepSpec
 from forersi.workflow_runtimes.telemetry_header import (
-    build_zero_prose_telemetry_header,
+    build_checker_telemetry_header,
     write_workflow_telemetry_summary,
 )
 from forersi.workflow_runtimes.turn1_briefing import (
@@ -191,10 +191,9 @@ def build_maintain_blind_check_header(
     candidate_ids = (
         [candidate.exploration_id] if candidate is not None and candidate.exploration_id else ()
     )
-    base_header = build_zero_prose_telemetry_header(
+    base_header = build_checker_telemetry_header(
         workflow.session_directory,
         candidate_ids=candidate_ids,
-        include_spend=False,
     )
     orphan_summary = (
         format_human_list(orphan_new_files, empty="none", code=True) if orphan_new_files else "none"

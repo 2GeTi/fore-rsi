@@ -465,17 +465,52 @@ class LeadCheckerPoolWorkflow[
         checker_allocations = [
             allocation for allocation in normalized.get(checker_role, ()) if allocation.quota != 0
         ]
-        if not checker_allocations and lead_allocations:
-            normalized[checker_role] = [lead_allocations[0].model_copy(update={"quota": 1})]
-        elif not lead_allocations and checker_allocations:
-            normalized[lead_role] = [checker_allocations[0].model_copy(update={"quota": 1})]
-        elif not lead_allocations and not checker_allocations:
-            donor = next(
-                (alloc for allocs in normalized.values() for alloc in allocs if alloc.quota != 0),
-                None,
+        default_harness = canonical_harness_name(self.default_agent_config.harness)
+
+        def alloc_family(alloc: AgentAllocation) -> str:
+            return infer_model_family(
+                canonical_harness_name(alloc.harness)
+                if alloc.harness is not None
+                else default_harness,
+                alloc.model,
             )
+
+        active_donors = [
+            alloc for allocs in normalized.values() for alloc in allocs if alloc.quota != 0
+        ]
+        if not checker_allocations and lead_allocations:
+            lead_fam = alloc_family(lead_allocations[0])
+            chosen = next(
+                (a for a in active_donors if alloc_family(a) != lead_fam),
+                lead_allocations[0],
+            )
+            normalized[checker_role] = [
+                chosen.model_copy(
+                    update={"quota": 1, "specialty": "", "skills": (), "knowledge_bases": ()}
+                )
+            ]
+        elif not lead_allocations and checker_allocations:
+            checker_fam = alloc_family(checker_allocations[0])
+            chosen = next(
+                (a for a in active_donors if alloc_family(a) != checker_fam),
+                checker_allocations[0],
+            )
+            normalized[lead_role] = [
+                chosen.model_copy(
+                    update={"quota": 1, "specialty": "", "skills": (), "knowledge_bases": ()}
+                )
+            ]
+        elif not lead_allocations and not checker_allocations:
+            donor = active_donors[0] if active_donors else None
             if donor is not None:
                 fallback = donor.model_copy(
+                    update={"quota": 1, "specialty": "", "skills": (), "knowledge_bases": ()}
+                )
+                cross_donor = next(
+                    (a for a in active_donors if alloc_family(a) != alloc_family(fallback)),
+                    fallback,
+                )
+                checker_fb = cross_donor.model_copy(
                     update={"quota": 1, "specialty": "", "skills": (), "knowledge_bases": ()}
                 )
             else:
@@ -487,8 +522,47 @@ class LeadCheckerPoolWorkflow[
                 if self.config.harness in ("pi", "codex", "claude", "agy", "antigravity"):
                     allocation_kwargs["harness"] = self.config.harness
                 fallback = AgentAllocation.model_validate(allocation_kwargs)
+                checker_fb = fallback
             normalized[lead_role] = [fallback]
-            normalized[checker_role] = [fallback]
+            normalized[checker_role] = [checker_fb]
+
+        if checker_role != lead_role and checker_role in normalized:
+            checker_list = list(normalized[checker_role])
+            seen_checker_keys = {
+                (
+                    canonical_harness_name(a.harness) if a.harness is not None else default_harness,
+                    a.model,
+                    a.effort,
+                )
+                for a in checker_list
+            }
+            for donor_role, donor_allocs in normalized.items():
+                if donor_role == checker_role:
+                    continue
+                for donor in donor_allocs:
+                    if donor.quota == 0:
+                        continue
+                    donor_key = (
+                        canonical_harness_name(donor.harness)
+                        if donor.harness is not None
+                        else default_harness,
+                        donor.model,
+                        donor.effort,
+                    )
+                    if donor_key in seen_checker_keys:
+                        continue
+                    seen_checker_keys.add(donor_key)
+                    checker_list.append(
+                        donor.model_copy(
+                            update={
+                                "quota": 0,
+                                "specialty": "",
+                                "skills": (),
+                                "knowledge_bases": (),
+                            }
+                        )
+                    )
+            normalized[checker_role] = checker_list
         return normalized
 
     def team_graph_metadata(self) -> dict[str, object]:
@@ -789,11 +863,30 @@ class LeadCheckerPoolWorkflow[
             and self.agent_scheduler.has_healthy_role_quota(role_cls)
         ):
             await group.close_members()
+        peer_family = (
+            None
+            if role_cls is peer_cls and workgroup_name == peer_workgroup_name
+            else self.preferred_peer_family(peer_workgroup_name, peer_cls)
+        )
         existing = [
             m
             for m in group.members_of_role(role_cls)
             if not m.agent_runtime.closed and not m.state.is_terminal
         ]
+        if (
+            existing
+            and role_cls.role_name == "Checker"
+            and peer_family is not None
+            and existing[0].state != AgentState.RUNNING
+            and infer_model_family(
+                canonical_harness_name(existing[0].agent_runtime.agent_config.harness),
+                existing[0].agent_runtime.agent_config.model,
+            )
+            == peer_family
+            and self.agent_scheduler.has_healthy_cross_family_slot(role_cls, peer_family)
+        ):
+            await group.close_members()
+            existing = []
         if existing:
             return existing[0]
         retired_short = {
@@ -820,11 +913,6 @@ class LeadCheckerPoolWorkflow[
             seed_name = effective_saved_name or prior_names[-1]
             effective_saved_name = group.allocate_successor_member_name(seed_name)
             group.saved_agent_names[role_cls.role_name] = effective_saved_name
-        peer_family = (
-            None
-            if role_cls is peer_cls and workgroup_name == peer_workgroup_name
-            else self.preferred_peer_family(peer_workgroup_name, peer_cls)
-        )
         pref_entry = self._preferred_role_settings.get(role_cls.role_name)
         pref_settings: ModelSettings | None = pref_entry[0] if pref_entry is not None else None
         pref_profile: AllocationProfileTuple | None = (

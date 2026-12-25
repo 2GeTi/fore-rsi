@@ -125,6 +125,7 @@ if TYPE_CHECKING:
         TaskPoolWorkflow,
     )
     from forersi.workflow_runtimes.telemetry_header import (
+        build_checker_telemetry_header,
         build_global_situation_snapshot,
         build_zero_prose_telemetry_header,
     )
@@ -234,6 +235,7 @@ LAZY_EXPORTS = {
     "Workgroups": "forersi.workflow_runtimes.workgroup:Workgroups",
     "append_working_register_reminder": "forersi.workflow_runtimes.working_register:append_working_register_reminder",
     "build_and_persist_working_register": "forersi.workflow_runtimes.working_register:build_and_persist_working_register",
+    "build_checker_telemetry_header": "forersi.workflow_runtimes.telemetry_header:build_checker_telemetry_header",
     "build_global_situation_snapshot": "forersi.workflow_runtimes.telemetry_header:build_global_situation_snapshot",
     "build_monitored_session_context": "forersi.workflow_runtimes.session_monitor:build_monitored_session_context",
     "build_zero_prose_telemetry_header": "forersi.workflow_runtimes.telemetry_header:build_zero_prose_telemetry_header",
@@ -344,6 +346,7 @@ __all__ = [
     "Workgroups",
     "append_working_register_reminder",
     "build_and_persist_working_register",
+    "build_checker_telemetry_header",
     "build_global_situation_snapshot",
     "build_monitored_session_context",
     "build_zero_prose_telemetry_header",

@@ -87,11 +87,14 @@ from forersi.workflow_runtimes.turn_errors import (
 from forersi.workflow_runtimes.types import RoleActivityKind
 from forersi.workflow_runtimes.working_register import (
     append_working_register_reminder,
+    clear_operator_intent_delivery,
     format_operator_intent_context_block,
     format_operator_intent_delta_block,
+    persist_operator_intent_delivery,
     read_active_operator_intent_lines,
     read_operator_intent_block_signatures,
     read_operator_intent_snapshot,
+    restore_operator_intent_delivery,
     working_register_path,
 )
 
@@ -481,7 +484,7 @@ class BaseAgent:
         if self.role_name == "Checker":
             return None
         session_dir = self.base_workflow.session_directory.expanduser().resolve()
-        if self.role_name == "Coordinator":
+        if self.role_name == "Coordinator" or self.agent_runtime.operator_chat_owned:
             coord_reg = self.base_workflow.workflow_runtime_directory / "coordinator_register.md"
             return coord_reg.resolve()
         return working_register_path(session_dir, self.get_full_name())
@@ -880,12 +883,7 @@ class BaseAgent:
         ):
             calls.outcome = "submitted"
             self.model_verified = True
-            if self.last_dispatched_operator_intent_digest:
-                self.delivered_operator_intent_digest = self.last_dispatched_operator_intent_digest
-                self.last_dispatched_operator_intent_digest = ""
-            if self.last_dispatched_operator_intent_blocks:
-                self.delivered_operator_intent_blocks = self.last_dispatched_operator_intent_blocks
-                self.last_dispatched_operator_intent_blocks = ()
+            self._commit_delivered_operator_intent()
             if self.last_dispatched_handoff:
                 clear_pending_turn1_briefing(
                     self.base_workflow.workflow_runtime_directory,
@@ -1366,27 +1364,17 @@ class BaseAgent:
             if (
                 not self.agent_runtime.operator_chat_owned
                 and not self.delivered_operator_intent_digest
-                and not self.model_verified
-                and self.last_observed_prompt_tokens == 0
-                and self.observed_compaction_events == 0
-                and self.observed_call_count == 0
                 and has_saved_conversation
                 and not has_pending_turn1_briefing(self)
             ):
-                self.base_workflow.hydrate_member_prompt_trace(self)
                 if (
-                    self.last_observed_prompt_tokens > 0
-                    or self.observed_compaction_events > 0
-                    or self.observed_call_count > 0
+                    not self.model_verified
+                    and self.last_observed_prompt_tokens == 0
+                    and self.observed_compaction_events == 0
+                    and self.observed_call_count == 0
                 ):
-                    _, seeded_digest, _, seeded_text = read_operator_intent_snapshot(
-                        self.resolve_operator_intent_session_dir()
-                    )
-                    if seeded_digest:
-                        self.delivered_operator_intent_digest = seeded_digest
-                        self.delivered_operator_intent_blocks = (
-                            read_operator_intent_block_signatures(seeded_text)
-                        )
+                    self.base_workflow.hydrate_member_prompt_trace(self)
+                self.hydrate_operator_intent_delivery_if_needed()
             handoff_already_in_transcript = (
                 previous_prompt_accepted and previous_dispatched_handoff and has_saved_conversation
             )
@@ -2553,8 +2541,55 @@ class BaseAgent:
             self.base_workflow.publish_agent_states()
         return reset
 
+    def _commit_delivered_operator_intent(self) -> None:
+        """Latch and persist accepted `operator_intent.md` digest and block signatures on disk."""
+        updated = False
+        if self.last_dispatched_operator_intent_digest:
+            self.delivered_operator_intent_digest = self.last_dispatched_operator_intent_digest
+            self.last_dispatched_operator_intent_digest = ""
+            updated = True
+        if self.last_dispatched_operator_intent_blocks:
+            self.delivered_operator_intent_blocks = self.last_dispatched_operator_intent_blocks
+            self.last_dispatched_operator_intent_blocks = ()
+            updated = True
+        if (
+            updated
+            and self.delivered_operator_intent_digest
+            and not self.base_workflow.storage_abandoned
+        ):
+            persist_operator_intent_delivery(
+                self.base_workflow.session_directory,
+                self.workgroup.workgroup_name,
+                self.agent_name,
+                delivered_digest=self.delivered_operator_intent_digest,
+                delivered_blocks=self.delivered_operator_intent_blocks,
+                conversation_key=self.observed_conversation_key,
+                transcript_files=self.agent_runtime.conversation_files(),
+            )
+
+    def hydrate_operator_intent_delivery_if_needed(self) -> None:
+        """Restore the exact pre-pause delivered `operator_intent.md` digest for a saved conversation."""
+        if (
+            self.agent_runtime.operator_chat_owned
+            or self.delivered_operator_intent_digest
+            or has_pending_turn1_briefing(self)
+            or not self.agent_runtime.has_saved_conversation()
+        ):
+            return
+        restored_digest, restored_blocks = restore_operator_intent_delivery(
+            self.base_workflow.session_directory,
+            self.workgroup.workgroup_name,
+            self.agent_name,
+            intent_session_dir=self.resolve_operator_intent_session_dir(),
+            conversation_key=self.observed_conversation_key,
+            transcript_files=self.agent_runtime.conversation_files(),
+        )
+        if restored_digest:
+            self.delivered_operator_intent_digest = restored_digest
+            self.delivered_operator_intent_blocks = restored_blocks
+
     def clear_prompt_observation_state(self) -> None:
-        """Reset per-conversation prompt token, compaction, and handoff watermarks."""
+        """Reset per-conversation prompt token, compaction, intent-delivery, and handoff watermarks."""
         self.last_observed_prompt_tokens = 0
         self.peak_prompt_tokens = 0
         self.observed_compaction_events = 0
@@ -2568,6 +2603,12 @@ class BaseAgent:
         self.last_dispatched_operator_intent_digest = ""
         self.delivered_operator_intent_blocks = ()
         self.last_dispatched_operator_intent_blocks = ()
+        if not self.base_workflow.storage_abandoned:
+            clear_operator_intent_delivery(
+                self.base_workflow.session_directory,
+                self.workgroup.workgroup_name,
+                self.agent_name,
+            )
 
     async def refresh_tools_if_needed(self) -> bool:
         """Reconnect the live CLI in place when MCP tools, runtime config, or account profile changed."""
@@ -2719,10 +2760,8 @@ class BaseAgent:
         if not accepted and self.last_dispatched_compaction_reanchor:
             self.compaction_detected_since_last_step = True
         if turn_settled:
-            if accepted and self.last_dispatched_operator_intent_digest:
-                self.delivered_operator_intent_digest = self.last_dispatched_operator_intent_digest
-            if accepted and self.last_dispatched_operator_intent_blocks:
-                self.delivered_operator_intent_blocks = self.last_dispatched_operator_intent_blocks
+            if accepted:
+                self._commit_delivered_operator_intent()
             self.last_dispatched_operator_intent_digest = ""
             self.last_dispatched_operator_intent_blocks = ()
             if accepted and self.last_dispatched_handoff:

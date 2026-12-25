@@ -1638,6 +1638,7 @@ class BaseWorkflow(ABC):
                     call_count=trace.call_count,
                     conversation_key=trace.conversation_key,
                 )
+            agent.hydrate_operator_intent_delivery_if_needed()
 
     def record_ephemeral_member_usage(
         self,
