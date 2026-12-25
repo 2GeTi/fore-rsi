@@ -30,6 +30,7 @@ from statistics import median
 from typing import TYPE_CHECKING, cast
 
 import psutil
+from loguru import logger
 
 from forersi.agent_runtimes.usage import SessionUsageSummary, format_token_count, format_usd
 from forersi.config import WorkflowConfig
@@ -121,6 +122,7 @@ class _SessionTelemetryContext:
     exploration_policy: task_state.ExplorationCadencePolicy = field(
         default_factory=task_state.ExplorationCadencePolicy
     )
+    pool_read_error: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -194,6 +196,11 @@ def build_zero_prose_telemetry_header(
         *_build_screen1_footprint_lines(ctx, pulses=pulses, review_tree_delta=review_tree_delta),
         f"- {runtime_txt}. Settled candidate promotions: {promo}.",
     ]
+    if ctx.pool_read_error:
+        lines.append(
+            f"- Storage warning (`explorations/lineage.sqlite3`): read failed ({ctx.pool_read_error}); "
+            "exploration items could not be loaded from SQLite."
+        )
 
     cur_elapsed = float(ctx.eff_budget.effective_elapsed_seconds or ctx.usage.active_seconds or 0.0)
     if show_eval:
@@ -901,10 +908,17 @@ def _load_session_telemetry_context(
     """Load `ExplorationPool`, usage, merged budget, landmarks, and workflow capabilities once."""
     resolved = session_directory.expanduser().resolve()
     pool: ExplorationPool | None = None
+    res_items: tuple[ExplorationItem, ...] = tuple(items) if items is not None else ()
+    pool_read_error: str | None = None
     if (resolved / pool_mod.EXPLORATIONS_DIR_NAME / pool_mod.EXPLORATION_DB_FILENAME).is_file():
-        with suppress(OSError, sqlite3.Error, ValueError):
+        try:
             pool = ExplorationPool(resolved, read_only=True)
-    res_items = tuple(items) if items is not None else (tuple(pool.list()) if pool else ())
+            if items is None:
+                res_items = tuple(pool.list())
+        except (OSError, sqlite3.Error, ValueError) as error:
+            pool = None
+            pool_read_error = f"{type(error).__name__}: {' '.join(str(error).split())}"
+            logger.warning("Could not read ExplorationPool at {}: {}", resolved, error)
     by_id = {it.exploration_id: it for it in res_items if it.exploration_id is not None}
     settled = tuple(
         it
@@ -1050,6 +1064,7 @@ def _load_session_telemetry_context(
         kbs_dir,
         kb_slugs,
         exp_policy,
+        pool_read_error,
     )
 
 

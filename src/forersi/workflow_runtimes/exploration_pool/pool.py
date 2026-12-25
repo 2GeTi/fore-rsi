@@ -1474,6 +1474,20 @@ class ExplorationPool:
                 self.cached_token = database_commit_token(self.database_path)
                 return self.cached_all_items
             return ()
+        if (
+            self.read_only
+            and not require_db
+            and token is not None
+            and token[1] == 0
+            and token[4] == 0
+        ):
+            # Concurrent writer created a 0-byte `lineage.sqlite3` before committing `initialize_schema`.
+            self.cached_token = None
+            self.cached_all_items = ()
+            self.cached_items_by_id = {}
+            self.cached_catalog = None
+            self.cached_catalog_landmarks = None
+            return ()
         if token is not None and token == self.cached_token:
             return self.cached_all_items
         with self.connection() as database:
