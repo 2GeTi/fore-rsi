@@ -23,9 +23,10 @@ from forersi.utils.paths import write_private_text
 from forersi.workflow_runtimes.task_state import normalize_budget_harness_key
 
 from .inspection import (
+    ISOLATED_PROFILE_HARNESSES,
     default_harness_config_dir,
     inspect_profile_directory,
-    read_agy_account_email,
+    resolve_host_home,
 )
 
 __all__ = [
@@ -333,13 +334,8 @@ def _current_default_profile_identity(
     home: Path | None = None,
 ) -> str:
     """Return a normalized non-empty identity/fingerprint for the live `default` login, or `''`."""
-    resolved_home = (home or Path.home()).expanduser()
-    if normalized_harness == "antigravity":
-        return read_agy_account_email(
-            resolved_home,
-            explicit_home=(home is not None),
-        ).strip().lower()
-    if normalized_harness in ("codex", "claude", "pi"):
+    resolved_home = resolve_host_home(home)
+    if normalized_harness in ISOLATED_PROFILE_HARNESSES:
         default_dir = default_harness_config_dir(normalized_harness, home=resolved_home)
         info = inspect_profile_directory(
             normalized_harness,

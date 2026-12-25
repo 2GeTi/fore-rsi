@@ -248,7 +248,7 @@ Launch `forersi` interactively once to follow guided terminal sign-in for any un
 | `pi` | Built-in provider selector (subscription OAuth such as Google AI Ultra or ChatGPT Codex, plus API keys) | `PI_API_KEYS` (`provider:key` pool), or single-provider `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `DEEPSEEK_API_KEY`, `OPENROUTER_API_KEY`, `MOONSHOT_API_KEY`, `GEMINI_API_KEY`, `GOOGLE_API_KEY`, `XAI_API_KEY`, `MISTRAL_API_KEY`, `GROQ_API_KEY` | `PI_CODING_AGENT_DIR` |
 | `codex` | Browser login, device code, or API key | `OPENAI_API_KEY`, `OPENAI_API_KEYS`, or `codex login --with-api-key` | `CODEX_HOME` |
 | `claude` | Claude subscription or Console OAuth | `ANTHROPIC_API_KEY`, `ANTHROPIC_API_KEYS`, or `CLAUDE_CODE_OAUTH_TOKEN` | `CLAUDE_CONFIG_DIR` |
-| `agy` | Antigravity sign-in or Gemini API key | `GEMINI_API_KEY`, `GEMINI_API_KEYS`, or `AGY_ADC_AUTH=true` with `gcloud` ADC | Default user config |
+| `agy` | Antigravity sign-in (`agy login`) or Gemini API key | `GEMINI_API_KEY`, `GEMINI_API_KEYS`, or `AGY_ADC_AUTH=true` with `gcloud` ADC | Isolated account profiles (file-backed OAuth) |
 
 When a model name exists on both a Pi subscription plan and an API-key catalog, prefix it with the provider ID, such as `google-ai-ultra/gemini-4-carbon` or `openai-codex/gpt-5.4`. Passing `provider/model` on `pi` routes pre-launch authentication directly to that subscription provider without ambiguity.
 
@@ -298,10 +298,9 @@ ForeRSI tracks session spend separately from provider account balances so you ca
 
 ### Manage multiple accounts and check quota
 
-In a running or resumable local session, focus `Work progress` and press `b` to open the Accounts & Budgets panel (completed root sessions and `--ssh` mirrors skip local balance queries):
+In a running or resumable local session, focus `Work progress` and press `b` or `a` to open the Accounts & Budgets panel (completed root sessions and `--ssh` mirrors skip local balance queries):
 
-- Directory-isolated profiles: Clicking add-account under Codex, Claude Code, or Pi runs native CLI login inside an isolated profile directory without touching host-wide credentials. Profiles activate only after login finishes, and running agents pick up account switches between turns while keeping their chat history.
-- Antigravity OS Keychain login: Desktop Antigravity keeps a single OS Keychain session, so clicking switch runs `agy acp --login` in place and refreshes running members on their next turn.
+- Directory-isolated profiles: Clicking add-account under Antigravity, Codex, Claude Code, or Pi runs native CLI login inside an isolated profile directory without overwriting host-wide credentials. Antigravity profiles store file-backed CLI OAuth tokens separately from the Desktop `Antigravity.app` Keychain while sharing SSH config, global skills, and conversation history, so you can keep one account signed in on Desktop while ForeRSI runs or rotates across other saved CLI accounts. Profiles activate once login finishes, and running agents switch between turns while keeping their conversation history.
 - Subscription windows and API balances: Displays rolling remaining percentages and reset timestamps for Codex, Claude Code, and Antigravity, plus live API balances for Pi when standard DeepSeek, OpenRouter, or Moonshot keys are active.
 - Cached queries: Readings cache locally for 5 minutes with zero background polling while closed; click the refresh button inside the panel to re-query immediately.
 
@@ -352,7 +351,7 @@ Pausing a session via `[|| Pause]` (or when a budget or API quota limit pauses e
 
 When a session pauses after reaching its active runtime, USD (default `$80`), or token budget cap, reopen `forersi --session nightly-run` and click one of the `+Resume` buttons in the top bar (or press `b` to set custom limits in Accounts & Budgets and resume); alternatively, run `forersi resume --session nightly-run` and ask the Coordinator in chat to raise the budget (note that CLI `--budget` applies only to `forersi check`).
 
-When Codex, Claude Code, or Pi hits a quota allowance or an expired OAuth grant on an isolated profile, ForeRSI rotates to the next healthy saved account on that backend before shifting slots to fallback models. If no healthy backup account or fallback model remains, the session pauses in place while keeping each member's original name, conversation history, and active leases intact so resuming after an account switch or quota reset continues directly in the same member slots. Auto-resume defaults to off; when enabled via `--auto-resume-on-quota-reset` or the panel toggle, ForeRSI also recovers active members automatically after unexpected host process kills, while respecting manual pauses and `forersi stop`.
+When Antigravity, Codex, Claude Code, or Pi hits a quota allowance or an expired OAuth grant on a saved profile, ForeRSI rotates to the next healthy saved account on that backend before shifting slots to fallback models. If no healthy backup account or fallback model remains, the session pauses in place while keeping each member's original name, conversation history, and active leases intact so resuming after an account switch or quota reset continues directly in the same member slots. Auto-resume defaults to off; when enabled via `--auto-resume-on-quota-reset` or the panel toggle, ForeRSI also recovers active members automatically after unexpected host process kills, while respecting manual pauses and `forersi stop`.
 
 When launched interactively on a desktop terminal without inline Kitty PNG support, ForeRSI hands off automatically to Ghostty, Kitty, or WezTerm if installed (WezTerm on Windows) for smooth mouse support and inline charts. Export `FORERSI_HOST_TERMINAL=current` to stay in your current terminal.
 
@@ -456,7 +455,7 @@ Keyboard shortcuts when `Work progress` is focused:
 | `-`, `0`, `+` or `=` | Zoom out, reset to 100%, or zoom in on the graph (or click the divider zoom buttons) |
 | `h` / `l` or `[` / `]` | Pan horizontally across the graph; hold Shift (`H` / `L`) for larger steps |
 | `o` / `c` / `m` / `k` | Switch the lower detail pane between Overview, Cost & usage, Message space, and Task knowledge (selecting a card adds Proposal, Experiments, or Watchdog report tabs) |
-| `b` | Open the Accounts & Budgets modal |
+| `b` or `a` | Open the Accounts & Budgets modal |
 | `r` or `R` | Resume a paused or interrupted session from its latest checkpoint, or confirm an in-place conversation refresh when a live idle Coordinator reaches the compaction rotation threshold |
 | `Esc` or `Backspace` | Return from an inner session view to its parent session |
 | `Ctrl+B` then `q` | Detach back to your shell while keeping active agents running |

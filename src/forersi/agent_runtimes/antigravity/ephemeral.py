@@ -16,6 +16,7 @@ from uuid import UUID
 
 from mcp.server.mcpserver.exceptions import ToolError
 
+from forersi.agent_runtimes.account_profiles import resolve_host_home
 from forersi.agent_runtimes.ephemeral import (
     DEFAULT_EPHEMERAL_TIMEOUT_SECONDS,
     EphemeralSubagentResult,
@@ -236,12 +237,12 @@ async def run_agy_ephemeral_subagent(
         return replace(parsed, timed_out=True)
     if error_detail is not None:
         if is_agy_session_auth_error(error_detail):
-            invalidate_agy_headless_auth(executable)
+            invalidate_agy_headless_auth(executable, environment=env)
         raise ToolError(f"Ephemeral `agy -p` returned an error: {error_detail}")
     if code != 0 and not parsed.output:
         detail = (stderr or stdout).strip()[-1200:] or f"exit status {code}"
         if is_agy_session_auth_error(detail):
-            invalidate_agy_headless_auth(executable)
+            invalidate_agy_headless_auth(executable, environment=env)
         raise ToolError(f"Ephemeral `agy -p` failed: {detail}")
     return parsed
 
@@ -263,7 +264,7 @@ def delete_agy_conversations(
         return
     session_ids.update(discover_agy_descendant_ids(tuple(session_ids), agy_dir=agy_dir))
 
-    native_root = Path.home() / ".gemini"
+    native_root = resolve_host_home() / ".gemini"
     for store in ("antigravity-cli", "antigravity"):
         store_root = native_root / store
         conv_root = store_root / "conversations"

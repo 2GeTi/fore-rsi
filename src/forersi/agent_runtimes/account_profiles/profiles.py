@@ -12,8 +12,7 @@ from dataclasses import dataclass, replace
 from hashlib import sha256
 from pathlib import Path
 
-from forersi.config import user_state_dir
-from forersi.utils.paths import remove_directory_tree, write_private_text
+from forersi.utils.paths import write_private_text
 from forersi.workflow_runtimes.task_state import normalize_budget_harness_key
 
 from .inspection import (
@@ -22,7 +21,6 @@ from .inspection import (
     LocalHarnessAccountSnapshot,
     configured_pi_providers,
     default_harness_config_dir,
-    inspect_antigravity_account,
     inspect_profile_directory,
     read_json_dict,
     resolve_harness_cli_installed,
@@ -32,9 +30,9 @@ from .provisioning import (
     active_account_profile_id,
     is_promoted_profile_dir,
     isolated_profiles_directory,
+    remove_isolated_profile_storage,
     resolve_effective_profile_id,
     resolve_profile_config_dir,
-    run_claude_isolated_logout,
     sync_isolated_profile_links,
     write_active_profile_marker,
 )
@@ -78,11 +76,6 @@ def inspect_local_harness_account(
 ) -> LocalHarnessAccountSnapshot:
     """Inspect CLI installation and credential state for `profile_id` (or active profile) in `<3ms`."""
     normalized = normalize_budget_harness_key(harness_key)
-    if normalized == "antigravity":
-        state_dir = (
-            (home.expanduser() / ".local/state/forersi") if home is not None else user_state_dir()
-        )
-        return inspect_antigravity_account(home=home, state_directory=state_dir)[0]
     cli_installed = resolve_harness_cli_installed(normalized, home=home)
     effective_id = resolve_effective_profile_id(normalized, profile_id, home)
     if effective_id == SIGNED_OUT_PROFILE_ID:
@@ -93,7 +86,11 @@ def inspect_local_harness_account(
     info = inspect_profile_directory(
         normalized, config_dir, is_default=(effective_id == "default"), home=home
     )
-    signed_in = (cli_installed and info.signed_in) if normalized == "pi" else info.signed_in
+    signed_in = (
+        (cli_installed and info.signed_in)
+        if normalized in ("antigravity", "pi")
+        else info.signed_in
+    )
     explicit_label = str(
         read_json_dict(config_dir / PROFILE_METADATA_FILENAME).get("label") or ""
     ).strip()
@@ -117,13 +114,7 @@ def inspect_local_harness_account(
 def account_key(harness: str, *, profile_id: str | None = None, home: Path | None = None) -> str:
     """Return a SHA-256 cache digest for the active or specified profile's OAuth credentials."""
     normalized = normalize_budget_harness_key(harness)
-    if normalized == "antigravity":
-        state_dir = (
-            (home.expanduser() / ".local/state/forersi") if home is not None else user_state_dir()
-        )
-        seed = inspect_antigravity_account(home=home, state_directory=state_dir)[1]
-        return sha256(seed.encode()).hexdigest() if seed else ""
-    if normalized not in ("codex", "claude") or not resolve_harness_cli_installed(
+    if normalized not in ("antigravity", "codex", "claude") or not resolve_harness_cli_installed(
         normalized, home=home
     ):
         return ""
@@ -378,14 +369,12 @@ def finalize_staged_account_profile(
     """Promote `staging_dir` in place without renaming it, preserving OS Keychain path hashes."""
     normalized = normalize_budget_harness_key(harness_key)
     if normalized not in ISOLATED_PROFILE_HARNESSES or not staging_dir.is_dir():
-        remove_directory_tree(staging_dir, ignore_errors=True)
+        remove_isolated_profile_storage(normalized, staging_dir, home=home)
         return None
     final_dir = staging_dir.resolve()
     staged_info = inspect_profile_directory(normalized, final_dir, is_default=False, home=home)
     if not staged_info.signed_in:
-        if normalized == "claude":
-            run_claude_isolated_logout(final_dir, home=home)
-        remove_directory_tree(final_dir, ignore_errors=True)
+        remove_isolated_profile_storage(normalized, final_dir, home=home)
         return None
 
     default_dir = default_harness_config_dir(normalized, home=home)
@@ -442,10 +431,8 @@ def finalize_staged_account_profile(
         else ""
     )
     if matched_dir is not None:
-        if normalized == "claude":
-            run_claude_isolated_logout(matched_dir, home=home)
         clear_profile_quota_exhaustion(normalized, matched_dir.name)
-        remove_directory_tree(matched_dir, ignore_errors=True)
+        remove_isolated_profile_storage(normalized, matched_dir, home=home)
 
     now = time.time()
     promoted_dirs = [
@@ -525,10 +512,8 @@ def delete_account_profile(harness_key: str, profile_id: str, *, home: Path | No
         return False
     if not (target_dir := isolated_profiles_directory(normalized) / clean_id).is_dir():
         return False
-    if normalized == "claude":
-        run_claude_isolated_logout(target_dir, home=home)
     was_active = active_account_profile_id(normalized, home=home) == clean_id
-    remove_directory_tree(target_dir, ignore_errors=True)
+    remove_isolated_profile_storage(normalized, target_dir, home=home)
     clear_profile_quota_exhaustion(normalized, clean_id)
     if was_active:
         remaining = list_account_profiles(normalized, home=home)

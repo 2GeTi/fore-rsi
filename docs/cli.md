@@ -94,7 +94,7 @@ Inside an attached workspace, click the detach button in the sidebar footer or p
 | `--static-only` | `False` | Valid with `forersi check` only: run zero-token static contract and compiler checks and exit immediately |
 | `--allow-risk` | `False` | Valid with `forersi check` only: exit `0` instead of `3` when Layer 2 reports `RISK` findings with zero `BLOCKED` pillars |
 | `--timeout SECONDS` | None | Valid with `forersi check` only: wall-clock timeout in seconds for the Layer 2 read-only source walkthrough (uses the built-in limit when omitted) |
-| `--budget USD` | None | Valid with `forersi check` on `pi` only: stop Layer 2 once estimated spend exceeds `USD` (task session runtime, USD, and token budgets live in `--task` or the `b` Accounts & Budgets panel) |
+| `--budget USD` | None | Valid with `forersi check` on `pi` only: stop Layer 2 once estimated spend exceeds `USD` (task session runtime, USD, and token budgets live in `--task` or the `b` / `a` Accounts & Budgets panel) |
 
 ## Workflow and agent options
 

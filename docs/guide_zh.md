@@ -246,7 +246,7 @@ ForeRSI 原生调度 Pi、OpenAI Codex、Claude Code 与 Google Antigravity 四�
 | `pi` | 内置供应商选择界面（支持 Google AI Ultra、ChatGPT Codex 等订阅 OAuth 与各家 API Key） | `PI_API_KEYS`（`provider:key` 多密钥池），或单供应商 `OPENAI_API_KEY`、`ANTHROPIC_API_KEY`、`DEEPSEEK_API_KEY`、`OPENROUTER_API_KEY`、`MOONSHOT_API_KEY`、`GEMINI_API_KEY`、`GOOGLE_API_KEY`、`XAI_API_KEY`、`MISTRAL_API_KEY`、`GROQ_API_KEY` | `PI_CODING_AGENT_DIR` |
 | `codex` | 浏览器登录、设备码或 API Key | `OPENAI_API_KEY`、`OPENAI_API_KEYS` 或先执行 `codex login --with-api-key` | `CODEX_HOME` |
 | `claude` | Claude 订阅账号或 Console OAuth | `ANTHROPIC_API_KEY`、`ANTHROPIC_API_KEYS` 或 `CLAUDE_CODE_OAUTH_TOKEN` | `CLAUDE_CONFIG_DIR` |
-| `agy` | Antigravity 登录或 Gemini Key | `GEMINI_API_KEY`、`GEMINI_API_KEYS`，或设 `AGY_ADC_AUTH=true` 使用 `gcloud` ADC | 默认用户配置目录 |
+| `agy` | Antigravity 登录（`agy login`）或 Gemini Key | `GEMINI_API_KEY`、`GEMINI_API_KEYS`，或设 `AGY_ADC_AUTH=true` 使用 `gcloud` ADC | 面板多账号隔离目录（文件令牌） |
 
 在 `pi` 后端下，若订阅计划与按量 API 同时提供同名模型，建议写成 `google-ai-ultra/gemini-4-carbon` 或 `openai-codex/gpt-5.4` 这类带供应商前缀的标识。启动前核验凭据时会直接定位到对应订阅通道，避免多供应商同名模型产生歧义。
 
@@ -296,10 +296,9 @@ ForeRSI 将单场会话的账单消耗与账号剩余额度分开记录，支持
 
 ### 多账号管理与查看账号额度
 
-在本地运行中或可恢复的会话里，切到 `Work progress` 按 `b` 可打开账号与预算面板（已结束的根会话与 `--ssh` 远程镜像不查本机账号余量）：
+在本地运行中或可恢复的会话里，切到 `Work progress` 按 `b` 或 `a` 可打开账号与预算面板（已结束的根会话与 `--ssh` 远程镜像不查本机账号余量）：
 
-- 目录隔离多账号：在 Codex、Claude Code 与 Pi 下点击新增账号按钮，会在独立配置目录中调用原生 CLI 登录，不改动宿主机全局默认凭据。登录完成后新账号才会生效；运行中的成员在回合边界自动切换并保留原有对话历史。
-- Antigravity 钥匙串换号：桌面端使用操作系统钥匙串保存单实例登录态，点击换号按钮会原地运行 `agy acp --login`，并在各成员下一轮启动时热生效。
+- 目录隔离多账号：在 Antigravity、Codex、Claude Code 与 Pi 下点击新增账号按钮，会在独立配置目录中调用原生 CLI 登录，不覆盖宿主机默认凭据。其中 Antigravity 采用文件存储 CLI 令牌，与桌面端 `Antigravity.app` 的系统钥匙串相互独立，同时继续共享本机 SSH 配置、全局技能与历史会话记录，方便你在桌面客户端保持常用账号在线的同时让 ForeRSI 独立绑定或轮换其他账号。新账号在登录完成后生效，运行中的成员在回合边界自动切换并保留原有对话历史。
 - 额度与 API 余额：面板展示 Codex、Claude Code 与 Antigravity 的滚动窗口剩余比例与重置时刻；当 Pi 启用标准 DeepSeek、OpenRouter 或 Moonshot 密钥时，同步展示可用余额。
 - 本地缓存刷新：查询结果在本地缓存 5 分钟，关闭面板后不会在后台轮询；需要最新读数时点击面板内的刷新按钮。
 
@@ -350,7 +349,7 @@ forersi --session nightly-run
 
 当会话因触达活跃时长、美元（默认 `$80`）或 Token 预算上限而暂停时，运行 `forersi --session nightly-run` 打开面板点击顶部提示栏的一键追加恢复按钮（或按 `b` 在账号与预算面板输入新上限并恢复）；也可以运行 `forersi resume --session nightly-run` 后在聊天窗让 Coordinator 上调预算（命令行的 `--budget` 参数仅用于 `forersi check` 预检）。
 
-当 Codex、Claude Code 或 Pi 的隔离账号触发额度上限或短期 OAuth 授权到期时，ForeRSI 会优先切换到同一后端仍有余量的备选账号，全部备选账号不可用后再递补同角色的后备模型；若当前没有可用的后备账号或后备模型，整场会话会保留各成员原有的名称、对话历史与在途实验租约原地暂停，换号或额度重置后恢复运行时直接在原成员槽位上接着往下跑。自动续跑默认关闭；开启 `--auto-resume-on-quota-reset` 或面板开关后，若宿主进程遭遇意外强杀也会从最新断点自动拉起，但不会误重启你手动暂停或用 `forersi stop` 停下的会话。
+当 Antigravity、Codex、Claude Code 或 Pi 的已保存账号触发额度上限或短期 OAuth 授权到期时，ForeRSI 会优先切换到同一后端仍有余量的备选账号，全部备选账号不可用后再递补同角色的后备模型；若当前没有可用的后备账号或后备模型，整场会话会保留各成员原有的名称、对话历史与在途实验租约原地暂停，换号或额度重置后恢复运行时直接在原成员槽位上接着往下跑。自动续跑默认关闭；开启 `--auto-resume-on-quota-reset` 或面板开关后，若宿主进程遭遇意外强杀也会从最新断点自动拉起，但不会误重启你手动暂停或用 `forersi stop` 停下的会话。
 
 在本机桌面从不支持 Kitty 内联 PNG 图表的终端启动交互会话时，若系统装有 Ghostty、Kitty 或 WezTerm（Windows 下为 WezTerm），ForeRSI 会自动切到该图形终端以支持顺滑鼠标操作与内联图表；希望留在当前终端时，启动前设置 `FORERSI_HOST_TERMINAL=current`。
 
@@ -454,7 +453,7 @@ forersi resume --session /data/runs/sglang-round1
 | `-`、`0`、`+` 或 `=` | 缩小、还原 100% 比例或放大上方图谱（也可点击分隔横线上的缩放按钮） |
 | `h` / `l` 或 `[` / `]` | 左右平移探索图；按大写 `H` / `L` 以大步长快速平移 |
 | `o` / `c` / `m` / `k` | 在下方详情区切换概览、成本与用量、消息空间与任务知识库（选中节点卡片时额外展示方案、实验或巡查报告页） |
-| `b` | 打开账号与预算管理面板 |
+| `b` 或 `a` | 打开账号与预算管理面板 |
 | `r` 或 `R` | 从断点恢复已暂停或意外中断的会话；当运行中且空闲的 Coordinator 达到多次压缩换新水位时，按 `R` 可在确认后原位无损换新对话窗口 |
 | `Esc` 或 `Backspace` | 从子会话视图返回上一级父会话 |
 | `Ctrl+B` 松开再按 `q` | 退回当前 Shell 并保持运行中的团队继续在后台工作 |

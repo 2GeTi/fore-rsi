@@ -381,7 +381,13 @@ async def query_account_windows(
         match = re.match(r"v?(\d+)\.(\d+)\.(\d+)\b", version.strip())
         if timed_out or code or not match or tuple(map(int, match.groups())) < (2, 1, 273):
             return []
-    environment = agy_probe_environment(os.environ) if harness == "antigravity" else claude_env
+    environment = (
+        apply_harness_profile_environment(
+            "antigravity", agy_probe_environment(os.environ), profile_id=profile_id
+        )
+        if harness == "antigravity"
+        else claude_env
+    )
     stdout, _, code, timed_out = await run_headless_cli(
         [str(executable), *arguments],
         cwd=home,

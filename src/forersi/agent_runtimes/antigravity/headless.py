@@ -158,7 +158,7 @@ async def run_agy_headless_turn_loop(runtime: AntigravityAgentRuntime) -> None:
                     elif runtime.pending_delivery is not None:
                         runtime.failure = "Antigravity exited before starting the turn."
                     if is_agy_session_auth_error(runtime.failure):
-                        invalidate_agy_headless_auth(executable)
+                        invalidate_agy_headless_auth(executable, environment=env)
                         runtime.notify_auth_required(True)
                 if runtime.failure is not None or (
                     not runtime.has_ready_steers and not runtime.queue

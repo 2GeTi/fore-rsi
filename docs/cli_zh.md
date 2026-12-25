@@ -94,7 +94,7 @@ forersi stop --ssh gpu-box --session sglang-opt
 | `--static-only` | `False` | 仅在 `forersi check` 中有效：执行零 Token 跨语言静态契约核验后立即退出 |
 | `--allow-risk` | `False` | 仅在 `forersi check` 中有效：当第 2 层无 `BLOCKED` 阻断但存在 `RISK` 条件性风险时，按退出码 `0` 放行而非默认退出码 `3` |
 | `--timeout SECONDS` | 无 | 仅在 `forersi check` 中有效：第 2 层只读源码挂载走查的总挂钟秒数上限，省略时沿用内置超时 |
-| `--budget USD` | 无 | 仅在 `forersi check` 搭配 `pi` 后端时有效：预估花费超出 `USD` 美元上限即停止第 2 层预检（任务会话的时长、美元与 Token 预算在 `--task` 任务书或面板 `b` 账号与预算中设置） |
+| `--budget USD` | 无 | 仅在 `forersi check` 搭配 `pi` 后端时有效：预估花费超出 `USD` 美元上限即停止第 2 层预检（任务会话的时长、美元与 Token 预算在 `--task` 任务书或面板 `b` / `a` 账号与预算中设置） |
 
 ## 工作流与 Agent 参数
 

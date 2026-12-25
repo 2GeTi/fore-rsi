@@ -73,7 +73,7 @@ HARNESS_PROVIDER_TITLES: dict[str, str] = {
     "pi": "Pi Agent",
 }
 NATIVE_LOGIN_HINTS: dict[str, str] = {
-    "antigravity": "agy acp --login",
+    "antigravity": "agy login",
     "codex": "codex login",
     "claude": "claude auth login",
     "pi": "pi auth login <provider>",
@@ -334,9 +334,6 @@ def probe_harness_account_status(
             else:
                 base = "✓ API Key" if is_zh else "✓ API key"
             email_suffix = ""
-        elif explicit_oauth and normalized == "antigravity":
-            base = "✓ OAuth 订阅" if is_zh else "✓ OAuth"
-            email_suffix = f" ({mask_email_short(snapshot.identity)})" if snapshot.identity else ""
         else:
             api_only = (
                 not explicit_oauth

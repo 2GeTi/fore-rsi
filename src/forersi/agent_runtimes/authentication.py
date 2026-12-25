@@ -15,7 +15,6 @@ from pathlib import Path
 
 from forersi.agent_runtimes.account_profiles import (
     AUTH_PROBE_CACHE_FILENAME,
-    HARNESS_DIR_ENV_VAR,
     ISOLATED_PROFILE_HARNESSES,
     PROFILE_METADATA_FILENAME,
     SIGNED_OUT_PROFILE_ID,
@@ -27,11 +26,11 @@ from forersi.agent_runtimes.account_profiles import (
     inspect_local_harness_account,
     prepare_staged_login_directory,
     read_json_dict,
-    run_claude_isolated_logout,
+    remove_isolated_profile_storage,
 )
 from forersi.agent_runtimes.account_profiles.provisioning import write_active_profile_marker
 from forersi.config import CanonicalHarness, user_state_dir
-from forersi.utils.paths import remove_directory_tree, write_private_text
+from forersi.utils.paths import write_private_text
 from forersi.utils.process import BACKGROUND_PROCESS_FLAGS
 from forersi.workflow_runtimes.task_state import normalize_budget_harness_key
 
@@ -261,13 +260,10 @@ async def run_isolated_or_default_sign_in(
     try:
         if use_staged:
             staging_dir = prepare_staged_login_directory(harness_name)
-            child_env = apply_harness_profile_environment(
-                harness_name, profile_id=SIGNED_OUT_PROFILE_ID
-            )
-            child_env[HARNESS_DIR_ENV_VAR[harness_name]] = str(staging_dir)
+            child_env = apply_harness_profile_environment(harness_name, staging_dir=staging_dir)
         else:
             child_env = apply_harness_profile_environment(harness_name, profile_id="default")
-            if harness_name in HARNESS_DIR_ENV_VAR and harness_name != "claude":
+            if harness_name != "claude":
                 default_harness_config_dir(harness_name).mkdir(
                     mode=0o700, parents=True, exist_ok=True
                 )
@@ -295,9 +291,7 @@ async def run_isolated_or_default_sign_in(
             and staging_dir.exists()
             and not (staging_dir / PROFILE_METADATA_FILENAME).is_file()
         ):
-            if harness_name == "claude":
-                run_claude_isolated_logout(staging_dir)
-            remove_directory_tree(staging_dir, ignore_errors=True)
+            remove_isolated_profile_storage(harness_name, staging_dir)
 
 
 def stat_mtime_ns(path: Path) -> int:

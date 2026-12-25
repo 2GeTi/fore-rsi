@@ -70,6 +70,7 @@ from forersi.utils.terminal import (
     terminal_executable,
 )
 from forersi.workflow_runtimes.session_location import CONTEXT_SCOPE_ROOT_ENV
+from forersi.workflow_runtimes.task_state import normalize_budget_harness_key
 
 type MessageDeliveryMode = Literal["queue", "steer"]
 
@@ -1933,7 +1934,7 @@ class AgentRuntime(ABC):
         """Verify `can_open_standby`, rotating to an authenticated backup profile when eligible."""
         if await cls.can_open_standby(model=model, session_dir=session_dir):
             return True
-        harness_key = cls.harness_name
+        harness_key = normalize_budget_harness_key(cls.harness_name)
         if harness_key not in ISOLATED_PROFILE_HARNESSES:
             return False
         current_id = active_account_profile_id(harness_key)
@@ -2013,7 +2014,8 @@ class AgentRuntime(ABC):
         tried_profiles: set[str] = set()
         burst_retries = 0
         key_failover_retries = 0
-        harness_key = cls.harness_name
+        harness_name = cls.harness_name
+        harness_key = normalize_budget_harness_key(harness_name)
         supports_profiles = harness_key in ISOLATED_PROFILE_HARNESSES
         inferred_session = infer_enclosing_session_dir(
             (context_scope_root, cwd, *extra_directories)
@@ -2036,7 +2038,7 @@ class AgentRuntime(ABC):
                     return merge_ephemeral_results(
                         prior_usage,
                         EphemeralSubagentResult(
-                            harness=harness_key,
+                            harness=harness_name,
                             model=model,
                             output="",
                             timed_out=True,
@@ -2063,14 +2065,14 @@ class AgentRuntime(ABC):
                         return merge_ephemeral_results(
                             prior_usage,
                             EphemeralSubagentResult(
-                                harness=harness_key,
+                                harness=harness_name,
                                 model=model,
                                 output="",
                                 timed_out=True,
                             ),
                         )
                     raise RuntimeError(
-                        f"Timed out resolving effective {harness_key} model before USD budget check."
+                        f"Timed out resolving effective {harness_name} model before USD budget check."
                     ) from exc
                 if resolved_model is None or resolve_model_pricing(resolved_model) is None:
                     clean_requested = model.strip() if model and model.strip() else None
@@ -2080,7 +2082,7 @@ class AgentRuntime(ABC):
                         else (
                             repr(clean_requested)
                             if clean_requested
-                            else f"default {harness_key} model"
+                            else f"default {harness_name} model"
                         )
                     )
                     raise unpriced_budget_model_error(model_label)
@@ -2099,7 +2101,7 @@ class AgentRuntime(ABC):
                         return merge_ephemeral_results(
                             prior_usage,
                             EphemeralSubagentResult(
-                                harness=harness_key,
+                                harness=harness_name,
                                 model=resolved_model or model,
                                 output="",
                                 timed_out=True,
@@ -2157,7 +2159,7 @@ class AgentRuntime(ABC):
                     return merge_ephemeral_results(
                         prior_usage,
                         EphemeralSubagentResult(
-                            harness=harness_key,
+                            harness=harness_name,
                             model=model,
                             output="",
                             timed_out=True,
@@ -2176,7 +2178,7 @@ class AgentRuntime(ABC):
                         logger.warning(
                             "Ephemeral {} subagent hit per-minute burst rate limit on profile '{}' "
                             "(retry {}/4 in {:.0f}s): {}",
-                            harness_key,
+                            harness_name,
                             current_profile,
                             burst_retries,
                             retry_delay,

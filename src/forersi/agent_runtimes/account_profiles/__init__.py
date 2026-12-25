@@ -6,6 +6,9 @@
 from __future__ import annotations
 
 from .inspection import (
+    AGY_FILE_TOKEN_FILENAME,
+    AGY_FORCE_FILE_TOKEN_ENV,
+    AGY_UNIFIED_TOKEN_FILENAME,
     AUTH_PROBE_CACHE_FILENAME,
     CLAUDE_SECRET_ENV_KEYS,
     HARNESS_DIR_ENV_VAR,
@@ -13,6 +16,7 @@ from .inspection import (
     PI_AMBIENT_KEY_ENV_VARS,
     SIGNED_OUT_PROFILE_ID,
     adapt_pi_google_model_provider,
+    agy_profile_credential_paths,
     configured_pi_providers,
     default_harness_config_dir,
     find_claude_cli,
@@ -20,8 +24,8 @@ from .inspection import (
     has_local_pi_credentials,
     infer_harnesses_from_quota_text,
     profile_config,
-    read_agy_account_email,
     read_json_dict,
+    resolve_host_home,
 )
 from .key_probes import (
     ApiKeyProbeError,
@@ -51,11 +55,15 @@ from .provisioning import (
     active_account_profile_id,
     active_account_profile_stamp,
     apply_harness_profile_environment,
+    ensure_agy_wrapper_home,
     harness_launch_environment_overrides,
     is_known_local_claude_profile,
+    isolated_profiles_directory,
     prepare_staged_login_directory,
+    remove_isolated_profile_storage,
     resolve_profile_config_dir,
     run_claude_isolated_logout,
+    seed_default_agy_file_token,
     sync_isolated_profile_links,
 )
 from .quota_state import (
@@ -109,6 +117,9 @@ from .session_keys import (
 )
 
 __all__ = [
+    "AGY_FILE_TOKEN_FILENAME",
+    "AGY_FORCE_FILE_TOKEN_ENV",
+    "AGY_UNIFIED_TOKEN_FILENAME",
     "API_KEY_PROBE_CACHE_FILENAME",
     "AUTH_PROBE_CACHE_FILENAME",
     "BURST_RATE_LIMIT_RE",
@@ -142,6 +153,7 @@ __all__ = [
     "active_account_profile_id",
     "active_account_profile_stamp",
     "adapt_pi_google_model_provider",
+    "agy_profile_credential_paths",
     "apply_harness_profile_environment",
     "classify_profile_quota_or_auth_fault",
     "clear_profile_quota_exhaustion",
@@ -154,6 +166,7 @@ __all__ = [
     "delete_account_profile",
     "describe_session_auth",
     "earliest_profile_quota_reset",
+    "ensure_agy_wrapper_home",
     "evict_api_key_probe_cache",
     "extract_quota_reset_hint",
     "extract_quota_reset_timestamp",
@@ -171,6 +184,7 @@ __all__ = [
     "is_known_local_claude_profile",
     "is_offline_verification_sandbox",
     "is_profile_model_exhausted",
+    "isolated_profiles_directory",
     "list_account_profiles",
     "materialize_session_key_home",
     "maybe_prefer_healthy_pi_oauth_profile",
@@ -184,13 +198,15 @@ __all__ = [
     "profile_config",
     "profile_exhausted_models",
     "quarantine_session_api_key",
-    "read_agy_account_email",
     "read_json_dict",
     "record_profile_quota_exhausted",
+    "remove_isolated_profile_storage",
+    "resolve_host_home",
     "resolve_owning_pool_session_dir",
     "resolve_profile_config_dir",
     "resolve_quota_exhaustion_key",
     "run_claude_isolated_logout",
+    "seed_default_agy_file_token",
     "select_ephemeral_session_api_key",
     "select_healthy_backup_profile",
     "select_member_session_api_key",

@@ -14,6 +14,7 @@ from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
+from forersi.agent_runtimes.account_profiles import resolve_host_home
 from forersi.agent_runtimes.ephemeral import iter_jsonl_dicts
 from forersi.agent_runtimes.pricing import ModelPricing, int_field
 from forersi.agent_runtimes.usage_store import (
@@ -466,7 +467,7 @@ def find_agy_transcript(
                 if match.is_file():
                     owned_match = match.resolve()
                     break
-    native_root = Path.home() / ".gemini"
+    native_root = resolve_host_home() / ".gemini"
     for store in AGY_BRAIN_STORES:
         native_brain = native_root / store / "brain" / conversation_id
         if not can_use_native_agy_brain(conversation_id, native_brain, agy_dir=agy_dir):

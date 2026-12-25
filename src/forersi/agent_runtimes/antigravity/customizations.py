@@ -7,23 +7,33 @@ from __future__ import annotations
 
 import json
 import os
-from collections.abc import Mapping, Sequence
+import re
+from collections.abc import Iterable, Mapping, Sequence
+from contextlib import suppress
+from hashlib import sha256
 from pathlib import Path
-from uuid import uuid4
 
+from forersi.agent_runtimes.account_profiles import (
+    default_harness_config_dir,
+    isolated_profiles_directory,
+    resolve_host_home,
+    resolve_profile_config_dir,
+)
 from forersi.agent_runtimes.base_runtime import LOOPBACK_MCP_TIMEOUT_SECONDS
 from forersi.agent_runtimes.context_window import resolve_auto_compact_tokens
 from forersi.config import AgentConfig
-from forersi.utils.paths import write_private_text
+from forersi.utils.paths import remove_directory_tree, write_private_text
 from forersi.workflow_runtimes.session_location import is_isolated_session_cwd
 
 from .native_status import agy_python_command, status_line_settings
 
 __all__ = [
     "AGY_EFFORT_SUFFIXES",
+    "AGY_MCP_SERVER_NAME_RE",
     "AGY_STANDALONE_BUILTIN_MODELS",
     "AGY_SUFFIXED_EFFORT_FAMILIES",
     "agy_base_environment",
+    "cleanup_agy_mcp_server_caches",
     "ensure_agy_mcp_server_name",
     "is_known_agy_model",
     "materialize_agy_ephemeral_workspace",
@@ -34,6 +44,8 @@ __all__ = [
     "sanitize_composer_prompt",
     "write_agy_skills_manifest",
 ]
+
+AGY_MCP_SERVER_NAME_RE = re.compile(r"^frsi_[0-9a-f]{6,16}$")
 
 AGY_SUFFIXED_EFFORT_FAMILIES: dict[str, frozenset[str]] = {
     "gemini-4-neon": frozenset({"low", "medium", "high", "xhigh"}),
@@ -121,21 +133,71 @@ def sanitize_composer_prompt(message: str) -> str:
     return message
 
 
-def ensure_agy_mcp_server_name(harness_directory: Path) -> str:
-    """Allocate or read one compact workflow-wide MCP server identifier (`frsi_<6hex>`)."""
-    name_file = harness_directory / "mcp-name"
-    if name_file.is_file() and (existing := name_file.read_text(encoding="utf-8").strip()):
-        return existing
-    name = f"frsi_{uuid4().hex[:6]}"
-    write_private_text(name_file, name + "\n")
+def ensure_agy_mcp_server_name(
+    workflow_directory: Path,
+    workgroup_name: str,
+    agent_name: str,
+    *,
+    name_file: Path | None = None,
+) -> str:
+    """Return a compact deterministic per-member MCP server identifier (`frsi_<10hex>`).
+
+    Scopes `~/.gemini/antigravity-cli/mcp/frsi_<10hex>/` tool schema caches by
+    `(workflow_directory.resolve(), workgroup_name, agent_name)` so concurrent roles
+    (`Coordinator`, `Explorer`, `Experimenter`, `Checker`, `Watchdog`) never overwrite
+    each other's role tool definitions on disk.
+    """
+    if name_file is not None and name_file.is_file():
+        with suppress(OSError):
+            existing = name_file.read_text(encoding="utf-8").strip()
+            if AGY_MCP_SERVER_NAME_RE.fullmatch(existing):
+                return existing
+    seed = f"{workflow_directory.expanduser().resolve()}\0{workgroup_name}\0{agent_name}"
+    name = f"frsi_{sha256(seed.encode('utf-8')).hexdigest()[:10]}"
+    if name_file is not None:
+        write_private_text(name_file, name + "\n")
     return name
+
+
+def cleanup_agy_mcp_server_caches(
+    server_names: Iterable[str],
+    *,
+    home: Path | None = None,
+) -> None:
+    """Remove owned `frsi_*` MCP schema cache directories across host and isolated `agy` stores."""
+    valid_names = {
+        cleaned
+        for raw_name in server_names
+        if AGY_MCP_SERVER_NAME_RE.fullmatch(cleaned := str(raw_name).strip())
+    }
+    if not valid_names:
+        return
+    resolved_home = resolve_host_home(home)
+    mcp_roots: list[Path] = [
+        resolved_home / ".gemini" / "antigravity-cli" / "mcp",
+        resolved_home / ".gemini" / "antigravity" / "mcp",
+    ]
+    profiles_dir = isolated_profiles_directory("antigravity")
+    if profiles_dir.is_dir():
+        with suppress(OSError):
+            for entry_dir in profiles_dir.iterdir():
+                if entry_dir.is_dir():
+                    mcp_roots.append(entry_dir / "mcp")
+    for mcp_root in mcp_roots:
+        for server_name in valid_names:
+            target = mcp_root / server_name
+            if target.is_dir():
+                remove_directory_tree(target, ignore_errors=True)
 
 
 def read_user_statusline_config(home: Path | None = None) -> tuple[str | None, bool]:
     """Return `(command, stack_with_default)` if user configured an active `statusLine` in `settings.json`."""
-    resolved_home = (home or Path.home()).expanduser()
-    settings_path = resolved_home / ".gemini" / "antigravity-cli" / "settings.json"
-    if not settings_path.is_file():
+    candidates = (
+        resolve_profile_config_dir("antigravity", home=home) / "settings.json",
+        default_harness_config_dir("antigravity", home=home) / "settings.json",
+    )
+    settings_path = next((path for path in candidates if path.is_file()), None)
+    if settings_path is None:
         return None, False
     try:
         raw = json.loads(settings_path.read_bytes()).get("statusLine")
