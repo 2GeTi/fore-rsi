@@ -1169,7 +1169,6 @@ class ExplorerAgent(BaseAgent):
         *,
         adopted_conditions: list[str] | None = None,
         publish: bool = False,
-        queue_directly: EvaluationMode | None = None,
         queue_full_directly: bool = False,
         required_units: int | None = None,
         target_metrics: list[MetricTarget] | None = None,
@@ -1227,19 +1226,14 @@ class ExplorerAgent(BaseAgent):
         if clean_reusable is not None:
             pre_updates["reusable_contributions"] = list(clean_reusable)
         continuing = action in ("retry_experiment", "advance_experiment") and not publish
-        # Older prompts and resumed conversations use the full-only flag.
-        if queue_full_directly:
-            if queue_directly == "screen":
-                raise ToolError("Choose one evaluation mode for the next stage.")
-            queue_directly = "full"
-        if not (
+        direct_full_queue = bool(
             continuing
             and action == "advance_experiment"
+            and queue_full_directly
             and eid != BASELINE_ID
             and self.workflow.has_team_experimenter()
-        ):
-            queue_directly = None
-        if queue_directly is not None:
+        )
+        if direct_full_queue:
             pre_updates["required_units"] = self._validate_requested_experiment_units(
                 required_units
                 if required_units is not None and required_units >= 1
@@ -1251,17 +1245,21 @@ class ExplorerAgent(BaseAgent):
                 pre_updates["target_metrics"] = target_metrics
             if spec_md:
                 pre_updates["experiment_spec"] = spec_md
+            expected_fp = (
+                item.verified_workspace_fingerprint or item.submitted_workspace_fingerprint
+            )
             fingerprint = (
                 await asyncio.to_thread(
                     compute_workspace_fingerprint, Path(item.code_workspace_path)
                 )
-                if item.code_workspace_path
+                if item.code_workspace_path and Path(item.code_workspace_path).is_dir()
                 else None
             )
-            if not fingerprint or fingerprint != item.verified_workspace_fingerprint:
+            if not fingerprint or not expected_fp or fingerprint != expected_fp:
                 raise ToolError(
-                    "Direct evaluation needs the measured checkout. Omit direct queue options "
-                    "to implement and probe the changed workspace before resubmitting."
+                    "Direct full promotion (`queue_full_directly=True`) requires the measured "
+                    "checkout to remain unchanged. Omit `queue_full_directly` to re-enter "
+                    "`IMPLEMENT_AND_PROBE` and probe workspace changes before resubmitting."
                 )
             pre_updates["submitted_workspace_fingerprint"] = fingerprint
             next_item = item.model_copy(update=pre_updates)
@@ -1270,7 +1268,7 @@ class ExplorerAgent(BaseAgent):
                     next_item,
                     record_markdown=record_md or item.description,
                     experiment_spec=spec_md,
-                    evaluation_mode=queue_directly,
+                    evaluation_mode="full",
                 )
             except ValueError as error:
                 raise ToolError(str(error)) from error
@@ -1290,14 +1288,14 @@ class ExplorerAgent(BaseAgent):
             except DOMAIN_TOOL_ERRORS as error:
                 raise ToolError(str(error)) from error
 
-        if queue_directly is not None:
+        if direct_full_queue:
             slot.feedback = None
-            self.workflow.experiments.enqueue_experiment(eid, evaluation_mode=queue_directly)
+            self.workflow.experiments.enqueue_experiment(eid, evaluation_mode="full")
             self.step_next_state = ExplorerStep.AWAIT_EXPERIMENT
             return {
                 "exploration_id": eid,
                 "status": "queued_for_experiment",
-                "evaluation_mode": queue_directly,
+                "evaluation_mode": "full",
                 "next_step": "await_experiment",
             }
 
