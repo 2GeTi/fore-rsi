@@ -168,8 +168,12 @@ def default_harness_config_dir(harness_key: str, *, home: Path | None = None) ->
         with suppress(OSError):
             resolved_env = env_path.resolve()
             profiles_root = (user_state_dir() / "account_profiles").resolve()
+            # Launch and credential checks may already have resolved the host home.
+            # Only an alternate home confines the caller to paths beneath that home.
             if not resolved_env.is_relative_to(profiles_root) and (
-                home is None or resolved_env.is_relative_to(resolved_home.resolve())
+                home is None
+                or resolved_home == resolve_host_home()
+                or resolved_env.is_relative_to(resolved_home.resolve())
             ):
                 return env_path
     return resolved_home.joinpath(*HARNESS_SUBPATHS[normalized])
