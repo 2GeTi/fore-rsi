@@ -335,6 +335,8 @@ Inside an attached workspace, press `Ctrl+B` then `q` (or click `[detach]` in th
 
 Without `--elastic-slots`, an `Explorer` branch waiting in the `Experimenter` benchmark queue occupies its slot until measurement finishes. Enabling `--elastic-slots` at launch or on `forersi resume` (or asking the Coordinator in chat to turn it on) lets roles open up to 2x concurrent slots while earlier branches wait passively on queued or running downstream work, preventing a single hardware queue from stalling new code exploration.
 
+When an Explorer reports that a direction is exhausted, it can take the next queued request. If you have a new lead, send it to the Coordinator. One available Explorer picks it up. Other parked Explorers can wait for new evidence without spending tokens on the same decision.
+
 ### Pause, extend budgets, and resume
 
 While attached to a workspace, the left sidebar footer provides session lifecycle controls, and the top alert bar surfaces one-click actions whenever a budget cap, quota limit, or expired login pauses execution:

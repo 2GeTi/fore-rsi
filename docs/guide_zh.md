@@ -333,6 +333,8 @@ forersi --session nightly-run
 
 未开启 `--elastic-slots` 时，排队等待 `Experimenter` 跑评测的 `Explorer` 分支会一直占住原有槽位。在启动或 `forersi resume` 时加上 `--elastic-slots`（或在聊天窗通知 Coordinator 开启），角色在前序分支被动等待下游评测或审查期间可按需扩展至最高 2 倍并发槽位，避免单条硬件实验队列卡住新方向编码。
 
+当 Explorer 判断当前方向已无可行方案时，会接着处理队列里的下一个请求。有新线索时，告诉 Coordinator 即可。一个空闲的 Explorer 会接手，其他正在等待的 Explorer 可以等新证据出现后再继续，减少重复判断消耗的 Token。
+
 ### 暂停、追加预算与断点恢复
 
 连接交互工作区时，左侧栏底部提供状态指示与快捷控制，顶部提示栏也会在触发预算上限、额度限流或登录过期时给出单步恢复按钮：

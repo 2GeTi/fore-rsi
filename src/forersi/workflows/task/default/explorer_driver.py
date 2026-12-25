@@ -135,7 +135,7 @@ class ExplorerPoolDriver:
     def __init__(self, workflow: TaskDefaultWorkflow) -> None:
         self.workflow = workflow
         self.slots: list[ExplorerSlot] = []
-        self.wake_condition = asyncio.Condition()
+        self._slot_wake = asyncio.Event()
         self.primary_study_lock = asyncio.Lock()
         self.primary_study_owner_slot: int | None = None
         self.baseline_claim_owner_slot: int | None = None
@@ -158,7 +158,7 @@ class ExplorerPoolDriver:
 
         Slot step loop:
             claim_foundation_state_if_needed() + desired_active_slots()
-                +-- [above desired cap / awaiting single-writer / parked] --> 0-token wake_condition wait
+                +-- [above desired cap / awaiting single-writer / parked] --> 0-token event wait
                 +-- [AWAIT_EXPERIMENT] --> wait_until_measured() --> CONCLUDE | IMPLEMENT (bounced) | SELECT
                 +-- [BLIND_CHECK] --> Checker review --> mature | 1-shot prose fix | Option-A kick respawn
                 +-> render_slot_step_prompt() --> agent.request_submission() --> validate_transition()
@@ -169,14 +169,21 @@ class ExplorerPoolDriver:
         spec_draft = draft_dir / "spec_draft.md"
 
         while not self.workflow.should_stop_execution():
+            # Capture before any await, including pane synchronization on the sleep path.
+            wake = self._slot_wake
             can_proceed = self.claim_foundation_state_if_needed(slot)
             desired = self.desired_active_slots()
-            if (
-                can_proceed
-                and slot.slot_index < desired
-                and slot.no_viable_direction_parked
+            parked = (
+                slot.no_viable_direction_parked
+                and slot.state == ExplorerStep.SELECT_DIRECTION
                 and slot.active_item_id is None
                 and not self.workflow.checkpoint.requested_directions
+            )
+            if (
+                parked
+                and can_proceed
+                and slot.slot_index < desired
+                and not self.has_published_blocker
                 and self.is_all_parked_deadlock()
             ):
                 resolved_step = self.resolve_all_parked_impasse(
@@ -184,6 +191,7 @@ class ExplorerPoolDriver:
                     reason="all active Explorer slots parked with empty experiment queue",
                 )
                 if resolved_step == ExplorerStep.STUDY_PRIMARY:
+                    parked = False
                     slot.state = ExplorerStep.STUDY_PRIMARY
                     self.workflow.save_checkpoint()
 
@@ -216,11 +224,7 @@ class ExplorerPoolDriver:
                     and self.primary_study_owner_slot != slot.slot_index
                     and self.baseline_claim_owner_slot != slot.slot_index
                 )
-                or (
-                    slot.no_viable_direction_parked
-                    and slot.active_item_id is None
-                    and not self.workflow.checkpoint.requested_directions
-                )
+                or parked
             )
             if should_sleep:
                 is_unbound_overflow_slot = (
@@ -229,6 +233,10 @@ class ExplorerPoolDriver:
                     and self.primary_study_owner_slot != slot.slot_index
                     and self.baseline_claim_owner_slot != slot.slot_index
                 )
+                if is_unbound_overflow_slot and slot.suggested_direction:
+                    self._return_direction(slot)
+                    self.wake_all(reconsider_parked=False)
+                    self.workflow.save_checkpoint()
                 if slot.agent is not None and (
                     is_unbound_overflow_slot
                     or self.workflow.agent_scheduler.is_agent_over_quota(slot.agent)
@@ -256,12 +264,11 @@ class ExplorerPoolDriver:
                 self.workflow.publish_agent_states()
                 if slot.agent is None:
                     await sync_workflow_sidebar_panes(self.workflow)
-                async with self.wake_condition:
-                    await self.workflow.wait_for_first_signal(
-                        self.wake_condition.wait(),
-                        self.workflow.stop_requested.wait(),
-                        self.workflow.task.wait_for_stop(),
-                    )
+                await self.workflow.wait_for_first_signal(
+                    wake.wait(),
+                    self.workflow.stop_requested.wait(),
+                    self.workflow.task.wait_for_stop(),
+                )
                 continue
 
             if slot.state == ExplorerStep.AWAIT_EXPERIMENT:
@@ -330,6 +337,14 @@ class ExplorerPoolDriver:
                 if slot.agent is not None:
                     await self._rotate_slot_agent_if_needed(slot, slot.agent)
                 continue
+
+            # Claim before agent startup yields, so a single request cannot activate every
+            # parked slot. Keep the assignment through retries and primary study.
+            if slot.state == ExplorerStep.SELECT_DIRECTION and slot.suggested_direction is None:
+                directions = self.workflow.checkpoint.requested_directions
+                if directions:
+                    slot.suggested_direction = directions.pop(0)
+                    slot.no_viable_direction_parked = False
 
             agent = await self.ensure_slot_agent(slot, workspace_id)
             agent.bound_slot = slot
@@ -415,7 +430,8 @@ class ExplorerPoolDriver:
                     self.primary_study_owner_slot = None
                     self.wake_all()
                 elif next_state in (ExplorerStep.AWAIT_EXPERIMENT, ExplorerStep.BLIND_CHECK):
-                    self.wake_all()
+                    # Passive seats affect elastic capacity before any new evidence arrives.
+                    self.wake_all(reconsider_parked=False)
                 self.workflow.save_checkpoint()
                 if agent.post_submission_quota_error is not None:
                     post_quota_err = agent.post_submission_quota_error
@@ -622,6 +638,7 @@ class ExplorerPoolDriver:
                     explorer_name=name,
                     step_state=str(slot.state),
                     item_id=slot.active_item_id,
+                    suggested_direction=slot.suggested_direction,
                     prose_fix_used=slot.prose_fix_used,
                     dormant=not is_spawned,
                     latest_working_mode_reflection=slot.latest_working_mode_reflection,
@@ -718,8 +735,6 @@ class ExplorerPoolDriver:
                 }
             )
         elif slot.state == ExplorerStep.SELECT_DIRECTION:
-            if slot.suggested_direction is None and self.workflow.checkpoint.requested_directions:
-                slot.suggested_direction = self.workflow.checkpoint.requested_directions.pop(0)
             continuation_mature: ExplorationItem | None = None
             continuation_snapshot: ExplorationItem | None = None
             if slot.continuation_parent_id:
@@ -1327,21 +1342,13 @@ class ExplorerPoolDriver:
                     state=step,
                     study_mode=restored_study_mode,  # type: ignore[arg-type]
                     active_item_id=item_id,
+                    suggested_direction=saved.suggested_direction if item_id is None else None,
                     prose_fix_used=saved.prose_fix_used,
                     latest_working_mode_reflection=saved.latest_working_mode_reflection,
                 )
             )
 
-        authorized_cap = self.workflow.authorized_explorer_slots()
-        while len(self.slots) > authorized_cap:
-            tail = self.slots[-1]
-            if (
-                tail.active_item_id is not None
-                or self.primary_study_owner_slot == tail.slot_index
-                or self.baseline_claim_owner_slot == tail.slot_index
-            ):
-                break
-            self.slots.pop()
+        self._trim_idle_slots(self.workflow.authorized_explorer_slots())
 
         for item in self.workflow.exploration_pool.list():
             eid = item.exploration_id
@@ -1362,6 +1369,7 @@ class ExplorerPoolDriver:
                 )
                 free_slot = next((s for s in self.slots if s.active_item_id is None), None)
                 if free_slot is not None:
+                    self._return_direction(free_slot)
                     free_slot.active_item_id = eid
                     free_slot.state = step
                     if not free_slot.saved_agent_name:
@@ -1380,8 +1388,31 @@ class ExplorerPoolDriver:
                     )
                 claimed_items.add(eid)
 
+    def _trim_idle_slots(self, max_slots: int) -> None:
+        """Return unhandled requests in order. Live workers still own their slot objects."""
+        while len(self.slots) > max_slots:
+            tail = self.slots[-1]
+            worker = self._slot_tasks.get(tail.slot_index)
+            if (
+                tail.active_item_id is not None
+                or tail.agent is not None
+                or (worker is not None and not worker.done())
+                or self.primary_study_owner_slot == tail.slot_index
+                or self.baseline_claim_owner_slot == tail.slot_index
+            ):
+                break
+            self.slots.pop()
+            self._return_direction(tail)
+
+    def _return_direction(self, slot: ExplorerSlot) -> None:
+        """Make an unfinished assignment available before retiring or rebinding a slot."""
+        if slot.suggested_direction:
+            self.workflow.checkpoint.requested_directions.insert(0, slot.suggested_direction)
+            slot.suggested_direction = None
+
     def ensure_slot_capacity(self, max_slots: int) -> None:
         """Grow `self.slots` up to `max_slots` and spawn missing `run_slot_loop` coroutines (bound in-flight slots first)."""
+        self._trim_idle_slots(max(1, max_slots))
         while len(self.slots) < max(1, max_slots):
             self.slots.append(ExplorerSlot(slot_index=len(self.slots)))
         workspace_id = self.workflow.active_pool_workspace_id
@@ -1411,22 +1442,22 @@ class ExplorerPoolDriver:
         """Clear tracked `run_slot_loop` handles when `run_workflow` tears down."""
         self._slot_tasks.clear()
 
-    def wake_all(self) -> None:
-        """Wake parked or scaled-down `ExplorerSlot` coroutines and clear any all-parked blocker."""
-        for slot in self.slots:
-            slot.no_viable_direction_parked = False
-        if self.has_published_blocker and not self.workflow.storage_abandoned:
+    def wake_all(self, *, reconsider_parked: bool = True) -> None:
+        """Recheck capacity and queued work. Only new evidence reopens all parked searches."""
+        if reconsider_parked:
+            for slot in self.slots:
+                slot.no_viable_direction_parked = False
+        if (
+            self.has_published_blocker
+            and (reconsider_parked or self.workflow.checkpoint.requested_directions)
+            and not self.workflow.storage_abandoned
+        ):
             self.has_published_blocker = False
             with suppress(OSError, PermissionError):
                 self.workflow.exploration_pool.set_experiment_blocker(None)
-        with suppress(RuntimeError):
-            asyncio.get_running_loop()
-            self.workflow.subflow_tasks.create_task(self.broadcast_wake())
-
-    async def broadcast_wake(self) -> None:
-        """Notify all waiters on `self.wake_condition`."""
-        async with self.wake_condition:
-            self.wake_condition.notify_all()
+        prior = self._slot_wake
+        self._slot_wake = asyncio.Event()
+        prior.set()
 
     def is_all_parked_deadlock(self) -> bool:
         """Return True when every active Explorer slot is parked and zero candidates or leases remain."""

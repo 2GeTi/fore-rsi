@@ -66,6 +66,7 @@ class ExplorerSlotCheckpoint(BaseModel):
     explorer_name: str
     step_state: str = "select_direction"
     item_id: str | None = None
+    suggested_direction: str | None = None
     prose_fix_used: bool = False
     dormant: bool = False
     latest_working_mode_reflection: str = ""

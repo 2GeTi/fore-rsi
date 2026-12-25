@@ -619,6 +619,9 @@ class ExplorerAgent(BaseAgent):
         self.require_tool_submission("report_no_viable_direction")
         cleaned_reason = reason.strip()
         if self.bound_slot is not None:
+            # A declined direction is consumed just like an accepted one. Otherwise a
+            # queued follow-up keeps the slot awake while it repeats the old request.
+            self.bound_slot.suggested_direction = None
             next_step = self.workflow.explorers.resolve_all_parked_impasse(
                 self.bound_slot,
                 reason=cleaned_reason,
@@ -709,7 +712,7 @@ class ExplorerAgent(BaseAgent):
                 if self.workflow.target_profile_path.is_file():
                     self.workflow.checkpoint.target_profile_baseline_calibrated = True
                 self.step_next_state = ExplorerStep.SELECT_DIRECTION
-                self.workflow.explorers.wake_all()
+            self.workflow.explorers.wake_all()
         else:
             self.step_next_state = ExplorerStep.PREPARE_BASELINE
         return {"adopted_ids": committed_ids, "checker": checker_name}
@@ -863,6 +866,7 @@ class ExplorerAgent(BaseAgent):
             else:
                 self.workflow.experiments.notify_queue()
                 self.step_next_state = ExplorerStep.CONCLUDE_EXPLORATION
+            self.workflow.explorers.wake_all()
             return {"exploration_id": eid, "status": initial_status}
 
         has_parent_source = (
@@ -929,7 +933,7 @@ class ExplorerAgent(BaseAgent):
         slot.live_focus = None
         slot.feedback = None
         self.step_next_state = ExplorerStep.IMPLEMENT_AND_PROBE
-        self.workflow.explorers.wake_all()
+        self.workflow.explorers.wake_all(reconsider_parked=bool(validated_supersede_ids))
         return {
             "exploration_id": eid,
             "provisioned_from_parent_id": chosen_parent,
