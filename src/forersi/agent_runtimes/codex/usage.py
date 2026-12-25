@@ -175,50 +175,40 @@ def collect_single_codex_member(
         subagent_list = list(cached_rollouts.subagent_list)
 
     if parent_list is None or subagent_list is None:
-        native_parents = [
-            rollout_path
-            for rollout_path in member_record_files(session_dir, entry)
-            if rollout_path.suffix == ".jsonl"
-        ]
+        subagent_ids_files = (
+            codex_dir / f"{member_stem}.subagent-ids",
+            *sorted(codex_dir.glob(f"{member_stem}.scope-*.subagent-ids")),
+        )
+        mirrored_ids: list[str] = []
+        subagent_ids: list[str] = []
+        mirrored_exists = mirrored_sessions_dir.is_dir()
+        # A lock need not change the file signature. Defer this member so a partial
+        # rollout list cannot remain cached after the binding becomes readable.
+        try:
+            native_files = member_record_files(session_dir, entry)
+            if mirrored_exists:
+                mirrored_ids = collect_mirrored_codex_thread_ids(entry)
+                for path in subagent_ids_files:
+                    if path.is_file():
+                        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+                        subagent_ids.extend(line.strip() for line in lines if line.strip())
+        except (FileNotFoundError, PermissionError):
+            return None
+        native_parents = [path for path in native_files if path.suffix == ".jsonl"]
         native_subagents = [
             rollout_path
             for rollout_path in member_subagent_files(session_dir, entry)
             if rollout_path.suffix == ".jsonl"
         ]
-        mirrored_parents: list[Path] = []
-        mirrored_subagents: list[Path] = []
+        mirrored_parents = find_mirrored_codex_rollouts(mirrored_sessions_dir, mirrored_ids)
+        mirrored_subagents = find_mirrored_codex_rollouts(mirrored_sessions_dir, subagent_ids)
         meta_files: list[Path] = [
             entry,
             codex_dir / f"{member_stem}.history-ids",
-            codex_dir / f"{member_stem}.subagent-ids",
+            *subagent_ids_files,
             *sorted(codex_dir.glob(f"{member_stem}.scope-*.id")),
             *sorted(codex_dir.glob(f"{member_stem}.scope-*.history-ids")),
-            *sorted(codex_dir.glob(f"{member_stem}.scope-*.subagent-ids")),
         ]
-        subagent_ids_files = (
-            codex_dir / f"{member_stem}.subagent-ids",
-            *sorted(codex_dir.glob(f"{member_stem}.scope-*.subagent-ids")),
-        )
-        if mirrored_sessions_dir.is_dir():
-            mirrored_parents = find_mirrored_codex_rollouts(
-                mirrored_sessions_dir,
-                collect_mirrored_codex_thread_ids(entry),
-            )
-            subagent_ids: list[str] = []
-            for subagent_ids_file in subagent_ids_files:
-                if subagent_ids_file.is_file():
-                    with suppress(OSError):
-                        for raw_sub_id in subagent_ids_file.read_text(
-                            encoding="utf-8", errors="replace"
-                        ).splitlines():
-                            clean_sub_id = raw_sub_id.strip()
-                            if clean_sub_id:
-                                subagent_ids.append(clean_sub_id)
-            if subagent_ids:
-                mirrored_subagents = find_mirrored_codex_rollouts(
-                    mirrored_sessions_dir,
-                    subagent_ids,
-                )
         parent_list = merge_codex_rollout_files(native_parents, mirrored_parents)
         parent_rollouts = set(parent_list)
         parent_logical_names = {
@@ -246,7 +236,6 @@ def collect_single_codex_member(
                 )
                 for watch_dir in sorted(native_roots)
             )
-            mirrored_exists = mirrored_sessions_dir.is_dir()
             new_cached = CachedCodexMemberRollouts(
                 codex_dir_sig=codex_dir_sig,
                 meta_file_sigs=tuple((p, stat_sig(p)) for p in dict.fromkeys(meta_files)),
@@ -285,8 +274,10 @@ def collect_single_codex_member(
 
     active_thread_id = ""
     if entry.is_file():
-        with suppress(OSError):
+        try:
             active_thread_id = entry.read_text(encoding="utf-8", errors="replace").strip()
+        except (FileNotFoundError, PermissionError):
+            return None
 
     accumulator = MemberAccumulator(workgroup, agent, role, "codex")
     parent_model: str | None = None

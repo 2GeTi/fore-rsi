@@ -1501,7 +1501,11 @@ def resolve_live_transcript_path(
             return candidate
     if "/" in member_name:
         workgroup_name, agent_name = member_name.split("/", 1)
-        files = list_saved_member_transcript_files(session_dir, workgroup_name, agent_name)
+        try:
+            files = list_saved_member_transcript_files(session_dir, workgroup_name, agent_name)
+        except (FileNotFoundError, PermissionError):
+            # A member binding can rotate during discovery. Retry on the next sample.
+            return None
         if files:
             return files[-1]
     return None
