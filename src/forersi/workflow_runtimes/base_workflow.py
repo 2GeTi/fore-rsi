@@ -1083,7 +1083,6 @@ class BaseWorkflow(ABC):
         outcome: str | None = None,
         usage: SessionUsageSummary | None = None,
         knowledge_base: KnowledgeBase | None = None,
-        selecting_focuses: Sequence[str] = (),
         write_brief: bool = True,
     ) -> None:
         """Render `<session>/report.md` (and optional `frontier_brief.md`) via the default report publisher."""
@@ -1095,7 +1094,6 @@ class BaseWorkflow(ABC):
             outcome=outcome,
             usage=usage,
             knowledge_base=knowledge_base,
-            selecting_focuses=selecting_focuses,
             write_brief=write_brief,
         )
 
@@ -1108,7 +1106,6 @@ class BaseWorkflow(ABC):
         outcome: str | None = None,
         usage: SessionUsageSummary | None = None,
         knowledge_base: KnowledgeBase | None = None,
-        selecting_focuses: Sequence[str] = (),
     ) -> None:
         """Render `<session>/explorations/frontier_brief.md` via the default brief publisher."""
         from forersi.reporting.frontier_brief import write_frontier_brief
@@ -1119,7 +1116,6 @@ class BaseWorkflow(ABC):
             outcome=outcome,
             usage=usage,
             knowledge_base=knowledge_base,
-            selecting_focuses=selecting_focuses,
         )
 
     @classmethod

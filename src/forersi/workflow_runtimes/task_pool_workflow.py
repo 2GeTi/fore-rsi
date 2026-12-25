@@ -1446,10 +1446,6 @@ class TaskPoolWorkflow(BaseWorkflow):
                 await self.publish_task_report(min_seq=needed_seq)
         return self.overview_report_path
 
-    def live_selecting_focuses(self) -> tuple[str, ...]:
-        """Return live pre-registration focus announcements from active direction-selecting agents."""
-        return ()
-
     async def refresh_frontier_brief(self, *, outcome: str | None = None) -> None:
         """Refresh `explorations/frontier_brief.md` under `frontier_brief_lock` (decoupled from charts)."""
         if self.storage_abandoned:
@@ -1459,7 +1455,6 @@ class TaskPoolWorkflow(BaseWorkflow):
             return
         effective_outcome = outcome if outcome is not None else self.report_outcome
         async with self.frontier_brief_lock:
-            focuses = self.live_selecting_focuses()
             brief_task = asyncio.create_task(
                 asyncio.to_thread(
                     self.render_session_frontier_brief,
@@ -1468,7 +1463,6 @@ class TaskPoolWorkflow(BaseWorkflow):
                     outcome=effective_outcome,
                     usage=self.cached_usage_summary,
                     knowledge_base=self.knowledge_base,
-                    selecting_focuses=focuses,
                 )
             )
             # Invariant: Wait for any in-flight brief/archive write before releasing `frontier_brief_lock`.
@@ -1526,7 +1520,6 @@ class TaskPoolWorkflow(BaseWorkflow):
             self.ensure_node_usage_loaded()
 
             active_secs = self.task.elapsed_seconds
-            focuses = self.live_selecting_focuses()
             snap_by_node = dict(self.by_node_usage)
             snap_watermarks = dict(self.member_usage_watermarks)
             snap_ephemeral = tuple(
@@ -1567,7 +1560,6 @@ class TaskPoolWorkflow(BaseWorkflow):
                     outcome=effective_outcome,
                     usage=usage,
                     knowledge_base=self.knowledge_base,
-                    selecting_focuses=focuses,
                     write_brief=False,
                 )
                 snapshot_external_baseline_workspace(self.session_directory)

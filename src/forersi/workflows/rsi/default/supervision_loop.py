@@ -830,6 +830,13 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
                 checker_name=checker.get_full_name(),
                 checker_model=checker.agent_runtime.agent_config.model,
             )
+            append_decision_ledger_entry(
+                workflow.session_directory,
+                candidate_id=cid,
+                title=cand_item.name,
+                outcome="retired (checker rejection)",
+                rationale=verdict.reason,
+            )
             supervisor.active_candidate_id = None
             await supervisor.kick_and_respawn(
                 KickDirective(

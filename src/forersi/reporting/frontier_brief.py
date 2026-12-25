@@ -118,7 +118,6 @@ def write_frontier_brief(
     items: Sequence[ExplorationItem] | None = None,
     usage: SessionUsageSummary | None = None,
     knowledge_base: KnowledgeBase | None = None,
-    selecting_focuses: Sequence[str] = (),
 ) -> Path:
     """Write a compact `<session>/explorations/frontier_brief.md` index without Matplotlib.
 
@@ -203,7 +202,6 @@ def write_frontier_brief(
         if item.exploration_id is not None
         and is_screen_verified_lookahead(item.exploration_id, items_by_id, trunk_ids)
     )
-    clean_focuses = [f.strip() for f in selecting_focuses if f and f.strip()]
     settled_items = [
         item
         for item in resolved_items
@@ -274,7 +272,6 @@ def write_frontier_brief(
         lines.extend(
             render_brief_active_lines(
                 active_items,
-                clean_focuses,
                 lookahead_ids=lookahead_ids,
                 directory=directory,
                 profile=profile,
@@ -578,15 +575,14 @@ def render_brief_mature_lines(
 
 def render_brief_active_lines(
     active_items: Sequence[ExplorationItem],
-    clean_focuses: Sequence[str],
     *,
     lookahead_ids: frozenset[str],
     directory: Path,
     profile: BriefBudgetProfile,
     is_zh: bool,
 ) -> list[str]:
-    """Render `Live In-Flight Branches` and active direction-selection focuses."""
-    if not active_items and not clean_focuses:
+    """Render `Live In-Flight Branches`."""
+    if not active_items:
         return []
     lines = ["## 在途活跃分支" if is_zh else "## Live In-Flight Branches", ""]
     shown_active = active_items[-profile.active_limit :] if profile.active_limit > 0 else ()
@@ -629,9 +625,6 @@ def render_brief_active_lines(
             if is_zh
             else f"- ({omitted_active} earlier active branches omitted; see `explorations/lineage.sqlite3`.)"
         )
-    focus_tag = "选方向调研中" if is_zh else "selecting direction"
-    for focus_entry in clean_focuses[:6]:
-        lines.append(f"- [{focus_tag}] {compact_report_cell(focus_entry, max_chars=160)}")
     lines.append("")
     return lines
 

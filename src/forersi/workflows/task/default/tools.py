@@ -861,7 +861,6 @@ class ExplorerAgent(BaseAgent):
             self.workflow.pin_node_workflow(eid)
             slot.active_item_id = eid
             slot.prose_fix_used = False
-            slot.live_focus = None
             self.workflow.experiments.reference_adoption_resolved = True
             if queues_experiment:
                 self.workflow.experiments.enqueue_experiment(eid, evaluation_mode="full")
@@ -933,7 +932,6 @@ class ExplorerAgent(BaseAgent):
         slot.continuation_parent_id = None
         slot.suggested_direction = None
         slot.prose_fix_used = False
-        slot.live_focus = None
         slot.feedback = None
         self.step_next_state = ExplorerStep.IMPLEMENT_AND_PROBE
         self.workflow.explorers.wake_all(reconsider_parked=bool(validated_supersede_ids))

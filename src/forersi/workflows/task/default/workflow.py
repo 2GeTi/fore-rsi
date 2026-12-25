@@ -95,7 +95,6 @@ from forersi.workflow_runtimes.task_state import (
     read_reference_landmarks,
 )
 from forersi.workflow_runtimes.turn1_briefing import (
-    DeadEndAutopsy,
     KickDirective,
     Turn1Briefing,
     VerifiedFact,
@@ -802,10 +801,6 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         if budgets.cost_budget and budgets.cost_budget > 0:
             ratios.append(max(0.0, 1.0 - (combined.cost_usd / float(budgets.cost_budget))))
         return min(ratios) if ratios else None
-
-    def live_selecting_focuses(self) -> tuple[str, ...]:
-        """Expose live direction-selection focuses to `report.md` and `frontier_brief.md`."""
-        return self.explorers.live_focuses()
 
     def effective_exploration_policy(self) -> ExplorationCadencePolicy:
         """Resolve active synthesis concurrency, merge spacing, and impasse-restudy thresholds."""
@@ -2186,17 +2181,16 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                             status="retired",
                             branch_stop_reason=f"Watchdog circuit-breaker respawn: {reason}",
                         )
-                        slot.dead_ends.append(
-                            DeadEndAutopsy(
-                                attempted_route=f"#{eid} ({item.name})",
-                                physical_falsification=reason,
-                                archived_patch_path=archive_patch,
-                            )
+                        append_decision_ledger_entry(
+                            self.session_directory,
+                            candidate_id=eid,
+                            title=item.name,
+                            outcome="retired (watchdog respawn)",
+                            rationale=reason,
                         )
                 slot.active_item_id = None
                 slot.pending_conclusion = None
                 slot.prose_fix_used = False
-                slot.live_focus = None
                 slot.feedback = None
             elif effective_preserve and slot.active_item_id:
                 with suppress(FileNotFoundError):
