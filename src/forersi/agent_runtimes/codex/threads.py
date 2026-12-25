@@ -86,6 +86,7 @@ class CodexThread:
     home: Path
     sqlite_home: Path
     log_dir: str | None
+    name_on_open: str | None = None
 
     def register(
         self,
@@ -116,6 +117,10 @@ class CodexThread:
         ):
             pass
         write_private_text(record, self.id + "\n")
+
+    def has_record(self) -> bool:
+        """Check the native rollout first, falling back to archived or relocated history."""
+        return _is_thread_rollout(self.rollout, self.id) or bool(self.record_files())
 
     def record_files(self) -> tuple[Path, ...]:
         """Locate all rollout files for `self.id` across active, archived, and compressed stores."""
@@ -829,6 +834,16 @@ def find_mirrored_codex_rollouts(
     return found
 
 
+def _is_thread_rollout(path: Path, thread_id: str) -> bool:
+    """Match a persisted rollout, preferring the uncompressed copy when both exist."""
+    pattern = rf"rollout-[\dT-]+-{re.escape(thread_id)}(?:_[\da-f-]+)?\.jsonl(?:\.zst)?"
+    return (
+        re.fullmatch(pattern, path.name) is not None
+        and path.is_file()
+        and not (path.suffix == ".zst" and path.with_suffix("").is_file())
+    )
+
+
 def find_codex_home_rollouts(
     home: Path,
     thread_ids: Sequence[str],
@@ -860,17 +875,9 @@ def find_codex_home_rollouts(
                 candidates_by_id[tid].update(paths)
         resolved: dict[str, tuple[Path, ...]] = {}
         for tid in ordered_ids:
-            filename_re = re.compile(
-                rf"rollout-[\dT-]+-{re.escape(tid)}(?:_[\da-f-]+)?\.jsonl(?:\.zst)?"
+            resolved[tid] = tuple(
+                sorted(path for path in candidates_by_id[tid] if _is_thread_rollout(path, tid))
             )
-            valid = sorted(
-                path
-                for path in candidates_by_id[tid]
-                if filename_re.fullmatch(path.name)
-                and path.is_file()
-                and not (path.suffix == ".zst" and path.with_suffix("").is_file())
-            )
-            resolved[tid] = tuple(valid)
         return resolved
 
     resolved = collect_for_ids(indexed_dirs)
