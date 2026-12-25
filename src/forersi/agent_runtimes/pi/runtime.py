@@ -137,6 +137,8 @@ class PiAgentRuntime(AgentRuntime):
         self.session_id: str | None = None
         self.live_auto_compact_tokens: int | None = None
         self.launched_auto_compact_tokens: int = agent_config.auto_compact_tokens
+        self.launched_system_prompt: str | None = None
+        self.launched_skill_directories: tuple[Path, ...] = ()
         self.headless_process: asyncio.subprocess.Process | None = None
         self.headless_job = None
         self.preempt_restart_event: asyncio.Event | None = None
@@ -339,6 +341,8 @@ class PiAgentRuntime(AgentRuntime):
         stage_runtime_asset(integrations / "context_window.ts", "pi")
         ipc_extension = stage_runtime_asset(integrations / "ipc.ts", "pi")
         self.launched_auto_compact_tokens = self.agent_config.auto_compact_tokens
+        self.launched_system_prompt = system_prompt
+        self.launched_skill_directories = self.skill_directories
         launch_arguments = [
             "--name",
             self.session_display_name,
@@ -398,9 +402,13 @@ class PiAgentRuntime(AgentRuntime):
         self.acknowledge_profile_reload()
         return [str(executable), *launch_arguments, *self.tool_mcp_args()]
 
+    def has_live_headless_process(self) -> bool:
+        """Return whether the pi daemon can accept another turn."""
+        return self.headless_process is not None and self.headless_process.returncode is None
+
     async def open_headless_turn(self) -> bool:
         """Start a PTY-less `pi --mode rpc` daemon bound to `ipc.ts` and `tool_mcp.ts`."""
-        if self.headless_process is not None and self.headless_process.returncode is None:
+        if self.has_live_headless_process():
             return True
         await self.stop_headless_process()
         executable = await self.ensure_installed()
@@ -555,12 +563,18 @@ class PiAgentRuntime(AgentRuntime):
         self.live_auto_compact_tokens = None
 
     def refresh_agent_config(self) -> None:
-        """Rewrite `.instructions.md` and schedule reconnect when compaction or profile changes."""
+        """Refresh instructions and reconnect when the live daemon needs new launch settings."""
         if self.sync_profile_reload_if_needed():
             self.on_session_credentials_updated()
         instructions = self.get_agent_file_path(".instructions.md")
-        if instructions.is_file() and (prompt := self.effective_system_prompt()) is not None:
+        prompt = self.effective_system_prompt()
+        if instructions.is_file() and prompt is not None:
             write_private_text(instructions, prompt)
+        if self.headless_active and (
+            self.launched_system_prompt != prompt
+            or self.launched_skill_directories != self.skill_directories
+        ):
+            self.config_restart_pending = True
         if self.launched_auto_compact_tokens != self.agent_config.auto_compact_tokens:
             self.live_auto_compact_tokens = None
             self.config_restart_pending = True
@@ -914,9 +928,7 @@ class PiAgentRuntime(AgentRuntime):
             return False
         if self.ipc_endpoint is None or not await super().is_healthy():
             return False
-        if self.headless_active and (
-            self.headless_process is None or self.headless_process.returncode is not None
-        ):
+        if self.headless_active and not self.has_live_headless_process():
             return False
         try:
             async with asyncio.timeout(5), self.ipc_client() as client:
