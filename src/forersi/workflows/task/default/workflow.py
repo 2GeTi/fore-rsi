@@ -2323,9 +2323,6 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             required_role_names=self.required_team_role_names,
         )
         if updated_quotas:
-            if ExplorerAgent.role_name in updated_quotas:
-                exp_quota = updated_quotas[ExplorerAgent.role_name]
-                self.explorer_quota_cap = None if exp_quota == "unlimited" else int(exp_quota)
             self.ensure_worker_pool_capacity()
             if rev := self.task.current_task:
                 await self.checker_sidecar.sync_with_parent(rev)
