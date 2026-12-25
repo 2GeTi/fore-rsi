@@ -739,17 +739,15 @@ async def terminate_local_pid_tree(
 
 def is_pid_alive(pid: int | None) -> bool:
     """Return `True` when local `pid` exists and has not exited."""
-    if pid is None or pid <= 0:
+    if pid is None or isinstance(pid, bool) or pid <= 0:
         return False
+    # On Windows signal 0 is CTRL_C_EVENT and depends on the host console.
     try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
+        return psutil.pid_exists(pid)
     except PermissionError:
         return True
-    except OSError:
+    except (OSError, ValueError, OverflowError):
         return False
-    return True
 
 
 def contains_remote_ipv4_address(text: str) -> bool:
