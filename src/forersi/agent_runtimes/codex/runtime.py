@@ -485,6 +485,10 @@ class CodexAgentRuntime(AgentRuntime):
             CodexAppServer.TOKEN_ENV: self.app_server.token,
         }
 
+    def has_live_headless_process(self) -> bool:
+        """Return whether the codex daemon can accept another turn."""
+        return self.app_server is not None and self.app_server.connection is not None
+
     async def open_headless_turn(self) -> bool:
         """Start `CodexAppServer` directly without spawning a `codex --remote` PTY client."""
         if self.app_server is not None and self.app_server.connection is None:
@@ -718,7 +722,7 @@ class CodexAgentRuntime(AgentRuntime):
         if self.config_restart_pending and not self.turn_active:
             return False
         if self.headless_active:
-            return self.app_server is not None and self.app_server.connection is not None
+            return self.has_live_headless_process()
         return (
             self.app_server is not None
             and self.app_server.connection is not None

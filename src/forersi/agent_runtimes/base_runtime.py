@@ -446,6 +446,27 @@ class AgentRuntime(ABC):
         """Return whether an interactive PTY/CLI process is currently attached to `self.pane_id`."""
         return self.terminal_id is not None and not self.dormant and not self.headless_active
 
+    def has_live_headless_process(self) -> bool:
+        """Single-turn backends have no persistent daemon between requests."""
+        return False
+
+    def can_reuse_headless_turn(self) -> bool:
+        """Keep a live daemon for immediate work only while spare permits remain."""
+        if (
+            not self.has_live_headless_process()
+            or not self.headless_active
+            or self.closed
+            or self.turn_active
+            or self.lifecycle.locked()
+            or self.config_restart_pending
+            or self.profile_reload_pending
+        ):
+            return False
+        manager = get_pane_activation_manager(self.terminal_session_name)
+        return (
+            self in manager.headless_permit_holders and not manager.headless_turn_semaphore.locked()
+        )
+
     async def ensure_turn_ready(self) -> None:
         """Wake a dormant member and hold a headless or PTY permit before dispatching a prompt."""
         manager = get_pane_activation_manager(self.terminal_session_name)

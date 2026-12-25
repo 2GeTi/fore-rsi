@@ -468,23 +468,31 @@ class ExplorerPoolDriver:
             spec = EXPLORER_STATE_GRAPH.get(slot.state)
             assert spec.template is not None
             agent.refresh_system_prompt(exploration_id=slot.active_item_id)
-            prompt = await self.build_slot_step_prompt(
-                slot,
-                agent,
-                template=spec.template,
-                record_draft=record_draft,
-                spec_draft=spec_draft,
-            )
-            if (
-                slot.agent is not agent
-                or agent.agent_runtime.closed
-                or agent.state in (AgentState.RETIRED, AgentState.FAILED)
-            ):
-                if slot.agent is agent:
-                    slot.agent = None
-                continue
-
+            # Only a runnable slot reaches this point. Claim the next turn before prompt I/O
+            # gives the previous turn's idle callback a chance to tear down its daemon.
             try:
+                if (
+                    agent.state == AgentState.SLEEPING
+                    and not agent.pending_tool_refresh
+                    and agent.agent_runtime.can_reuse_headless_turn()
+                ):
+                    await agent.set_state(AgentState.QUEUED)
+                prompt = await self.build_slot_step_prompt(
+                    slot,
+                    agent,
+                    template=spec.template,
+                    record_draft=record_draft,
+                    spec_draft=spec_draft,
+                )
+                if (
+                    slot.agent is not agent
+                    or agent.agent_runtime.closed
+                    or agent.state in (AgentState.RETIRED, AgentState.FAILED)
+                ):
+                    if slot.agent is agent:
+                        slot.agent = None
+                    continue
+
                 usage_nodes = (
                     (slot.active_item_id,)
                     if (slot.active_item_id and slot.active_item_id != BASELINE_ID)
@@ -572,6 +580,9 @@ class ExplorerPoolDriver:
                         slot.agent = None
                     continue
                 raise
+            finally:
+                if agent.state == AgentState.QUEUED:
+                    await agent.set_state(agent.idle_state)
 
     # ------------------------------------------------------------------
     # Read-only slot scaling, focus snapshots, and step prompt assembly
