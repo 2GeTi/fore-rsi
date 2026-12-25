@@ -332,6 +332,7 @@ class ActiveExperimentLease:
     due_at_monotonic: float = 0.0
     started_at_monotonic: float | None = None
     started_at_epoch: float | None = None
+    started_at_elapsed: float | None = None
     experiment_commands: tuple[str, ...] = ()
     estimated_seconds: int | None = None
     shared_pipeline: bool = False

@@ -5,8 +5,10 @@
 
 from __future__ import annotations
 
+import time
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
+from graphlib import TopologicalSorter
 from pathlib import Path
 from typing import ClassVar
 
@@ -25,10 +27,7 @@ from forersi.reporting import (
     resolve_parent_metric_anchors,
 )
 from forersi.workflow_runtimes.experiment_report import ExperimentMetricResult
-from forersi.workflow_runtimes.exploration_pool import (
-    ExplorationItem,
-    format_compact_duration,
-)
+from forersi.workflow_runtimes.exploration_pool import ExplorationItem
 
 from .canvas_view import (
     ARROWHEAD,
@@ -68,13 +67,13 @@ from .dag_layout import (
     format_compact_metric_row,
     format_node_sessions_card_row,
     format_parent_lineage_tag,
-    format_status_with_duration,
     layout,
     layout_card_rows,
     measure_card_natural_width,
     merge_branch_rows,
     nodes_equal,
     select_card_measurements,
+    wrap_card_title,
 )
 from .i18n import (
     ACTIVE_STATUSES,
@@ -89,6 +88,11 @@ from .i18n import (
     measurement_parent_gains,
     resolve_node_display_color,
 )
+from .node_timing import (
+    NodePhaseTimings,
+    format_card_phase_status_label,
+    reserved_card_status_template,
+)
 
 __all__ = [
     "STATUS_GLYPHS",
@@ -96,7 +100,6 @@ __all__ = [
     "GraphNode",
     "abbreviate_metric_name",
     "compact_condition_label",
-    "format_status_with_duration",
     "layout",
     "nodes_equal",
 ]
@@ -189,30 +192,34 @@ class ExplorationGraph(VirtualizedCardCanvas[RenderedCard]):
         selected_id = selected.exploration_id if isinstance(selected, ExplorationItem) else None
         selected_report = selected if isinstance(selected, Path) else None
         live = self.app.show_live_progress
+        now_epoch = time.time()
 
-        provisional_rows_by_key: dict[str, tuple[Text, ...]] = {
-            key: self.zoom_card_body_rows(item, statuses.get(key), box_width=max_box_width)
-            for key, item in by_id.items()
-            if key is not None
+        parent_graph: dict[str, list[str]] = {
+            item.exploration_id: list(dict.fromkeys(item.parent_exploration_ids))
+            for item in items
+            if item.exploration_id is not None
         }
-        base_positions, edges, heights, _, depths, edge_lineages = layout(
-            items,
-            body_row_counts={key: len(rows) for key, rows in provisional_rows_by_key.items()},
-            column_step=column_step,
-            card_height=card_height,
-            row_gap=row_gap,
-        )
+        topo_depths: dict[str, int] = {}
+        for key in TopologicalSorter(parent_graph).static_order():
+            for pid in parent_graph.get(key, ()):
+                topo_depths.setdefault(pid, 0)
+            topo_depths[key] = max(
+                (topo_depths.get(pid, -1) + 1 for pid in parent_graph.get(key, ())),
+                default=0,
+            )
 
-        # Single-pass per-node header metadata `(status, color, glyph, raw_label, status_label)`.
-        node_headers: dict[str, tuple[DisplayStatus | None, str, str, str, str]] = {}
+        # Single-pass per-node header metadata, phase timings, and anti-jitter reserved templates.
+        node_headers: dict[
+            str,
+            tuple[DisplayStatus | None, DisplayStatus | None, str, str, str, str, str, NodePhaseTimings],
+        ] = {}
         node_subphases: dict[str, str | None] = {}
-        for key in base_positions:
-            if not isinstance(key, str):
-                continue
+        for key in topo_depths:
             item = by_id.get(key)
             status = statuses.get(key)
             subphase = self.app.live_exploring_subphase(item) if status == "exploring" else None
             node_subphases[key] = subphase
+            phase_status = None if (item is not None and item.branch_stop_reason) else status
             if status is not None:
                 if subphase == "blind_check":
                     color = COLOR_SKY
@@ -233,33 +240,48 @@ class ExplorationGraph(VirtualizedCardCanvas[RenderedCard]):
                 color = "default"
                 glyph = "◦"
                 raw_label = self.app.tr("External reference")
-            status_label = format_status_with_duration(
+            timings = self.app.resolve_item_phase_timings(
+                item,
+                status=status,
+                subphase=subphase,
+                now_epoch=now_epoch,
+            )
+            status_label = format_card_phase_status_label(
                 raw_label,
                 item,
-                None if self.app.inactive_exploration_label(status, item) else status,
+                phase_status,
+                timings,
                 reused_label=self.app.tr("Reused"),
-                active_seconds=(
-                    self.app.usage_summary.active_seconds
-                    if live
-                    or (item is not None and item.active_work_started_at_seconds is not None)
-                    else None
-                ),
             )
-            node_headers[key] = (status, color, glyph, raw_label, status_label)
+            reserved_status = reserved_card_status_template(
+                raw_label,
+                item,
+                phase_status,
+                has_estimate=bool(timings.estimated_experiment_seconds),
+            )
+            node_headers[key] = (
+                status,
+                phase_status,
+                color,
+                glyph,
+                raw_label,
+                status_label,
+                reserved_status,
+                timings,
+            )
 
         column_widths: dict[int, int] = defaultdict(lambda: min_box_width)
-        if base_positions:
-            for key in base_positions:
-                depth = depths[key]
-                if not isinstance(key, str) or is_mini or min_box_width >= max_box_width:
+        if topo_depths:
+            for key, depth in topo_depths.items():
+                if is_mini or min_box_width >= max_box_width:
                     column_widths[depth] = max(column_widths[depth], min_box_width)
                     continue
                 item = by_id.get(key)
-                _, _, glyph, _, status_label = node_headers[key]
+                status, _, _, glyph, _, _, reserved_status, _ = node_headers[key]
                 lineage_tag, _ = self.lineage_badge(
                     key,
                     item,
-                    status_label=status_label,
+                    status_label=reserved_status,
                     glyph=glyph,
                     box_width=max_box_width,
                 )
@@ -267,24 +289,51 @@ class ExplorationGraph(VirtualizedCardCanvas[RenderedCard]):
                     compact_node_owner_badge(
                         self.app,
                         item,
-                        max_cells=max(12, max_box_width - 6),
+                        max_cells=max(12, max_box_width - 12),
                     )
                     if item is not None
                     else ""
                 )
+                measured_rows = self.zoom_card_body_rows(item, status, box_width=max_box_width)
                 natural_w = measure_card_natural_width(
-                    id_prefix=f"#{key}",
+                    id_prefix="",
                     title=item.name if item else "",
                     status_glyph=glyph,
-                    status_label=status_label,
+                    status_label=reserved_status,
                     lineage_tag=lineage_tag,
                     owner_tag=owner_tag,
-                    body_rows=provisional_rows_by_key.get(key, ()),
+                    body_rows=measured_rows,
                     min_width=min_box_width,
                     max_width=max_box_width,
+                    header_left=f"#{key}",
                 )
                 column_widths[depth] = max(column_widths[depth], natural_w)
 
+        body_rows_by_key: dict[str, tuple[Text, ...]] = {}
+        title_lines_by_key: dict[str, tuple[str, ...]] = {}
+        effective_row_counts: dict[str, int] = {}
+        for key, item in by_id.items():
+            if key is None:
+                continue
+            col_w = column_widths[topo_depths.get(key, 0)]
+            body_rows = self.zoom_card_body_rows(item, statuses.get(key), box_width=col_w)
+            body_rows_by_key[key] = body_rows
+            if is_mini:
+                title_lines = (item.name,)
+                effective_row_counts[key] = 0
+            else:
+                title_lines = wrap_card_title(item.name, max(8, col_w - 4), max_lines=2)
+                effective_row_counts[key] = len(body_rows) + max(0, len(title_lines) - 1)
+            title_lines_by_key[key] = title_lines
+
+        base_positions, edges, heights, _, depths, edge_lineages = layout(
+            items,
+            body_row_counts=effective_row_counts,
+            column_step=column_step,
+            card_height=card_height,
+            row_gap=row_gap,
+        )
+        if base_positions:
             max_depth = max(depths.values())
             column_x: dict[int, int] = {}
             cursor_x = CANVAS_PAD_X
@@ -295,20 +344,6 @@ class ExplorationGraph(VirtualizedCardCanvas[RenderedCard]):
             positions = {key: (column_x[depths[key]], y) for key, (_, y) in base_positions.items()}
         else:
             positions = base_positions
-
-        body_rows_by_key: dict[str, tuple[Text, ...]] = {
-            key: (
-                provisional_rows_by_key[key]
-                if key not in depths or column_widths[depths[key]] >= max_box_width
-                else self.zoom_card_body_rows(
-                    item,
-                    statuses.get(key),
-                    box_width=column_widths[depths[key]],
-                )
-            )
-            for key, item in by_id.items()
-            if key is not None
-        }
 
         incoming: dict[str, list[object]] = defaultdict(list)
         for source, target in edges:
@@ -426,7 +461,16 @@ class ExplorationGraph(VirtualizedCardCanvas[RenderedCard]):
             card_width = column_widths[depths[key]]
             if item:
                 self.node_regions[Region(x, y, card_width, height)] = item
-            status, color, glyph, raw_label, status_label = node_headers[key]
+            (
+                status,
+                active_status,
+                color,
+                glyph,
+                raw_label,
+                status_label,
+                reserved_status,
+                timings,
+            ) = node_headers[key]
             is_selected = key == selected_id
             working = (
                 live
@@ -439,12 +483,13 @@ class ExplorationGraph(VirtualizedCardCanvas[RenderedCard]):
             lineage_tag, lineage_style = self.lineage_badge(
                 key,
                 item,
-                status_label=status_label,
+                status_label=reserved_status,
                 glyph=glyph,
                 box_width=card_width,
             )
             body_rows = body_rows_by_key.get(key, ())
-            header_left = ""
+            title_lines = title_lines_by_key.get(key, (item.name if item else "",))
+            header_left = f"#{key}"
             header_right = ""
             header_right_style = "dim"
             if is_mini:
@@ -452,10 +497,11 @@ class ExplorationGraph(VirtualizedCardCanvas[RenderedCard]):
                     key, item, status=status, status_label=raw_label, glyph=glyph
                 )
             elif item is not None:
+                left_rail_budget = len(header_left) + 5
                 owner_tag = compact_node_owner_badge(
                     self.app,
                     item,
-                    max_cells=max(12, card_width - 6),
+                    max_cells=max(10, card_width - left_rail_budget - 4),
                 )
                 if owner_tag:
                     header_right = owner_tag
@@ -467,7 +513,7 @@ class ExplorationGraph(VirtualizedCardCanvas[RenderedCard]):
                 selected=is_selected,
                 color=color,
                 muted=muted,
-                id_prefix=f"#{key}",
+                id_prefix="",
                 title=item.name if item else "",
                 status_label=status_label,
                 status_glyph=glyph,
@@ -480,6 +526,12 @@ class ExplorationGraph(VirtualizedCardCanvas[RenderedCard]):
                 header_left=header_left,
                 header_right=header_right,
                 header_right_style=header_right_style,
+                title_lines=title_lines,
+                raw_status_label=raw_label,
+                display_status=status,
+                active_status_for_label=active_status,
+                subphase=node_subphases.get(key),
+                active_phase=timings.active_phase,
             )
             self.cards.append(card)
             if working:
@@ -640,6 +692,48 @@ class ExplorationGraph(VirtualizedCardCanvas[RenderedCard]):
         for row_y in dirty_rows:
             self.invalidate_canvas_rows(row_y, row_y + 1)
         self.refresh()
+
+    def tick_live_durations(self, *, now_epoch: float | None = None) -> None:
+        """Incrementally update 1-second stopwatch labels ONLY on active in-flight cards."""
+        if not self.cards or not self.display or not self.app.show_live_progress:
+            return
+        resolved_now = time.time() if now_epoch is None else now_epoch
+        doc_top, doc_bottom = self.visible_doc_range()
+        dirty_min: int | None = None
+        dirty_max = -1
+        for card in self.cards:
+            if card.active_phase is None or card.mini or not isinstance(card.node, ExplorationItem):
+                continue
+            timings = self.app.resolve_item_phase_timings(
+                card.node,
+                status=card.display_status,
+                subphase=card.subphase,
+                now_epoch=resolved_now,
+            )
+            card.active_phase = timings.active_phase
+            next_label = format_card_phase_status_label(
+                card.raw_status_label,
+                card.node,
+                card.active_status_for_label,
+                timings,
+                reused_label=self.app.tr("Reused"),
+            )
+            if next_label == card.status_label:
+                continue
+            card.status_label = next_label
+            card.baked = None
+            self.paint_card(card)
+            self.invalidate_canvas_rows(card.y, card.y + card.height)
+            if card.y + card.height > doc_top and card.y < doc_bottom:
+                r0 = max(doc_top, card.y)
+                r1 = min(doc_bottom, card.y + card.height)
+                if dirty_min is None or r0 < dirty_min:
+                    dirty_min = r0
+                dirty_max = max(dirty_max, r1)
+        if dirty_min is not None and dirty_max > dirty_min and self.is_mounted:
+            v_pad = self.vertical_pad_offset()
+            screen_y = dirty_min + v_pad - int(self.scroll_offset.y)
+            self.refresh(Region(0, max(0, screen_y), self.size.width, dirty_max - dirty_min))
 
     def paint_card(self, card: RenderedCard) -> None:
         """Rasterize `card`'s pre-baked box rows into `self.node_boxes` in O(1)."""
@@ -1228,23 +1322,17 @@ class ExplorationGraph(VirtualizedCardCanvas[RenderedCard]):
             return (Text(self.app.tr(template).format(count=failed_count), style=COLOR_ROSE),)
 
         if self.app.inactive_exploration_label(status, item):
-            if status == "experimenting" and item.estimated_seconds:
-                estimate = self.app.tr("estimated {duration}").format(
-                    duration=format_compact_duration(item.estimated_seconds),
-                )
-                return (Text(estimate, style=COLOR_SKY),)
             return ()
         if item.branch_stop_reason:
             return (Text(self.app.tr("Stopped"), style="dim"),)
-        if status == "experimenting" and item.estimated_seconds:
-            running = self.app.tr("Running · est. {duration}").format(
-                duration=format_compact_duration(item.estimated_seconds)
-            )
-            return (Text(running, style=COLOR_SKY),)
         if has_session_row or status in ("retired", "rejected", "blocked"):
             return ()
         if is_baseline and status == "mature":
             return (Text(self.app.tr("Verified & adopted"), style="dim"),)
+        if (status == "pending_confirmation" and (
+            item.measurements or item.experiment_result or item.experiment_duration_seconds is not None
+        )) or (status == "exploring" and self.app.live_exploring_subphase(item) == "blind_check"):
+            return (Text(self.app.tr("Blind review in progress…"), style="dim"),)
         stage_defaults: dict[DisplayStatus, str] = {
             "pending_confirmation": "Awaiting direction review",
             "approved": "Implementing & exploring",
@@ -1273,7 +1361,7 @@ class ExplorationGraph(VirtualizedCardCanvas[RenderedCard]):
         if self.zoom_percent == 50:
             return 26
         if self.zoom_percent == 75:
-            return 32
+            return 36
         return BOX_WIDTH * self.zoom_percent // 100
 
     @property
@@ -1400,8 +1488,22 @@ class ExplorationGraph(VirtualizedCardCanvas[RenderedCard]):
                 if isinstance(node, ExplorationItem) and node.exploration_id:
                     node_sessions = self.app.node_inner_sessions.get(node.exploration_id, ())
                     rel_y = point.y - region.y
+                    matched_card = next(
+                        (
+                            c
+                            for c in self.cards
+                            if isinstance(c.node, ExplorationItem)
+                            and c.node.exploration_id == node.exploration_id
+                        ),
+                        None,
+                    )
+                    title_line_count = (
+                        max(1, len(matched_card.title_lines)) if matched_card is not None else 1
+                    )
                     clicked_session_row = (
-                        bool(node_sessions) and self.zoom_percent >= 100 and rel_y == 3
+                        bool(node_sessions)
+                        and self.zoom_percent >= 100
+                        and rel_y == title_line_count + 2
                     )
                     if node_sessions and (clicked_session_row or event.chain >= 2):
                         await self.app.action_open_inner_session(

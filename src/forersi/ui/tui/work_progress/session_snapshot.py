@@ -54,6 +54,7 @@ from forersi.workflow_runtimes.watchdog_reports import WatchdogReports
 from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 
 from .i18n import PauseDiagnostic, summarize_pause_reason
+from .node_timing import PhaseTimingPollCache, SessionPhaseTimingContext
 from .resource_status import (
     InnerExperimentPulse,
     ResourceTelemetrySnapshot,
@@ -106,6 +107,7 @@ class SessionViewSnapshot:
     meta_knowledge_entries: tuple[KnowledgeEntry, ...]
     shared_entries: tuple[SharedDocEntry, ...]
     team_snapshot: AgentTeamSnapshot
+    phase_timing_context: SessionPhaseTimingContext
     node_inner_sessions: dict[str, tuple[NodeInnerSession, ...]]
     root_inner_sessions: tuple[InnerSessionSummary, ...]
     root_workflow_state: WorkflowState | None
@@ -205,6 +207,7 @@ class SessionPollCache:
         self.task_goal_sig: tuple[Path, int, int] | None = None
         self.team_state_sig: object = None
         self.team_snapshot = AgentTeamSnapshot()
+        self.phase_timing_cache = PhaseTimingPollCache(self.session_directory)
         self.usage_poll_tick = 0
         self.live_usage_synced = False
         self.usage_summary = SessionUsageSummary()
@@ -269,6 +272,7 @@ class SessionPollCache:
         meta_knowledge_entries = tuple(self.knowledge_base.list_all(META_KNOWLEDGE_KIND))
         shared_entries = tuple(self.shared_docs.list_entries())
         team_snapshot = self.read_team_snapshot(report_paths, raw_ckpt=raw_ckpt)
+        phase_timing_context = self.phase_timing_cache.poll(raw_checkpoint=raw_ckpt)
 
         discovered_subs = discover_session_subworkflows(self.session_directory)
         node_inner_sessions = resolve_node_inner_sessions(
@@ -386,6 +390,7 @@ class SessionPollCache:
             meta_knowledge_entries=meta_knowledge_entries,
             shared_entries=shared_entries,
             team_snapshot=team_snapshot,
+            phase_timing_context=phase_timing_context,
             node_inner_sessions=node_inner_sessions,
             root_inner_sessions=root_inner_sessions,
             root_workflow_state=root_workflow_state,

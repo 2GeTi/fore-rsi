@@ -31,6 +31,7 @@ from forersi.workflow_runtimes.exploration_pool import (
     EXPLORATION_DB_FILENAME,
     EXPLORATIONS_DIR_NAME,
     ExplorationItem,
+    ExplorationNameInput,
     ExplorationPool,
     ExplorationSubmission,
     validate_and_select_parent_anchors,
@@ -713,7 +714,7 @@ class SupervisorAgent(BaseAgent):
 
     async def create_workflow_candidate(
         self,
-        name: str,
+        name: ExplorationNameInput,
         description: str,
         source_workflow: str | None = None,
         parent_exploration_ids: list[str] | None = None,

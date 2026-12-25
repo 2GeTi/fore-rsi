@@ -1145,6 +1145,17 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                 "pid_running": bool(lease.pid is not None and is_pid_alive(lease.pid)),
                 "interrupted": bool(lease.interrupted),
                 "evaluation_mode": lease.evaluation_mode,
+                "started_at_epoch": (
+                    round(lease.started_at_epoch, 3)
+                    if lease.started_at_epoch is not None and lease.started_at_epoch > 0.0
+                    else None
+                ),
+                "started_at_elapsed": (
+                    round(lease.started_at_elapsed, 3)
+                    if lease.started_at_elapsed is not None and lease.started_at_elapsed >= 0.0
+                    else None
+                ),
+                "estimated_seconds": lease.estimated_seconds,
             }
             for eid, lease in tuple(self.experiments.active_leases.items())
         ]
@@ -1167,6 +1178,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                 )
             )
             q_since = self.experiments.queued_since_epoch.get(eid)
+            q_since_el = self.experiments.queued_since_elapsed.get(eid)
             ordered_queued_experiments.append(
                 {
                     "item_id": eid,
@@ -1175,15 +1187,24 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                     "required_units": max(1, int(q_item.required_units)),
                     "deferred": eid in self.experiments.deferred_until_queue_change,
                     "queued_at_epoch": round(q_since, 3) if q_since else None,
+                    "queued_at_elapsed": (
+                        round(q_since_el, 3) if q_since_el is not None else None
+                    ),
                 }
             )
         busy_epoch = self.experiments.last_hardware_busy_epoch
         last_busy = round(busy_epoch, 3) if (busy_epoch is not None and busy_epoch > 0.0) else None
+        node_queued = {
+            eid: round(sec, 3)
+            for eid, sec in tuple(self.experiments.node_queued_seconds.items())
+            if sec > 0.0
+        }
         return {
             "explorer_slots": [active_explorers, max_auth],
             "pending_explorer_slots": max(0, desired - len(self.explorers.slots)),
             "queued_experiment_ids": queued_ids,
             "ordered_queued_experiments": ordered_queued_experiments,
+            "node_queued_seconds": node_queued,
             "pending_conclusion_ids": pending_conclusions,
             "experiment_authors": authors,
             "hardware_leases": hardware_leases,
@@ -1495,6 +1516,15 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                 "proactive_infra_ready": self.experiments.proactive_infra_ready,
                 "explorer_pool_slots": self.explorers.snapshot_slot_checkpoints(),
                 "queued_experiments": self.experiments.snapshot_queue(),
+                "queued_since_elapsed": {
+                    eid: round(sec, 3)
+                    for eid, sec in self.experiments.queued_since_elapsed.items()
+                },
+                "node_queued_seconds": {
+                    eid: round(sec, 3)
+                    for eid, sec in self.experiments.node_queued_seconds.items()
+                    if sec > 0.0
+                },
                 "interrupted_runs": self.experiments.snapshot_interrupted_runs(),
                 "pending_agent_inboxes": self.workgroups.snapshot_pending_inboxes(),
                 "retired_records": retired_records,

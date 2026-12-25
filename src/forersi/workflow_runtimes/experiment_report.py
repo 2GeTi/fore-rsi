@@ -266,7 +266,11 @@ class ExperimentReportSubmission(BaseModel):
     )
     estimated_seconds: PositiveInt | None = Field(
         default=None,
-        description="Pre-run wall-clock estimate in seconds determined by the Experimenter.",
+        description=(
+            "Optional pre-run wall-clock estimate fallback for manually relayed external runs "
+            "(omit on normal `Experimenter` runs, where pre-run estimates calibrate automatically "
+            "before measurement and are never overwritten post-run)."
+        ),
     )
     execution_mode: ExecutionMode | None = Field(
         default=None,

@@ -32,6 +32,7 @@ from forersi.workflow_runtimes.experiment_report import (
 from forersi.workflow_runtimes.exploration_pool import (
     ACTIVE_EXPLORATION_STATUSES,
     ExplorationItem,
+    ExplorationNameInput,
     ExplorationSubmission,
     is_genuine_external_reference,
     is_multi_parent_synthesis,
@@ -66,6 +67,7 @@ from forersi.workflow_runtimes.workspace_reclamation import (
 from forersi.workflows.sidecar.checker.checker import KnowledgeNoteProposal
 
 from .checkpoint import EvaluationMode, NextAction, TargetProfileStudyMode
+from .experiment_timing import calibrate_experiment_duration_estimate
 from .lease_teardown import (
     InterruptedLeaseDisposition,
     find_units_requiring_cleanup_command,
@@ -722,7 +724,7 @@ class ExplorerAgent(BaseAgent):
 
     async def submit_exploration_item(
         self,
-        name: str,
+        name: ExplorationNameInput,
         description: str,
         parent_exploration_ids: list[str] | None = None,
         code_workspace_path: str | None = None,
@@ -1149,8 +1151,27 @@ class ExplorerAgent(BaseAgent):
             )
             self._retire_superseded_queued_items(cleaned_sup, superseded_by_id=eid)
         if has_experiment and self.workflow.has_team_experimenter():
+            has_unarchived_attempt = bool(
+                item.status == "exploring"
+                and not item.cleanup_pending
+                and (
+                    item.experiment_result is not None
+                    or item.measurements
+                    or item.experiment_duration_seconds is not None
+                    or item.experiment_summary is not None
+                )
+            )
             updates["status"] = "queued_for_experiment"
-            self.workflow.exploration_pool.update(eid, updates, record_entry=record_md or None)
+            updates["estimated_seconds"] = None
+            try:
+                self.workflow.exploration_pool.update(
+                    eid,
+                    updates,
+                    reset_experiment="retry" if has_unarchived_attempt else None,
+                    record_entry=record_md or None,
+                )
+            except DOMAIN_TOOL_ERRORS as error:
+                raise ToolError(str(error)) from error
             self.workflow.experiments.enqueue_experiment(eid, evaluation_mode=evaluation_mode)
             self.step_next_state = ExplorerStep.AWAIT_EXPERIMENT
             return {"exploration_id": eid, "status": "queued_for_experiment"}
@@ -2020,9 +2041,15 @@ class ExperimenterAgent(BaseAgent):
             if cleaned_cmds:
                 lease.experiment_commands = tuple(cleaned_cmds)
                 live_pool_updates["experiment_commands"] = cleaned_cmds
-        if estimated_seconds is not None:
-            lease.estimated_seconds = int(estimated_seconds)
-            live_pool_updates["estimated_seconds"] = int(estimated_seconds)
+        if estimated_seconds is not None and int(estimated_seconds) > 0:
+            calibrated, has_mode_history = calibrate_experiment_duration_estimate(
+                self.workflow.exploration_pool.list(),
+                lease.evaluation_mode,
+            )
+            chosen_estimate = calibrated if has_mode_history else int(estimated_seconds)
+            if lease.estimated_seconds != chosen_estimate:
+                lease.estimated_seconds = chosen_estimate
+                live_pool_updates["estimated_seconds"] = chosen_estimate
         if live_pool_updates:
             self.workflow.exploration_pool.update(eid, live_pool_updates)
         lease.check_after_seconds = max(1.0, float(check_after_seconds or 10.0))

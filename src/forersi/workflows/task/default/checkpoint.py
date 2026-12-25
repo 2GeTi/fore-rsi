@@ -87,6 +87,7 @@ class InterruptedRunCheckpoint(BaseModel):
     last_cleanup_status: str = ""
     evaluation_mode: EvaluationMode | None = None
     started_at_epoch: float | None = None
+    started_at_elapsed: float | None = None
     experiment_commands: list[str] = Field(default_factory=list)
     estimated_seconds: int | None = None
     shared_pipeline: bool = False
@@ -121,6 +122,8 @@ class TaskDefaultWorkflowCheckpoint(BaseModel):
     experiment_resource_units_revision: int = 0
     explorer_pool_slots: list[ExplorerSlotCheckpoint] = Field(default_factory=list)
     queued_experiments: list[tuple[str, EvaluationMode]] = Field(default_factory=list)
+    queued_since_elapsed: dict[str, float] = Field(default_factory=dict)
+    node_queued_seconds: dict[str, float] = Field(default_factory=dict)
     interrupted_runs: dict[str, InterruptedRunCheckpoint] = Field(default_factory=dict)
     pending_agent_inboxes: dict[str, list[InboxNoticeCheckpoint]] = Field(default_factory=dict)
     retired_records: dict[str, list[str]] = Field(default_factory=dict)

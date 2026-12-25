@@ -29,7 +29,6 @@ from forersi.reporting import (
 )
 from forersi.reporting.chart_layout import localize_metric_identifier
 from forersi.workflow_runtimes.experiment_report import ExperimentMetricResult
-from forersi.workflow_runtimes.exploration_pool import format_seconds
 
 from .detail_widgets import (
     PROSE_MAX_WIDTH,
@@ -53,6 +52,7 @@ from .i18n import (
     COLOR_SKY,
     classify_measurement_gain,
     compact_metric_unit,
+    format_model_effort_badge,
     gain_tier,
     gain_tier_styles,
     localize_system_summary,
@@ -61,6 +61,7 @@ from .i18n import (
     resolve_node_display_color,
     resolve_node_role_model,
 )
+from .node_timing import ActiveNodePhase, NodePhaseTimings, format_phase_duration
 from .overview_tab import build_measurement_color_legend, format_subworkflow_progress_text
 from .subworkflow_sessions import NodeInnerSession
 
@@ -567,14 +568,22 @@ def render_node_header_block(
     *,
     show_inline_sessions: bool = True,
 ) -> list[RenderableType]:
-    """Build the 2-line node banner: `#ID  Title · Status` + team & metadata subtitle."""
+    """Build the node banner plus crisp 2-line attribution/spend and per-phase timing header."""
     app = details.app
     status = app.display_status(item)
+    subphase = app.live_exploring_subphase(item) if status == "exploring" else None
     items_by_id = {it.exploration_id: it for it in app.items if it.exploration_id is not None}
-    color = resolve_node_display_color(
-        item, status, baselines=app.baselines, items_by_id=items_by_id
-    )
-    glyph = STATUS_GLYPHS.get(status, "◦")
+    if subphase == "blind_check":
+        color = COLOR_SKY
+        glyph = STATUS_GLYPHS.get("experimenting", "●")
+    elif subphase == "waiting":
+        color = COLOR_AMBER
+        glyph = STATUS_GLYPHS.get("queued_for_experiment", "◦")
+    else:
+        color = resolve_node_display_color(
+            item, status, baselines=app.baselines, items_by_id=items_by_id
+        )
+        glyph = STATUS_GLYPHS.get(status, "◦")
     status_style = (
         "dim" if status in ("retired", "rejected") else (color if color != "default" else "")
     )
@@ -585,50 +594,10 @@ def render_node_header_block(
         header.append(f"  {item.name}", style="bold")
     header.append(f"   {glyph} {app.exploration_status_label(status, item)}", style=status_style)
 
-    subtitle_parts: list[str] = []
-    explorer_model = resolve_node_role_model(app, item, "explorer")
-    checker_model = resolve_node_role_model(app, item, "checker")
-    experimenter_model = resolve_node_role_model(app, item, "experimenter")
-    seen_participants: set[tuple[str, str]] = set()
-    if item.reused_from:
-        reused_text = app.tr("Reused {source}").format(source=item.reused_from)
-        if explorer_model:
-            reused_text = f"{reused_text} ({explorer_model})"
-        subtitle_parts.append(reused_text)
-    else:
-        if item.explorer_name or explorer_model:
-            owner_role = resolve_node_agent_role(
-                app, item.explorer_name, item.workgroup_name, "Explorer"
-            )
-            subtitle_parts.append(
-                format_role_owner(app.tr(owner_role), item.explorer_name, explorer_model)
-            )
-            if item.explorer_name:
-                seen_participants.add((item.explorer_name, owner_role))
-        elif item.workgroup_name:
-            subtitle_parts.append(
-                f"{app.tr('Team')} {localize_workgroup_name(item.workgroup_name, app.language)}"
-            )
-        if item.checker_name or checker_model:
-            reviewer_role = resolve_node_agent_role(app, item.checker_name, None, "Checker")
-            key = (item.checker_name or "", reviewer_role)
-            if not item.checker_name or key not in seen_participants:
-                subtitle_parts.append(
-                    format_role_owner(app.tr(reviewer_role), item.checker_name, checker_model)
-                )
-                if item.checker_name:
-                    seen_participants.add(key)
-    if item.experimenter_name or experimenter_model:
-        eval_role = resolve_node_agent_role(app, item.experimenter_name, None, "Experimenter")
-        key = (item.experimenter_name or "", eval_role)
-        if not item.experimenter_name or key not in seen_participants:
-            subtitle_parts.append(
-                format_role_owner(app.tr(eval_role), item.experimenter_name, experimenter_model)
-            )
-            if item.experimenter_name:
-                seen_participants.add(key)
+    # Status Line 1: Attribution, lineage, token/USD spend, and workspace path (zero parenthesis walls).
+    attribution_segments: list[str] = []
     if item.parent_exploration_ids:
-        parent_ids = " ".join("#" + parent_id for parent_id in item.parent_exploration_ids)
+        parent_ids = ", ".join("#" + parent_id for parent_id in item.parent_exploration_ids)
         if item.provisioned_from_parent_id and (
             item.provisioned_from_parent_id != item.parent_exploration_ids[0]
             or len(item.parent_exploration_ids) > 1
@@ -641,39 +610,83 @@ def render_node_header_block(
                 base_label = app.tr("base #{parent_id}").format(
                     parent_id=item.provisioned_from_parent_id
                 )
-            parent_ids = f"{parent_ids} ({base_label})"
-        subtitle_parts.append(f"{app.tr('Parents')} {parent_ids}")
-    if timing := format_experiment_timing(details, item):
-        subtitle_parts.append(f"{app.tr('Duration')} {timing}")
+            parent_ids = f"{parent_ids}  {base_label}"
+        attribution_segments.append(f"{app.tr('Parents')} {parent_ids}")
+
+    explorer_model = resolve_node_role_model(app, item, "explorer")
+    checker_model = resolve_node_role_model(app, item, "checker")
+    experimenter_model = resolve_node_role_model(app, item, "experimenter")
+    seen_participants: set[tuple[str, str]] = set()
+    if item.reused_from:
+        reused_text = app.tr("Reused {source}").format(source=item.reused_from)
+        if explorer_model:
+            reused_text = f"{reused_text}  {format_model_effort_badge(explorer_model)}"
+        attribution_segments.append(reused_text)
+    else:
+        if item.explorer_name or explorer_model:
+            owner_role = resolve_node_agent_role(
+                app, item.explorer_name, item.workgroup_name, "Explorer"
+            )
+            attribution_segments.append(
+                format_role_owner(app.tr(owner_role), item.explorer_name, explorer_model)
+            )
+            if item.explorer_name:
+                seen_participants.add((item.explorer_name, owner_role))
+        elif item.workgroup_name:
+            attribution_segments.append(
+                f"{app.tr('Team')} {localize_workgroup_name(item.workgroup_name, app.language)}"
+            )
+    if item.experimenter_name or experimenter_model:
+        eval_role = resolve_node_agent_role(app, item.experimenter_name, None, "Experimenter")
+        key = (item.experimenter_name or "", eval_role)
+        if not item.experimenter_name or key not in seen_participants:
+            attribution_segments.append(
+                format_role_owner(app.tr(eval_role), item.experimenter_name, experimenter_model)
+            )
+            if item.experimenter_name:
+                seen_participants.add(key)
+    if not item.reused_from and (item.checker_name or checker_model):
+        reviewer_role = resolve_node_agent_role(app, item.checker_name, None, "Checker")
+        key = (item.checker_name or "", reviewer_role)
+        if not item.checker_name or key not in seen_participants:
+            attribution_segments.append(
+                format_role_owner(app.tr(reviewer_role), item.checker_name, checker_model)
+            )
+            if item.checker_name:
+                seen_participants.add(key)
+
     if (
         item.exploration_id is not None
         and (node_usage := app.usage_summary.by_node.get(item.exploration_id)) is not None
         and (node_usage.total_tokens > 0 or node_usage.cost_usd > 0.0)
     ):
-        cost_bits: list[str] = []
+        spend_bits: list[str] = []
         if node_usage.has_cost:
-            cost_bits.append(
+            spend_bits.append(
                 format_usd(node_usage.cost_usd, partial=node_usage.unpriced_tokens > 0)
             )
-        detail_bits = [
-            app.tr("{turns} calls").format(turns=f"{node_usage.turns:,}"),
-            app.tr("{tokens} tok").format(tokens=format_token_count(node_usage.total_tokens)),
-        ]
-        lead = (
-            f"{cost_bits[0]} ({' · '.join(detail_bits)})" if cost_bits else " · ".join(detail_bits)
+        spend_bits.append(app.tr("{turns} calls").format(turns=f"{node_usage.turns:,}"))
+        spend_bits.append(
+            app.tr("{tokens} tok").format(tokens=format_token_count(node_usage.total_tokens))
         )
-        subtitle_parts.append(f"{app.tr('Cost')} {lead}")
+        attribution_segments.append(f"{app.tr('Cost')} {'  '.join(spend_bits)}")
     if item.code_workspace_path:
-        subtitle_parts.append(compact_workspace_path(details, item.code_workspace_path))
+        attribution_segments.append(compact_workspace_path(details, item.code_workspace_path))
+
+    # Status Line 2: Full lifecycle phase timings (`Explore`, `Queue`, `Experiment`, `Review`, `Total`).
+    timings = app.resolve_item_phase_timings(item, status=status, subphase=subphase)
+    timing_line = format_node_phase_timing_line(details, item, status=status, timings=timings)
 
     out: list[RenderableType] = [MaxWidthBlock(header, max_width=TABLE_MAX_WIDTH)]
-    if subtitle_parts:
+    if attribution_segments:
         out.append(
             MaxWidthBlock(
-                Text("  ·  ".join(subtitle_parts), style="dim"),
+                Text("   ".join(attribution_segments), style="dim"),
                 max_width=TABLE_MAX_WIDTH,
             )
         )
+    if timing_line.plain:
+        out.append(MaxWidthBlock(timing_line, max_width=TABLE_MAX_WIDTH))
     if (
         show_inline_sessions
         and item.exploration_id
@@ -683,18 +696,14 @@ def render_node_header_block(
         sessions_line.append(f"{app.tr('Subworkflows')}  ", style="dim")
         for idx, sess in enumerate(node_sessions):
             if idx > 0:
-                sessions_line.append("  ·  ", style="dim")
+                sessions_line.append("   ", style="dim")
             click_meta = {
                 "@click": f"app.open_inner_session({sess.name!r}, {item.exploration_id!r})"
             }
             if sess.live:
                 sessions_line.append(
-                    f"● {sess.name}",
+                    f"● {sess.name} {app.tr('running')}",
                     style=Style(color=COLOR_SKY, bold=True, meta=click_meta),
-                )
-                sessions_line.append(
-                    f" ({app.tr('running')})",
-                    style=Style(color=COLOR_SKY, meta=click_meta),
                 )
             else:
                 sessions_line.append(
@@ -1171,12 +1180,87 @@ def render_collapsible_controls(
 
 
 def format_role_owner(role_label: str, agent_name: str | None, model_name: str) -> str:
-    """Format `<Role> <agent> (<model>)` cleanly for node header attribution."""
-    if agent_name and model_name:
-        return f"{role_label} {agent_name} ({model_name})"
-    if model_name:
-        return f"{role_label} {model_name}"
+    """Format `<Role> <agent>/<short_model>` cleanly without nested parentheses."""
+    short_model = format_model_effort_badge(model_name) if model_name else ""
+    if agent_name and short_model:
+        return f"{role_label} {agent_name}/{short_model}"
+    if short_model:
+        return f"{role_label} {short_model}"
     return f"{role_label} {agent_name}"
+
+
+def format_node_phase_timing_line(
+    details: ProgressDetails,
+    item: ExplorationItem,
+    *,
+    status: str | None,
+    timings: NodePhaseTimings,
+) -> Text:
+    """Format `Explore / Queue / Experiment / Review / Total` with single-focus active highlighting."""
+    app = details.app
+    has_any = (
+        timings.active_phase is not None
+        or timings.total_seconds > 0
+        or timings.has_exploring_history
+        or timings.has_queued_history
+        or timings.has_experiment_history
+        or timings.has_review_history
+    )
+    if not has_any:
+        return Text()
+
+    active_colors: dict[ActiveNodePhase, str] = {
+        "exploring": f"bold {COLOR_BLUE}",
+        "queued": f"bold {COLOR_AMBER}",
+        "experimenting": f"bold {COLOR_SKY}",
+        "reviewing": f"bold {COLOR_SKY}",
+    }
+    phase_entries: tuple[tuple[ActiveNodePhase, str, int, bool], ...] = (
+        ("exploring", app.tr("Explore"), timings.exploring_seconds, timings.has_exploring_history),
+        ("queued", app.tr("Queue"), timings.queued_seconds, timings.has_queued_history),
+        (
+            "experimenting",
+            app.tr("Experiment"),
+            timings.experiment_seconds,
+            timings.has_experiment_history,
+        ),
+        ("reviewing", app.tr("Review"), timings.review_seconds, timings.has_review_history),
+    )
+
+    line = Text()
+    for idx, (phase_key, label, secs, has_history) in enumerate(phase_entries):
+        if idx > 0:
+            line.append("   ")
+        is_active = timings.active_phase == phase_key
+        if is_active:
+            p_style = active_colors[phase_key]
+            val = format_phase_duration(secs)
+            if phase_key == "experimenting" and timings.estimated_experiment_seconds:
+                val = f"{val} / ~{format_phase_duration(timings.estimated_experiment_seconds)}"
+            line.append(f"{label} ", style=p_style)
+            line.append(val, style=p_style)
+        elif has_history:
+            val = format_phase_duration(secs)
+            if (
+                phase_key == "experimenting"
+                and status == "experimenting"
+                and timings.estimated_experiment_seconds
+            ):
+                val = f"{val} / ~{format_phase_duration(timings.estimated_experiment_seconds)}"
+            line.append(f"{label} ", style="dim")
+            line.append(val, style="")
+        else:
+            line.append(f"{label} —", style="dim")
+
+    line.append("   ")
+    total_val = format_phase_duration(timings.total_seconds)
+    if timings.active_phase is not None:
+        line.append(f"{app.tr('Total')} ", style="bold")
+        line.append(total_val, style="bold")
+    else:
+        line.append(f"{app.tr('Total')} ", style="dim")
+        line.append(total_val, style="bold" if status == "mature" else "")
+    return line
 
 
 def extract_inline_record_markdown(details: ProgressDetails, item: ExplorationItem) -> str:
@@ -1219,57 +1303,20 @@ def extract_inline_record_markdown(details: ProgressDetails, item: ExplorationIt
 
 
 def compact_workspace_path(details: ProgressDetails, raw_path: str) -> str:
-    """Shorten `raw_path` relative to `session_directory` or `~` for quiet metadata display."""
+    """Shorten `raw_path` relative to `session_directory`, sibling session, or `~` for metadata display."""
     try:
         resolved = Path(raw_path).resolve()
     except OSError:
         return raw_path
-    if resolved.is_relative_to(details.app.session_directory):
-        return resolved.relative_to(details.app.session_directory).as_posix()
+    session_dir = details.app.session_directory
+    if resolved.is_relative_to(session_dir):
+        return resolved.relative_to(session_dir).as_posix()
+    if resolved.parent.name == "workspaces" and resolved.parent.parent != resolved.parent:
+        return f"{resolved.parent.parent.name}/workspaces/{resolved.name}"
     home = Path.home().resolve()
     if resolved.is_relative_to(home):
         return f"~/{resolved.relative_to(home).as_posix()}"
     return raw_path
-
-
-def format_experiment_timing(details: ProgressDetails, item: ExplorationItem) -> str | None:
-    """Return localized node active duration alongside concrete estimated/actual durations."""
-    app = details.app
-    effective_elapsed = (
-        app.usage_summary.active_seconds
-        if app.show_live_progress or item.active_work_started_at_seconds is not None
-        else None
-    )
-    node_secs = item.node_duration_seconds(effective_elapsed)
-    lifespan_secs = item.node_lifespan_seconds(app.usage_summary.active_seconds)
-    parts: list[str] = []
-    if node_secs is not None and node_secs > 0:
-        if (
-            (
-                item.active_work_seconds is not None
-                or item.active_work_started_at_seconds is not None
-            )
-            and lifespan_secs is not None
-            and lifespan_secs > node_secs + 60
-        ):
-            parts.append(
-                app.tr("{active} (span {span})").format(
-                    active=format_seconds(node_secs),
-                    span=format_seconds(lifespan_secs),
-                )
-            )
-        else:
-            parts.append(format_seconds(node_secs))
-    if item.estimated_seconds is not None:
-        parts.append(
-            app.tr("estimated {duration}").format(duration=format_seconds(item.estimated_seconds))
-        )
-    exp_secs = item.total_experiment_seconds()
-    if (item.experiment_duration_seconds is not None or exp_secs > 0) and (
-        node_secs is None or node_secs != exp_secs or item.estimated_seconds is not None
-    ):
-        parts.append(app.tr("actual {duration}").format(duration=format_seconds(exp_secs)))
-    return " · ".join(parts) if parts else None
 
 
 def format_branch_stop_reason(item: ExplorationItem) -> str:

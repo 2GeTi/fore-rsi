@@ -97,6 +97,7 @@ __all__ = [
     "check_team_backends_ready",
     "find_unpriced_budget_models",
     "parse_task_budgets",
+    "project_wall_epoch_to_active_clock",
     "read_reference_landmarks",
     "read_task_active_windows",
     "read_task_budgets",
@@ -1243,6 +1244,47 @@ def read_task_active_windows(
         else None
     )
     return (elapsed, tuple(parse_active_clock_windows(data.get("active_windows"))))
+
+
+def project_wall_epoch_to_active_clock(
+    wall_epoch: float,
+    active_windows: Sequence[ActiveClockWindow],
+    *,
+    current_elapsed: float | None = None,
+    clock_running: bool = False,
+    now_epoch: float | None = None,
+) -> float | None:
+    """Map a wall-clock `wall_epoch` onto the pause-excluded active session clock.
+
+    Any offline pause gap between two `ActiveClockWindow` entries collapses to `0.0` elapsed
+    seconds so multi-hour pauses never inflate measured or displayed node phase durations.
+    """
+    if wall_epoch <= 0.0:
+        return None
+    if not active_windows:
+        if clock_running and current_elapsed is not None and now_epoch is not None:
+            return max(0.0, current_elapsed - max(0.0, now_epoch - wall_epoch))
+        return current_elapsed
+
+    first = active_windows[0]
+    if wall_epoch <= first.wall_start:
+        return first.start_elapsed
+
+    for idx, win in enumerate(active_windows):
+        if wall_epoch <= win.wall_end:
+            span_wall = max(0.0, wall_epoch - win.wall_start)
+            max_active = max(0.0, win.end_elapsed - win.start_elapsed)
+            return win.start_elapsed + min(max_active, span_wall)
+        if idx + 1 < len(active_windows) and wall_epoch < active_windows[idx + 1].wall_start:
+            return win.end_elapsed
+
+    last = active_windows[-1]
+    if clock_running:
+        projected = last.end_elapsed + max(0.0, wall_epoch - last.wall_end)
+        if current_elapsed is not None:
+            return min(current_elapsed, projected)
+        return projected
+    return last.end_elapsed
 
 
 def format_usd_bound(amount: float) -> str:

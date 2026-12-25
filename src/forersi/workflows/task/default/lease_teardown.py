@@ -179,21 +179,27 @@ async def teardown_experiment_lease(
 
     if retire_reason is not None:
         table.queued_modes.pop(eid, None)
+        table.close_queue_wait(eid)
         with suppress(FileNotFoundError):
-            workflow.exploration_pool.update(
-                eid,
-                status="retired",
-                branch_stop_reason=retire_reason,
-            )
+            cur_item = workflow.exploration_pool.get(eid)
+            retire_updates: dict[str, object] = {
+                "status": "retired",
+                "branch_stop_reason": retire_reason,
+            }
+            if cur_item.experiment_duration_seconds is None:
+                retire_updates["estimated_seconds"] = None
+            workflow.exploration_pool.update(eid, retire_updates)
         if ev := table.item_events.get(eid):
             ev.set()
     elif bounce_reason is not None:
         table.queued_modes.pop(eid, None)
+        table.close_queue_wait(eid)
         with suppress(FileNotFoundError):
             workflow.exploration_pool.update(
                 eid,
                 status="exploring",
                 experiment_summary=bounce_reason,
+                estimated_seconds=None,
             )
         if ev := table.item_events.get(eid):
             ev.set()
@@ -208,11 +214,15 @@ async def teardown_experiment_lease(
             with suppress(FileNotFoundError):
                 item = workflow.exploration_pool.get(eid)
                 if item.status == "experimenting":
-                    workflow.exploration_pool.update(eid, status="queued_for_experiment")
-                if item.status in ("queued_for_experiment", "experimenting") and (
-                    eid not in table.fifo_queue
-                ):
-                    table.fifo_queue.append(eid)
+                    workflow.exploration_pool.update(
+                        eid,
+                        status="queued_for_experiment",
+                        estimated_seconds=None,
+                    )
+                if item.status in ("queued_for_experiment", "experimenting"):
+                    table.open_queue_wait(eid)
+                    if eid not in table.fifo_queue:
+                        table.fifo_queue.append(eid)
         workflow.save_checkpoint()
         table.notify_queue()
         return True, status_summary
@@ -336,7 +346,11 @@ async def teardown_saved_checkpoint_leases(
             if pool is not None:
                 with suppress(FileNotFoundError, OSError, ValueError):
                     if pool.get(eid).status == "experimenting":
-                        pool.update(eid, status="queued_for_experiment")
+                        pool.update(
+                            eid,
+                            status="queued_for_experiment",
+                            estimated_seconds=None,
+                        )
                         requeued_front.append((eid, saved.evaluation_mode or "full"))
         else:
             saved.interrupted = True
@@ -539,7 +553,11 @@ async def verify_and_release_interrupted_lease(
         item = workflow.exploration_pool.get(eid)
         if item.status in ("experimenting", "queued_for_experiment"):
             if disposition == "requeue":
-                workflow.exploration_pool.update(eid, status="queued_for_experiment")
+                workflow.exploration_pool.update(
+                    eid,
+                    status="queued_for_experiment",
+                    estimated_seconds=None,
+                )
                 table.enqueue_experiment(eid, evaluation_mode=eval_mode)
             elif disposition == "retire":
                 table.return_queued_item(eid, reason=cleaned_note, retire=True)

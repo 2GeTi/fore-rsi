@@ -71,6 +71,13 @@ from .checkpoint import (
     EvaluationMode,
     InterruptedRunCheckpoint,
 )
+from .experiment_timing import (
+    calibrate_experiment_duration_estimate,
+    close_queue_wait,
+    open_queue_wait,
+    resolve_settled_experiment_timing,
+    restore_checkpoint_leases_and_queue,
+)
 from .lease_teardown import is_pid_alive, teardown_owner_experiment_leases
 from .state_machine import (
     EXPERIMENTER_STATE_GRAPH,
@@ -101,6 +108,8 @@ class ExperimentLeaseTable:
         self.fifo_queue: deque[str] = deque()
         self.queued_modes: dict[str, EvaluationMode] = {}
         self.queued_since_epoch: dict[str, float] = {}
+        self.queued_since_elapsed: dict[str, float] = {}
+        self.node_queued_seconds: dict[str, float] = {}
         self.last_hardware_busy_epoch: float | None = None
         self.deferred_until_queue_change: set[str] = set()
         self.item_events: dict[str, asyncio.Event] = {}
@@ -1112,12 +1121,26 @@ class ExperimentLeaseTable:
                 last_cleanup_status=lease.last_cleanup_status,
                 evaluation_mode=lease.evaluation_mode,
                 started_at_epoch=lease.started_at_epoch,
+                started_at_elapsed=lease.started_at_elapsed,
                 experiment_commands=list(lease.experiment_commands),
                 estimated_seconds=lease.estimated_seconds,
                 shared_pipeline=lease.shared_pipeline,
             )
             for eid, lease in self.active_leases.items()
         }
+
+    def open_queue_wait(
+        self,
+        exploration_id: str,
+        *,
+        now_epoch: float | None = None,
+    ) -> None:
+        """Record active-clock and wall-clock queue entry timestamps via `experiment_timing`."""
+        open_queue_wait(self, exploration_id, now_epoch=now_epoch)
+
+    def close_queue_wait(self, exploration_id: str) -> float:
+        """Close any open queue-wait window on `exploration_id` and accumulate active queued seconds."""
+        return close_queue_wait(self, exploration_id)
 
     def snapshot_agent_names(self) -> list[str]:
         """Return active/saved `Experimenter` member names for `checkpoint.json`."""
@@ -1716,73 +1739,7 @@ class ExperimentLeaseTable:
         )
         self.saved_agent_names = list(self.workflow.checkpoint.experimenter_pool_agents)
         self.sync_units_from_revision()
-        for eid, saved in self.workflow.checkpoint.interrupted_runs.items():
-            with suppress(FileNotFoundError):
-                item = self.workflow.exploration_pool.get(eid)
-                if item.status == "experimenting" or saved.interrupted:
-                    restored_epoch = (
-                        float(saved.started_at_epoch)
-                        if saved.started_at_epoch is not None and saved.started_at_epoch > 0.0
-                        else None
-                    )
-                    restored_mono = (
-                        time.monotonic() - max(0.0, time.time() - restored_epoch)
-                        if restored_epoch is not None
-                        else None
-                    )
-                    self.queued_modes[eid] = saved.evaluation_mode or "full"
-                    self.active_leases[eid] = ActiveExperimentLease(
-                        item_id=eid,
-                        owner=saved.owner or "",
-                        units=tuple(saved.units),
-                        unit_descriptions={
-                            uid: (
-                                saved.unit_descriptions[uid]
-                                if uid in saved.unit_descriptions
-                                else self.resource_units[uid]
-                            )
-                            for uid in saved.units
-                            if uid in saved.unit_descriptions or uid in self.resource_units
-                        },
-                        evaluation_mode=self.queued_modes[eid],
-                        pid=saved.pid,
-                        note=saved.note,
-                        cleanup_command=saved.cleanup_command,
-                        interrupted=bool(saved.interrupted),
-                        last_cleanup_status=saved.last_cleanup_status,
-                        due_at_monotonic=0.0,
-                        started_at_monotonic=restored_mono,
-                        started_at_epoch=restored_epoch,
-                        experiment_commands=tuple(saved.experiment_commands),
-                        estimated_seconds=saved.estimated_seconds,
-                        shared_pipeline=bool(saved.shared_pipeline),
-                    )
-        now_epoch = time.time()
-        if self.active_leases:
-            self.last_hardware_busy_epoch = now_epoch
-        # The pool owns eligibility. Older checkpoints and newly queued rows may lack a mode.
-        pending = {
-            item.exploration_id: item.status
-            for item in self.workflow.exploration_pool.list()
-            if item.exploration_id
-            and item.status in ("queued_for_experiment", "experimenting")
-            and item.exploration_id not in self.active_leases
-        }
-        saved_modes = dict(self.workflow.checkpoint.queued_experiments)
-        for eid in pending:
-            saved_modes.setdefault(eid, "full")
-        for eid, mode in saved_modes.items():
-            if eid not in pending or eid in self.fifo_queue:
-                continue
-            orphaned = pending[eid] == "experimenting"
-            if orphaned:
-                self.workflow.exploration_pool.update(eid, status="queued_for_experiment")
-            self.queued_modes[eid] = mode
-            self.queued_since_epoch.setdefault(eid, now_epoch)
-            if eid == BASELINE_ID or orphaned:
-                self.fifo_queue.appendleft(eid)
-            else:
-                self.fifo_queue.append(eid)
+        restore_checkpoint_leases_and_queue(self)
 
     @staticmethod
     def _configured_units_for_revision(revision: TaskRevision | None) -> dict[str, str]:
@@ -1832,7 +1789,7 @@ class ExperimentLeaseTable:
         eid = exploration_id.strip()
         self.deferred_until_queue_change.discard(eid)
         self.queued_modes[eid] = evaluation_mode
-        self.queued_since_epoch.setdefault(eid, time.time())
+        self.open_queue_wait(eid)
         event = self.item_events.setdefault(eid, asyncio.Event())
         event.clear()
         if eid not in self.fifo_queue and eid not in self.active_leases:
@@ -2003,11 +1960,16 @@ class ExperimentLeaseTable:
 
         if eid in self.fifo_queue:
             self.fifo_queue.remove(eid)
-        self.queued_since_epoch.pop(eid, None)
+        self.close_queue_wait(eid)
         self.deferred_until_queue_change.discard(eid)
         mode = self.queued_modes.get(eid, "full")
+        calibrated_estimate, _ = calibrate_experiment_duration_estimate(
+            self.workflow.exploration_pool.list(),
+            mode,
+        )
         now_mono = time.monotonic()
         now_epoch = time.time()
+        started_elapsed = round(self.workflow.sample_active_work_clock(), 3)
         self.last_hardware_busy_epoch = now_epoch
         is_co_leased = False
         for other_lease in self.active_leases.values():
@@ -2024,6 +1986,8 @@ class ExperimentLeaseTable:
             due_at_monotonic=now_mono + 15.0,
             started_at_monotonic=now_mono,
             started_at_epoch=now_epoch,
+            started_at_elapsed=started_elapsed,
+            estimated_seconds=calibrated_estimate,
             shared_pipeline=is_co_leased,
         )
         self.active_leases[eid] = lease
@@ -2032,6 +1996,7 @@ class ExperimentLeaseTable:
             status="experimenting",
             experimenter_name=owner,
             experimenter_model=experimenter_model,
+            estimated_seconds=calibrated_estimate,
         )
         self.workflow.publish_agent_states()
         return lease
@@ -2093,8 +2058,12 @@ class ExperimentLeaseTable:
             with suppress(FileNotFoundError):
                 item = self.workflow.exploration_pool.get(eid)
                 if item.status == "experimenting" and eid not in self.active_leases:
-                    self.workflow.exploration_pool.update(eid, status="queued_for_experiment")
-                    self.queued_since_epoch.setdefault(eid, time.time())
+                    self.workflow.exploration_pool.update(
+                        eid,
+                        status="queued_for_experiment",
+                        estimated_seconds=None,
+                    )
+                    self.open_queue_wait(eid)
                     if eid not in self.fifo_queue:
                         self.fifo_queue.appendleft(eid)
                     requeued_any = True
@@ -2121,8 +2090,12 @@ class ExperimentLeaseTable:
             with suppress(FileNotFoundError):
                 item = self.workflow.exploration_pool.get(eid)
                 if item.status == "experimenting":
-                    self.workflow.exploration_pool.update(eid, status="queued_for_experiment")
-                self.queued_since_epoch.setdefault(eid, time.time())
+                    self.workflow.exploration_pool.update(
+                        eid,
+                        status="queued_for_experiment",
+                        estimated_seconds=None,
+                    )
+                self.open_queue_wait(eid)
                 if eid not in self.fifo_queue:
                     self.fifo_queue.append(eid)
         self.workflow.publish_agent_states()
@@ -2143,19 +2116,21 @@ class ExperimentLeaseTable:
         if eid in self.fifo_queue:
             self.fifo_queue.remove(eid)
         self.queued_modes.pop(eid, None)
-        self.queued_since_epoch.pop(eid, None)
+        self.close_queue_wait(eid)
         self.deferred_until_queue_change.clear()
         if retire:
             self.workflow.exploration_pool.update(
                 eid,
                 status="retired",
                 branch_stop_reason=reason,
+                estimated_seconds=None,
             )
         else:
             self.workflow.exploration_pool.update(
                 eid,
                 status="exploring",
                 experiment_summary=f"Bounced before measurement: {reason}",
+                estimated_seconds=None,
             )
         if ev := self.item_events.get(eid):
             ev.set()
@@ -2215,7 +2190,7 @@ class ExperimentLeaseTable:
         if eid in self.fifo_queue:
             self.fifo_queue.remove(eid)
         self.queued_modes.pop(eid, None)
-        self.queued_since_epoch.pop(eid, None)
+        self.close_queue_wait(eid)
         self.deferred_until_queue_change.clear()
 
         resolved_commands = (
@@ -2227,49 +2202,19 @@ class ExperimentLeaseTable:
             )
             or list(item.experiment_commands)
         )
-        resolved_estimate = (
-            submission.estimated_seconds
-            if submission.estimated_seconds is not None
-            else (
-                lease.estimated_seconds
-                if lease is not None and lease.estimated_seconds is not None
-                else item.estimated_seconds
-            )
-        )
-        duration_seconds: int | None = None
-        leased_unit_count = max(1, int(item.required_units or 1))
         pre_released = self._completed_unreported_runs.pop(eid, None)
-        reported_eval_span = (
-            float(submission.startup_load_seconds) + float(submission.active_eval_seconds)
-            if (
-                submission.startup_load_seconds is not None
-                and submission.active_eval_seconds is not None
-            )
-            else 0.0
-        )
-        is_shared_pipeline = bool(
-            (lease is not None and lease.shared_pipeline)
-            or (pre_released is not None and pre_released[3])
-        )
-        if lease is not None:
-            duration_seconds = lease.measured_duration_seconds(
-                now_monotonic=end_mono,
-                now_epoch=end_epoch,
-            )
-            if lease.units:
-                leased_unit_count = max(1, len(lease.units))
-        elif pre_released is not None:
-            _, duration_seconds, leased_unit_count, _ = pre_released
+        if pre_released is not None and lease is None:
             self.last_hardware_busy_epoch = end_epoch
-        elif fallback_started_monotonic is not None:
-            raw_span = max(0.0, end_mono - fallback_started_monotonic)
-            duration_seconds = max(1, round(raw_span)) if raw_span > 0.0 else 0
-            leased_unit_count = max(
-                1,
-                min(int(item.required_units or 1), max(1, len(self.resource_units))),
-            )
-        if is_shared_pipeline and reported_eval_span > 0.0:
-            duration_seconds = max(1, round(reported_eval_span))
+        duration_seconds, unit_seconds, resolved_estimate = resolve_settled_experiment_timing(
+            submission=submission,
+            item=item,
+            lease=lease,
+            pre_released=pre_released,
+            end_mono=end_mono,
+            end_epoch=end_epoch,
+            fallback_started_monotonic=fallback_started_monotonic,
+            max_inventory_units=len(self.resource_units),
+        )
 
         pool_updates: dict[str, object] = {
             "status": "exploring",
@@ -2286,9 +2231,9 @@ class ExperimentLeaseTable:
             "experimenter_model": experimenter_model,
             "verified_workspace_fingerprint": verified_fp,
         }
-        if duration_seconds is not None:
+        if duration_seconds is not None and unit_seconds is not None:
             pool_updates["experiment_duration_seconds"] = duration_seconds
-            pool_updates["experiment_unit_seconds"] = duration_seconds * leased_unit_count
+            pool_updates["experiment_unit_seconds"] = unit_seconds
 
         self.workflow.exploration_pool.update(
             eid,

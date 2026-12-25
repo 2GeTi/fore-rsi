@@ -91,6 +91,11 @@ from .i18n import (
     translate,
 )
 from .inner_session_panes import InnerSessionPaneRegistry
+from .node_timing import (
+    NodePhaseTimings,
+    SessionPhaseTimingContext,
+    resolve_node_phase_timings,
+)
 from .pause_recovery import (
     ACTIONABLE_PAUSE_KINDS,
     PauseAlertResolution,
@@ -397,15 +402,92 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
     ) -> str:
         """Label the saved phase and qualify it when an item or session is inactive."""
         subphase = self.live_exploring_subphase(item) if status == "exploring" else None
-        if subphase == "blind_check":
-            phase = self.tr("Awaiting review")
+        inactive = self.inactive_exploration_label(status, item)
+        if subphase == "blind_check" or (status == "pending_confirmation" and not inactive):
+            phase = self.tr("Reviewing")
         elif subphase == "waiting":
             phase = self.tr("Waiting")
         else:
             phase = self.status_phase_label(status)
-        if lifecycle := self.inactive_exploration_label(status, item):
-            return self.tr("{phase} ({state})").format(phase=phase, state=lifecycle)
+        if inactive:
+            return self.tr("{phase} ({state})").format(phase=phase, state=inactive)
         return phase
+
+    def live_active_seconds(self, *, now_epoch: float | None = None) -> float | None:
+        """Return a smooth monotonic 1-second active session clock while running, or static active time."""
+        if not self.show_live_progress:
+            return (
+                self.phase_timing_context.saved_elapsed
+                if self.phase_timing_context.saved_elapsed is not None
+                else self.usage_summary.active_seconds
+            )
+        current_epoch = time.time() if now_epoch is None else now_epoch
+        candidate: float | None = None
+        # Only interpolate against persisted `wall_end` when `workflow.json` confirms a live host PID
+        # (`WorkflowState.RUNNING`) so offline folders without `workflow.json` never add stale days.
+        if (
+            self.workflow_state == WorkflowState.RUNNING
+            and self.phase_timing_context.elapsed_anchor is not None
+        ):
+            saved_elapsed, wall_end = self.phase_timing_context.elapsed_anchor
+            candidate = saved_elapsed + max(0.0, current_epoch - wall_end)
+        else:
+            raw_base = (
+                self.phase_timing_context.saved_elapsed
+                if self.phase_timing_context.saved_elapsed is not None
+                else self.usage_summary.active_seconds
+            )
+            if raw_base is not None:
+                base_active = float(raw_base)
+                now_mono = time.monotonic()
+                if self._live_clock_anchor_base != base_active:
+                    self._live_clock_anchor_base = base_active
+                    self._live_clock_anchor_mono = now_mono
+                has_live_work = bool(
+                    self.phase_timing_context.live_turn_starts_by_node
+                    or self.phase_timing_context.active_leases_by_node
+                    or self.phase_timing_context.queued_starts_by_node
+                )
+                candidate = (
+                    base_active + max(0.0, now_mono - self._live_clock_anchor_mono)
+                    if has_live_work
+                    else base_active
+                )
+        if candidate is None:
+            return None
+        if self._live_clock_high_water is not None and candidate < self._live_clock_high_water:
+            return self._live_clock_high_water
+        self._live_clock_high_water = candidate
+        return candidate
+
+    def resolve_item_phase_timings(
+        self,
+        item: ExplorationItem | None,
+        *,
+        status: DisplayStatus | None = None,
+        subphase: str | None = None,
+        now_epoch: float | None = None,
+    ) -> NodePhaseTimings:
+        """Resolve single-owner `NodePhaseTimings` for `item` against the current session clock."""
+        if item is None:
+            return NodePhaseTimings()
+        resolved_status = self.display_status(item) if status is None else status
+        resolved_subphase = (
+            (self.live_exploring_subphase(item) if resolved_status == "exploring" else None)
+            if subphase is None
+            else subphase
+        )
+        current_epoch = time.time() if now_epoch is None else now_epoch
+        return resolve_node_phase_timings(
+            item,
+            status=resolved_status,
+            subphase=resolved_subphase,
+            inactive=bool(self.inactive_exploration_label(resolved_status, item)),
+            show_live_progress=self.show_live_progress,
+            live_active_seconds=self.live_active_seconds(now_epoch=current_epoch),
+            now_epoch=current_epoch,
+            context=self.phase_timing_context,
+        )
 
     def item_blocker(self, item: ExplorationItem) -> str | None:
         """Return a localized explanation when `item` has unconfirmed cleanup or failed allocation."""
@@ -712,6 +794,11 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
     def reset_viewed_session_state(self) -> None:
         """Reset in-memory view fields when initializing or switching outer/inner sessions."""
         self.team_snapshot = AgentTeamSnapshot()
+        self.phase_timing_context = SessionPhaseTimingContext()
+        self._live_clock_anchor_base: float | None = None
+        self._live_clock_anchor_mono: float = 0.0
+        self._live_clock_high_water: float | None = None
+        self._last_live_tick_second: int = -1
         self.node_inner_sessions: dict[str, tuple[NodeInnerSession, ...]] = {}
         self.reference_model_cache: dict[str, str] = {}
         self.active_graph_mode: Literal["exploration", "team", "charts"] = "exploration"
@@ -903,6 +990,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         self.meta_knowledge_entries = list(snapshot.meta_knowledge_entries)
         self.shared_entries = list(snapshot.shared_entries)
         self.team_snapshot = snapshot.team_snapshot
+        self.phase_timing_context = snapshot.phase_timing_context
         self.node_inner_sessions = snapshot.node_inner_sessions
         self.resource_telemetry = snapshot.resource_telemetry
         self.inner_experiment_pulse = snapshot.inner_experiment_pulse
@@ -980,6 +1068,19 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         ):
             changed = True
 
+        if not self.show_live_progress:
+            self._live_clock_high_water = None
+            self._last_live_tick_second = -1
+
+        now_epoch = time.time()
+        live_clock = self.live_active_seconds(now_epoch=now_epoch)
+        live_second = int(live_clock) if live_clock is not None else int(now_epoch)
+        live_second_ticked = self.show_live_progress and (
+            live_second != self._last_live_tick_second
+        )
+        if self.show_live_progress:
+            self._last_live_tick_second = live_second
+
         if changed or (self.selected is None and (self.items or self.report_paths)):
             self.redraw()
             if (
@@ -988,9 +1089,23 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
                 and hasattr(self.charts_view, "prewarm_selected_chart")
             ):
                 self.charts_view.prewarm_selected_chart()
-        elif clock_changed:
-            self.update_cost_badge()
-            if self.details_visible and self.details.tab == "cost-tab":
+        else:
+            if clock_changed:
+                self.update_cost_badge()
+            if live_second_ticked and self.active_graph_mode == "exploration":
+                self.graph.tick_live_durations(now_epoch=now_epoch)
+            if self.details_visible and (
+                (self.details.tab == "cost-tab" and clock_changed)
+                or (
+                    live_second_ticked
+                    and self.details.tab in ("proposal-tab", "experiment")
+                    and isinstance(self.selected, ExplorationItem)
+                    and self.resolve_item_phase_timings(
+                        self.selected, now_epoch=now_epoch
+                    ).active_phase
+                    is not None
+                )
+            ):
                 self.details.show_selection()
 
         await self.sync_sidebar_resume_metadata()

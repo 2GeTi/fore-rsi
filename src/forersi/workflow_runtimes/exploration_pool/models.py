@@ -14,7 +14,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from statistics import median
 from textwrap import indent
-from typing import Literal
+from typing import Annotated, Literal
 
 from pydantic import (
     BaseModel,
@@ -38,12 +38,15 @@ __all__ = [
     "ACTIVE_EXPLORATION_STATUSES",
     "EXPLORATIONS_DIR_NAME",
     "EXPLORATION_DB_FILENAME",
+    "EXPLORATION_NAME_FIELD_DESCRIPTION",
     "EXPLORATION_RECORD_FILENAME",
+    "MAX_EXPLORATION_NAME_CELLS",
     "PROGRESS_FILENAME",
     "SETTLED_EXPLORATION_STATUSES",
     "ExecutionEfficiencySummary",
     "ExplorationItem",
     "ExplorationItemStatus",
+    "ExplorationNameInput",
     "ExplorationSubmission",
     "SessionProgress",
     "claim_uncovered_active_work_window",
@@ -62,6 +65,15 @@ EXPLORATION_DB_FILENAME = "lineage.sqlite3"
 EXPLORATION_RECORD_FILENAME = "record.md"
 PROGRESS_FILENAME = "progress.md"
 MAX_EXPLORATION_NAME_CELLS = 64
+EXPLORATION_NAME_FIELD_DESCRIPTION = (
+    "Natural everyday engineering title in the active task's language within 64 display cells "
+    "(<= 32 Chinese characters or <= 64 English characters): for derived nodes, state plainly "
+    "with ordinary verbs which parent `#ID` (or merged `#ID`s) this node builds on and what "
+    "concrete change it makes (for example, 'Build on #12 to replace linear scan with hash join' "
+    "or 'Merge #12 and #15 shard routing and zero-copy buffer' in the task's language; on `#0`, "
+    "name the starting baseline), avoiding telegraphic abbreviations, verb-less noun piles, or "
+    "ceremonial wrappers."
+)
 
 type ExplorationItemStatus = Literal[
     "pending_confirmation",
@@ -93,6 +105,12 @@ SETTLED_EXPLORATION_STATUSES: frozenset[ExplorationItemStatus] = frozenset(
 )
 
 
+ExplorationNameInput = Annotated[
+    SingleLineText,
+    Field(max_length=160, description=EXPLORATION_NAME_FIELD_DESCRIPTION),
+]
+
+
 class ExplorationSubmission(BaseModel):
     """Proposed direction, parent references, and experiment specification submitted by an Explorer."""
 
@@ -100,10 +118,7 @@ class ExplorationSubmission(BaseModel):
 
     name: SingleLineText = Field(
         max_length=160,
-        description=(
-            "Plain-language node title within 64 display cells (<= 32 Chinese characters or <= 64 "
-            "English characters) stating clearly what mechanism is introduced or combined."
-        ),
+        description=EXPLORATION_NAME_FIELD_DESCRIPTION,
     )
 
     @field_validator("name")
@@ -114,8 +129,9 @@ class ExplorationSubmission(BaseModel):
         if width > MAX_EXPLORATION_NAME_CELLS:
             raise ValueError(
                 f"Node `name` is {width} display cells ({value!r}); keep it <= {MAX_EXPLORATION_NAME_CELLS} "
-                "display cells (at most 32 Chinese characters or 64 English characters) in plain "
-                "natural words."
+                "display cells (at most 32 Chinese characters or 64 English characters), written "
+                "as a natural everyday phrase in the task's language stating which `#ID` it "
+                "builds on or merges and what concrete change it makes."
             )
         return value
 

@@ -469,6 +469,7 @@ class ProgressDetails(Vertical):
 
         status_label = self.app.exploration_status_label(self.app.display_status(item), item)
         blocker = self.app.item_blocker(item)
+        timings = self.app.resolve_item_phase_timings(item)
         if self.tab == "experiment":
             baseline_sig = tuple(
                 (key, base.value, base.source.exploration_id)
@@ -483,6 +484,7 @@ class ProgressDetails(Vertical):
                 self.available_content_width(),
                 item,
                 status_label,
+                timings,
                 baseline_sig,
                 parent_items_sig,
                 self.app.usage_summary.by_node.get(item.exploration_id)
@@ -504,6 +506,7 @@ class ProgressDetails(Vertical):
             item,
             status_label,
             blocker,
+            timings,
             self.app.team_snapshot.members,
             self.app.usage_summary.by_node.get(item.exploration_id)
             if item.exploration_id is not None

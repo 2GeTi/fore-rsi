@@ -23,6 +23,7 @@ from forersi.utils.prompt_renderer import merge_prompts
 from forersi.workflow_runtimes.base_agent import BaseAgent
 from forersi.workflow_runtimes.exploration_pool import (
     ExplorationItem,
+    ExplorationNameInput,
     ExplorationSubmission,
 )
 from forersi.workflow_runtimes.knowledge_base import (
@@ -556,7 +557,7 @@ class CheckerAgent(BaseAgent):
 
 
 async def create_knowledge_batch(
-    name: RequiredText,
+    name: ExplorationNameInput,
     description: RequiredText,
     parent_exploration_ids: list[str] | None = None,
     source_knowledge: str | None = None,
