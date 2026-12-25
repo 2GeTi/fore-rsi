@@ -12,6 +12,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
+from statistics import median
 from textwrap import indent
 from typing import Literal
 
@@ -52,6 +53,7 @@ __all__ = [
     "latest_closed_overlap_end",
     "merge_closed_active_work_interval",
     "progress_markdown",
+    "summarize_evaluation_turnaround_telemetry",
     "summarize_execution_efficiency",
 ]
 
@@ -594,6 +596,102 @@ def summarize_execution_efficiency(
         startup_load_seconds=round(load_secs, 2),
         active_eval_seconds=round(eval_secs, 2),
     )
+
+
+def summarize_evaluation_turnaround_telemetry(
+    items: Sequence[ExplorationItem],
+    *,
+    oldest_queued_wait_seconds: int = 0,
+) -> str:
+    """Summarize domain-neutral `t_screen / t_full` ratio, startup share, warm/hot reuse, and queue wait."""
+    screen_durs: list[float] = []
+    full_durs: list[float] = []
+
+    def record_run(
+        dur: float | None,
+        load_s: float | None,
+        active_s: float | None,
+        measurements: Sequence[ExperimentMetricResult],
+    ) -> None:
+        eff_dur = float(dur or 0.0) or (float(load_s or 0.0) + float(active_s or 0.0))
+        if eff_dur <= 0.0:
+            return
+        if any(m.status == "valid" and m.value is not None for m in measurements):
+            full_durs.append(eff_dur)
+        elif any(m.status == "reference" and m.value is not None for m in measurements):
+            screen_durs.append(eff_dur)
+
+    for item in items:
+        if item.reused_from is not None or item.status == "rejected":
+            continue
+        for st in item.prior_stage_evaluations:
+            record_run(
+                st.duration_seconds,
+                st.startup_load_seconds,
+                st.active_eval_seconds,
+                st.measurements,
+            )
+        record_run(
+            item.experiment_duration_seconds,
+            item.startup_load_seconds,
+            item.active_eval_seconds,
+            item.measurements,
+        )
+
+    exec_eff = summarize_execution_efficiency(items)
+    recent_screen, recent_full = screen_durs[-8:], full_durs[-8:]
+    t_screen = round(float(median(recent_screen))) if recent_screen else None
+    t_full = round(float(median(recent_full))) if recent_full else None
+    ratio = (float(t_screen) / float(t_full)) if (t_screen is not None and t_full) else None
+
+    clauses: list[str] = []
+    if t_screen is not None and t_full is not None and ratio is not None:
+        clauses.append(
+            f"recent `screen` median {t_screen}s (n={len(recent_screen)}) vs `full` median {t_full}s "
+            f"(n={len(recent_full)}), `t_screen/t_full`={ratio:.2f}"
+        )
+    elif t_full is not None:
+        clauses.append(f"recent `full` median {t_full}s (n={len(recent_full)}, 0 `screen` runs)")
+    elif t_screen is not None:
+        clauses.append(
+            f"recent `screen` median {t_screen}s (n={len(recent_screen)}, 0 `full` runs)"
+        )
+
+    span = exec_eff.startup_load_seconds + exec_eff.active_eval_seconds
+    startup_share = (
+        (exec_eff.startup_load_seconds / span) if (exec_eff.timed_runs > 0 and span > 0.0) else None
+    )
+    if startup_share is not None:
+        clauses.append(
+            f"startup/load share {round(startup_share * 100.0)}% ({round(exec_eff.startup_load_seconds)}s startup vs "
+            f"{round(exec_eff.active_eval_seconds)}s active eval across {exec_eff.timed_runs} timed run(s))"
+        )
+    if exec_eff.classified_runs > 0:
+        hit_pct = round(exec_eff.warm_or_hot_runs / exec_eff.classified_runs * 100.0)
+        clauses.append(
+            f"warm/hot reuse {hit_pct}% ({exec_eff.warm_or_hot_runs}/{exec_eff.classified_runs})"
+        )
+    if oldest_queued_wait_seconds > 0:
+        clauses.append(f"oldest queued wait {oldest_queued_wait_seconds}s")
+    if not clauses:
+        return ""
+
+    flags: list[str] = []
+    if ratio is not None and ratio >= 0.55:
+        flags.append(
+            f"`t_screen/t_full`={ratio:.2f} (>=0.55: two separate passes spend nearly 2x wall-clock; "
+            "consider folding opening invariant/regression early-stop gates into a single-pass `full` pipeline or trimming `screen` cost)"
+        )
+    if startup_share is not None and startup_share >= 0.45:
+        flags.append(
+            f"startup/load={round(startup_share * 100.0)}% (>=45%: amortize via `<0.1s` offline-prechecked `warm_reuse`/`hot_reload` batches or single-pass progressive early-stop `full` runs)"
+        )
+    ref_dur = t_full or t_screen or 180
+    if oldest_queued_wait_seconds >= max(300, round(ref_dur * 1.5)):
+        flags.append(
+            f"oldest queued wait {oldest_queued_wait_seconds}s exceeds 1.5x median run ({ref_dur}s)"
+        )
+    return "; ".join(clauses) + (f" [{' ; '.join(flags)}]" if flags else "")
 
 
 def format_item_execution_efficiency(

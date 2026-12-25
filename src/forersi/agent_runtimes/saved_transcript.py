@@ -33,6 +33,7 @@ from forersi.agent_runtimes.transcript_heritage import (
     extract_settled_step_heritage,
     inspect_transcript_principle_reads,
     parse_transcript_turn_records,
+    resolve_logical_seat_identity,
 )
 from forersi.agent_runtimes.turn_attribution import (
     TurnAttributionIndex,
@@ -65,6 +66,7 @@ from forersi.workflow_runtimes.session_location import rebase_session_internal_p
 __all__ = [
     "TranscriptTurnRecord",
     "collect_mirrored_codex_thread_ids",
+    "collect_seat_lineage_transcripts",
     "discover_saved_members",
     "encode_dormant_fold_marker",
     "extract_human_dialogue_heritage",
@@ -84,6 +86,7 @@ __all__ = [
     "read_tail_lines",
     "render_saved_member_transcript",
     "resolve_external_session_member_roster",
+    "resolve_logical_seat_identity",
     "workgroup_order",
 ]
 
@@ -472,6 +475,83 @@ def discover_saved_members(session_directory: Path) -> set[tuple[str, str]]:
         if find_saved_member_harnesses(session_directory, pair[0], pair[1])
         or list_saved_member_transcript_files(session_directory, pair[0], pair[1])
     }
+
+
+def collect_seat_lineage_transcripts(
+    session_directory: Path,
+    workgroup_name: str,
+    agent_name: str,
+    *,
+    predecessor_member: str | None = None,
+) -> tuple[tuple[str, tuple[Path, ...]], ...]:
+    """Return chronological `((generation_label, transcript_files), ...)` across `-1 -> -2 -> ... -> -k`.
+
+    Covers both generational successor seats (`watchdog-1`, `watchdog-1-2`, ..., `watchdog-1-14`)
+    and in-place reset seats (`global/coordinator` archiving multiple historical conversations),
+    dropping a brand-new successor's empty unstarted transcript file so the final entry is always
+    the immediate predecessor generation.
+    """
+    seat_base, _, current_gen = resolve_logical_seat_identity(workgroup_name, agent_name)
+    candidates: set[tuple[str, str]] = set(discover_saved_members(session_directory))
+    candidates.add((workgroup_name, agent_name))
+    for retired_key in read_checkpoint_retired_records(session_directory):
+        if "/" in retired_key:
+            ret_wg, _, ret_agent = retired_key.partition("/")
+            if ret_wg and ret_agent:
+                candidates.add((ret_wg, ret_agent))
+    if predecessor_member and "/" in predecessor_member.strip("/"):
+        pred_wg, _, pred_agent = predecessor_member.strip().strip("/").partition("/")
+        if pred_wg and pred_agent:
+            candidates.add((pred_wg, pred_agent))
+
+    matched_generations: list[tuple[int, float, str, tuple[Path, ...]]] = []
+    for cand_wg, cand_agent in candidates:
+        if cand_wg != workgroup_name:
+            continue
+        cand_base, _, cand_gen = resolve_logical_seat_identity(cand_wg, cand_agent)
+        if cand_base != seat_base:
+            continue
+        files = tuple(list_saved_member_transcript_files(session_directory, cand_wg, cand_agent))
+        if not files:
+            continue
+        if cand_agent == agent_name and cand_gen == current_gen and current_gen > 1:
+            has_settled = any(
+                rec.assistant_visible_text or rec.structured_submissions
+                for f in files
+                for rec in parse_transcript_turn_records(f)
+            )
+            if not has_settled:
+                continue
+        earliest_mtime = min((_safe_mtime(f) for f in files), default=0.0)
+        matched_generations.append((cand_gen, earliest_mtime, cand_agent, files))
+
+    matched_generations.sort(key=lambda row: (row[0], row[1], row[2]))
+    if not matched_generations:
+        return ()
+
+    if len(matched_generations) == 1 and matched_generations[0][2] == agent_name:
+        sole_files = list(matched_generations[0][3])
+        if len(sole_files) > 1:
+            tail_records = parse_transcript_turn_records(sole_files[-1])
+            tail_has_settled = any(
+                rec.assistant_visible_text
+                or rec.structured_submissions
+                or (rec.user_text and not rec.is_automated_bootstrap)
+                for rec in tail_records
+            )
+            if not tail_has_settled:
+                sole_files.pop()
+        if len(sole_files) > 1:
+            return tuple(
+                (f"{workgroup_name}/{agent_name}#shift-{idx}", (path,))
+                for idx, path in enumerate(sole_files, start=1)
+            )
+        return ((f"{workgroup_name}/{agent_name}", tuple(sole_files)),)
+
+    return tuple(
+        (f"{workgroup_name}/{cand_agent}", files)
+        for _, _, cand_agent, files in matched_generations
+    )
 
 
 def list_saved_member_transcript_files(

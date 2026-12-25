@@ -47,12 +47,14 @@ __all__ = [
     "MAX_INFLIGHT_SYNTHESIS_NODES",
     "MIN_NON_MERGE_NODES_BETWEEN_SYNTHESES",
     "SynthesisCadenceSummary",
+    "UnabsorbedAdoptableNodes",
     "build_comparison_catalog",
     "collect_workspace_code_footprint",
     "compute_settled_since_primary_advance",
     "count_trailing_closed_door_candidates",
     "count_trailing_local_self_retirements",
     "count_trailing_zero_hardware_retirements",
+    "find_unabsorbed_adoptable_nodes",
     "format_synthesis_cadence_summary",
     "has_external_primary_grounding",
     "is_genuine_external_reference",
@@ -1228,6 +1230,165 @@ def collect_workspace_code_footprint(
         "shared_total_lines": sh_lines,
         "shared_top_files": list(sh_top[:3]),
     }
+
+
+@dataclass(frozen=True, slots=True)
+class UnabsorbedAdoptableNodes:
+    """Settled stepping-stone, orthogonal `mature`, and reusable `retired` nodes not yet in leading trunk ancestry."""
+
+    primary_leader_id: str
+    absorbed_ancestor_ids: frozenset[str]
+    stepping_stones: tuple[ExplorationItem, ...] = ()
+    orthogonal_mature: tuple[ExplorationItem, ...] = ()
+    reusable_retired: tuple[ExplorationItem, ...] = ()
+
+    @property
+    def has_any(self) -> bool:
+        """Return True when at least one unabsorbed adoptable node awaits synthesis or branching."""
+        return bool(self.stepping_stones or self.orthogonal_mature or self.reusable_retired)
+
+
+def _infer_primary_mature_leader_id(items: Sequence[ExplorationItem]) -> str:
+    """Resolve the leading condition-adopting `mature` trunk ID without importing `forersi.reporting`."""
+    item_list = list(items)
+    scored_mature = [
+        (idx, it)
+        for idx, it in enumerate(item_list)
+        if it.status == "mature"
+        and it.exploration_id not in (None, BASELINE_ID)
+        and not it.cleanup_pending
+        and bool(it.adopted_conditions)
+    ]
+    if not scored_mature:
+        any_mature = [
+            (idx, it)
+            for idx, it in enumerate(item_list)
+            if it.status == "mature"
+            and it.exploration_id not in (None, BASELINE_ID)
+            and not it.cleanup_pending
+        ]
+        if not any_mature:
+            return BASELINE_ID
+        newest = max(any_mature, key=lambda pair: item_settlement_order_key(pair[0], pair[1]))
+        return newest[1].exploration_id or BASELINE_ID
+
+    base_idx, m_groups = group_measurements(item_list)
+    comp_groups = comparable_groups(item_list, m_groups)
+    baselines = {k: comparison_baseline(obs, base_idx) for k, obs in comp_groups.items()}
+    best_wins: dict[str, int] = {}
+    for (_, _, _, direction), obs_rows in comp_groups.items():
+        adopted_valid = [
+            obs
+            for obs in obs_rows
+            if obs.adopted and obs.measurement.status == "valid" and obs.measurement.value is not None
+        ]
+        if not adopted_valid:
+            continue
+        best_val = (
+            max(float(o.measurement.value) for o in adopted_valid if o.measurement.value is not None)
+            if direction == "higher"
+            else min(
+                float(o.measurement.value) for o in adopted_valid if o.measurement.value is not None
+            )
+        )
+        for obs in adopted_valid:
+            if obs.measurement.value is not None and abs(float(obs.measurement.value) - best_val) <= 1e-12:
+                best_wins[obs.exploration_id] = best_wins.get(obs.exploration_id, 0) + 1
+
+    def rank_key(pair: tuple[int, ExplorationItem]) -> tuple[int, int, float, tuple[int, float, int]]:
+        idx, cand = pair
+        cid = cand.exploration_id or ""
+        adopted_set = set(cand.adopted_conditions)
+        gains: list[float] = []
+        for m in cand.measurements:
+            if m.condition in adopted_set and m.status == "valid" and m.value is not None:
+                mk = (m.condition, m.metric, m.unit, m.direction)
+                g = improvement_percent(m, baselines.get(mk))
+                if g is not None:
+                    gains.append(g)
+        mean_gain = (sum(gains) / len(gains)) if gains else float("-inf")
+        return (
+            best_wins.get(cid, 0),
+            len(adopted_set),
+            mean_gain,
+            item_settlement_order_key(idx, cand),
+        )
+
+    best_pair = max(scored_mature, key=rank_key)
+    return best_pair[1].exploration_id or BASELINE_ID
+
+
+def find_unabsorbed_adoptable_nodes(
+    items: Sequence[ExplorationItem],
+    *,
+    primary_leader_id: str | None = None,
+) -> UnabsorbedAdoptableNodes:
+    """Identify settled stepping stones, orthogonal `mature` branches, and reusable `retired` nodes not yet absorbed into the leading `mature` trunk.
+
+    A settled node retires naturally from the unabsorbed adoptable sets once it enters the
+    transitive `parent_exploration_ids` ancestor closure of `primary_leader_id` (or once a newer
+    `mature` descendant already supersedes it on its own branch).
+    """
+    item_list = list(items)
+    ancestors_by_id = compute_ancestors_map(item_list)
+    resolved_leader = (
+        primary_leader_id.strip().lstrip("#")
+        if primary_leader_id and primary_leader_id.strip()
+        else _infer_primary_mature_leader_id(item_list)
+    )
+    leader_closure: frozenset[str] = (
+        frozenset({resolved_leader, *ancestors_by_id.get(resolved_leader, frozenset())})
+        if resolved_leader
+        else frozenset({BASELINE_ID})
+    )
+    all_mature_ancestors: set[str] = set()
+    for it in item_list:
+        if it.status == "mature" and it.exploration_id and not it.cleanup_pending:
+            for aid in ancestors_by_id.get(it.exploration_id, ()):
+                if aid != BASELINE_ID:
+                    all_mature_ancestors.add(aid)
+
+    ordered_newest_first = sorted(
+        enumerate(item_list),
+        key=lambda pair: item_settlement_order_key(pair[0], pair[1]),
+        reverse=True,
+    )
+    stepping_stones: list[ExplorationItem] = []
+    orthogonal_mature: list[ExplorationItem] = []
+    reusable_retired: list[ExplorationItem] = []
+    falsified_tokens = ("invalidat", "falsif", "disprov", "superseded")
+
+    for _, cand in ordered_newest_first:
+        eid = cand.exploration_id
+        if (
+            not eid
+            or eid == BASELINE_ID
+            or cand.cleanup_pending
+            or eid in leader_closure
+            or eid in all_mature_ancestors
+        ):
+            continue
+        if cand.status == "mature":
+            if not cand.adopted_conditions:
+                stepping_stones.append(cand)
+            else:
+                orthogonal_mature.append(cand)
+            continue
+        if cand.status == "retired" and cand.reusable_contributions:
+            stop_low = (cand.branch_stop_reason or "").lower()
+            if any(tok in stop_low for tok in falsified_tokens):
+                continue
+            if cand.measurements and all(m.status == "failed" for m in cand.measurements):
+                continue
+            reusable_retired.append(cand)
+
+    return UnabsorbedAdoptableNodes(
+        primary_leader_id=resolved_leader,
+        absorbed_ancestor_ids=leader_closure,
+        stepping_stones=tuple(stepping_stones),
+        orthogonal_mature=tuple(orthogonal_mature),
+        reusable_retired=tuple(reusable_retired),
+    )
 
 
 def item_settlement_order_key(index: int, item: ExplorationItem) -> tuple[int, float, int]:

@@ -1466,9 +1466,10 @@ class ExplorerAgent(BaseAgent):
                 existing_txt = "+".join(f"#{p}" for p in existing_parents)
                 raise ToolError(
                     f"Multi-parent synthesis ({cand_txt}) is already covered by `#{existing_id}` "
-                    f"({existing_txt}, status=`{existing.status}`). Anchor on a single clean "
-                    "`mature` trunk (or `#0`) and submit a fresh-mechanism exploration in this "
-                    "same turn instead."
+                    f"({existing_txt}, status=`{existing.status}`). Branch from a single verified "
+                    "anchor (the current score leader, a specialist or leaner earlier `mature` "
+                    "node, an unabsorbed `mature` stepping stone, or `#0`) and submit a "
+                    "fresh-mechanism exploration in this same turn instead."
                 )
 
         if not check_cadence_limits:
@@ -1484,8 +1485,10 @@ class ExplorerAgent(BaseAgent):
         if max_merges == 0:
             raise ToolError(
                 "Multi-parent synthesis is currently paused for this session "
-                "(`max_inflight_syntheses=0`). Anchor on a single clean `mature` trunk (or `#0`) "
-                "and submit a fresh-mechanism exploration in this same turn instead."
+                "(`max_inflight_syntheses=0`). Branch from a single verified anchor (the current "
+                "score leader, a specialist or leaner earlier `mature` node, an unabsorbed "
+                "`mature` stepping stone, or `#0`) and submit a fresh-mechanism exploration in "
+                "this same turn instead."
             )
         if cadence.active_merge_count >= max_merges:
             active_tags = ", ".join(
@@ -1495,8 +1498,10 @@ class ExplorerAgent(BaseAgent):
             raise ToolError(
                 f"Search-tree synthesis cap reached: {cadence.active_merge_count}/"
                 f"{max_merges} multi-parent merges are already in flight "
-                f"({active_tags}). Anchor on the latest single `mature` trunk (or `#0`) and "
-                "submit a fresh-mechanism exploration in this same turn instead."
+                f"({active_tags}). Branch from a single verified anchor (the current score "
+                "leader, a specialist or leaner earlier `mature` node, an unabsorbed `mature` "
+                "stepping stone, or `#0`) and submit a fresh-mechanism exploration in this same "
+                "turn instead."
             )
         if (
             min_spacing > 0
@@ -1516,9 +1521,10 @@ class ExplorerAgent(BaseAgent):
                 f"Search-tree synthesis spacing requires at least {min_spacing} "
                 f"non-merge exploration node(s) between consecutive multi-parent merges, but only "
                 f"{cadence.non_merge_nodes_since_last_merge} non-merge node(s) have opened since "
-                f"merge `#{cadence.last_merge_id}`{active_clause}. Anchor on the latest single "
-                "`mature` trunk (or `#0`) and submit a fresh-mechanism exploration in this same "
-                "turn instead."
+                f"merge `#{cadence.last_merge_id}`{active_clause}. Branch from a single verified "
+                "anchor (the current score leader, a specialist or leaner earlier `mature` node, "
+                "an unabsorbed `mature` stepping stone, or `#0`) and submit a fresh-mechanism "
+                "exploration in this same turn instead."
             )
 
     def _validate_requested_experiment_units(

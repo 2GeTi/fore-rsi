@@ -36,6 +36,10 @@ from forersi.agent_runtimes.turn_attribution import (
 )
 from forersi.config import AgentConfig
 from forersi.workflow_runtimes.ephemeral_subagent import delegate_subagent
+from forersi.workflow_runtimes.seat_heritage import (
+    live_heritage_path,
+    refresh_seat_live_heritage,
+)
 from forersi.workflow_runtimes.step_tools import (
     ExpectedToolCalls,
     InboxMessage,
@@ -86,6 +90,7 @@ from forersi.workflow_runtimes.working_register import (
     read_active_operator_intent_lines,
     read_operator_intent_block_signatures,
     read_operator_intent_snapshot,
+    working_register_path,
 )
 
 if TYPE_CHECKING:
@@ -176,7 +181,7 @@ class BaseAgent:
     MAX_TRANSIENT_BACKOFF_SECONDS: ClassVar[float] = 45.0
     MAX_INBOX_MESSAGES: ClassVar[int] = 16
     MAX_DRAINED_INBOX_BYTES: ClassVar[int] = 8192
-    MAX_REANCHOR_NOTE_BYTES: ClassVar[int] = 1024
+    MAX_REANCHOR_NOTE_BYTES: ClassVar[int] = 1536
 
     def __init__(
         self,
@@ -465,6 +470,26 @@ class BaseAgent:
             or has_pending_turn1_briefing(self)
         )
 
+    def persistent_register_path(self) -> Path | None:
+        """Return the seat-persistent live working register path for any non-blind role."""
+        if self.role_name == "Checker":
+            return None
+        session_dir = self.base_workflow.session_directory.expanduser().resolve()
+        if self.role_name == "Coordinator":
+            coord_reg = self.base_workflow.workflow_runtime_directory / "coordinator_register.md"
+            return coord_reg.resolve()
+        return working_register_path(session_dir, self.get_full_name())
+
+    def live_heritage_file_path(self) -> Path | None:
+        """Return `<session>/runtime/workflow/heritage/<workgroup>--<seat_base>_live_heritage.md` for non-blind roles."""
+        if self.role_name == "Checker":
+            return None
+        return live_heritage_path(
+            self.base_workflow.session_directory,
+            self.workgroup.workgroup_name,
+            self.agent_name,
+        ).resolve()
+
     def compaction_reanchor_paths(self) -> tuple[Path, ...]:
         """Return workflow reference files this role may re-read after compaction or rotation.
 
@@ -478,11 +503,19 @@ class BaseAgent:
         inlined_intent = (
             self.resolve_operator_intent_session_dir() / "shared" / "operator_intent.md"
         ).resolve()
-        return tuple(
-            path
-            for path in self.base_workflow.compaction_reanchor_paths(self)
-            if path.is_file() and path.resolve() != inlined_intent
-        )
+        ordered: list[Path] = []
+        heritage_file = self.live_heritage_file_path()
+        if heritage_file is not None and heritage_file.is_file():
+            ordered.append(heritage_file)
+        reg_path = self.persistent_register_path()
+        if reg_path is not None and reg_path.is_file() and reg_path.resolve() not in ordered:
+            ordered.append(reg_path.resolve())
+        for path in self.base_workflow.compaction_reanchor_paths(self):
+            if path.is_file():
+                resolved = path.resolve()
+                if resolved != inlined_intent and resolved not in ordered:
+                    ordered.append(resolved)
+        return tuple(ordered)
 
     def handoff_state_lines(self) -> tuple[str, ...]:
         """Return optional live role state bullets included in this agent's rotation handoff card."""
@@ -521,7 +554,6 @@ class BaseAgent:
             if not self.agent_runtime.operator_chat_owned and self.role_name not in (
                 "Coordinator",
                 "Checker",
-                "Watchdog",
             ):
                 composed = append_working_register_reminder(
                     composed,
@@ -1223,7 +1255,10 @@ class BaseAgent:
                     include_core_principles=False,
                 )
             if not self.agent_runtime.operator_chat_owned:
-                reanchor_triggered = self.consume_compaction_notice()
+                reanchor_triggered = (
+                    self.consume_compaction_notice()
+                    or self.observed_compaction_events > self.last_reanchored_compaction_events
+                )
                 self.last_reanchored_compaction_events = self.observed_compaction_events
                 intent_session_dir = self.resolve_operator_intent_session_dir()
                 intent_path, current_digest, _, full_intent_text = read_operator_intent_snapshot(
@@ -1294,8 +1329,16 @@ class BaseAgent:
                     self.last_dispatched_operator_intent_digest = ""
                     self.last_dispatched_operator_intent_blocks = ()
             else:
+                reanchor_triggered = (
+                    self.consume_compaction_notice()
+                    or self.observed_compaction_events > self.last_reanchored_compaction_events
+                )
+                self.last_reanchored_compaction_events = self.observed_compaction_events
                 self.last_dispatched_operator_intent_digest = ""
                 self.last_dispatched_operator_intent_blocks = ()
+            if reanchor_triggered and pending_handoff is None and self.role_name != "Checker":
+                with suppress(OSError, sqlite3.Error, ValueError):
+                    await asyncio.to_thread(refresh_seat_live_heritage, self)
             self.last_dispatched_compaction_reanchor = (
                 reanchor_triggered and pending_handoff is None
             )
@@ -1523,7 +1566,6 @@ class BaseAgent:
             if not self.agent_runtime.operator_chat_owned and self.role_name not in (
                 "Coordinator",
                 "Checker",
-                "Watchdog",
             ):
                 notice = append_working_register_reminder(
                     notice,
@@ -2561,13 +2603,31 @@ class BaseAgent:
                             "live ledgers), and call `rotate_coordinator_session` once they agree."
                         ),
                     }
-                elif self.consume_compaction_notice():
+                elif (
+                    self.consume_compaction_notice()
+                    or self.observed_compaction_events > self.last_reanchored_compaction_events
+                ):
+                    self.last_reanchored_compaction_events = self.observed_compaction_events
+                    heritage_path: Path | None = None
+                    with suppress(OSError, sqlite3.Error, ValueError):
+                        heritage_path = await asyncio.to_thread(refresh_seat_live_heritage, self)
+                    reg_path = self.persistent_register_path()
+                    extra_refs = "".join(
+                        f", `{p}`"
+                        for p in (heritage_path, reg_path)
+                        if p is not None and p.is_file()
+                    )
+                    heritage_clause = (
+                        f" (including your 100% uncapped noise-stripped user-assistant dialogue heritage from turn 1 at `{heritage_path}`)"
+                        if heritage_path is not None and heritage_path.is_file()
+                        else ""
+                    )
                     result = {
                         **result,
                         "context_reanchor_notice": (
                             "Your earlier context just compacted, so please re-read "
-                            "`shared/operator_intent.md` and `shared/decision_ledger.md` before "
-                            "updating task requirements or steering teammates."
+                            f"`shared/operator_intent.md`, `shared/decision_ledger.md`{extra_refs}"
+                            f"{heritage_clause} in full before updating task requirements or steering teammates."
                         ),
                     }
             return result

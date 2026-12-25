@@ -22,10 +22,7 @@ from forersi.reporting import (
     BASELINE_ID,
     comparable_groups,
     comparison_baseline,
-    format_improvement_percent,
-    format_landmark_number,
     group_measurements,
-    resolve_parent_metric_anchors,
 )
 from forersi.reporting.frontier_lineage import rank_mature_frontier_nodes
 from forersi.utils.paths import write_private_text
@@ -42,9 +39,13 @@ from forersi.workflow_runtimes.experiment_report import (
 from forersi.workflow_runtimes.exploration_pool import (
     ExplorationItem,
     map_superseded_parents,
+    summarize_evaluation_turnaround_telemetry,
     summarize_execution_efficiency,
 )
-from forersi.workflow_runtimes.metric_comparisons import compute_ancestors_map
+from forersi.workflow_runtimes.metric_comparisons import (
+    compute_ancestors_map,
+    format_declared_expected_vs_parents,
+)
 from forersi.workflow_runtimes.task_pool_workflow import operator_intent_file_path
 from forersi.workflow_runtimes.turn1_briefing import (
     Turn1Briefing,
@@ -58,7 +59,10 @@ from forersi.workflow_runtimes.turn_errors import (
     AgentTransientTurnError,
     is_closed_runtime_turn_race,
 )
-from forersi.workflow_runtimes.working_register import should_replenish_full_principles
+from forersi.workflow_runtimes.working_register import (
+    append_working_register_reminder,
+    should_replenish_full_principles,
+)
 from forersi.workflow_runtimes.workspace_provisioning import compute_workspace_fingerprint
 from forersi.workflows.principles import resolve_principle_paths
 
@@ -275,7 +279,10 @@ class ExperimentLeaseTable:
                 except AgentQuotaExhaustedError as quota_err:
                     live_ag = (
                         agent
-                        if (agent is not None and self._live_worker_agents.get(worker_index) is agent)
+                        if (
+                            agent is not None
+                            and self._live_worker_agents.get(worker_index) is agent
+                        )
                         else None
                     )
                     agent = await self.handle_experimenter_quota_failover(live_ag, quota_err)
@@ -1296,95 +1303,33 @@ class ExperimentLeaseTable:
         all_items = (
             list(pool_items) if pool_items is not None else self.workflow.exploration_pool.list()
         )
-        targets_with_exp = [tm for tm in item.target_metrics if tm.expected_value is not None]
-        if not targets_with_exp:
-            return f"none declared in `target_metrics` (requested `evaluation_mode='{evaluation_mode}'`)"
-
         items_by_id = {it.exploration_id: it for it in all_items if it.exploration_id is not None}
         base_idx, m_groups = group_measurements(all_items)
-        comp_groups = comparable_groups(all_items, m_groups)
-        baselines_by_key = {k: comparison_baseline(obs, base_idx) for k, obs in comp_groups.items()}
-        known_ref_conditions = {
+        baselines_by_key = {
+            k: comparison_baseline(obs, base_idx)
+            for k, obs in comparable_groups(all_items, m_groups).items()
+        }
+        known_ref = {
             m.condition.strip().lower()
             for it in all_items
             for m in it.measurements
             if m.status == "reference" and m.value is not None
         }
-        known_valid_conditions = {
+        known_valid = {
             m.condition.strip().lower()
             for it in all_items
             for m in it.measurements
             if m.status == "valid" and m.value is not None
         }
-        allow_ref = evaluation_mode == "screen"
-        clauses: list[str] = []
-        for tm in targets_with_exp[:4]:
-            t_key = tm.comparison_key()
-            usuf = f" {tm.unit}" if tm.unit else ""
-            assert tm.expected_value is not None
-            exp_val = float(tm.expected_value)
-            p_sum = resolve_parent_metric_anchors(
-                item,
-                t_key,
-                items_by_id,
-                allow_reference=allow_ref,
-                candidate_is_reference=allow_ref,
-            )
-            sp = p_sum.strongest_parent
-            base = baselines_by_key.get(t_key)
-            if sp is not None:
-                anchor_val: float | None = sp.value
-                anchor_lbl = (
-                    f"strongest parent #{sp.resolved_id}"
-                    if len(p_sum.anchors) > 1
-                    else f"parent #{sp.resolved_id}"
-                )
-            elif base is not None:
-                anchor_val = base.value
-                anchor_lbl = f"#{base.source.exploration_id}"
-            else:
-                anchor_val = None
-                anchor_lbl = ""
-            if anchor_val is not None and anchor_val != 0:
-                change = (
-                    (exp_val - anchor_val) if tm.direction == "higher" else (anchor_val - exp_val)
-                )
-                pct = change / abs(anchor_val) * 100.0
-                delta_txt = (
-                    f" ({format_improvement_percent(pct)} vs {anchor_lbl}="
-                    f"{format_landmark_number(anchor_val)}{usuf})"
-                )
-            else:
-                delta_txt = " (no measured baseline on this condition yet)"
-            clauses.append(
-                f"`{tm.condition}/{tm.metric}`={format_landmark_number(exp_val)}{usuf}{delta_txt}"
-            )
-        if len(targets_with_exp) > 4:
-            clauses.append(f"+{len(targets_with_exp) - 4} more")
-
-        declared_conds = {tm.condition.strip().lower() for tm in targets_with_exp}
-        mismatch_note = ""
-        if (
-            evaluation_mode == "screen"
-            and known_ref_conditions
-            and declared_conds
-            and declared_conds <= (known_valid_conditions - known_ref_conditions)
-        ):
-            mismatch_note = (
-                " [condition mismatch: `evaluation_mode='screen'` requested, "
-                "but `expected_value` only covers canonical `full` condition(s)]"
-            )
-        elif (
-            evaluation_mode == "full"
-            and known_valid_conditions
-            and declared_conds
-            and declared_conds <= (known_ref_conditions - known_valid_conditions)
-        ):
-            mismatch_note = (
-                " [condition mismatch: `evaluation_mode='full'` requested, "
-                "but `expected_value` only covers fast-screen `reference` condition(s)]"
-            )
-        return "; ".join(clauses) + mismatch_note
+        return format_declared_expected_vs_parents(
+            item,
+            items_by_id,
+            baselines_by_key,
+            evaluation_mode=evaluation_mode,
+            known_ref_conditions=known_ref,
+            known_valid_conditions=known_valid,
+            max_targets=4,
+        )
 
     def build_item_prompt_entry(
         self,
@@ -1585,10 +1530,15 @@ class ExperimentLeaseTable:
                 *(str(p) for p in resolve_principle_paths(("eval", "oversight", "code_style"))),
             ],
         )
+        pool_items_now = self.workflow.exploration_pool.list()
+        enriched.setdefault(
+            "eval_turnaround_summary",
+            summarize_evaluation_turnaround_telemetry(pool_items_now),
+        )
         enriched.setdefault(
             "replenish_full_principles",
             should_replenish_full_principles(
-                turn_index=len(self.workflow.exploration_pool.list()) + 1,
+                turn_index=len(pool_items_now) + 1,
                 compacted=compacted_now,
             ),
         )
@@ -1605,7 +1555,40 @@ class ExperimentLeaseTable:
             enriched,
             exploration_id=exploration_id,
         )
-        return merge_prompts([user_hdr, body])
+        merged = merge_prompts([user_hdr, body])
+        own_leases = [
+            f"- Lease `#{lid}`: units={list(lease.units)}, mode=`{lease.evaluation_mode}`, "
+            f"pid={lease.pid} ({'running' if is_pid_alive(lease.pid) else 'not running'})"
+            for lid, lease in sorted(self.active_leases.items())
+            if lease.owner == agent.agent_name or not lease.owner
+        ]
+        queued_now = self._ordered_queued_ids()
+        queue_lines = [
+            f"- Queued ({len(queued_now)}): "
+            + (
+                ", ".join(
+                    f"`#{qid}` ({self.queued_modes.get(qid, 'full')})" for qid in queued_now[:8]
+                )
+                or "empty"
+            ),
+            f"- Free evaluation units ({len(self.free_units())}/{len(self.resource_units)}): "
+            + (", ".join(f"`{uid}`" for uid in self.free_units()[:8]) or "none"),
+            f"- Shared runbook: `{self.workflow.runbook_path}` ({'ready' if self.workflow.runbook_path.is_file() else 'pending'})",
+        ]
+        dyn_sections: list[tuple[str, Sequence[str]]] = [
+            ("Evaluation Queue, Units & Active Leases", (*queue_lines, *own_leases)),
+        ]
+        return append_working_register_reminder(
+            merged,
+            self.workflow.session_directory,
+            active_step=agent.active_step_name or template,
+            active_member=agent.get_full_name(),
+            compaction_events=agent.observed_compaction_events,
+            compaction_reanchor_due=compacted_now,
+            dynamic_sections=dyn_sections,
+            default_topics=("eval", "oversight", "code_style"),
+            items=pool_items_now,
+        )
 
     # ------------------------------------------------------------------
     # Hardware unit leases, queue mutations, report commits, and failover

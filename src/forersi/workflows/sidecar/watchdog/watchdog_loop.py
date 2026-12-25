@@ -86,7 +86,10 @@ from forersi.workflow_runtimes.types import RequiredText, SingleLineText
 from forersi.workflow_runtimes.watchdog_reports import WatchdogReports
 from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 from forersi.workflow_runtimes.workgroup import Workgroup
-from forersi.workflow_runtimes.working_register import should_replenish_full_principles
+from forersi.workflow_runtimes.working_register import (
+    append_working_register_reminder,
+    should_replenish_full_principles,
+)
 from forersi.workflow_runtimes.workspace_change_ledger import compute_session_tree_review_digest
 from forersi.workflows.principles import resolve_principle_paths
 
@@ -1085,10 +1088,34 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
                     "viewer_member": auditor.get_full_name(),
                 },
             )
+            watchdog_register_lines = [
+                f"- Target session: `{target_dir}`"
+                + (f" | Managed inner session: `{inner_target_dir}`" if inner_target_dir else ""),
+                f"- Check-in `#{rev_num}` | Wake reasons: {', '.join(f'`{r}`' for r in wake_reasons) or 'initial'}",
+                f"- Active wake policy: {format_active_wake_policy_summary(workflow.checkpoint.wake_policy, snoozed_member_steps=workflow.checkpoint.snoozed_member_steps)}",
+            ]
+            if prior_expectation:
+                watchdog_register_lines.append(
+                    f"- Prior expected delta evidence: {prior_expectation}"
+                )
+            if workflow.checkpoint.last_heartbeat_summary:
+                watchdog_register_lines.append(
+                    f"- Last check-in summary: {workflow.checkpoint.last_heartbeat_summary}"
+                )
+            outbound_prompt = append_working_register_reminder(
+                merge_prompts([user_hdr, review_body]),
+                workflow.session_directory,
+                active_step="watchdog_review",
+                active_member=auditor.get_full_name(),
+                compaction_events=auditor.observed_compaction_events,
+                compaction_reanchor_due=compacted_now,
+                dynamic_sections=(("Watchdog Continuity & Wake Policy", watchdog_register_lines),),
+                default_topics=("oversight", "eval", "code_style"),
+            )
             auditor.pending_decision = None
             try:
                 ok = await auditor.request_submission(
-                    merge_prompts([user_hdr, review_body]),
+                    outbound_prompt,
                     auditor.audit_tools,
                     retry_prompt=(
                         "Your visible check-in analysis is already in context: call "

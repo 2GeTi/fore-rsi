@@ -721,14 +721,14 @@ def write_deterministic_slice_handoff_bundle(
                 f"- Archived raw transcript (for on-demand targeted grep/read only; do NOT read whole file): `{tpath}`",
             ]
         )
-        spine, recent_qa = extract_human_dialogue_heritage((tpath,))
+        spine, full_qa = extract_human_dialogue_heritage((tpath,))
         if spine:
             sections.extend(["", "## 5. Verbatim Chronological Human Input Spine", *spine])
-        if recent_qa:
-            sections.extend(["", "## 6. Recent Coalesced Visible Q&A Before Handoff", *recent_qa])
+        if full_qa:
+            sections.extend(["", "## 6. Complete Coalesced Visible Q&A Before Handoff", *full_qa])
         settled = extract_settled_step_heritage((tpath,))
         if settled:
-            sections.extend(["", "## 7. Recent Settled Step Conclusions & Submissions", *settled])
+            sections.extend(["", "## 7. Complete Settled Step Conclusions & Submissions", *settled])
 
     export_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_export = export_path.with_suffix(export_path.suffix + ".tmp")

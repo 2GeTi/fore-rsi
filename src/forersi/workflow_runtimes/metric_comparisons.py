@@ -15,6 +15,7 @@ from __future__ import annotations
 import math
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
+from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, field
 from decimal import Decimal
 from typing import TYPE_CHECKING, Literal
@@ -52,10 +53,13 @@ __all__ = [
     "compute_ancestors_map",
     "count_nodes_referencing_token",
     "evaluate_landmark_gaps",
+    "format_declared_expected_vs_parents",
     "format_improvement_percent",
     "format_landmark_number",
+    "format_recorded_measurement_comparisons",
     "group_measurements",
     "improvement_percent",
+    "is_stepping_stone_or_bugfix_candidate",
     "match_active_landmarks_for_key",
     "match_landmarks_for_key",
     "node_references_token",
@@ -904,3 +908,269 @@ def resolve_parent_metric_anchors(
         by_direct_parent=by_direct,
         strongest_parent=strongest,
     )
+
+
+_STEPPING_STONE_CANDIDATE_MARKERS: tuple[str, ...] = (
+    "fix bug",
+    "bugfix",
+    "bug fix",
+    "stepping stone",
+    "stepping-stone",
+    "adopted_conditions=[]",
+    "refactor",
+    "decoupl",
+    "parity fix",
+    "diagnostic infra",
+    "harness",
+    "foundation",
+)
+
+
+def is_stepping_stone_or_bugfix_candidate(item: ExplorationItem) -> bool:
+    """Return True when `item` declares a bugfix, diagnostic-infra, or stepping-stone foundation role."""
+    text_low = " ".join([item.name, item.mechanism_family, item.description[:360]]).lower()
+    return any(marker in text_low for marker in _STEPPING_STONE_CANDIDATE_MARKERS)
+
+
+def format_declared_expected_vs_parents(
+    item: ExplorationItem,
+    items_by_id: Mapping[str, ExplorationItem],
+    baselines_by_key: Mapping[ComparisonKey, MeasuredBaseline | None],
+    *,
+    evaluation_mode: str = "",
+    include_role_tag: bool = False,
+    known_ref_conditions: AbstractSet[str] = frozenset(),
+    known_valid_conditions: AbstractSet[str] = frozenset(),
+    max_targets: int = 3,
+) -> str:
+    """Format `item`'s declared `target_metrics.expected_value` net delta and `%` vs its own strongest parent."""
+    eid = item.exploration_id or ""
+    if not eid or eid == BASELINE_ID:
+        return ""
+    role_prefix = (
+        (
+            "stepping-stone/bugfix/foundation candidate; "
+            if is_stepping_stone_or_bugfix_candidate(item)
+            else "score-advancing candidate; "
+        )
+        if include_role_tag
+        else ""
+    )
+    targets_with_exp = [tm for tm in item.target_metrics if tm.expected_value is not None]
+    if not targets_with_exp:
+        mode_note = (
+            f" (requested `evaluation_mode={evaluation_mode!r}`)"
+            if evaluation_mode and not include_role_tag
+            else ""
+        )
+        return f"{role_prefix}no numeric `expected_value` declared in `target_metrics`{mode_note}"
+
+    prefer_ref = evaluation_mode == "screen"
+    clauses: list[str] = []
+    for tm in targets_with_exp[:max_targets]:
+        assert tm.expected_value is not None
+        exp_val = float(tm.expected_value)
+        t_key = tm.comparison_key()
+        usuf = f" {tm.unit}" if tm.unit else ""
+        p_sum = resolve_parent_metric_anchors(
+            item,
+            t_key,
+            items_by_id,
+            allow_reference=prefer_ref,
+            candidate_is_reference=prefer_ref,
+        )
+        if p_sum.strongest_parent is None and not prefer_ref:
+            p_sum = resolve_parent_metric_anchors(
+                item,
+                t_key,
+                items_by_id,
+                allow_reference=True,
+                candidate_is_reference=True,
+            )
+        sp = p_sum.strongest_parent
+        base = baselines_by_key.get(t_key)
+        if sp is not None:
+            anchor_val: float | None = sp.value
+            anchor_lbl = (
+                f"own strongest parent #{sp.resolved_id}"
+                if len(p_sum.anchors) > 1
+                else (
+                    f"own nearest ancestor #{sp.resolved_id}"
+                    if sp.is_ancestor_fallback
+                    else f"own parent #{sp.resolved_id}"
+                )
+            )
+        elif base is not None:
+            anchor_val = base.value
+            anchor_lbl = f"own parent #{base.source.exploration_id}"
+        else:
+            anchor_val, anchor_lbl = None, ""
+
+        exp_txt = f"{format_landmark_number(exp_val)}{usuf}"
+        if anchor_val is not None:
+            signed_delta = exp_val - anchor_val
+            oriented = signed_delta if tm.direction == "higher" else -signed_delta
+            pct_txt = (
+                f" / {format_improvement_percent(oriented / abs(anchor_val) * 100.0)}"
+                if anchor_val != 0
+                else ""
+            )
+            delta_txt = (
+                f" ({format_landmark_number(signed_delta, signed=True)}{usuf}{pct_txt} "
+                f"vs {anchor_lbl}={format_landmark_number(anchor_val)}{usuf})"
+            )
+        else:
+            delta_txt = " (no measured parent/baseline on this condition yet)"
+        clauses.append(f"`{tm.condition}/{tm.metric}` expected {exp_txt}{delta_txt}")
+    if len(targets_with_exp) > max_targets:
+        clauses.append(f"+{len(targets_with_exp) - max_targets} more")
+
+    declared_conds = {tm.condition.strip().lower() for tm in targets_with_exp}
+    mismatch = ""
+    if (
+        evaluation_mode == "screen"
+        and known_ref_conditions
+        and declared_conds
+        and declared_conds <= (known_valid_conditions - known_ref_conditions)
+    ):
+        mismatch = " [condition mismatch: `evaluation_mode='screen'` requested, but `expected_value` only covers canonical `full` condition(s)]"
+    elif (
+        evaluation_mode == "full"
+        and known_valid_conditions
+        and declared_conds
+        and declared_conds <= (known_ref_conditions - known_valid_conditions)
+    ):
+        mismatch = " [condition mismatch: `evaluation_mode='full'` requested, but `expected_value` only covers fast-screen `reference` condition(s)]"
+    sep = ", " if include_role_tag else "; "
+    return role_prefix + sep.join(clauses) + mismatch
+
+
+def format_recorded_measurement_comparisons(
+    item: ExplorationItem,
+    items_by_id: Mapping[str, ExplorationItem],
+    baselines_by_key: Mapping[ComparisonKey, MeasuredBaseline | None],
+    landmarks: Sequence[ReferenceLandmark] = (),
+    *,
+    limit: int | None = None,
+    include_evidence: bool = False,
+) -> tuple[list[str], list[str]]:
+    """Format post-run measurement lines comparing actual values against expected, parents, `#0`, and landmarks."""
+    eid = item.exploration_id or ""
+    expected_by_pair = {
+        (tm.condition.strip().lower(), tm.metric.strip().lower()): float(tm.expected_value)
+        for tm in item.target_metrics
+        if tm.expected_value is not None
+    }
+    matched_pairs: set[tuple[str, str]] = set()
+    rows: list[str] = []
+    shown_measurements = item.measurements[:limit] if limit is not None else item.measurements
+    for m in shown_measurements:
+        m_key, usuf = comparison_key(m), (f" {m.unit}" if m.unit else "")
+        val_txt = f"{format_landmark_number(m.value)}{usuf}" if m.value is not None else "null"
+        comps: list[str] = []
+        pair_low = (m.condition.strip().lower(), m.metric.strip().lower())
+        exp_val = expected_by_pair.get(pair_low)
+        if eid != BASELINE_ID and exp_val is not None:
+            matched_pairs.add(pair_low)
+            exp_txt = f"{format_landmark_number(exp_val)}{usuf}"
+            if m.value is not None:
+                diff_exp = format_landmark_number(m.value - exp_val, signed=True)
+                pct_exp = relative_improvement_percent(m, exp_val, allow_reference=True)
+                pct_txt = f" / {format_improvement_percent(pct_exp)}" if pct_exp is not None else ""
+                comps.append(
+                    f"pre-run expected {exp_txt} (actual vs expected: {diff_exp}{usuf}{pct_txt})"
+                )
+            else:
+                comps.append(f"pre-run expected {exp_txt}")
+        if eid != BASELINE_ID and m.value is not None:
+            allow_ref = m.status == "reference"
+            p_summary = resolve_parent_metric_anchors(
+                item,
+                m_key,
+                items_by_id,
+                same_run_controls=m.parents,
+                allow_reference=allow_ref,
+                candidate_is_reference=allow_ref,
+            )
+            sp = p_summary.strongest_parent
+            if m.status in ("valid", "reference") and sp is not None:
+                sp_pct = relative_improvement_percent(m, sp.value, allow_reference=True)
+                if sp_pct is not None:
+                    sp_delta = format_landmark_number(m.value - sp.value, signed=True)
+                    sp_tag = (
+                        f"strongest parent #{sp.resolved_id}"
+                        if len(p_summary.anchors) > 1
+                        else (
+                            f"nearest ancestor #{sp.resolved_id}"
+                            if sp.is_ancestor_fallback
+                            else f"parent #{sp.resolved_id}"
+                        )
+                    )
+                    comps.append(
+                        f"{format_improvement_percent(sp_pct)} ({sp_delta}{usuf}) vs {sp_tag} ({format_landmark_number(sp.value)}{usuf})"
+                    )
+                for anc in p_summary.anchors:
+                    if anc.resolved_id == sp.resolved_id or len(comps) >= 4:
+                        continue
+                    anc_pct = relative_improvement_percent(m, anc.value, allow_reference=True)
+                    if anc_pct is not None:
+                        anc_lbl = (
+                            f"ancestor #{anc.resolved_id}"
+                            if anc.is_ancestor_fallback
+                            else f"parent #{anc.resolved_id}"
+                        )
+                        comps.append(
+                            f"{format_improvement_percent(anc_pct)} vs {anc_lbl} ({format_landmark_number(anc.value)}{usuf})"
+                        )
+            base = baselines_by_key.get(m_key)
+            if (
+                base is not None
+                and m.status in ("valid", "reference")
+                and (g0 := improvement_percent(m, base, allow_reference=allow_ref)) is not None
+            ):
+                base_eid = base.source.exploration_id
+                cum_tag = (
+                    f"#{base_eid} cumulative"
+                    if sp is not None and base_eid == BASELINE_ID
+                    else f"#{base_eid}"
+                )
+                comps.append(
+                    f"{format_improvement_percent(g0)} vs {cum_tag} ({format_landmark_number(base.value)}{usuf})"
+                )
+            for delta in evaluate_landmark_gaps(m_key, m.value, landmarks).all_deltas:
+                prefix = (
+                    "vs external floor "
+                    if delta.role == "floor"
+                    else (
+                        "vs theoretical bound "
+                        if delta.anchor.kind == "theoretical_bound"
+                        else "vs leaderboard target "
+                    )
+                )
+                comps.append(
+                    prefix
+                    + delta.format_clause(include_label=True, include_source=False, is_zh=False)
+                )
+        comp_txt = f" ({'; '.join(comps)})" if comps else ""
+        ev_txt = f" (raw evidence: {m.evidence})" if include_evidence else ""
+        st_fmt = f"({m.status})" if include_evidence else f"(`{m.status}`)"
+        rows.append(f"`{m.condition} / {m.metric}` {st_fmt}: `{val_txt}`{comp_txt}{ev_txt}")
+
+    alignment_notes: list[str] = []
+    if eid != BASELINE_ID and item.measurements:
+        unmatched = [
+            f"`{tm.condition} / {tm.metric}`={format_landmark_number(tm.expected_value)}{f' {tm.unit}' if tm.unit else ''}"
+            for tm in item.target_metrics
+            if tm.expected_value is not None
+            and (tm.condition.strip().lower(), tm.metric.strip().lower()) not in matched_pairs
+        ]
+        if not expected_by_pair:
+            alignment_notes.append(
+                "pre-run `expected_value` alignment: none declared in `target_metrics` for measured conditions"
+            )
+        elif unmatched:
+            alignment_notes.append(
+                "pre-run `expected_value` condition mismatch (declared on unmeasured condition(s)): "
+                + ", ".join(unmatched[:4])
+            )
+    return rows, alignment_notes

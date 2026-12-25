@@ -24,6 +24,7 @@ from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from pathlib import Path
 
+from forersi.agent_runtimes.transcript_heritage import resolve_logical_seat_identity
 from forersi.config import WorkflowConfig
 from forersi.utils.paths import write_private_text
 from forersi.workflow_runtimes.exploration_pool import (
@@ -84,13 +85,16 @@ def working_register_path(
     session_directory: Path,
     active_member: str | None = None,
 ) -> Path:
-    """Return `<session>/runtime/registers/<member>.md` when `active_member` is given, else `runtime/working_register.md`."""
+    """Return `<session>/runtime/registers/<seat>.md` canonicalized by logical seat across `-1..-k` rotations."""
     runtime_dir = session_directory.expanduser().resolve() / WorkflowConfig.RUNTIME_DIR_NAME
     if active_member and active_member.strip():
-        slug = _MEMBER_SLUG_SANITIZE_RE.sub(
-            "--",
-            active_member.strip().strip("/"),
-        ).strip("-")
+        raw_member = active_member.strip().strip("/")
+        if "/" in raw_member:
+            wg, _, short = raw_member.partition("/")
+            _, qualified_seat, _ = resolve_logical_seat_identity(wg, short)
+        else:
+            qualified_seat, _, _ = resolve_logical_seat_identity("", raw_member)
+        slug = _MEMBER_SLUG_SANITIZE_RE.sub("--", qualified_seat).strip("-")
         if slug:
             return runtime_dir / _WORKING_REGISTERS_DIR_NAME / f"{slug}.md"
     return runtime_dir / WORKING_REGISTER_FILENAME
@@ -764,8 +768,15 @@ def build_and_persist_working_register(
     arbitrary line-count or byte-count compression caps.
     """
     resolved_session = session_directory.expanduser().resolve()
-    shared_dir = resolved_session / SHARED_DIR_NAME
-    db_path = resolved_session / EXPLORATIONS_DIR_NAME / EXPLORATION_DB_FILENAME
+    target_session = (
+        resolved_session.parents[1]
+        if not (resolved_session / SHARED_DIR_NAME).is_dir()
+        and resolved_session.parent.name == "subworkflows"
+        and (resolved_session.parents[1] / SHARED_DIR_NAME).is_dir()
+        else resolved_session
+    )
+    shared_dir = target_session / SHARED_DIR_NAME
+    db_path = target_session / EXPLORATIONS_DIR_NAME / EXPLORATION_DB_FILENAME
     resolved_items: list[ExplorationItem]
     if items is not None:
         resolved_items = list(items)
@@ -773,28 +784,32 @@ def build_and_persist_working_register(
         resolved_items = []
         if db_path.is_file():
             with suppress(OSError, sqlite3.Error, ValueError):
-                resolved_items = ExplorationPool(resolved_session, read_only=True).list()
+                resolved_items = ExplorationPool(target_session, read_only=True).list()
 
-    goal, task_constraint_lines = read_task_goal_and_constraints(resolved_session)
-    intent_pointer_lines = build_operator_intent_pointer_lines(resolved_session)
+    goal, task_constraint_lines = read_task_goal_and_constraints(target_session)
+    intent_pointer_lines = build_operator_intent_pointer_lines(target_session)
     probe_cmds = extract_live_probe_commands(shared_dir)
     dead_ends, footprint_lines, resolved_ws = collect_pool_register_state(
-        resolved_session,
+        target_session,
         resolved_items,
         active_workspace_override=active_workspace,
     )
 
     corpus_path = shared_dir / "research_corpus.md"
     untested_leads = extract_session_untested_leads(corpus_path, resolved_items)
-    literature_dir, repos_dir = resolve_cache_subdirs(resolved_session)
+    literature_dir, repos_dir = resolve_cache_subdirs(target_session)
     cached_papers, cached_repos = count_cached_corpus_entries(
         literature_dir=literature_dir,
         repos_dir=repos_dir,
     )
 
+    reg_file = working_register_path(resolved_session, active_member)
+    seat_note_file = reg_file.with_name(f"{reg_file.stem}.notes.md")
     agent_note_candidates = [
-        shared_dir / WORKING_REGISTER_NOTE_FILENAME,
+        seat_note_file,
         resolved_session / WorkflowConfig.RUNTIME_DIR_NAME / WORKING_REGISTER_NOTE_FILENAME,
+        shared_dir / WORKING_REGISTER_NOTE_FILENAME,
+        target_session / WorkflowConfig.RUNTIME_DIR_NAME / WORKING_REGISTER_NOTE_FILENAME,
     ]
     if resolved_ws is not None:
         agent_note_candidates.append(resolved_ws / ".git" / "forersi_register.md")
@@ -879,7 +894,6 @@ def build_and_persist_working_register(
             lines.append(f"- `{std_path}`")
 
     rendered = "\n".join(lines).rstrip() + "\n"
-    reg_file = working_register_path(resolved_session, active_member)
     with suppress(OSError):
         reg_file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         write_private_text(reg_file, rendered)

@@ -1983,6 +1983,19 @@ class BaseCoordinatorAgent(BaseAgent):
                     fact="Durable task decisions, direction requests, and budget updates.",
                 )
             )
+        coord_reg = write_coordinator_register(
+            self.workflow,
+            active_state=CoordinatorStep.RESIDENT_WATCH,
+            recent_decisions=tuple(self.workflow.coordinator_decision_log),
+            open_watchpoints=tuple(self.workflow.coordinator_open_watchpoints),
+        )
+        if coord_reg.is_file():
+            verified.append(
+                VerifiedFact(
+                    source=str(coord_reg),
+                    fact="Persistent Coordinator working register across shifts (charter, budget, decisions, open watchpoints).",
+                )
+            )
         return Turn1Briefing(
             kind="boundary",
             clarified_stage_goal=(
@@ -2035,10 +2048,12 @@ class BaseCoordinatorAgent(BaseAgent):
                 briefing=briefing,
             )
             await self.run_unstructured_turn(
-                "Your Coordinator conversation was refreshed on user confirmation. Inspect the "
-                "verbatim user input spine, recent visible dialogue, and live session ledgers "
-                "above, verify `shared/operator_intent.md` on disk if present, and post one short "
-                "natural sentence letting the user know the refreshed window is ready.",
+                "Your Coordinator conversation was refreshed on user confirmation. Read the "
+                "Dimension-1 immediate shift heritage file (and Dimension-2 cumulative seat "
+                "lineage file when multi-shift) listed at the top of your Turn-1 briefing in full "
+                "via `read_file`, verify `shared/operator_intent.md` and your Coordinator "
+                "register on disk, and post one short natural sentence letting the user know the "
+                "refreshed window is ready.",
                 step="coordinator_handoff",
             )
             self.workflow.publish_agent_states()
@@ -2527,6 +2542,13 @@ async def commit_coordinator_task_submission(
                 workflow.session_directory,
                 task_submission.reference_benchmarks,
             )
+    with suppress(OSError, sqlite3.Error, ValueError):
+        write_coordinator_register(
+            workflow,
+            active_state=CoordinatorStep.RESIDENT_WATCH,
+            recent_decisions=tuple(workflow.coordinator_decision_log),
+            open_watchpoints=tuple(workflow.coordinator_open_watchpoints),
+        )
     return previous, revision
 
 

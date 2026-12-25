@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-import subprocess
 from collections import Counter
 from collections.abc import Sequence
 from contextlib import suppress
@@ -22,14 +21,7 @@ from forersi.reporting import (
     BASELINE_ID,
     comparable_groups,
     comparison_baseline,
-    comparison_key,
-    evaluate_landmark_gaps,
-    format_improvement_percent,
-    format_landmark_number,
     group_measurements,
-    improvement_percent,
-    relative_improvement_percent,
-    resolve_parent_metric_anchors,
 )
 from forersi.reporting.frontier_lineage import rank_mature_frontier_nodes
 from forersi.utils.paths import write_private_text
@@ -46,13 +38,15 @@ from forersi.workflow_runtimes.exploration_pool import (
     ExplorationPool,
     compute_settled_since_primary_advance,
     count_trailing_closed_door_candidates,
+    find_unabsorbed_adoptable_nodes,
     format_synthesis_cadence_summary,
     is_zero_hardware_local_retirement,
-    item_settlement_order_key,
     measure_self_retire_escalation,
+    summarize_evaluation_turnaround_telemetry,
 )
 from forersi.workflow_runtimes.knowledge_base import validate_knowledge_tree
 from forersi.workflow_runtimes.member_state_snapshot import sync_workflow_sidebar_panes
+from forersi.workflow_runtimes.metric_comparisons import format_recorded_measurement_comparisons
 from forersi.workflow_runtimes.pool_handoff import (
     collect_recent_dead_end_autopsies,
     extract_recent_decision_ledger_lines,
@@ -99,7 +93,11 @@ from forersi.workflow_runtimes.working_register import (
     should_replenish_full_principles,
 )
 from forersi.workflow_runtimes.workspace_change_ledger import collect_workspace_numstat_lines
-from forersi.workflow_runtimes.workspace_patches import archive_retired_workspace
+from forersi.workflow_runtimes.workspace_provisioning import is_populated_checkout_directory
+from forersi.workflow_runtimes.workspace_reclamation import (
+    archive_pool_item_workspace,
+    resolve_parent_checkout_source,
+)
 from forersi.workflows.principles import resolve_principle_paths
 from forersi.workflows.sidecar.checker.checker import (
     KnowledgeNoteProposal,
@@ -360,28 +358,12 @@ class ExplorerPoolDriver:
                     slot.active_item_id = None
                     slot.kick_preserve_node = False
                     slot.preserve_existing_drafts_once = False
-                    default_origin = (
-                        ExplorerStep.SELECT_DIRECTION
-                        if self.workflow.has_baseline_item()
-                        else (
-                            ExplorerStep.ADOPT_REFERENCE
-                            if self.workflow.reference_sessions
-                            else ExplorerStep.PREPARE_BASELINE
-                        )
+                    next_step = self._resolve_unbound_kick_target(
+                        slot,
+                        slot.kick_reset_target,
+                        claim_study_owner=True,
                     )
-                    next_step = slot.kick_reset_target or default_origin
                     slot.kick_reset_target = None
-                    if (
-                        next_step == ExplorerStep.SELECT_DIRECTION
-                        and not self.workflow.has_baseline_item()
-                    ):
-                        next_step = default_origin
-                    if next_step == ExplorerStep.STUDY_PRIMARY:
-                        if self.primary_study_owner_slot in (None, slot.slot_index):
-                            self.primary_study_owner_slot = slot.slot_index
-                            slot.study_mode = "self_requested"
-                        else:
-                            next_step = default_origin
                 elif item.status == "exploring" and not item.experiment_result:
                     slot.kick_reset_target = None
                     slot.kick_preserve_node = False
@@ -903,6 +885,9 @@ class ExplorerPoolDriver:
                         max_inflight_merges=policy_now.max_inflight_syntheses,
                         min_non_merge_spacing=policy_now.min_non_merge_nodes_between_syntheses,
                     ),
+                    "eval_turnaround_summary": summarize_evaluation_turnaround_telemetry(
+                        pool_items_all
+                    ),
                     "suggested_direction": slot.suggested_direction,
                     "research_corpus_path": self.workflow.research_corpus_path,
                     "untested_corpus_leads": resolved_leads,
@@ -958,120 +943,17 @@ class ExplorerPoolDriver:
                     it.exploration_id: it for it in pool_items_all if it.exploration_id is not None
                 }
                 base_idx, m_groups = group_measurements(pool_items_all)
-                comp_groups = comparable_groups(pool_items_all, m_groups)
                 baselines_by_key = {
-                    k: comparison_baseline(obs, base_idx) for k, obs in comp_groups.items()
+                    k: comparison_baseline(obs, base_idx)
+                    for k, obs in comparable_groups(pool_items_all, m_groups).items()
                 }
-                landmarks = read_reference_landmarks(self.workflow.session_directory)
-                expected_by_pair = {
-                    (tm.condition.strip().lower(), tm.metric.strip().lower()): float(
-                        tm.expected_value
-                    )
-                    for tm in item.target_metrics
-                    if tm.expected_value is not None
-                }
-                matched_expected_pairs: set[tuple[str, str]] = set()
-                for m in item.measurements:
-                    m_key = comparison_key(m)
-                    usuf = f" {m.unit}" if m.unit else ""
-                    val_txt = (
-                        f"{format_landmark_number(m.value)}{usuf}"
-                        if m.value is not None
-                        else "null"
-                    )
-                    clauses: list[str] = []
-                    pair_low = (m.condition.strip().lower(), m.metric.strip().lower())
-                    exp_val = expected_by_pair.get(pair_low)
-                    if slot.active_item_id != BASELINE_ID and exp_val is not None:
-                        matched_expected_pairs.add(pair_low)
-                        exp_txt = f"{format_landmark_number(exp_val)}{usuf}"
-                        if m.value is not None:
-                            diff_exp = format_landmark_number(m.value - exp_val, signed=True)
-                            pct_exp = relative_improvement_percent(
-                                m,
-                                exp_val,
-                                allow_reference=True,
-                            )
-                            pct_exp_txt = (
-                                f" / {format_improvement_percent(pct_exp)}"
-                                if pct_exp is not None
-                                else ""
-                            )
-                            clauses.append(
-                                f"pre-run expected {exp_txt} (actual vs expected: {diff_exp}{usuf}{pct_exp_txt})"
-                            )
-                        else:
-                            clauses.append(f"pre-run expected {exp_txt}")
-                    if slot.active_item_id != BASELINE_ID and m.value is not None:
-                        allow_ref = m.status == "reference"
-                        p_sum = resolve_parent_metric_anchors(
-                            item,
-                            m_key,
-                            items_by_id,
-                            same_run_controls=m.parents,
-                            allow_reference=allow_ref,
-                            candidate_is_reference=allow_ref,
-                        )
-                        sp = p_sum.strongest_parent
-                        if m.status in ("valid", "reference") and sp is not None:
-                            sp_pct = relative_improvement_percent(
-                                m,
-                                sp.value,
-                                allow_reference=True,
-                            )
-                            if sp_pct is not None:
-                                sp_delta = format_landmark_number(
-                                    m.value - sp.value,
-                                    signed=True,
-                                )
-                                sp_lbl = (
-                                    f"strongest parent #{sp.resolved_id}"
-                                    if len(p_sum.anchors) > 1
-                                    else (
-                                        f"nearest ancestor #{sp.resolved_id}"
-                                        if sp.is_ancestor_fallback
-                                        else f"parent #{sp.resolved_id}"
-                                    )
-                                )
-                                clauses.append(
-                                    f"{sp_delta}{usuf} / {format_improvement_percent(sp_pct)} vs {sp_lbl} ({format_landmark_number(sp.value)}{usuf})"
-                                )
-                        base = baselines_by_key.get(m_key)
-                        if base is not None and m.status in ("valid", "reference"):
-                            g0 = improvement_percent(m, base, allow_reference=allow_ref)
-                            if g0 is not None:
-                                b_eid = base.source.exploration_id
-                                b_lbl = (
-                                    f"#{b_eid} cumulative"
-                                    if sp is not None and b_eid == BASELINE_ID
-                                    else f"#{b_eid}"
-                                )
-                                clauses.append(
-                                    f"{format_improvement_percent(g0)} vs {b_lbl} ({format_landmark_number(base.value)}{usuf})"
-                                )
-                        for delta in evaluate_landmark_gaps(m_key, m.value, landmarks).all_deltas:
-                            clauses.append(delta.format_clause(include_label=True, is_zh=False))
-                    clause_txt = f" ({'; '.join(clauses)})" if clauses else ""
-                    recorded_measurement_lines.append(
-                        f"`{m.condition} / {m.metric}` (`{m.status}`): `{val_txt}`{clause_txt}"
-                    )
-                if slot.active_item_id != BASELINE_ID:
-                    unmatched_expected = [
-                        f"`{tm.condition} / {tm.metric}`={format_landmark_number(tm.expected_value)}{f' {tm.unit}' if tm.unit else ''}"
-                        for tm in item.target_metrics
-                        if tm.expected_value is not None
-                        and (tm.condition.strip().lower(), tm.metric.strip().lower())
-                        not in matched_expected_pairs
-                    ]
-                    if not expected_by_pair:
-                        recorded_measurement_lines.append(
-                            "Pre-run `expected_value` alignment note: no `expected_value` was declared in `target_metrics` for the measured condition(s)."
-                        )
-                    elif unmatched_expected:
-                        recorded_measurement_lines.append(
-                            "Pre-run `expected_value` condition mismatch (declared on unmeasured condition(s)): "
-                            + ", ".join(unmatched_expected[:4])
-                        )
+                m_rows, align_notes = format_recorded_measurement_comparisons(
+                    item,
+                    items_by_id,
+                    baselines_by_key,
+                    read_reference_landmarks(self.workflow.session_directory),
+                )
+                recorded_measurement_lines = [*m_rows, *align_notes]
             ctx.update(
                 {
                     "exploration_item": item,
@@ -1082,6 +964,9 @@ class ExplorerPoolDriver:
                         report_md_candidate if report_md_candidate.is_file() else None
                     ),
                     "recorded_measurement_lines": recorded_measurement_lines,
+                    "eval_turnaround_summary": summarize_evaluation_turnaround_telemetry(
+                        pool_items_all
+                    ),
                     "research_corpus_path": self.workflow.research_corpus_path,
                     "network_reachability": reachability,
                     "parent_workspaces": parent_ws,
@@ -2008,16 +1893,11 @@ class ExplorerPoolDriver:
             return
 
         # Stage: Option-A directional, premise, parity, regression, or bloat rejection on `#1+`.
-        patch_path = self.workflow.exploration_pool.item_file(
-            eid, "workspace.patch", name=item.name
+        patch_path = await asyncio.to_thread(
+            archive_pool_item_workspace,
+            self.workflow.exploration_pool,
+            item,
         )
-        if item.code_workspace_path and Path(item.code_workspace_path).is_dir():
-            with suppress(OSError, subprocess.SubprocessError, ValueError):
-                await asyncio.to_thread(
-                    archive_retired_workspace,
-                    Path(item.code_workspace_path),
-                    patch_path,
-                )
 
         if verdict.invalidate_measurements:
             self.workflow.exploration_pool.invalidate_measurements(
@@ -2163,16 +2043,11 @@ class ExplorerPoolDriver:
         """Settle `item` as `retired`, archive its diff, and wake peer Explorer slots."""
         eid = item.exploration_id
         assert eid is not None
-        patch_path = self.workflow.exploration_pool.item_file(
-            eid, "workspace.patch", name=item.name
+        await asyncio.to_thread(
+            archive_pool_item_workspace,
+            self.workflow.exploration_pool,
+            item,
         )
-        if item.code_workspace_path and Path(item.code_workspace_path).is_dir():
-            with suppress(OSError, subprocess.SubprocessError, ValueError):
-                await asyncio.to_thread(
-                    archive_retired_workspace,
-                    Path(item.code_workspace_path),
-                    patch_path,
-                )
         resolved_summary = (
             analysis_summary.strip()
             if analysis_summary is not None and analysis_summary.strip()
@@ -2320,6 +2195,29 @@ class ExplorerPoolDriver:
             return ExplorerStep.ADOPT_REFERENCE
         return ExplorerStep.PREPARE_BASELINE
 
+    def _resolve_unbound_kick_target(
+        self,
+        slot: ExplorerSlot,
+        requested: ExplorerStep | None,
+        *,
+        claim_study_owner: bool = False,
+    ) -> ExplorerStep:
+        """Resolve a baseline- and single-writer-safe target step after retiring an unbound slot."""
+        if requested == ExplorerStep.STUDY_PRIMARY:
+            if self.primary_study_owner_slot in (None, slot.slot_index):
+                if claim_study_owner:
+                    self.primary_study_owner_slot = slot.slot_index
+                    slot.study_mode = "self_requested"
+                return ExplorerStep.STUDY_PRIMARY
+            return self.default_reset_origin()
+        if not self.workflow.has_baseline_item():
+            return (
+                requested
+                if requested in (ExplorerStep.ADOPT_REFERENCE, ExplorerStep.PREPARE_BASELINE)
+                else self.default_reset_origin()
+            )
+        return ExplorerStep.SELECT_DIRECTION
+
     def build_quota_failover_briefing(
         self,
         slot: ExplorerSlot,
@@ -2436,37 +2334,10 @@ class ExplorerPoolDriver:
             else:
                 slot.active_item_id = None
                 slot.preserve_existing_drafts_once = False
-                requested = slot.kick_reset_target
-                if requested == ExplorerStep.STUDY_PRIMARY and self.primary_study_owner_slot in (
-                    None,
-                    slot.slot_index,
-                ):
-                    target = ExplorerStep.STUDY_PRIMARY
-                elif not self.workflow.has_baseline_item():
-                    target = (
-                        requested
-                        if requested
-                        in (ExplorerStep.ADOPT_REFERENCE, ExplorerStep.PREPARE_BASELINE)
-                        else self.default_reset_origin()
-                    )
-                else:
-                    target = ExplorerStep.SELECT_DIRECTION
+                target = self._resolve_unbound_kick_target(slot, slot.kick_reset_target)
         else:
             slot.preserve_existing_drafts_once = False
-            requested = slot.kick_reset_target
-            if requested == ExplorerStep.STUDY_PRIMARY and self.primary_study_owner_slot in (
-                None,
-                slot.slot_index,
-            ):
-                target = ExplorerStep.STUDY_PRIMARY
-            elif not self.workflow.has_baseline_item():
-                target = (
-                    requested
-                    if requested in (ExplorerStep.ADOPT_REFERENCE, ExplorerStep.PREPARE_BASELINE)
-                    else self.default_reset_origin()
-                )
-            else:
-                target = ExplorerStep.SELECT_DIRECTION
+            target = self._resolve_unbound_kick_target(slot, slot.kick_reset_target)
 
         slot.kick_reset_target = None
         slot.kick_preserve_node = False
@@ -3296,7 +3167,7 @@ def _select_starting_anchor_entries(
     *,
     continuation_mature: ExplorationItem | None = None,
 ) -> list[dict[str, str]]:
-    """Build a diverse, non-prescriptive menu of verified starting checkouts (leader, distinct approaches, and `#0`)."""
+    """Build a diverse menu of verified starting checkouts plus dedicated unabsorbed adoptable nodes."""
     ranked_mature = rank_mature_frontier_nodes(pool_items, include_baseline=True)
     baseline_item = next(
         (it for it in ranked_mature if it.exploration_id == BASELINE_ID),
@@ -3306,55 +3177,110 @@ def _select_starting_anchor_entries(
     seen_ids: set[str] = set()
     seen_families: set[str] = set()
 
-    def add_anchor(item: ExplorationItem, role: str) -> None:
+    def add_anchor(item: ExplorationItem, role: str) -> bool:
         eid = item.exploration_id
         if not eid or eid in seen_ids:
-            return
+            return False
         seen_ids.add(eid)
         if item.mechanism_family:
             seen_families.add(item.mechanism_family.lower())
         selected.append((item, role))
+        return True
 
     if continuation_mature is not None:
         add_anchor(continuation_mature, "direct continuation from your previous turn")
 
     non_base_ranked = [it for it in ranked_mature if it.exploration_id != BASELINE_ID]
-    if non_base_ranked:
-        top = non_base_ranked[0]
-        top_role = (
-            "current score leader" if top.adopted_conditions else "verified mature stepping stone"
-        )
-        add_anchor(top, top_role)
+    scored_ranked = [it for it in non_base_ranked if it.adopted_conditions]
+    primary_leader = (
+        scored_ranked[0] if scored_ranked else (non_base_ranked[0] if non_base_ranked else None)
+    )
+    primary_leader_id = (
+        primary_leader.exploration_id
+        if primary_leader is not None and primary_leader.exploration_id
+        else BASELINE_ID
+    )
 
-    for candidate in non_base_ranked[1:]:
-        if len(selected) >= 3:
+    frontier_count = 0
+    if primary_leader is not None:
+        top_role = (
+            "current overall score leader (one option; branch elsewhere for orthogonal or leaner routes)"
+            if primary_leader.adopted_conditions
+            else "verified mature stepping-stone anchor"
+        )
+        if add_anchor(primary_leader, top_role):
+            frontier_count += 1
+
+    for candidate in non_base_ranked:
+        if frontier_count >= 3:
             break
+        if candidate is primary_leader:
+            continue
         fam_key = candidate.mechanism_family.lower() if candidate.mechanism_family else ""
         if fam_key and fam_key not in seen_families:
             role = (
-                "mature anchor from another approach"
+                "mature anchor from a distinct mechanism family"
                 if candidate.adopted_conditions
-                else "stepping stone from another approach"
+                else "stepping-stone anchor from a distinct mechanism family"
             )
-            add_anchor(candidate, role)
-    index_by_id = {
-        it.exploration_id: idx for idx, it in enumerate(pool_items) if it.exploration_id is not None
-    }
-    newest_stepping_stones = sorted(
-        (cand for cand in non_base_ranked[1:] if not cand.adopted_conditions),
-        key=lambda cand: item_settlement_order_key(
-            index_by_id.get(cand.exploration_id or "", 0),
-            cand,
-        ),
-        reverse=True,
+            if add_anchor(candidate, role):
+                frontier_count += 1
+
+    if frontier_count < 3 and len(scored_ranked) >= 2:
+        earlier_lean = min(
+            scored_ranked[1:],
+            key=lambda cand: (
+                int(cand.exploration_id)
+                if cand.exploration_id is not None and cand.exploration_id.isdecimal()
+                else 10**9
+            ),
+        )
+        if add_anchor(
+            earlier_lean,
+            "earlier mature anchor (cleaner base for orthogonal paradigm branching)",
+        ):
+            frontier_count += 1
+
+    unabsorbed = find_unabsorbed_adoptable_nodes(
+        pool_items,
+        primary_leader_id=primary_leader_id,
     )
-    for candidate in newest_stepping_stones:
-        if len(selected) >= 3:
-            break
-        add_anchor(candidate, "stepping-stone foundation")
+    unabsorbed_added = 0
+    leader_tag = f"#{primary_leader_id}"
+    unabsorbed_groups: tuple[tuple[Sequence[ExplorationItem], str, bool], ...] = (
+        (
+            unabsorbed.stepping_stones,
+            f"unabsorbed mature stepping stone (not yet in {leader_tag} ancestry; pass directly in parent_exploration_ids to absorb or branch)",
+            False,
+        ),
+        (
+            unabsorbed.orthogonal_mature,
+            f"unabsorbed orthogonal mature branch (not yet merged into {leader_tag} ancestry; pass in parent_exploration_ids to synthesize or extend)",
+            False,
+        ),
+        (
+            unabsorbed.reusable_retired,
+            f"unabsorbed retired node with reusable contributions (not yet in {leader_tag} ancestry; pair with a mature anchor in parent_exploration_ids to absorb)",
+            True,
+        ),
+    )
+    for group_items, group_role, check_reconstructible in unabsorbed_groups:
+        for cand in group_items:
+            if unabsorbed_added >= 4:
+                break
+            if check_reconstructible and not (
+                is_populated_checkout_directory(cand.code_workspace_path)
+                or resolve_parent_checkout_source(pool, cand.exploration_id or "") is not None
+            ):
+                continue
+            if add_anchor(cand, group_role):
+                unabsorbed_added += 1
 
     if baseline_item is not None:
-        add_anchor(baseline_item, "clean baseline root")
+        add_anchor(
+            baseline_item,
+            "clean baseline root (for fresh high-ceiling paradigm departures)",
+        )
 
     entries: list[dict[str, str]] = []
     for item, role in selected:
@@ -3431,7 +3357,9 @@ def _collect_peer_slot_activities(
         ):
             request = " ".join(peer.suggested_direction.split())
             preview = request[:140] + ("..." if len(request) > 140 else "")
-            activities.append(f"`{label}` considering a request (unregistered){skills_tag}: {preview}")
+            activities.append(
+                f"`{label}` considering a request (unregistered){skills_tag}: {preview}"
+            )
     return activities
 
 
