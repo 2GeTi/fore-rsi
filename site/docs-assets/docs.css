@@ -515,10 +515,28 @@ body {
 .prose img {
   display: block;
   max-width: 100%;
-  height: auto;
-  margin: 22px auto;
+  margin: 22px 0;
   border-radius: 11px;
   border: 1px solid var(--line);
+}
+
+.prose img:not([height]),
+.prose img[width] {
+  height: auto;
+}
+
+.prose [align="center"] img {
+  margin-inline: auto;
+}
+
+.prose a > img {
+  display: inline-block;
+  width: auto;
+  max-width: 100%;
+  margin: 0;
+  vertical-align: middle;
+  border: 0;
+  border-radius: 0;
 }
 
 .prose :not(pre) > code {

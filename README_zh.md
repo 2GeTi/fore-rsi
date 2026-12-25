@@ -276,7 +276,7 @@ ForeRSI 把自主改进拆成三个衔接的层次，并从效果（目标指标
 
 感谢每一位提交代码、工作流、问题反馈、评测案例与文档改进的社区伙伴，每一次参与都在让开源 Agent 团队变得更扎实好用。
 
-<p align="center">
+<p>
   <a href="https://github.com/shiweijiezero/fore-rsi/graphs/contributors">
     <img src="https://contrib.rocks/image?repo=shiweijiezero/fore-rsi&columns=16" height="44" alt="ForeRSI 社区贡献者">
   </a>

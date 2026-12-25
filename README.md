@@ -276,7 +276,7 @@ Browse the [Documentation Index](docs/README.md) or jump straight to a guide:
 
 Thank you to everyone who has contributed code, workflows, issue reports, reproducible benchmarks, and documentation to ForeRSI. Every pull request helps make autonomous agent teams sharper and more reliable for the community.
 
-<p align="center">
+<p>
   <a href="https://github.com/shiweijiezero/fore-rsi/graphs/contributors">
     <img src="https://contrib.rocks/image?repo=shiweijiezero/fore-rsi&columns=16" height="44" alt="ForeRSI contributors">
   </a>
