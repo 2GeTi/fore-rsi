@@ -1499,6 +1499,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                 "last_infra_frontier_id": self.experiments.last_infra_frontier_id,
                 "proactive_infra_ready": self.experiments.proactive_infra_ready,
                 "explorer_pool_slots": self.explorers.snapshot_slot_checkpoints(),
+                "queued_experiments": self.experiments.snapshot_queue(),
                 "interrupted_runs": self.experiments.snapshot_interrupted_runs(),
                 "pending_agent_inboxes": self.workgroups.snapshot_pending_inboxes(),
                 "retired_records": retired_records,

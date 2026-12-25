@@ -1234,37 +1234,38 @@ class ExplorerAgent(BaseAgent):
             and self.workflow.has_team_experimenter()
         )
         if direct_full_queue:
-            if required_units is not None and required_units >= 1:
-                pre_updates["required_units"] = self._validate_requested_experiment_units(
-                    required_units,
-                    is_baseline=False,
-                    enforce_inventory_bound=True,
-                )
-            else:
-                self._validate_requested_experiment_units(
-                    item.required_units,
-                    is_baseline=False,
-                    enforce_inventory_bound=True,
-                )
+            pre_updates["required_units"] = self._validate_requested_experiment_units(
+                required_units
+                if required_units is not None and required_units >= 1
+                else item.required_units,
+                is_baseline=False,
+                enforce_inventory_bound=True,
+            )
             if target_metrics is not None:
                 pre_updates["target_metrics"] = target_metrics
             if spec_md:
                 pre_updates["experiment_spec"] = spec_md
-            if item.code_workspace_path and Path(item.code_workspace_path).is_dir():
-                pre_updates["submitted_workspace_fingerprint"] = await asyncio.to_thread(
-                    compute_workspace_fingerprint,
-                    Path(item.code_workspace_path),
-                )
-            item_for_full = item.model_copy(
-                update={
-                    "required_units": pre_updates.get("required_units", item.required_units),
-                    "target_metrics": pre_updates.get("target_metrics", item.target_metrics),
-                    "experiment_spec": spec_md,
-                }
+            expected_fp = (
+                item.verified_workspace_fingerprint or item.submitted_workspace_fingerprint
             )
+            fingerprint = (
+                await asyncio.to_thread(
+                    compute_workspace_fingerprint, Path(item.code_workspace_path)
+                )
+                if item.code_workspace_path and Path(item.code_workspace_path).is_dir()
+                else None
+            )
+            if not fingerprint or not expected_fp or fingerprint != expected_fp:
+                raise ToolError(
+                    "Direct full promotion (`queue_full_directly=True`) requires the measured "
+                    "checkout to remain unchanged. Omit `queue_full_directly` to re-enter "
+                    "`IMPLEMENT_AND_PROBE` and probe workspace changes before resubmitting."
+                )
+            pre_updates["submitted_workspace_fingerprint"] = fingerprint
+            next_item = item.model_copy(update=pre_updates)
             try:
                 self.workflow.validate_exploration_submission(
-                    item_for_full,
+                    next_item,
                     record_markdown=record_md or item.description,
                     experiment_spec=spec_md,
                     evaluation_mode="full",
