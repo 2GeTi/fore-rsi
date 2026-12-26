@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import re
-from collections import defaultdict
+from collections import OrderedDict, defaultdict
 from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
@@ -48,8 +48,12 @@ from .detail_widgets import (
     syntax_theme_for_light,
 )
 from .i18n import COLOR_BLUE, localize_knowledge_category, localize_workgroup_name
-from .node_tabs import render_experiments_view, render_proposal_view
-from .overview_tab import OVERVIEW_NOTE_CELLS, render_overview_view
+from .node_tabs import (
+    clean_inline_record_markdown,
+    render_experiments_view,
+    render_proposal_view,
+)
+from .overview_tab import OVERVIEW_NOTE_CELLS, active_prenode_activities, render_overview_view
 
 if TYPE_CHECKING:
     from forersi.workflow_runtimes.knowledge_base import KnowledgeEntry
@@ -144,9 +148,15 @@ class ProgressDetails(Vertical):
         self.expanded_shared_keys: set[str] = set()
         self.toggled_shared_keys: set[str] = set()
         self.file_cache: dict[Path, tuple[int, int, str, RenderableType | None]] = {}
-        self.markdown_cache: dict[str, Markdown] = {}
+        self.markdown_cache: OrderedDict[str, Markdown] = OrderedDict()
         self.disclosed_lines_cache: dict[tuple[object, ...], list[list[Segment]]] = {}
         self.pane_signatures: dict[str, object] = {}
+        self.pane_render_history: dict[str, list[tuple[object, int, RenderableType]]] = {}
+        self.overview_static_cache: (
+            tuple[object, list[RenderableType], list[RenderableType]] | None
+        ) = None
+        self.overview_benchmark_cache: tuple[object, object] | None = None
+        self._next_render_token: int = 1
         self.last_resize_width: int = -1
         self.read_error = ""
 
@@ -216,6 +226,22 @@ class ProgressDetails(Vertical):
         """Keep horizontal trackpad ticks over `#details` isolated from `#graphs`."""
         event.stop()
 
+    def _lookup_cached_pane_render(
+        self,
+        pane_id: str,
+        signature: object,
+    ) -> tuple[int, RenderableType] | None:
+        """Return `(token_id, renderable)` if `signature` is in `pane_id`'s bounded recent LRU."""
+        entries = self.pane_render_history.get(pane_id)
+        if not entries:
+            return None
+        for idx, (saved_sig, tok, saved_renderable) in enumerate(entries):
+            if saved_sig == signature:
+                if idx != len(entries) - 1:
+                    entries.append(entries.pop(idx))
+                return (tok, saved_renderable)
+        return None
+
     def update_pane_if_changed(
         self,
         pane_id: str,
@@ -227,7 +253,21 @@ class ProgressDetails(Vertical):
         if self.pane_signatures.get(pane_id) == signature:
             return
         self.pane_signatures[pane_id] = signature
-        self.query_one(f"#{body_id}", SelectableBody).set_renderable(content)
+        hit = self._lookup_cached_pane_render(pane_id, signature)
+        if hit is not None:
+            token_id, resolved_content = hit
+        else:
+            token_id = self._next_render_token
+            self._next_render_token += 1
+            resolved_content = content
+            history = self.pane_render_history.setdefault(pane_id, [])
+            if len(history) >= 6:
+                history.pop(0)
+            history.append((signature, token_id, resolved_content))
+        self.query_one(f"#{body_id}", SelectableBody).set_renderable(
+            resolved_content,
+            cache_token=token_id,
+        )
 
     def sync_tabs_for_selection(self, *, node_clicked: bool = False) -> None:
         """Update visible tabs and active tab selection to match `self.app.selected`."""
@@ -311,6 +351,7 @@ class ProgressDetails(Vertical):
         section_sig = tuple(sorted(self.section_states.items()))
         charts_view = getattr(self.app, "charts_view", None)
         active_chart_kind = getattr(charts_view, "chart_kind", "milestones")
+        active_y_mode = getattr(charts_view, "y_mode", "raw")
         pdiag = self.app.current_pause_diagnostic()
         pause_sig = (pdiag.short_masthead, pdiag.quota_reset_due) if pdiag is not None else None
 
@@ -321,6 +362,8 @@ class ProgressDetails(Vertical):
                 for key, base in sorted(self.app.baselines.items())
             )
             avail_width = self.available_content_width()
+            prenode_sig = tuple(active_prenode_activities(self))
+            active_timing_sig = self.app.active_nodes_timing_signature(include_minutes=True)
             sig = (
                 lang,
                 avail_width,
@@ -331,16 +374,24 @@ class ProgressDetails(Vertical):
                 pause_sig,
                 self.app.has_task_report,
                 self.app.session_progress,
-                self.app.team_snapshot.members,
+                prenode_sig,
+                active_timing_sig,
                 tuple(self.app.items),
                 self.app.root_inner_sessions,
                 getattr(self.app, "inner_experiment_pulse", None),
                 baseline_sig,
                 active_chart_kind,
+                active_y_mode,
                 section_sig,
             )
             if self.pane_signatures.get(pane_id) != sig:
-                self.update_pane_if_changed(pane_id, body_id, sig, render_overview_view(self))
+                hit = self._lookup_cached_pane_render(pane_id, sig)
+                self.update_pane_if_changed(
+                    pane_id,
+                    body_id,
+                    sig,
+                    hit[1] if hit is not None else render_overview_view(self),
+                )
             return
 
         # Mode 1b: Session-wide `Cost & usage` breakdown (`<session>/runtime/usage.json`).
@@ -366,6 +417,7 @@ class ProgressDetails(Vertical):
                 usage.unpriced_models,
                 self.app.task_budgets,
                 getattr(self.app, "resource_telemetry", None),
+                self.app.active_nodes_timing_signature(include_minutes=True),
                 section_sig,
             )
             if self.pane_signatures.get(pane_id) != sig:
@@ -469,6 +521,7 @@ class ProgressDetails(Vertical):
 
         status_label = self.app.exploration_status_label(self.app.display_status(item), item)
         blocker = self.app.item_blocker(item)
+        timings_sig = self.app.resolve_item_phase_timings(item).display_signature()
         if self.tab == "experiment":
             baseline_sig = tuple(
                 (key, base.value, base.source.exploration_id)
@@ -483,6 +536,7 @@ class ProgressDetails(Vertical):
                 self.available_content_width(),
                 item,
                 status_label,
+                timings_sig,
                 baseline_sig,
                 parent_items_sig,
                 self.app.usage_summary.by_node.get(item.exploration_id)
@@ -504,6 +558,7 @@ class ProgressDetails(Vertical):
             item,
             status_label,
             blocker,
+            timings_sig,
             self.app.team_snapshot.members,
             self.app.usage_summary.by_node.get(item.exploration_id)
             if item.exploration_id is not None
@@ -990,15 +1045,16 @@ class ProgressDetails(Vertical):
         return self.app.pool.exploration_record_path(item.exploration_id, name=item.name)
 
     def cached_markdown(self, source: str) -> Markdown:
-        """Return a cached `CleanMarkdown` instance for `source`, bounding cache size."""
+        """Return an LRU-cached `CleanMarkdown` instance for `source` across node switches."""
         normalized = normalize_prose_markdown(source)
         cached = self.markdown_cache.get(normalized)
         if cached is not None:
+            self.markdown_cache.move_to_end(normalized)
             return cached
-        if len(self.markdown_cache) >= 64:
-            self.markdown_cache.clear()
         rendered = CleanMarkdown(normalized)
         self.markdown_cache[normalized] = rendered
+        while len(self.markdown_cache) > 256:
+            self.markdown_cache.popitem(last=False)
         return rendered
 
     async def cache_markdown_file(
@@ -1007,8 +1063,9 @@ class ProgressDetails(Vertical):
         root: Path | None,
         *,
         allow_binary: bool = False,
+        record_item: ExplorationItem | None = None,
     ) -> tuple[bool, str]:
-        """Update `self.file_cache[path]` when `(mtime_ns, size)` changes, returning `(changed, error)`."""
+        """Update `self.file_cache[path]` off-thread when `(mtime_ns, size)` changes."""
         try:
             stat = path.stat()
             signature = (stat.st_mtime_ns, stat.st_size)
@@ -1020,41 +1077,67 @@ class ProgressDetails(Vertical):
         if cached is not None and cached[:2] == signature:
             return (False, "")
 
-        try:
+        is_light = not self.app.current_theme.dark
+
+        def load_and_parse() -> tuple[str, RenderableType | None, tuple[str, Markdown] | None]:
             if allow_binary:
-                text, is_binary = await asyncio.to_thread(read_companion_preview, path, root)
+                raw_text, is_binary = read_companion_preview(path, root)
                 if is_binary:
-                    rendered_doc: RenderableType | None = CleanMarkdown(
-                        f"*({stat.st_size:,} bytes binary file)*"
+                    return (
+                        "",
+                        CleanMarkdown(f"*({stat.st_size:,} bytes binary file)*"),
+                        None,
                     )
-                    self.file_cache[path] = (signature[0], signature[1], "", rendered_doc)
-                    return (True, "")
             else:
-                text = await asyncio.to_thread(read_document, path, root)
-            stripped = text.strip()
-            if not stripped:
-                rendered_doc = None
-            elif path.suffix.lower() in (".md", ".markdown"):
-                rendered_doc = CleanMarkdown(stripped)
+                raw_text = read_document(path, root)
+            stripped_text = raw_text.strip()
+            if not stripped_text:
+                return (raw_text, None, None)
+            if record_item is not None:
+                cleaned_record = clean_inline_record_markdown(
+                    raw_text,
+                    exploration_id=record_item.exploration_id,
+                    name=record_item.name,
+                    description=record_item.description,
+                )
+                norm_record = normalize_prose_markdown(cleaned_record)
+                prewarmed_record = (
+                    (norm_record, CleanMarkdown(norm_record)) if norm_record.strip() else None
+                )
+                return (raw_text, None, prewarmed_record)
+            if path.suffix.lower() in (".md", ".markdown"):
+                return (raw_text, CleanMarkdown(stripped_text), None)
+            lexer = SYNTAX_LEXERS_BY_SUFFIX.get(path.suffix.lower(), "text")
+            code_lines = stripped_text.splitlines()
+            max_preview_lines = 240
+            if len(code_lines) > max_preview_lines:
+                omitted = len(code_lines) - max_preview_lines
+                preview_text = (
+                    "\n".join(code_lines[:max_preview_lines])
+                    + f"\n\n# … ({omitted} more lines in {path.name})"
+                )
             else:
-                lexer = SYNTAX_LEXERS_BY_SUFFIX.get(path.suffix.lower(), "text")
-                code_lines = stripped.splitlines()
-                max_preview_lines = 240
-                if len(code_lines) > max_preview_lines:
-                    omitted = len(code_lines) - max_preview_lines
-                    preview_text = (
-                        "\n".join(code_lines[:max_preview_lines])
-                        + f"\n\n# … ({omitted} more lines in {path.name})"
-                    )
-                else:
-                    preview_text = stripped
-                rendered_doc = Syntax(
+                preview_text = stripped_text
+            return (
+                raw_text,
+                Syntax(
                     preview_text,
                     lexer,
-                    theme=syntax_theme_for_light(not self.app.current_theme.dark),
+                    theme=syntax_theme_for_light(is_light),
                     word_wrap=True,
                     background_color="default",
-                )
+                ),
+                None,
+            )
+
+        try:
+            text, rendered_doc, prewarmed = await asyncio.to_thread(load_and_parse)
+            if prewarmed is not None:
+                norm_key, md_obj = prewarmed
+                self.markdown_cache[norm_key] = md_obj
+                self.markdown_cache.move_to_end(norm_key)
+                while len(self.markdown_cache) > 256:
+                    self.markdown_cache.popitem(last=False)
             self.file_cache[path] = (signature[0], signature[1], text, rendered_doc)
             return (True, "")
         except (OSError, UnicodeError) as exc:
@@ -1069,20 +1152,18 @@ class ProgressDetails(Vertical):
         if self.tab == "knowledge-tab":
             await self.refresh_expanded_knowledge_files()
             return
-        for entry in self.app.shared_entries:
-            if self.is_shared_entry_expanded(entry) and entry.path not in self.file_cache:
-                await self.cache_markdown_file(entry.path, entry.root)
         selected = self.app.selected
         if isinstance(selected, ExplorationItem):
-            record_path = self.item_record_path(selected)
-            if record_path is not None and (
-                self.tab == "proposal-tab" or record_path not in self.file_cache
-            ):
-                changed, _ = await self.cache_markdown_file(
-                    record_path, self.app.pool.directory.resolve()
-                )
-                if changed and self.app.selected == selected and self.tab == "proposal-tab":
-                    self.show_selection()
+            if self.tab == "proposal-tab":
+                record_path = self.item_record_path(selected)
+                if record_path is not None:
+                    changed, _ = await self.cache_markdown_file(
+                        record_path,
+                        self.app.pool.directory.resolve(),
+                        record_item=selected,
+                    )
+                    if changed and self.app.selected == selected and self.tab == "proposal-tab":
+                        self.show_selection()
             return
         if not isinstance(selected, Path):
             return

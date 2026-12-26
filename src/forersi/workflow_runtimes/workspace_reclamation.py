@@ -52,6 +52,7 @@ from forersi.workflow_runtimes.workspace_patches import (
     apply_archived_workspace_patch,
     archive_retired_workspace,
     can_apply_archived_workspace_patch,
+    extract_archived_patch_diff,
     read_archived_patch_metadata,
 )
 from forersi.workflow_runtimes.workspace_provisioning import (
@@ -78,6 +79,7 @@ if TYPE_CHECKING:
 __all__ = [
     "DEFAULT_RECENT_MATURE_WORKSPACE_RETENTION",
     "WorkspaceReplacement",
+    "archive_pool_item_workspace",
     "provision_workspace_from_parent",
     "reclaim_retired_workspaces",
     "resolve_live_item_checkout",
@@ -197,6 +199,36 @@ class WorkspaceReplacement:
 # ------------------------------------------------------------------
 # Read-only parent source resolution queries
 # ------------------------------------------------------------------
+
+
+def archive_pool_item_workspace(pool: ExplorationPool, item: ExplorationItem) -> Path:
+    """Resolve `item`'s live parent checkout and archive its diff to `<item_dir>/workspace.patch`."""
+    assert item.exploration_id is not None
+    patch_path = pool.item_file(item.exploration_id, "workspace.patch", name=item.name)
+    if not (item.code_workspace_path and Path(item.code_workspace_path).is_dir()):
+        return patch_path
+    resolved_ws = Path(item.code_workspace_path).resolve()
+    candidate_parent_ids = (
+        *([item.provisioned_from_parent_id] if item.provisioned_from_parent_id else ()),
+        *item.parent_exploration_ids,
+        BASELINE_ID,
+    )
+    base_live: Path | None = None
+    base_pid: str | None = None
+    for cand_pid in dict.fromkeys(candidate_parent_ids):
+        if (
+            live_cand := resolve_live_item_checkout(pool, cand_pid, exclude_workspace=resolved_ws)
+        ) is not None:
+            base_live, base_pid = live_cand, cand_pid
+            break
+    with suppress(OSError, subprocess.SubprocessError, ValueError):
+        archive_retired_workspace(
+            resolved_ws,
+            patch_path,
+            base_checkout=base_live,
+            base_parent_id=base_pid,
+        )
+    return patch_path
 
 
 def resolve_live_item_checkout(
@@ -1005,12 +1037,30 @@ def execute_reclaim_targets(
             # Never reclaim a historical `mature` checkout unless its Git snapshot ref is verified.
             continue
 
+        has_reusable_retired = any(bool(member.reusable_contributions) for member in group_items)
+        reusable_reconstructible = True
         for member in group_items:
             if member.exploration_id is None:
                 continue
             member_dir = pool.item_directory(member.exploration_id, member.name)
             member_patch = member_dir / "workspace.patch"
-            if member_dir.is_dir() and not member_patch.exists():
+            existing_meta = (
+                read_archived_patch_metadata(member_patch) if member_patch.is_file() else None
+            )
+            has_usable_patch = (
+                existing_meta is not None
+                and (
+                    existing_meta.is_clean_checkout
+                    or extract_archived_patch_diff(member_patch) is not None
+                )
+                and (
+                    existing_meta.base_parent_id is None
+                    or existing_meta.base_parent_id in durable_parent_ids
+                )
+            )
+            base_checkout: Path | None = None
+            base_parent_id: str | None = None
+            if member_dir.is_dir() and not has_usable_patch:
                 base_checkout, base_parent_id = resolve_reclaim_base_checkout(
                     member,
                     items_by_id,
@@ -1024,6 +1074,22 @@ def execute_reclaim_targets(
                     base_checkout=base_checkout,
                     base_parent_id=base_parent_id,
                 )
+            if member.reusable_contributions:
+                refreshed_meta = (
+                    read_archived_patch_metadata(member_patch) if member_patch.is_file() else None
+                )
+                check_base = base_checkout
+                if check_base is None and refreshed_meta and refreshed_meta.base_parent_id:
+                    anc_it = items_by_id.get(refreshed_meta.base_parent_id)
+                    if anc_it and is_populated_checkout_directory(anc_it.code_workspace_path):
+                        assert anc_it.code_workspace_path is not None
+                        check_base = Path(anc_it.code_workspace_path).resolve()
+                if check_base is None or not can_apply_archived_workspace_patch(
+                    check_base, member_patch
+                ):
+                    reusable_reconstructible = False
+        if has_reusable_retired and not reusable_reconstructible:
+            continue
         with claim_checkout_for_reclamation(resolved) as claimed:
             if not claimed:
                 continue

@@ -13,7 +13,6 @@ counts by `mtime_ns`. Terminal pane mounting lives orthogonally in `inner_sessio
 from __future__ import annotations
 
 import json
-import os
 import sqlite3
 from collections.abc import Mapping, Sequence
 from contextlib import suppress
@@ -48,7 +47,6 @@ __all__ = [
     "extract_managed_checkpoint_refs",
     "file_stat_signature",
     "format_inner_session_catalog_token",
-    "harnesses_tree_signature",
     "read_json_file_dict",
     "resolve_node_inner_sessions",
     "resolve_session_ref_dir",
@@ -102,7 +100,7 @@ class InnerSessionSummary:
 class CachedChildStats:
     """Cached SQLite pool counts, session knowledge count, and 1-line outcome for a child directory."""
 
-    db_sig: tuple[int, int] | None
+    db_sig: tuple[tuple[int, int], tuple[int, int] | None] | None
     kb_sig: tuple[tuple[str, int, int], ...] | None
     total_nodes: int
     mature_nodes: int
@@ -441,26 +439,6 @@ def file_stat_signature(path: Path | None) -> tuple[int, int] | None:
     return (stat_result.st_mtime_ns, stat_result.st_size)
 
 
-def harnesses_tree_signature(harnesses_directory: Path) -> tuple[int, int, int] | None:
-    """Return `(file_count, max_mtime_ns, total_bytes)` across `runtime/harnesses/`."""
-    if not harnesses_directory.is_dir():
-        return None
-    file_count = 0
-    max_mtime_ns = 0
-    total_bytes = 0
-    with suppress(OSError):
-        for walk_root, _, file_names in os.walk(harnesses_directory):
-            root_path = Path(walk_root)
-            for file_name in file_names:
-                with suppress(OSError):
-                    stat_result = (root_path / file_name).stat()
-                    file_count += 1
-                    total_bytes += stat_result.st_size
-                    if stat_result.st_mtime_ns > max_mtime_ns:
-                        max_mtime_ns = stat_result.st_mtime_ns
-    return (file_count, max_mtime_ns, total_bytes)
-
-
 def read_json_file_dict(path: Path) -> dict[str, Any] | None:
     """Read a JSON object from `path`, returning `None` on missing or invalid JSON."""
     if not path.is_file():
@@ -789,7 +767,13 @@ def inspect_child_stats(
     stats_cache: ChildSessionStatsCache | None = None,
 ) -> CachedChildStats:
     """Read `(total_nodes, mature_nodes, knowledge_count, outcome_summary)` cached by `mtime_ns`."""
-    db_sig = file_stat_signature(session_directory / "explorations" / "lineage.sqlite3")
+    db_path = session_directory / "explorations" / "lineage.sqlite3"
+    main_db_sig = file_stat_signature(db_path)
+    db_sig = (
+        (main_db_sig, file_stat_signature(Path(f"{db_path}-wal")))
+        if main_db_sig is not None
+        else None
+    )
     kb_root = session_directory / "knowledge_base"
     kb_store: KnowledgeBase | None = None
     kb_sig: tuple[tuple[str, int, int], ...] | None = None

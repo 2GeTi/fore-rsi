@@ -14,6 +14,7 @@ from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
+from forersi.agent_runtimes.account_profiles import resolve_host_home
 from forersi.agent_runtimes.ephemeral import iter_jsonl_dicts
 from forersi.agent_runtimes.pricing import ModelPricing, int_field
 from forersi.agent_runtimes.usage_store import (
@@ -34,7 +35,12 @@ from forersi.agent_runtimes.usage_store import (
 from forersi.utils.paths import write_private_text
 
 from .acp import decode_transcript_arg
-from .record_file import AGY_BRAIN_STORES, can_use_native_agy_brain, is_link_or_junction
+from .record_file import (
+    AGY_BRAIN_STORES,
+    can_use_native_agy_brain,
+    is_link_or_junction,
+    iter_unlinked_agy_profile_brain_dirs,
+)
 
 __all__ = [
     "AGY_SUBAGENT_CREATED_RE",
@@ -55,6 +61,9 @@ AGY_SUBAGENT_CREATED_RE = re.compile(
 AGY_MESSAGE_SENT_RE = re.compile(r'Message sent to "([0-9a-fA-F-]{36})"')
 AGY_SYSTEM_SENDER_RE = re.compile(r"\bsender=([0-9a-fA-F-]{36})\b")
 AGY_SESSION_USAGE_CACHE: OrderedDict[tuple[object, ...], tuple[MemberUsage, ...]] = OrderedDict()
+_AGY_TRANSCRIPT_PATH_CACHE: OrderedDict[tuple[Path | None, str | None, str], tuple[float, Path]] = (
+    OrderedDict()
+)
 
 
 @dataclass
@@ -239,7 +248,11 @@ def collect_agy_members(
     if not agy_dir.is_dir():
         return []
 
-    agy_sig = build_agy_dir_signature(agy_dir)
+    agy_sig = build_agy_dir_signature(
+        agy_dir,
+        pricing_overrides=pricing_overrides,
+        pricing_sig=pricing_sig,
+    )
     agy_cache_key = (agy_dir, agy_sig, role_sig, pricing_sig) if agy_sig is not None else None
     if agy_cache_key is not None:
         with JSONL_CACHE_LOCK:
@@ -451,10 +464,27 @@ def find_agy_transcript(
     member_stem: str | None = None,
 ) -> Path | None:
     """Locate Antigravity's `transcript.jsonl` in workflow-owned `conversations/` or `~/.gemini`."""
+    resolved_agy = agy_dir.resolve() if agy_dir is not None else None
+    cache_key = (resolved_agy, member_stem, conversation_id)
+    now_mono = time.monotonic()
+    with JSONL_CACHE_LOCK:
+        cached = _AGY_TRANSCRIPT_PATH_CACHE.get(cache_key)
+        if cached is not None and (now_mono - cached[0]) < 10.0 and cached[1].is_file():
+            _AGY_TRANSCRIPT_PATH_CACHE.move_to_end(cache_key)
+            return cached[1]
+        if member_stem is None and resolved_agy is not None:
+            stem_less = _AGY_TRANSCRIPT_PATH_CACHE.get((resolved_agy, None, conversation_id))
+            if (
+                stem_less is not None
+                and (now_mono - stem_less[0]) < 10.0
+                and stem_less[1].is_file()
+            ):
+                return stem_less[1]
+
     rel_log = Path(".system_generated") / "logs" / "transcript.jsonl"
     owned_match: Path | None = None
-    if agy_dir is not None:
-        conv_root = agy_dir / "conversations"
+    if resolved_agy is not None:
+        conv_root = resolved_agy / "conversations"
         if member_stem is not None:
             owned = conv_root / member_stem / conversation_id / rel_log
             if owned.is_file():
@@ -466,21 +496,38 @@ def find_agy_transcript(
                 if match.is_file():
                     owned_match = match.resolve()
                     break
-    native_root = Path.home() / ".gemini"
-    for store in AGY_BRAIN_STORES:
-        native_brain = native_root / store / "brain" / conversation_id
-        if not can_use_native_agy_brain(conversation_id, native_brain, agy_dir=agy_dir):
+    chosen = owned_match
+    native_root = resolve_host_home() / ".gemini"
+    candidate_brains = [
+        *(native_root / store / "brain" / conversation_id for store in AGY_BRAIN_STORES),
+        *(brain_root / conversation_id for brain_root in iter_unlinked_agy_profile_brain_dirs()),
+    ]
+    for native_brain in candidate_brains:
+        if not can_use_native_agy_brain(conversation_id, native_brain, agy_dir=resolved_agy):
             continue
         if owned_match is not None and is_link_or_junction(native_brain):
             continue
         candidate = native_brain / rel_log
         if candidate.is_file():
             if owned_match is None:
-                return candidate.resolve()
+                chosen = candidate.resolve()
+                break
             with suppress(OSError):
                 if candidate.stat().st_size > owned_match.stat().st_size:
-                    return candidate.resolve()
-    return owned_match
+                    chosen = candidate.resolve()
+                    break
+    if chosen is not None:
+        with JSONL_CACHE_LOCK:
+            _AGY_TRANSCRIPT_PATH_CACHE[cache_key] = (now_mono, chosen)
+            _AGY_TRANSCRIPT_PATH_CACHE.move_to_end(cache_key)
+            if member_stem is not None and resolved_agy is not None:
+                _AGY_TRANSCRIPT_PATH_CACHE[(resolved_agy, None, conversation_id)] = (
+                    now_mono,
+                    chosen,
+                )
+            while len(_AGY_TRANSCRIPT_PATH_CACHE) > 2048:
+                _AGY_TRANSCRIPT_PATH_CACHE.popitem(last=False)
+    return chosen
 
 
 def discover_agy_descendant_ids(
@@ -766,7 +813,12 @@ def read_acp_usd_cost(cost_file: Path, *, strict: bool = False) -> float | None:
     return None
 
 
-def build_agy_dir_signature(agy_dir: Path) -> tuple[object, ...] | None:
+def build_agy_dir_signature(
+    agy_dir: Path,
+    *,
+    pricing_overrides: Mapping[str, ModelPricing] | None = None,
+    pricing_sig: tuple[tuple[str, ModelPricing], ...] = (),
+) -> tuple[object, ...] | None:
     """Build a `(path, mtime_ns, size)` signature across `agy` bindings and brain transcripts.
 
     Returns `None` when any binding file or transcript hits a transient lock or rotation `OSError`
@@ -816,7 +868,13 @@ def build_agy_dir_signature(agy_dir: Path) -> tuple[object, ...] | None:
                         hist_sigs.append((cid, stat_sig(tp) if tp is not None else None))
                 tp_sig = tuple(hist_sigs)
             entries.append((child.name, child_sig, tp_sig))
-        for sub_id in discover_agy_descendant_ids(root_cids, agy_dir=agy_dir, strict_io=True):
+        for sub_id in discover_agy_descendant_ids(
+            root_cids,
+            agy_dir=agy_dir,
+            pricing_overrides=pricing_overrides,
+            pricing_sig=pricing_sig,
+            strict_io=True,
+        ):
             sub_tp = find_agy_transcript(sub_id, agy_dir=agy_dir)
             entries.append(
                 (f"subagent:{sub_id}", None, stat_sig(sub_tp) if sub_tp is not None else None)

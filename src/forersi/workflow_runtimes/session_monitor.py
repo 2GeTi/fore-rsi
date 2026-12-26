@@ -25,6 +25,8 @@ from pathlib import Path
 from statistics import median
 from time import monotonic
 
+from loguru import logger
+
 from forersi.agent_runtimes.saved_transcript import (
     discover_saved_members,
     list_saved_member_transcript_files,
@@ -1376,10 +1378,10 @@ def collect_target_accessible_directories(
     *,
     pool: ExplorationPool | None = None,
 ) -> tuple[Path, ...]:
-    """Return `<target_dir>`, its snapshotted `runtime/{skills,knowledge_bases}/` trees, and external `code_workspace_path` roots."""
+    """Return `<target_dir>`, its snapshotted `runtime/{skills,knowledge}/` trees, and external `code_workspace_path` roots."""
     if target_dir is None:
         return ()
-    from forersi.workflow_runtimes.knowledge_bases import (
+    from forersi.workflow_runtimes.knowledge import (
         load_snapshotted_session_knowledge_bases,
         session_knowledge_bases_root,
     )
@@ -1407,11 +1409,26 @@ def collect_target_accessible_directories(
         effective_pool is None
         and (resolved_target / EXPLORATIONS_DIR_NAME / EXPLORATION_DB_FILENAME).is_file()
     ):
-        with suppress(OSError, ValueError):
+        try:
             effective_pool = ExplorationPool(resolved_target, read_only=True)
+        except (OSError, sqlite3.Error, ValueError) as error:
+            logger.warning(
+                "Could not open ExplorationPool while resolving accessible directories for {}: {}",
+                resolved_target,
+                error,
+            )
     if effective_pool is not None:
+        try:
+            pool_items = effective_pool.list()
+        except (OSError, sqlite3.Error, ValueError) as error:
+            logger.warning(
+                "Could not read ExplorationPool while resolving accessible directories for {}: {}",
+                resolved_target,
+                error,
+            )
+            pool_items = []
         with suppress(OSError, ValueError):
-            for item in effective_pool.list():
+            for item in pool_items:
                 if not item.code_workspace_path:
                     continue
                 workspace_path = Path(item.code_workspace_path).expanduser().resolve()

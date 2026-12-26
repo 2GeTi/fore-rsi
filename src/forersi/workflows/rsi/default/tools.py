@@ -31,6 +31,7 @@ from forersi.workflow_runtimes.exploration_pool import (
     EXPLORATION_DB_FILENAME,
     EXPLORATIONS_DIR_NAME,
     ExplorationItem,
+    ExplorationNameInput,
     ExplorationPool,
     ExplorationSubmission,
     validate_and_select_parent_anchors,
@@ -464,7 +465,7 @@ class SupervisorAgent(BaseAgent):
             if kb.slug != "rsi-default" and kb.name != "rsi-default"
         ]
         if extra_outer_kbs:
-            from forersi.workflow_runtimes.knowledge_bases import (
+            from forersi.workflow_runtimes.knowledge import (
                 resolve_knowledge_base_specs,
                 snapshot_session_knowledge_bases,
             )
@@ -713,7 +714,7 @@ class SupervisorAgent(BaseAgent):
 
     async def create_workflow_candidate(
         self,
-        name: str,
+        name: ExplorationNameInput,
         description: str,
         source_workflow: str | None = None,
         parent_exploration_ids: list[str] | None = None,

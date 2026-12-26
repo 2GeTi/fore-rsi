@@ -34,9 +34,14 @@ from forersi.workflow_runtimes.task_pool_workflow import (
     resume_pool_workflow,
     stop_pool_workflow,
 )
-from forersi.workflow_runtimes.telemetry_header import build_zero_prose_telemetry_header
+from forersi.workflow_runtimes.telemetry_header import build_checker_telemetry_header
+from forersi.workflow_runtimes.turn_errors import AgentStepSubmissionError
 from forersi.workflow_runtimes.types import RequiredText, SingleLineText
 from forersi.workflow_runtimes.workgroup import Workgroup
+from forersi.workflow_runtimes.workspace_change_ledger import (
+    collect_candidate_diff_coordinates,
+    summarize_artifacts_inventory,
+)
 from forersi.workflow_runtimes.workspace_provisioning import (
     provision_workspace_checkout_readonly,
     remove_provisioned_workspace,
@@ -185,6 +190,22 @@ class ReferenceCheckDecision(BaseModel):
     reason: RequiredText
 
 
+@dataclass(slots=True)
+class _PublicationReviewRequest:
+    """Request-scoped immutable candidate specs and verdict sink for one `verify_publication_batch` call."""
+
+    specs: dict[str, PublicationCandidateSpec]
+    conclusion_validator: ConclusionValidator | None
+    verdict: PublicationCheck | None = None
+
+
+@dataclass(slots=True)
+class _ReferenceReviewRequest:
+    """Request-scoped verdict sink for one `verify_reference_adoption` call."""
+
+    decision: ReferenceCheckDecision | None = None
+
+
 class CoordinatorAgent(BaseCoordinatorAgent):
     """Entry `Coordinator` for standalone `sidecar-checker` sessions."""
 
@@ -285,10 +306,9 @@ class CheckerAgent(BaseAgent):
         workflow: SidecarCheckerWorkflow,
     ) -> None:
         self.workflow = workflow
-        self.pending_reference_decision: ReferenceCheckDecision | None = None
-        self.pending_publication_check: PublicationCheck | None = None
-        self.expected_candidate_specs: dict[str, PublicationCandidateSpec] = {}
-        self.active_conclusion_validator: ConclusionValidator | None = None
+        self._review_lock = asyncio.Lock()
+        self._active_publication_request: _PublicationReviewRequest | None = None
+        self._active_reference_request: _ReferenceReviewRequest | None = None
 
         tools = [
             register_agent_tool(self.submit_reference_check),
@@ -299,7 +319,18 @@ class CheckerAgent(BaseAgent):
 
     def active_usage_node_ids(self) -> tuple[str, ...]:
         """Expose candidate exploration ID(s) under blind review in the active turn."""
-        return tuple(self.expected_candidate_specs)
+        active_req = self._active_publication_request
+        return tuple(active_req.specs) if active_req is not None else ()
+
+    async def _prepare_fresh_blind_conversation(self) -> None:
+        """Archive any prior transcript and guarantee a brand-new zero-history conversation UUID."""
+        prior_conversation_id = str(getattr(self.agent_runtime, "conversation_id", "") or "")
+        await self.reset_conversation()
+        current_conversation_id = str(getattr(self.agent_runtime, "conversation_id", "") or "")
+        if (
+            prior_conversation_id and current_conversation_id == prior_conversation_id
+        ) or self.observed_call_count != 0:
+            await self.reset_conversation()
 
     def build_publication_verification_prompt(
         self,
@@ -331,13 +362,18 @@ class CheckerAgent(BaseAgent):
         )
         stops_txt = format_human_list(stop_conditions, empty="none declared", code=True)
 
+        verification_ws_map = {
+            s.exploration_id: s.verification_workspace
+            for s in specs
+            if s.verification_workspace is not None
+        }
         header = (
             telemetry_header_override
             if telemetry_header_override is not None
-            else build_zero_prose_telemetry_header(
+            else build_checker_telemetry_header(
                 target_dir,
                 candidate_ids=[s.exploration_id for s in specs],
-                include_spend=False,
+                verification_workspaces=verification_ws_map,
             )
         )
         ref_frame_items = collect_shared_reference_frame_paths(target_dir)
@@ -367,6 +403,8 @@ class CheckerAgent(BaseAgent):
                 code=True,
             )
             claim_file = write_candidate_author_claim_file(claims_dir, spec=spec, item=item)
+            diff_coords = collect_candidate_diff_coordinates(pool, item, checkout)
+            artifacts_inventory = summarize_artifacts_inventory(artifacts_dir)
             candidate_entries.append(
                 {
                     "exploration_id": spec.exploration_id,
@@ -374,7 +412,11 @@ class CheckerAgent(BaseAgent):
                     "review_scope": mode_txt,
                     "requested_adopted_conditions": req_conds,
                     "checkout_path": checkout,
+                    "parent_coordinates": diff_coords["parent_coordinates"],
+                    "changed_files_summary": diff_coords["changed_files_summary"],
+                    "changed_file_coordinates": diff_coords["changed_file_coordinates"],
                     "artifacts_dir": artifacts_dir,
+                    "artifacts_inventory": artifacts_inventory,
                     "experiment_report_json_path": item_dir / "experiment_report.json",
                     "claim_file_path": claim_file,
                     "exploration_record_path": item_dir / item.exploration_record_path,
@@ -413,105 +455,119 @@ class CheckerAgent(BaseAgent):
     ) -> PublicationCheck:
         """Run a fresh zero-context blind check on one or more candidate nodes.
 
-        Called by `AttachedCheckerSidecar.review_publication` or standalone `SidecarCheckerWorkflow`.
-        Clears expected candidate bindings deterministically in `finally` even if cancelled:
-
-            reset_conversation() + refresh_system_prompt(exploration_id)
-                --> build_publication_verification_prompt() (zero-prose header + reference frame + artifacts)
-                --> request_submission(submit_publication_check)
-                    +-- approved --> validate conclusion hook & optional stop_confirmation
-                    +-> rejected --> classify premise_or_bloat vs prose_only
+        Serialized per-agent under `self._review_lock` with request-scoped `_PublicationReviewRequest`
+        bindings and a brand-new conversation UUID on every call so concurrent blind checks can
+        never overwrite `expected_ids` or bleed prior candidate context across turns.
         """
-        target_dir = self.workflow.resolve_target_session_dir()
-        local_intent_path, steering_feedback = await self.workflow.acquire_steering_context(
-            self,
-            target_dir,
-        )
-        await self.reset_conversation()
-        primary_eid = specs[0].exploration_id if len(specs) == 1 else None
-        self.refresh_system_prompt(exploration_id=primary_eid)
-        self.pending_publication_check = None
-        self.expected_candidate_specs = {s.exploration_id: s for s in specs}
-        self.active_conclusion_validator = validate_conclusion_fn
-        precomputed_header = await asyncio.to_thread(
-            build_zero_prose_telemetry_header,
-            target_dir,
-            candidate_ids=[s.exploration_id for s in specs],
-            include_spend=False,
-        )
-        prompt = self.build_publication_verification_prompt(
-            specs,
-            telemetry_header_override=precomputed_header,
-            local_operator_intent_path=local_intent_path,
-            steering_feedback=steering_feedback,
-        )
-        prior_bound = self.temporary_bound_node_ids
-        self.temporary_bound_node_ids = tuple(
-            s.exploration_id for s in specs if s.exploration_id != BASELINE_ID
-        )
-        try:
-            ok = await self.request_submission(
-                prompt,
-                self.publication_tools,
-                retry_prompt=(
-                    "Your visible blind-review analysis is already in context: call "
-                    "`submit_publication_check` directly now without repeating your prose."
-                ),
+        async with self._review_lock:
+            target_dir = self.workflow.resolve_target_session_dir()
+            local_intent_path, steering_feedback = await self.workflow.acquire_steering_context(
+                self,
+                target_dir,
             )
-            if not ok or self.pending_publication_check is None:
-                raise RuntimeError(
-                    f"{self.get_full_name()} did not call `submit_publication_check`."
+            await self._prepare_fresh_blind_conversation()
+            primary_eid = specs[0].exploration_id if len(specs) == 1 else None
+            self.refresh_system_prompt(exploration_id=primary_eid)
+            request = _PublicationReviewRequest(
+                specs={s.exploration_id: s for s in specs},
+                conclusion_validator=validate_conclusion_fn,
+            )
+            self._active_publication_request = request
+            prior_bound = self.temporary_bound_node_ids
+            self.temporary_bound_node_ids = tuple(
+                s.exploration_id for s in specs if s.exploration_id != BASELINE_ID
+            )
+            try:
+                verification_ws_map = {
+                    s.exploration_id: s.verification_workspace
+                    for s in specs
+                    if s.verification_workspace is not None
+                }
+                precomputed_header = await asyncio.to_thread(
+                    build_checker_telemetry_header,
+                    target_dir,
+                    candidate_ids=[s.exploration_id for s in specs],
+                    verification_workspaces=verification_ws_map,
                 )
-            await self.workflow.commit_consumed_steering_feedback(steering_feedback)
-            return self.pending_publication_check
-        finally:
-            self.temporary_bound_node_ids = prior_bound
-            self.expected_candidate_specs = {}
-            self.active_conclusion_validator = None
+                prompt = await asyncio.to_thread(
+                    self.build_publication_verification_prompt,
+                    specs,
+                    telemetry_header_override=precomputed_header,
+                    local_operator_intent_path=local_intent_path,
+                    steering_feedback=steering_feedback,
+                )
+                ok = await self.request_submission(
+                    prompt,
+                    self.publication_tools,
+                    retry_prompt=(
+                        "Your visible blind-review analysis is already in context: call "
+                        "`submit_publication_check` directly now without repeating your prose."
+                    ),
+                )
+                if not ok or request.verdict is None:
+                    raise AgentStepSubmissionError(
+                        f"{self.get_full_name()} did not call `submit_publication_check`.",
+                        agent=self,
+                        step=self.publication_tools.step,
+                    )
+                await self.workflow.commit_consumed_steering_feedback(steering_feedback)
+                return request.verdict
+            finally:
+                self.temporary_bound_node_ids = prior_bound
+                if self._active_publication_request is request:
+                    self._active_publication_request = None
 
     async def verify_reference_adoption(self, plan_summary: str) -> ReferenceCheckDecision:
         """Run a fresh zero-context blind check on a `--reference` adoption plan."""
-        target_dir = self.workflow.resolve_target_session_dir()
-        local_intent_path, steering_feedback = await self.workflow.acquire_steering_context(
-            self,
-            target_dir,
-        )
-        await self.reset_conversation()
-        self.refresh_system_prompt()
-        self.pending_reference_decision = None
-        intent_path = operator_intent_file_path(target_dir)
-        standards = ", ".join(
-            f"`{p}`" for p in resolve_principle_paths(("eval", "code_review", "oversight"))
-        )
-        telemetry_hdr = await asyncio.to_thread(
-            build_zero_prose_telemetry_header, target_dir, include_spend=False
-        )
-        prompt = self.workflow.render_role_prompt(
-            "checker/verify_reference_adoption.j2",
-            {
-                "telemetry_header": telemetry_hdr,
-                "target_session_directory": target_dir,
-                "operator_intent_path": intent_path,
-                "local_operator_intent_path": local_intent_path,
-                "steering_feedback": steering_feedback,
-                "standards_text": standards,
-                "reference_frame_items": collect_shared_reference_frame_paths(target_dir),
-                "plan_summary": plan_summary,
-                "tool": "submit_reference_check",
-            },
-        )
-        ok = await self.request_submission(
-            prompt,
-            self.reference_tools,
-            retry_prompt=(
-                "Your visible analysis is already in context: call `submit_reference_check` "
-                "directly now without repeating your prose."
-            ),
-        )
-        if not ok or self.pending_reference_decision is None:
-            raise RuntimeError(f"{self.get_full_name()} did not call `submit_reference_check`.")
-        await self.workflow.commit_consumed_steering_feedback(steering_feedback)
-        return self.pending_reference_decision
+        async with self._review_lock:
+            target_dir = self.workflow.resolve_target_session_dir()
+            local_intent_path, steering_feedback = await self.workflow.acquire_steering_context(
+                self,
+                target_dir,
+            )
+            await self._prepare_fresh_blind_conversation()
+            self.refresh_system_prompt()
+            request = _ReferenceReviewRequest()
+            self._active_reference_request = request
+            try:
+                intent_path = operator_intent_file_path(target_dir)
+                standards = ", ".join(
+                    f"`{p}`" for p in resolve_principle_paths(("eval", "code_review", "oversight"))
+                )
+                telemetry_hdr = await asyncio.to_thread(build_checker_telemetry_header, target_dir)
+                prompt = self.workflow.render_role_prompt(
+                    "checker/verify_reference_adoption.j2",
+                    {
+                        "telemetry_header": telemetry_hdr,
+                        "target_session_directory": target_dir,
+                        "operator_intent_path": intent_path,
+                        "local_operator_intent_path": local_intent_path,
+                        "steering_feedback": steering_feedback,
+                        "standards_text": standards,
+                        "reference_frame_items": collect_shared_reference_frame_paths(target_dir),
+                        "plan_summary": plan_summary,
+                        "tool": "submit_reference_check",
+                    },
+                )
+                ok = await self.request_submission(
+                    prompt,
+                    self.reference_tools,
+                    retry_prompt=(
+                        "Your visible analysis is already in context: call `submit_reference_check` "
+                        "directly now without repeating your prose."
+                    ),
+                )
+                if not ok or request.decision is None:
+                    raise AgentStepSubmissionError(
+                        f"{self.get_full_name()} did not call `submit_reference_check`.",
+                        agent=self,
+                        step=self.reference_tools.step,
+                    )
+                await self.workflow.commit_consumed_steering_feedback(steering_feedback)
+                return request.decision
+            finally:
+                if self._active_reference_request is request:
+                    self._active_reference_request = None
 
     def refresh_system_prompt(self, *, exploration_id: str | None = None) -> None:
         """Render `common/system.j2` + `checker/system.j2` across active overlay/parent prompt roots."""
@@ -540,11 +596,14 @@ class CheckerAgent(BaseAgent):
     ) -> dict[str, object]:
         """Submit the blind verification decision for a `--reference` frontier adoption proposal."""
         self.require_tool_submission("submit_reference_check")
+        active_req = self._active_reference_request
+        if active_req is None:
+            raise ToolError("No active `--reference` adoption check is bound on this Checker.")
         try:
             decision = ReferenceCheckDecision(approved=approved, reason=reason)
         except ValidationError as error:
             raise ToolError(str(error)) from error
-        self.pending_reference_decision = decision
+        active_req.decision = decision
         return {"recorded": True, "approved": decision.approved}
 
     async def submit_publication_check(
@@ -554,13 +613,16 @@ class CheckerAgent(BaseAgent):
     ) -> dict[str, object]:
         """Submit blind verification verdicts (and optional whole-task `stop_confirmation`)."""
         self.require_tool_submission("submit_publication_check")
+        active_req = self._active_publication_request
+        if active_req is None:
+            raise ToolError("No active publication verification batch is bound on this Checker.")
         try:
             check = PublicationCheck(verdicts=verdicts, stop_confirmation=stop_confirmation)
         except ValidationError as error:
             raise ToolError(str(error)) from error
 
         by_id = {v.exploration_item_id.strip(): v for v in check.verdicts}
-        expected_ids = set(self.expected_candidate_specs)
+        expected_ids = set(active_req.specs)
         if set(by_id) != expected_ids:
             raise ToolError(
                 f"`verdicts` must cover exact candidate IDs {sorted(expected_ids)}, got {sorted(by_id)}."
@@ -569,7 +631,7 @@ class CheckerAgent(BaseAgent):
         target_dir = self.workflow.resolve_target_session_dir()
         pool = self.workflow.effective_target_pool() or ExplorationPool(target_dir, read_only=True)
         normalized_verdicts: list[PublicationVerdict] = []
-        for cid, spec in self.expected_candidate_specs.items():
+        for cid, spec in active_req.specs.items():
             verdict = by_id[cid]
             for raw_path in verdict.inspected_primary_paths:
                 if not Path(raw_path).expanduser().exists():
@@ -588,10 +650,10 @@ class CheckerAgent(BaseAgent):
             adopted = [c.strip() for c in verdict.adopted_conditions if c.strip()]
             if not verdict.approved or spec.is_baseline:
                 adopted = []
-            if verdict.approved and self.active_conclusion_validator is not None:
+            if verdict.approved and active_req.conclusion_validator is not None:
                 item = pool.get(cid)
                 try:
-                    self.active_conclusion_validator(item, adopted, spec.publish, verdict.reason)
+                    active_req.conclusion_validator(item, adopted, spec.publish, verdict.reason)
                 except ValueError as error:
                     raise ToolError(str(error)) from error
             normalized_verdicts.append(
@@ -622,7 +684,7 @@ class CheckerAgent(BaseAgent):
                     f"`stop_confirmation.stop_condition` must match one of {allowed_stops!r}."
                 )
 
-        self.pending_publication_check = PublicationCheck(
+        active_req.verdict = PublicationCheck(
             verdicts=normalized_verdicts,
             stop_confirmation=check.stop_confirmation,
         )

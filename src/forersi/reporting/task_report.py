@@ -5,13 +5,14 @@
 
 from __future__ import annotations
 
+import json
 import math
 import os
 import re
 from collections import Counter
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import nullcontext
+from contextlib import nullcontext, suppress
 from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -26,6 +27,8 @@ from forersi.agent_runtimes.usage import (
     format_usd,
     session_overhead_usage,
 )
+from forersi.agent_runtimes.usage_store import localize_role_noun
+from forersi.config import WorkflowConfig
 from forersi.utils.paths import replace_path, write_private_text
 from forersi.utils.prompt_renderer import render_prompt
 from forersi.utils.text import contains_cjk
@@ -35,6 +38,7 @@ from forersi.workflow_runtimes.exploration_pool import (
     ExplorationItem,
     ExplorationPool,
     format_item_execution_efficiency,
+    format_minute_duration,
     format_seconds,
     summarize_execution_efficiency,
 )
@@ -98,10 +102,14 @@ ZH_STATUS_NAMES: dict[str, str] = {
     "approved": "已批准",
     "rejected": "已拒绝",
     "exploring": "探索中",
-    "queued_for_experiment": "实验排队中",
+    "queued_for_experiment": "排队中",
     "experimenting": "实验中",
     "retired": "未采纳",
     "mature": "已成熟",
+}
+
+EN_STATUS_NAMES: dict[str, str] = {
+    "queued_for_experiment": "queued",
 }
 
 
@@ -112,7 +120,6 @@ def write_task_report(
     outcome: str | None = None,
     usage: SessionUsageSummary | None = None,
     knowledge_base: KnowledgeBase | None = None,
-    selecting_focuses: Sequence[str] = (),
     write_brief: bool = True,
 ) -> Path:
     """Render `report.md` and PNG/SVG progress charts from one `pool` and usage snapshot.
@@ -166,7 +173,6 @@ def write_task_report(
             items=items,
             usage=usage,
             knowledge_base=resolved_kb,
-            selecting_focuses=selecting_focuses,
         )
 
     needs_assets = bool(groups)
@@ -237,12 +243,21 @@ def write_task_report(
             if watchdog_paths
             else None
         )
+        formatted_outcome = format_report_outcome(outcome, is_zh=is_zh)
+        operator_blocker = _detect_live_operator_blocker(
+            directory,
+            pool=pool,
+            formatted_outcome=formatted_outcome,
+            is_zh=is_zh,
+        )
         contents = render_prompt(
             REPORT_TEMPLATE,
             {
                 "goal": goal.strip(),
                 "is_zh": is_zh,
-                "outcome": format_report_outcome(outcome, is_zh=is_zh),
+                "paused": paused,
+                "outcome": formatted_outcome,
+                "operator_blocker": operator_blocker,
                 "latest_watchdog": latest_watchdog,
                 "metric_progress": metric_progress,
                 "has_external_landmarks": has_external_landmarks,
@@ -847,7 +862,10 @@ def build_efficiency_cost_context(
                     f"估算 API 成本：{cost_str}" if is_zh else f"Estimated API cost: {cost_str}"
                 )
 
-    role_rows = [format_usage_row(role, u) for role, u in usage.by_role.items()]
+    role_rows = [
+        format_usage_row(localize_role_noun(role, "zh" if is_zh else "en"), u)
+        for role, u in usage.by_role.items()
+    ]
     model_rows = (
         [format_usage_row(model, u) for model, u in usage.by_model.items()]
         if len(usage.by_model) > 1
@@ -943,7 +961,11 @@ def format_usage_row(
 
 def format_report_status(status: str, *, is_zh: bool, paused: bool = False) -> str:
     """Return a localized exploration status label for `report.md`."""
-    label = ZH_STATUS_NAMES.get(status, status) if is_zh else status.replace("_", " ")
+    label = (
+        ZH_STATUS_NAMES.get(status, status)
+        if is_zh
+        else EN_STATUS_NAMES.get(status, status.replace("_", " "))
+    )
     if paused:
         return f"{label}（已暂停）" if is_zh else f"{label} (paused)"
     return label
@@ -958,13 +980,13 @@ def format_report_node_duration(
     """Format total node duration (with benchmark share when distinct) for `report.md` tables."""
     exp_secs = item.total_experiment_seconds()
     if node_duration_seconds is not None and node_duration_seconds > 0:
-        total_lbl = format_seconds(node_duration_seconds)
+        total_lbl = format_minute_duration(node_duration_seconds)
         if exp_secs > 0 and node_duration_seconds > exp_secs + 5:
-            exp_lbl = format_seconds(exp_secs)
+            exp_lbl = format_minute_duration(exp_secs)
             return f"{total_lbl}（实验 {exp_lbl}）" if is_zh else f"{total_lbl} (exp {exp_lbl})"
         return total_lbl
     if node_duration_seconds == 0 and item.started_at_seconds is not None and not item.reused_from:
-        return "<1s"
+        return "<1m"
     if item.reused_from:
         return "复用" if is_zh else "Reused"
     return "—"
@@ -995,7 +1017,7 @@ def experiment_outcome(item: ExplorationItem, *, is_zh: bool = False, paused: bo
     if item.status == "experimenting":
         if paused:
             if item.estimated_seconds is not None:
-                est = format_seconds(item.estimated_seconds)
+                est = format_minute_duration(item.estimated_seconds)
                 return (
                     f"已暂停（预计 {est}）{expected_preview}"
                     if is_zh
@@ -1003,7 +1025,7 @@ def experiment_outcome(item: ExplorationItem, *, is_zh: bool = False, paused: bo
                 )
             return ("已暂停" if is_zh else "Paused") + expected_preview
         if item.estimated_seconds is not None:
-            est = format_seconds(item.estimated_seconds)
+            est = format_minute_duration(item.estimated_seconds)
             return (
                 f"评测运行中（预计 {est}）{expected_preview}"
                 if is_zh
@@ -1012,8 +1034,8 @@ def experiment_outcome(item: ExplorationItem, *, is_zh: bool = False, paused: bo
         return ("评测运行中" if is_zh else "Running") + expected_preview
     if item.status == "queued_for_experiment":
         if paused:
-            return ("排队待测（已暂停）" if is_zh else "Queued (paused)") + expected_preview
-        return ("排队待测" if is_zh else "Queued") + expected_preview
+            return ("排队中（已暂停）" if is_zh else "Queued (paused)") + expected_preview
+        return ("排队中" if is_zh else "Queued") + expected_preview
     if any(stage.measurements for stage in item.prior_stage_evaluations):
         return "见下方测量表" if is_zh else "See measurements"
     if item.prior_stage_evaluations:
@@ -1046,6 +1068,45 @@ def format_knowledge_report_entries(
             }
         )
     return rows
+
+
+def _detect_live_operator_blocker(
+    directory: Path,
+    *,
+    pool: ExplorationPool,
+    formatted_outcome: str | None,
+    is_zh: bool,
+) -> str | None:
+    """Return a concise external/user blocker notice when genuinely present on disk, else `None`."""
+    auth_harnesses: list[str] = []
+    states_file = directory / WorkflowConfig.RUNTIME_DIR_NAME / "agent_states.json"
+    if states_file.is_file():
+        with suppress(OSError, UnicodeDecodeError, json.JSONDecodeError):
+            payload = json.loads(states_file.read_text(encoding="utf-8"))
+            if isinstance(payload, Mapping) and isinstance(
+                raw_auth := payload.get("auth_required_harnesses"), list
+            ):
+                auth_harnesses = sorted({str(h).strip() for h in raw_auth if str(h).strip()})
+    parts: list[str] = []
+    if auth_harnesses and not (
+        formatted_outcome
+        and ("登录" in formatted_outcome or "sign-in" in formatted_outcome.lower())
+    ):
+        h_txt = ", ".join(f"`{h}`" for h in auth_harnesses)
+        parts.append(
+            f"需要外部操作：{h_txt} 登录授权已失效，重新登录后可恢复对应席位。"
+            if is_zh
+            else f"Waiting on external action: {h_txt} CLI sign-in expired; re-authenticate to restore affected seats."
+        )
+    blocker = ""
+    with suppress(OSError, ValueError):
+        _, progress = pool.read_progress()
+        blocker = (progress.experiment_blocker or "").strip()
+    if blocker and (not formatted_outcome or blocker not in formatted_outcome):
+        parts.append(f"当前待解阻塞：{blocker}" if is_zh else f"Active session blocker: {blocker}")
+    if not parts:
+        return None
+    return " ".join(parts)
 
 
 def escape_markdown_cell(text: str) -> str:

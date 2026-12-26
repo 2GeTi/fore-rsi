@@ -693,6 +693,59 @@ impl App {
         });
     }
 
+    pub(crate) fn active_tab_focus_surface(&self) -> Option<(usize, usize)> {
+        let ws_idx = self.state.active?;
+        let ws = self.state.workspaces.get(ws_idx)?;
+        Some((ws_idx, ws.active_tab_index()))
+    }
+
+    pub(crate) fn reset_pane_scroll_to_bottom(
+        &mut self,
+        ws_idx: usize,
+        pane_id: crate::layout::PaneId,
+    ) {
+        let mut dormant_changed = false;
+        if let Some(terminal_id) = self.state.terminal_id_for_pane(ws_idx, pane_id) {
+            if let Some(terminal) = self.state.terminals.get_mut(&terminal_id) {
+                if terminal.dormant && terminal.dormant_scroll_offset != 0 {
+                    terminal.dormant_scroll_offset = 0;
+                    terminal.revision = terminal.revision.saturating_add(1);
+                    dormant_changed = true;
+                }
+            }
+        }
+        if let Some(runtime) =
+            self.state
+                .runtime_for_pane_in_workspace(&self.terminal_runtimes, ws_idx, pane_id)
+        {
+            runtime.set_scroll_offset_from_bottom(0);
+        }
+        if dormant_changed {
+            self.render_dirty.request_generic();
+            self.render_notify.notify_one();
+        }
+    }
+
+    pub(crate) fn reset_active_tab_scroll_if_switched(
+        &mut self,
+        previous_tab: Option<(usize, usize)>,
+    ) {
+        let current_tab = self.active_tab_focus_surface();
+        if current_tab == previous_tab {
+            return;
+        }
+        if let Some((ws_idx, _)) = current_tab {
+            if let Some(pane_id) = self
+                .state
+                .workspaces
+                .get(ws_idx)
+                .and_then(crate::workspace::Workspace::focused_pane_id)
+            {
+                self.reset_pane_scroll_to_bottom(ws_idx, pane_id);
+            }
+        }
+    }
+
     pub(crate) fn sync_focus_events(&mut self) {
         self.sync_focus_events_with_outer_event(None);
     }
@@ -704,22 +757,6 @@ impl App {
                 .get(idx)
                 .and_then(|workspace| workspace.focused_pane_id().map(|pane_id| (idx, pane_id)))
         });
-    }
-
-    pub(crate) fn accept_current_focus_with_api_events(&mut self) {
-        let current_focus = self.state.active.and_then(|idx| {
-            self.state
-                .workspaces
-                .get(idx)
-                .and_then(|workspace| workspace.focused_pane_id().map(|pane_id| (idx, pane_id)))
-        });
-        if current_focus == self.last_focus {
-            return;
-        }
-        self.last_focus = current_focus;
-        if let Some((ws_idx, pane_id)) = current_focus {
-            self.emit_focus_api_events(ws_idx, pane_id);
-        }
     }
 
     pub(crate) fn emit_focus_api_events(&mut self, ws_idx: usize, pane_id: crate::layout::PaneId) {

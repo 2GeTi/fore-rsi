@@ -5,6 +5,7 @@
 /cache/
 /outputs/
 /local/
+/tmp/
 /tasks/local/
 *.local.md
 __pycache__/

@@ -18,7 +18,11 @@ from typing import TYPE_CHECKING
 from uuid import UUID
 
 from forersi.agent_runtimes.account_profiles import (
+    apply_harness_profile_environment,
     describe_session_auth,
+    harness_launch_environment_overrides,
+    resolve_host_home,
+    resolve_profile_config_dir,
     select_ephemeral_session_api_key,
     session_key_launch_overrides,
 )
@@ -46,13 +50,11 @@ from .auth_gate import (
     can_open_agy_standby,
     default_agy_installed_path,
     ensure_agy_cli_authenticated,
-    has_agy_account_login,
-    invalidate_agy_headless_auth,
-    latest_local_agy_oauth_mtime,
     run_agy_interactive_sign_in,
 )
 from .customizations import (
     agy_base_environment,
+    cleanup_agy_mcp_server_caches,
     ensure_agy_mcp_server_name,
     materialize_agy_member_workspace,
     refresh_agy_member_rules_and_skills,
@@ -166,6 +168,7 @@ class AntigravityAgentRuntime(AgentRuntime):
         self.settings_file = self.get_agent_file_path(".settings.json")
         self.status_file = self.get_agent_file_path(".status.json")
         self.id_file = self.get_agent_file_path(".id")
+        self.mcp_name_file = self.get_agent_file_path(".mcp-name")
         self.user_statusline_command: str | None = None
 
         self.changed = asyncio.Condition()
@@ -204,7 +207,6 @@ class AntigravityAgentRuntime(AgentRuntime):
         self.tui_preempt_steer_pending = False
         self.tui_preempt_cancelled = False
         self.active_process_started_wall: float = 0.0
-        self._last_reloaded_oauth_mtime: float = 0.0
 
     # -------------------------------------------------------------------------
     # Pre-session CLI installation, authentication, and workspace trust
@@ -250,7 +252,7 @@ class AntigravityAgentRuntime(AgentRuntime):
         environment: dict[str, str],
         model: str | None = None,
     ) -> bool:
-        """Run single-instance `agy acp --login` on the foreground TTY and warm `agy models`."""
+        """Run interactive `agy login` scoped to `environment` and verify file-backed credentials."""
         _ = model
         return await run_agy_interactive_sign_in(executable, environment=environment)
 
@@ -292,6 +294,7 @@ class AntigravityAgentRuntime(AgentRuntime):
         self.active_process_started_wall = time.time()
         if not self.server_name:
             self.server_name = self.ensure_mcp_server_name()
+        self._ensure_active_conversation_resumable()
         if self.id_file.is_file():
             self.conversation_id = str(UUID(self.id_file.read_text(encoding="utf-8").strip()))
         self.transcript_published = False
@@ -331,39 +334,6 @@ class AntigravityAgentRuntime(AgentRuntime):
         if self.member_workspace.is_dir():
             self.prepare_member_customizations(system_prompt=self.system_prompt_text)
 
-    async def try_reload_mid_turn_credentials(self) -> bool:
-        """Refresh `agy` auth without pausing when session keys or local Keychain OAuth switched."""
-        if await super().try_reload_mid_turn_credentials():
-            self.active_process_started_wall = time.time()
-            return True
-        if self.closed or self.resolve_member_api_key_entry() is not None:
-            return False
-        if os.environ.get("AGY_ADC_AUTH", "").strip().lower() == "true":
-            return False
-        if self.active_process_started_wall <= 0.0:
-            return False
-
-        oauth_mtime = latest_local_agy_oauth_mtime()
-        if oauth_mtime <= max(self.active_process_started_wall, self._last_reloaded_oauth_mtime):
-            return False
-
-        executable = self.headless_executable or await self.ensure_installed()
-        self.headless_executable = executable
-        self._last_reloaded_oauth_mtime = oauth_mtime
-        invalidate_agy_headless_auth(executable)
-        if not await has_agy_account_login(executable):
-            return False
-
-        self.active_process_started_wall = time.time()
-        self.notify_auth_required(False)
-        if not self.dormant and not self.headless_active:
-            self.config_restart_pending = True
-            self.profile_reload_pending = True
-            return await self.reconnect(initial_state=self.current_pane_state)
-        self.prepare_dormant_identity(system_prompt=self.effective_system_prompt())
-        self.acknowledge_profile_reload()
-        return True
-
     def build_launch_command(
         self,
         executable: Path,
@@ -372,6 +342,7 @@ class AntigravityAgentRuntime(AgentRuntime):
     ) -> list[str]:
         """Build the replayable command launching native `agy` inside this member's terminal pane."""
         self.prepare_member_customizations(system_prompt=system_prompt)
+        self.acknowledge_profile_reload()
         launcher = stage_agy_script("agy_launch.py")
         accessible_dirs = self.accessible_directories()
         self.launched_directories = accessible_dirs
@@ -397,14 +368,20 @@ class AntigravityAgentRuntime(AgentRuntime):
         return command
 
     def launch_environment(self) -> dict[str, str | None]:
-        """Return pane environment variables configuring compaction, auth passthrough, status, and hooks."""
+        """Return pane environment variables configuring isolated profiles, compaction, status, and hooks."""
         compact_tokens = resolve_auto_compact_tokens(
             self.agent_config.model,
             target=self.agent_config.auto_compact_tokens,
         )
         adc_auth = os.environ.get("AGY_ADC_AUTH", "").strip()
+        profile_overrides = (
+            {}
+            if adc_auth.lower() == "true"
+            else harness_launch_environment_overrides("antigravity")
+        )
         return {
             "HERDR_AGENT": self.harness_name,
+            **profile_overrides,
             **self.member_session_key_overrides(),
             "AGY_ADC_AUTH": adc_auth or None,
             "AGY_CLI_AUTO_COMPACT_OVERRIDE": os.environ.get(
@@ -575,6 +552,7 @@ class AntigravityAgentRuntime(AgentRuntime):
         """Materialize `.agents/` rules/hooks and read any saved `.id` UUID before dormant mount."""
         if not self.server_name:
             self.server_name = self.ensure_mcp_server_name()
+        self._ensure_active_conversation_resumable()
         if self.id_file.is_file():
             with suppress(OSError, ValueError):
                 self.conversation_id = str(UUID(self.id_file.read_text(encoding="utf-8").strip()))
@@ -582,6 +560,40 @@ class AntigravityAgentRuntime(AgentRuntime):
         self.prepare_member_customizations(
             system_prompt=system_prompt if system_prompt is not None else self.system_prompt_text
         )
+
+    def _ensure_active_conversation_resumable(self) -> None:
+        """Archive `.id` cleanly if its native `.db`/`.pb` store is absent under the active profile."""
+        if not self.id_file.is_file():
+            return
+        try:
+            saved_id = str(UUID(self.id_file.read_text(encoding="utf-8").strip()))
+        except (OSError, ValueError):
+            return
+        adc_enabled = os.environ.get("AGY_ADC_AUTH", "").strip().lower() == "true"
+        if adc_enabled:
+            host_gem = resolve_host_home() / ".gemini"
+            candidate_stores = (
+                host_gem / "antigravity-cli" / "conversations",
+                host_gem / "antigravity" / "conversations",
+            )
+        else:
+            candidate_stores = (resolve_profile_config_dir("antigravity") / "conversations",)
+        has_active_db = any(
+            (store_dir / f"{saved_id}{suffix}").is_file()
+            for store_dir in candidate_stores
+            for suffix in (".db", ".pb")
+        )
+        if has_active_db:
+            return
+        owned_conv_dir = agy_member_conversations_dir(self.id_file) / saved_id
+        legacy_conv_dir = resolve_host_home() / ".gemini" / "antigravity" / "conversations"
+        had_prior_agy_conversation = owned_conv_dir.is_dir() or any(
+            (legacy_conv_dir / f"{saved_id}{suffix}").is_file() for suffix in (".db", ".pb")
+        )
+        if not had_prior_agy_conversation:
+            return
+        if self.archive_active_id_file(saved_id):
+            self.pending_missing_session_briefing_reason = "account_profile_conversation_rotation"
 
     async def open_headless_turn(self) -> bool:
         """Prepare PTY-less `agy --print --output-format stream-json` execution for background turns."""
@@ -1060,6 +1072,8 @@ class AntigravityAgentRuntime(AgentRuntime):
         agent = await self.get_agent()
         if agent is None:
             self.sync_owned_conversations()
+            if self.closed and self.server_name:
+                cleanup_agy_mcp_server_caches((self.server_name,))
             return
         target = str(agent["terminal_id"])
         await run_terminal(
@@ -1084,6 +1098,8 @@ class AntigravityAgentRuntime(AgentRuntime):
                     capture_output=True,
                 )
         self.sync_owned_conversations()
+        if self.closed and self.server_name:
+            cleanup_agy_mcp_server_caches((self.server_name,))
 
     @classmethod
     def has_saved_member(
@@ -1372,7 +1388,7 @@ class AntigravityAgentRuntime(AgentRuntime):
     def prepare_member_customizations(self, *, system_prompt: str | None) -> None:
         """Materialize member-private `.agents/` files (`mcp_config.json`, rules, `hooks.json`) and settings."""
         if not self.server_name:
-            self.server_name = ensure_agy_mcp_server_name(self.harness_directory)
+            self.server_name = self.ensure_mcp_server_name()
         self.user_statusline_command = materialize_agy_member_workspace(
             member_workspace=self.member_workspace,
             settings_file=self.settings_file,
@@ -1397,8 +1413,13 @@ class AntigravityAgentRuntime(AgentRuntime):
         )
 
     def ensure_mcp_server_name(self) -> str:
-        """Allocate or read one compact workflow-wide MCP server identifier (`frsi_<6hex>`)."""
-        return ensure_agy_mcp_server_name(self.harness_directory)
+        """Return a deterministic per-member MCP server identifier (`frsi_<10hex>`)."""
+        return ensure_agy_mcp_server_name(
+            self.workflow_directory,
+            self.workgroup_name,
+            self.agent_name,
+            name_file=self.mcp_name_file,
+        )
 
     def record_status_cost(self, total_usd: float) -> None:
         """Persist cumulative USD cost across active and rotated `agy` conversations to `<member>.cost.json`."""
@@ -1445,16 +1466,16 @@ class AntigravityAgentRuntime(AgentRuntime):
                 shard_seed=f"{cwd}:{prompt[:256]}",
                 default_model=resolved_model,
             )
-            for key, val in session_key_launch_overrides(
+            environment = apply_harness_profile_environment(
                 "antigravity",
-                session_dir,
-                entry=key_entry,
-                auth_mode=auth_mode,
-            ).items():
-                if val is None:
-                    environment.pop(key, None)
-                else:
-                    environment[key] = val
+                environment,
+                extra_overrides=session_key_launch_overrides(
+                    "antigravity",
+                    session_dir,
+                    entry=key_entry,
+                    auth_mode=auth_mode,
+                ),
+            )
         return await run_agy_ephemeral_subagent(
             executable,
             prompt=effective_prompt,

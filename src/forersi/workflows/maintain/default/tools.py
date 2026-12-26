@@ -21,6 +21,7 @@ from forersi.utils.prompt_renderer import merge_prompts
 from forersi.workflow_runtimes.base_agent import BaseAgent
 from forersi.workflow_runtimes.exploration_pool import (
     ExplorationItem,
+    ExplorationNameInput,
     ExplorationSubmission,
     validate_and_select_parent_anchors,
 )
@@ -466,7 +467,7 @@ class CheckerAgent(BaseAgent):
 
 
 async def create_maintenance_candidate(
-    name: RequiredText,
+    name: ExplorationNameInput,
     description: RequiredText,
     repository_path: str | None = None,
     git_revision: str = "HEAD",

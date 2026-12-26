@@ -44,7 +44,7 @@ from forersi.utils.paths import (
 )
 from forersi.workflow_runtimes.activity_log import ActivityRecord, append_activity_record
 from forersi.workflow_runtimes.base_agent import AgentState
-from forersi.workflow_runtimes.knowledge_bases import (
+from forersi.workflow_runtimes.knowledge import (
     ResolvedKnowledgeBase,
     SnapshottedKnowledgeBase,
     discover_available_knowledge_bases,
@@ -433,7 +433,7 @@ class BaseWorkflow(ABC):
         )
 
     def _initialize_session_knowledge_bases(self) -> None:
-        """Resolve `cls.knowledge_bases`, custom `cls.knowledge_base_dirs`, and `config.knowledge_bases` into `<session>/runtime/knowledge_bases/`."""
+        """Resolve `cls.knowledge_bases`, custom `cls.knowledge_base_dirs`, and `config.knowledge_bases` into `<session>/runtime/knowledge/`."""
         has_existing = self.session_knowledge_bases_root.is_dir() and any(
             self.session_knowledge_bases_root.iterdir()
         )
@@ -489,6 +489,7 @@ class BaseWorkflow(ABC):
                 resolved_list,
                 additive=has_existing,
             )
+            self.session_knowledge_bases_root = session_knowledge_bases_root(self.session_directory)
         elif has_existing:
             self.session_knowledge_bases = load_snapshotted_session_knowledge_bases(
                 self.session_directory
@@ -514,7 +515,7 @@ class BaseWorkflow(ABC):
         *,
         working_directory: Path | None = None,
     ) -> tuple[SnapshottedKnowledgeBase, ...]:
-        """Additively snapshot `extra_specs` into `<session>/runtime/knowledge_bases/` and refresh live views."""
+        """Additively snapshot `extra_specs` into `<session>/runtime/knowledge/` and refresh live views."""
         if extra_specs:
             resolved_extra = resolve_knowledge_base_specs(
                 extra_specs,
@@ -525,6 +526,7 @@ class BaseWorkflow(ABC):
                 resolved_extra,
                 additive=True,
             )
+            self.session_knowledge_bases_root = session_knowledge_bases_root(self.session_directory)
             self._sync_scheduler_available_knowledge_bases()
             self.on_session_knowledge_bases_refreshed()
         return self.session_knowledge_bases
@@ -542,7 +544,7 @@ class BaseWorkflow(ABC):
         )
 
     def discoverable_optional_knowledge_bases(self) -> tuple[ResolvedKnowledgeBase, ...]:
-        """Return valid optional knowledge packages in `local/knowledge_bases/` and `knowledge_bases/` not yet snapshotted onto this session."""
+        """Return valid optional knowledge packages in `local/knowledge/` and `knowledge/` not yet snapshotted onto this session."""
         mounted_keys = {
             *(kb.slug.lower() for kb in self.session_knowledge_bases),
             *(kb.name.lower() for kb in self.session_knowledge_bases),
@@ -748,6 +750,9 @@ class BaseWorkflow(ABC):
                     self.session_directory,
                     inherited_kbs,
                     additive=True,
+                )
+                self.session_knowledge_bases_root = session_knowledge_bases_root(
+                    self.session_directory
                 )
                 self._sync_scheduler_available_knowledge_bases()
                 self.on_session_knowledge_bases_refreshed()
@@ -1078,7 +1083,6 @@ class BaseWorkflow(ABC):
         outcome: str | None = None,
         usage: SessionUsageSummary | None = None,
         knowledge_base: KnowledgeBase | None = None,
-        selecting_focuses: Sequence[str] = (),
         write_brief: bool = True,
     ) -> None:
         """Render `<session>/report.md` (and optional `frontier_brief.md`) via the default report publisher."""
@@ -1090,7 +1094,6 @@ class BaseWorkflow(ABC):
             outcome=outcome,
             usage=usage,
             knowledge_base=knowledge_base,
-            selecting_focuses=selecting_focuses,
             write_brief=write_brief,
         )
 
@@ -1103,7 +1106,6 @@ class BaseWorkflow(ABC):
         outcome: str | None = None,
         usage: SessionUsageSummary | None = None,
         knowledge_base: KnowledgeBase | None = None,
-        selecting_focuses: Sequence[str] = (),
     ) -> None:
         """Render `<session>/explorations/frontier_brief.md` via the default brief publisher."""
         from forersi.reporting.frontier_brief import write_frontier_brief
@@ -1114,7 +1116,6 @@ class BaseWorkflow(ABC):
             outcome=outcome,
             usage=usage,
             knowledge_base=knowledge_base,
-            selecting_focuses=selecting_focuses,
         )
 
     @classmethod
@@ -1637,6 +1638,7 @@ class BaseWorkflow(ABC):
                     call_count=trace.call_count,
                     conversation_key=trace.conversation_key,
                 )
+            agent.hydrate_operator_intent_delivery_if_needed()
 
     def record_ephemeral_member_usage(
         self,
@@ -2134,8 +2136,9 @@ class BaseWorkflow(ABC):
                     +-- True  --> run `before_replace()`, `discard_member(..., forget_saved_name=True)`,
                                   save checkpoint, publish states, return `True`
         """
-        if agent is not None:
-            await self.agent_scheduler.report_quota_exhausted(agent, reason=str(error))
+        reported_agent = error.agent or agent
+        if reported_agent is not None:
+            await self.agent_scheduler.report_quota_exhausted(reported_agent, reason=str(error))
         if sync_target_scheduler is not None:
             await sync_target_scheduler.sync_exhaustion_from(self.agent_scheduler)
         if not self.agent_scheduler.has_healthy_quota(

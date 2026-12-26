@@ -1,27 +1,225 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Durable `SidecarWatchdogCheckpoint` persistence for `SidecarWatchdogWorkflow`."""
+"""Single-owner `SidecarWatchdogCheckpoint`, wakeup policy, streak watermarks, and intervention ledger."""
 
 from __future__ import annotations
 
-from pydantic import ConfigDict, Field
+from collections.abc import Mapping, Sequence
+from pathlib import Path
+from typing import Any
 
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+from forersi.workflow_runtimes.exploration_pool import (
+    ExplorationItem,
+    compute_settled_since_primary_advance,
+    count_trailing_closed_door_candidates,
+    count_trailing_zero_hardware_retirements,
+    measure_self_retire_escalation,
+)
+from forersi.workflow_runtimes.inflight_pulse import (
+    InFlightWakeCriteria,
+    MemberInFlightPulse,
+)
 from forersi.workflow_runtimes.lead_checker_workflow import (
     CHECKPOINT_FILENAME,
     LeadCheckerCheckpoint,
 )
-
-from .watchdog_loop import WatchdogWakePolicy
+from forersi.workflow_runtimes.session_monitor import (
+    count_settled_candidates_behind_external_reference,
+    count_trailing_non_mature_candidates,
+    read_active_explorer_slot_count,
+)
+from forersi.workflow_runtimes.task_state import read_reference_landmarks
+from forersi.workflow_runtimes.types import SingleLineText
 
 AUDITORS_WORKGROUP_NAME = "watchdogs"
+DEFAULT_FRONTIER_STALL_THRESHOLD = 3
+DEFAULT_HIGH_SPEND_ZERO_PROBE_TOKENS = 90_000
+_DEFAULT_WATCHDOG_STEP_CHURN_CALLS = 40
+_DEFAULT_WATCHDOG_MICRO_SLICE_READS = 16
+_DEFAULT_WATCHDOG_UNPROBED_WRITES = 6
+
+_ROLLBACK_WATERMARK_FIELDS: set[str] = {
+    "seen_target_profile_ready",
+    "seen_experiment_runbook_ready",
+    "seen_baseline_settled",
+    "seen_settled_candidate_count",
+    "seen_retired_streak_watermark",
+    "seen_reference_lag_watermark",
+    "seen_self_retire_streak_watermark",
+    "seen_zero_hardware_retire_watermark",
+    "seen_closed_door_streak_watermark",
+    "seen_idle_queue_gap_watermark",
+    "seen_queue_backlog_watermark",
+    "seen_experiment_blocker",
+    "seen_target_settled_turns",
+    "seen_inner_watchdog_stopped_state",
+    "seen_inner_experiment_blocker",
+    "seen_inner_retired_streak_watermark",
+    "seen_inner_reference_lag_watermark",
+    "seen_inner_self_retire_streak_watermark",
+    "seen_inner_zero_hardware_retire_watermark",
+    "seen_inner_closed_door_streak_watermark",
+    "next_check_after_seconds",
+    "next_check_at_epoch",
+    "quiet_until_epoch",
+    "snoozed_member_steps",
+    "deferred_wake_reasons",
+    "pending_urgent_wake_reasons",
+}
 
 __all__ = [
     "AUDITORS_WORKGROUP_NAME",
     "CHECKPOINT_FILENAME",
+    "DEFAULT_FRONTIER_STALL_THRESHOLD",
+    "DEFAULT_HIGH_SPEND_ZERO_PROBE_TOKENS",
     "SidecarWatchdogCheckpoint",
+    "WatchdogInterventionRecord",
     "WatchdogWakePolicy",
+    "build_inflight_criteria",
+    "capture_applied_interventions",
+    "format_active_wake_policy_summary",
+    "member_matches_policy_list",
+    "normalize_watchdog_member_key",
+    "reconcile_pending_interventions",
 ]
+
+
+def normalize_watchdog_member_key(raw_key: str) -> str:
+    """Strip outer whitespace, single/double quotes, and backticks from a target member identifier."""
+    cleaned = raw_key.strip()
+    while len(cleaned) >= 2 and cleaned[0] in "'\"`" and cleaned[-1] == cleaned[0]:
+        cleaned = cleaned[1:-1].strip()
+    return cleaned.strip("'\"` \t\r\n")
+
+
+def member_matches_policy_list(member: str, entries: Sequence[str]) -> bool:
+    """Return whether `member` (`workgroup/agent`) matches any full or short name in `entries`."""
+    if not entries:
+        return False
+    short = member.rsplit("/", 1)[-1]
+    return any(entry in (member, short) for entry in entries)
+
+
+class WatchdogInterventionRecord(BaseModel):
+    """Physical baseline for one prior Watchdog intervention awaiting cross-turn follow-through."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    review_number: int
+    action: str
+    target: str
+    directive_summary: str
+    baseline_step: str = ""
+    baseline_item_ids: list[str] = Field(default_factory=list)
+    baseline_turn_started_at: float | None = None
+    baseline_tool_calls: int = 0
+    baseline_exec_calls: int = 0
+    baseline_write_calls: int = 0
+    baseline_transcript_path: str = ""
+
+
+class WatchdogWakePolicy(BaseModel):
+    """Self-controlled routine wakeup thresholds, quiet window, and member focus/snooze rules."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    @model_validator(mode="before")
+    @classmethod
+    def _strip_retired_growth_fields(cls, data: object) -> object:
+        """Drop retired mid-turn workspace-growth threshold keys from older `checkpoint.json` files."""
+        if isinstance(data, Mapping) and (
+            "min_workspace_growth_added_lines" in data or "min_workspace_untracked_files" in data
+        ):
+            cleaned = dict(data)
+            cleaned.pop("min_workspace_growth_added_lines", None)
+            cleaned.pop("min_workspace_untracked_files", None)
+            return cleaned
+        return data
+
+    min_quiet_seconds: int = Field(
+        default=180,
+        ge=0,
+        le=1800,
+        description=(
+            "Routine quiet window in seconds (defaults to `180`s; pass `0` to disable) during which "
+            "non-emergency routine signals (`step_churn`, `micro_slice`, `unprobed_edits`, routine "
+            "`operator_intent_updated`, single-seat parks with active peers, and single-node "
+            "settlements below `settle_batch_size`) stay buffered at zero tokens."
+        ),
+    )
+    step_churn_tool_calls: int | None = Field(
+        default=None,
+        ge=0,
+        description="Override routine single-turn tool-call count wakeup stride (`0` disables; defaults to `40`).",
+    )
+    max_turn_micro_slice_reads: int | None = Field(
+        default=None,
+        ge=0,
+        description="Wake with `inflight_micro_slice_churn` after `N` `<=120`-line slice reads in a step (`0` disables; defaults to `16`).",
+    )
+    min_unprobed_writes: int | None = Field(
+        default=None,
+        ge=0,
+        description="Override consecutive file-edit count without an execution probe (`0` disables; defaults to `6`).",
+    )
+    focus_members: list[SingleLineText] = Field(
+        default_factory=list,
+        description="Members under close follow-up; focused members bypass `min_quiet_seconds` and step-snoozes.",
+    )
+    snooze_members_until_step_change: list[SingleLineText] = Field(
+        default_factory=list,
+        description="Members whose current `(step, item_ids)` turn is approved, muting routine pulse wakeups until `(step, item_ids)` changes.",
+    )
+    unsnooze_members: list[SingleLineText] = Field(
+        default_factory=list,
+        description="Members to remove from active step-snoozes without clearing other snoozed members.",
+    )
+    settle_batch_size: int = Field(
+        default=1,
+        ge=1,
+        le=8,
+        description="Wake after `N` newly hardware-settled candidates accumulate (`1` wakes per candidate; `2`-`4` batches multi-slot waves).",
+    )
+    wake_on_intent_update: bool = Field(
+        default=True,
+        description="When `False`, routine `operator_intent_updated` edits stay buffered until the next scheduled or milestone check-in.",
+    )
+    frontier_stall_threshold: int = Field(
+        default=DEFAULT_FRONTIER_STALL_THRESHOLD,
+        ge=1,
+        le=50,
+        description="Consecutive non-advancing settled candidates (or external-reference lag / closed-door stride) before waking (`3` default).",
+    )
+    high_spend_zero_probe_tokens: int = Field(
+        default=DEFAULT_HIGH_SPEND_ZERO_PROBE_TOKENS,
+        ge=0,
+        description="Active turn token threshold (`>= 4` writes with `0` exec calls) before waking (`0` disables; `90000` default).",
+    )
+
+    @field_validator(
+        "focus_members",
+        "snooze_members_until_step_change",
+        "unsnooze_members",
+        mode="before",
+    )
+    @classmethod
+    def _normalize_member_lists(cls, raw_members: object) -> object:
+        """Normalize member keys and drop empty or duplicate entries."""
+        if raw_members is None:
+            return []
+        if not isinstance(raw_members, Sequence) or isinstance(raw_members, str | bytes):
+            return raw_members
+        cleaned: list[str] = []
+        for item in raw_members:
+            if not isinstance(item, str):
+                raise ValueError("Member list entries must be member name strings.")
+            norm = normalize_watchdog_member_key(item)
+            if norm and norm not in cleaned:
+                cleaned.append(norm)
+        return cleaned
 
 
 class SidecarWatchdogCheckpoint(LeadCheckerCheckpoint):
@@ -67,3 +265,477 @@ class SidecarWatchdogCheckpoint(LeadCheckerCheckpoint):
     quiet_until_epoch: float | None = None
     snoozed_member_steps: dict[str, tuple[str, list[str]]] = Field(default_factory=dict)
     deferred_wake_reasons: list[str] = Field(default_factory=list)
+    pending_urgent_wake_reasons: list[str] = Field(default_factory=list)
+    pending_interventions: list[WatchdogInterventionRecord] = Field(default_factory=list)
+
+    def snapshot_watermarks(self) -> dict[str, Any]:
+        """Capture mutable wakeup watermarks before sleeping so aborted turns roll back cleanly."""
+        return self.model_dump(mode="python", include=_ROLLBACK_WATERMARK_FIELDS)
+
+    def restore_watermarks(self, snapshot: Mapping[str, Any]) -> None:
+        """Restore pre-wait watermarks when an audit turn aborts before `decision_applied`."""
+        for field_name, prior_val in snapshot.items():
+            setattr(self, field_name, prior_val)
+
+    def reset_for_causal_replacement(self) -> None:
+        """Clear prior observation, policy, snooze, and intervention state on causal Watchdog replacement."""
+        self.observed_node_ids.clear()
+        self.wake_policy = WatchdogWakePolicy()
+        self.quiet_until_epoch = None
+        self.snoozed_member_steps.clear()
+        self.deferred_wake_reasons.clear()
+        self.pending_urgent_wake_reasons.clear()
+        self.pending_interventions.clear()
+
+    def evaluate_pool_anomaly_streaks(
+        self,
+        session_dir: Path,
+        items: Sequence[ExplorationItem],
+        *,
+        blocker: str,
+        stall_step: int,
+        base_stall_floor: int,
+        zero_hw_multiplier: int = 1,
+        check_closed_door: bool = True,
+        inner: bool = False,
+    ) -> list[str]:
+        """Advance pool blocker, stall, self-retire, reference-lag, and closed-door watermarks uniformly."""
+        attr_prefix = "seen_inner_" if inner else "seen_"
+        reason_prefix = f"inner_session({session_dir.name}): " if inner else ""
+        reasons: list[str] = []
+
+        blocker_attr = f"{attr_prefix}experiment_blocker"
+        if not blocker:
+            setattr(self, blocker_attr, "")
+        elif blocker != getattr(self, blocker_attr):
+            setattr(self, blocker_attr, blocker)
+            reasons.append(f"{reason_prefix}exploration_pool_blocked({blocker})")
+
+        if not items:
+            return reasons
+
+        landmarks = read_reference_landmarks(session_dir)
+        slots = read_active_explorer_slot_count(session_dir)
+        item_list = list(items)
+
+        streak = max(
+            count_trailing_non_mature_candidates(item_list),
+            compute_settled_since_primary_advance(item_list, landmarks=landmarks),
+        )
+        retired_attr = f"{attr_prefix}retired_streak_watermark"
+        if streak == 0:
+            setattr(self, retired_attr, 0)
+        elif streak >= stall_step and streak >= getattr(self, retired_attr) + stall_step:
+            setattr(self, retired_attr, streak)
+            reasons.append(f"{reason_prefix}frontier_stall_streak(non_advancing={streak})")
+
+        self_retire = measure_self_retire_escalation(item_list, active_explorer_slots=slots)
+        sr_attr = f"{attr_prefix}self_retire_streak_watermark"
+        if self_retire == 0:
+            setattr(self, sr_attr, 0)
+        elif self_retire > getattr(self, sr_attr):
+            setattr(self, sr_attr, self_retire)
+            reasons.append(
+                f"{reason_prefix}local_self_retire_without_promotion_streak("
+                f"streak={self_retire},slots={slots})"
+            )
+
+        zero_hw = count_trailing_zero_hardware_retirements(item_list)
+        zero_hw_floor = max(2, slots) * max(1, zero_hw_multiplier)
+        zhw_attr = f"{attr_prefix}zero_hardware_retire_watermark"
+        if zero_hw < zero_hw_floor:
+            setattr(self, zhw_attr, 0)
+        elif zero_hw > getattr(self, zhw_attr):
+            setattr(self, zhw_attr, zero_hw)
+            reasons.append(
+                f"{reason_prefix}zero_hardware_local_self_retire_streak("
+                f"streak={zero_hw},slots={slots})"
+            )
+
+        ref_lag = count_settled_candidates_behind_external_reference(session_dir, item_list)
+        ref_attr = f"{attr_prefix}reference_lag_watermark"
+        if ref_lag == 0:
+            setattr(self, ref_attr, 0)
+        elif ref_lag >= stall_step and ref_lag >= getattr(self, ref_attr) + stall_step:
+            setattr(self, ref_attr, ref_lag)
+            reasons.append(
+                f"{reason_prefix}external_reference_lag_streak(settled_behind_reference={ref_lag})"
+            )
+
+        closed_door = count_trailing_closed_door_candidates(item_list)
+        cd_attr = f"{attr_prefix}closed_door_streak_watermark"
+        if closed_door < base_stall_floor:
+            setattr(self, cd_attr, 0)
+        elif (
+            check_closed_door
+            and closed_door >= max(stall_step, slots)
+            and closed_door >= getattr(self, cd_attr) + stall_step
+        ):
+            setattr(self, cd_attr, closed_door)
+            reasons.append(
+                f"{reason_prefix}closed_door_zero_external_ref_streak("
+                f"streak={closed_door},slots={slots})"
+            )
+        return reasons
+
+    def unsnooze_role_members(
+        self,
+        pulses: Sequence[MemberInFlightPulse],
+        role_name: str,
+    ) -> None:
+        """Drop active step-snoozes matching `role_name` when a Priority-0 throughput alert fires."""
+        if not self.snoozed_member_steps:
+            return
+        role_prefix = role_name.lower()
+        role_members = {p.member for p in pulses if (p.role or "") == role_name}
+        for key in list(self.snoozed_member_steps):
+            short = key.rsplit("/", 1)[-1].lower()
+            if key in role_members or short == role_prefix or short.startswith(f"{role_prefix}-"):
+                self.snoozed_member_steps.pop(key, None)
+
+    def resolve_suppressed_routine_members(
+        self,
+        pulses: Sequence[MemberInFlightPulse],
+        *,
+        in_quiet_window: bool,
+    ) -> frozenset[str]:
+        """Prune expired step-snoozes and return members whose routine pulse wakeups are currently muted."""
+        suppressed: set[str] = set()
+        for pulse in pulses:
+            cur_anchor = ((pulse.step or "").strip().lower(), list(pulse.item_ids))
+            short = pulse.member.rsplit("/", 1)[-1]
+            snooze_key = (
+                pulse.member
+                if pulse.member in self.snoozed_member_steps
+                else (short if short in self.snoozed_member_steps else None)
+            )
+            is_snoozed = False
+            if snooze_key is not None:
+                if self.snoozed_member_steps[snooze_key] == cur_anchor:
+                    is_snoozed = True
+                else:
+                    self.snoozed_member_steps.pop(snooze_key, None)
+            if member_matches_policy_list(pulse.member, self.wake_policy.focus_members):
+                continue
+            if in_quiet_window or is_snoozed:
+                suppressed.add(pulse.member)
+        return frozenset(suppressed)
+
+    def update_snoozed_member_steps(
+        self,
+        *,
+        next_policy: WatchdogWakePolicy | None,
+        pulses: Sequence[MemberInFlightPulse],
+        intervened_targets: Sequence[str] = (),
+    ) -> None:
+        """Incrementally merge `(step, item_ids)` step-snoozes and drop unsnoozed, focused, or steered members."""
+        policy = next_policy if next_policy is not None else self.wake_policy
+        pulse_by_key: dict[str, MemberInFlightPulse] = {}
+        for pulse in pulses:
+            pulse_by_key[pulse.member] = pulse
+            pulse_by_key.setdefault(pulse.member.rsplit("/", 1)[-1], pulse)
+
+        merged: dict[str, tuple[str, list[str]]] = {}
+        for member_name, anchor in self.snoozed_member_steps.items():
+            if member_matches_policy_list(
+                member_name, policy.focus_members
+            ) or member_matches_policy_list(member_name, policy.unsnooze_members):
+                continue
+            matched = pulse_by_key.get(member_name)
+            if (
+                matched is not None
+                and ((matched.step or "").strip().lower(), list(matched.item_ids)) == anchor
+            ):
+                merged[matched.member] = anchor
+
+        if next_policy is not None:
+            for target in policy.snooze_members_until_step_change:
+                if member_matches_policy_list(
+                    target, policy.focus_members
+                ) or member_matches_policy_list(target, policy.unsnooze_members):
+                    continue
+                if (matched := pulse_by_key.get(target)) is not None:
+                    merged[matched.member] = (
+                        (matched.step or "").strip().lower(),
+                        list(matched.item_ids),
+                    )
+
+        for target in intervened_targets:
+            merged.pop(target, None)
+            for existing in list(merged):
+                if existing.rsplit("/", 1)[-1] == target:
+                    merged.pop(existing, None)
+        self.snoozed_member_steps = merged
+
+
+def build_inflight_criteria(policy: WatchdogWakePolicy) -> InFlightWakeCriteria:
+    """Translate `WatchdogWakePolicy` into an `InFlightWakeCriteria` snapshot."""
+    return InFlightWakeCriteria(
+        step_churn_tool_calls=(
+            policy.step_churn_tool_calls
+            if policy.step_churn_tool_calls is not None
+            else _DEFAULT_WATCHDOG_STEP_CHURN_CALLS
+        ),
+        max_turn_micro_slice_reads=(
+            policy.max_turn_micro_slice_reads
+            if policy.max_turn_micro_slice_reads is not None
+            else _DEFAULT_WATCHDOG_MICRO_SLICE_READS
+        ),
+        min_unprobed_writes=(
+            policy.min_unprobed_writes
+            if policy.min_unprobed_writes is not None
+            else _DEFAULT_WATCHDOG_UNPROBED_WRITES
+        ),
+    )
+
+
+def format_active_wake_policy_summary(
+    policy: WatchdogWakePolicy,
+    *,
+    snoozed_member_steps: Mapping[str, tuple[str, list[str]]] | None = None,
+) -> str:
+    """Format non-default `WatchdogWakePolicy` settings in plain natural prose."""
+    parts: list[str] = []
+    if policy.min_quiet_seconds > 0:
+        parts.append(f"quiet window {policy.min_quiet_seconds}s")
+    for val, label, unit in (
+        (policy.step_churn_tool_calls, "step-churn", "calls"),
+        (policy.max_turn_micro_slice_reads, "micro-slice", "reads"),
+        (policy.min_unprobed_writes, "unprobed-writes", ""),
+    ):
+        if val is not None:
+            parts.append(
+                f"{label} wakeup disabled"
+                if val == 0
+                else f"{label} threshold {val}{f' {unit}' if unit else ''}"
+            )
+    if policy.settle_batch_size > 1:
+        parts.append(f"settle batch size {policy.settle_batch_size}")
+    if policy.frontier_stall_threshold != DEFAULT_FRONTIER_STALL_THRESHOLD:
+        parts.append(f"frontier stall threshold {policy.frontier_stall_threshold}")
+    if policy.high_spend_zero_probe_tokens != DEFAULT_HIGH_SPEND_ZERO_PROBE_TOKENS:
+        parts.append(
+            "zero-probe spend wakeup disabled"
+            if policy.high_spend_zero_probe_tokens == 0
+            else f"zero-probe spend threshold {policy.high_spend_zero_probe_tokens:,} tokens"
+        )
+    if not policy.wake_on_intent_update:
+        parts.append("routine intent updates buffered")
+    if policy.focus_members:
+        parts.append("focused on " + ", ".join(f"`{m}`" for m in policy.focus_members))
+    active_snoozed = (
+        list(snoozed_member_steps)
+        if snoozed_member_steps
+        else list(policy.snooze_members_until_step_change)
+    )
+    if active_snoozed:
+        parts.append("step-snoozed on " + ", ".join(f"`{m}`" for m in active_snoozed))
+    return "; ".join(parts)
+
+
+def _compact_directive_summary(raw_text: str, *, max_chars: int = 140) -> str:
+    """Condense a multi-line intervention message into one readable human-prose summary phrase."""
+    single = " ".join(raw_text.split()).strip()
+    return single if len(single) <= max_chars else single[: max_chars - 1].rstrip() + "…"
+
+
+def _extract_member_live_tuple(
+    member: str,
+    pulse_by_member: Mapping[str, MemberInFlightPulse],
+    state_by_member: Mapping[str, Mapping[str, object]],
+) -> tuple[MemberInFlightPulse | None, str, str, list[str], float | None, str]:
+    """Resolve `(pulse, state, step, item_ids, turn_started_at, transcript_path)` for `member`."""
+    p = pulse_by_member.get(member)
+    st = state_by_member.get(member, {})
+    cur_state = p.state if p is not None else str(st.get("state") or "idle")
+    cur_step = str((p.step if p is not None else st.get("step")) or "").strip()
+    raw_ids = list(p.item_ids) if p is not None else (st.get("item_ids") or [])
+    cur_items = (
+        [str(cid) for cid in raw_ids if str(cid).strip()] if isinstance(raw_ids, list) else []
+    )
+    raw_ts = p.turn_started_at_seconds if p is not None else st.get("turn_started_at_seconds")
+    cur_ts = (
+        float(raw_ts) if isinstance(raw_ts, int | float) and not isinstance(raw_ts, bool) else None
+    )
+    cur_tx = str((p.transcript_path if p is not None else st.get("transcript_path")) or "")
+    return p, cur_state, cur_step, cur_items, cur_ts, cur_tx
+
+
+def capture_applied_interventions(
+    *,
+    action: str,
+    steers: Mapping[str, str],
+    queued_steers: Mapping[str, str],
+    kick_target_member: str | None,
+    summary: str,
+    invalidate_node_ids: Sequence[str],
+    demote_mature_node_ids: Sequence[str],
+    role_quotas: Mapping[str, object],
+    intent_ambiguity_notice: str | None,
+    pulses: Sequence[MemberInFlightPulse],
+    agent_state_rows: Sequence[Mapping[str, object]],
+    review_number: int,
+) -> list[WatchdogInterventionRecord]:
+    """Capture physical baselines for interventions issued on `review_number`."""
+    pulse_by_member = {p.member: p for p in pulses}
+    state_by_member = {
+        str(r.get("member") or ""): r
+        for r in agent_state_rows
+        if str(r.get("member") or "").strip()
+    }
+
+    def snapshot_member(kind: str, member: str, text: str) -> WatchdogInterventionRecord:
+        p, _, cur_step, item_ids, turn_ts, cur_tx = _extract_member_live_tuple(
+            member, pulse_by_member, state_by_member
+        )
+        return WatchdogInterventionRecord(
+            review_number=review_number,
+            action=kind,
+            target=member,
+            directive_summary=_compact_directive_summary(text),
+            baseline_step=cur_step,
+            baseline_item_ids=item_ids,
+            baseline_turn_started_at=turn_ts,
+            baseline_tool_calls=p.tool_calls_total if p is not None else 0,
+            baseline_exec_calls=p.exec_calls if p is not None else 0,
+            baseline_write_calls=p.write_calls if p is not None else 0,
+            baseline_transcript_path=cur_tx,
+        )
+
+    out: list[WatchdogInterventionRecord] = []
+    queued_map = {**(dict(steers) if action == "queue_steer" else {}), **dict(queued_steers)}
+    for member, msg in queued_map.items():
+        out.append(snapshot_member("queue_steer", member, msg))
+    if action == "preempt_steer":
+        for member, msg in steers.items():
+            out.append(snapshot_member("preempt_steer", member, msg))
+    elif action == "kick_respawn" and kick_target_member:
+        out.append(
+            snapshot_member("kick_respawn", kick_target_member, summary or "kick_and_respawn")
+        )
+    elif action == "repair_pool":
+        touched = [*invalidate_node_ids, *demote_mature_node_ids]
+        target_lbl = ", ".join(f"#{nid.lstrip('#')}" for nid in touched) or "pool_policy"
+        out.append(
+            WatchdogInterventionRecord(
+                review_number=review_number,
+                action="repair_pool",
+                target=target_lbl,
+                directive_summary=_compact_directive_summary(
+                    summary or str(dict(role_quotas) or "pool repair")
+                ),
+            )
+        )
+    if intent_ambiguity_notice and intent_ambiguity_notice.strip():
+        out.append(
+            WatchdogInterventionRecord(
+                review_number=review_number,
+                action="escalate_coordinator",
+                target="global/coordinator",
+                directive_summary=_compact_directive_summary(intent_ambiguity_notice),
+            )
+        )
+    return out
+
+
+def reconcile_pending_interventions(
+    records: Sequence[WatchdogInterventionRecord],
+    *,
+    pulses: Sequence[MemberInFlightPulse],
+    agent_state_rows: Sequence[Mapping[str, object]],
+    items: Sequence[ExplorationItem],
+) -> tuple[list[str], list[WatchdogInterventionRecord]]:
+    """Reconcile prior Watchdog interventions against live step boundaries, exec deltas, and node outcomes."""
+    if not records:
+        return [], []
+    pulse_by_member = {p.member: p for p in pulses}
+    state_by_member = {
+        str(r.get("member") or ""): r
+        for r in agent_state_rows
+        if str(r.get("member") or "").strip()
+    }
+    items_by_id = {it.exploration_id: it for it in items if it.exploration_id}
+
+    followups: list[str] = []
+    still_open: list[WatchdogInterventionRecord] = []
+    for rec in records:
+        if rec.action in ("queue_steer", "preempt_steer", "kick_respawn"):
+            p, cur_state, cur_step, cur_items, cur_ts, cur_tx = _extract_member_live_tuple(
+                rec.target, pulse_by_member, state_by_member
+            )
+            same_inflight_turn = (
+                cur_state == "running"
+                and cur_step == rec.baseline_step
+                and cur_items == rec.baseline_item_ids
+                and cur_ts == rec.baseline_turn_started_at
+                and (
+                    not rec.baseline_transcript_path
+                    or not cur_tx
+                    or cur_tx == rec.baseline_transcript_path
+                )
+            )
+            if rec.action == "queue_steer" and same_inflight_turn:
+                followups.append(
+                    f"Check-in #{rec.review_number} queued note to `{rec.target}` "
+                    f'("{rec.directive_summary}"): waiting for next step boundary (`{rec.target}` '
+                    f"is still inside its in-flight `{cur_step or 'active'}` turn and has not read "
+                    "the queued note yet; avoid sending duplicate steers)."
+                )
+                still_open.append(rec)
+                continue
+
+            cur_it_txt = ", ".join(f"`#{nid}`" for nid in cur_items) or "none"
+            delta_txt = ""
+            if p is not None and (
+                not rec.baseline_transcript_path or cur_tx == rec.baseline_transcript_path
+            ):
+                delta_txt = (
+                    f", +{max(0, p.exec_calls - rec.baseline_exec_calls)} exec(s), "
+                    f"+{max(0, p.write_calls - rec.baseline_write_calls)} write(s)"
+                )
+            prior_nodes = [
+                f"`#{nid}` -> `{items_by_id[nid].status}`"
+                for nid in rec.baseline_item_ids
+                if nid in items_by_id
+            ]
+            node_clause = f"; prior bound node(s): {', '.join(prior_nodes)}" if prior_nodes else ""
+            if rec.action == "queue_steer":
+                followups.append(
+                    f"Check-in #{rec.review_number} queued note to `{rec.target}` "
+                    f'("{rec.directive_summary}"): delivered across step boundary -> `{rec.target}` '
+                    f"is now `{cur_state}` on `{cur_step or 'idle'}` (items: {cur_it_txt}{delta_txt}{node_clause})."
+                )
+            elif rec.action == "preempt_steer":
+                followups.append(
+                    f"Check-in #{rec.review_number} mid-turn preempt steer to `{rec.target}` "
+                    f'("{rec.directive_summary}"): `{rec.target}` is now `{cur_state}` on '
+                    f"`{cur_step or 'idle'}` (items: {cur_it_txt}{delta_txt}{node_clause})."
+                )
+            else:
+                respawned = bool(
+                    cur_tx != rec.baseline_transcript_path or cur_ts != rec.baseline_turn_started_at
+                )
+                followups.append(
+                    f"Check-in #{rec.review_number} kick-and-respawn on `{rec.target}` "
+                    f'("{rec.directive_summary}"): '
+                    f"{'fresh Turn-1 conversation active' if respawned else 'reset applied'}, "
+                    f"now `{cur_state}` on `{cur_step or 'idle'}` (items: {cur_it_txt}{node_clause})."
+                )
+        elif rec.action == "repair_pool":
+            nids = [
+                tok.strip().lstrip("#") for tok in rec.target.split(",") if tok.strip().lstrip("#")
+            ]
+            statuses = [
+                f"`#{nid}`=`{items_by_id[nid].status}`" for nid in nids if nid in items_by_id
+            ]
+            followups.append(
+                f'Check-in #{rec.review_number} pool repair ("{rec.directive_summary}"): '
+                f"verified on disk ({', '.join(statuses) if statuses else 'applied on pool/policy'})."
+            )
+        else:
+            followups.append(
+                f"Check-in #{rec.review_number} escalation to `Coordinator` "
+                f'("{rec.directive_summary}"): check `shared/operator_intent.md` and '
+                "`shared/decision_ledger.md` for any updated task arbitration."
+            )
+    return followups, still_open

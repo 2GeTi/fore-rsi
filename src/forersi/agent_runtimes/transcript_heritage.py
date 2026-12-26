@@ -26,6 +26,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from forersi.agent_runtimes.antigravity.acp import extract_user_request, format_tool_label
+from forersi.agent_runtimes.usage_store import parse_member_seat_and_generation
 
 __all__ = [
     "TranscriptTurnRecord",
@@ -33,6 +34,8 @@ __all__ = [
     "extract_settled_step_heritage",
     "inspect_transcript_principle_reads",
     "parse_transcript_turn_records",
+    "resolve_heritage_transcript_paths",
+    "resolve_logical_seat_identity",
     "strip_injected_prompt_wrappers",
 ]
 
@@ -77,16 +80,35 @@ WORKFLOW_NOTICE_HEADER_RE = re.compile(
 STRUCTURED_SUBMISSION_TOOLS = frozenset(
     {
         "submit_task",
+        "rotate_coordinator_session",
+        "complete_escalation_arbitration",
+        "complete_checkpoint_review",
+        "complete_closeout_verification",
+        "submit_primary_study",
+        "adopt_reference_explorations",
+        "submit_exploration_item",
+        "switch_primary_parent",
+        "submit_exploration_update",
+        "conclude_exploration",
+        "submit_environment_study",
+        "claim_experiment",
+        "track_experiment",
+        "return_queued_experiment",
+        "submit_experiment_report",
+        "record_baseline_reference_measurements",
+        "set_experiment_capacity",
+        "release_interrupted_lease",
+        "submit_watchdog_audit",
         "submit_scope_and_design_plan",
         "submit_slice_execution",
         "submit_maintenance_turn",
         "submit_supervision_diagnosis",
         "submit_supervision_turn",
         "submit_curation_turn",
+        "submit_curation_batch",
         "submit_direction",
         "submit_exploration",
         "submit_conclusion",
-        "submit_experiment_report",
         "create_maintenance_candidate",
         "create_workflow_candidate",
         "create_curation_batch",
@@ -102,20 +124,34 @@ HIGH_SIGNAL_SUBMISSION_KEYS = (
     "action",
     "mode",
     "scope",
+    "disposition",
+    "evaluation_mode",
+    "publish",
     "candidate_id",
     "exploration_id",
     "name",
+    "description",
+    "parent_exploration_ids",
+    "adopted_conditions",
+    "reusable_contributions",
+    "mechanism_family",
+    "external_refs",
     "completed_slice_ids",
     "local_verification_passed",
     "unresolved_defects",
     "summary_of_evidence",
     "analysis_summary",
     "experiment_summary",
+    "disproof_summary",
+    "summary",
+    "expected_delta_evidence",
+    "target_members",
     "target_bottleneck_summary",
     "target_mechanism",
     "expected_observable_delta",
     "falsification_signal",
     "branch_stop_reason",
+    "working_mode_reflection",
     "goal",
     "note",
     "message",
@@ -143,18 +179,36 @@ def strip_injected_prompt_wrappers(raw_text: str) -> str:
     return without_cli_meta.strip()
 
 
+def resolve_logical_seat_identity(
+    workgroup: str,
+    agent_name: str,
+) -> tuple[str, str, int]:
+    """Return `(seat_base_name, workgroup_qualified_seat, generation)` for a member seat.
+
+    Examples:
+        `("explorers", "explorer-5-3")` -> `("explorer-5", "explorers/explorer-5", 3)`
+        `("watchdog", "watchdog-1-14")` -> `("watchdog-1", "watchdog/watchdog-1", 14)`
+        `("global", "coordinator")`     -> `("coordinator", "global/coordinator", 1)`
+    """
+    clean_wg = workgroup.strip().strip("/")
+    clean_agent = agent_name.strip().strip("/")
+    if "/" in clean_agent:
+        part_wg, _, clean_agent = clean_agent.partition("/")
+        if not clean_wg:
+            clean_wg = part_wg
+    prefix, seat_num, generation = parse_member_seat_and_generation(clean_agent)
+    seat_base = f"{prefix}-{seat_num}" if seat_num > 0 else clean_agent
+    qualified = f"{clean_wg}/{seat_base}" if clean_wg else seat_base
+    return seat_base, qualified, max(1, generation)
+
+
 def extract_human_dialogue_heritage(
     transcript_paths: Sequence[Path],
-    *,
-    recent_qa_turns: int = 14,
-    max_spine_bytes: int = 18_432,
-    max_recent_qa_bytes: int = 18_432,
 ) -> tuple[tuple[str, ...], tuple[str, ...]]:
-    """Extract verbatim chronological human inputs and recent complete visible Q&A at zero tokens.
+    """Extract 100% uncapped chronological human inputs and visible Q&A at zero tokens.
 
     Rapid-fire consecutive human messages (sent before the assistant emits a visible prose reply)
-    are coalesced into one turn so bursty chat never fragments the recent Q&A window or evicts
-    prior answered exchanges with empty tool-only placeholders.
+    are coalesced into one turn so bursty chat never fragments the Q&A record.
     """
     turns: list[TranscriptTurnRecord] = []
     for path in resolve_heritage_transcript_paths(transcript_paths):
@@ -170,25 +224,26 @@ def extract_human_dialogue_heritage(
     if not human_turns:
         return (), ()
 
-    spine_entries = [
+    spine_lines = tuple(
         f"User turn {idx}: {turn.user_text}" for idx, turn in enumerate(human_turns, start=1)
-    ]
-    spine_lines = fit_complete_entries_with_root_anchor(spine_entries, max_bytes=max_spine_bytes)
-
+    )
     answered_pairs: list[tuple[int, TranscriptTurnRecord]] = []
     trailing_unanswered: list[tuple[int, TranscriptTurnRecord]] = []
     for idx, turn in enumerate(human_turns, start=1):
-        if turn.assistant_visible_text.strip():
+        if turn.assistant_visible_text.strip() or turn.structured_submissions:
             answered_pairs.append((idx, turn))
             trailing_unanswered.clear()
         else:
             trailing_unanswered.append((idx, turn))
 
-    selected_answered = answered_pairs[-max(1, recent_qa_turns) :]
-    qa_entries = [
-        f"Turn {turn_no} (User):\n{turn.user_text}\nTurn {turn_no} (Assistant):\n{turn.assistant_visible_text.strip()}"
-        for turn_no, turn in selected_answered
-    ]
+    qa_entries: list[str] = []
+    for turn_no, turn in answered_pairs:
+        parts = [f"Turn {turn_no} (User):\n{turn.user_text}"]
+        if turn.structured_submissions:
+            parts.extend(f"- Action: {sub}" for sub in turn.structured_submissions)
+        if turn.assistant_visible_text.strip():
+            parts.append(f"Turn {turn_no} (Assistant):\n{turn.assistant_visible_text.strip()}")
+        qa_entries.append("\n".join(parts))
     if trailing_unanswered:
         pending_text = "\n\n".join(
             f"Turn {turn_no} (User):\n{turn.user_text}" for turn_no, turn in trailing_unanswered
@@ -196,16 +251,16 @@ def extract_human_dialogue_heritage(
         qa_entries.append(
             f"Latest user message still awaiting a prose reply before handoff:\n{pending_text}"
         )
-    return spine_lines, fit_tail_entries(qa_entries, max_bytes=max_recent_qa_bytes)
+    return spine_lines, tuple(qa_entries)
 
 
 def extract_settled_step_heritage(
     transcript_paths: Sequence[Path],
-    *,
-    max_steps: int = 6,
-    max_bytes: int = 12_288,
 ) -> tuple[str, ...]:
-    """Extract recent settled step conclusions, structured submissions, and peer notices at 0 tokens."""
+    """Extract 100% uncapped settled step conclusions, structured submissions, and peer notices.
+
+    Strips raw tool stdout/stderr payloads and internal thinking blocks at zero tokens.
+    """
     turns: list[TranscriptTurnRecord] = []
     for path in resolve_heritage_transcript_paths(transcript_paths):
         turns.extend(parse_transcript_turn_records(path))
@@ -220,9 +275,7 @@ def extract_settled_step_heritage(
         if turn.assistant_visible_text:
             lines.append(f"- Final conclusion: {turn.assistant_visible_text}")
         settled.append("\n".join(lines))
-    if not settled:
-        return ()
-    return fit_tail_entries(settled[-max(1, max_steps) :], max_bytes=max_bytes)
+    return tuple(settled)
 
 
 def inspect_transcript_principle_reads(
@@ -596,44 +649,3 @@ def normalize_path_key(raw_path: str | Path) -> str:
         return str(Path(raw_path).expanduser().resolve()).replace("\\", "/").lower()
     except OSError:
         return str(raw_path).strip().replace("\\", "/").lower()
-
-
-def fit_tail_entries(entries: Sequence[str], *, max_bytes: int) -> tuple[str, ...]:
-    """Keep the most recent complete entries fitting within `max_bytes` without mid-entry chopping."""
-    kept_reversed: list[str] = []
-    used = 0
-    for entry in reversed(entries):
-        cost = len(entry.encode("utf-8")) + (2 if kept_reversed else 0)
-        if used + cost > max_bytes and kept_reversed:
-            break
-        if used + cost > max_bytes:
-            kept_reversed.append(
-                entry.encode("utf-8")[: max(64, max_bytes - 4)].decode("utf-8", "ignore")
-            )
-            break
-        kept_reversed.append(entry)
-        used += cost
-    kept_reversed.reverse()
-    return tuple(kept_reversed)
-
-
-def fit_complete_entries_with_root_anchor(
-    entries: Sequence[str],
-    *,
-    max_bytes: int,
-) -> tuple[str, ...]:
-    """Keep all complete entries when <= `max_bytes`, else pin entry 0 plus newest complete tail."""
-    if not entries:
-        return ()
-    if sum(len(item.encode("utf-8")) + 2 for item in entries) <= max_bytes:
-        return tuple(entries)
-    first = entries[0]
-    first_bytes = len(first.encode("utf-8"))
-    if len(entries) == 1 or first_bytes >= max_bytes - 128:
-        return fit_tail_entries(entries, max_bytes=max_bytes)
-    marker = "... earlier settled user turns preserved in archived transcript on disk ..."
-    tail_budget = max(256, max_bytes - first_bytes - len(marker.encode("utf-8")) - 8)
-    tail = fit_tail_entries(entries[1:], max_bytes=tail_budget)
-    if len(tail) == len(entries) - 1:
-        return tuple(entries)
-    return (first, marker, *tail)

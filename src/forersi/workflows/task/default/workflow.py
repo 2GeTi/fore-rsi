@@ -53,7 +53,7 @@ from forersi.workflow_runtimes.exploration_pool import (
     ExplorationPool,
     ExplorationSubmission,
 )
-from forersi.workflow_runtimes.knowledge_bases import (
+from forersi.workflow_runtimes.knowledge import (
     snapshot_session_knowledge_bases,
 )
 from forersi.workflow_runtimes.loader import (
@@ -95,7 +95,6 @@ from forersi.workflow_runtimes.task_state import (
     read_reference_landmarks,
 )
 from forersi.workflow_runtimes.turn1_briefing import (
-    DeadEndAutopsy,
     KickDirective,
     Turn1Briefing,
     VerifiedFact,
@@ -269,6 +268,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
 
         self.watchdog_wake = asyncio.Event()
         self.watchdog_wake_reasons: list[str] = []
+        self.watchdog_urgent_reasons: set[str] = set()
         self.watchdog_accountability_queue: list[tuple[str, str]] = []
         self.watchdog_sidecar_running = False
         self.promotion_hooks = MaturePromotionHookRunner(self)
@@ -803,10 +803,6 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             ratios.append(max(0.0, 1.0 - (combined.cost_usd / float(budgets.cost_budget))))
         return min(ratios) if ratios else None
 
-    def live_selecting_focuses(self) -> tuple[str, ...]:
-        """Expose live direction-selection focuses to `report.md` and `frontier_brief.md`."""
-        return self.explorers.live_focuses()
-
     def effective_exploration_policy(self) -> ExplorationCadencePolicy:
         """Resolve active synthesis concurrency, merge spacing, and impasse-restudy thresholds."""
         rev = self.task.current_task
@@ -1150,6 +1146,20 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                 "pid_running": bool(lease.pid is not None and is_pid_alive(lease.pid)),
                 "interrupted": bool(lease.interrupted),
                 "evaluation_mode": lease.evaluation_mode,
+                "started_at_epoch": (
+                    round(lease.started_at_epoch, 3)
+                    if lease.started_at_epoch is not None and lease.started_at_epoch > 0.0
+                    else None
+                ),
+                "started_at_elapsed": (
+                    round(lease.started_at_elapsed, 3)
+                    if lease.started_at_elapsed is not None and lease.started_at_elapsed >= 0.0
+                    else None
+                ),
+                "estimated_seconds": lease.estimated_seconds,
+                "experiment_commands": list(lease.experiment_commands),
+                "shared_pipeline": bool(lease.shared_pipeline),
+                "co_lease_standby": bool(lease.co_lease_standby),
             }
             for eid, lease in tuple(self.experiments.active_leases.items())
         ]
@@ -1172,6 +1182,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                 )
             )
             q_since = self.experiments.queued_since_epoch.get(eid)
+            q_since_el = self.experiments.queued_since_elapsed.get(eid)
             ordered_queued_experiments.append(
                 {
                     "item_id": eid,
@@ -1180,15 +1191,22 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                     "required_units": max(1, int(q_item.required_units)),
                     "deferred": eid in self.experiments.deferred_until_queue_change,
                     "queued_at_epoch": round(q_since, 3) if q_since else None,
+                    "queued_at_elapsed": (round(q_since_el, 3) if q_since_el is not None else None),
                 }
             )
         busy_epoch = self.experiments.last_hardware_busy_epoch
         last_busy = round(busy_epoch, 3) if (busy_epoch is not None and busy_epoch > 0.0) else None
+        node_queued = {
+            eid: round(sec, 3)
+            for eid, sec in tuple(self.experiments.node_queued_seconds.items())
+            if sec > 0.0
+        }
         return {
             "explorer_slots": [active_explorers, max_auth],
             "pending_explorer_slots": max(0, desired - len(self.explorers.slots)),
             "queued_experiment_ids": queued_ids,
             "ordered_queued_experiments": ordered_queued_experiments,
+            "node_queued_seconds": node_queued,
             "pending_conclusion_ids": pending_conclusions,
             "experiment_authors": authors,
             "hardware_leases": hardware_leases,
@@ -1500,6 +1518,14 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                 "proactive_infra_ready": self.experiments.proactive_infra_ready,
                 "explorer_pool_slots": self.explorers.snapshot_slot_checkpoints(),
                 "queued_experiments": self.experiments.snapshot_queue(),
+                "queued_since_elapsed": {
+                    eid: round(sec, 3) for eid, sec in self.experiments.queued_since_elapsed.items()
+                },
+                "node_queued_seconds": {
+                    eid: round(sec, 3)
+                    for eid, sec in self.experiments.node_queued_seconds.items()
+                    if sec > 0.0
+                },
                 "interrupted_runs": self.experiments.snapshot_interrupted_runs(),
                 "pending_agent_inboxes": self.workgroups.snapshot_pending_inboxes(),
                 "retired_records": retired_records,
@@ -1774,10 +1800,12 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
 
     def request_watchdog_review(self, reason: str, *, urgent: bool = False) -> None:
         """Wake `sidecar-watchdog` on an explicit anomaly signal (`Checker` drift, lease or hook fault)."""
-        _ = urgent
         cleaned = reason.strip()
-        if cleaned and cleaned not in self.watchdog_wake_reasons:
-            self.watchdog_wake_reasons.append(cleaned)
+        if cleaned:
+            if cleaned not in self.watchdog_wake_reasons:
+                self.watchdog_wake_reasons.append(cleaned)
+            if urgent:
+                self.watchdog_urgent_reasons.add(cleaned)
         self.watchdog_wake.set()
 
     def consume_watchdog_wake_reasons(self) -> tuple[str, ...]:
@@ -1786,6 +1814,12 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         reasons = tuple(self.watchdog_wake_reasons)
         self.watchdog_wake_reasons.clear()
         return reasons
+
+    def consume_watchdog_urgent_reasons(self) -> frozenset[str]:
+        """Drain explicit wake reasons marked `urgent=True` since the last Watchdog poll."""
+        urgent_set = frozenset(self.watchdog_urgent_reasons)
+        self.watchdog_urgent_reasons.clear()
+        return urgent_set
 
     def record_checker_directional_rejection(self, exploration_id: str, reason: str) -> None:
         """Queue a directional/bloat rejection for Watchdog missed-interception joint accountability."""
@@ -2186,17 +2220,16 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                             status="retired",
                             branch_stop_reason=f"Watchdog circuit-breaker respawn: {reason}",
                         )
-                        slot.dead_ends.append(
-                            DeadEndAutopsy(
-                                attempted_route=f"#{eid} ({item.name})",
-                                physical_falsification=reason,
-                                archived_patch_path=archive_patch,
-                            )
+                        append_decision_ledger_entry(
+                            self.session_directory,
+                            candidate_id=eid,
+                            title=item.name,
+                            outcome="retired (watchdog respawn)",
+                            rationale=reason,
                         )
                 slot.active_item_id = None
                 slot.pending_conclusion = None
                 slot.prose_fix_used = False
-                slot.live_focus = None
                 slot.feedback = None
             elif effective_preserve and slot.active_item_id:
                 with suppress(FileNotFoundError):
@@ -2299,9 +2332,6 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             required_role_names=self.required_team_role_names,
         )
         if updated_quotas:
-            if ExplorerAgent.role_name in updated_quotas:
-                exp_quota = updated_quotas[ExplorerAgent.role_name]
-                self.explorer_quota_cap = None if exp_quota == "unlimited" else int(exp_quota)
             self.ensure_worker_pool_capacity()
             if rev := self.task.current_task:
                 await self.checker_sidecar.sync_with_parent(rev)

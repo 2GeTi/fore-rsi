@@ -32,6 +32,7 @@ from forersi.workflow_runtimes.experiment_report import (
 from forersi.workflow_runtimes.exploration_pool import (
     ACTIVE_EXPLORATION_STATUSES,
     ExplorationItem,
+    ExplorationNameInput,
     ExplorationSubmission,
     is_genuine_external_reference,
     is_multi_parent_synthesis,
@@ -55,6 +56,10 @@ from forersi.workflow_runtimes.task_state import (
     read_reference_landmarks,
     write_discovered_landmarks,
 )
+from forersi.workflow_runtimes.turn_errors import (
+    AgentTurnError,
+    is_conversation_local_turn_fault,
+)
 from forersi.workflow_runtimes.types import RequiredText
 from forersi.workflow_runtimes.workgroup import Workgroup
 from forersi.workflow_runtimes.workspace_provisioning import compute_workspace_fingerprint
@@ -66,6 +71,11 @@ from forersi.workflow_runtimes.workspace_reclamation import (
 from forersi.workflows.sidecar.checker.checker import KnowledgeNoteProposal
 
 from .checkpoint import EvaluationMode, NextAction, TargetProfileStudyMode
+from .experiment_timing import (
+    calibrate_experiment_duration_estimate,
+    has_overlapping_active_runner,
+    settle_lease_standby_wait,
+)
 from .lease_teardown import (
     InterruptedLeaseDisposition,
     find_units_requiring_cleanup_command,
@@ -675,12 +685,21 @@ class ExplorerAgent(BaseAgent):
             raise ToolError(str(error)) from error
 
         plan_text = format_adoption_plan_for_review(plan)
-        (
-            approved,
-            checker_reason,
-            checker_name,
-            checker_model,
-        ) = await self.workflow.checker_sidecar.review_reference_adoption(self, plan_text)
+        try:
+            (
+                approved,
+                checker_reason,
+                checker_name,
+                checker_model,
+            ) = await self.workflow.checker_sidecar.review_reference_adoption(self, plan_text)
+        except AgentTurnError as checker_err:
+            if is_conversation_local_turn_fault(checker_err, include_exhausted_transient=True):
+                raise ToolError(
+                    f"Blind Checker failed to complete `--reference` adoption verification after "
+                    f"a fresh blank-slate retry ({checker_err}); retry `submit_reference_adoption` "
+                    "or register `#0` directly via `submit_exploration_item`."
+                ) from checker_err
+            raise
         if not approved:
             raise ToolError(f"Blind Checker rejected `--reference` adoption: {checker_reason}")
 
@@ -722,7 +741,7 @@ class ExplorerAgent(BaseAgent):
 
     async def submit_exploration_item(
         self,
-        name: str,
+        name: ExplorationNameInput,
         description: str,
         parent_exploration_ids: list[str] | None = None,
         code_workspace_path: str | None = None,
@@ -861,7 +880,6 @@ class ExplorerAgent(BaseAgent):
             self.workflow.pin_node_workflow(eid)
             slot.active_item_id = eid
             slot.prose_fix_used = False
-            slot.live_focus = None
             self.workflow.experiments.reference_adoption_resolved = True
             if queues_experiment:
                 self.workflow.experiments.enqueue_experiment(eid, evaluation_mode="full")
@@ -933,7 +951,6 @@ class ExplorerAgent(BaseAgent):
         slot.continuation_parent_id = None
         slot.suggested_direction = None
         slot.prose_fix_used = False
-        slot.live_focus = None
         slot.feedback = None
         self.step_next_state = ExplorerStep.IMPLEMENT_AND_PROBE
         self.workflow.explorers.wake_all(reconsider_parked=bool(validated_supersede_ids))
@@ -1151,8 +1168,27 @@ class ExplorerAgent(BaseAgent):
             )
             self._retire_superseded_queued_items(cleaned_sup, superseded_by_id=eid)
         if has_experiment and self.workflow.has_team_experimenter():
+            has_unarchived_attempt = bool(
+                item.status == "exploring"
+                and not item.cleanup_pending
+                and (
+                    item.experiment_result is not None
+                    or item.measurements
+                    or item.experiment_duration_seconds is not None
+                    or item.experiment_summary is not None
+                )
+            )
             updates["status"] = "queued_for_experiment"
-            self.workflow.exploration_pool.update(eid, updates, record_entry=record_md or None)
+            updates["estimated_seconds"] = None
+            try:
+                self.workflow.exploration_pool.update(
+                    eid,
+                    updates,
+                    reset_experiment="retry" if has_unarchived_attempt else None,
+                    record_entry=record_md or None,
+                )
+            except DOMAIN_TOOL_ERRORS as error:
+                raise ToolError(str(error)) from error
             self.workflow.experiments.enqueue_experiment(eid, evaluation_mode=evaluation_mode)
             self.step_next_state = ExplorerStep.AWAIT_EXPERIMENT
             return {"exploration_id": eid, "status": "queued_for_experiment"}
@@ -1468,9 +1504,10 @@ class ExplorerAgent(BaseAgent):
                 existing_txt = "+".join(f"#{p}" for p in existing_parents)
                 raise ToolError(
                     f"Multi-parent synthesis ({cand_txt}) is already covered by `#{existing_id}` "
-                    f"({existing_txt}, status=`{existing.status}`). Anchor on a single clean "
-                    "`mature` trunk (or `#0`) and submit a fresh-mechanism exploration in this "
-                    "same turn instead."
+                    f"({existing_txt}, status=`{existing.status}`). Branch from a single verified "
+                    "anchor (the current score leader, a specialist or leaner earlier `mature` "
+                    "node, an unabsorbed `mature` stepping stone, or `#0`) and submit a "
+                    "fresh-mechanism exploration in this same turn instead."
                 )
 
         if not check_cadence_limits:
@@ -1486,8 +1523,10 @@ class ExplorerAgent(BaseAgent):
         if max_merges == 0:
             raise ToolError(
                 "Multi-parent synthesis is currently paused for this session "
-                "(`max_inflight_syntheses=0`). Anchor on a single clean `mature` trunk (or `#0`) "
-                "and submit a fresh-mechanism exploration in this same turn instead."
+                "(`max_inflight_syntheses=0`). Branch from a single verified anchor (the current "
+                "score leader, a specialist or leaner earlier `mature` node, an unabsorbed "
+                "`mature` stepping stone, or `#0`) and submit a fresh-mechanism exploration in "
+                "this same turn instead."
             )
         if cadence.active_merge_count >= max_merges:
             active_tags = ", ".join(
@@ -1497,8 +1536,10 @@ class ExplorerAgent(BaseAgent):
             raise ToolError(
                 f"Search-tree synthesis cap reached: {cadence.active_merge_count}/"
                 f"{max_merges} multi-parent merges are already in flight "
-                f"({active_tags}). Anchor on the latest single `mature` trunk (or `#0`) and "
-                "submit a fresh-mechanism exploration in this same turn instead."
+                f"({active_tags}). Branch from a single verified anchor (the current score "
+                "leader, a specialist or leaner earlier `mature` node, an unabsorbed `mature` "
+                "stepping stone, or `#0`) and submit a fresh-mechanism exploration in this same "
+                "turn instead."
             )
         if (
             min_spacing > 0
@@ -1518,9 +1559,10 @@ class ExplorerAgent(BaseAgent):
                 f"Search-tree synthesis spacing requires at least {min_spacing} "
                 f"non-merge exploration node(s) between consecutive multi-parent merges, but only "
                 f"{cadence.non_merge_nodes_since_last_merge} non-merge node(s) have opened since "
-                f"merge `#{cadence.last_merge_id}`{active_clause}. Anchor on the latest single "
-                "`mature` trunk (or `#0`) and submit a fresh-mechanism exploration in this same "
-                "turn instead."
+                f"merge `#{cadence.last_merge_id}`{active_clause}. Branch from a single verified "
+                "anchor (the current score leader, a specialist or leaner earlier `mature` node, "
+                "an unabsorbed `mature` stepping stone, or `#0`) and submit a fresh-mechanism "
+                "exploration in this same turn instead."
             )
 
     def _validate_requested_experiment_units(
@@ -1606,7 +1648,6 @@ class ExperimenterAgent(BaseAgent):
 
         tools = [
             register_agent_tool(self.complete_environment_study),
-            register_agent_tool(self.list_experiments),
             register_agent_tool(self.claim_experiment),
             register_agent_tool(self.release_experiment_units),
             register_agent_tool(self.set_experiment_capacity),
@@ -1624,12 +1665,20 @@ class ExperimenterAgent(BaseAgent):
     # ------------------------------------------------------------------
 
     def active_usage_node_ids(self) -> tuple[str, ...]:
-        """Expose leased node IDs owned by this Experimenter for `agent_states.json` and usage attribution."""
-        return tuple(
-            eid
+        """Expose leased node IDs actively executing on this Experimenter for `agent_states.json` and usage attribution."""
+        owned = [
+            (eid, lease)
             for eid, lease in self.workflow.experiments.active_leases.items()
             if lease.owner == self.agent_name
+        ]
+        non_standby = [(eid, lease) for eid, lease in owned if not lease.co_lease_standby]
+        candidates = non_standby if non_standby else owned
+        executing = tuple(
+            eid
+            for eid, lease in candidates
+            if lease.pid is not None or bool(lease.experiment_commands)
         )
+        return executing if executing else tuple(eid for eid, _ in candidates)
 
     def has_inflight_external_wait(self) -> bool:
         """Return `True` while holding active hardware leases or waiting on busy capacity for queued runs."""
@@ -1674,10 +1723,6 @@ class ExperimenterAgent(BaseAgent):
         _ = sender
         self.workflow.experiments.mark_proactive_infra_dirty()
 
-    async def list_experiments(self) -> dict[str, object]:
-        """List free hardware units, queued candidate items, and active runs owned by this Experimenter."""
-        return self.workflow.experiments.snapshot_status_for_agent(self.agent_name)
-
     # ------------------------------------------------------------------
     # Prompt refresh and MCP tool mutations
     # ------------------------------------------------------------------
@@ -1710,12 +1755,12 @@ class ExperimenterAgent(BaseAgent):
     ) -> dict[str, object]:
         """Complete `STUDY_ENVIRONMENT` after writing `shared/experiment_runbook.md`.
 
-        Pass `infra_ready=False` during idle `proactive_frontier_infra` turns whenever any
-        applicable evaluation-acceleration or diagnostic item (`#0` fast-screen reference
-        baselines, mounted diagnostic outputs such as `shared/findings.json`, resident warm-reuse
-        or live-reload harnesses, or fast component/stage replay fixtures) remains unverified on
-        disk; pass `infra_ready=True` only once every applicable checklist artifact exists on disk
-        for the current frontier.
+        When updating `resource_units`, describe only objective hardware or concurrency topology
+        (never transient node IDs or frontier scores). Pass `infra_ready=False` during idle
+        `proactive_frontier_infra` turns whenever any applicable `#0` fast-screen reference
+        baseline, mounted diagnostic output, warm-reuse/live-reload harness, or fast replay fixture
+        remains unverified or outdated for the current frontier; pass `infra_ready=True` only once
+        every applicable artifact is verified on disk for the current frontier.
         """
         self.require_tool_submission("complete_environment_study")
         if not self.workflow.runbook_path.is_file():
@@ -1743,7 +1788,7 @@ class ExperimenterAgent(BaseAgent):
         resource_units: dict[str, str],
         reason: str = "",
     ) -> dict[str, object]:
-        """Update live assignable `experiment_resources.units` discovered on execution hosts."""
+        """Update live assignable `experiment_resources.units` with objective hardware topology descriptions."""
         try:
             self.workflow.experiments.update_resource_units(resource_units)
         except ValueError as error:
@@ -1759,7 +1804,11 @@ class ExperimenterAgent(BaseAgent):
         resource_ids: list[str] | None = None,
         reason: str = "",
     ) -> dict[str, object]:
-        """Claim one or a batch (`exploration_ids=[...]`) of queued nodes onto free or co-leased hardware units without ending the turn."""
+        """Claim one or more queued nodes without ending the turn.
+
+        Omit `resource_ids` or pass `[]` to share work fairly with idle peers.
+        Explicit IDs select units for the batch, including units you already hold.
+        """
         calls = self.active_step_calls
         if calls is None or calls.expected.step not in (
             ExperimenterStep.RUN_EXPERIMENT,
@@ -1785,17 +1834,14 @@ class ExperimenterAgent(BaseAgent):
             )
 
         experiments = self.workflow.experiments
-        first_needed = 1
-        with suppress(FileNotFoundError):
-            first_item = self.workflow.exploration_pool.get(targets[0])
-            first_needed = max(
-                1,
-                min(int(first_item.required_units or 1), max(1, len(experiments.resource_units))),
+        automatic = not resource_ids
+        automatic_limit: int | None = None
+        if automatic:
+            allowance, ready_peers, _ = experiments.recommended_batch_claim_limit(
+                owner=self.agent_name, target_ids=targets
             )
-        fair_allowance, ready_peer_groups, _ = experiments.recommended_batch_claim_limit(
-            owner=self.agent_name,
-            first_item_units=first_needed,
-        )
+            if ready_peers:
+                automatic_limit = allowance
 
         leases = []
         already_claimed_by_peer: list[str] = []
@@ -1806,7 +1852,7 @@ class ExperimenterAgent(BaseAgent):
         for target_eid in targets:
             existing_lease = experiments.active_leases.get(target_eid)
             if existing_lease is not None and existing_lease.owner == self.agent_name:
-                if not resource_ids:
+                if automatic:
                     self.claimed_in_turn.add(existing_lease.item_id)
                     leases.append(existing_lease)
                     continue
@@ -1814,11 +1860,7 @@ class ExperimenterAgent(BaseAgent):
                 already_claimed_by_peer.append(target_eid)
                 continue
 
-            if (
-                resource_ids is None
-                and ready_peer_groups > 0
-                and newly_claimed_count >= fair_allowance
-            ):
+            if automatic_limit is not None and newly_claimed_count >= automatic_limit:
                 deferred_for_idle_peers.append(target_eid)
                 continue
 
@@ -2007,6 +2049,11 @@ class ExperimenterAgent(BaseAgent):
                 )
             except ValueError as error:
                 raise ToolError(str(error)) from error
+        elif lease.co_lease_standby and not has_overlapping_active_runner(
+            self.workflow.experiments,
+            lease,
+        ):
+            settle_lease_standby_wait(self.workflow.experiments, lease)
         lease.owner = self.agent_name
         lease.pid = pid
         lease.note = note.strip()
@@ -2019,15 +2066,22 @@ class ExperimenterAgent(BaseAgent):
             if cleaned_cmds:
                 lease.experiment_commands = tuple(cleaned_cmds)
                 live_pool_updates["experiment_commands"] = cleaned_cmds
-        if estimated_seconds is not None:
-            lease.estimated_seconds = int(estimated_seconds)
-            live_pool_updates["estimated_seconds"] = int(estimated_seconds)
+        if estimated_seconds is not None and int(estimated_seconds) > 0:
+            calibrated, has_mode_history = calibrate_experiment_duration_estimate(
+                self.workflow.exploration_pool.list(),
+                lease.evaluation_mode,
+            )
+            chosen_estimate = calibrated if has_mode_history else int(estimated_seconds)
+            if lease.estimated_seconds != chosen_estimate:
+                lease.estimated_seconds = chosen_estimate
+                live_pool_updates["estimated_seconds"] = chosen_estimate
         if live_pool_updates:
             self.workflow.exploration_pool.update(eid, live_pool_updates)
         lease.check_after_seconds = max(1.0, float(check_after_seconds or 10.0))
         lease.due_at_monotonic = time.monotonic() + lease.check_after_seconds
         self.tracked_in_turn.add(eid)
         self.workflow.save_checkpoint()
+        self.workflow.publish_agent_states()
         return {
             "exploration_id": eid,
             "state": "running",

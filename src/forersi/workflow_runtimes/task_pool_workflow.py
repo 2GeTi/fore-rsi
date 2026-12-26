@@ -111,6 +111,7 @@ from forersi.workflow_runtimes.turn1_briefing import (
 )
 from forersi.workflow_runtimes.turn_errors import (
     TURN_RUNTIME_EXCEPTIONS,
+    AgentStepSubmissionError,
     extract_quota_errors,
     first_recoverable_fault,
 )
@@ -1446,10 +1447,6 @@ class TaskPoolWorkflow(BaseWorkflow):
                 await self.publish_task_report(min_seq=needed_seq)
         return self.overview_report_path
 
-    def live_selecting_focuses(self) -> tuple[str, ...]:
-        """Return live pre-registration focus announcements from active direction-selecting agents."""
-        return ()
-
     async def refresh_frontier_brief(self, *, outcome: str | None = None) -> None:
         """Refresh `explorations/frontier_brief.md` under `frontier_brief_lock` (decoupled from charts)."""
         if self.storage_abandoned:
@@ -1459,7 +1456,6 @@ class TaskPoolWorkflow(BaseWorkflow):
             return
         effective_outcome = outcome if outcome is not None else self.report_outcome
         async with self.frontier_brief_lock:
-            focuses = self.live_selecting_focuses()
             brief_task = asyncio.create_task(
                 asyncio.to_thread(
                     self.render_session_frontier_brief,
@@ -1468,7 +1464,6 @@ class TaskPoolWorkflow(BaseWorkflow):
                     outcome=effective_outcome,
                     usage=self.cached_usage_summary,
                     knowledge_base=self.knowledge_base,
-                    selecting_focuses=focuses,
                 )
             )
             # Invariant: Wait for any in-flight brief/archive write before releasing `frontier_brief_lock`.
@@ -1486,6 +1481,9 @@ class TaskPoolWorkflow(BaseWorkflow):
         try:
             while not self.shutting_down:
                 self.report_requested.clear()
+                if self.storage_abandoned or self.task.current_task is None:
+                    await self.report_requested.wait()
+                    continue
                 ok = await self.publish_task_report(min_seq=max(1, self.report_dirty_seq))
                 if self.shutting_down:
                     return
@@ -1504,10 +1502,10 @@ class TaskPoolWorkflow(BaseWorkflow):
     ) -> bool:
         """Render `<session>/report.md`, `explorations/frontier_brief.md`, `runtime/usage.json`, and charts."""
         if self.storage_abandoned:
-            return True
+            return False
         revision = self.task.current_task
         if revision is None:
-            return True
+            return False
         effective_outcome = outcome if outcome is not None else self.report_outcome
 
         async with self.report_lock:
@@ -1526,7 +1524,6 @@ class TaskPoolWorkflow(BaseWorkflow):
             self.ensure_node_usage_loaded()
 
             active_secs = self.task.elapsed_seconds
-            focuses = self.live_selecting_focuses()
             snap_by_node = dict(self.by_node_usage)
             snap_watermarks = dict(self.member_usage_watermarks)
             snap_ephemeral = tuple(
@@ -1567,7 +1564,6 @@ class TaskPoolWorkflow(BaseWorkflow):
                     outcome=effective_outcome,
                     usage=usage,
                     knowledge_base=self.knowledge_base,
-                    selecting_focuses=focuses,
                     write_brief=False,
                 )
                 snapshot_external_baseline_workspace(self.session_directory)
@@ -1775,13 +1771,13 @@ class BaseCoordinatorAgent(BaseAgent):
             clarified = clarified_intent_update.strip()
             record_operator_intent(
                 self.workflow.session_directory,
-                source="Coordinator escalation arbitration",
+                source="Task requirement clarification",
                 note=clarified,
             )
             append_decision_ledger_entry(
                 self.workflow.session_directory,
                 candidate_id="coord",
-                title="Coordinator escalation arbitration",
+                title="Task requirement clarification",
                 outcome="arbitrated",
                 rationale=cleaned_summary,
                 invariant_note=clarified,
@@ -1991,6 +1987,19 @@ class BaseCoordinatorAgent(BaseAgent):
                     fact="Durable task decisions, direction requests, and budget updates.",
                 )
             )
+        coord_reg = write_coordinator_register(
+            self.workflow,
+            active_state=CoordinatorStep.RESIDENT_WATCH,
+            recent_decisions=tuple(self.workflow.coordinator_decision_log),
+            open_watchpoints=tuple(self.workflow.coordinator_open_watchpoints),
+        )
+        if coord_reg.is_file():
+            verified.append(
+                VerifiedFact(
+                    source=str(coord_reg),
+                    fact="Persistent Coordinator working register across shifts (charter, budget, decisions, open watchpoints).",
+                )
+            )
         return Turn1Briefing(
             kind="boundary",
             clarified_stage_goal=(
@@ -2043,10 +2052,12 @@ class BaseCoordinatorAgent(BaseAgent):
                 briefing=briefing,
             )
             await self.run_unstructured_turn(
-                "Your Coordinator conversation was refreshed on user confirmation. Inspect the "
-                "verbatim user input spine, recent visible dialogue, and live session ledgers "
-                "above, verify `shared/operator_intent.md` on disk if present, and post one short "
-                "natural sentence letting the user know the refreshed window is ready.",
+                "Your Coordinator conversation was refreshed on user confirmation. Read the "
+                "Dimension-1 immediate shift heritage file (and Dimension-2 cumulative seat "
+                "lineage file when multi-shift) listed at the top of your Turn-1 briefing in full "
+                "via `read_file`, verify `shared/operator_intent.md` and your Coordinator "
+                "register on disk, and post one short natural sentence letting the user know the "
+                "refreshed window is ready.",
                 step="coordinator_handoff",
             )
             self.workflow.publish_agent_states()
@@ -2129,8 +2140,10 @@ class BaseCoordinatorAgent(BaseAgent):
                 raise
         if not submitted:
             attempts = min(self.workflow_config.max_attempts, 2)
-            raise RuntimeError(
-                f"{self.agent_name} did not submit {startup_task_file} after {attempts} attempts."
+            raise AgentStepSubmissionError(
+                f"{self.agent_name} did not submit {startup_task_file} after {attempts} attempts.",
+                agent=self,
+                step=self.parse_task_tools.step,
             )
         self.workflow.subworkflow_reparse_task = False
 
@@ -2535,6 +2548,13 @@ async def commit_coordinator_task_submission(
                 workflow.session_directory,
                 task_submission.reference_benchmarks,
             )
+    with suppress(OSError, sqlite3.Error, ValueError):
+        write_coordinator_register(
+            workflow,
+            active_state=CoordinatorStep.RESIDENT_WATCH,
+            recent_decisions=tuple(workflow.coordinator_decision_log),
+            open_watchpoints=tuple(workflow.coordinator_open_watchpoints),
+        )
     return previous, revision
 
 

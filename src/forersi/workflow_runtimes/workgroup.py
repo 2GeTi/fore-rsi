@@ -320,7 +320,9 @@ class Workgroup:
 
     async def discard_failed_members(self) -> list[BaseAgent]:
         """Close and remove any `FAILED` members, assigning seat-preserving successor names."""
-        failed = [agent for agent in tuple(self.agents.values()) if agent.state == AgentState.FAILED]
+        failed = [
+            agent for agent in tuple(self.agents.values()) if agent.state == AgentState.FAILED
+        ]
         if not failed:
             return []
         successor_by_role: dict[str, str] = {}

@@ -44,6 +44,10 @@ impl TerminalRuntime {
         self.0.shutdown();
     }
 
+    pub fn shutdown_in_background(self) {
+        self.0.shutdown_in_background();
+    }
+
     #[cfg(unix)]
     pub fn duplicate_handoff_fd(&self) -> std::io::Result<std::os::fd::RawFd> {
         self.0.duplicate_handoff_fd()

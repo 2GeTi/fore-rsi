@@ -24,10 +24,7 @@ from forersi.reporting import (
     improvement_percent,
 )
 from forersi.workflow_runtimes.experiment_report import ExperimentMetricResult
-from forersi.workflow_runtimes.exploration_pool import (
-    ExplorationItem,
-    format_compact_duration,
-)
+from forersi.workflow_runtimes.exploration_pool import ExplorationItem
 
 from .canvas_view import BakedCometBox, bake_comet_box, node_midpoint, padded_card_line
 from .i18n import (
@@ -38,6 +35,7 @@ from .i18n import (
     DisplayStatus,
     compact_metric_unit,
 )
+from .node_timing import ActiveNodePhase
 from .subworkflow_sessions import NodeInnerSession
 
 __all__ = [
@@ -52,6 +50,7 @@ __all__ = [
     "MAX_CARD_METRIC_ROWS",
     "MAX_ELASTIC_BOX_WIDTH",
     "ROW_GAP",
+    "SINGLE_LINE_TITLE_MAX_CELLS",
     "STATUS_GLYPHS",
     "WATCHDOG_BOX_WIDTH",
     "WATCHDOG_CARD_HEIGHT",
@@ -67,7 +66,6 @@ __all__ = [
     "format_compact_metric_row",
     "format_node_sessions_card_row",
     "format_parent_lineage_tag",
-    "format_status_with_duration",
     "layout",
     "layout_card_rows",
     "measure_card_natural_width",
@@ -76,13 +74,15 @@ __all__ = [
     "place_column_toward_targets",
     "select_card_measurements",
     "select_lead_measurement",
+    "wrap_card_title",
 ]
 
 type GraphNode = ExplorationItem | Path
 
 BOX_WIDTH = 38
 INNER_WIDTH = BOX_WIDTH - 4
-MAX_ELASTIC_BOX_WIDTH = 60
+MAX_ELASTIC_BOX_WIDTH = 56
+SINGLE_LINE_TITLE_MAX_CELLS = 48
 CARD_HEIGHT = 5
 MAX_CARD_METRIC_ROWS = 3
 MAX_BASELINE_CARD_METRIC_ROWS = 8
@@ -209,6 +209,14 @@ class RenderedCard:
     header_left: str = ""
     header_right: str = ""
     header_right_style: str = ""
+    title_lines: tuple[str, ...] = ()
+    raw_status_label: str = ""
+    status_total_label: str = ""
+    display_status: DisplayStatus | None = None
+    active_status_for_label: DisplayStatus | None = None
+    subphase: str | None = None
+    active_phase: ActiveNodePhase | None = None
+    timing_display_sig: tuple[object, ...] = ()
     baked: BakedCometBox | None = field(default=None, repr=False)
     painted_tick: int | None = None
 
@@ -689,6 +697,124 @@ def select_card_measurements(
     return ordered
 
 
+_TRAILING_CJK_PUNCT: frozenset[str] = frozenset("，、。；：！？）》】」』")
+
+
+def _tokenize_title_units(clean_title: str) -> list[tuple[str, bool]]:
+    """Split `clean_title` into `(token, space_before)` units preserving words and `#ID`s whole."""
+    units: list[tuple[str, bool]] = []
+    idx = 0
+    n = len(clean_title)
+    need_space = False
+    while idx < n:
+        ch = clean_title[idx]
+        if ch == " ":
+            need_space = True
+            idx += 1
+            continue
+        if ch.isascii() and (ch.isalnum() or ch in "_#./+-=:"):
+            start = idx
+            while (
+                idx < n
+                and clean_title[idx].isascii()
+                and (clean_title[idx].isalnum() or clean_title[idx] in "_#./+-=:")
+            ):
+                idx += 1
+            units.append((clean_title[start:idx], need_space and bool(units)))
+            need_space = False
+            continue
+        start = idx
+        idx += 1
+        while idx < n and clean_title[idx] in _TRAILING_CJK_PUNCT:
+            idx += 1
+        units.append((clean_title[start:idx], need_space and bool(units)))
+        need_space = False
+    return units
+
+
+def _pack_title_lines_unbounded(clean_title: str, inner_width: int) -> list[str]:
+    """Pack `clean_title` into lines of at most `inner_width` cells with balanced 2-line breaks."""
+    total_cells = cell_width(clean_title)
+    if total_cells <= inner_width:
+        return [clean_title]
+    raw_units = _tokenize_title_units(clean_title)
+    units: list[tuple[str, bool]] = []
+    for tok, sp in raw_units:
+        if cell_width(tok) <= inner_width:
+            units.append((tok, sp))
+            continue
+        cur = ""
+        first_chunk = True
+        for ch in tok:
+            if cur and cell_width(cur + ch) > inner_width:
+                units.append((cur, sp if first_chunk else False))
+                cur = ch
+                first_chunk = False
+            else:
+                cur += ch
+        if cur:
+            units.append((cur, sp if first_chunk else False))
+
+    if len(units) >= 2:
+        best_pair: tuple[int, int, str, str] | None = None
+        for split_idx in range(1, len(units)):
+            left_str = "".join(
+                (" " + t if (i > 0 and s) else t) for i, (t, s) in enumerate(units[:split_idx])
+            )
+            right_str = "".join(
+                (" " + t if (i > 0 and s) else t) for i, (t, s) in enumerate(units[split_idx:])
+            )
+            lw = cell_width(left_str)
+            rw = cell_width(right_str)
+            if lw <= inner_width and rw <= inner_width:
+                diff = abs(lw - rw)
+                tie_penalty = 0 if lw >= rw else 1
+                cand = (diff, tie_penalty, left_str, right_str)
+                if best_pair is None or cand[:2] < best_pair[:2]:
+                    best_pair = cand
+        if best_pair is not None:
+            return [best_pair[2], best_pair[3]]
+
+    lines: list[str] = []
+    cur_line = ""
+    for tok, sp in units:
+        addition = f" {tok}" if (cur_line and sp) else tok
+        if cur_line and cell_width(cur_line + addition) > inner_width:
+            lines.append(cur_line)
+            cur_line = tok
+        else:
+            cur_line += addition
+    if cur_line:
+        lines.append(cur_line)
+    return lines or [clean_title]
+
+
+def wrap_card_title(
+    title: str,
+    inner_width: int,
+    *,
+    max_lines: int = 2,
+) -> tuple[str, ...]:
+    """Wrap `title` into `1..max_lines` balanced lines within `inner_width` cells."""
+    clean = " ".join(title.split())
+    if not clean:
+        return ("",)
+    safe_inner = max(8, inner_width)
+    if max_lines <= 1 or cell_width(clean) <= safe_inner:
+        fitted = Text(clean, no_wrap=True)
+        if fitted.cell_len > safe_inner:
+            fitted.truncate(safe_inner, overflow="ellipsis")
+        return (fitted.plain,)
+    packed = _pack_title_lines_unbounded(clean, safe_inner)
+    if len(packed) <= max_lines:
+        return tuple(packed)
+    kept = list(packed[: max_lines - 1])
+    tail = Text(" ".join(packed[max_lines - 1 :]), no_wrap=True)
+    tail.truncate(safe_inner, overflow="ellipsis")
+    kept.append(tail.plain)
+    return tuple(kept)
+
+
 def measure_card_natural_width(
     *,
     id_prefix: str,
@@ -700,29 +826,53 @@ def measure_card_natural_width(
     body_rows: Sequence[Text],
     min_width: int,
     max_width: int,
+    header_left: str = "",
 ) -> int:
     """Return the outer card width needed for untruncated rows, clamped to `[min_width, max_width]`."""
     clean_title = " ".join(title.split())
     title_label = f"{id_prefix} {clean_title}".strip() if id_prefix else clean_title
-    title_inner = Text(title_label, no_wrap=True).cell_len
-    status_left = Text(f"{status_glyph} {status_label}".strip(), no_wrap=True).cell_len
-    lineage_cells = Text(lineage_tag, no_wrap=True).cell_len if lineage_tag else 0
-    status_inner = status_left + (2 + lineage_cells if lineage_cells else 0)
+    title_cells = cell_width(title_label)
+    max_inner = max(8, max_width - 4)
+    min_inner = max(8, min_width - 4)
+    if title_cells <= min(SINGLE_LINE_TITLE_MAX_CELLS, max_inner):
+        title_inner = title_cells
+    else:
+        title_inner = max(min_inner, min(max_inner, (title_cells + 1) // 2 + 2))
+        while (
+            title_inner < max_inner
+            and len(_pack_title_lines_unbounded(title_label, title_inner)) > 2
+        ):
+            title_inner += 2
+        title_inner = min(max_inner, title_inner)
+
+    status_left = cell_width(f"{status_glyph} {status_label}".strip())
+    lineage_cells = cell_width(lineage_tag) if lineage_tag else 0
+    status_inner = status_left + (3 + lineage_cells if lineage_cells else 0)
     body_inner = max((row.cell_len for row in body_rows), default=0)
-    owner_outer = (Text(owner_tag, no_wrap=True).cell_len + 6) if owner_tag else 0
+    left_rail_cells = (cell_width(header_left) + 4) if header_left else 0
+    right_rail_cells = (cell_width(owner_tag) + 4) if owner_tag else 0
+    rail_outer = (
+        left_rail_cells + right_rail_cells + 4 if (left_rail_cells or right_rail_cells) else 0
+    )
     desired_outer = max(
         title_inner + 4,
         status_inner + 4,
         body_inner + 4,
-        owner_outer,
+        rail_outer,
     )
     return min(max_width, max(min_width, desired_outer))
 
 
 def count_default_body_rows(item: ExplorationItem | None) -> int:
-    """Estimate the number of metric/stage rows for `item` when `layout()` runs standalone."""
+    """Estimate the number of phase + metric rows for `item` when `layout()` runs standalone."""
     if item is None:
         return 1
+    has_phase = bool(
+        item.started_at_seconds is not None
+        or item.total_experiment_seconds() > 0
+        or not item.reused_from
+    )
+    phase_extra = 1 if has_phase else 0
     valid = [m for m in item.measurements if m.status == "valid" and m.value is not None]
     ref = [m for m in item.measurements if m.status == "reference" and m.value is not None]
     is_base = item.exploration_id == "0"
@@ -746,10 +896,10 @@ def count_default_body_rows(item: ExplorationItem | None) -> int:
             else 0
         )
         total_base = valid_count + ref_count
-        return total_base if total_base > 0 else 1
+        return (total_base + phase_extra) if total_base > 0 else 1
     valid_count = len(select_card_measurements(valid, {}, is_baseline=True)) if valid else 0
     if valid_count >= MAX_CARD_METRIC_ROWS or not ref:
-        return valid_count if valid_count > 0 else 1
+        return (valid_count + phase_extra) if valid_count > 0 else 1
     valid_conds = {compact_condition_label(m.condition) or m.condition for m in valid}
     distinct_ref = [
         m for m in ref if (compact_condition_label(m.condition) or m.condition) not in valid_conds
@@ -768,28 +918,7 @@ def count_default_body_rows(item: ExplorationItem | None) -> int:
         else 0
     )
     total = min(MAX_CARD_METRIC_ROWS, valid_count + ref_count)
-    return total if total > 0 else 1
-
-
-def format_status_with_duration(
-    status_label: str,
-    item: ExplorationItem | None,
-    status: DisplayStatus | None,
-    *,
-    reused_label: str = "",
-    active_seconds: float | None = None,
-) -> str:
-    """Append total node duration (`· 23m`) or reference-reuse marker onto `status_label`."""
-    if item is None:
-        return status_label
-    node_secs = item.node_duration_seconds(active_seconds)
-    if node_secs is not None and node_secs > 0:
-        return f"{status_label} · {format_compact_duration(node_secs)}"
-    if status == "experimenting" and item.estimated_seconds:
-        return f"{status_label} · ~{format_compact_duration(item.estimated_seconds)}"
-    if item.reused_from and reused_label:
-        return f"{status_label} · {reused_label}"
-    return status_label
+    return (total + phase_extra) if total > 0 else 1
 
 
 def format_parent_lineage_tag(
@@ -1181,13 +1310,17 @@ def bake_node_card(card: RenderedCard) -> BakedCometBox:
             header_right_style=card.header_right_style,
         )
 
-    title_row = format_title_row(card)
+    resolved_titles = card.title_lines or wrap_card_title(card.title, max(8, card.width - 4))
+    title_rows = [
+        format_title_row(card, line_text, show_prefix=(idx == 0))
+        for idx, line_text in enumerate(resolved_titles)
+    ]
     # Metric rows carry their own semantic colors, so unadopted (`muted`) cards dim only their frame,
     # title, and status line while measured rows still show official/screen and rise/drop at a glance.
     rendered_body = [padded_card_line(row, card.width) for row in card.body_rows]
 
     def build_interior(spinner: str | None) -> list[Text]:
-        return [title_row, format_status_row(card, spinner), *rendered_body]
+        return [*title_rows, format_status_row(card, spinner), *rendered_body]
 
     return bake_comet_box(
         width=card.width,
@@ -1203,11 +1336,16 @@ def bake_node_card(card: RenderedCard) -> BakedCometBox:
     )
 
 
-def format_title_row(card: RenderedCard) -> Text:
-    """Build row 1 combining a bold `#ID` badge and the left-aligned node title."""
-    clean_title = " ".join(card.title.split())
+def format_title_row(
+    card: RenderedCard,
+    line_text: str | None = None,
+    *,
+    show_prefix: bool = True,
+) -> Text:
+    """Build one left-aligned node title row inside `card.width`."""
+    clean_title = " ".join((card.title if line_text is None else line_text).split())
     row = Text(no_wrap=True)
-    if card.id_prefix:
+    if show_prefix and card.id_prefix:
         badge_style = (
             f"bold {card.color}"
             if card.color != "default" and (card.selected or not card.muted)
@@ -1218,13 +1356,18 @@ def format_title_row(card: RenderedCard) -> Text:
             title_style = "bold" if card.selected else ("dim" if card.muted else "")
             row.append(" " + clean_title, style=title_style)
     else:
-        title_style = f"bold {card.color}" if card.selected and card.color != "default" else "bold"
+        if card.muted and not card.selected:
+            title_style = "dim"
+        elif card.selected and card.color != "default":
+            title_style = f"bold {card.color}"
+        else:
+            title_style = "bold"
         row.append(clean_title, style=title_style)
     return padded_card_line(row, card.width)
 
 
 def format_status_row(card: RenderedCard, spinner: str | None) -> Text:
-    """Build row 2 pairing the left status indicator with a right-aligned lineage tag."""
+    """Build row 2 pairing status + total node duration on the left with lineage on the right."""
     glyph = spinner if spinner is not None else card.status_glyph
     if card.muted and not card.selected:
         status_style = "dim"
@@ -1240,6 +1383,13 @@ def format_status_row(card: RenderedCard, spinner: str | None) -> Text:
         status_style = card.color
 
     left = Text(f"{glyph} {card.status_label}", style=status_style, no_wrap=True)
+    if card.status_total_label:
+        total_style = (
+            "dim" if (card.muted and not card.selected) else ("bold" if card.selected else "")
+        )
+        left.append(" · ", style="dim")
+        left.append(card.status_total_label, style=total_style)
+
     tag_style = (
         "dim"
         if (card.muted and not card.selected)
@@ -1254,9 +1404,10 @@ def format_status_row(card: RenderedCard, spinner: str | None) -> Text:
         return padded_card_line(left, card.width)
 
     inner_width = card.width - 4
-    max_left = max(8, inner_width - right.cell_len - 2)
+    min_gap = 2 if card.width <= 36 else 3
+    max_left = max(8, inner_width - right.cell_len - min_gap)
     if left.cell_len > max_left:
         left.truncate(max_left, overflow="ellipsis")
-    gap = max(2, inner_width - left.cell_len - right.cell_len)
+    gap = max(min_gap, inner_width - left.cell_len - right.cell_len)
     combined = Text.assemble(left, " " * gap, right)
     return padded_card_line(combined, card.width)

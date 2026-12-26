@@ -58,6 +58,7 @@ from forersi.workflow_runtimes.turn_errors import (
     TURN_RUNTIME_EXCEPTIONS,
     AgentKickedTurnError,
     AgentQuotaExhaustedError,
+    AgentStepSubmissionError,
 )
 
 if TYPE_CHECKING:
@@ -634,6 +635,17 @@ async def run_resident_coordinator_loop(
                             metadata=ev.metadata,
                         )
                 elif target_state == CoordinatorStep.VERIFY_CLOSEOUT:
+                    for ev in batch:
+                        enqueue_coordinator_event(
+                            workflow.session_directory,
+                            kind=ev.kind,
+                            source=ev.source,
+                            summary=ev.summary,
+                            candidate_id=ev.candidate_id,
+                            coalesce_key=ev.coalesce_key,
+                            relay_to_team=ev.relay_to_team,
+                            metadata=ev.metadata,
+                        )
                     raise
                 else:
                     logger.warning(
@@ -643,6 +655,17 @@ async def run_resident_coordinator_loop(
                     )
             except TURN_RUNTIME_EXCEPTIONS as turn_err:
                 if target_state == CoordinatorStep.VERIFY_CLOSEOUT:
+                    for ev in batch:
+                        enqueue_coordinator_event(
+                            workflow.session_directory,
+                            kind=ev.kind,
+                            source=ev.source,
+                            summary=ev.summary,
+                            candidate_id=ev.candidate_id,
+                            coalesce_key=ev.coalesce_key,
+                            relay_to_team=ev.relay_to_team,
+                            metadata=ev.metadata,
+                        )
                     raise
                 logger.warning(
                     "Resident Coordinator background turn `{}` failed; returning to RESIDENT_WATCH: {}",
@@ -728,6 +751,8 @@ async def _dispatch_coordinator_event_turn(
         "operator_intent_path": workflow.shared_directory / "operator_intent.md",
         "decision_ledger_path": workflow.shared_directory / "decision_ledger.md",
         "coordinator_register_path": coordinator_register_path(workflow.session_directory),
+        "open_watchpoints": tuple(workflow.coordinator_open_watchpoints),
+        "recent_decisions": tuple(workflow.coordinator_decision_log[-6:]),
         "situation_snapshot": build_global_situation_snapshot(workflow),
         "events": [ev.model_dump() for ev in events],
         "primary_summary": primary_summary,
@@ -742,12 +767,18 @@ async def _dispatch_coordinator_event_turn(
         },
     )
     step_body = workflow.render_role_prompt(template_name, context)
-    await coordinator.request_submission(
+    submitted = await coordinator.request_submission(
         merge_prompts([user_hdr, step_body]),
         expected_tools,
         retry_prompt=retry_hint,
         max_attempts=3,
     )
+    if not submitted:
+        raise AgentStepSubmissionError(
+            f"{coordinator.get_full_name()} did not call {sorted(expected_tools.tools)} in `{step.value}`.",
+            agent=coordinator,
+            step=expected_tools.step,
+        )
 
 
 async def _maybe_auto_rotate_idle_coordinator(

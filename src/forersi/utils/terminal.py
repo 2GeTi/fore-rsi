@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import subprocess
 import sys
 from collections import deque
@@ -19,14 +20,21 @@ from pathlib import Path
 from typing import Literal, NotRequired, TypedDict, cast
 from weakref import WeakKeyDictionary
 
-from forersi.config import Config, user_state_dir
+from forersi.config import Config, read_ui_language, ui_language_path, user_state_dir
 from forersi.utils.process import BACKGROUND_PROCESS_FLAGS, read_stream_line
 
 __all__ = [
+    "ARGV_DORMANT_TEXT_CHAR_CAP",
+    "DORMANT_JSON_WIRE_BYTE_CAP",
+    "MAX_RPC_REQUEST_BYTES",
+    "PANE_FOCUS_EVENTS",
+    "PANE_FOCUS_SUBSCRIPTIONS",
     "PaneLocation",
     "call_terminal_rpc",
     "can_subscribe_terminal_events",
+    "clamp_dormant_text_to_json_budget",
     "ensure_terminal_pane",
+    "json_wire_byte_len",
     "list_terminal_panes",
     "report_terminal_metadata",
     "run_terminal",
@@ -38,9 +46,25 @@ __all__ = [
     "terminal_socket_path",
 ]
 
+PANE_FOCUS_SUBSCRIPTIONS: tuple[dict[str, str], ...] = (
+    {"type": "pane.focused"},
+    {"type": "tab.focused"},
+    {"type": "workspace.focused"},
+    {"type": "pane.closed"},
+)
+PANE_FOCUS_EVENTS: frozenset[str] = frozenset(
+    {"pane_focused", "tab_focused", "workspace_focused", "pane_closed"}
+)
+
 MAX_IDLE_RPC_CONNECTIONS = 8
 RPC_STREAM_READ_LIMIT_BYTES = 16 * 1024 * 1024
+MAX_RPC_REQUEST_BYTES = 64 * 1024 * 1024
+DORMANT_JSON_WIRE_BYTE_CAP = 48 * 1024 * 1024
 ARGV_DORMANT_TEXT_CHAR_CAP = 16_384
+_OSC_777_FOLD_PREFIX = "\x1b]777;fold;"
+_OSC_777_FOLD_RE = re.compile(r"\x1b\]777;fold;\d+;[A-Za-z0-9+/=]*\x07")
+_TRAILING_PARTIAL_CSI_RE = re.compile(r"\x1b(?:\[[0-9;:?]*)?$")
+_LEADING_PARTIAL_CSI_RE = re.compile(r"^\[[0-9;:?]*[A-Za-z]")
 REQUEST_SEQUENCE = count(1)
 
 
@@ -74,6 +98,7 @@ class TerminalRpcConnection:
         req_id = f"r{next(REQUEST_SEQUENCE)}"
         payload = json.dumps(
             {"id": req_id, "method": method, "params": dict(params or {})},
+            ensure_ascii=False,
             separators=(",", ":"),
         )
         self.writer.write(payload.encode("utf-8") + b"\n")
@@ -354,6 +379,11 @@ async def ensure_terminal_pane(
     if dormant:
         rpc_params["dormant"] = True
     if dormant_text is not None:
+        dormant_text = clamp_dormant_text_to_json_budget(
+            dormant_text,
+            DORMANT_JSON_WIRE_BYTE_CAP,
+            preserve_header=True,
+        )
         rpc_params["dormant_text"] = dormant_text
 
     rpc_result = await call_terminal_rpc(terminal_session_name, "pane.ensure", rpc_params)
@@ -463,6 +493,181 @@ async def close_terminal_rpc_session(session: str) -> None:
 def socket_path_fits_unix_limit(socket_path: Path) -> bool:
     """Return True when `socket_path`'s UTF-8 byte length fits POSIX `sun_path` limits."""
     return len(os.fsencode(socket_path)) < 100
+
+
+def json_wire_byte_len(text: str) -> int:
+    """Return exact UTF-8 byte length of `text` inside a JSON string literal (`ensure_ascii=False`)."""
+    if not text:
+        return 0
+    return len(json.dumps(text, ensure_ascii=False).encode("utf-8", errors="replace")) - 2
+
+
+def _clip_single_line_to_json_bytes(
+    line: str,
+    budget: int,
+    *,
+    keep_tail: bool,
+) -> str:
+    """Clip one oversized line to `<= budget` JSON wire bytes without leaving torn ANSI CSI sequences."""
+    if budget <= 0 or not line:
+        return ""
+    cleaned = _OSC_777_FOLD_RE.sub("", line) if _OSC_777_FOLD_PREFIX in line else line
+    if json_wire_byte_len(cleaned) <= budget:
+        return cleaned
+    has_ansi = "\x1b" in cleaned
+    marker_cost = 21 if has_ansi else 3
+    if budget <= marker_cost + 4:
+        lo, hi = 0, min(len(cleaned), budget)
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            piece = cleaned[len(cleaned) - mid :] if keep_tail else cleaned[:mid]
+            if json_wire_byte_len(piece) <= budget:
+                lo = mid
+            else:
+                hi = mid - 1
+        return (cleaned[len(cleaned) - lo :] if keep_tail else cleaned[:lo]) if lo > 0 else ""
+
+    inner_budget = budget - marker_cost
+    lo, hi = 0, len(cleaned)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        piece = cleaned[len(cleaned) - mid :] if keep_tail else cleaned[:mid]
+        if json_wire_byte_len(piece) <= inner_budget:
+            lo = mid
+        else:
+            hi = mid - 1
+    piece = cleaned[len(cleaned) - lo :] if keep_tail else cleaned[:lo]
+    if has_ansi:
+        if keep_tail:
+            piece = _LEADING_PARTIAL_CSI_RE.sub("", piece)
+            return f"\x1b[0m…{piece}\x1b[0m"
+        piece = _TRAILING_PARTIAL_CSI_RE.sub("", piece)
+        return f"{piece}…\x1b[0m"
+    return f"…{piece}" if keep_tail else f"{piece}…"
+
+
+def clamp_dormant_text_to_json_budget(
+    dormant_text: str,
+    max_json_bytes: int = DORMANT_JSON_WIRE_BYTE_CAP,
+    *,
+    is_zh: bool | None = None,
+    preserve_header: bool = False,
+) -> str:
+    """Bound `dormant_text` to `<= max_json_bytes` of JSON-escaped UTF-8 wire bytes.
+
+    Accounts for 6x `\\u001b` / `\\u0007` JSON control-character expansion so `pane.ensure` requests
+    stay safely below `forersi-terminal`'s 64 MiB socket frame cap without ever disconnecting and
+    falling back to the 16 KB CLI argv path:
+      1. Fast path: `len(dormant_text) * 6 <= max_json_bytes` returns immediately in O(1).
+      2. Tier 1 (zero visible loss): strip oldest hidden `OSC-777` Base64 fold blocks first.
+      3. Tier 2 (visible ANSI text alone exceeds `max_json_bytes`): retain the Turn-1 opening
+         block plus the newest ~92% tail within `max_json_bytes`, resetting ANSI SGR cleanly.
+    """
+    if max_json_bytes <= 0 or not dormant_text:
+        return ""
+    if len(dormant_text) * 6 <= max_json_bytes:
+        return dormant_text
+    total_wire = json_wire_byte_len(dormant_text)
+    if total_wire <= max_json_bytes:
+        return dormant_text
+
+    lines = dormant_text.split("\n")
+    header_count = (
+        (2 if len(lines) >= 2 and not lines[1] else (1 if lines else 0)) if preserve_header else 0
+    )
+
+    # Stage 1: Reclaim hidden OSC-777 fold payloads from oldest turns forward before touching text.
+    excess = total_wire - max_json_bytes
+    reclaimed = 0
+    for idx in range(header_count, len(lines)):
+        if reclaimed >= excess:
+            break
+        line = lines[idx]
+        if _OSC_777_FOLD_PREFIX in line:
+            stripped = _OSC_777_FOLD_RE.sub("", line)
+            if stripped != line:
+                reclaimed += json_wire_byte_len(line) - json_wire_byte_len(stripped)
+                lines[idx] = stripped
+    if reclaimed >= excess:
+        return "\n".join(lines)
+
+    # Stage 2: Visible ANSI text itself exceeds `max_json_bytes`; preserve header, Turn-1 head, and recent tail.
+    header_lines = lines[:header_count]
+    body_lines = lines[header_count:]
+    header_wire = (
+        sum(json_wire_byte_len(ln) for ln in header_lines) + 2 * len(header_lines)
+        if header_lines
+        else 0
+    )
+    if header_wire >= max_json_bytes or not body_lines:
+        lead = header_lines[0] if header_lines else dormant_text
+        return _clip_single_line_to_json_bytes(lead, max_json_bytes, keep_tail=False)
+
+    body_budget = max_json_bytes - header_wire
+    trailing_newline = len(body_lines) > 1 and body_lines[-1] == ""
+    if trailing_newline and body_budget > 4:
+        body_lines = body_lines[:-1]
+        body_budget -= 2
+    else:
+        trailing_newline = False
+
+    notice_reserve = 512
+    if body_budget <= notice_reserve * 2:
+        clipped_tail = _clip_single_line_to_json_bytes(
+            body_lines[-1],
+            body_budget,
+            keep_tail=True,
+        )
+        out_lines = [*header_lines, clipped_tail]
+        if trailing_newline:
+            out_lines.append("")
+        return "\n".join(out_lines)
+
+    head_cap = min(body_budget // 12, 4 * 1024 * 1024)
+    head_end = 0
+    head_used = 0
+    while head_end < len(body_lines):
+        sep = 2 if head_end > 0 else 0
+        cost = json_wire_byte_len(body_lines[head_end]) + sep
+        if head_used + cost > head_cap:
+            break
+        head_used += cost
+        head_end += 1
+
+    tail_cap = body_budget - head_used - (2 if head_end > 0 else 0) - notice_reserve
+    tail_start = len(body_lines)
+    tail_used = 0
+    clipped_single_tail: str | None = None
+    while tail_start > head_end:
+        candidate = body_lines[tail_start - 1]
+        sep = 2 if tail_start < len(body_lines) else 0
+        cost = json_wire_byte_len(candidate) + sep
+        if tail_used + cost > tail_cap:
+            if tail_start == len(body_lines) and tail_cap > 0:
+                clipped_single_tail = _clip_single_line_to_json_bytes(
+                    candidate,
+                    tail_cap,
+                    keep_tail=True,
+                )
+                tail_start -= 1
+            break
+        tail_used += cost
+        tail_start -= 1
+
+    selected_tail = (
+        [clipped_single_tail] if clipped_single_tail is not None else body_lines[tail_start:]
+    )
+    omitted_lines = max(1, tail_start - head_end)
+    resolved_zh = read_ui_language(ui_language_path()) == "zh" if is_zh is None else is_zh
+    notice = (
+        f"\x1b[0;2m… (已省略中间 {omitted_lines:,} 行超长输出以适配终端帧上限)\x1b[0m"
+        if resolved_zh
+        else f"\x1b[0;2m… ({omitted_lines:,} middle lines omitted to fit terminal frame cap)\x1b[0m"
+    )
+    assembled = [*header_lines, *body_lines[:head_end], notice, *selected_tail]
+    if trailing_newline:
+        assembled.append("")
+    return "\n".join(assembled)
 
 
 def clip_dormant_text_for_argv(

@@ -98,8 +98,10 @@ impl App {
         target: &str,
     ) -> Result<crate::api::types::AgentInfo, TerminalTargetError> {
         let resolved = self.resolve_agent_target(target)?;
+        let previous_tab = self.active_tab_focus_surface();
         self.state
             .focus_pane_in_workspace(resolved.ws_idx, resolved.pane_id);
+        self.reset_active_tab_scroll_if_switched(previous_tab);
         self.state.mark_active_tab_seen();
         self.state.mode = crate::app::Mode::Terminal;
         self.agent_info(resolved.ws_idx, resolved.pane_id)

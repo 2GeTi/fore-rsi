@@ -42,6 +42,7 @@ from forersi.agent_runtimes.usage import (
 from forersi.agent_runtimes.usage_store import (
     AGENT_NUMBER_SUFFIX_RE,
     infer_role_name,
+    localize_role_noun,
     parse_member_seat_and_generation,
     stat_sig,
     workgroup_rank,
@@ -208,7 +209,6 @@ def extract_session_activity_timeline(
             _TIMELINE_CACHE.move_to_end(cache_key)
             return cached[1]
 
-    digest = hashlib.blake2s(repr(sig).encode("utf-8"), digest_size=8).hexdigest()
     primary = _load_session_inputs(
         primary_dir,
         items=items,
@@ -234,7 +234,6 @@ def extract_session_activity_timeline(
                 outer_dir=two_layer_pair[0],
                 inner_dirs=two_layer_pair[1],
                 is_zh=is_zh,
-                cache_digest=digest,
             )
         if timeline is None:
             single_lanes = _extract_session_lanes(
@@ -251,7 +250,12 @@ def extract_session_activity_timeline(
                 end_seconds=primary.end_seconds,
                 lanes=bounded,
                 pause_seams=primary.pause_seams,
-                cache_digest=digest if bounded else "",
+                cache_digest=_visual_timeline_digest(
+                    bounded,
+                    primary.pause_seams,
+                    end_seconds=primary.end_seconds,
+                    is_zh=is_zh,
+                ),
             )
 
     with _TIMELINE_CACHE_LOCK:
@@ -268,7 +272,6 @@ def _assemble_two_layer_timeline(
     outer_dir: Path,
     inner_dirs: Sequence[Path],
     is_zh: bool,
-    cache_digest: str,
 ) -> SessionActivityTimeline | None:
     """Project `outer_dir` and `inner_dirs` onto `target`'s active clock and bound both pools."""
 
@@ -317,14 +320,24 @@ def _assemble_two_layer_timeline(
         is_zh=is_zh,
     )
     combined = tuple([*kept_outer, *kept_inner])
+    outer_lbl = session_logical_name(outer_dir)
+    inner_lbl = session_logical_name(inner_dirs[-1])
     return SessionActivityTimeline(
         end_seconds=target.end_seconds,
         is_two_layer=True,
-        outer_label=session_logical_name(outer_dir),
-        inner_label=session_logical_name(inner_dirs[-1]),
+        outer_label=outer_lbl,
+        inner_label=inner_lbl,
         lanes=combined,
         pause_seams=target.pause_seams,
-        cache_digest=cache_digest if combined else "",
+        cache_digest=_visual_timeline_digest(
+            combined,
+            target.pause_seams,
+            end_seconds=target.end_seconds,
+            is_two_layer=True,
+            outer_label=outer_lbl,
+            inner_label=inner_lbl,
+            is_zh=is_zh,
+        ),
     )
 
 
@@ -500,16 +513,27 @@ def _extract_session_lanes(
             )
             ensure_builder(em_wg, em_ag, fallback_kind="measuring")
             for stg in item.prior_stage_evaluations:
-                if stg.measured_at_seconds is not None and stg.duration_seconds > 0:
+                stg_dur = stg.effective_duration_seconds()
+                if stg.measured_at_seconds is not None and stg_dur > 0:
                     s_end = project_time(float(stg.measured_at_seconds))
                     s_start = project_time(
-                        max(0.0, float(stg.measured_at_seconds) - float(stg.duration_seconds))
+                        max(0.0, float(stg.measured_at_seconds) - float(stg_dur))
                     )
                     if s_end > s_start:
                         compute_leases_by_agent[em_ag].append(
                             ActivitySpan(s_start, s_end, "measuring", eid, outcome, True)
                         )
-            dur = float(item.experiment_duration_seconds or 0)
+            for rt in item.prior_retry_evaluations:
+                if rt.measured_at_seconds is not None and rt.duration_seconds > 0:
+                    r_end = project_time(float(rt.measured_at_seconds))
+                    r_start = project_time(
+                        max(0.0, float(rt.measured_at_seconds) - float(rt.duration_seconds))
+                    )
+                    if r_end > r_start:
+                        compute_leases_by_agent[em_ag].append(
+                            ActivitySpan(r_start, r_end, "measuring", eid, outcome, True)
+                        )
+            dur = float(item.current_experiment_seconds())
             if t_meas is not None and (
                 dur > 0.0 or (has_structured_activity and t_start is not None)
             ):
@@ -983,7 +1007,7 @@ def _bound_lane_pool_count(
         sample = folded_tail[0]
         role_stem = AGENT_NUMBER_SUFFIX_RE.sub("", sample.label) or sample.role.lower()
         folded_label = (
-            f"其余 {len(folded_tail)} 名 {role_stem}"
+            f"其余 {len(folded_tail)} 名{localize_role_noun(sample.role or role_stem, 'zh')}"
             if is_zh
             else f"{role_stem} (+{len(folded_tail)})"
         )
@@ -1032,6 +1056,106 @@ def _read_json_object(path: Path) -> dict[str, Any] | None:
         if isinstance(parsed, dict):
             return parsed
     return None
+
+
+def _visual_timeline_digest(
+    lanes: Sequence[ActivityLane],
+    pause_seams: Sequence[PauseSeam],
+    *,
+    end_seconds: float,
+    is_two_layer: bool = False,
+    outer_label: str = "",
+    inner_label: str = "",
+    is_zh: bool = False,
+) -> str:
+    """Hash quantized plotted lane geometry and right-gutter display buckets (free of raw `mtime_ns`)."""
+    if not lanes:
+        return ""
+    if end_seconds < 120.0:
+        horizon_bucket, span_q = max(30, int(end_seconds // 30.0) * 30), 5.0
+    elif end_seconds < 7200.0:
+        horizon_bucket, span_q = max(120, int(end_seconds // 120.0) * 120), 15.0
+    else:
+        horizon_bucket = max(7200, int(end_seconds // 600.0) * 600)
+        span_q = max(30.0, float(horizon_bucket) / 240.0)
+
+    def dur_tag(sec: float) -> tuple[str, int] | None:
+        if sec <= 0.0:
+            return None
+        if sec < 60.0:
+            return ("s", max(1, round(sec / 5.0) * 5))
+        if sec < 3600.0:
+            step_m = 1 if horizon_bucket < 1800 else 5
+            return ("m", max(1, round(sec / 60.0 / step_m) * step_m))
+        hrs = sec / 3600.0
+        return ("h10", round(hrs)) if hrs >= 10.0 else ("h1", round(hrs * 10.0))
+
+    cap = float(horizon_bucket)
+    visual_lanes: list[tuple[object, ...]] = []
+    for ln in lanes:
+        fg_s = bg_s = 0.0
+        spans_sig: list[tuple[object, ...]] = []
+        for sp in ln.spans:
+            if sp.start_seconds > cap:
+                continue
+            s0, s1 = min(sp.start_seconds, cap), min(sp.end_seconds, cap)
+            if sp.is_background_compute:
+                bg_s += max(0.0, s1 - s0)
+            else:
+                fg_s += max(0.0, s1 - s0)
+            spans_sig.append(
+                (
+                    round(s0 / span_q),
+                    round(s1 / span_q),
+                    sp.kind,
+                    sp.node_id,
+                    sp.node_outcome,
+                    sp.is_background_compute,
+                    sp.is_intervention,
+                )
+            )
+        eff_work = max(fg_s, bg_s) if ln.spans else ln.active_work_seconds
+        cost_str = (
+            ""
+            if (not ln.has_cost or ln.cost_usd <= 0.0)
+            else (
+                f"{ln.cost_usd:.0f}"
+                if ln.cost_usd >= 100
+                else (
+                    f"{ln.cost_usd:.1f}"
+                    if ln.cost_usd >= 10
+                    else (f"{ln.cost_usd:.2f}" if ln.cost_usd >= 0.1 else f"{ln.cost_usd:.3f}")
+                )
+            )
+        )
+        visual_lanes.append(
+            (
+                ln.lane_id,
+                ln.label,
+                ln.group_label,
+                ln.role,
+                ln.kind,
+                ln.is_configured_idle,
+                ln.intervention_count,
+                dur_tag(eff_work),
+                cost_str,
+                tuple(spans_sig),
+            )
+        )
+
+    payload = (
+        is_zh,
+        is_two_layer,
+        outer_label,
+        inner_label,
+        horizon_bucket,
+        tuple(
+            (round(sm.active_seconds / span_q), dur_tag(sm.wall_pause_seconds))
+            for sm in pause_seams
+        ),
+        tuple(visual_lanes),
+    )
+    return hashlib.blake2s(repr(payload).encode("utf-8"), digest_size=8).hexdigest()
 
 
 def _single_dir_stat_signature(session_dir: Path) -> tuple[object, ...]:

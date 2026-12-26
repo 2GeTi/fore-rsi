@@ -365,7 +365,7 @@ def stage_zero_api_claude_workflow_driver(bin_dir: Path, sess_dir: Path) -> Path
         "                assert not tool_err(res), res\n"
         "                return\n"
         "            if step == 'conclude_exploration':\n"
-        "                if 'Conclude item 0,' in prompt:\n"
+        "                if 'active_node=`0`' in prompt:\n"
         "                    res = await client.call_tool('submit_next_action', {\n"
         "                        'exploration_id': '0',\n"
         "                        'action': 'continue_exploration',\n"
@@ -965,7 +965,28 @@ async def test_custom_workflow_overlay_hot_switch_rollback_and_rsi_first_lap(
             reason="Rebalance Explorer quota",
         )
         assert repaired["updated_role_quotas"] == {"Explorer": 2}
-        assert wf.explorer_quota_cap == 2
+        assert wf.authorized_explorer_slots() == 2
+        assert wf.explorer_quota_cap is None
+        assert wf.task.current_task is not None
+        expanded_sub = wf.task.current_task.task_submission.model_copy(
+            update={
+                "agent_team": wf.task.current_task.task_submission.agent_team.model_copy(
+                    update={
+                        "roles": {
+                            **wf.task.current_task.task_submission.agent_team.roles,
+                            "Explorer": [
+                                wf.task.current_task.task_submission.agent_team.roles["Explorer"][
+                                    0
+                                ].model_copy(update={"quota": 4})
+                            ],
+                        }
+                    }
+                )
+            }
+        )
+        expanded_rev = wf.task.publish_task(expanded_sub)
+        await wf.on_external_task_revision(expanded_rev)
+        assert wf.authorized_explorer_slots() == 4
 
         good_overlay = isolated_forersi_sandbox.root / "good_overlay"
         good_overlay.mkdir(mode=0o700, parents=True, exist_ok=True)

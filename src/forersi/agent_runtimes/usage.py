@@ -12,7 +12,8 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from collections import defaultdict
+import threading
+from collections import OrderedDict, defaultdict
 from collections.abc import Iterable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field, replace
@@ -533,23 +534,50 @@ def latest_member_prompt_tokens(
     return 0
 
 
+_SAVED_USAGE_CACHE_LOCK = threading.Lock()
+_SAVED_USAGE_CACHE: OrderedDict[Path, tuple[tuple[int, int], SessionUsageSummary]] = OrderedDict()
+
+
 def save_session_usage(session_directory: Path, summary: SessionUsageSummary) -> Path:
     """Persist `summary` atomically to `<session>/runtime/usage.json`."""
     path = usage_record_path(session_directory)
     write_private_text(path, json.dumps(summary.to_dict(), indent=2, ensure_ascii=False) + "\n")
+    with suppress(OSError):
+        st = path.stat()
+        with _SAVED_USAGE_CACHE_LOCK:
+            _SAVED_USAGE_CACHE[path] = ((st.st_mtime_ns, st.st_size), summary)
+            _SAVED_USAGE_CACHE.move_to_end(path)
+            while len(_SAVED_USAGE_CACHE) > 256:
+                _SAVED_USAGE_CACHE.popitem(last=False)
     return path
 
 
 def read_saved_session_usage(session_directory: Path) -> SessionUsageSummary | None:
-    """Read `<session>/runtime/usage.json` if present and well-formed, returning `None` otherwise."""
+    """Read `<session>/runtime/usage.json` with `(mtime_ns, size)` caching, or `None` if absent."""
     path = usage_record_path(session_directory)
-    if not path.is_file():
+    try:
+        st = path.stat()
+    except OSError:
         return None
+    sig = (st.st_mtime_ns, st.st_size)
+    with _SAVED_USAGE_CACHE_LOCK:
+        cached = _SAVED_USAGE_CACHE.get(path)
+        if cached is not None and cached[0] == sig:
+            _SAVED_USAGE_CACHE.move_to_end(path)
+            return cached[1]
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
-    return SessionUsageSummary.from_dict(raw) if isinstance(raw, dict) else None
+    if not isinstance(raw, dict):
+        return None
+    parsed = SessionUsageSummary.from_dict(raw)
+    with _SAVED_USAGE_CACHE_LOCK:
+        _SAVED_USAGE_CACHE[path] = (sig, parsed)
+        _SAVED_USAGE_CACHE.move_to_end(path)
+        while len(_SAVED_USAGE_CACHE) > 256:
+            _SAVED_USAGE_CACHE.popitem(last=False)
+    return parsed
 
 
 def read_fast_initial_session_usage(

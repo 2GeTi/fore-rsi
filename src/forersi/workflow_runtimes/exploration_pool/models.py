@@ -12,8 +12,9 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
+from statistics import median
 from textwrap import indent
-from typing import Literal
+from typing import Annotated, Literal
 
 from pydantic import (
     BaseModel,
@@ -29,6 +30,7 @@ from forersi.workflow_runtimes.experiment_report import (
     ExecutionMode,
     ExperimentMetricResult,
     MetricTarget,
+    RetryEvaluationRecord,
     StageEvaluationRecord,
 )
 from forersi.workflow_runtimes.types import BASELINE_ID, RequiredText, SingleLineText
@@ -37,21 +39,26 @@ __all__ = [
     "ACTIVE_EXPLORATION_STATUSES",
     "EXPLORATIONS_DIR_NAME",
     "EXPLORATION_DB_FILENAME",
+    "EXPLORATION_NAME_FIELD_DESCRIPTION",
     "EXPLORATION_RECORD_FILENAME",
+    "MAX_EXPLORATION_NAME_CELLS",
     "PROGRESS_FILENAME",
     "SETTLED_EXPLORATION_STATUSES",
     "ExecutionEfficiencySummary",
     "ExplorationItem",
     "ExplorationItemStatus",
+    "ExplorationNameInput",
     "ExplorationSubmission",
     "SessionProgress",
     "claim_uncovered_active_work_window",
     "format_compact_duration",
     "format_item_execution_efficiency",
+    "format_minute_duration",
     "format_seconds",
     "latest_closed_overlap_end",
     "merge_closed_active_work_interval",
     "progress_markdown",
+    "summarize_evaluation_turnaround_telemetry",
     "summarize_execution_efficiency",
 ]
 
@@ -60,6 +67,15 @@ EXPLORATION_DB_FILENAME = "lineage.sqlite3"
 EXPLORATION_RECORD_FILENAME = "record.md"
 PROGRESS_FILENAME = "progress.md"
 MAX_EXPLORATION_NAME_CELLS = 64
+EXPLORATION_NAME_FIELD_DESCRIPTION = (
+    "Natural everyday engineering title in the active task's language within 64 display cells "
+    "(<= 32 Chinese characters or <= 64 English characters): for derived nodes, state plainly "
+    "with ordinary verbs which parent `#ID` (or merged `#ID`s) this node builds on and what "
+    "concrete change it makes (for example, 'Build on #12 to replace linear scan with hash join' "
+    "or 'Merge #12 and #15 shard routing and zero-copy buffer' in the task's language; on `#0`, "
+    "name the starting baseline), avoiding telegraphic abbreviations, verb-less noun piles, or "
+    "ceremonial wrappers."
+)
 
 type ExplorationItemStatus = Literal[
     "pending_confirmation",
@@ -91,6 +107,12 @@ SETTLED_EXPLORATION_STATUSES: frozenset[ExplorationItemStatus] = frozenset(
 )
 
 
+ExplorationNameInput = Annotated[
+    SingleLineText,
+    Field(max_length=160, description=EXPLORATION_NAME_FIELD_DESCRIPTION),
+]
+
+
 class ExplorationSubmission(BaseModel):
     """Proposed direction, parent references, and experiment specification submitted by an Explorer."""
 
@@ -98,10 +120,7 @@ class ExplorationSubmission(BaseModel):
 
     name: SingleLineText = Field(
         max_length=160,
-        description=(
-            "Plain-language node title within 64 display cells (<= 32 Chinese characters or <= 64 "
-            "English characters) stating clearly what mechanism is introduced or combined."
-        ),
+        description=EXPLORATION_NAME_FIELD_DESCRIPTION,
     )
 
     @field_validator("name")
@@ -112,8 +131,9 @@ class ExplorationSubmission(BaseModel):
         if width > MAX_EXPLORATION_NAME_CELLS:
             raise ValueError(
                 f"Node `name` is {width} display cells ({value!r}); keep it <= {MAX_EXPLORATION_NAME_CELLS} "
-                "display cells (at most 32 Chinese characters or 64 English characters) in plain "
-                "natural words."
+                "display cells (at most 32 Chinese characters or 64 English characters), written "
+                "as a natural everyday phrase in the task's language stating which `#ID` it "
+                "builds on or merges and what concrete change it makes."
             )
         return value
 
@@ -254,6 +274,10 @@ class ExplorationItem(ExplorationSubmission):
         default_factory=list,
         description="Archived stage evaluations preserved across `advance_experiment` iterations.",
     )
+    prior_retry_evaluations: list[RetryEvaluationRecord] = Field(
+        default_factory=list,
+        description="Archived attempt timings preserved across `retry_experiment` resets.",
+    )
     experiment_commands: list[RequiredText] = Field(
         default_factory=list,
         description="Concrete shell commands constructed and executed by the Experimenter.",
@@ -340,33 +364,53 @@ class ExplorationItem(ExplorationSubmission):
             and any(m.status in ("valid", "reference") for m in self.measurements)
         )
 
+    def current_experiment_seconds(self) -> int:
+        """Return measured wall-clock seconds of the active/latest round (with load+eval fallback)."""
+        if (self.experiment_duration_seconds or 0) > 0:
+            return int(self.experiment_duration_seconds or 0)
+        span = float(self.startup_load_seconds or 0.0) + float(self.active_eval_seconds or 0.0)
+        return max(1, round(span)) if span > 0.0 else 0
+
     def total_experiment_seconds(self) -> int:
-        """Return cumulative measured benchmark wall-clock seconds across all evaluations on this node."""
-        prior_seconds = sum(
-            stage.duration_seconds
-            for stage in self.prior_stage_evaluations
-            if stage.duration_seconds > 0
+        """Return cumulative measured benchmark wall-clock seconds across all stages and retries."""
+        prior_stage_secs = sum(
+            stage.effective_duration_seconds() for stage in self.prior_stage_evaluations
         )
-        return prior_seconds + max(0, self.experiment_duration_seconds or 0)
+        prior_retry_secs = sum(
+            retry.duration_seconds
+            for retry in self.prior_retry_evaluations
+            if retry.duration_seconds > 0
+        )
+        return prior_stage_secs + prior_retry_secs + self.current_experiment_seconds()
 
     def total_experiment_unit_seconds(self) -> int:
-        """Return cumulative measured resource-unit-seconds across all evaluations on this node."""
+        """Return cumulative measured resource-unit-seconds across all stages and retries."""
         unit_scale = max(1, self.required_units)
-        prior_units = sum(
+        prior_stage_units = sum(
             (
                 stage.unit_seconds
-                if stage.unit_seconds is not None
-                else stage.duration_seconds * unit_scale
+                if stage.unit_seconds is not None and stage.unit_seconds > 0
+                else stage.effective_duration_seconds() * unit_scale
             )
             for stage in self.prior_stage_evaluations
-            if (stage.unit_seconds or stage.duration_seconds) > 0
+            if (stage.unit_seconds or stage.effective_duration_seconds()) > 0
         )
+        prior_retry_units = sum(
+            (
+                retry.unit_seconds
+                if retry.unit_seconds is not None and retry.unit_seconds > 0
+                else retry.duration_seconds * unit_scale
+            )
+            for retry in self.prior_retry_evaluations
+            if (retry.unit_seconds or retry.duration_seconds) > 0
+        )
+        current_secs = self.current_experiment_seconds()
         latest_units = (
             self.experiment_unit_seconds
-            if self.experiment_unit_seconds is not None
-            else (self.experiment_duration_seconds or 0) * unit_scale
+            if self.experiment_unit_seconds is not None and self.experiment_unit_seconds > 0
+            else current_secs * unit_scale
         )
-        return prior_units + max(0, latest_units)
+        return prior_stage_units + prior_retry_units + max(0, latest_units)
 
     def node_lifespan_seconds(self, current_elapsed_seconds: float | None = None) -> int | None:
         """Return session-clock lifespan from node creation to settlement (or live clock)."""
@@ -596,6 +640,102 @@ def summarize_execution_efficiency(
     )
 
 
+def summarize_evaluation_turnaround_telemetry(
+    items: Sequence[ExplorationItem],
+    *,
+    oldest_queued_wait_seconds: int = 0,
+) -> str:
+    """Summarize domain-neutral `t_screen / t_full` ratio, startup share, warm/hot reuse, and queue wait."""
+    screen_durs: list[float] = []
+    full_durs: list[float] = []
+
+    def record_run(
+        dur: float | None,
+        load_s: float | None,
+        active_s: float | None,
+        measurements: Sequence[ExperimentMetricResult],
+    ) -> None:
+        eff_dur = float(dur or 0.0) or (float(load_s or 0.0) + float(active_s or 0.0))
+        if eff_dur <= 0.0:
+            return
+        if any(m.status == "valid" and m.value is not None for m in measurements):
+            full_durs.append(eff_dur)
+        elif any(m.status == "reference" and m.value is not None for m in measurements):
+            screen_durs.append(eff_dur)
+
+    for item in items:
+        if item.reused_from is not None or item.status == "rejected":
+            continue
+        for st in item.prior_stage_evaluations:
+            record_run(
+                st.duration_seconds,
+                st.startup_load_seconds,
+                st.active_eval_seconds,
+                st.measurements,
+            )
+        record_run(
+            item.experiment_duration_seconds,
+            item.startup_load_seconds,
+            item.active_eval_seconds,
+            item.measurements,
+        )
+
+    exec_eff = summarize_execution_efficiency(items)
+    recent_screen, recent_full = screen_durs[-8:], full_durs[-8:]
+    t_screen = round(float(median(recent_screen))) if recent_screen else None
+    t_full = round(float(median(recent_full))) if recent_full else None
+    ratio = (float(t_screen) / float(t_full)) if (t_screen is not None and t_full) else None
+
+    clauses: list[str] = []
+    if t_screen is not None and t_full is not None and ratio is not None:
+        clauses.append(
+            f"recent `screen` median {t_screen}s (n={len(recent_screen)}) vs `full` median {t_full}s "
+            f"(n={len(recent_full)}), `t_screen/t_full`={ratio:.2f}"
+        )
+    elif t_full is not None:
+        clauses.append(f"recent `full` median {t_full}s (n={len(recent_full)}, 0 `screen` runs)")
+    elif t_screen is not None:
+        clauses.append(
+            f"recent `screen` median {t_screen}s (n={len(recent_screen)}, 0 `full` runs)"
+        )
+
+    span = exec_eff.startup_load_seconds + exec_eff.active_eval_seconds
+    startup_share = (
+        (exec_eff.startup_load_seconds / span) if (exec_eff.timed_runs > 0 and span > 0.0) else None
+    )
+    if startup_share is not None:
+        clauses.append(
+            f"startup/load share {round(startup_share * 100.0)}% ({round(exec_eff.startup_load_seconds)}s startup vs "
+            f"{round(exec_eff.active_eval_seconds)}s active eval across {exec_eff.timed_runs} timed run(s))"
+        )
+    if exec_eff.classified_runs > 0:
+        hit_pct = round(exec_eff.warm_or_hot_runs / exec_eff.classified_runs * 100.0)
+        clauses.append(
+            f"warm/hot reuse {hit_pct}% ({exec_eff.warm_or_hot_runs}/{exec_eff.classified_runs})"
+        )
+    if oldest_queued_wait_seconds > 0:
+        clauses.append(f"oldest queued wait {oldest_queued_wait_seconds}s")
+    if not clauses:
+        return ""
+
+    flags: list[str] = []
+    if ratio is not None and ratio >= 0.55:
+        flags.append(
+            f"`t_screen/t_full`={ratio:.2f} (>=0.55: two separate passes spend nearly 2x wall-clock; "
+            "consider folding opening invariant/regression early-stop gates into a single-pass `full` pipeline or trimming `screen` cost)"
+        )
+    if startup_share is not None and startup_share >= 0.45:
+        flags.append(
+            f"startup/load={round(startup_share * 100.0)}% (>=45%: amortize via `<0.1s` offline-prechecked `warm_reuse`/`hot_reload` batches or single-pass progressive early-stop `full` runs)"
+        )
+    ref_dur = t_full or t_screen or 180
+    if oldest_queued_wait_seconds >= max(300, round(ref_dur * 1.5)):
+        flags.append(
+            f"oldest queued wait {oldest_queued_wait_seconds}s exceeds 1.5x median run ({ref_dur}s)"
+        )
+    return "; ".join(clauses) + (f" [{' ; '.join(flags)}]" if flags else "")
+
+
 def format_item_execution_efficiency(
     item: ExplorationItem,
     *,
@@ -635,6 +775,18 @@ def format_seconds(seconds: int) -> str:
     if minutes:
         return f"{minutes}m {remaining_seconds}s" if remaining_seconds else f"{minutes}m"
     return f"{remaining_seconds}s"
+
+
+def format_minute_duration(seconds: int | float) -> str:
+    """Format `seconds` into clean minute/hour units (`<1m`, `1m`, `13m`, `1h 22m`, `2h 4m`)."""
+    total = max(0, round(float(seconds)))
+    if total < 60:
+        return "<1m"
+    total_minutes = (total + 30) // 60
+    hours, minutes = divmod(total_minutes, 60)
+    if hours > 0:
+        return f"{hours}h {minutes}m" if minutes > 0 else f"{hours}h"
+    return f"{minutes}m"
 
 
 def format_compact_duration(seconds: int) -> str:
@@ -683,7 +835,7 @@ def progress_markdown(item: ExplorationItem) -> str:
             )
     node_dur = item.node_duration_seconds()
     node_duration_line = (
-        f"- Node duration: {format_seconds(node_dur)}\n"
+        f"- Node duration: {format_minute_duration(node_dur)}\n"
         if node_dur is not None and node_dur > 0
         else ""
     )
@@ -710,10 +862,11 @@ def progress_markdown(item: ExplorationItem) -> str:
         ("Checker", item.checker_name, item.checker_model),
         ("Experimenter", item.experimenter_name, item.experimenter_model),
     ):
-        if agent_name and model_name:
-            role_bits.append(f"{role_label}: `{agent_name}` (`{model_name}`)")
-        elif agent_name:
-            role_bits.append(f"{role_label}: `{agent_name}`")
+        clean_agent = agent_name.rsplit("/", 1)[-1].strip() if agent_name else ""
+        if clean_agent and model_name:
+            role_bits.append(f"{role_label}: `{clean_agent}` (`{model_name}`)")
+        elif clean_agent:
+            role_bits.append(f"{role_label}: `{clean_agent}`")
         elif model_name:
             role_bits.append(f"{role_label}: `{model_name}`")
     owners_line = f"- Attribution: {', '.join(role_bits)}\n" if role_bits else ""

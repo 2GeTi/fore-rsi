@@ -63,6 +63,7 @@ from forersi.workflow_runtimes.turn1_briefing import (
 from forersi.workflow_runtimes.turn_errors import (
     AgentKickedTurnError,
     AgentQuotaExhaustedError,
+    AgentStepSubmissionError,
     is_closed_runtime_turn_race,
 )
 from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
@@ -476,7 +477,7 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
                     compaction_reanchor_due=compacted_now,
                     feedback=feedback,
                 )
-                await supervisor.request_submission(
+                ok_boot = await supervisor.request_submission(
                     bootstrap_prompt,
                     RSI_STATE_GRAPH.get(RsiStep.BOOTSTRAP_BASELINE).expected_tool_calls(),
                     retry_prompt=(
@@ -486,7 +487,12 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
                     ),
                 )
                 decision = supervisor.pending_turn_decision
-                assert decision is not None
+                if not ok_boot or decision is None:
+                    raise AgentStepSubmissionError(
+                        f"{supervisor.get_full_name()} did not call `submit_supervision_turn` in `{RsiStep.BOOTSTRAP_BASELINE}`.",
+                        agent=supervisor,
+                        step=RsiStep.BOOTSTRAP_BASELINE.value,
+                    )
             else:
                 # Stage 1: DIAGNOSE_INNER
                 supervisor.current_review = None
@@ -509,7 +515,7 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
                     compaction_reanchor_due=compacted_now,
                     feedback=feedback,
                 )
-                await supervisor.request_submission(
+                ok_s1 = await supervisor.request_submission(
                     s1_prompt,
                     RSI_STATE_GRAPH.get(RsiStep.DIAGNOSE_INNER).expected_tool_calls(),
                     retry_prompt=(
@@ -519,7 +525,12 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
                     ),
                 )
                 review = supervisor.current_review
-                assert review is not None
+                if not ok_s1 or review is None:
+                    raise AgentStepSubmissionError(
+                        f"{supervisor.get_full_name()} did not call `submit_evidence_and_dynamics_review` in `{RsiStep.DIAGNOSE_INNER}`.",
+                        agent=supervisor,
+                        step=RsiStep.DIAGNOSE_INNER.value,
+                    )
                 workflow.checkpoint.supervisor_review_number += 1
                 last_reviewed_kicks = read_inner_kick_counts(inner_dir)
                 last_reviewed_overlay_settled = (
@@ -596,7 +607,7 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
                     compaction_reanchor_due=compacted_stage2,
                     feedback=feedback,
                 )
-                await supervisor.request_submission(
+                ok_s2 = await supervisor.request_submission(
                     s2_prompt,
                     ExpectedToolCalls(
                         step="evolve_or_observe",
@@ -608,7 +619,12 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
                     ),
                 )
                 decision = supervisor.pending_turn_decision
-                assert decision is not None
+                if not ok_s2 or decision is None:
+                    raise AgentStepSubmissionError(
+                        f"{supervisor.get_full_name()} did not call `submit_supervision_turn` in `{RsiStep.EVOLVE_OR_OBSERVE}`.",
+                        agent=supervisor,
+                        step=RsiStep.EVOLVE_OR_OBSERVE.value,
+                    )
         except AgentKickedTurnError:
             state = (
                 RsiStep.BOOTSTRAP_BASELINE
@@ -830,6 +846,13 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
                 checker_name=checker.get_full_name(),
                 checker_model=checker.agent_runtime.agent_config.model,
             )
+            append_decision_ledger_entry(
+                workflow.session_directory,
+                candidate_id=cid,
+                title=cand_item.name,
+                outcome="retired (checker rejection)",
+                rationale=verdict.reason,
+            )
             supervisor.active_candidate_id = None
             await supervisor.kick_and_respawn(
                 KickDirective(
@@ -943,7 +966,7 @@ async def run_blind_rsi_checker(
                 "step_tool": "submit_workflow_code_and_craft_audit",
             },
         )
-        await checker.request_submission(
+        ok_p1 = await checker.request_submission(
             p1_body,
             checker.pass1_tools,
             retry_prompt=(
@@ -952,6 +975,12 @@ async def run_blind_rsi_checker(
                 "checks or prose."
             ),
         )
+        if not ok_p1 or checker.pending_pass1 is None:
+            raise AgentStepSubmissionError(
+                "RSI Checker did not call `submit_workflow_code_and_craft_audit`.",
+                agent=checker,
+                step=checker.pass1_tools.step,
+            )
 
         p2_body = workflow.render_role_prompt(
             "checker/pass2_evidence_and_verdict.j2",
@@ -974,7 +1003,7 @@ async def run_blind_rsi_checker(
                 "tool": "submit_workflow_check",
             },
         )
-        await checker.request_submission(
+        ok_p2 = await checker.request_submission(
             p2_body,
             checker.pass2_tools,
             retry_prompt=(
@@ -982,8 +1011,12 @@ async def run_blind_rsi_checker(
                 "`submit_workflow_check` directly now without repeating prior checks or prose."
             ),
         )
-        if checker.pending_pass2 is None:
-            raise RuntimeError("RSI Checker did not call `submit_workflow_check`.")
+        if not ok_p2 or checker.pending_pass2 is None:
+            raise AgentStepSubmissionError(
+                "RSI Checker did not call `submit_workflow_check`.",
+                agent=checker,
+                step=checker.pass2_tools.step,
+            )
         return checker.pending_pass2
 
     return await workflow.run_resilient_checker_turn(workspace_id, invoke)
@@ -1040,7 +1073,7 @@ def build_inner_launch_defaults(workflow: RsiDefaultWorkflow) -> dict[str, objec
     ]
     kb_paths = [str(kb.directory) for kb in extra_outer_kbs]
     for kb_path in kb_paths:
-        cli_tokens.extend(["--knowledge-base", kb_path])
+        cli_tokens.extend(["--knowledge", kb_path])
     defaults: dict[str, object] = {
         "workflow": workflow_target,
         "output_dir": output_dir,

@@ -10,12 +10,13 @@ from contextlib import suppress
 from pathlib import Path
 
 from forersi.agent_runtimes.saved_transcript import (
+    clip_fold_tool_output,
     encode_dormant_fold_marker,
+    format_cached_transcript_segment,
     format_transcript_markdown_ansi,
     format_transcript_user_turn,
     format_transient_continuation_notice,
     is_transient_continuation_prompt,
-    read_tail_lines,
 )
 from forersi.agent_runtimes.turn_attribution import TurnAttributionIndex
 from forersi.config import read_ui_language, ui_language_path
@@ -25,7 +26,6 @@ from .acp import decode_transcript_arg, extract_user_request, format_tool_label
 from .usage import find_agy_transcript
 
 __all__ = [
-    "DORMANT_TRANSCRIPT_TAIL_BYTES",
     "compact_transcript_path",
     "decode_transcript_arg",
     "encode_dormant_fold_marker",
@@ -33,13 +33,9 @@ __all__ = [
     "format_native_transcript",
     "format_tool_call_detail_lines",
     "format_transcript_tool_call",
-    "read_tail_lines",
     "strip_generic_timestamps",
     "summarize_mcp_arguments",
 ]
-
-
-DORMANT_TRANSCRIPT_TAIL_BYTES = 32_000_000
 
 
 def strip_generic_timestamps(raw_output: str) -> list[str]:
@@ -80,7 +76,6 @@ def format_native_transcript(
     server_name: str = "",
     agy_dir: Path | None = None,
     member_stem: str | None = None,
-    max_bytes: int | None = DORMANT_TRANSCRIPT_TAIL_BYTES,
     fold_id_start: int = 1,
     attribution: TurnAttributionIndex | None = None,
     is_zh: bool | None = None,
@@ -88,14 +83,63 @@ def format_native_transcript(
     """Reconstruct chronological user prompts, expandable thoughts, tool calls/outputs, and responses."""
     resolved_zh = read_ui_language(ui_language_path()) == "zh" if is_zh is None else is_zh
     tp = find_agy_transcript(conversation_id, agy_dir=agy_dir, member_stem=member_stem)
-    candidates: list[Path] = []
-    if tp is not None:
-        full_tp = tp.with_name("transcript_full.jsonl")
-        if full_tp.is_file() and (
-            max_bytes is None or max_bytes <= 0 or full_tp.stat().st_size <= max_bytes
-        ):
-            candidates.append(full_tp)
-        candidates.append(tp)
+    if tp is None:
+        return ""
+    full_tp = tp.with_name("transcript_full.jsonl")
+    candidates = [full_tp, tp] if full_tp.is_file() else [tp]
+    base_fold_id = max(1, fold_id_start)
+    attr_sig = attribution.cache_signature() if attribution is not None else ()
+
+    for transcript_path in candidates:
+        if not transcript_path.is_file():
+            continue
+        rendered = format_cached_transcript_segment(
+            transcript_path,
+            fold_id_start=base_fold_id,
+            is_zh=resolved_zh,
+            extra_key=(server_name, attr_sig),
+            render_fn=lambda resolved: _render_native_transcript_file(
+                resolved,
+                fold_id_start=base_fold_id,
+                server_name=server_name,
+                attribution=attribution,
+                is_zh=resolved_zh,
+            ),
+        )
+        if rendered:
+            return rendered
+    return ""
+
+
+def _render_native_transcript_file(
+    transcript_path: Path,
+    *,
+    fold_id_start: int,
+    server_name: str,
+    attribution: TurnAttributionIndex | None,
+    is_zh: bool,
+) -> str:
+    """Stream `transcript_path` from Turn 1 and render visible blocks with bounded fold details."""
+    entries: list[dict[str, object]] = []
+    try:
+        with transcript_path.open("rb") as handle:
+            for raw_bytes in handle:
+                stripped = raw_bytes.strip()
+                if not stripped:
+                    continue
+                with suppress(json.JSONDecodeError):
+                    parsed = json.loads(stripped.decode("utf-8", errors="replace"))
+                    if isinstance(parsed, dict):
+                        if parsed.get("type") == "GENERIC" and isinstance(
+                            gen := parsed.get("content"), str
+                        ):
+                            clipped = clip_fold_tool_output(gen)
+                            if clipped is not gen:
+                                parsed = {**parsed, "content": clipped}
+                        entries.append(parsed)
+    except OSError:
+        return ""
+
     fold_id = max(1, fold_id_start)
 
     def next_fold(detail_lines: list[str]) -> str:
@@ -105,134 +149,90 @@ def format_native_transcript(
             fold_id += 1
         return marker
 
-    for transcript_path in candidates:
-        if not transcript_path.is_file():
-            continue
-        try:
-            raw_lines, truncated = read_tail_lines(transcript_path, max_bytes)
-        except OSError:
-            continue
-        entries: list[dict[str, object]] = []
-        for raw_line in raw_lines:
-            stripped_line = raw_line.strip()
-            if not stripped_line:
-                continue
-            try:
-                parsed = json.loads(stripped_line)
-            except json.JSONDecodeError:
-                continue
-            if isinstance(parsed, dict):
-                entries.append(parsed)
-
-        blocks: list[str] = []
-        if truncated:
-            blocks.append("\x1b[2m… (earlier conversation turns omitted)\x1b[0m")
-        tool_group: list[str] = []
-        pending_transient_retries = 0
-
-        idx = 0
-        total_entries = len(entries)
-        while idx < total_entries:
-            entry = entries[idx]
-            idx += 1
-            entry_type = entry.get("type")
-            if entry_type == "USER_INPUT":
-                raw_content = entry.get("content")
-                if isinstance(raw_content, str) and (prompt := extract_user_request(raw_content)):
-                    if tool_group:
-                        blocks.append("\n".join(tool_group))
-                        tool_group.clear()
-                    if is_transient_continuation_prompt(prompt):
-                        pending_transient_retries += 1
-                        continue
-                    pending_transient_retries = _flush_transient_retries(
-                        pending_transient_retries,
-                        blocks,
-                        tool_group,
-                        is_zh=resolved_zh,
-                    )
-                    if rendered_user := format_transcript_user_turn(
-                        prompt,
-                        attribution=attribution,
-                        make_fold=next_fold,
-                        is_zh=resolved_zh,
-                    ):
-                        blocks.append(rendered_user)
-            elif entry_type == "PLANNER_RESPONSE":
-                raw_thinking = entry.get("thinking")
-                raw_content = entry.get("content")
-                has_content = isinstance(raw_content, str) and bool(raw_content.strip())
-                if isinstance(raw_thinking, str) and (
-                    thought := extract_thinking_headline(raw_thinking)
-                ):
-                    pending_transient_retries = _flush_transient_retries(
-                        pending_transient_retries,
-                        blocks,
-                        tool_group,
-                        is_zh=resolved_zh,
-                    )
-                    thought_lines = [
-                        clean_inline_latex(ln.rstrip()) for ln in raw_thinking.strip().splitlines()
-                    ]
-                    non_empty_thoughts = [ln for ln in thought_lines if ln.strip()]
-                    marker = ""
-                    if len(non_empty_thoughts) > 1 or len(raw_thinking.strip()) > 120:
-                        marker = next_fold(thought_lines)
-                    lead = "  " if marker else ""
-                    tool_group.append(f"{marker}{lead}\x1b[2;3m· {thought}\x1b[0m")
-
-                tool_calls = entry.get("tool_calls")
-                valid_calls = (
-                    [c for c in tool_calls if isinstance(c, dict)]
-                    if isinstance(tool_calls, list)
-                    else []
+    blocks: list[str] = []
+    tool_group: list[str] = []
+    pending_transient_retries = 0
+    idx = 0
+    total_entries = len(entries)
+    while idx < total_entries:
+        entry = entries[idx]
+        idx += 1
+        entry_type = entry.get("type")
+        if entry_type == "USER_INPUT":
+            raw_content = entry.get("content")
+            if isinstance(raw_content, str) and (prompt := extract_user_request(raw_content)):
+                if tool_group:
+                    blocks.append("\n".join(tool_group))
+                    tool_group.clear()
+                if is_transient_continuation_prompt(prompt):
+                    pending_transient_retries += 1
+                    continue
+                pending_transient_retries = _flush_transient_retries(
+                    pending_transient_retries, blocks, tool_group, is_zh=is_zh
                 )
-                generic_outputs: list[str] = []
-                while idx < total_entries and entries[idx].get("type") == "GENERIC":
-                    gen_content = entries[idx].get("content")
-                    generic_outputs.append(gen_content if isinstance(gen_content, str) else "")
-                    idx += 1
+                if rendered_user := format_transcript_user_turn(
+                    prompt, attribution=attribution, make_fold=next_fold, is_zh=is_zh
+                ):
+                    blocks.append(rendered_user)
+        elif entry_type == "PLANNER_RESPONSE":
+            raw_thinking = entry.get("thinking")
+            raw_content = entry.get("content")
+            has_content = isinstance(raw_content, str) and bool(raw_content.strip())
+            if isinstance(raw_thinking, str) and (
+                thought := extract_thinking_headline(raw_thinking)
+            ):
+                pending_transient_retries = _flush_transient_retries(
+                    pending_transient_retries, blocks, tool_group, is_zh=is_zh
+                )
+                thought_lines = [
+                    clean_inline_latex(ln.rstrip()) for ln in raw_thinking.strip().splitlines()
+                ]
+                marker = (
+                    next_fold(thought_lines)
+                    if sum(1 for ln in thought_lines if ln.strip()) > 1
+                    or len(raw_thinking.strip()) > 120
+                    else ""
+                )
+                tool_group.append(f"{marker}{'  ' if marker else ''}\x1b[2;3m· {thought}\x1b[0m")
 
-                for call_idx, call in enumerate(valid_calls):
-                    bullet = format_transcript_tool_call(call, server_name=server_name)
-                    if not bullet:
-                        continue
-                    pending_transient_retries = _flush_transient_retries(
-                        pending_transient_retries,
-                        blocks,
-                        tool_group,
-                        is_zh=resolved_zh,
-                    )
-                    raw_out = generic_outputs[call_idx] if call_idx < len(generic_outputs) else ""
-                    detail_lines = format_tool_call_detail_lines(call, raw_out)
-                    marker = next_fold(detail_lines) if detail_lines else ""
-                    rendered_bullet = bullet if marker else bullet.removeprefix("  ")
-                    tool_group.append(f"{marker}{rendered_bullet}")
+            tool_calls = entry.get("tool_calls")
+            valid_calls = (
+                [c for c in tool_calls if isinstance(c, dict)]
+                if isinstance(tool_calls, list)
+                else []
+            )
+            generic_outputs: list[str] = []
+            while idx < total_entries and entries[idx].get("type") == "GENERIC":
+                gen_content = entries[idx].get("content")
+                generic_outputs.append(gen_content if isinstance(gen_content, str) else "")
+                idx += 1
 
-                if has_content:
-                    pending_transient_retries = _flush_transient_retries(
-                        pending_transient_retries,
-                        blocks,
-                        tool_group,
-                        is_zh=resolved_zh,
-                    )
-                    if tool_group:
-                        blocks.append("\n".join(tool_group))
-                        tool_group.clear()
-                    assert isinstance(raw_content, str)
-                    blocks.append(format_transcript_markdown_ansi(raw_content))
-        if tool_group:
-            blocks.append("\n".join(tool_group))
-            tool_group.clear()
-        pending_transient_retries = _flush_transient_retries(
-            pending_transient_retries,
-            blocks,
-            tool_group,
-            is_zh=resolved_zh,
-        )
-        if blocks:
-            return "\n\n".join(blocks)
-    return ""
+            for call_idx, call in enumerate(valid_calls):
+                bullet = format_transcript_tool_call(call, server_name=server_name)
+                if not bullet:
+                    continue
+                pending_transient_retries = _flush_transient_retries(
+                    pending_transient_retries, blocks, tool_group, is_zh=is_zh
+                )
+                raw_out = generic_outputs[call_idx] if call_idx < len(generic_outputs) else ""
+                detail_lines = format_tool_call_detail_lines(call, raw_out)
+                marker = next_fold(detail_lines) if detail_lines else ""
+                tool_group.append(f"{marker}{bullet if marker else bullet.removeprefix('  ')}")
+
+            if has_content:
+                pending_transient_retries = _flush_transient_retries(
+                    pending_transient_retries, blocks, tool_group, is_zh=is_zh
+                )
+                if tool_group:
+                    blocks.append("\n".join(tool_group))
+                    tool_group.clear()
+                assert isinstance(raw_content, str)
+                blocks.append(format_transcript_markdown_ansi(raw_content))
+    if tool_group:
+        blocks.append("\n".join(tool_group))
+        tool_group.clear()
+    _flush_transient_retries(pending_transient_retries, blocks, tool_group, is_zh=is_zh)
+    return "\n\n".join(blocks) if blocks else ""
 
 
 def extract_thinking_headline(raw_thinking: str) -> str:

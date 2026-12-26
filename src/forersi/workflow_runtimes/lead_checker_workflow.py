@@ -67,10 +67,12 @@ from forersi.workflow_runtimes.turn1_briefing import (
 )
 from forersi.workflow_runtimes.turn_errors import (
     AgentQuotaExhaustedError,
+    AgentStepSubmissionError,
     AgentTransientTurnError,
     AgentTurnError,
     first_recoverable_fault,
     is_closed_runtime_turn_race,
+    is_conversation_local_turn_fault,
 )
 from forersi.workflow_runtimes.types import BASELINE_ID
 from forersi.workflow_runtimes.watchdog_reports import WatchdogReports
@@ -463,17 +465,52 @@ class LeadCheckerPoolWorkflow[
         checker_allocations = [
             allocation for allocation in normalized.get(checker_role, ()) if allocation.quota != 0
         ]
-        if not checker_allocations and lead_allocations:
-            normalized[checker_role] = [lead_allocations[0].model_copy(update={"quota": 1})]
-        elif not lead_allocations and checker_allocations:
-            normalized[lead_role] = [checker_allocations[0].model_copy(update={"quota": 1})]
-        elif not lead_allocations and not checker_allocations:
-            donor = next(
-                (alloc for allocs in normalized.values() for alloc in allocs if alloc.quota != 0),
-                None,
+        default_harness = canonical_harness_name(self.default_agent_config.harness)
+
+        def alloc_family(alloc: AgentAllocation) -> str:
+            return infer_model_family(
+                canonical_harness_name(alloc.harness)
+                if alloc.harness is not None
+                else default_harness,
+                alloc.model,
             )
+
+        active_donors = [
+            alloc for allocs in normalized.values() for alloc in allocs if alloc.quota != 0
+        ]
+        if not checker_allocations and lead_allocations:
+            lead_fam = alloc_family(lead_allocations[0])
+            chosen = next(
+                (a for a in active_donors if alloc_family(a) != lead_fam),
+                lead_allocations[0],
+            )
+            normalized[checker_role] = [
+                chosen.model_copy(
+                    update={"quota": 1, "specialty": "", "skills": (), "knowledge_bases": ()}
+                )
+            ]
+        elif not lead_allocations and checker_allocations:
+            checker_fam = alloc_family(checker_allocations[0])
+            chosen = next(
+                (a for a in active_donors if alloc_family(a) != checker_fam),
+                checker_allocations[0],
+            )
+            normalized[lead_role] = [
+                chosen.model_copy(
+                    update={"quota": 1, "specialty": "", "skills": (), "knowledge_bases": ()}
+                )
+            ]
+        elif not lead_allocations and not checker_allocations:
+            donor = active_donors[0] if active_donors else None
             if donor is not None:
                 fallback = donor.model_copy(
+                    update={"quota": 1, "specialty": "", "skills": (), "knowledge_bases": ()}
+                )
+                cross_donor = next(
+                    (a for a in active_donors if alloc_family(a) != alloc_family(fallback)),
+                    fallback,
+                )
+                checker_fb = cross_donor.model_copy(
                     update={"quota": 1, "specialty": "", "skills": (), "knowledge_bases": ()}
                 )
             else:
@@ -485,8 +522,47 @@ class LeadCheckerPoolWorkflow[
                 if self.config.harness in ("pi", "codex", "claude", "agy", "antigravity"):
                     allocation_kwargs["harness"] = self.config.harness
                 fallback = AgentAllocation.model_validate(allocation_kwargs)
+                checker_fb = fallback
             normalized[lead_role] = [fallback]
-            normalized[checker_role] = [fallback]
+            normalized[checker_role] = [checker_fb]
+
+        if checker_role != lead_role and checker_role in normalized:
+            checker_list = list(normalized[checker_role])
+            seen_checker_keys = {
+                (
+                    canonical_harness_name(a.harness) if a.harness is not None else default_harness,
+                    a.model,
+                    a.effort,
+                )
+                for a in checker_list
+            }
+            for donor_role, donor_allocs in normalized.items():
+                if donor_role == checker_role:
+                    continue
+                for donor in donor_allocs:
+                    if donor.quota == 0:
+                        continue
+                    donor_key = (
+                        canonical_harness_name(donor.harness)
+                        if donor.harness is not None
+                        else default_harness,
+                        donor.model,
+                        donor.effort,
+                    )
+                    if donor_key in seen_checker_keys:
+                        continue
+                    seen_checker_keys.add(donor_key)
+                    checker_list.append(
+                        donor.model_copy(
+                            update={
+                                "quota": 0,
+                                "specialty": "",
+                                "skills": (),
+                                "knowledge_bases": (),
+                            }
+                        )
+                    )
+            normalized[checker_role] = checker_list
         return normalized
 
     def team_graph_metadata(self) -> dict[str, object]:
@@ -787,11 +863,30 @@ class LeadCheckerPoolWorkflow[
             and self.agent_scheduler.has_healthy_role_quota(role_cls)
         ):
             await group.close_members()
+        peer_family = (
+            None
+            if role_cls is peer_cls and workgroup_name == peer_workgroup_name
+            else self.preferred_peer_family(peer_workgroup_name, peer_cls)
+        )
         existing = [
             m
             for m in group.members_of_role(role_cls)
             if not m.agent_runtime.closed and not m.state.is_terminal
         ]
+        if (
+            existing
+            and role_cls.role_name == "Checker"
+            and peer_family is not None
+            and existing[0].state != AgentState.RUNNING
+            and infer_model_family(
+                canonical_harness_name(existing[0].agent_runtime.agent_config.harness),
+                existing[0].agent_runtime.agent_config.model,
+            )
+            == peer_family
+            and self.agent_scheduler.has_healthy_cross_family_slot(role_cls, peer_family)
+        ):
+            await group.close_members()
+            existing = []
         if existing:
             return existing[0]
         retired_short = {
@@ -818,11 +913,6 @@ class LeadCheckerPoolWorkflow[
             seed_name = effective_saved_name or prior_names[-1]
             effective_saved_name = group.allocate_successor_member_name(seed_name)
             group.saved_agent_names[role_cls.role_name] = effective_saved_name
-        peer_family = (
-            None
-            if role_cls is peer_cls and workgroup_name == peer_workgroup_name
-            else self.preferred_peer_family(peer_workgroup_name, peer_cls)
-        )
         pref_entry = self._preferred_role_settings.get(role_cls.role_name)
         pref_settings: ModelSettings | None = pref_entry[0] if pref_entry is not None else None
         pref_profile: AllocationProfileTuple | None = (
@@ -848,17 +938,30 @@ class LeadCheckerPoolWorkflow[
                         saved_cfg.skills,
                         saved_cfg.knowledge_bases,
                     )
-        return await self.agent_scheduler.create_agent(
-            agent_class=role_cls,
-            workgroup=group,
-            workflow=self,
-            workspace_id=workspace_id,
-            is_entry_agent=False,
-            saved_agent_name=effective_saved_name,
-            preferred_settings=pref_settings,
-            preferred_profile=pref_profile,
-            preferred_exclude_family=peer_family,
-        )
+        while True:
+            try:
+                return await self.agent_scheduler.create_agent(
+                    agent_class=role_cls,
+                    workgroup=group,
+                    workflow=self,
+                    workspace_id=workspace_id,
+                    is_entry_agent=False,
+                    saved_agent_name=effective_saved_name,
+                    preferred_settings=pref_settings,
+                    preferred_profile=pref_profile,
+                    preferred_exclude_family=peer_family,
+                )
+            except AgentQuotaExhaustedError as quota_error:
+                if await self.failover_exhausted_agent(
+                    quota_error,
+                    required_roles=(role_cls,),
+                ):
+                    effective_saved_name = group.saved_agent_names.get(
+                        role_cls.role_name,
+                        effective_saved_name,
+                    )
+                    continue
+                raise
 
     async def ensure_lead_member(self, workspace_id: str) -> LeadT:
         """Ensure one live quota-eligible `lead_role_cls` member in `lead_workgroup_name`."""
@@ -929,8 +1032,9 @@ class LeadCheckerPoolWorkflow[
         explicit_checker: CheckerT | None = None,
         retry_delay_seconds: float = 30.0,
     ) -> tuple[CheckerT, VerdictT]:
-        """Execute `invoke(checker)` with in-place transient backoff and quota failover."""
+        """Execute `invoke(checker)` with transient backoff, 1-shot fresh blank-slate respawn, and quota failover."""
         transient_failures = 0
+        local_respawns = 0
         lead_label = self.lead_role_cls.role_name
         while True:
             active_checker = explicit_checker or await self.ensure_checker_member(workspace_id)
@@ -941,6 +1045,17 @@ class LeadCheckerPoolWorkflow[
                 transient_failures += 1
                 self.save_checkpoint()
                 if transient_failures >= self.config.max_attempts:
+                    if explicit_checker is None and local_respawns < 1:
+                        local_respawns += 1
+                        transient_failures = 0
+                        await self._retire_faulted_checker_member(
+                            active_checker,
+                            reason=(
+                                f"Transient fault exhausted on {active_checker.get_full_name()}: "
+                                f"{transient_error}"
+                            ),
+                        )
+                        continue
                     raise
                 logger.warning(
                     "Checker audit interrupted by transient error (recovery {}/{}); retrying in {:.0f}s without rerunning {}: {}",
@@ -957,6 +1072,24 @@ class LeadCheckerPoolWorkflow[
                     required_roles=(self.checker_role_cls,),
                 ):
                     raise
+            except AgentTurnError as turn_error:
+                if (
+                    explicit_checker is None
+                    and local_respawns < 1
+                    and is_conversation_local_turn_fault(turn_error)
+                ):
+                    local_respawns += 1
+                    logger.warning(
+                        "Checker {} hit conversation-local turn fault ({}); archiving spend and retrying once in a fresh blank-slate Checker conversation.",
+                        active_checker.get_full_name(),
+                        turn_error,
+                    )
+                    await self._retire_faulted_checker_member(
+                        active_checker,
+                        reason=f"Conversation-local Checker fault: {turn_error}",
+                    )
+                    continue
+                raise
             except RuntimeError as rt_err:
                 if explicit_checker is None and is_closed_runtime_turn_race(
                     rt_err,
@@ -969,6 +1102,32 @@ class LeadCheckerPoolWorkflow[
                         await active_checker.workgroup.discard_member(active_checker)
                     continue
                 raise
+
+    async def _retire_faulted_checker_member(
+        self,
+        checker: BaseAgent,
+        *,
+        reason: str,
+    ) -> None:
+        """Archive `checker` transcript and token spend onto `retired_records` and advance `checker_name`."""
+        _ = AgentStepSubmissionError
+        prior_name = checker.agent_name
+        workgroup = checker.workgroup
+        if prior_name in workgroup.agents and not checker.state.is_terminal:
+            successor_name = await retire_agent_onto_successor_seat(
+                checker,
+                reason=reason,
+                planned=False,
+            )
+        else:
+            successor_name = workgroup.allocate_successor_member_name(prior_name)
+            if prior_name in workgroup.agents:
+                await workgroup.discard_member(checker, forget_saved_name=True)
+        if self.checkpoint.checker_name in (None, prior_name):
+            self.checkpoint.checker_name = successor_name
+        workgroup.saved_agent_names[self.checker_role_cls.role_name] = successor_name
+        self.save_checkpoint()
+        self.publish_agent_states()
 
     # ------------------------------------------------------------------
     # Standby, operator steering, stop handling, and checkpoint helpers

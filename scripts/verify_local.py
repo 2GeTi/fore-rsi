@@ -14,7 +14,7 @@ Usage:
     uv run --no-sync python scripts/verify_local.py --skip-wheel-e2e     # pre-commit only (fast check)
     uv run --no-sync python scripts/verify_local.py --hygiene-only       # pre-commit repo hygiene hook
     uv run --no-sync python scripts/verify_local.py --pulse              # <2s host watermark, live register, base->current footprint & standards
-    uv run --no-sync python scripts/verify_local.py --pulse --export-handoff /tmp/handoff.md
+    uv run --no-sync python scripts/verify_local.py --pulse --export-handoff tmp/handoff.md
 """
 
 from __future__ import annotations
@@ -77,6 +77,7 @@ RSYNC_EXCLUDES: tuple[str, ...] = (
     "/outputs",
     "/cache",
     "/local",
+    "/tmp",
     "/tasks/local",
     "*.local.md",
     "/terminal/target",
@@ -236,7 +237,7 @@ def run_full_local_verification(
           +-- remote configured & SSH reachable --> run_remote_verification (parallel /dev/shm + shared cache)
           +-- explicit --remote unreachable     --> fail immediately (exit code 1)
           +-> local or offline fallback         --> ensure_worktree_dependencies_installed
-                                                    --> acquire_global_verify_lock (/tmp/forersi-verify-local.lock)
+                                                    --> acquire_global_verify_lock (<repo>/tmp/forersi-verify-local.lock)
                                                     --> pre-commit + clean-room wheel + twine + pytest tests/
                                                     --> cleanup_temporary_build_dirs + clean-tree check
     """
@@ -276,7 +277,7 @@ def run_full_local_verification(
     if bootstrap_code is not None:
         return bootstrap_code
 
-    with acquire_global_verify_lock():
+    with acquire_global_verify_lock(resolved_root):
         verify_env = build_verification_env(include_terminal_hooks=include_terminal_hooks)
         if not include_terminal_hooks:
             scope_label = (
@@ -383,7 +384,7 @@ def check_repo_hygiene(root_directory: Path) -> list[str]:
     violations: list[str] = []
     python_and_template_targets = [
         target
-        for rel in ("src/forersi", "scripts", "tests", "knowledge_bases")
+        for rel in ("src/forersi", "scripts", "tests", "knowledge")
         if (target := (resolved_root / rel)).exists()
     ]
     hygiene_report = check_workflow_hygiene(
@@ -423,7 +424,7 @@ def check_spdx_headers(resolved_root: Path) -> list[str]:
         ("scripts", (".py",)),
         ("tests", (".py",)),
         ("docs", (".md",)),
-        ("knowledge_bases", (".md", ".py")),
+        ("knowledge", (".md", ".py")),
         ("src/forersi/workflows/principles", (".md",)),
         ("terminal/src/client/shell/sidebar_fore_rsi", (".rs",)),
     )
@@ -531,7 +532,7 @@ def check_bilingual_counterparts(resolved_root: Path) -> list[str]:
                 violations.append(
                     f"`{rel_path}` is missing its bilingual counterpart `{rel_counterpart}`."
                 )
-    for top_dir in ("skills", "knowledge_bases"):
+    for top_dir in ("skills", "knowledge"):
         readme_en = resolved_root / top_dir / "README.md"
         readme_zh = resolved_root / top_dir / "README_zh.md"
         if readme_en.is_file() and not readme_zh.is_file():
@@ -1329,37 +1330,42 @@ def run_remote_verification(
                 for rel in git_files
                 if (resolved_root / rel).exists() or (resolved_root / rel).is_symlink()
             ]
-            with tempfile.TemporaryDirectory(prefix="forersi-rsync-") as sync_tmp:
-                list_path = Path(sync_tmp) / ".forersi-sync-list.nul"
-                list_path.write_bytes(
-                    b"\0".join(p.encode("utf-8", errors="surrogateescape") for p in live_files)
-                    + b"\0"
-                )
-                synced = subprocess.run(
-                    [
-                        "rsync",
-                        "-az",
-                        "--from0",
-                        f"--files-from={list_path}",
-                        f"{resolved_root}/",
-                        f"{target.host}:{remote_workspace}/",
-                    ],
-                    stdin=subprocess.DEVNULL,
-                    check=False,
-                    creationflags=subprocess_background_flags(),
-                )
-                if synced.returncode == 0:
+            sync_tmp_parent = resolve_local_verify_tmp_root(resolved_root)
+            sync_tmp_parent.mkdir(parents=True, exist_ok=True)
+            try:
+                with tempfile.TemporaryDirectory(prefix="rsync-", dir=sync_tmp_parent) as sync_tmp:
+                    list_path = Path(sync_tmp) / ".forersi-sync-list.nul"
+                    list_path.write_bytes(
+                        b"\0".join(p.encode("utf-8", errors="surrogateescape") for p in live_files)
+                        + b"\0"
+                    )
                     synced = subprocess.run(
                         [
                             "rsync",
                             "-az",
-                            str(list_path),
-                            f"{target.host}:{remote_workspace}/.forersi-sync-list.nul",
+                            "--from0",
+                            f"--files-from={list_path}",
+                            f"{resolved_root}/",
+                            f"{target.host}:{remote_workspace}/",
                         ],
                         stdin=subprocess.DEVNULL,
                         check=False,
                         creationflags=subprocess_background_flags(),
                     )
+                    if synced.returncode == 0:
+                        synced = subprocess.run(
+                            [
+                                "rsync",
+                                "-az",
+                                str(list_path),
+                                f"{target.host}:{remote_workspace}/.forersi-sync-list.nul",
+                            ],
+                            stdin=subprocess.DEVNULL,
+                            check=False,
+                            creationflags=subprocess_background_flags(),
+                        )
+            finally:
+                prune_empty_local_tmp_root(sync_tmp_parent, resolved_root)
         else:
             rsync_command = [
                 "rsync",
@@ -1580,24 +1586,75 @@ def resolve_local_build_cache_root() -> Path | None:
     return cache_base / "forersi" / "worktree-build"
 
 
-def resolve_local_verify_lock_path() -> Path:
-    """Return a `TMPDIR`-invariant local lockfile path shared across all shells and harnesses."""
+def resolve_local_verify_tmp_root(
+    repository_root: Path,
+    *,
+    shared_across_worktrees: bool = False,
+) -> Path:
+    """Return `<repo_root>/tmp` for local repo/worktree runs, or `$TMPDIR` on remote/CI runs."""
+    resolved = repository_root.expanduser().resolve()
+    if is_ci_environment() or os.environ.get(VERIFY_REMOTE_ACTIVE_ENV_VAR) == "1":
+        return Path(tempfile.gettempdir())
+    if shared_across_worktrees and shutil.which("git") is not None and (resolved / ".git").exists():
+        common_probe = subprocess.run(
+            ["git", "rev-parse", "--path-format=absolute", "--git-common-dir"],
+            cwd=str(resolved),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            check=False,
+            creationflags=subprocess_background_flags(),
+        )
+        if common_probe.returncode == 0 and common_probe.stdout.strip():
+            common_dir = Path(common_probe.stdout.strip().splitlines()[0]).resolve()
+            if common_dir.name == ".git" and (common_dir.parent / "pyproject.toml").is_file():
+                return common_dir.parent / "tmp"
+            wt_probe = subprocess.run(
+                ["git", "-C", str(common_dir), "config", "--get", "core.worktree"],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                check=False,
+                creationflags=subprocess_background_flags(),
+            )
+            if wt_probe.returncode == 0 and wt_probe.stdout.strip():
+                primary_root = (common_dir / wt_probe.stdout.strip().splitlines()[0]).resolve()
+                if (primary_root / "pyproject.toml").is_file():
+                    return primary_root / "tmp"
+    if (resolved / "pyproject.toml").is_file() or (resolved / ".git").exists():
+        return resolved / "tmp"
+    return Path(tempfile.gettempdir())
+
+
+def prune_empty_local_tmp_root(tmp_root: Path, repository_root: Path) -> None:
+    """Remove `<repo_root>/tmp` only when empty after child cleanup."""
+    repo_tmp = repository_root.expanduser().resolve() / "tmp"
+    if tmp_root.resolve() != repo_tmp:
+        return
+    with suppress(OSError):
+        if repo_tmp.is_dir() and not any(repo_tmp.iterdir()):
+            repo_tmp.rmdir()
+
+
+def resolve_local_verify_lock_path(repository_root: Path = REPO_ROOT) -> Path:
+    """Return a `TMPDIR`-invariant local lockfile path under `<primary_repo>/tmp/`."""
+    local_tmp = resolve_local_verify_tmp_root(repository_root, shared_across_worktrees=True)
+    if local_tmp != Path(tempfile.gettempdir()):
+        return local_tmp / "forersi-verify-local.lock"
     if os.name == "nt":
         cache_base = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData" / "Local"))
         return cache_base / "forersi" / "Cache" / "forersi-verify-local.lock"
-    if Path("/tmp").is_dir():
-        return Path("/tmp/forersi-verify-local.lock")
-    return Path(tempfile.gettempdir()) / "forersi-verify-local.lock"
+    return local_tmp / "forersi-verify-local.lock"
 
 
 @contextmanager
-def acquire_global_verify_lock() -> Generator[None]:
+def acquire_global_verify_lock(repository_root: Path = REPO_ROOT) -> Generator[None]:
     """Serialize heavy `verify_local.py` runs across local worktrees to prevent RAM/swap exhaustion."""
     if is_ci_environment() or os.environ.get(VERIFY_LOCK_HELD_ENV_VAR) == "1":
         yield
         return
 
-    lock_path = resolve_local_verify_lock_path()
+    lock_path = resolve_local_verify_lock_path(repository_root)
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     if os.name == "nt":
         import msvcrt
@@ -1674,61 +1731,68 @@ def run_wheel_and_e2e_steps(
     verify_env: Mapping[str, str],
 ) -> bool:
     """Build a clean-room wheel, validate metadata with `twine`, and run the isolated E2E suite."""
-    with tempfile.TemporaryDirectory(prefix="forersi-wheel-verify-") as wheel_out_dir:
-        dist_dir = Path(wheel_out_dir).resolve()
-        if not run_step(
-            "wheel-build",
-            ("uv", "build", "--wheel", "--out-dir", str(dist_dir)),
-            cwd=resolved_root,
-            env=verify_env,
-        ):
-            return False
-        wheels = sorted(dist_dir.glob("*.whl"))
-        if not wheels:
-            sys.stderr.write("FAILED [wheel-build] no .whl produced\n")
-            return False
-        if not run_step(
-            "twine-check",
-            ("uvx", "twine", "check", "--strict", *(str(wheel) for wheel in wheels)),
-            cwd=resolved_root,
-            env=verify_env,
-        ):
-            return False
-        pytest_cache = dist_dir / "pytest-cache"
-        pytest_workers = resolve_pytest_worker_count(verify_env)
-        xdist_with_args = ("--with", "pytest-xdist") if pytest_workers > 1 else ()
-        xdist_run_args = (
-            ("-n", str(pytest_workers), "--dist", "loadfile") if pytest_workers > 1 else ()
-        )
-        return run_step(
-            "pytest-suite",
-            (
-                "uv",
-                "run",
-                "--isolated",
-                "--no-project",
-                "--reinstall-package",
-                "forersi",
-                "--python",
-                "3.13",
-                "--with",
-                str(wheels[0].resolve()),
-                "--with",
-                "pytest",
-                "--with",
-                "pytest-asyncio",
-                *xdist_with_args,
-                "pytest",
-                "-c",
-                str((resolved_root / "pyproject.toml").resolve()),
-                "-o",
-                f"cache_dir={pytest_cache}",
-                *xdist_run_args,
-                str((resolved_root / "tests").resolve()),
-            ),
-            cwd=Path(tempfile.gettempdir()),
-            env=verify_env,
-        )
+    tmp_parent = resolve_local_verify_tmp_root(resolved_root)
+    tmp_parent.mkdir(parents=True, exist_ok=True)
+    try:
+        with tempfile.TemporaryDirectory(prefix="wheel-verify-", dir=tmp_parent) as wheel_out_dir:
+            dist_dir = Path(wheel_out_dir).resolve()
+            clean_cwd = dist_dir / "cwd"
+            clean_cwd.mkdir(parents=True, exist_ok=True)
+            if not run_step(
+                "wheel-build",
+                ("uv", "build", "--wheel", "--out-dir", str(dist_dir)),
+                cwd=resolved_root,
+                env=verify_env,
+            ):
+                return False
+            wheels = sorted(dist_dir.glob("*.whl"))
+            if not wheels:
+                sys.stderr.write("FAILED [wheel-build] no .whl produced\n")
+                return False
+            if not run_step(
+                "twine-check",
+                ("uvx", "twine", "check", "--strict", *(str(wheel) for wheel in wheels)),
+                cwd=resolved_root,
+                env=verify_env,
+            ):
+                return False
+            pytest_cache = dist_dir / "pytest-cache"
+            pytest_workers = resolve_pytest_worker_count(verify_env)
+            xdist_with_args = ("--with", "pytest-xdist") if pytest_workers > 1 else ()
+            xdist_run_args = (
+                ("-n", str(pytest_workers), "--dist", "loadfile") if pytest_workers > 1 else ()
+            )
+            return run_step(
+                "pytest-suite",
+                (
+                    "uv",
+                    "run",
+                    "--isolated",
+                    "--no-project",
+                    "--reinstall-package",
+                    "forersi",
+                    "--python",
+                    "3.13",
+                    "--with",
+                    str(wheels[0].resolve()),
+                    "--with",
+                    "pytest",
+                    "--with",
+                    "pytest-asyncio",
+                    *xdist_with_args,
+                    "pytest",
+                    "-c",
+                    str((resolved_root / "pyproject.toml").resolve()),
+                    "-o",
+                    f"cache_dir={pytest_cache}",
+                    *xdist_run_args,
+                    str((resolved_root / "tests").resolve()),
+                ),
+                cwd=clean_cwd,
+                env=verify_env,
+            )
+    finally:
+        prune_empty_local_tmp_root(tmp_parent, resolved_root)
 
 
 def resolve_pytest_worker_count(verify_env: Mapping[str, str]) -> int:

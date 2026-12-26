@@ -6,10 +6,8 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import os
 import subprocess
-import tempfile
 from collections.abc import Callable, Coroutine, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field
@@ -18,12 +16,16 @@ from typing import Any
 
 from loguru import logger
 
-from forersi.agent_runtimes.base_runtime import AGENT_STATE_METADATA_KEY, member_pane_key
+from forersi.agent_runtimes.base_runtime import (
+    AGENT_STATE_METADATA_KEY,
+    member_pane_key,
+    parse_member_pane_key,
+)
 from forersi.agent_runtimes.saved_transcript import (
     discover_saved_members,
-    format_dormant_member_transcript,
-    list_saved_member_transcript_files,
+    member_transcript_signature,
     resolve_external_session_member_roster,
+    sync_dormant_member_pane,
     workgroup_order,
 )
 from forersi.config import UiLanguage, WorkflowConfig
@@ -33,6 +35,8 @@ from forersi.ui.tui.coordinator_attach import (
 )
 from forersi.ui.tui.tui_runner import inside_forersi_pane
 from forersi.utils.terminal import (
+    PANE_FOCUS_EVENTS,
+    PANE_FOCUS_SUBSCRIPTIONS,
     call_terminal_rpc,
     can_subscribe_terminal_events,
     ensure_terminal_pane,
@@ -45,7 +49,6 @@ from forersi.workflow_runtimes.session_location import read_session_workflow_rec
 from .subworkflow_sessions import (
     InnerSessionSummary,
     file_stat_signature,
-    harnesses_tree_signature,
 )
 
 __all__ = [
@@ -131,11 +134,11 @@ class InnerSessionPaneRegistry:
             try:
                 async for envelope in subscribe_terminal_events(
                     terminal_session,
-                    [{"type": "pane.focused"}, {"type": "pane.closed"}],
+                    PANE_FOCUS_SUBSCRIPTIONS,
                 ):
                     if self.closed:
                         return
-                    if envelope.get("event") in ("pane_focused", "pane_closed"):
+                    if envelope.get("event") in PANE_FOCUS_EVENTS:
                         await on_focus_change()
             except asyncio.CancelledError:
                 raise
@@ -182,7 +185,7 @@ class InnerSessionPaneRegistry:
         if not workspace_id:
             self.reconciled_server_panes = True
             return
-        working_directory = Path(tempfile.gettempdir())
+        working_directory = root_session_directory.resolve()
         active_session_names = {
             session.name for session in inner_sessions if session.directory.is_dir()
         }
@@ -245,10 +248,14 @@ class InnerSessionPaneRegistry:
                 continue
 
             states_signature = file_stat_signature(states_file)
-            harnesses_signature = harnesses_tree_signature(harnesses_directory)
-            transcript_signatures = read_member_transcript_signatures(
-                states_file,
-                has_states=(states_signature is not None and not is_ssh_mirror),
+            harnesses_signature = _fast_harnesses_roster_signature(harnesses_directory)
+            inner_prefix = f"forersi.inner.{inner_session.name}."
+            viewed_inner_keys = tuple(
+                sorted(
+                    k
+                    for k, (pid, _, _) in panes_by_key.items()
+                    if k.startswith(inner_prefix) and pid and pid in viewed_pane_ids
+                )
             )
             coord_pane_key = (
                 f"forersi.inner.{inner_session.name}.{member_pane_key('global', 'coordinator')}"
@@ -260,17 +267,50 @@ class InnerSessionPaneRegistry:
                 and existing_coord[0]
                 and existing_coord[0] in viewed_pane_ids
             )
-            combined_signature = (
-                inner_session.live,
-                inner_session.state,
-                coord_attach_live,
-                states_signature,
-                harnesses_signature,
-                transcript_signatures,
+            is_zh = language == "zh"
+            viewed_members: list[tuple[str, str]] = []
+            for viewed_key in viewed_inner_keys:
+                parsed_pair = parse_member_pane_key(viewed_key.removeprefix(inner_prefix))
+                if parsed_pair is not None and not (
+                    coord_attach_live and parsed_pair == ("global", "coordinator")
+                ):
+                    viewed_members.append(parsed_pair)
+            viewed_transcript_sigs: dict[tuple[str, str], tuple[object, ...]] = (
+                await asyncio.to_thread(
+                    _collect_member_transcript_signatures,
+                    session_directory,
+                    viewed_members,
+                    is_zh=is_zh,
+                )
+                if viewed_members
+                else {}
             )
             mounted_state = self.sessions.setdefault(
                 inner_session.name,
                 MountedInnerSessionPanes(),
+            )
+            inactive_transcript_sigs: (
+                tuple[tuple[tuple[str, str], tuple[object, ...]], ...] | None
+            ) = (
+                await asyncio.to_thread(
+                    _collect_inactive_session_transcript_signatures,
+                    session_directory,
+                    is_zh=is_zh,
+                )
+                if not inner_session.live
+                else None
+            )
+            combined_signature = (
+                inner_session.live,
+                inner_session.state,
+                coord_attach_live,
+                viewed_inner_keys,
+                states_signature,
+                harnesses_signature,
+                language,
+                tuple(sorted(viewed_transcript_sigs.items()))
+                if inner_session.live
+                else inactive_transcript_sigs,
             )
             mounted_panes_intact = all(
                 panes_by_key.get(pane_key, ("", "", True))[1] == terminal_id
@@ -286,6 +326,7 @@ class InnerSessionPaneRegistry:
                 session_live=inner_session.live,
                 saved_pairs=saved_pairs,
             )
+            inactive_sig_lookup = dict(inactive_transcript_sigs) if inactive_transcript_sigs else {}
             all_mounted = True
             active_pane_keys: set[str] = set()
             for (
@@ -317,29 +358,28 @@ class InnerSessionPaneRegistry:
                 existing_pane = panes_by_key.get(pane_key)
                 existing_pane_id = existing_pane[0] if existing_pane is not None else ""
                 existing_dormant = existing_pane[2] if existing_pane is not None else True
-                attach_live_now = bool(
-                    is_live_coordinator and existing_pane_id and existing_pane_id in viewed_pane_ids
-                )
-                transcript_signature: object = (
-                    file_stat_signature(Path(transcript_path))
-                    if (transcript_path and not is_ssh_mirror)
-                    else None
-                )
-                if transcript_signature is None and not attach_live_now:
-                    saved_files = await asyncio.to_thread(
-                        list_saved_member_transcript_files,
-                        session_directory,
-                        workgroup_name,
-                        agent_name,
-                    )
-                    transcript_signature = (
-                        len(saved_files),
-                        *(file_stat_signature(path) for path in saved_files[-4:]),
-                    )
+                is_pane_viewed = bool(existing_pane_id and existing_pane_id in viewed_pane_ids)
+                attach_live_now = bool(is_live_coordinator and is_pane_viewed)
+                hydrate_full_dormant = (not inner_session.live) or is_pane_viewed
+                transcript_signature: object = None
+                if hydrate_full_dormant and not attach_live_now:
+                    pair = (workgroup_name, agent_name)
+                    transcript_signature = viewed_transcript_sigs.get(
+                        pair
+                    ) or inactive_sig_lookup.get(pair)
+                    if transcript_signature is None:
+                        transcript_signature = await asyncio.to_thread(
+                            member_transcript_signature,
+                            session_directory,
+                            workgroup_name,
+                            agent_name,
+                            is_zh=is_zh,
+                        )
                 member_signature = (
                     inner_session.live,
                     is_live_coordinator,
                     attach_live_now,
+                    hydrate_full_dormant,
                     member_state,
                     model_badge,
                     language,
@@ -378,28 +418,26 @@ class InnerSessionPaneRegistry:
                             dormant=False,
                         )
                     else:
-                        live_headless = inner_session.live and (
-                            member_state == "running" or is_live_coordinator
-                        )
-                        rendered_transcript = await asyncio.to_thread(
-                            format_dormant_member_transcript,
-                            session_directory,
-                            workgroup_name,
-                            agent_name,
-                            model_label=model_badge,
-                            live_headless=live_headless,
-                        )
-                        pane_location = await ensure_terminal_pane(
+                        pane_location = await sync_dormant_member_pane(
                             terminal_session,
-                            key=pane_key,
+                            pane_key=pane_key,
                             working_directory=working_directory,
                             workspace_id=workspace_id,
                             label=f"{inner_session.name}:{workgroup_name}/{agent_name}",
                             tokens=pane_tokens,
-                            dormant=True,
-                            dormant_text=rendered_transcript,
+                            session_directory=session_directory,
+                            workgroup_name=workgroup_name,
+                            agent_name=agent_name,
+                            model_label=model_badge,
+                            live_headless=inner_session.live
+                            and (member_state == "running" or is_live_coordinator),
+                            hydrate_full=hydrate_full_dormant,
+                            existing_pane_id=existing_pane_id,
+                            existing_terminal_id=existing_pane[1] if existing_pane else None,
+                            existing_dormant_ready=server_matches_mode
+                            and existing_pane is not None,
                         )
-                    mounted_state.pane_terminals[pane_key] = pane_location["terminal_id"]
+                    mounted_state.pane_terminals[pane_key] = str(pane_location["terminal_id"])
                     mounted_state.member_signatures[workgroup_name, agent_name] = member_signature
                 except (OSError, subprocess.CalledProcessError) as error:
                     all_mounted = False
@@ -463,24 +501,45 @@ async def remove_server_pane(terminal_session: str, pane_key: str, terminal_id: 
             )
 
 
-def read_member_transcript_signatures(
-    states_file: Path,
+def _fast_harnesses_roster_signature(harnesses_directory: Path) -> tuple[object, ...] | None:
+    """Build a `<0.5ms` shallow directory signature detecting member creation/rotation without full `os.walk`."""
+    if not harnesses_directory.is_dir():
+        return None
+    sigs: list[tuple[str, int, int]] = []
+    with suppress(OSError):
+        for subdir in sorted(harnesses_directory.iterdir()):
+            if not subdir.is_dir():
+                continue
+            for probe in (subdir, subdir / "conversations", subdir / "projects" / "agents"):
+                with suppress(OSError):
+                    st = probe.stat()
+                    sigs.append(
+                        (str(probe.relative_to(harnesses_directory)), st.st_mtime_ns, st.st_size)
+                    )
+    return tuple(sigs)
+
+
+def _collect_member_transcript_signatures(
+    session_directory: Path,
+    members: Sequence[tuple[str, str]],
     *,
-    has_states: bool,
-) -> tuple[tuple[str, tuple[int, int] | None], ...]:
-    """Extract `(transcript_path, file_stat_signature)` tuples from `agent_states.json`."""
-    if not has_states:
-        return ()
-    try:
-        loaded = json.loads(states_file.read_text(encoding="utf-8"))
-    except (OSError, UnicodeError, json.JSONDecodeError):
-        return ()
-    if not isinstance(loaded, Mapping):
-        return ()
-    signatures: list[tuple[str, tuple[int, int] | None]] = []
-    for entry in loaded.get("members", ()) or ():
-        if isinstance(entry, Mapping):
-            transcript_path = str(entry.get("transcript_path") or "").strip()
-            if transcript_path:
-                signatures.append((transcript_path, file_stat_signature(Path(transcript_path))))
-    return tuple(signatures)
+    is_zh: bool,
+) -> dict[tuple[str, str], tuple[object, ...]]:
+    """Compute real on-disk transcript signatures for `members` across local and `--ssh` mirrors."""
+    return {
+        pair: member_transcript_signature(session_directory, pair[0], pair[1], is_zh=is_zh)
+        for pair in dict.fromkeys(members)
+    }
+
+
+def _collect_inactive_session_transcript_signatures(
+    session_directory: Path,
+    *,
+    is_zh: bool,
+) -> tuple[tuple[tuple[str, str], tuple[object, ...]], ...]:
+    """Compute sorted on-disk transcript signatures across all saved members of a stopped session."""
+    saved = sorted(discover_saved_members(session_directory))
+    return tuple(
+        (pair, member_transcript_signature(session_directory, pair[0], pair[1], is_zh=is_zh))
+        for pair in saved
+    )

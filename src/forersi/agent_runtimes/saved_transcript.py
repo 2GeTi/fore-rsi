@@ -10,7 +10,7 @@ import base64
 import json
 import re
 import sqlite3
-import tempfile
+import threading
 from collections import OrderedDict
 from collections.abc import Callable, Collection, Mapping, Sequence
 from collections.abc import Set as AbstractSet
@@ -33,6 +33,7 @@ from forersi.agent_runtimes.transcript_heritage import (
     extract_settled_step_heritage,
     inspect_transcript_principle_reads,
     parse_transcript_turn_records,
+    resolve_logical_seat_identity,
 )
 from forersi.agent_runtimes.turn_attribution import (
     TurnAttributionIndex,
@@ -50,6 +51,7 @@ from forersi.agent_runtimes.usage_store import (
     parse_member_seat_and_generation,
     read_binding_text_strict,
     read_checkpoint_retired_records,
+    stat_sig,
     workgroup_rank,
 )
 from forersi.config import (
@@ -59,16 +61,26 @@ from forersi.config import (
     ui_language_path,
 )
 from forersi.utils.math_text import render_markdown_math
-from forersi.utils.terminal import ensure_terminal_pane
+from forersi.utils.terminal import (
+    DORMANT_JSON_WIRE_BYTE_CAP,
+    PaneLocation,
+    clamp_dormant_text_to_json_budget,
+    ensure_terminal_pane,
+    report_terminal_metadata,
+)
 from forersi.workflow_runtimes.session_location import rebase_session_internal_path
 
 __all__ = [
     "TranscriptTurnRecord",
+    "clip_fold_tool_output",
     "collect_mirrored_codex_thread_ids",
+    "collect_seat_lineage_transcripts",
     "discover_saved_members",
     "encode_dormant_fold_marker",
     "extract_human_dialogue_heritage",
     "extract_settled_step_heritage",
+    "format_cached_transcript_segment",
+    "format_dormant_member_header",
     "format_dormant_member_transcript",
     "format_transcript_markdown_ansi",
     "format_transcript_user_turn",
@@ -77,22 +89,29 @@ __all__ = [
     "inspect_transcript_principle_reads",
     "is_transient_continuation_prompt",
     "list_saved_member_transcript_files",
+    "member_transcript_signature",
     "mount_saved_member_panes",
     "normalize_model_and_effort",
     "normalize_transcript_model_label",
     "parse_transcript_turn_records",
-    "read_tail_lines",
     "render_saved_member_transcript",
     "resolve_external_session_member_roster",
+    "resolve_logical_seat_identity",
+    "sync_dormant_member_pane",
     "workgroup_order",
 ]
 
-DORMANT_RENDER_BYTE_CAP = 14_000_000
-DORMANT_JSONL_TAIL_BYTES = 32_000_000
 DORMANT_FOLD_OSC_PREFIX = "\x1b]777;fold;"
-DORMANT_FOLD_OSC_RE = re.compile(r"\x1b\]777;fold;\d+;[A-Za-z0-9+/=]*\x07")
 MAX_FOLD_DETAIL_LINES = 80
 MAX_FOLD_DETAIL_CHARS = 4_800
+_FOLD_ID_FILE_STRIDE = 1_000_000
+_MAX_TOOL_OUTPUT_RETAIN_CHARS = MAX_FOLD_DETAIL_CHARS * 2 + 512
+_MAX_TOOL_OUTPUT_RETAIN_LINES = MAX_FOLD_DETAIL_LINES + 12
+_MAX_SEGMENT_CACHE_BYTES = 96_000_000
+
+_SEGMENT_CACHE_LOCK = threading.Lock()
+_SEGMENT_CACHE: OrderedDict[tuple[object, ...], tuple[int, str]] = OrderedDict()
+_SEGMENT_CACHE_BYTES = 0
 TRANSIENT_CONTINUATION_PREFIXES: tuple[str, ...] = (
     "Your previous turn was interrupted by a transient API or connection error.",
     "The previous turn was interrupted by a transient API or connection error.",
@@ -147,7 +166,7 @@ async def mount_saved_member_panes(
     )
     configs_by_role = dict(role_configs) if role_configs else {}
     role_lookup = {name.lower(): name for name in configs_by_role}
-    cwd = Path(tempfile.gettempdir())
+    cwd = session_directory.resolve()
 
     async def mount_member(workgroup_name: str, agent_name: str) -> None:
         explicit_state = (
@@ -313,6 +332,160 @@ def resolve_external_session_member_roster(
     return roster
 
 
+def clip_fold_tool_output(raw_output: str) -> str:
+    """Bound per-tool raw stdout kept in memory to fold-detail display limits."""
+    if len(raw_output) <= _MAX_TOOL_OUTPUT_RETAIN_CHARS:
+        return raw_output
+    clipped = raw_output[:_MAX_TOOL_OUTPUT_RETAIN_CHARS]
+    lines = clipped.splitlines()
+    if len(lines) > _MAX_TOOL_OUTPUT_RETAIN_LINES:
+        return "\n".join(lines[:_MAX_TOOL_OUTPUT_RETAIN_LINES]) + "\n…"
+    return clipped + "\n…"
+
+
+def format_cached_transcript_segment(
+    path: Path,
+    *,
+    fold_id_start: int,
+    is_zh: bool,
+    extra_key: object,
+    render_fn: Callable[[Path], str],
+) -> str:
+    """Render `path` once per `(mtime_ns, size)` across all backends under a shared 96 MB LRU."""
+    global _SEGMENT_CACHE_BYTES
+
+    try:
+        resolved = path.resolve()
+        st = resolved.stat()
+    except OSError:
+        return ""
+    key = (resolved, st.st_mtime_ns, st.st_size, fold_id_start, is_zh, extra_key)
+    with _SEGMENT_CACHE_LOCK:
+        if (cached := _SEGMENT_CACHE.get(key)) is not None:
+            _SEGMENT_CACHE.move_to_end(key)
+            return cached[1]
+
+    rendered = render_fn(resolved)
+    byte_cost = len(rendered.encode("utf-8", errors="replace"))
+    if byte_cost <= _MAX_SEGMENT_CACHE_BYTES // 2:
+        with _SEGMENT_CACHE_LOCK:
+            if (prev := _SEGMENT_CACHE.pop(key, None)) is not None:
+                _SEGMENT_CACHE_BYTES = max(0, _SEGMENT_CACHE_BYTES - prev[0])
+            _SEGMENT_CACHE[key] = (byte_cost, rendered)
+            _SEGMENT_CACHE_BYTES += byte_cost
+            while _SEGMENT_CACHE and _SEGMENT_CACHE_BYTES > _MAX_SEGMENT_CACHE_BYTES:
+                _, (evicted, _) = _SEGMENT_CACHE.popitem(last=False)
+                _SEGMENT_CACHE_BYTES = max(0, _SEGMENT_CACHE_BYTES - evicted)
+    return rendered
+
+
+def member_transcript_signature(
+    session_directory: Path,
+    workgroup_name: str,
+    agent_name: str,
+    *,
+    is_zh: bool | None = None,
+) -> tuple[object, ...]:
+    """Compute a fast stat-only signature covering all saved transcript files and sender attribution."""
+    resolved_zh = read_ui_language(ui_language_path()) == "zh" if is_zh is None else is_zh
+    transcript_files = list_saved_member_transcript_files(
+        session_directory, workgroup_name, agent_name
+    )
+    attribution = load_turn_attribution_index(session_directory, workgroup_name, agent_name)
+    file_sigs = tuple(
+        (
+            str(path),
+            stat_sig(path),
+            stat_sig(path.with_name("transcript_full.jsonl"))
+            if path.name == "transcript.jsonl" and ".system_generated" in path.parts
+            else None,
+        )
+        for path in transcript_files
+    )
+    return (resolved_zh, attribution.cache_signature(), file_sigs)
+
+
+def format_dormant_member_header(
+    workgroup_name: str,
+    agent_name: str,
+    *,
+    model_label: str = "",
+    live_headless: bool = False,
+    placeholder: bool = False,
+) -> str:
+    """Build a `<0.1ms` ANSI header (plus optional unviewed placeholder notice) without reading JSONLs."""
+    is_zh = read_ui_language(ui_language_path()) == "zh"
+    clean_model = normalize_transcript_model_label(model_label)
+    badge = f" \x1b[2m· {clean_model}\x1b[0m" if clean_model else ""
+    header = f"\x1b[1;36m{workgroup_name}/{agent_name}\x1b[0m{badge}"
+    if not placeholder:
+        return header
+    if live_headless:
+        notice = "● 后台执行中" if is_zh else "● Running in background"
+        return f"{header}\n\n\x1b[36m{notice}\x1b[0m\n"
+    ready = "点击加载完整对话记录" if is_zh else "Select pane to view transcript"
+    return f"{header}\n\n\x1b[2m({ready})\x1b[0m\n"
+
+
+async def sync_dormant_member_pane(
+    terminal_session_name: str,
+    *,
+    pane_key: str,
+    working_directory: Path,
+    workspace_id: str,
+    label: str,
+    tokens: Mapping[str, str],
+    session_directory: Path,
+    workgroup_name: str,
+    agent_name: str,
+    model_label: str,
+    live_headless: bool,
+    hydrate_full: bool,
+    existing_pane_id: str | None = None,
+    existing_terminal_id: str | None = None,
+    existing_dormant_ready: bool = False,
+    keep_existing_text: bool = False,
+) -> PaneLocation:
+    """Sync a dormant sidebar pane via metadata-only update, `<0.1ms` placeholder, or full transcript."""
+    if not hydrate_full and existing_dormant_ready and existing_pane_id and existing_terminal_id:
+        await report_terminal_metadata(terminal_session_name, "pane", existing_pane_id, tokens)
+        return {
+            "pane_id": existing_pane_id,
+            "terminal_id": existing_terminal_id,
+            "workspace_id": workspace_id,
+            "created": False,
+        }
+    if hydrate_full:
+        dormant_text: str | None = await asyncio.to_thread(
+            format_dormant_member_transcript,
+            session_directory,
+            workgroup_name,
+            agent_name,
+            model_label=model_label,
+            live_headless=live_headless,
+        )
+    elif keep_existing_text:
+        dormant_text = None
+    else:
+        dormant_text = format_dormant_member_header(
+            workgroup_name,
+            agent_name,
+            model_label=model_label,
+            live_headless=live_headless,
+            placeholder=True,
+        )
+    return await ensure_terminal_pane(
+        terminal_session_name,
+        key=pane_key,
+        working_directory=working_directory,
+        workspace_id=workspace_id,
+        label=label,
+        tokens=tokens,
+        dormant=True,
+        dormant_text=dormant_text,
+    )
+
+
 def format_dormant_member_transcript(
     session_directory: Path,
     workgroup_name: str,
@@ -321,29 +494,34 @@ def format_dormant_member_transcript(
     model_label: str = "",
     live_headless: bool = False,
 ) -> str:
-    """Build the ANSI-styled header, saved transcript body, and optional live footer."""
+    """Build the ANSI-styled header, full Turn-1-onward transcript body, and optional live footer."""
     is_zh = read_ui_language(ui_language_path()) == "zh"
-    clean_model = normalize_transcript_model_label(model_label)
-    badge = f" \x1b[2m· {clean_model}\x1b[0m" if clean_model else ""
-    header = f"\x1b[1;36m{workgroup_name}/{agent_name}\x1b[0m{badge}"
-    raw_body = render_saved_member_transcript(session_directory, workgroup_name, agent_name).strip()
-    body = (
-        trim_dormant_body_lines_to_byte_cap(raw_body, DORMANT_RENDER_BYTE_CAP, is_zh=is_zh)
-        if raw_body
-        else ""
+    header = format_dormant_member_header(
+        workgroup_name,
+        agent_name,
+        model_label=model_label,
     )
+    body = render_saved_member_transcript(session_directory, workgroup_name, agent_name).strip()
     if live_headless:
         live_notice = (
             "\x1b[36m● 后台执行中\x1b[0m" if is_zh else "\x1b[36m● Running in background\x1b[0m"
         )
         if body:
-            return f"{header}\n\n{body}\n\n{live_notice}\n"
-        starting = "正在启动本轮推理…" if is_zh else "Starting turn…"
-        return f"{header}\n\n\x1b[2m({starting})\x1b[0m\n\n{live_notice}\n"
-    if body:
-        return f"{header}\n\n{body}\n"
-    empty_label = "暂无历史记录" if is_zh else "No saved transcript"
-    return f"{header}\n\n\x1b[2m({empty_label})\x1b[0m\n"
+            assembled = f"{header}\n\n{body}\n\n{live_notice}\n"
+        else:
+            starting = "正在启动本轮推理…" if is_zh else "Starting turn…"
+            assembled = f"{header}\n\n\x1b[2m({starting})\x1b[0m\n\n{live_notice}\n"
+    elif body:
+        assembled = f"{header}\n\n{body}\n"
+    else:
+        empty_label = "暂无历史记录" if is_zh else "No saved transcript"
+        assembled = f"{header}\n\n\x1b[2m({empty_label})\x1b[0m\n"
+    return clamp_dormant_text_to_json_budget(
+        assembled,
+        DORMANT_JSON_WIRE_BYTE_CAP,
+        is_zh=is_zh,
+        preserve_header=True,
+    )
 
 
 def render_saved_member_transcript(
@@ -351,7 +529,7 @@ def render_saved_member_transcript(
     workgroup_name: str,
     agent_name: str,
 ) -> str:
-    """Format the saved conversation history for `(workgroup_name, agent_name)` chronologically."""
+    """Format the complete saved conversation history from Turn 1 onward chronologically."""
     transcript_files = list_saved_member_transcript_files(
         session_directory, workgroup_name, agent_name
     )
@@ -359,61 +537,49 @@ def render_saved_member_transcript(
         return ""
 
     is_zh = read_ui_language(ui_language_path()) == "zh"
-    attribution = load_turn_attribution_index(
-        session_directory,
-        workgroup_name,
-        agent_name,
-    )
+    attribution = load_turn_attribution_index(session_directory, workgroup_name, agent_name)
+    attr_sig = attribution.cache_signature()
     agy_root = (
         session_directory
         / WorkflowConfig.RUNTIME_DIR_NAME
         / WorkflowConfig.HARNESSES_DIR_NAME
         / "agy"
     )
+    agy_dir = agy_root if agy_root.is_dir() else None
     member_stem = encode_member_stem(workgroup_name, agent_name)
-    selected_reversed: list[tuple[Path, int | None]] = []
-    remaining_jsonl_bytes = DORMANT_JSONL_TAIL_BYTES
-    for path in reversed(transcript_files):
-        if path.name == "transcript.jsonl" and ".system_generated" in path.parts:
-            selected_reversed.append((path, None))
-            continue
-        if remaining_jsonl_bytes <= 0:
-            continue
-        try:
-            file_size = path.stat().st_size
-        except OSError:
-            continue
-        selected_reversed.append((path, max(1, min(file_size, remaining_jsonl_bytes))))
-        remaining_jsonl_bytes -= file_size
 
     segments: list[str] = []
-    next_fold_id = 1
-    for path, jsonl_budget in reversed(selected_reversed):
-        if jsonl_budget is None:
+    for file_idx, path in enumerate(transcript_files):
+        fold_base = file_idx * _FOLD_ID_FILE_STRIDE + 1
+        if path.name == "transcript.jsonl" and ".system_generated" in path.parts:
             from forersi.agent_runtimes.antigravity.transcript_view import format_native_transcript
 
             sys_idx = path.parts.index(".system_generated")
             if sys_idx >= 1 and (
                 text := format_native_transcript(
                     path.parts[sys_idx - 1],
-                    agy_dir=agy_root if agy_root.is_dir() else None,
+                    agy_dir=agy_dir,
                     member_stem=member_stem,
-                    fold_id_start=next_fold_id,
+                    fold_id_start=fold_base,
                     attribution=attribution,
                     is_zh=is_zh,
                 )
             ):
-                next_fold_id += text.count(DORMANT_FOLD_OSC_PREFIX) + 1
                 segments.append(text)
             continue
-        if text := format_jsonl_messages(
+
+        if text := format_cached_transcript_segment(
             path,
-            max_bytes=jsonl_budget,
-            fold_id_start=next_fold_id,
-            attribution=attribution,
+            fold_id_start=fold_base,
             is_zh=is_zh,
+            extra_key=attr_sig,
+            render_fn=lambda resolved, fb=fold_base: format_jsonl_messages(
+                resolved,
+                fold_id_start=fb,
+                attribution=attribution,
+                is_zh=is_zh,
+            ),
         ):
-            next_fold_id += text.count(DORMANT_FOLD_OSC_PREFIX) + 1
             segments.append(text)
     return "\n\n".join(segments)
 
@@ -472,6 +638,82 @@ def discover_saved_members(session_directory: Path) -> set[tuple[str, str]]:
         if find_saved_member_harnesses(session_directory, pair[0], pair[1])
         or list_saved_member_transcript_files(session_directory, pair[0], pair[1])
     }
+
+
+def collect_seat_lineage_transcripts(
+    session_directory: Path,
+    workgroup_name: str,
+    agent_name: str,
+    *,
+    predecessor_member: str | None = None,
+) -> tuple[tuple[str, tuple[Path, ...]], ...]:
+    """Return chronological `((generation_label, transcript_files), ...)` across `-1 -> -2 -> ... -> -k`.
+
+    Covers both generational successor seats (`watchdog-1`, `watchdog-1-2`, ..., `watchdog-1-14`)
+    and in-place reset seats (`global/coordinator` archiving multiple historical conversations),
+    dropping a brand-new successor's empty unstarted transcript file so the final entry is always
+    the immediate predecessor generation.
+    """
+    seat_base, _, current_gen = resolve_logical_seat_identity(workgroup_name, agent_name)
+    candidates: set[tuple[str, str]] = set(discover_saved_members(session_directory))
+    candidates.add((workgroup_name, agent_name))
+    for retired_key in read_checkpoint_retired_records(session_directory):
+        if "/" in retired_key:
+            ret_wg, _, ret_agent = retired_key.partition("/")
+            if ret_wg and ret_agent:
+                candidates.add((ret_wg, ret_agent))
+    if predecessor_member and "/" in predecessor_member.strip("/"):
+        pred_wg, _, pred_agent = predecessor_member.strip().strip("/").partition("/")
+        if pred_wg and pred_agent:
+            candidates.add((pred_wg, pred_agent))
+
+    matched_generations: list[tuple[int, float, str, tuple[Path, ...]]] = []
+    for cand_wg, cand_agent in candidates:
+        if cand_wg != workgroup_name:
+            continue
+        cand_base, _, cand_gen = resolve_logical_seat_identity(cand_wg, cand_agent)
+        if cand_base != seat_base:
+            continue
+        files = tuple(list_saved_member_transcript_files(session_directory, cand_wg, cand_agent))
+        if not files:
+            continue
+        if cand_agent == agent_name and cand_gen == current_gen and current_gen > 1:
+            has_settled = any(
+                rec.assistant_visible_text or rec.structured_submissions
+                for f in files
+                for rec in parse_transcript_turn_records(f)
+            )
+            if not has_settled:
+                continue
+        earliest_mtime = min((_safe_mtime(f) for f in files), default=0.0)
+        matched_generations.append((cand_gen, earliest_mtime, cand_agent, files))
+
+    matched_generations.sort(key=lambda row: (row[0], row[1], row[2]))
+    if not matched_generations:
+        return ()
+
+    if len(matched_generations) == 1 and matched_generations[0][2] == agent_name:
+        sole_files = list(matched_generations[0][3])
+        if len(sole_files) > 1:
+            tail_records = parse_transcript_turn_records(sole_files[-1])
+            tail_has_settled = any(
+                rec.assistant_visible_text
+                or rec.structured_submissions
+                or (rec.user_text and not rec.is_automated_bootstrap)
+                for rec in tail_records
+            )
+            if not tail_has_settled:
+                sole_files.pop()
+        if len(sole_files) > 1:
+            return tuple(
+                (f"{workgroup_name}/{agent_name}#shift-{idx}", (path,))
+                for idx, path in enumerate(sole_files, start=1)
+            )
+        return ((f"{workgroup_name}/{agent_name}", tuple(sole_files)),)
+
+    return tuple(
+        (f"{workgroup_name}/{cand_agent}", files) for _, _, cand_agent, files in matched_generations
+    )
 
 
 def list_saved_member_transcript_files(
@@ -845,24 +1087,6 @@ def encode_dormant_fold_marker(fold_id: int, detail_lines: Sequence[str]) -> str
     return f"{DORMANT_FOLD_OSC_PREFIX}{fold_id};{b64}\x07"
 
 
-def read_tail_lines(path: Path, max_bytes: int | None) -> tuple[list[str], bool]:
-    """Read UTF-8 lines from `path`, seeking to the last `max_bytes` when larger."""
-    if max_bytes is None or max_bytes <= 0:
-        return path.read_text(encoding="utf-8", errors="replace").splitlines(), False
-    with path.open("rb") as handle:
-        handle.seek(0, 2)
-        size = handle.tell()
-        if size <= max_bytes:
-            handle.seek(0)
-            return handle.read().decode("utf-8", errors="replace").splitlines(), False
-        handle.seek(size - max_bytes)
-        chunk = handle.read()
-    newline_idx = chunk.find(b"\n")
-    if newline_idx != -1:
-        chunk = chunk[newline_idx + 1 :]
-    return chunk.decode("utf-8", errors="replace").splitlines(), True
-
-
 def clean_transcript_links(text: str) -> str:
     """Replace `[label](file://...)` or `[label](https://...)` links with clean cyan labels."""
 
@@ -1077,52 +1301,6 @@ def _strip_leading_speaker_prefix(
     return [ln.rstrip() for ln in lines]
 
 
-def trim_dormant_body_lines_to_byte_cap(raw_body: str, max_bytes: int, *, is_zh: bool) -> str:
-    """Strip oldest hidden OSC-777 fold attachments first, trimming visible lines only above `max_bytes`."""
-    encoded = raw_body.encode("utf-8", errors="replace")
-    if len(encoded) <= max_bytes:
-        return raw_body
-
-    lines = raw_body.split("\n")
-    excess_bytes = len(encoded) - max_bytes
-    reclaimed = 0
-    for idx, line in enumerate(lines):
-        if reclaimed >= excess_bytes:
-            break
-        if line.startswith(DORMANT_FOLD_OSC_PREFIX):
-            stripped_line = DORMANT_FOLD_OSC_RE.sub("", line, count=1)
-            saved = len(line.encode("utf-8", errors="replace")) - len(
-                stripped_line.encode("utf-8", errors="replace")
-            )
-            if saved > 0:
-                lines[idx] = stripped_line
-                reclaimed += saved
-    stripped_body = "\n".join(lines)
-    if len(stripped_body.encode("utf-8", errors="replace")) <= max_bytes:
-        return stripped_body
-
-    notice = (
-        "\x1b[2m… (更早的对话轮次已省略)\x1b[0m"
-        if is_zh
-        else "\x1b[2m… (earlier conversation turns omitted)\x1b[0m"
-    )
-    budget = max(4_096, max_bytes - len(notice.encode("utf-8")) - 4)
-    kept_reversed: list[str] = []
-    used_bytes = 0
-    for line in reversed(lines):
-        line_bytes = len(line.encode("utf-8", errors="replace")) + 1
-        if used_bytes + line_bytes > budget:
-            break
-        kept_reversed.append(line)
-        used_bytes += line_bytes
-    while kept_reversed and not kept_reversed[-1].strip():
-        kept_reversed.pop()
-    kept_reversed.reverse()
-    if not kept_reversed:
-        return notice
-    return f"{notice}\n\n" + "\n".join(kept_reversed)
-
-
 def agent_sort_key(agent_name: str) -> tuple[int, str, int, int]:
     """Order `explorer` before `checker` within a workgroup and sort `(seat, generation)` numerically."""
     role_rank = {
@@ -1143,7 +1321,6 @@ def agent_sort_key(agent_name: str) -> tuple[int, str, int, int]:
 def format_jsonl_messages(
     path: Path,
     *,
-    max_bytes: int | None = DORMANT_JSONL_TAIL_BYTES,
     fold_id_start: int = 1,
     attribution: TurnAttributionIndex | None = None,
     is_zh: bool | None = None,
@@ -1195,49 +1372,61 @@ def format_jsonl_messages(
             target_chunks.append(rendered_user)
 
     try:
-        lines, truncated = read_tail_lines(path, max_bytes)
-        if truncated:
-            chunks.append("\x1b[2m… (earlier conversation turns omitted)\x1b[0m")
         parsed_entries: list[dict[str, object]] = []
         tool_outputs_by_id: dict[str, str] = {}
-        for raw in lines:
-            raw = raw.strip()
-            if not raw:
-                continue
-            try:
-                entry = json.loads(raw)
-            except ValueError:
-                continue
-            if not isinstance(entry, dict):
-                continue
-            parsed_entries.append(entry)
-            rec_type = entry.get("type")
-            payload = entry.get("payload")
-            if (
-                rec_type == "response_item"
-                and isinstance(payload, dict)
-                and payload.get("type") in ("function_call_output", "custom_tool_call_output")
-            ):
-                call_id = str(payload.get("call_id") or "").strip()
-                out = payload.get("output")
-                if call_id and out is not None:
-                    tool_outputs_by_id[call_id] = (
-                        out if isinstance(out, str) else json.dumps(out, ensure_ascii=False)
-                    )
-            msg = raw_msg if isinstance(raw_msg := entry.get("message"), dict) else entry
-            content_list = msg.get("content")
-            if isinstance(content_list, list):
-                for block in content_list:
-                    if isinstance(block, dict) and block.get("type") in (
-                        "tool_result",
-                        "toolResult",
-                    ):
-                        tool_call_id = str(
-                            block.get("tool_use_id") or block.get("toolCallId") or ""
-                        ).strip()
-                        out_txt = extract_plain_tool_output(block.get("content"))
-                        if tool_call_id and out_txt:
-                            tool_outputs_by_id[tool_call_id] = out_txt
+        with path.open("rb") as handle:
+            for raw_bytes in handle:
+                stripped_bytes = raw_bytes.strip()
+                if not stripped_bytes:
+                    continue
+                try:
+                    entry = json.loads(stripped_bytes.decode("utf-8", errors="replace"))
+                except ValueError:
+                    continue
+                if not isinstance(entry, dict):
+                    continue
+                rec_type = entry.get("type")
+                payload = entry.get("payload")
+                if (
+                    rec_type == "response_item"
+                    and isinstance(payload, dict)
+                    and payload.get("type") in ("function_call_output", "custom_tool_call_output")
+                ):
+                    call_id = str(payload.get("call_id") or "").strip()
+                    out = payload.get("output")
+                    if call_id and out is not None:
+                        raw_out_str = (
+                            out if isinstance(out, str) else json.dumps(out, ensure_ascii=False)
+                        )
+                        tool_outputs_by_id[call_id] = clip_fold_tool_output(raw_out_str)
+                    continue
+                msg = raw_msg if isinstance(raw_msg := entry.get("message"), dict) else entry
+                content_list = msg.get("content")
+                if isinstance(content_list, list):
+                    kept_blocks: list[object] = []
+                    mutated_blocks = False
+                    for block in content_list:
+                        if isinstance(block, dict) and block.get("type") in (
+                            "tool_result",
+                            "toolResult",
+                        ):
+                            tool_call_id = str(
+                                block.get("tool_use_id") or block.get("toolCallId") or ""
+                            ).strip()
+                            out_txt = extract_plain_tool_output(block.get("content"))
+                            if tool_call_id and out_txt:
+                                tool_outputs_by_id[tool_call_id] = clip_fold_tool_output(out_txt)
+                            mutated_blocks = True
+                        else:
+                            kept_blocks.append(block)
+                    if mutated_blocks:
+                        if not kept_blocks:
+                            continue
+                        if isinstance(entry.get("message"), dict):
+                            entry = {**entry, "message": {**msg, "content": kept_blocks}}
+                        else:
+                            entry = {**entry, "content": kept_blocks}
+                parsed_entries.append(entry)
 
         coalesced_entries = coalesce_streaming_message_entries(parsed_entries)
         for entry in coalesced_entries:

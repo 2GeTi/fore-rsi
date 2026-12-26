@@ -6,7 +6,6 @@
 from __future__ import annotations
 
 import asyncio
-import copy
 import inspect
 import sqlite3
 import time
@@ -16,13 +15,14 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
 from mcp.server.mcpserver.exceptions import ToolError
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from forersi.agent_runtimes.tool_mcp import register_agent_tool
 from forersi.config import AgentConfig, WorkflowConfig
 from forersi.reporting import BASELINE_ID
 from forersi.utils.paths import write_private_text
 from forersi.utils.prompt_renderer import merge_prompts
+from forersi.workflow_runtimes import task_state
 from forersi.workflow_runtimes.base_agent import AgentState, BaseAgent
 from forersi.workflow_runtimes.base_workflow import BaseWorkflow
 from forersi.workflow_runtimes.exploration_pool import (
@@ -30,16 +30,12 @@ from forersi.workflow_runtimes.exploration_pool import (
     EXPLORATIONS_DIR_NAME,
     ExplorationItem,
     ExplorationPool,
-    compute_settled_since_primary_advance,
-    count_trailing_closed_door_candidates,
-    count_trailing_zero_hardware_retirements,
     is_zero_hardware_local_retirement,
-    measure_self_retire_escalation,
 )
 from forersi.workflow_runtimes.inflight_pulse import (
-    InFlightWakeCriteria,
     MemberInFlightPulse,
     read_agent_state_rows,
+    read_pool_items_safe,
 )
 from forersi.workflow_runtimes.lead_checker_workflow import (
     LeadCheckerPoolWorkflow,
@@ -49,8 +45,6 @@ from forersi.workflow_runtimes.lead_checker_workflow import (
 from forersi.workflow_runtimes.loader import load_workflow_class
 from forersi.workflow_runtimes.run_state import WorkflowState
 from forersi.workflow_runtimes.session_monitor import (
-    count_settled_candidates_behind_external_reference,
-    count_trailing_non_mature_candidates,
     derive_session_checkin_horizon_seconds,
     filter_non_report_primary_paths,
     read_active_explorer_slot_count,
@@ -66,7 +60,6 @@ from forersi.workflow_runtimes.task_pool_workflow import (
     resume_pool_workflow,
     stop_pool_workflow,
 )
-from forersi.workflow_runtimes.task_state import read_reference_landmarks
 from forersi.workflow_runtimes.telemetry_header import (
     build_zero_prose_telemetry_header,
     collect_session_telemetry_metrics,
@@ -80,15 +73,35 @@ from forersi.workflow_runtimes.turn1_briefing import (
 from forersi.workflow_runtimes.turn_errors import (
     AgentKickedTurnError,
     AgentQuotaExhaustedError,
+    AgentStepSubmissionError,
+    AgentTurnError,
     is_closed_runtime_turn_race,
+    is_conversation_local_turn_fault,
+    isolate_local_worker_fault,
 )
 from forersi.workflow_runtimes.types import RequiredText, SingleLineText
 from forersi.workflow_runtimes.watchdog_reports import WatchdogReports
 from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 from forersi.workflow_runtimes.workgroup import Workgroup
-from forersi.workflow_runtimes.working_register import should_replenish_full_principles
+from forersi.workflow_runtimes.working_register import (
+    append_working_register_reminder,
+    should_replenish_full_principles,
+)
 from forersi.workflow_runtimes.workspace_change_ledger import compute_session_tree_review_digest
 from forersi.workflows.principles import resolve_principle_paths
+
+from .checkpoint import (
+    DEFAULT_FRONTIER_STALL_THRESHOLD,
+    DEFAULT_HIGH_SPEND_ZERO_PROBE_TOKENS,
+    WatchdogInterventionRecord,
+    WatchdogWakePolicy,
+    build_inflight_criteria,
+    capture_applied_interventions,
+    format_active_wake_policy_summary,
+    member_matches_policy_list,
+    normalize_watchdog_member_key,
+    reconcile_pending_interventions,
+)
 
 if TYPE_CHECKING:
     from .workflow import SidecarWatchdogWorkflow
@@ -104,42 +117,22 @@ type WatchdogHorizonMode = Literal["tight", "normal", "relaxed"]
 type WatchdogKickDisposition = Literal["preserve_node", "reset_and_retire"]
 
 WATCHDOG_CAUSAL_RESET_FILENAME = ".watchdog-causal-reset"
-DEFAULT_FRONTIER_STALL_THRESHOLD = 3
-DEFAULT_HIGH_SPEND_ZERO_PROBE_TOKENS = 90_000
 FRONTIER_STALL_THRESHOLD = DEFAULT_FRONTIER_STALL_THRESHOLD
 HIGH_SPEND_ZERO_PROBE_TOKENS = DEFAULT_HIGH_SPEND_ZERO_PROBE_TOKENS
 MAX_WATCHDOG_CHECKIN_SECONDS = 1800
 ANOMALY_POLL_SECONDS = 0.4
-_DEFAULT_WATCHDOG_STEP_CHURN_CALLS = 40
-_DEFAULT_WATCHDOG_MICRO_SLICE_READS = 16
-_DEFAULT_WATCHDOG_UNPROBED_WRITES = 6
 _IDLE_QUEUE_LAUNCH_GRACE_SECONDS = 90
-_WATCHDOG_WATERMARK_FIELDS: tuple[str, ...] = (
-    "seen_target_profile_ready",
-    "seen_experiment_runbook_ready",
-    "seen_baseline_settled",
-    "seen_settled_candidate_count",
-    "seen_retired_streak_watermark",
-    "seen_reference_lag_watermark",
-    "seen_self_retire_streak_watermark",
-    "seen_zero_hardware_retire_watermark",
-    "seen_closed_door_streak_watermark",
-    "seen_idle_queue_gap_watermark",
-    "seen_queue_backlog_watermark",
-    "seen_experiment_blocker",
-    "seen_target_settled_turns",
-    "seen_inner_watchdog_stopped_state",
-    "seen_inner_experiment_blocker",
-    "seen_inner_retired_streak_watermark",
-    "seen_inner_reference_lag_watermark",
-    "seen_inner_self_retire_streak_watermark",
-    "seen_inner_zero_hardware_retire_watermark",
-    "seen_inner_closed_door_streak_watermark",
-    "next_check_after_seconds",
-    "next_check_at_epoch",
-    "quiet_until_epoch",
-    "snoozed_member_steps",
-    "deferred_wake_reasons",
+_INFLECTION_WAKE_TOKENS = (
+    "stall",
+    "lag",
+    "reset",
+    "zero_probe",
+    "idle_lease",
+    "idle_units_with_queued",
+    "queue_backlog",
+    "no_viable_direction",
+    "self_retire",
+    "pool_blocked",
 )
 
 __all__ = [
@@ -152,6 +145,7 @@ __all__ = [
     "WatchdogActionKind",
     "WatchdogDecision",
     "WatchdogHorizonMode",
+    "WatchdogInterventionRecord",
     "WatchdogKickDisposition",
     "WatchdogWakePolicy",
     "format_active_wake_policy_summary",
@@ -159,143 +153,6 @@ __all__ = [
     "resolve_target_task_declaration_path",
     "run_watchdog_loop",
 ]
-
-
-class WatchdogWakePolicy(BaseModel):
-    """Self-controlled routine wakeup thresholds, quiet window, and member focus/snooze rules."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    @model_validator(mode="before")
-    @classmethod
-    def _strip_retired_growth_fields(cls, data: object) -> object:
-        """Drop retired mid-turn workspace-growth threshold keys from older `checkpoint.json` files."""
-        if isinstance(data, Mapping) and (
-            "min_workspace_growth_added_lines" in data or "min_workspace_untracked_files" in data
-        ):
-            cleaned = dict(data)
-            cleaned.pop("min_workspace_growth_added_lines", None)
-            cleaned.pop("min_workspace_untracked_files", None)
-            return cleaned
-        return data
-
-    min_quiet_seconds: int = Field(
-        default=180,
-        ge=0,
-        le=1800,
-        description=(
-            "Routine quiet window in seconds (defaults to `180`s; pass `0` to disable) during which "
-            "non-emergency routine signals (`step_churn`, `micro_slice`, `unprobed_edits`, routine "
-            "`operator_intent_updated`, and single-node settlements below `settle_batch_size`) stay "
-            "buffered at zero tokens so healthy workers can finish coding and probing undisturbed."
-        ),
-    )
-    step_churn_tool_calls: int | None = Field(
-        default=None,
-        ge=0,
-        description=(
-            "Override routine single-turn tool-call count wakeup stride (`0` disables routine "
-            "tool-call count wakeups; defaults to `40` when omitted, or `16`-`24` when closely "
-            "tracking a drifting turn)."
-        ),
-    )
-    max_turn_micro_slice_reads: int | None = Field(
-        default=None,
-        ge=0,
-        description=(
-            "Wake with `inflight_micro_slice_churn` when an active worker accumulates at least "
-            "`N` `<=120`-line slice reads within the current step (`0` disables; defaults to `16` "
-            "when omitted)."
-        ),
-    )
-    min_unprobed_writes: int | None = Field(
-        default=None,
-        ge=0,
-        description=(
-            "Override consecutive file-edit count without an execution probe before waking "
-            "(`0` disables; defaults to `6` when omitted)."
-        ),
-    )
-    focus_members: list[SingleLineText] = Field(
-        default_factory=list,
-        description=(
-            "Target `<workgroup>/<agent>` (or `<agent>`) members under close follow-up; focused "
-            "members bypass `min_quiet_seconds` and `snooze_members_until_step_change`."
-        ),
-    )
-    snooze_members_until_step_change: list[SingleLineText] = Field(
-        default_factory=list,
-        description=(
-            "Target `<workgroup>/<agent>` (or `<agent>`) members whose current `(step, item_ids)` "
-            "turn you already inspected and approved, incrementally merging with existing active "
-            "snoozes to suppress routine churn, slice, and unprobed-edit wakeups until "
-            "`(step, item_ids)` changes."
-        ),
-    )
-    unsnooze_members: list[SingleLineText] = Field(
-        default_factory=list,
-        description=(
-            "Target `<workgroup>/<agent>` (or `<agent>`) members to remove from active step-snoozes "
-            "without clearing other snoozed members."
-        ),
-    )
-    settle_batch_size: int = Field(
-        default=1,
-        ge=1,
-        le=8,
-        description=(
-            "Wake after `N` newly hardware-settled candidates accumulate (`1` wakes on every "
-            "settled candidate; `2`-`4` batches steady-state multi-slot sweeps)."
-        ),
-    )
-    wake_on_intent_update: bool = Field(
-        default=True,
-        description=(
-            "When `False`, routine `operator_intent_updated` edits stay buffered until the next "
-            "scheduled or milestone check-in (direct `Coordinator.steer_watchdog` always wakes immediately)."
-        ),
-    )
-    frontier_stall_threshold: int = Field(
-        default=DEFAULT_FRONTIER_STALL_THRESHOLD,
-        ge=1,
-        le=50,
-        description=(
-            "Consecutive non-advancing settled candidates (or external-reference lag / closed-door "
-            "streak stride) before waking with `frontier_stall_streak` or `external_reference_lag_streak` "
-            "(defaults to `3`; lower to `1`-`2` during high-cost runs or raise when wider parallel "
-            "sweeps settle in waves)."
-        ),
-    )
-    high_spend_zero_probe_tokens: int = Field(
-        default=DEFAULT_HIGH_SPEND_ZERO_PROBE_TOKENS,
-        ge=0,
-        description=(
-            "Active turn token threshold (`>= 4` file writes with `0` exec calls) before waking "
-            "with `inflight_zero_probe_high_spend` (`0` disables; defaults to `90000`)."
-        ),
-    )
-
-    @field_validator(
-        "focus_members",
-        "snooze_members_until_step_change",
-        "unsnooze_members",
-        mode="before",
-    )
-    @classmethod
-    def _normalize_member_lists(cls, raw_members: object) -> object:
-        """Normalize member keys and drop empty or duplicate entries."""
-        if raw_members is None:
-            return []
-        if not isinstance(raw_members, Sequence) or isinstance(raw_members, str | bytes):
-            return raw_members
-        cleaned: list[str] = []
-        for item in raw_members:
-            if not isinstance(item, str):
-                raise ValueError("Member list entries must be member name strings.")
-            norm = normalize_watchdog_member_key(item)
-            if norm and norm not in cleaned:
-                cleaned.append(norm)
-        return cleaned
 
 
 class WatchdogDecision(BaseModel):
@@ -322,42 +179,23 @@ class WatchdogDecision(BaseModel):
     )
     corruption_self_and_peer_check: str = Field(
         default="",
-        description=(
-            "Optional self-and-peer honesty check (leave empty `''` on quiet healthy `observe` "
-            "turns; populate when publishing a report or intervention to note whether prior "
-            "`expected_delta_evidence` materialized in raw files and how peer roles/promotions hold up)."
-        ),
+        description="Optional self-and-peer honesty check populated when publishing a report or intervention.",
     )
     stated_principles: list[RequiredText] = Field(
         default_factory=list,
-        description=(
-            "Optional governing principles from `workflows/principles/`, mounted `SKILL.md` "
-            "playbooks, and code/doc guides applied when publishing a report or intervention."
-        ),
+        description="Optional governing principles applied when publishing a report or intervention.",
     )
     steers: dict[SingleLineText, RequiredText] = Field(
         default_factory=dict,
-        description=(
-            "For `queue_steer` (queued for the recipient's next step/turn boundary without "
-            "interrupting running tools) or `preempt_steer` (immediate mid-turn interruption for "
-            "urgent stop-loss only): map `<workgroup>/<agent>` (or `<agent>`) to direct, candid "
-            "feedback written like a real tech lead — point out the concrete file, log, or "
-            "behavior you noticed and the straightest course correction, without bureaucratic "
-            "headers or code-block patch recipes."
-        ),
+        description="Map `<workgroup>/<agent>` (or `<agent>`) to direct, candid tech-lead feedback.",
     )
     queued_steers: dict[SingleLineText, RequiredText] = Field(
         default_factory=dict,
-        description=(
-            "Optional non-interrupting tech-lead notes queued into `<workgroup>/<agent>`'s inbox "
-            "(and `shared/messages/direct/`) for delivery at the next step/turn boundary without "
-            "aborting in-flight tool execution; may be used on `queue_steer` or alongside "
-            "`observe`, `preempt_steer`, `kick_respawn`, or `repair_pool`."
-        ),
+        description="Non-interrupting notes queued into `<workgroup>/<agent>`'s inbox for the next step boundary.",
     )
     kick_target_member: SingleLineText | None = Field(
         default=None,
-        description="For `kick_respawn`: target `<workgroup>/<agent>` (or short `<agent>`) whose poisoned turn must be killed and respawned clean.",
+        description="For `kick_respawn`: target `<workgroup>/<agent>` (or `<agent>`) to kill and respawn clean.",
     )
     kick_requires_restudy: bool = Field(
         default=False,
@@ -365,101 +203,35 @@ class WatchdogDecision(BaseModel):
     )
     kick_disposition: WatchdogKickDisposition = Field(
         default="reset_and_retire",
-        description=(
-            "Workspace and candidate-node handling for `kick_respawn`: `'preserve_node'` exports a "
-            "safety patch without resetting the checkout or retiring the active node so a fresh "
-            "Turn-1 window continues in place with preserved drafts, whereas `'reset_and_retire'` "
-            "exports the specimen diff, resets the checkout, and retires the active candidate."
-        ),
+        description="`'preserve_node'` continues in place with preserved drafts; `'reset_and_retire'` archives the diff and retires the node.",
     )
     kick_briefing: Turn1Briefing | None = Field(
         default=None,
-        description=(
-            "For `kick_respawn`: four-section de-poisoned `Turn1Briefing` written like a candid "
-            "tech-lead handoff — spell out the governing principles in plain everyday language "
-            "alongside verified raw file facts, falsified dead ends, and acceptance invariants "
-            "(zero bureaucratic boilerplate, zero code-block patch recipes)."
-        ),
+        description="Four-section de-poisoned `Turn1Briefing` (zero bureaucratic boilerplate, zero code patch recipes).",
     )
     intent_ambiguity_notice: str | None = Field(
         default=None,
-        description=(
-            "Optional non-blocking escalation to `Coordinator` when `shared/operator_intent.md` "
-            "contains a genuine user-requirement contradiction OR when primary evidence shows "
-            "multiple independent branches hitting the same shared requirement, evaluation-budget, "
-            "hardware-concurrency, or stale-baseline mismatch that single-worker steers cannot resolve."
-        ),
+        description="Optional non-blocking escalation to `Coordinator` on genuine requirement or shared-constraint friction.",
     )
     upstream_graduation_note: str | None = Field(
         default=None,
-        description=(
-            "Optional verified workflow, harness, or runtime-level bottleneck to record into "
-            "`<target_session>/shared/upstream_graduation.md` so recurring framework or skill gaps "
-            "are captured cleanly even in single-layer sessions."
-        ),
+        description="Optional verified workflow, harness, or runtime gap recorded into `shared/upstream_graduation.md`.",
     )
     invalidate_node_ids: list[SingleLineText] = Field(default_factory=list)
     demote_mature_node_ids: list[SingleLineText] = Field(default_factory=list)
     role_quotas: dict[SingleLineText, int | Literal["unlimited"]] = Field(default_factory=dict)
-    max_inflight_syntheses: int | None = Field(
-        default=None,
-        ge=0,
-        description=(
-            "Optional live session override for maximum concurrent in-flight multi-parent synthesis "
-            "nodes (`0` temporarily pauses multi-parent merges so slots focus on single-anchor "
-            "structural breakthroughs; `3`-`4` relaxes merge concurrency when orthogonal `mature` "
-            "wins land together or during a final synthesis sprint)."
-        ),
-    )
-    min_non_merge_nodes_between_syntheses: int | None = Field(
-        default=None,
-        ge=0,
-        description=(
-            "Optional live session override for minimum non-merge exploration nodes required "
-            "between consecutive multi-parent synthesis nodes (`0` or `1` during rapid orthogonal "
-            "integration or end-of-budget sprint; `3`+ after a trunk merge to protect fresh "
-            "single-anchor mechanism injection)."
-        ),
-    )
-    impasse_restudy_streak: int | None = Field(
-        default=None,
-        ge=1,
-        description=(
-            "Optional live session override for consecutive non-advancing settled candidates before "
-            "routing a slot into `STUDY_PRIMARY` (`restudy_impasse`; raise once `SharedCache` "
-            "already holds comprehensive full papers and cloned source repositories)."
-        ),
-    )
-    next_check_after_seconds: int | None = Field(
-        default=None,
-        ge=1,
-        description=(
-            "Dynamic fallback check-in interval in seconds anchored to the active validation step, "
-            "training-stage checkpoint, or estimated remaining experiment runtime (when omitted, "
-            "derived from observed active experiment estimated duration or settled node median duration)."
-        ),
-    )
-    expected_delta_evidence: str = Field(
-        default="",
-        description="Concrete observable physical progress expected before the next check-in (e.g. primary corpus cloned, #0 settled, output behavior unpacked, or training checkpoint reaching target).",
-    )
-    horizon_mode: WatchdogHorizonMode = Field(
-        default="tight",
-        description="Bidirectional dynamic pacing posture: `tight`, `normal`, or `relaxed`.",
-    )
-    wake_policy: WatchdogWakePolicy | None = Field(
-        default=None,
-        description=(
-            "Optional self-controlled wakeup policy tuning quiet windows, routine pulse thresholds, "
-            "focused or step-snoozed members, candidate settlement batching, and routine intent-update "
-            "wakeups (deterministic safety circuit breakers always remain active)."
-        ),
-    )
+    max_inflight_syntheses: int | None = Field(default=None, ge=0)
+    min_non_merge_nodes_between_syntheses: int | None = Field(default=None, ge=0)
+    impasse_restudy_streak: int | None = Field(default=None, ge=1)
+    next_check_after_seconds: int | None = Field(default=None, ge=1)
+    expected_delta_evidence: str = Field(default="")
+    horizon_mode: WatchdogHorizonMode = Field(default="tight")
+    wake_policy: WatchdogWakePolicy | None = Field(default=None)
 
     @field_validator("steers", "queued_steers", mode="before")
     @classmethod
     def normalize_steers_mapping(cls, raw_steers: object) -> object:
-        """Normalize member keys in `steers` / `queued_steers` by stripping outer whitespace, quotes, and backticks."""
+        """Normalize member keys in `steers` / `queued_steers`."""
         if raw_steers is None:
             return {}
         if not isinstance(raw_steers, Mapping):
@@ -480,8 +252,7 @@ class WatchdogDecision(BaseModel):
         """Normalize `kick_target_member` by stripping outer whitespace, quotes, and backticks."""
         if raw_target is None or not isinstance(raw_target, str):
             return raw_target
-        cleaned = normalize_watchdog_member_key(raw_target)
-        return cleaned or None
+        return normalize_watchdog_member_key(raw_target) or None
 
 
 class CoordinatorAgent(BaseCoordinatorAgent):
@@ -600,19 +371,24 @@ class AuditorAgent(BaseAgent):
         """Include live review cadence and expected physical delta across lossless context rotations."""
         ckpt = self.workflow.checkpoint
         lines = [
-            f"Completed Watchdog check-ins: {ckpt.review_number} (posture=`{ckpt.horizon_mode}`).",
+            f"Completed Watchdog check-ins: {ckpt.review_number} (posture=`{ckpt.horizon_mode}`)."
         ]
         if ckpt.last_heartbeat_summary:
             lines.append(f"Latest check-in pulse: {ckpt.last_heartbeat_summary}")
         if ckpt.expected_delta_evidence:
             lines.append(f"Latest expected physical delta: {ckpt.expected_delta_evidence}")
         if ckpt.observed_node_ids:
-            lines.append(f"Previously observed candidate nodes: {ckpt.observed_node_ids}")
-        policy_summary = format_active_wake_policy_summary(
-            ckpt.wake_policy,
-            snoozed_member_steps=ckpt.snoozed_member_steps,
-        )
-        if policy_summary:
+            lines.append(
+                f"Previously observed candidate nodes: {', '.join(f'#{nid}' for nid in ckpt.observed_node_ids)}."
+            )
+        for rec in ckpt.pending_interventions:
+            lines.append(
+                f"Open intervention from check-in #{rec.review_number}: `{rec.action}` on "
+                f"`{rec.target}` ({rec.directive_summary})."
+            )
+        if policy_summary := format_active_wake_policy_summary(
+            ckpt.wake_policy, snoozed_member_steps=ckpt.snoozed_member_steps
+        ):
             lines.append(f"Active Watchdog wake policy: {policy_summary}")
         return tuple(lines)
 
@@ -694,10 +470,13 @@ class AuditorAgent(BaseAgent):
                 "never derived `record.md` or `report.md` summaries alone."
             )
 
-        has_policy_update = (
-            decision.max_inflight_syntheses is not None
-            or decision.min_non_merge_nodes_between_syntheses is not None
-            or decision.impasse_restudy_streak is not None
+        has_policy_update = any(
+            v is not None
+            for v in (
+                decision.max_inflight_syntheses,
+                decision.min_non_merge_nodes_between_syntheses,
+                decision.impasse_restudy_streak,
+            )
         )
         if self.workflow.attached_parent is None:
             if (
@@ -725,52 +504,32 @@ class AuditorAgent(BaseAgent):
                     "audit findings publish to `watchdog/`."
                 )
 
-        alias_map: dict[str, str] | None = None
-        valid_members: list[str] | None = None
         if decision.steers or decision.queued_steers or decision.kick_target_member is not None:
             alias_map, valid_members = resolve_steerable_target_members(self.workflow)
-
-        if (
-            (decision.steers or decision.queued_steers)
-            and alias_map is not None
-            and valid_members is not None
-        ):
             allowed = ", ".join(f"`{name}`" for name in valid_members) or "(none active)"
-            canonical_steers: dict[str, str] = {}
-            for target_key, steer_message in decision.steers.items():
-                canonical = alias_map.get(target_key)
-                if canonical is None:
-                    raise ToolError(
-                        f"`steers` target `{target_key}` is not a preemptable active member of the "
-                        f"monitored session. Valid preemptable members: {allowed}."
-                    )
-                canonical_steers[canonical] = steer_message
-            canonical_queued: dict[str, str] = {}
-            for target_key, steer_message in decision.queued_steers.items():
-                canonical = alias_map.get(target_key)
-                if canonical is None:
-                    raise ToolError(
-                        f"`queued_steers` target `{target_key}` is not a preemptable active member "
-                        f"of the monitored session. Valid preemptable members: {allowed}."
-                    )
-                canonical_queued[canonical] = steer_message
-            decision = decision.model_copy(
-                update={"steers": canonical_steers, "queued_steers": canonical_queued}
-            )
 
-        if (
-            decision.kick_target_member is not None
-            and alias_map is not None
-            and valid_members is not None
-        ):
-            canonical_kick = alias_map.get(decision.kick_target_member)
-            if canonical_kick is None:
-                allowed = ", ".join(f"`{name}`" for name in valid_members) or "(none active)"
-                raise ToolError(
-                    f"`kick_target_member` `{decision.kick_target_member}` is not a preemptable "
-                    f"active member of the monitored session. Valid preemptable members: {allowed}."
-                )
-            decision = decision.model_copy(update={"kick_target_member": canonical_kick})
+            def resolve_member(field_label: str, raw_key: str) -> str:
+                if (canonical := alias_map.get(raw_key)) is None:
+                    raise ToolError(
+                        f"`{field_label}` target `{raw_key}` is not a preemptable active member of "
+                        f"the monitored session. Valid preemptable members: {allowed}."
+                    )
+                return canonical
+
+            decision = decision.model_copy(
+                update={
+                    "steers": {resolve_member("steers", k): v for k, v in decision.steers.items()},
+                    "queued_steers": {
+                        resolve_member("queued_steers", k): v
+                        for k, v in decision.queued_steers.items()
+                    },
+                    "kick_target_member": (
+                        resolve_member("kick_target_member", decision.kick_target_member)
+                        if decision.kick_target_member is not None
+                        else None
+                    ),
+                }
+            )
 
         if decision.action == "kick_respawn":
             if not decision.kick_target_member or decision.kick_briefing is None:
@@ -796,9 +555,7 @@ class AuditorAgent(BaseAgent):
             ):
                 raise ToolError(
                     "`action='repair_pool'` requires `invalidate_node_ids`, "
-                    "`demote_mature_node_ids`, `role_quotas`, or exploration cadence overrides "
-                    "(`max_inflight_syntheses`, `min_non_merge_nodes_between_syntheses`, "
-                    "`impasse_restudy_streak`)."
+                    "`demote_mature_node_ids`, `role_quotas`, or exploration cadence overrides."
                 )
             if not decision.summary.strip():
                 raise ToolError(
@@ -822,12 +579,13 @@ class AuditorAgent(BaseAgent):
                 )
             )
             excluded = set(norm_focus) | set(norm_unsnooze)
-            norm_snooze = [
-                resolved
-                for m in decision.wake_policy.snooze_members_until_step_change
-                if m and (resolved := all_aliases.get(m, m)) not in excluded
-            ]
-            norm_snooze = list(dict.fromkeys(norm_snooze))
+            norm_snooze = list(
+                dict.fromkeys(
+                    resolved
+                    for m in decision.wake_policy.snooze_members_until_step_change
+                    if m and (resolved := all_aliases.get(m, m)) not in excluded
+                )
+            )
             decision = decision.model_copy(
                 update={
                     "wake_policy": decision.wake_policy.model_copy(
@@ -879,10 +637,7 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
         if target_dir is None or not target_dir.is_dir():
             return
 
-        pre_wait_watermarks = {
-            field_name: copy.deepcopy(getattr(workflow.checkpoint, field_name))
-            for field_name in _WATCHDOG_WATERMARK_FIELDS
-        }
+        pre_wait_watermarks = workflow.checkpoint.snapshot_watermarks()
         pre_wait_zero_probe_keys = set(workflow.alerted_zero_probe_keys)
         if standalone_one_shot:
             rec = WorkflowRunner.read_workflow_session(target_dir)
@@ -903,6 +658,7 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
 
         rev_num = workflow.checkpoint.review_number + 1
         decision_applied = False
+        suppress_watermark_rollback = False
         dispatched_feedback: str | None = None
         try:
             auditor = await workflow.ensure_lead_member(workspace_id)
@@ -948,56 +704,46 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
                     inner_decl := resolve_target_task_declaration_path(inner_target_dir)
                 ) is not None:
                     inner_intent_paths.append(str(inner_decl))
+            standards = [
+                str(p) for p in resolve_principle_paths(("oversight", "eval", "code_style"))
+            ]
             reanchor_paths = [
                 str(intent_path if intent_exists else raw_task_decl_path),
                 *([str(local_intent_path)] if local_intent_path is not None else []),
                 *inner_intent_paths,
-                *(str(p) for p in resolve_principle_paths(("oversight", "eval", "code_style"))),
+                *standards,
             ]
-            header_lead_ws: Path | None = None
-            db_file = target_dir / EXPLORATIONS_DIR_NAME / EXPLORATION_DB_FILENAME
-            if db_file.is_file():
-                with suppress(OSError, sqlite3.Error, ValueError):
-                    target_items = await asyncio.to_thread(
-                        lambda td: ExplorationPool(td, read_only=True).list(),
-                        target_dir,
-                    )
-                    lead_candidate = next(
-                        (
-                            it
-                            for it in reversed(target_items)
-                            if it.exploration_id != BASELINE_ID
-                            and it.status
-                            in ("mature", "exploring", "queued_for_experiment", "experimenting")
-                            and it.code_workspace_path
-                            and Path(it.code_workspace_path).is_dir()
-                        ),
-                        next((it for it in target_items if it.exploration_id == BASELINE_ID), None),
-                    )
-                    if lead_candidate is not None and lead_candidate.code_workspace_path:
-                        header_lead_ws = Path(lead_candidate.code_workspace_path)
+
+            def load_target_snapshot(
+                session_root: Path = target_dir,
+            ) -> tuple[list[dict[str, object]], list[ExplorationItem]]:
+                return read_agent_state_rows(session_root), read_pool_items_safe(session_root)
+
+            target_state_rows, target_items = await asyncio.to_thread(load_target_snapshot)
+            header_lead_ws = _resolve_lead_workspace(target_items)
+            intervention_followups, still_open_interventions = reconcile_pending_interventions(
+                workflow.checkpoint.pending_interventions,
+                pulses=pulses,
+                agent_state_rows=target_state_rows,
+                items=target_items,
+            )
             current_tree_digest, current_file_digests = await asyncio.to_thread(
                 compute_session_tree_review_digest,
                 target_dir,
                 workspace_path=header_lead_ws,
             )
             prior_file_digests = workflow.checkpoint.last_reviewed_file_digests
-            changed_since_last_review = sorted(
-                key
-                for key, digest in current_file_digests.items()
-                if prior_file_digests.get(key) != digest
+            changed_since = sorted(
+                k for k, d in current_file_digests.items() if prior_file_digests.get(k) != d
             )
-            deleted_since_last_review = sorted(
-                f"{key} (removed)" for key in prior_file_digests if key not in current_file_digests
+            deleted_since = sorted(
+                f"{k} (removed)" for k in prior_file_digests if k not in current_file_digests
             )
-            all_changed_since = [*changed_since_last_review, *deleted_since_last_review]
             review_tree_delta = {
                 "tree_digest": current_tree_digest,
                 "prior_tree_digest": workflow.checkpoint.last_reviewed_tree_digest,
-                "changed_files": all_changed_since,
-                "unchanged_count": max(
-                    0, len(current_file_digests) - len(changed_since_last_review)
-                ),
+                "changed_files": [*changed_since, *deleted_since],
+                "unchanged_count": max(0, len(current_file_digests) - len(changed_since)),
             }
             header = await asyncio.to_thread(
                 build_zero_prose_telemetry_header,
@@ -1024,33 +770,20 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
             parent_spend_fn = getattr(workflow.attached_parent, "combined_spend_telemetry", None)
             if callable(parent_spend_fn):
                 with suppress(Exception):
-                    raw_parent_spend = parent_spend_fn()
-                    if isinstance(raw_parent_spend, Mapping):
+                    if isinstance(raw_parent_spend := parent_spend_fn(), Mapping):
                         combined_spend = dict(raw_parent_spend)
-            standards = [
-                str(p) for p in resolve_principle_paths(("oversight", "eval", "code_style"))
-            ]
+
             compacted_now = auditor.reanchor_due
-            inflection_wake = any(
-                token in reason
-                for reason in wake_reasons
-                for token in (
-                    "stall",
-                    "lag",
-                    "reset",
-                    "zero_probe",
-                    "idle_lease",
-                    "idle_units_with_queued",
-                    "queue_backlog",
-                    "no_viable_direction",
-                    "self_retire",
-                    "pool_blocked",
-                )
-            )
             replenish_principles = should_replenish_full_principles(
                 turn_index=rev_num,
                 compacted=compacted_now,
-                stage_inflection=inflection_wake,
+                stage_inflection=any(
+                    tok in reason for reason in wake_reasons for tok in _INFLECTION_WAKE_TOKENS
+                ),
+            )
+            active_policy_txt = format_active_wake_policy_summary(
+                workflow.checkpoint.wake_policy,
+                snoozed_member_steps=workflow.checkpoint.snoozed_member_steps,
             )
             review_body = workflow.render_role_prompt(
                 "auditor/review.j2",
@@ -1067,15 +800,13 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
                     "raw_task_declaration_path": raw_task_decl_path,
                     "wake_reasons": wake_reasons,
                     "prior_expectation": prior_expectation,
+                    "intervention_followups": intervention_followups,
                     "principle_paths": standards,
                     "principle_reanchor_paths": reanchor_paths,
                     "compaction_reanchor_due": compacted_now,
                     "replenish_full_principles": replenish_principles,
                     "telemetry_header": header,
-                    "active_wake_policy_summary": format_active_wake_policy_summary(
-                        workflow.checkpoint.wake_policy,
-                        snoozed_member_steps=workflow.checkpoint.snoozed_member_steps,
-                    ),
+                    "active_wake_policy_summary": active_policy_txt,
                 },
             )
             user_hdr = workflow.render_role_prompt(
@@ -1085,16 +816,54 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
                     "viewer_member": auditor.get_full_name(),
                 },
             )
+            watchdog_register_lines = [
+                f"- Target session: `{target_dir}`"
+                + (f" | Managed inner session: `{inner_target_dir}`" if inner_target_dir else ""),
+                f"- Check-in `#{rev_num}` | Wake reasons: {', '.join(f'`{r}`' for r in wake_reasons) or 'initial'}",
+                f"- Active wake policy: {active_policy_txt or 'default'}",
+            ]
+            if workflow.checkpoint.expected_delta_evidence:
+                watchdog_register_lines.append(
+                    f"- Prior expected physical delta: {workflow.checkpoint.expected_delta_evidence}"
+                )
+            if workflow.checkpoint.last_heartbeat_summary:
+                watchdog_register_lines.append(
+                    f"- Last check-in summary: {workflow.checkpoint.last_heartbeat_summary}"
+                )
+            watchdog_register_lines.extend(f"- {line}" for line in intervention_followups)
+            outbound_prompt = append_working_register_reminder(
+                merge_prompts([user_hdr, review_body]),
+                workflow.session_directory,
+                active_step="watchdog_review",
+                active_member=auditor.get_full_name(),
+                compaction_events=auditor.observed_compaction_events,
+                compaction_reanchor_due=compacted_now,
+                dynamic_sections=(
+                    (
+                        "Watchdog Continuity, Wake Policy & Intervention Follow-Through",
+                        watchdog_register_lines,
+                    ),
+                ),
+                active_workspace=header_lead_ws,
+                default_topics=("oversight", "eval", "code_style"),
+                items=target_items,
+            )
             auditor.pending_decision = None
             try:
                 ok = await auditor.request_submission(
-                    merge_prompts([user_hdr, review_body]),
+                    outbound_prompt,
                     auditor.audit_tools,
                     retry_prompt=(
                         "Your visible check-in analysis is already in context: call "
                         "`submit_watchdog_audit` directly now without repeating your prose."
                     ),
                 )
+                if not ok or auditor.pending_decision is None:
+                    raise AgentStepSubmissionError(
+                        f"{auditor.get_full_name()} did not call `submit_watchdog_audit`.",
+                        agent=auditor,
+                        step=auditor.audit_tools.step,
+                    )
             except AgentKickedTurnError:
                 continue
             except AgentQuotaExhaustedError as quota_error:
@@ -1104,6 +873,36 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
                 ):
                     continue
                 raise
+            except AgentTurnError as turn_err:
+                if not is_conversation_local_turn_fault(
+                    turn_err,
+                    model_verified=auditor.ensure_model_verified_from_history(),
+                    include_exhausted_transient=True,
+                ):
+                    raise
+                await isolate_local_worker_fault(auditor, reason=f"watchdog_review: {turn_err}")
+                if standalone_one_shot:
+                    raise
+                suppress_watermark_rollback = True
+                cooldown_sec = int(
+                    max(
+                        60.0,
+                        float(
+                            derive_watchdog_checkin_horizon_seconds(
+                                workflow,
+                                target_dir,
+                                inner_dir=inner_target_dir,
+                            )
+                            or 120.0
+                        ),
+                    )
+                )
+                now_wall = time.time()
+                workflow.checkpoint.next_check_after_seconds = cooldown_sec
+                workflow.checkpoint.next_check_at_epoch = now_wall + float(cooldown_sec)
+                workflow.checkpoint.quiet_until_epoch = now_wall + float(min(60, cooldown_sec))
+                workflow.save_checkpoint()
+                continue
             except RuntimeError as rt_err:
                 if is_closed_runtime_turn_race(
                     rt_err,
@@ -1118,96 +917,113 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
                         await auditor.workgroup.discard_member(auditor)
                     continue
                 raise
-            if ok and auditor.pending_decision is not None:
-                decision = auditor.pending_decision
-                applied_meta = await apply_watchdog_decision(
-                    workflow,
-                    auditor,
-                    decision,
-                    target_dir=target_dir,
-                    pulses=pulses,
-                    review_number=rev_num,
-                )
-                workflow.checkpoint.review_number = rev_num
-                workflow.checkpoint.last_heartbeat_summary = (
-                    decision.summary.strip()[:240]
-                    if decision.summary.strip()
-                    else f"Check-in #{rev_num} (`{decision.action}`, quiet; woke on {', '.join(wake_reasons)[:160]})"
-                )
-                _ = applied_meta
-                decision_applied = True
-                if dispatched_feedback and workflow.checkpoint.pending_feedback:
-                    current_fb = workflow.checkpoint.pending_feedback.strip()
-                    if current_fb == dispatched_feedback.strip():
-                        workflow.checkpoint.pending_feedback = None
-                    elif current_fb.startswith(dispatched_feedback.strip()):
-                        remainder = current_fb[len(dispatched_feedback.strip()) :].strip()
-                        workflow.checkpoint.pending_feedback = remainder or None
-                metrics_now = await asyncio.to_thread(
-                    collect_session_telemetry_metrics,
-                    target_dir,
-                    pulses=pulses,
-                )
-                raw_horizon = (
-                    decision.next_check_after_seconds
-                    if decision.next_check_after_seconds is not None
-                    else derive_watchdog_checkin_horizon_seconds(
-                        workflow,
-                        target_dir,
-                        inner_dir=inner_target_dir,
-                        fallback_elapsed_seconds=float(metrics_now.get("elapsed_seconds") or 0.0),
+
+            decision = auditor.pending_decision
+            await apply_watchdog_decision(
+                workflow,
+                auditor,
+                decision,
+                target_dir=target_dir,
+                pulses=pulses,
+                review_number=rev_num,
+            )
+            workflow.checkpoint.review_number = rev_num
+            workflow.checkpoint.last_heartbeat_summary = (
+                decision.summary.strip()[:240]
+                if decision.summary.strip()
+                else f"Check-in #{rev_num} (`{decision.action}`, quiet; woke on {', '.join(wake_reasons)[:160]})"
+            )
+            new_interventions = capture_applied_interventions(
+                action=decision.action,
+                steers=decision.steers,
+                queued_steers=decision.queued_steers,
+                kick_target_member=decision.kick_target_member,
+                summary=decision.summary,
+                invalidate_node_ids=decision.invalidate_node_ids,
+                demote_mature_node_ids=decision.demote_mature_node_ids,
+                role_quotas=decision.role_quotas,
+                intent_ambiguity_notice=decision.intent_ambiguity_notice,
+                pulses=pulses,
+                agent_state_rows=target_state_rows,
+                review_number=rev_num,
+            )
+            workflow.checkpoint.pending_interventions = [
+                *still_open_interventions,
+                *new_interventions,
+            ][-6:]
+            decision_applied = True
+            if dispatched_feedback and workflow.checkpoint.pending_feedback:
+                current_fb = workflow.checkpoint.pending_feedback.strip()
+                clean_disp = dispatched_feedback.strip()
+                if current_fb == clean_disp:
+                    workflow.checkpoint.pending_feedback = None
+                elif current_fb.startswith(clean_disp):
+                    workflow.checkpoint.pending_feedback = (
+                        current_fb[len(clean_disp) :].strip() or None
                     )
-                )
-                has_active_work = any(
-                    int(metrics_now.get(k) or 0) > 0
-                    for k in (
-                        "exploring_nodes",
-                        "queued_for_experiment_nodes",
-                        "experimenting_nodes",
-                    )
-                )
-                resolved_horizon = _cap_watchdog_checkin_horizon(
+
+            metrics_now = await asyncio.to_thread(
+                collect_session_telemetry_metrics,
+                target_dir,
+                pulses=pulses,
+            )
+            raw_horizon = (
+                decision.next_check_after_seconds
+                if decision.next_check_after_seconds is not None
+                else derive_watchdog_checkin_horizon_seconds(
                     workflow,
                     target_dir,
-                    raw_horizon,
-                    pulses=pulses,
-                    has_active_items=has_active_work,
                     inner_dir=inner_target_dir,
+                    fallback_elapsed_seconds=float(metrics_now.get("elapsed_seconds") or 0.0),
                 )
-                now_wall = time.time()
-                if decision.wake_policy is not None:
-                    workflow.checkpoint.wake_policy = decision.wake_policy
-                active_policy = workflow.checkpoint.wake_policy
-                workflow.checkpoint.quiet_until_epoch = (
-                    now_wall + float(active_policy.min_quiet_seconds)
-                    if active_policy.min_quiet_seconds > 0
-                    else None
-                )
-                _update_snoozed_member_steps(
-                    workflow,
-                    decision=decision,
-                    pulses=pulses,
-                )
-                workflow.checkpoint.next_check_after_seconds = resolved_horizon
-                workflow.checkpoint.next_check_at_epoch = (
-                    now_wall + float(resolved_horizon)
-                    if resolved_horizon is not None and resolved_horizon > 0
-                    else None
-                )
-                workflow.checkpoint.expected_delta_evidence = (
-                    decision.expected_delta_evidence.strip()
-                )
-                workflow.checkpoint.horizon_mode = decision.horizon_mode
-                workflow.checkpoint.last_checkin_metrics = metrics_now
-                workflow.checkpoint.initial_checkin_done = True
-                workflow.checkpoint.prior_due_reason = ", ".join(wake_reasons)
-                workflow.checkpoint.last_reviewed_tree_digest = current_tree_digest
-                workflow.checkpoint.last_reviewed_file_digests = current_file_digests
-                workflow.save_checkpoint()
+            )
+            has_active_work = any(
+                int(metrics_now.get(k) or 0) > 0
+                for k in ("exploring_nodes", "queued_for_experiment_nodes", "experimenting_nodes")
+            )
+            resolved_horizon = _cap_watchdog_checkin_horizon(
+                workflow,
+                target_dir,
+                raw_horizon,
+                pulses=pulses,
+                has_active_items=has_active_work,
+                inner_dir=inner_target_dir,
+            )
+            now_wall = time.time()
+            if decision.wake_policy is not None:
+                workflow.checkpoint.wake_policy = decision.wake_policy
+            active_policy = workflow.checkpoint.wake_policy
+            workflow.checkpoint.quiet_until_epoch = (
+                now_wall + float(active_policy.min_quiet_seconds)
+                if active_policy.min_quiet_seconds > 0
+                else None
+            )
+            intervened_targets = [
+                *(list(decision.steers) if decision.action == "preempt_steer" else []),
+                *([decision.kick_target_member] if decision.kick_target_member else []),
+            ]
+            workflow.checkpoint.update_snoozed_member_steps(
+                next_policy=decision.wake_policy,
+                pulses=pulses,
+                intervened_targets=intervened_targets,
+            )
+            workflow.checkpoint.next_check_after_seconds = resolved_horizon
+            workflow.checkpoint.next_check_at_epoch = (
+                now_wall + float(resolved_horizon)
+                if resolved_horizon is not None and resolved_horizon > 0
+                else None
+            )
+            workflow.checkpoint.expected_delta_evidence = decision.expected_delta_evidence.strip()
+            workflow.checkpoint.horizon_mode = decision.horizon_mode
+            workflow.checkpoint.last_checkin_metrics = metrics_now
+            workflow.checkpoint.initial_checkin_done = True
+            workflow.checkpoint.prior_due_reason = ", ".join(wake_reasons)
+            workflow.checkpoint.last_reviewed_tree_digest = current_tree_digest
+            workflow.checkpoint.last_reviewed_file_digests = current_file_digests
+            workflow.save_checkpoint()
         finally:
-            if not decision_applied:
-                for field_name, prior_val in pre_wait_watermarks.items():
-                    setattr(workflow.checkpoint, field_name, prior_val)
+            if not decision_applied and not suppress_watermark_rollback:
+                workflow.checkpoint.restore_watermarks(pre_wait_watermarks)
                 workflow.alerted_zero_probe_keys = pre_wait_zero_probe_keys
                 if wake_reasons:
                     workflow.checkpoint.pending_wake_reasons = list(
@@ -1225,20 +1041,17 @@ async def wait_for_watchdog_anomaly(
     workflow: SidecarWatchdogWorkflow,
     target_dir: Path,
 ) -> tuple[list[str], tuple[MemberInFlightPulse, ...]]:
-    """Sleep at 0 LLM tokens until a causal cold-start/node milestone, hard pulse anomaly, or dynamic check-in."""
+    """Sleep at 0 LLM tokens until a causal milestone, hard pulse anomaly, or dynamic check-in."""
     parent = workflow.attached_parent
     pulse_monitor = workflow.target_monitor.pulse_monitor
     session_key = str(target_dir.resolve())
     initial_pulses = await asyncio.to_thread(pulse_monitor.sample_session, target_dir)
     pulse_monitor.seed_baseline(session_key, initial_pulses)
     seeded_inner_keys: set[str] = set()
-    initial_inner_dir = workflow.resolve_managed_inner_session_dir(target_dir)
-    if initial_inner_dir is not None:
+    if (initial_inner_dir := workflow.resolve_managed_inner_session_dir(target_dir)) is not None:
         inner_key = str(initial_inner_dir.resolve())
-        initial_inner_pulses = await asyncio.to_thread(
-            pulse_monitor.sample_session, initial_inner_dir
-        )
-        pulse_monitor.seed_baseline(inner_key, initial_inner_pulses)
+        inner_init_pulses = await asyncio.to_thread(pulse_monitor.sample_session, initial_inner_dir)
+        pulse_monitor.seed_baseline(inner_key, inner_init_pulses)
         seeded_inner_keys.add(inner_key)
     target_reset_origins = (
         await asyncio.to_thread(resolve_target_reset_origin_steps, workflow, target_dir)
@@ -1264,43 +1077,92 @@ async def wait_for_watchdog_anomaly(
         in_quiet_window = ckpt.quiet_until_epoch is not None and now_wall < ckpt.quiet_until_epoch
 
         reasons: list[str] = []
-        incoming_explicit: list[str] = []
-        if ckpt.pending_wake_reasons:
-            incoming_explicit.extend(ckpt.pending_wake_reasons)
-            ckpt.pending_wake_reasons.clear()
+        incoming_explicit = list(ckpt.pending_wake_reasons)
+        ckpt.pending_wake_reasons.clear()
+        urgent_explicit = set(ckpt.pending_urgent_wake_reasons)
+        ckpt.pending_urgent_wake_reasons.clear()
 
         if parent is not None:
-            consume_fn = getattr(parent, "consume_watchdog_wake_reasons", None)
-            if callable(consume_fn):
+            if callable(consume_urgent := getattr(parent, "consume_watchdog_urgent_reasons", None)):
+                urgent_explicit.update(consume_urgent())
+            if callable(consume_fn := getattr(parent, "consume_watchdog_wake_reasons", None)):
                 incoming_explicit.extend(consume_fn())
 
-        for explicit_reason in incoming_explicit:
-            cleaned_explicit = explicit_reason.strip()
-            if not cleaned_explicit:
-                continue
-            if cleaned_explicit == "operator_intent_updated":
-                if policy.wake_on_intent_update and not in_quiet_window:
-                    reasons.append(cleaned_explicit)
-                elif cleaned_explicit not in ckpt.deferred_wake_reasons:
-                    ckpt.deferred_wake_reasons.append(cleaned_explicit)
-            else:
-                reasons.append(cleaned_explicit)
+        pulses = await asyncio.to_thread(pulse_monitor.sample_session, target_dir)
+        state_rows = read_agent_state_rows(target_dir)
+        items: list[ExplorationItem] = []
+        hardware_settled_candidates: list[ExplorationItem] = []
+        target_blocker = ""
+        if (target_dir / EXPLORATIONS_DIR_NAME / EXPLORATION_DB_FILENAME).is_file():
+            with suppress(OSError, ValueError, sqlite3.Error):
+                items, target_progress = ExplorationPool(target_dir, read_only=True).read_progress()
+                target_blocker = (target_progress.experiment_blocker or "").strip()
 
-        if (
-            not in_quiet_window
-            and policy.wake_on_intent_update
-            and "operator_intent_updated" in ckpt.deferred_wake_reasons
-        ):
-            ckpt.deferred_wake_reasons.remove("operator_intent_updated")
-            reasons.append("operator_intent_updated")
+        for explicit_reason in incoming_explicit:
+            cleaned = explicit_reason.strip()
+            if not cleaned:
+                continue
+            is_urgent = cleaned in urgent_explicit or "all_explorer_slots_parked" in cleaned
+            if cleaned == "operator_intent_updated":
+                if is_urgent or (policy.wake_on_intent_update and not in_quiet_window):
+                    reasons.append(cleaned)
+                elif cleaned not in ckpt.deferred_wake_reasons:
+                    ckpt.deferred_wake_reasons.append(cleaned)
+            elif cleaned.startswith("explorer_reported_no_viable_direction(") and not is_urgent:
+                parked_member = _extract_parked_member(cleaned)
+                if parked_member and member_matches_policy_list(
+                    parked_member, policy.focus_members
+                ):
+                    reasons.append(cleaned)
+                elif in_quiet_window or _should_buffer_single_slot_park(
+                    target_dir,
+                    state_rows=state_rows,
+                    pulses=pulses,
+                    items=items,
+                    deferred_reasons=ckpt.deferred_wake_reasons,
+                    incoming_member=parked_member,
+                ):
+                    _coalesce_deferred_park_reason(
+                        ckpt.deferred_wake_reasons,
+                        cleaned,
+                        parked_member=parked_member,
+                    )
+                else:
+                    reasons.append(cleaned)
+            else:
+                reasons.append(cleaned)
+
+        if not in_quiet_window:
+            if (
+                policy.wake_on_intent_update
+                and "operator_intent_updated" in ckpt.deferred_wake_reasons
+            ):
+                ckpt.deferred_wake_reasons.remove("operator_intent_updated")
+                reasons.append("operator_intent_updated")
+            buffered_parks = [
+                r
+                for r in ckpt.deferred_wake_reasons
+                if r.startswith("explorer_reported_no_viable_direction(")
+            ]
+            if buffered_parks and not _should_buffer_single_slot_park(
+                target_dir,
+                state_rows=state_rows,
+                pulses=pulses,
+                items=items,
+                deferred_reasons=ckpt.deferred_wake_reasons,
+                incoming_member="",
+            ):
+                for r in buffered_parks:
+                    ckpt.deferred_wake_reasons.remove(r)
+                    reasons.append(r)
 
         if ckpt.pending_feedback and not any(
             r in ("operator_steering", "coordinator_followup_direction") for r in reasons
         ):
             reasons.append("operator_steering")
-
-        reset_marker = target_dir / WorkflowConfig.RUNTIME_DIR_NAME / WATCHDOG_CAUSAL_RESET_FILENAME
-        if reset_marker.is_file():
+        if (
+            target_dir / WorkflowConfig.RUNTIME_DIR_NAME / WATCHDOG_CAUSAL_RESET_FILENAME
+        ).is_file():
             reasons.append("outer_rsi_causal_watchdog_reset")
 
         inner_dir = workflow.resolve_managed_inner_session_dir(target_dir)
@@ -1309,12 +1171,9 @@ async def wait_for_watchdog_anomaly(
             target_dir=target_dir,
             inner_dir=inner_dir,
         )
-        effective_criteria = _build_inflight_criteria(policy)
-        pulses = await asyncio.to_thread(pulse_monitor.sample_session, target_dir)
-        suppressed_members = _resolve_suppressed_routine_members(
+        effective_criteria = build_inflight_criteria(policy)
+        suppressed_members = ckpt.resolve_suppressed_routine_members(
             pulses,
-            policy=policy,
-            snoozed_member_steps=ckpt.snoozed_member_steps,
             in_quiet_window=in_quiet_window,
         )
         reasons.extend(
@@ -1326,16 +1185,16 @@ async def wait_for_watchdog_anomaly(
                 suppress_routine_members=suppressed_members,
             )
         )
+
         zero_probe_tokens = int(policy.high_spend_zero_probe_tokens)
         stall_threshold = max(1, int(policy.frontier_stall_threshold))
         for pulse in pulses:
             role_name = (pulse.role or "").strip()
-            is_coordinator = (
+            if (
                 role_name.lower() == "coordinator"
-                or pulse.member == "global/coordinator"
                 or pulse.member.endswith("/coordinator")
-            )
-            if is_coordinator or (role_name and role_name in exempt_roles):
+                or (role_name and role_name in exempt_roles)
+            ):
                 continue
             tx_key = (pulse.member, pulse.transcript_path or "")
             if pulse.exec_calls > 0:
@@ -1352,22 +1211,7 @@ async def wait_for_watchdog_anomaly(
                     f"inflight_zero_probe_high_spend({pulse.member},tokens={pulse.active_tokens},writes={pulse.write_calls})"
                 )
 
-        items: list[ExplorationItem] = []
-        hardware_settled_candidates: list[ExplorationItem] = []
-        target_blocker = ""
-        db_path = target_dir / EXPLORATIONS_DIR_NAME / EXPLORATION_DB_FILENAME
-        if db_path.is_file():
-            with suppress(OSError, ValueError, sqlite3.Error):
-                items, target_progress = ExplorationPool(target_dir, read_only=True).read_progress()
-                target_blocker = (target_progress.experiment_blocker or "").strip()
-        if not target_blocker:
-            workflow.checkpoint.seen_experiment_blocker = ""
-        elif target_blocker != workflow.checkpoint.seen_experiment_blocker:
-            workflow.checkpoint.seen_experiment_blocker = target_blocker
-            reasons.append(f"exploration_pool_blocked({target_blocker})")
-
-        # 0b. Priority-0 evaluation throughput & idle-unit gap circuit breakers (never masked by
-        #     `in_quiet_window`; automatically lift any active `Experimenter` step-snooze).
+        # Priority-0 evaluation throughput & idle-unit gap circuit breakers (never muted by quiet window).
         if items:
             q_metrics = await asyncio.to_thread(
                 collect_session_telemetry_metrics,
@@ -1397,7 +1241,7 @@ async def wait_for_watchdog_anomaly(
                     )
                 ):
                     ckpt.seen_idle_queue_gap_watermark = idle_gap_s
-                    _unsnooze_role_members(ckpt.snoozed_member_steps, pulses, "Experimenter")
+                    ckpt.unsnooze_role_members(pulses, "Experimenter")
                     reasons.append(
                         f"idle_units_with_queued_experiments("
                         f"queued={non_def_q},free_units={free_u},idle_seconds={idle_gap_s})"
@@ -1409,7 +1253,7 @@ async def wait_for_watchdog_anomaly(
                 1,
                 sum(
                     1
-                    for r in read_agent_state_rows(target_dir)
+                    for r in state_rows
                     if r.get("role") == "Experimenter"
                     and str(r.get("state") or "").lower() not in ("retired", "failed")
                 ),
@@ -1423,7 +1267,7 @@ async def wait_for_watchdog_anomaly(
                     or non_def_q >= ckpt.seen_queue_backlog_watermark + 2
                 ):
                     ckpt.seen_queue_backlog_watermark = max(non_def_q, backlog_threshold)
-                    _unsnooze_role_members(ckpt.snoozed_member_steps, pulses, "Experimenter")
+                    ckpt.unsnooze_role_members(pulses, "Experimenter")
                     reasons.append(
                         f"experiment_queue_backlog_pressure("
                         f"queued={non_def_q},tier1_full={tier1_q},oldest_wait_s={oldest_q_s})"
@@ -1431,37 +1275,28 @@ async def wait_for_watchdog_anomaly(
             elif non_def_q <= 1:
                 ckpt.seen_queue_backlog_watermark = 0
 
-        # 1. Cold-start foundation events: coalesce `target_profile.md` and `experiment_runbook.md`
-        #    into `baseline_settled` (or the first adaptive check-in) so cold start does not fire
-        #    three separate supervision wakeups while `#0` is still being measured.
+        # Cold-start foundation events coalesced into `#0` settlement.
         shared_dir = target_dir / SHARED_DIR_NAME
-        if (
-            not workflow.checkpoint.seen_target_profile_ready
-            and (shared_dir / "target_profile.md").is_file()
-        ):
-            workflow.checkpoint.seen_target_profile_ready = True
+        if not ckpt.seen_target_profile_ready and (shared_dir / "target_profile.md").is_file():
+            ckpt.seen_target_profile_ready = True
             if "cold_start_target_profile_ready" not in ckpt.deferred_wake_reasons:
                 ckpt.deferred_wake_reasons.append("cold_start_target_profile_ready")
-
         if (
-            not workflow.checkpoint.seen_experiment_runbook_ready
+            not ckpt.seen_experiment_runbook_ready
             and (shared_dir / "experiment_runbook.md").is_file()
         ):
-            workflow.checkpoint.seen_experiment_runbook_ready = True
+            ckpt.seen_experiment_runbook_ready = True
             if "cold_start_experiment_runbook_ready" not in ckpt.deferred_wake_reasons:
                 ckpt.deferred_wake_reasons.append("cold_start_experiment_runbook_ready")
 
-        baseline_settled = any(
+        if not ckpt.seen_baseline_settled and any(
             it.exploration_id == BASELINE_ID and it.status in ("mature", "retired") for it in items
-        )
-        if not workflow.checkpoint.seen_baseline_settled and baseline_settled:
-            workflow.checkpoint.seen_baseline_settled = True
+        ):
+            ckpt.seen_baseline_settled = True
             reasons.append("baseline_settled")
 
-        # 2. Candidate settlements (honoring `settle_batch_size` and `min_quiet_seconds`),
-        #    non-advancing stagnation streaks, and external reference lag streaks.
+        # Target pool settlements and anomaly streaks.
         if items:
-            target_landmarks = read_reference_landmarks(target_dir)
             target_slots = read_active_explorer_slot_count(target_dir)
             hardware_settled_candidates = [
                 it
@@ -1470,87 +1305,33 @@ async def wait_for_watchdog_anomaly(
                 and it.status in ("mature", "retired", "rejected")
                 and (inner_dir is not None or not is_zero_hardware_local_retirement(it))
             ]
-            settled_delta = (
-                len(hardware_settled_candidates) - workflow.checkpoint.seen_settled_candidate_count
-            )
-            effective_settle_batch = (
+            settled_delta = len(hardware_settled_candidates) - ckpt.seen_settled_candidate_count
+            effective_batch = (
                 max(policy.settle_batch_size, 2)
                 if target_slots >= 6
                 else max(1, policy.settle_batch_size)
             )
-            if settled_delta >= effective_settle_batch and not in_quiet_window:
-                newly_settled = hardware_settled_candidates[
-                    workflow.checkpoint.seen_settled_candidate_count :
-                ]
-                workflow.checkpoint.seen_settled_candidate_count = len(hardware_settled_candidates)
+            if settled_delta >= effective_batch and not in_quiet_window:
+                newly_settled = hardware_settled_candidates[ckpt.seen_settled_candidate_count :]
+                ckpt.seen_settled_candidate_count = len(hardware_settled_candidates)
                 settled_tags = ",".join(
                     f"#{it.exploration_id}:{it.status}" for it in newly_settled if it.exploration_id
                 )
                 reasons.append(f"candidate_nodes_settled({settled_tags})")
 
-            streak = max(
-                count_trailing_non_mature_candidates(items),
-                compute_settled_since_primary_advance(items, landmarks=target_landmarks),
+        reasons.extend(
+            ckpt.evaluate_pool_anomaly_streaks(
+                target_dir,
+                items,
+                blocker=target_blocker,
+                stall_step=stall_threshold,
+                base_stall_floor=stall_threshold,
+                check_closed_door=(inner_dir is None),
+                inner=False,
             )
-            if streak == 0:
-                workflow.checkpoint.seen_retired_streak_watermark = 0
-            elif (
-                streak >= stall_threshold
-                and streak >= workflow.checkpoint.seen_retired_streak_watermark + stall_threshold
-            ):
-                workflow.checkpoint.seen_retired_streak_watermark = streak
-                reasons.append(f"frontier_stall_streak(non_advancing={streak})")
+        )
 
-            self_retire_streak = measure_self_retire_escalation(
-                items, active_explorer_slots=target_slots
-            )
-            if self_retire_streak == 0:
-                workflow.checkpoint.seen_self_retire_streak_watermark = 0
-            elif self_retire_streak > workflow.checkpoint.seen_self_retire_streak_watermark:
-                workflow.checkpoint.seen_self_retire_streak_watermark = self_retire_streak
-                reasons.append(
-                    f"local_self_retire_without_promotion_streak("
-                    f"streak={self_retire_streak},slots={target_slots})"
-                )
-
-            zero_hw_streak = count_trailing_zero_hardware_retirements(items)
-            zero_hw_threshold = max(2, target_slots)
-            if zero_hw_streak < zero_hw_threshold:
-                workflow.checkpoint.seen_zero_hardware_retire_watermark = 0
-            elif zero_hw_streak > workflow.checkpoint.seen_zero_hardware_retire_watermark:
-                workflow.checkpoint.seen_zero_hardware_retire_watermark = zero_hw_streak
-                reasons.append(
-                    f"zero_hardware_local_self_retire_streak(streak={zero_hw_streak},slots={target_slots})"
-                )
-
-            ref_lag = count_settled_candidates_behind_external_reference(target_dir, items)
-            if ref_lag == 0:
-                workflow.checkpoint.seen_reference_lag_watermark = 0
-            elif (
-                ref_lag >= stall_threshold
-                and ref_lag >= workflow.checkpoint.seen_reference_lag_watermark + stall_threshold
-            ):
-                workflow.checkpoint.seen_reference_lag_watermark = ref_lag
-                reasons.append(f"external_reference_lag_streak(settled_behind_reference={ref_lag})")
-
-            closed_door_streak = count_trailing_closed_door_candidates(items)
-            closed_door_threshold = max(stall_threshold, target_slots)
-            if closed_door_streak < stall_threshold:
-                workflow.checkpoint.seen_closed_door_streak_watermark = 0
-            elif (
-                inner_dir is None
-                and closed_door_streak >= closed_door_threshold
-                and closed_door_streak
-                >= workflow.checkpoint.seen_closed_door_streak_watermark + stall_threshold
-            ):
-                workflow.checkpoint.seen_closed_door_streak_watermark = closed_door_streak
-                reasons.append(
-                    f"closed_door_zero_external_ref_streak("
-                    f"streak={closed_door_streak},slots={target_slots})"
-                )
-
-        # 2b. When mounted on Layer 2 (`rsi-default`), also monitor the managed Layer-1 inner session
-        #     for `2 * stall_threshold` escalations or inner Watchdog abnormal stop.
+        # Layer-2 (`rsi-default`) managed inner session supervision.
         inner_has_own_watchdog = False
         if inner_dir is not None:
             inner_wd_snap = workflow.target_monitor.snapshot(
@@ -1565,12 +1346,13 @@ async def wait_for_watchdog_anomaly(
                 inner_live
                 and inner_wd_state
                 not in ("", WorkflowState.RUNNING.value, WorkflowState.COMPLETED.value)
-                and workflow.checkpoint.seen_inner_watchdog_stopped_state != inner_wd_state
+                and ckpt.seen_inner_watchdog_stopped_state != inner_wd_state
             ):
-                workflow.checkpoint.seen_inner_watchdog_stopped_state = inner_wd_state
+                ckpt.seen_inner_watchdog_stopped_state = inner_wd_state
                 reasons.append(f"inner_session({inner_dir.name}): inner_watchdog_{inner_wd_state}")
             elif inner_has_own_watchdog:
-                workflow.checkpoint.seen_inner_watchdog_stopped_state = ""
+                ckpt.seen_inner_watchdog_stopped_state = ""
+
             if not inner_has_own_watchdog:
                 inner_key = str(inner_dir.resolve())
                 inner_pulses = await asyncio.to_thread(pulse_monitor.sample_session, inner_dir)
@@ -1578,145 +1360,63 @@ async def wait_for_watchdog_anomaly(
                     pulse_monitor.seed_baseline(inner_key, inner_pulses)
                     seeded_inner_keys.add(inner_key)
                 else:
-                    inner_suppressed = _resolve_suppressed_routine_members(
+                    inner_suppressed = ckpt.resolve_suppressed_routine_members(
                         inner_pulses,
-                        policy=policy,
-                        snoozed_member_steps=ckpt.snoozed_member_steps,
                         in_quiet_window=in_quiet_window,
                     )
-                    for sig in pulse_monitor.evaluate_wakeup_signals(
-                        inner_key,
-                        inner_pulses,
-                        criteria=effective_criteria,
-                        suppress_routine_members=inner_suppressed,
-                    ):
-                        reasons.append(f"inner_session({inner_dir.name}): {sig}")
-            inner_stall_step = stall_threshold * 2 if inner_has_own_watchdog else stall_threshold
-            inner_db = inner_dir / EXPLORATIONS_DIR_NAME / EXPLORATION_DB_FILENAME
-            if inner_db.is_file():
+                    reasons.extend(
+                        f"inner_session({inner_dir.name}): {sig}"
+                        for sig in pulse_monitor.evaluate_wakeup_signals(
+                            inner_key,
+                            inner_pulses,
+                            criteria=effective_criteria,
+                            suppress_routine_members=inner_suppressed,
+                        )
+                    )
+
+            if (inner_dir / EXPLORATIONS_DIR_NAME / EXPLORATION_DB_FILENAME).is_file():
                 with suppress(OSError, ValueError, sqlite3.Error):
                     inner_items, inner_progress = ExplorationPool(
                         inner_dir, read_only=True
                     ).read_progress()
-                    inner_blocker = (inner_progress.experiment_blocker or "").strip()
-                    if not inner_blocker:
-                        workflow.checkpoint.seen_inner_experiment_blocker = ""
-                    elif inner_blocker != workflow.checkpoint.seen_inner_experiment_blocker:
-                        workflow.checkpoint.seen_inner_experiment_blocker = inner_blocker
-                        reasons.append(
-                            f"inner_session({inner_dir.name}): exploration_pool_blocked({inner_blocker})"
+                    reasons.extend(
+                        ckpt.evaluate_pool_anomaly_streaks(
+                            inner_dir,
+                            inner_items,
+                            blocker=(inner_progress.experiment_blocker or "").strip(),
+                            stall_step=stall_threshold * 2
+                            if inner_has_own_watchdog
+                            else stall_threshold,
+                            base_stall_floor=stall_threshold,
+                            zero_hw_multiplier=2 if inner_has_own_watchdog else 1,
+                            inner=True,
                         )
-                    inner_landmarks = read_reference_landmarks(inner_dir)
-                    inner_streak = max(
-                        count_trailing_non_mature_candidates(inner_items),
-                        compute_settled_since_primary_advance(
-                            inner_items, landmarks=inner_landmarks
-                        ),
                     )
-                    if inner_streak == 0:
-                        workflow.checkpoint.seen_inner_retired_streak_watermark = 0
-                    elif (
-                        inner_streak >= inner_stall_step
-                        and inner_streak
-                        >= workflow.checkpoint.seen_inner_retired_streak_watermark
-                        + inner_stall_step
-                    ):
-                        workflow.checkpoint.seen_inner_retired_streak_watermark = inner_streak
-                        reasons.append(
-                            f"inner_session({inner_dir.name}): frontier_stall_streak(non_advancing={inner_streak})"
-                        )
-                    inner_slots = read_active_explorer_slot_count(inner_dir)
-                    inner_self_retire = measure_self_retire_escalation(
-                        inner_items, active_explorer_slots=inner_slots
-                    )
-                    if inner_self_retire == 0:
-                        workflow.checkpoint.seen_inner_self_retire_streak_watermark = 0
-                    elif (
-                        inner_self_retire
-                        > workflow.checkpoint.seen_inner_self_retire_streak_watermark
-                    ):
-                        workflow.checkpoint.seen_inner_self_retire_streak_watermark = (
-                            inner_self_retire
-                        )
-                        reasons.append(
-                            f"inner_session({inner_dir.name}): local_self_retire_without_promotion_streak("
-                            f"streak={inner_self_retire},slots={inner_slots})"
-                        )
-                    inner_zero_hw = count_trailing_zero_hardware_retirements(inner_items)
-                    inner_zero_hw_threshold = (
-                        max(2, inner_slots) * 2 if inner_has_own_watchdog else max(2, inner_slots)
-                    )
-                    if inner_zero_hw < inner_zero_hw_threshold:
-                        workflow.checkpoint.seen_inner_zero_hardware_retire_watermark = 0
-                    elif (
-                        inner_zero_hw
-                        > workflow.checkpoint.seen_inner_zero_hardware_retire_watermark
-                    ):
-                        workflow.checkpoint.seen_inner_zero_hardware_retire_watermark = (
-                            inner_zero_hw
-                        )
-                        reasons.append(
-                            f"inner_session({inner_dir.name}): zero_hardware_local_self_retire_streak("
-                            f"streak={inner_zero_hw},slots={inner_slots})"
-                        )
-                    inner_ref_lag = count_settled_candidates_behind_external_reference(
-                        inner_dir, inner_items
-                    )
-                    if inner_ref_lag == 0:
-                        workflow.checkpoint.seen_inner_reference_lag_watermark = 0
-                    elif (
-                        inner_ref_lag >= inner_stall_step
-                        and inner_ref_lag
-                        >= workflow.checkpoint.seen_inner_reference_lag_watermark + inner_stall_step
-                    ):
-                        workflow.checkpoint.seen_inner_reference_lag_watermark = inner_ref_lag
-                        reasons.append(
-                            f"inner_session({inner_dir.name}): external_reference_lag_streak("
-                            f"settled_behind_reference={inner_ref_lag})"
-                        )
-                    inner_closed_door = count_trailing_closed_door_candidates(inner_items)
-                    inner_closed_step = max(inner_stall_step, inner_slots)
-                    if inner_closed_door < stall_threshold:
-                        workflow.checkpoint.seen_inner_closed_door_streak_watermark = 0
-                    elif (
-                        inner_closed_door >= inner_closed_step
-                        and inner_closed_door
-                        >= workflow.checkpoint.seen_inner_closed_door_streak_watermark
-                        + inner_stall_step
-                    ):
-                        workflow.checkpoint.seen_inner_closed_door_streak_watermark = (
-                            inner_closed_door
-                        )
-                        reasons.append(
-                            f"inner_session({inner_dir.name}): closed_door_zero_external_ref_streak("
-                            f"streak={inner_closed_door},slots={inner_slots})"
-                        )
 
-        # 3. Dynamic expected check-in point derived from live experiment estimates, node p50, or
-        #    bounded fallback pacing (covering cold-start and outer RSI fallback supervision).
-        ckpt = workflow.checkpoint
-        if inner_has_own_watchdog:
-            target_snap = (
-                workflow.target_monitor.snapshot(str(target_dir)) if parent is None else None
-            )
-            if target_snap is not None:
-                turn_delta = target_snap.settled_worker_turns - ckpt.seen_target_settled_turns
-                at_cycle_boundary = (
-                    target_snap.live_running_worker_agents == 0
-                    or (
-                        bool(target_reset_origins)
-                        and bool(target_snap.active_worker_steps)
-                        and set(target_snap.active_worker_steps) <= target_reset_origins
-                    )
-                    or (not target_reset_origins and turn_delta >= stall_threshold)
+        # Dynamic expected check-in horizon.
+        if (
+            inner_has_own_watchdog
+            and parent is None
+            and (target_snap := workflow.target_monitor.snapshot(str(target_dir))) is not None
+        ):
+            turn_delta = target_snap.settled_worker_turns - ckpt.seen_target_settled_turns
+            at_cycle_boundary = (
+                target_snap.live_running_worker_agents == 0
+                or (
+                    bool(target_reset_origins)
+                    and bool(target_snap.active_worker_steps)
+                    and set(target_snap.active_worker_steps) <= target_reset_origins
                 )
-                if turn_delta > 0 and at_cycle_boundary:
-                    ckpt.seen_target_settled_turns = target_snap.settled_worker_turns
-                    reasons.append(f"outer_session_turn_settled(turns=+{turn_delta})")
-                elif reasons:
-                    ckpt.seen_target_settled_turns = max(
-                        ckpt.seen_target_settled_turns, target_snap.settled_worker_turns
-                    )
+                or (not target_reset_origins and turn_delta >= stall_threshold)
+            )
+            if turn_delta > 0 and at_cycle_boundary:
+                ckpt.seen_target_settled_turns = target_snap.settled_worker_turns
+                reasons.append(f"outer_session_turn_settled(turns=+{turn_delta})")
+            elif reasons:
+                ckpt.seen_target_settled_turns = max(
+                    ckpt.seen_target_settled_turns, target_snap.settled_worker_turns
+                )
+
         has_active_pool_items = any(
             it.status in ("exploring", "queued_for_experiment", "experimenting") for it in items
         )
@@ -1752,13 +1452,14 @@ async def wait_for_watchdog_anomaly(
             reasons.append("scheduled_adaptive_checkin")
 
         if reasons:
+            if urgent_explicit:
+                ckpt.pending_urgent_wake_reasons = sorted(urgent_explicit & set(reasons))
             if len(hardware_settled_candidates) > ckpt.seen_settled_candidate_count:
                 newly_settled = hardware_settled_candidates[ckpt.seen_settled_candidate_count :]
                 ckpt.seen_settled_candidate_count = len(hardware_settled_candidates)
-                settled_tags = ",".join(
+                if settled_tags := ",".join(
                     f"#{it.exploration_id}:{it.status}" for it in newly_settled if it.exploration_id
-                )
-                if settled_tags:
+                ):
                     reasons.append(f"candidate_nodes_settled({settled_tags})")
             if ckpt.deferred_wake_reasons:
                 reasons.extend(ckpt.deferred_wake_reasons)
@@ -1771,18 +1472,16 @@ async def wait_for_watchdog_anomaly(
                 return ["standalone_reference_inspection"], pulses
 
         wait_events = [workflow.stop_requested.wait(), workflow.operator_interrupt.wait()]
-        if parent is not None:
-            parent_wake = getattr(parent, "watchdog_wake", None)
-            if isinstance(parent_wake, asyncio.Event):
-                wait_events.append(parent_wake.wait())
-        try:
+        if parent is not None and isinstance(
+            parent_wake := getattr(parent, "watchdog_wake", None), asyncio.Event
+        ):
+            wait_events.append(parent_wake.wait())
+        with suppress(TimeoutError):
             await asyncio.wait_for(
                 workflow.wait_for_first_signal(*wait_events),
                 timeout=ANOMALY_POLL_SECONDS,
             )
             workflow.operator_interrupt.clear()
-        except TimeoutError:
-            pass
     return [], ()
 
 
@@ -1796,19 +1495,17 @@ async def maybe_rotate_watchdog_causally(
     faults: list[DeadEndAutopsy] = []
     reset_reasons: list[str] = []
 
-    if parent is not None:
-        consume_faults = getattr(parent, "consume_watchdog_accountability_faults", None)
-        if callable(consume_faults):
-            for node_id, rejection_reason in consume_faults(workflow.checkpoint.observed_node_ids):
-                reset_reasons.append(f"missed_interception_on_node_#{node_id}")
-                faults.append(
-                    DeadEndAutopsy(
-                        attempted_route=f"Previous Watchdog passed in-flight node #{node_id} via `observe`.",
-                        physical_falsification=(
-                            f"Blind Checker rejected #{node_id} for directional/bloat defect: {rejection_reason}"
-                        ),
-                    )
+    if parent is not None and callable(
+        consume_faults := getattr(parent, "consume_watchdog_accountability_faults", None)
+    ):
+        for node_id, rejection_reason in consume_faults(workflow.checkpoint.observed_node_ids):
+            reset_reasons.append(f"missed_interception_on_node_#{node_id}")
+            faults.append(
+                DeadEndAutopsy(
+                    attempted_route=f"Previous Watchdog passed in-flight node #{node_id} via `observe`.",
+                    physical_falsification=f"Blind Checker rejected #{node_id} for directional/bloat defect: {rejection_reason}",
                 )
+            )
 
     reset_marker = target_dir / WorkflowConfig.RUNTIME_DIR_NAME / WATCHDOG_CAUSAL_RESET_FILENAME
     if reset_marker.is_file():
@@ -1826,11 +1523,7 @@ async def maybe_rotate_watchdog_causally(
             )
 
     if reset_reasons:
-        workflow.checkpoint.observed_node_ids.clear()
-        workflow.checkpoint.wake_policy = WatchdogWakePolicy()
-        workflow.checkpoint.quiet_until_epoch = None
-        workflow.checkpoint.snoozed_member_steps.clear()
-        workflow.checkpoint.deferred_wake_reasons.clear()
+        workflow.checkpoint.reset_for_causal_replacement()
         await auditor.reset_conversation()
         principle_facts = tuple(
             VerifiedFact(
@@ -1851,7 +1544,7 @@ async def maybe_rotate_watchdog_causally(
             applicable_principles=(
                 "Never stop at `git diff` snippets, `numstat` counters, or `record.md` narratives: read modified core workspace source files and their upstream/downstream call chains in full, inspect `shared/` behavioral probes, and open raw `artifacts/` outputs and execution logs directly while re-reading `workflows/principles/` on every check-in.",
                 "Audit both yourself and visible roles against corruption: verify your own prior expectations and guard against rubber-stamp `observe`, missed interceptions, or nitpicking; cross-check `Checker`-approved `mature` nodes at Layer 1 (demoting/invalidating flawed promotions via `repair_pool`), and at Layer 2 audit both `Supervisor`/outer `Checker` and managed Layer-1 workers, inner `Watchdog`, and inner `Checker`.",
-                "Judge work by real user outcome per unit time and compute cost: stand on the strongest available open-source floor first, verify that the core mechanism genuinely fires by unpacking real output behavior distributions, and stay in tight tracking posture until training genuinely converges along its trajectory to the expected target level rather than relaxing after non-crashing smoke checks or mid-run plateaus.",
+                "Judge work by real user outcome per unit time and compute cost: stand on the strongest available open-source floor first, verify that the core mechanism genuinely fires by unpacking real output behavior distributions, and stay in tight tracking posture until training genuinely converges along its trajectory to the expected target level.",
                 "Focus structural oversight on subsystem net simplicity, official target-framework idioms, single-owner deep modules (preserving `git log` physical safeguards and synchronized reader-facing docs), real end-to-end verification, and positive causal `Turn1Briefing` handoffs without surface syntax policing or local code patch recipes.",
             ),
             observed_defect_phenomena=tuple(reset_reasons),
@@ -1895,10 +1588,7 @@ async def apply_watchdog_decision(
     applied_meta: dict[str, object] = {"action": decision.action, "report_published": False}
 
     if cleaned_ambiguity and parent is not None:
-        parent.notify_intent_ambiguity(
-            cleaned_ambiguity,
-            source=auditor.get_full_name(),
-        )
+        parent.notify_intent_ambiguity(cleaned_ambiguity, source=auditor.get_full_name())
         report_lines.append(f"- Escalation to Coordinator: {cleaned_ambiguity}")
 
     if cleaned_graduation and parent is not None:
@@ -1913,73 +1603,61 @@ async def apply_watchdog_decision(
         report_lines.append(f"- Upstream graduation recorded (`{grad_path}`): {cleaned_graduation}")
 
     applied_policy: dict[str, int] = {}
-    if parent is not None and (
-        decision.max_inflight_syntheses is not None
-        or decision.min_non_merge_nodes_between_syntheses is not None
-        or decision.impasse_restudy_streak is not None
-    ):
-        policy_hook = getattr(parent, "apply_watchdog_exploration_policy", None)
-        if callable(policy_hook):
-            applied_policy = policy_hook(
-                max_inflight_syntheses=decision.max_inflight_syntheses,
-                min_non_merge_nodes_between_syntheses=(
-                    decision.min_non_merge_nodes_between_syntheses
-                ),
-                impasse_restudy_streak=decision.impasse_restudy_streak,
+    if (
+        parent is not None
+        and any(
+            v is not None
+            for v in (
+                decision.max_inflight_syntheses,
+                decision.min_non_merge_nodes_between_syntheses,
+                decision.impasse_restudy_streak,
             )
-            if applied_policy:
-                applied_meta["exploration_policy"] = applied_policy
-                report_lines.append(f"- Exploration cadence policy updated: {applied_policy}")
+        )
+        and callable(policy_hook := getattr(parent, "apply_watchdog_exploration_policy", None))
+    ):
+        applied_policy = policy_hook(
+            max_inflight_syntheses=decision.max_inflight_syntheses,
+            min_non_merge_nodes_between_syntheses=decision.min_non_merge_nodes_between_syntheses,
+            impasse_restudy_streak=decision.impasse_restudy_streak,
+        )
+        if applied_policy:
+            applied_meta["exploration_policy"] = applied_policy
+            report_lines.append(f"- Exploration cadence policy updated: {applied_policy}")
 
-    async def _invoke_parent_steers(
-        payload: Mapping[str, str],
-        *,
-        preempt: bool,
-    ) -> list[str]:
-        if not payload or parent is None:
-            return []
-        steer_hook = getattr(parent, "execute_watchdog_steers", None)
-        if not callable(steer_hook):
-            return []
-        kwargs: dict[str, object] = {"sender": auditor.get_full_name()}
-        with suppress(TypeError, ValueError):
-            if "preempt" in inspect.signature(steer_hook).parameters:
-                kwargs["preempt"] = preempt
-        return await steer_hook(payload, **kwargs)
-
-    queued_payload: dict[str, str] = {}
-    if decision.action == "queue_steer":
-        queued_payload.update(decision.steers)
-    queued_payload.update(decision.queued_steers)
+    steer_hook = getattr(parent, "execute_watchdog_steers", None) if parent is not None else None
+    queued_payload = {
+        **(dict(decision.steers) if decision.action == "queue_steer" else {}),
+        **dict(decision.queued_steers),
+    }
 
     if decision.action == "observe":
-        active_ids = [eid for p in pulses for eid in p.item_ids if eid and eid != BASELINE_ID]
-        for eid in active_ids:
+        for eid in (eid for p in pulses for eid in p.item_ids if eid and eid != BASELINE_ID):
             if eid not in workflow.checkpoint.observed_node_ids:
                 workflow.checkpoint.observed_node_ids.append(eid)
 
-    elif decision.action == "preempt_steer" and parent is not None:
-        steered_targets = await _invoke_parent_steers(decision.steers, preempt=True)
-        applied_meta["steered_members"] = steered_targets
-        for target_member, steer_text in decision.steers.items():
-            report_lines.append(f"- Preempt-steered `{target_member}`: {steer_text}")
+    elif decision.action == "preempt_steer" and callable(steer_hook):
+        applied_meta["steered_members"] = await steer_hook(
+            decision.steers,
+            sender=auditor.get_full_name(),
+            preempt=True,
+        )
+        report_lines.extend(
+            f"- Preempt-steered `{target_member}`: {steer_text}"
+            for target_member, steer_text in decision.steers.items()
+        )
 
     elif decision.action == "kick_respawn" and parent is not None:
         assert decision.kick_target_member is not None and decision.kick_briefing is not None
-        kick_hook = getattr(parent, "execute_watchdog_kick", None)
         kicked_ok = False
-        preserve_node = decision.kick_disposition == "preserve_node"
-        if callable(kick_hook):
-            kick_kwargs: dict[str, object] = {
-                "briefing": decision.kick_briefing,
-                "reason": cleaned_summary,
-                "requires_restudy": decision.kick_requires_restudy,
-                "sender": auditor.get_full_name(),
-            }
-            with suppress(TypeError, ValueError):
-                if "preserve_node" in inspect.signature(kick_hook).parameters:
-                    kick_kwargs["preserve_node"] = preserve_node
-            kicked_ok = await kick_hook(decision.kick_target_member, **kick_kwargs)
+        if callable(kick_hook := getattr(parent, "execute_watchdog_kick", None)):
+            kicked_ok = await kick_hook(
+                decision.kick_target_member,
+                briefing=decision.kick_briefing,
+                reason=cleaned_summary,
+                requires_restudy=decision.kick_requires_restudy,
+                preserve_node=(decision.kick_disposition == "preserve_node"),
+                sender=auditor.get_full_name(),
+            )
         applied_meta["kicked_member"] = decision.kick_target_member
         applied_meta["kick_disposition"] = decision.kick_disposition
         applied_meta["kick_applied"] = kicked_ok
@@ -1989,23 +1667,30 @@ async def apply_watchdog_decision(
             f"reset_to={'STUDY_PRIMARY' if decision.kick_requires_restudy else 'SELECT_DIRECTION'})"
         )
 
-    elif decision.action == "repair_pool" and parent is not None:
-        repair_hook = getattr(parent, "execute_watchdog_pool_repair", None)
-        if callable(repair_hook):
-            repaired = await repair_hook(
-                invalidate_node_ids=decision.invalidate_node_ids,
-                demote_mature_node_ids=decision.demote_mature_node_ids,
-                role_quotas=decision.role_quotas,
-                reason=cleaned_summary,
-            )
-            applied_meta["pool_repair"] = repaired
-            report_lines.append(f"- Pool integrity repair: {repaired}")
+    elif (
+        decision.action == "repair_pool"
+        and parent is not None
+        and callable(repair_hook := getattr(parent, "execute_watchdog_pool_repair", None))
+    ):
+        repaired = await repair_hook(
+            invalidate_node_ids=decision.invalidate_node_ids,
+            demote_mature_node_ids=decision.demote_mature_node_ids,
+            role_quotas=decision.role_quotas,
+            reason=cleaned_summary,
+        )
+        applied_meta["pool_repair"] = repaired
+        report_lines.append(f"- Pool integrity repair: {repaired}")
 
-    if queued_payload and parent is not None:
-        queued_targets = await _invoke_parent_steers(queued_payload, preempt=False)
-        applied_meta["queued_steered_members"] = queued_targets
-        for target_member, steer_text in queued_payload.items():
-            report_lines.append(f"- Queued step-boundary note for `{target_member}`: {steer_text}")
+    if queued_payload and callable(steer_hook):
+        applied_meta["queued_steered_members"] = await steer_hook(
+            queued_payload,
+            sender=auditor.get_full_name(),
+            preempt=False,
+        )
+        report_lines.extend(
+            f"- Queued step-boundary note for `{target_member}`: {steer_text}"
+            for target_member, steer_text in queued_payload.items()
+        )
 
     is_intervention = (
         decision.action != "observe"
@@ -2014,10 +1699,7 @@ async def apply_watchdog_decision(
         or bool(cleaned_graduation)
         or bool(applied_policy)
     )
-    should_publish = (
-        parent is None or is_intervention or bool(cleaned_summary) or bool(cleaned_check)
-    )
-    if not should_publish:
+    if not (parent is None or is_intervention or bool(cleaned_summary) or bool(cleaned_check)):
         return applied_meta
 
     def publish_report_sync() -> Path:
@@ -2025,10 +1707,7 @@ async def apply_watchdog_decision(
         reports = WatchdogReports(report_root)
         report_num = reports.next_available_review_number(auditor.agent_name, review_number)
         draft_path = reports.start_review(auditor.agent_name, report_num)
-        header_lines = [
-            f"# Watchdog Review #{report_num} (`{decision.action}`)",
-            "",
-        ]
+        header_lines = [f"# Watchdog Review #{report_num} (`{decision.action}`)", ""]
         if cleaned_summary:
             header_lines.append(f"- Diagnosis: {cleaned_summary}")
         if cleaned_check:
@@ -2038,8 +1717,7 @@ async def apply_watchdog_decision(
         )
         if decision.stated_principles:
             header_lines.append("- Applied principles:")
-            for principle_line in decision.stated_principles:
-                header_lines.append(f"  - {principle_line}")
+            header_lines.extend(f"  - {p}" for p in decision.stated_principles)
         header_lines.extend(report_lines)
         write_private_text(draft_path, "\n".join(header_lines) + "\n")
         return reports.publish(
@@ -2054,6 +1732,31 @@ async def apply_watchdog_decision(
     return applied_meta
 
 
+# ------------------------------------------------------------------
+# Target-session definition, member-alias, and horizon helpers
+# ------------------------------------------------------------------
+
+
+def _resolve_lead_workspace(items: Sequence[ExplorationItem]) -> Path | None:
+    """Resolve the active or latest `mature` candidate workspace directory (or `#0` fallback)."""
+    lead_candidate = next(
+        (
+            it
+            for it in reversed(items)
+            if it.exploration_id != BASELINE_ID
+            and it.status in ("mature", "exploring", "queued_for_experiment", "experimenting")
+            and it.code_workspace_path
+            and Path(it.code_workspace_path).is_dir()
+        ),
+        next((it for it in items if it.exploration_id == BASELINE_ID), None),
+    )
+    return (
+        Path(lead_candidate.code_workspace_path)
+        if lead_candidate is not None and lead_candidate.code_workspace_path
+        else None
+    )
+
+
 def resolve_target_workflow_definition(
     workflow: SidecarWatchdogWorkflow,
     target_dir: Path | None,
@@ -2063,8 +1766,7 @@ def resolve_target_workflow_definition(
         return workflow.attached_parent
     if target_dir is None or not target_dir.is_dir():
         return None
-    saved_name = WorkflowRunner.infer_saved_workflow_name(target_dir)
-    if not saved_name:
+    if not (saved_name := WorkflowRunner.infer_saved_workflow_name(target_dir)):
         return None
     with suppress(Exception):
         return load_workflow_class(saved_name)
@@ -2106,12 +1808,12 @@ def resolve_preemptable_target_roles(
 ) -> frozenset[str]:
     """Read workflow-declared `watchdog_preemptable_role_names` for the monitored target session."""
     target_definition = resolve_target_workflow_definition(workflow, target_dir)
-    if target_definition is None:
-        return frozenset()
     declared = getattr(target_definition, "watchdog_preemptable_role_names", frozenset())
-    if isinstance(declared, frozenset | set):
-        return frozenset(str(role) for role in declared)
-    return frozenset()
+    return (
+        frozenset(str(role) for role in declared)
+        if isinstance(declared, frozenset | set)
+        else frozenset()
+    )
 
 
 def resolve_edit_exempt_target_roles(
@@ -2124,8 +1826,10 @@ def resolve_edit_exempt_target_roles(
     target_definition = resolve_target_workflow_definition(workflow, target_dir)
     if target_definition is None:
         return frozenset()
-    explicit = getattr(target_definition, "watchdog_edit_exempt_role_names", None)
-    if isinstance(explicit, frozenset | set):
+    if isinstance(
+        explicit := getattr(target_definition, "watchdog_edit_exempt_role_names", None),
+        frozenset | set,
+    ):
         return frozenset(str(role) for role in explicit)
     target_cls = (
         target_definition if isinstance(target_definition, type) else type(target_definition)
@@ -2136,8 +1840,7 @@ def resolve_edit_exempt_target_roles(
         or callable(getattr(target_definition, "combined_spend_telemetry", None))
     )
     if is_meta_supervisor and issubclass(target_cls, LeadCheckerPoolWorkflow):
-        lead_role_cls = getattr(target_cls, "lead_role_cls", None)
-        lead_role_name = getattr(lead_role_cls, "role_name", None)
+        lead_role_name = getattr(getattr(target_cls, "lead_role_cls", None), "role_name", None)
         if isinstance(lead_role_name, str) and lead_role_name.strip():
             return frozenset({lead_role_name.strip()})
     return frozenset()
@@ -2152,57 +1855,58 @@ def resolve_steerable_target_members(
     parent = workflow.attached_parent
     target_dir = workflow.resolve_target_session_dir()
     preemptable_roles = resolve_preemptable_target_roles(workflow, target_dir)
+
+    def register_member(full_name: str, short_name: str) -> None:
+        if full_name not in canonical_names:
+            canonical_names.append(full_name)
+        alias_map[full_name] = full_name
+        alias_map.setdefault(short_name, full_name)
+
     if parent is not None:
-        members = (
+        for member in (
             *tuple(parent.agent_scheduler.active_agents),
             *tuple(parent.agent_scheduler.dormant_agents),
-        )
-        for member in members:
+        ):
             if (
-                member.agent_runtime.closed
-                or member.state in (AgentState.RETIRED, AgentState.FAILED)
-                or member.role_name not in preemptable_roles
+                not member.agent_runtime.closed
+                and member.state not in (AgentState.RETIRED, AgentState.FAILED)
+                and member.role_name in preemptable_roles
             ):
-                continue
-            full_name = member.get_full_name()
-            if full_name not in canonical_names:
-                canonical_names.append(full_name)
-            alias_map[full_name] = full_name
-            alias_map.setdefault(member.agent_name, full_name)
-        explorers_driver = getattr(parent, "explorers", None)
-        raw_slots = getattr(explorers_driver, "slots", None)
+                register_member(member.get_full_name(), member.agent_name)
+        raw_slots = getattr(getattr(parent, "explorers", None), "slots", None)
         if "Explorer" in preemptable_roles and isinstance(raw_slots, Sequence):
             for slot in raw_slots:
-                if getattr(slot, "agent", None) is not None:
-                    continue
-                if getattr(slot, "active_item_id", None) is None:
-                    continue
-                slot_idx = int(getattr(slot, "slot_index", 0))
-                short_name = str(
-                    getattr(slot, "saved_agent_name", None) or f"explorer-{slot_idx + 1}"
-                )
-                full_name = f"explorers/{short_name}"
-                if full_name not in canonical_names:
-                    canonical_names.append(full_name)
-                alias_map.setdefault(full_name, full_name)
-                alias_map.setdefault(short_name, full_name)
-        canonical_names.sort()
-        return alias_map, canonical_names
-
-    if target_dir is not None and target_dir.is_dir():
+                if (
+                    getattr(slot, "agent", None) is None
+                    and getattr(slot, "active_item_id", None) is not None
+                ):
+                    slot_idx = int(getattr(slot, "slot_index", 0))
+                    short_name = str(
+                        getattr(slot, "saved_agent_name", None) or f"explorer-{slot_idx + 1}"
+                    )
+                    register_member(f"explorers/{short_name}", short_name)
+    elif target_dir is not None and target_dir.is_dir():
         for row in read_agent_state_rows(target_dir):
             role = str(row.get("role") or "").strip()
             state = str(row.get("state") or "").strip().lower()
             full_name = str(row.get("member") or "").strip()
-            if not full_name or role not in preemptable_roles or state in ("retired", "failed"):
-                continue
-            if full_name not in canonical_names:
-                canonical_names.append(full_name)
-            alias_map[full_name] = full_name
-            short_name = full_name.rsplit("/", 1)[-1]
-            alias_map.setdefault(short_name, full_name)
+            if full_name and role in preemptable_roles and state not in ("retired", "failed"):
+                register_member(full_name, full_name.rsplit("/", 1)[-1])
+
     canonical_names.sort()
     return alias_map, canonical_names
+
+
+def _resolve_known_target_member_aliases(workflow: SidecarWatchdogWorkflow) -> dict[str, str]:
+    """Map full and short member names across the monitored target session to `<workgroup>/<agent>`."""
+    aliases, _ = resolve_steerable_target_members(workflow)
+    target_dir = workflow.resolve_target_session_dir()
+    if target_dir is not None and target_dir.is_dir():
+        for row in read_agent_state_rows(target_dir):
+            if full_name := str(row.get("member") or "").strip():
+                aliases.setdefault(full_name, full_name)
+                aliases.setdefault(full_name.rsplit("/", 1)[-1], full_name)
+    return aliases
 
 
 def derive_watchdog_checkin_horizon_seconds(
@@ -2214,24 +1918,22 @@ def derive_watchdog_checkin_horizon_seconds(
 ) -> int | None:
     """Derive a bounded fallback check-in interval from active experiment leases, node p50, or turn pacing."""
     live_estimates: list[int] = []
-    parent = workflow.attached_parent
-    if parent is not None:
-        experiments = getattr(parent, "experiments", None)
-        active_leases = getattr(experiments, "active_leases", None)
+    if workflow.attached_parent is not None:
+        active_leases = getattr(
+            getattr(workflow.attached_parent, "experiments", None), "active_leases", None
+        )
         if isinstance(active_leases, Mapping):
             for lease in active_leases.values():
                 est = getattr(lease, "estimated_seconds", None)
+                chk = getattr(lease, "check_after_seconds", None)
                 if isinstance(est, int | float) and not isinstance(est, bool) and int(est) > 0:
                     live_estimates.append(int(est))
-                else:
-                    chk = getattr(lease, "check_after_seconds", None)
-                    if isinstance(chk, int | float) and not isinstance(chk, bool) and int(chk) > 0:
-                        live_estimates.append(round(float(chk)))
+                elif isinstance(chk, int | float) and not isinstance(chk, bool) and int(chk) > 0:
+                    live_estimates.append(round(float(chk)))
     snap = workflow.target_monitor.snapshot(str(target_dir))
     if inner_dir is not None:
-        inner_snap = workflow.target_monitor.snapshot(str(inner_dir))
         inner_base = derive_session_checkin_horizon_seconds(
-            inner_snap,
+            workflow.target_monitor.snapshot(str(inner_dir)),
             fallback_elapsed_seconds=fallback_elapsed_seconds,
         )
         if inner_base is not None and inner_base > 0:
@@ -2254,22 +1956,25 @@ def resolve_target_task_declaration_path(target_dir: Path | None) -> Path | None
     if target_dir is None or not target_dir.is_dir():
         return None
     resolved_root = target_dir.resolve()
-    for rev_dir in (
-        resolved_root / WorkflowConfig.RUNTIME_DIR_NAME / "task",
-        resolved_root / "revisions",
+    rev_num, _ = task_state.read_latest_task_revision_with_number(resolved_root)
+    if (
+        rev_num > 0
+        and (
+            cand := resolved_root
+            / WorkflowConfig.RUNTIME_DIR_NAME
+            / "task"
+            / f"revision_{rev_num}.json"
+        ).is_file()
     ):
-        if not rev_dir.is_dir():
-            continue
-        numbered: list[tuple[int, Path]] = []
-        for entry in rev_dir.glob("revision_*.json"):
-            if not entry.is_file():
-                continue
-            stem_num = entry.stem.removeprefix("revision_")
-            if stem_num.isdigit():
-                numbered.append((int(stem_num), entry.resolve()))
+        return cand.resolve()
+    if (revs_dir := resolved_root / "revisions").is_dir():
+        numbered = [
+            (int(stem), entry.resolve())
+            for entry in revs_dir.glob("revision_*.json")
+            if entry.is_file() and (stem := entry.stem.removeprefix("revision_")).isdigit()
+        ]
         if numbered:
-            numbered.sort(key=lambda pair: pair[0])
-            return numbered[-1][1]
+            return max(numbered, key=lambda pair: pair[0])[1]
     for fallback in (
         resolved_root / WorkflowConfig.RUNTIME_DIR_NAME / "task" / "source_task.md",
         resolved_root / "task.json",
@@ -2277,213 +1982,6 @@ def resolve_target_task_declaration_path(target_dir: Path | None) -> Path | None
         if fallback.is_file():
             return fallback.resolve()
     return None
-
-
-def normalize_watchdog_member_key(raw_key: str) -> str:
-    """Strip outer whitespace, single/double quotes, and backticks from a target member identifier."""
-    cleaned = raw_key.strip()
-    while len(cleaned) >= 2 and cleaned[0] in "'\"`" and cleaned[-1] == cleaned[0]:
-        cleaned = cleaned[1:-1].strip()
-    return cleaned.strip("'\"` \t\r\n")
-
-
-def format_active_wake_policy_summary(
-    policy: WatchdogWakePolicy,
-    *,
-    snoozed_member_steps: Mapping[str, tuple[str, list[str]]] | None = None,
-) -> str:
-    """Format non-default `WatchdogWakePolicy` settings in plain natural prose (empty when default)."""
-    parts: list[str] = []
-    if policy.min_quiet_seconds > 0:
-        parts.append(f"quiet window {policy.min_quiet_seconds}s")
-    if policy.step_churn_tool_calls is not None:
-        parts.append(
-            "routine step-churn wakeup disabled"
-            if policy.step_churn_tool_calls == 0
-            else f"step-churn stride {policy.step_churn_tool_calls} calls"
-        )
-    if policy.max_turn_micro_slice_reads is not None:
-        parts.append(
-            "micro-slice wakeup disabled"
-            if policy.max_turn_micro_slice_reads == 0
-            else f"micro-slice threshold {policy.max_turn_micro_slice_reads} reads"
-        )
-    if policy.min_unprobed_writes is not None:
-        parts.append(
-            "unprobed-writes wakeup disabled"
-            if policy.min_unprobed_writes == 0
-            else f"unprobed-writes threshold {policy.min_unprobed_writes}"
-        )
-    if policy.settle_batch_size > 1:
-        parts.append(f"settle batch size {policy.settle_batch_size}")
-    if policy.frontier_stall_threshold != DEFAULT_FRONTIER_STALL_THRESHOLD:
-        parts.append(f"frontier stall threshold {policy.frontier_stall_threshold}")
-    if policy.high_spend_zero_probe_tokens != DEFAULT_HIGH_SPEND_ZERO_PROBE_TOKENS:
-        parts.append(
-            "zero-probe spend wakeup disabled"
-            if policy.high_spend_zero_probe_tokens == 0
-            else f"zero-probe spend threshold {policy.high_spend_zero_probe_tokens:,} tokens"
-        )
-    if not policy.wake_on_intent_update:
-        parts.append("routine intent updates buffered")
-    if policy.focus_members:
-        parts.append("focused on " + ", ".join(f"`{m}`" for m in policy.focus_members))
-    active_snoozed = (
-        list(snoozed_member_steps)
-        if snoozed_member_steps
-        else list(policy.snooze_members_until_step_change)
-    )
-    if active_snoozed:
-        parts.append("step-snoozed on " + ", ".join(f"`{m}`" for m in active_snoozed))
-    return "; ".join(parts)
-
-
-def _build_inflight_criteria(policy: WatchdogWakePolicy) -> InFlightWakeCriteria:
-    """Translate `WatchdogWakePolicy` into an `InFlightWakeCriteria` snapshot."""
-    return InFlightWakeCriteria(
-        step_churn_tool_calls=(
-            policy.step_churn_tool_calls
-            if policy.step_churn_tool_calls is not None
-            else _DEFAULT_WATCHDOG_STEP_CHURN_CALLS
-        ),
-        max_turn_micro_slice_reads=(
-            policy.max_turn_micro_slice_reads
-            if policy.max_turn_micro_slice_reads is not None
-            else _DEFAULT_WATCHDOG_MICRO_SLICE_READS
-        ),
-        min_unprobed_writes=(
-            policy.min_unprobed_writes
-            if policy.min_unprobed_writes is not None
-            else _DEFAULT_WATCHDOG_UNPROBED_WRITES
-        ),
-    )
-
-
-def _member_matches_policy_list(member: str, entries: Sequence[str]) -> bool:
-    """Return whether `member` (`workgroup/agent`) matches any full or short name in `entries`."""
-    if not entries:
-        return False
-    short = member.rsplit("/", 1)[-1]
-    return any(entry in (member, short) for entry in entries)
-
-
-def _resolve_known_target_member_aliases(workflow: SidecarWatchdogWorkflow) -> dict[str, str]:
-    """Map full and short member names across the monitored target session to `<workgroup>/<agent>`."""
-    alias_map, _ = resolve_steerable_target_members(workflow)
-    aliases = dict(alias_map)
-    target_dir = workflow.resolve_target_session_dir()
-    if target_dir is not None and target_dir.is_dir():
-        for row in read_agent_state_rows(target_dir):
-            full_name = str(row.get("member") or "").strip()
-            if not full_name:
-                continue
-            aliases.setdefault(full_name, full_name)
-            aliases.setdefault(full_name.rsplit("/", 1)[-1], full_name)
-    return aliases
-
-
-def _update_snoozed_member_steps(
-    workflow: SidecarWatchdogWorkflow,
-    *,
-    decision: WatchdogDecision,
-    pulses: Sequence[MemberInFlightPulse],
-) -> None:
-    """Incrementally merge `(step, item_ids)` step-snoozes and drop unsnoozed, focused, or steered members."""
-    ckpt = workflow.checkpoint
-    policy = decision.wake_policy if decision.wake_policy is not None else ckpt.wake_policy
-    pulse_by_key: dict[str, MemberInFlightPulse] = {}
-    for pulse in pulses:
-        pulse_by_key[pulse.member] = pulse
-        pulse_by_key.setdefault(pulse.member.rsplit("/", 1)[-1], pulse)
-
-    merged_snoozed: dict[str, tuple[str, list[str]]] = {}
-    for member_name, anchor in ckpt.snoozed_member_steps.items():
-        if _member_matches_policy_list(
-            member_name, policy.focus_members
-        ) or _member_matches_policy_list(member_name, policy.unsnooze_members):
-            continue
-        matched = pulse_by_key.get(member_name)
-        if (
-            matched is not None
-            and (
-                (matched.step or "").strip().lower(),
-                list(matched.item_ids),
-            )
-            == anchor
-        ):
-            merged_snoozed[matched.member] = anchor
-
-    if decision.wake_policy is not None:
-        for target in policy.snooze_members_until_step_change:
-            if _member_matches_policy_list(
-                target, policy.focus_members
-            ) or _member_matches_policy_list(target, policy.unsnooze_members):
-                continue
-            matched = pulse_by_key.get(target)
-            if matched is not None:
-                merged_snoozed[matched.member] = (
-                    (matched.step or "").strip().lower(),
-                    list(matched.item_ids),
-                )
-
-    intervened = set(decision.steers) if decision.action == "preempt_steer" else set()
-    if decision.kick_target_member:
-        intervened.add(decision.kick_target_member)
-    for target in intervened:
-        merged_snoozed.pop(target, None)
-        for existing in list(merged_snoozed):
-            if existing.rsplit("/", 1)[-1] == target:
-                merged_snoozed.pop(existing, None)
-    ckpt.snoozed_member_steps = merged_snoozed
-
-
-def _unsnooze_role_members(
-    snoozed_member_steps: dict[str, tuple[str, list[str]]],
-    pulses: Sequence[MemberInFlightPulse],
-    role_name: str,
-) -> None:
-    """Drop active step-snoozes matching `role_name` when a Priority-0 throughput alert fires."""
-    if not snoozed_member_steps:
-        return
-    role_prefix = role_name.lower()
-    role_members = {p.member for p in pulses if (p.role or "") == role_name}
-    for key in list(snoozed_member_steps):
-        short = key.rsplit("/", 1)[-1].lower()
-        if key in role_members or short == role_prefix or short.startswith(f"{role_prefix}-"):
-            snoozed_member_steps.pop(key, None)
-
-
-def _resolve_suppressed_routine_members(
-    pulses: Sequence[MemberInFlightPulse],
-    *,
-    policy: WatchdogWakePolicy,
-    snoozed_member_steps: dict[str, tuple[str, list[str]]],
-    in_quiet_window: bool,
-) -> frozenset[str]:
-    """Prune expired step-snoozes and return members whose routine pulse wakeups are currently muted."""
-    suppressed: set[str] = set()
-    for pulse in pulses:
-        cur_anchor = ((pulse.step or "").strip().lower(), list(pulse.item_ids))
-        matched_snooze_key = (
-            pulse.member
-            if pulse.member in snoozed_member_steps
-            else (
-                short
-                if (short := pulse.member.rsplit("/", 1)[-1]) in snoozed_member_steps
-                else None
-            )
-        )
-        is_snoozed = False
-        if matched_snooze_key is not None:
-            if snoozed_member_steps[matched_snooze_key] == cur_anchor:
-                is_snoozed = True
-            else:
-                snoozed_member_steps.pop(matched_snooze_key, None)
-        if _member_matches_policy_list(pulse.member, policy.focus_members):
-            continue
-        if in_quiet_window or is_snoozed:
-            suppressed.add(pulse.member)
-    return frozenset(suppressed)
 
 
 def _has_live_workers_or_experiments(
@@ -2495,29 +1993,26 @@ def _has_live_workers_or_experiments(
     inner_dir: Path | None = None,
 ) -> bool:
     """Return whether non-Coordinator workers or queued/running experiments are active."""
-    if has_active_items:
+    if has_active_items or any(
+        (p.role or "").strip().lower() != "coordinator" and p.member != "global/coordinator"
+        for p in pulses
+    ):
         return True
-    for pulse in pulses:
-        role_low = (pulse.role or "").strip().lower()
-        if role_low != "coordinator" and pulse.member != "global/coordinator":
-            return True
-    parent = workflow.attached_parent
-    if parent is not None:
-        experiments = getattr(parent, "experiments", None)
-        active_leases = getattr(experiments, "active_leases", None)
+    if workflow.attached_parent is not None:
+        active_leases = getattr(
+            getattr(workflow.attached_parent, "experiments", None), "active_leases", None
+        )
         if isinstance(active_leases, Mapping) and active_leases:
             return True
-    scan_dirs = (inner_dir,) if has_active_items is not None else (target_dir, inner_dir)
-    for candidate_dir in scan_dirs:
-        if candidate_dir is None or not candidate_dir.is_dir():
-            continue
-        snap = workflow.target_monitor.snapshot(str(candidate_dir))
-        if snap is not None and (
-            snap.live_running_worker_agents > 0
-            or snap.experimenting_items > 0
-            or snap.queued_items > 0
-        ):
-            return True
+    for candidate_dir in (inner_dir,) if has_active_items is not None else (target_dir, inner_dir):
+        if candidate_dir is not None and candidate_dir.is_dir():
+            snap = workflow.target_monitor.snapshot(str(candidate_dir))
+            if snap is not None and (
+                snap.live_running_worker_agents > 0
+                or snap.experimenting_items > 0
+                or snap.queued_items > 0
+            ):
+                return True
     return False
 
 
@@ -2543,3 +2038,72 @@ def _cap_watchdog_checkin_horizon(
     ):
         return MAX_WATCHDOG_CHECKIN_SECONDS
     return capped
+
+
+def _extract_parked_member(reason: str) -> str:
+    """Extract `member=<workgroup>/<agent>` from `explorer_reported_no_viable_direction(...)`."""
+    idx = reason.find("member=")
+    if idx < 0:
+        return ""
+    tail = reason[idx + len("member=") :]
+    end = min((pos for sep in (",", ")", ";") if (pos := tail.find(sep)) >= 0), default=len(tail))
+    return normalize_watchdog_member_key(tail[:end])
+
+
+def _coalesce_deferred_park_reason(
+    deferred_reasons: list[str],
+    new_reason: str,
+    *,
+    parked_member: str,
+) -> None:
+    """Coalesce repeated non-urgent `explorer_reported_no_viable_direction` entries per seat."""
+    if parked_member:
+        deferred_reasons[:] = [
+            existing
+            for existing in deferred_reasons
+            if not (
+                existing.startswith("explorer_reported_no_viable_direction(")
+                and _extract_parked_member(existing) == parked_member
+            )
+        ]
+    if new_reason not in deferred_reasons:
+        deferred_reasons.append(new_reason)
+
+
+def _should_buffer_single_slot_park(
+    target_dir: Path,
+    *,
+    state_rows: Sequence[Mapping[str, object]],
+    pulses: Sequence[MemberInFlightPulse],
+    items: Sequence[ExplorationItem],
+    deferred_reasons: Sequence[str],
+    incoming_member: str,
+) -> bool:
+    """Return `True` when a non-urgent single-seat park occurs while peer seats/experiments remain active."""
+    explorer_rows = [
+        r
+        for r in state_rows
+        if r.get("role") == "Explorer"
+        and str(r.get("state") or "").lower() not in ("retired", "failed")
+    ]
+    total_slots = max(len(explorer_rows), read_active_explorer_slot_count(target_dir))
+    if total_slots <= 1:
+        return False
+    parked_members = {
+        m
+        for r in deferred_reasons
+        if r.startswith("explorer_reported_no_viable_direction(")
+        and (m := _extract_parked_member(r))
+    }
+    if incoming_member:
+        parked_members.add(incoming_member)
+    if len(parked_members) * 2 >= total_slots:
+        return False
+    return any(
+        it.status in ("exploring", "queued_for_experiment", "experimenting") for it in items
+    ) or any(
+        p.member not in parked_members
+        and (p.role or "") in ("Explorer", "Experimenter")
+        and p.state == "running"
+        for p in pulses
+    )

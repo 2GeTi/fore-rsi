@@ -23,6 +23,7 @@ from forersi.utils.prompt_renderer import merge_prompts
 from forersi.workflow_runtimes.base_agent import BaseAgent
 from forersi.workflow_runtimes.exploration_pool import (
     ExplorationItem,
+    ExplorationNameInput,
     ExplorationSubmission,
 )
 from forersi.workflow_runtimes.knowledge_base import (
@@ -556,7 +557,7 @@ class CheckerAgent(BaseAgent):
 
 
 async def create_knowledge_batch(
-    name: RequiredText,
+    name: ExplorationNameInput,
     description: RequiredText,
     parent_exploration_ids: list[str] | None = None,
     source_knowledge: str | None = None,
@@ -983,9 +984,9 @@ def effective_sync_target_dir(
 
 
 def resolve_sync_target_path(raw_target: str) -> Path:
-    """Validate an optional formal `knowledge_base/` or `knowledge_bases/<pkg>` write-back target path."""
-    from forersi.workflow_runtimes.knowledge_bases import (
-        PUBLIC_KNOWLEDGE_BASES_DIR_NAME,
+    """Validate an optional formal `knowledge_base/` or `knowledge/<pkg>` write-back target path."""
+    from forersi.workflow_runtimes.knowledge import (
+        PUBLIC_KNOWLEDGE_DIR_NAME,
         is_knowledge_tree_leaf_dir,
         resolve_knowledge_base_specs,
     )
@@ -1007,12 +1008,12 @@ def resolve_sync_target_path(raw_target: str) -> Path:
     is_named_package_target = (
         target.name == KNOWLEDGE_BASE_DIR_NAME
         or is_knowledge_tree_leaf_dir(target)
-        or PUBLIC_KNOWLEDGE_BASES_DIR_NAME in target.parent.parts
+        or PUBLIC_KNOWLEDGE_DIR_NAME in target.parent.parts
     )
     if not is_named_package_target:
         raise ToolError(
             f"`sync_target_dir` must point to a `{KNOWLEDGE_BASE_DIR_NAME}` directory, an existing "
-            f"knowledge package, or a package under `{PUBLIC_KNOWLEDGE_BASES_DIR_NAME}/` "
+            f"knowledge package, or a package under `{PUBLIC_KNOWLEDGE_DIR_NAME}/` "
             f"(or a workflow directory containing `workflow.py`), got `{target}`."
         )
     if not target.parent.is_dir():

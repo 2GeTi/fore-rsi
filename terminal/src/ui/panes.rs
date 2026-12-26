@@ -834,6 +834,41 @@ pub(crate) fn dormant_pane_layout_and_metrics(
         );
     }
     let text_key = hash_dormant_raw(raw);
+    let min_lines_for_scrollbar = usize::from(pane_inner.height).saturating_add(2);
+    if pane_scrollbars
+        && pane_inner.width > 1
+        && pane_inner.height >= 4
+        && raw
+            .as_bytes()
+            .iter()
+            .filter(|&&b| b == b'\n')
+            .take(min_lines_for_scrollbar + 1)
+            .count()
+            > min_lines_for_scrollbar
+    {
+        let inner_rect = Rect::new(
+            pane_inner.x,
+            pane_inner.y,
+            pane_inner.width.saturating_sub(1),
+            pane_inner.height,
+        );
+        let gutter = Rect::new(
+            pane_inner.x + pane_inner.width.saturating_sub(1),
+            pane_inner.y,
+            1,
+            pane_inner.height,
+        );
+        let gutter_doc = cached_dormant_wrapped_with_key(raw, text_key, inner_rect.width);
+        let (_, _, gutter_metrics) = dormant_doc_metrics(
+            &gutter_doc,
+            inner_rect.width,
+            inner_rect.height,
+            offset_from_bottom,
+        );
+        if should_show_scrollbar(gutter_metrics) {
+            return (inner_rect, Some(gutter), gutter_metrics);
+        }
+    }
     let full_doc = cached_dormant_wrapped_with_key(raw, text_key, pane_inner.width);
     let (_, _, full_metrics) = dormant_doc_metrics(
         &full_doc,

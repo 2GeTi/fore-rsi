@@ -155,22 +155,6 @@ class SharedDocEntry:
         return f"{self.scope}:{self.audience}"
 
 
-@dataclass(frozen=True, slots=True)
-class _VisibleSharedCandidate:
-    """Lightweight stat metadata for one visible file under `<session>/shared/`."""
-
-    rel_posix: str
-    path: Path
-    suffix: str
-    is_markdown: bool
-    scope: SharedVisibilityScope
-    audience: str
-    is_message_channel: bool
-    group: str
-    mtime_ns: int
-    size: int
-
-
 class SharedDocs:
     """Manage `<session>/shared/` files and scoped team message boards (`global`, `workgroup`, `member`).
 
@@ -186,16 +170,7 @@ class SharedDocs:
         """Bind `<session>/shared/` for `session_directory`."""
         self.session_directory = session_directory.resolve()
         self.directory = self.session_directory / SHARED_DIR_NAME
-        self._viewer_snapshots: dict[str, dict[str, tuple[int, int]]] = {}
-
-    def reset_viewer(self, viewer_member: str | None = None) -> None:
-        """Clear seen `(mtime_ns, size)` markers for `viewer_member` (or all viewers when `None`)."""
-        if viewer_member is None:
-            self._viewer_snapshots.clear()
-            return
-        cleaned = viewer_member.strip()
-        if cleaned:
-            self._viewer_snapshots.pop(cleaned, None)
+        self._entry_cache: dict[tuple[Path, int, int, str, str], SharedDocEntry] = {}
 
     def append_message(
         self,
@@ -236,80 +211,6 @@ class SharedDocs:
         write_private_text(channel_path, existing + block)
         return channel_path.resolve()
 
-    def _scan_visible_candidates(
-        self,
-        *,
-        viewer_workgroup: str | None = None,
-        viewer_member: str | None = None,
-        include_messages: bool = True,
-    ) -> list[_VisibleSharedCandidate]:
-        """Scan `<session>/shared/` via `stat()` without reading full file bodies."""
-        found: list[_VisibleSharedCandidate] = []
-        if not self.directory.is_dir():
-            return found
-
-        oversight_view = viewer_workgroup is None and viewer_member is None
-        paths = sorted(
-            (p for p in self.directory.rglob("*") if p.is_file()),
-            key=lambda p: p.relative_to(self.directory).as_posix(),
-        )
-        for path in paths:
-            resolved = path.resolve()
-            if not resolved.is_relative_to(self.directory):
-                continue
-            rel = resolved.relative_to(self.directory)
-            if any(
-                part.startswith(".")
-                or part == "__pycache__"
-                or part.lower() in EPHEMERAL_SHARED_DIRS
-                for part in rel.parts[:-1]
-            ) or resolved.name.startswith("."):
-                continue
-            suffix = resolved.suffix.lower()
-            if suffix not in TEXT_EXTENSIONS:
-                continue
-            if suffix in SHELL_WRAPPER_EXTENSIONS and PER_ITEM_WRAPPER_RE.search(resolved.stem):
-                continue
-            try:
-                st = resolved.stat()
-            except OSError:
-                continue
-            if st.st_size == 0:
-                continue
-
-            scope, audience, is_msg, group = classify_shared_path(rel)
-            is_md = suffix in (".md", ".markdown")
-            if (
-                not is_msg
-                and not is_md
-                and suffix not in CODE_EXTENSIONS
-                and st.st_size > MAX_SHARED_PREVIEW_BYTES
-            ):
-                continue
-            if is_msg and not include_messages:
-                continue
-            if not oversight_view:
-                if scope == "workgroup" and audience != viewer_workgroup:
-                    continue
-                if scope == "member" and (viewer_member is None or audience != viewer_member):
-                    continue
-
-            found.append(
-                _VisibleSharedCandidate(
-                    rel_posix=rel.as_posix(),
-                    path=resolved,
-                    suffix=suffix,
-                    is_markdown=is_md,
-                    scope=scope,
-                    audience=audience,
-                    is_message_channel=is_msg,
-                    group=group,
-                    mtime_ns=st.st_mtime_ns,
-                    size=st.st_size,
-                )
-            )
-        return found
-
     def list_entries(
         self,
         *,
@@ -317,33 +218,78 @@ class SharedDocs:
         viewer_member: str | None = None,
         include_messages: bool = True,
     ) -> list[SharedDocEntry]:
-        """List readable files in `<session>/shared/` filtered by the viewer's visibility scope.
+        """List readable files in `<session>/shared/` filtered by the viewer's visibility scope."""
+        if not self.directory.is_dir():
+            return []
+        if len(self._entry_cache) > 2048:
+            self._entry_cache.clear()
 
-        When `viewer_workgroup` and `viewer_member` are both `None` (oversight roles and the
-        `Work progress -> Message space` UI), all entries across global, workgroup, and direct
-        scopes are returned. Otherwise, only `global` entries, same-`workgroup` entries matching
-        `viewer_workgroup`, and `member` entries matching `viewer_member` are returned.
-        """
-        candidates = self._scan_visible_candidates(
-            viewer_workgroup=viewer_workgroup,
-            viewer_member=viewer_member,
-            include_messages=include_messages,
-        )
+        oversight_view = viewer_workgroup is None and viewer_member is None
         entries: list[SharedDocEntry] = []
-        for cand in candidates:
-            scope_tag = "global" if cand.scope == "global" else f"{cand.scope}:{cand.audience}"
-            entries.append(
-                build_shared_entry(
-                    key=f"shared/{cand.rel_posix}",
-                    group=cand.group,
-                    badge=f"{scope_tag} · shared/{cand.rel_posix} · {format_byte_size(cand.size)}",
-                    path=cand.path,
-                    root=self.directory,
-                    scope=cand.scope,
-                    audience=cand.audience,
-                    is_message_channel=cand.is_message_channel,
-                )
+        for root_str, dirnames, filenames in os.walk(self.directory):
+            dirnames[:] = sorted(
+                d
+                for d in dirnames
+                if not d.startswith(".")
+                and d != "__pycache__"
+                and d.lower() not in EPHEMERAL_SHARED_DIRS
             )
+            root_path = Path(root_str)
+            for fname in sorted(filenames):
+                if fname.startswith("."):
+                    continue
+                path = root_path / fname
+                suffix = path.suffix.lower()
+                if suffix not in TEXT_EXTENSIONS or (
+                    suffix in SHELL_WRAPPER_EXTENSIONS and PER_ITEM_WRAPPER_RE.search(path.stem)
+                ):
+                    continue
+                try:
+                    resolved = path.resolve()
+                    if not resolved.is_relative_to(self.directory):
+                        continue
+                    st = resolved.stat()
+                except OSError:
+                    continue
+                if st.st_size == 0:
+                    continue
+                rel = resolved.relative_to(self.directory)
+                scope, audience, is_msg, group = classify_shared_path(rel)
+                is_md = suffix in (".md", ".markdown")
+                if (
+                    (is_msg and not include_messages)
+                    or (
+                        not is_msg
+                        and not is_md
+                        and suffix not in CODE_EXTENSIONS
+                        and st.st_size > MAX_SHARED_PREVIEW_BYTES
+                    )
+                    or (
+                        not oversight_view
+                        and (
+                            (scope == "workgroup" and audience != viewer_workgroup)
+                            or (scope == "member" and audience != viewer_member)
+                        )
+                    )
+                ):
+                    continue
+                rel_posix = rel.as_posix()
+                scope_tag = "global" if scope == "global" else f"{scope}:{audience}"
+                cache_key = (resolved, st.st_mtime_ns, st.st_size, scope_tag, group)
+                cached_entry = self._entry_cache.get(cache_key)
+                if cached_entry is None:
+                    cached_entry = build_shared_entry(
+                        key=f"shared/{rel_posix}",
+                        group=group,
+                        badge=f"{scope_tag} · shared/{rel_posix} · {format_byte_size(st.st_size)}",
+                        path=resolved,
+                        root=self.directory,
+                        scope=scope,
+                        audience=audience,
+                        is_message_channel=is_msg,
+                    )
+                    self._entry_cache[cache_key] = cached_entry
+                entries.append(cached_entry)
 
         entries.sort(
             key=lambda e: (
@@ -359,207 +305,6 @@ class SharedDocs:
             )
         )
         return entries
-
-    def render_prompt_index(
-        self,
-        *,
-        viewer_workgroup: str | None = None,
-        viewer_member: str | None = None,
-        include_messages: bool = True,
-        reuse_hint: bool = False,
-    ) -> str:
-        """Render a compact 4-8 line panoramic `shared/` map with inline `(new)` / `(updated)` tags.
-
-        Keeps every global ledger, profile, runbook, and reusable script directory visible so
-        long-horizon turns never suffer recency-bias amnesia over earlier `shared/` assets, while
-        replacing repeated absolute paths, `[global]` tags, and raw JSON/code excerpts with
-        `shared/`-relative paths and per-viewer inline change tags.
-        """
-        candidates = self._scan_visible_candidates(
-            viewer_workgroup=viewer_workgroup,
-            viewer_member=viewer_member,
-            include_messages=include_messages,
-        )
-        clean_viewer = (viewer_member or "").strip()
-        track_viewer = bool(
-            clean_viewer and not (clean_viewer.startswith("<") and clean_viewer.endswith(">"))
-        )
-        if not candidates:
-            if track_viewer:
-                self._viewer_snapshots.setdefault(clean_viewer, {})
-            return ""
-
-        prior = self._viewer_snapshots.get(clean_viewer) if track_viewer else None
-        current_snap = {cand.rel_posix: (cand.mtime_ns, cand.size) for cand in candidates}
-        change_tags: dict[str, str] = {}
-        if prior is not None:
-            for cand in candidates:
-                if cand.rel_posix not in prior:
-                    change_tags[cand.rel_posix] = "new"
-                elif prior[cand.rel_posix] != (cand.mtime_ns, cand.size):
-                    change_tags[cand.rel_posix] = "updated"
-        if track_viewer:
-            self._viewer_snapshots[clean_viewer] = current_snap
-
-        root_docs = [c for c in candidates if c.group == "" and c.is_markdown]
-        root_other = [c for c in candidates if c.group == "" and not c.is_markdown]
-        msg_channels = [c for c in candidates if c.is_message_channel]
-        subdirs: dict[str, list[_VisibleSharedCandidate]] = {}
-        for cand in candidates:
-            if cand.group == "" or cand.is_message_channel:
-                continue
-            parts = cand.rel_posix.split("/")
-            folder = (
-                f"{parts[0]}/{parts[1]}"
-                if len(parts) >= 3 and parts[0] == WORKGROUPS_SHARED_DIR_NAME
-                else parts[0]
-            )
-            subdirs.setdefault(folder, []).append(cand)
-
-        def format_item(
-            cand: _VisibleSharedCandidate,
-            display_path: str,
-            *,
-            include_md_title: bool = False,
-        ) -> str:
-            tag = change_tags.get(cand.rel_posix, "")
-            title_note = _extract_distinct_markdown_title(cand.path) if include_md_title else ""
-            if title_note and tag:
-                return f"`{display_path}` ({title_note}, {tag})"
-            if title_note:
-                return f"`{display_path}` ({title_note})"
-            if tag:
-                return f"`{display_path}` ({tag})"
-            return f"`{display_path}`"
-
-        def compact_bucket(
-            items: list[_VisibleSharedCandidate],
-            *,
-            strip_prefix: str = "",
-            max_shown: int = 8,
-            include_md_title: bool = False,
-        ) -> str:
-            ordered = sorted(
-                items,
-                key=lambda c: (
-                    0 if c.rel_posix in change_tags else 1,
-                    0 if c.is_markdown else 1,
-                    c.rel_posix,
-                ),
-            )
-            shown = ordered[:max_shown]
-            rendered = [
-                format_item(
-                    c,
-                    c.rel_posix[len(strip_prefix) :]
-                    if strip_prefix and c.rel_posix.startswith(strip_prefix)
-                    else c.rel_posix,
-                    include_md_title=include_md_title,
-                )
-                for c in shown
-            ]
-            if len(ordered) > len(shown):
-                rendered.append(f"(+{len(ordered) - len(shown)} more)")
-            return ", ".join(rendered)
-
-        hint = (
-            "reuse existing tools and check ledgers directly"
-            if reuse_hint
-            else "open relevant files directly by path"
-        )
-        lines = [f"Shared files in `{self.directory}` ({hint}):"]
-        if root_docs:
-            lines.append(
-                "- Docs: " + compact_bucket(root_docs, max_shown=10, include_md_title=True)
-            )
-        if root_other:
-            lines.append("- Scripts & data: " + compact_bucket(root_other, max_shown=10))
-        if subdirs:
-            ordered_folders = sorted(
-                subdirs,
-                key=lambda folder: (
-                    0 if any(c.rel_posix in change_tags for c in subdirs[folder]) else 1,
-                    0 if folder.startswith(f"{WORKGROUPS_SHARED_DIR_NAME}/") else 1,
-                    folder,
-                ),
-            )
-            shown_folders = ordered_folders[:5]
-            for folder in shown_folders:
-                folder_items = subdirs[folder]
-                lines.append(
-                    f"- `{folder}/`: "
-                    + compact_bucket(
-                        folder_items,
-                        strip_prefix=f"{folder}/",
-                        max_shown=8,
-                        include_md_title=(len(folder_items) <= 2),
-                    )
-                )
-            if len(ordered_folders) > len(shown_folders):
-                extra_folders = ordered_folders[len(shown_folders) :]
-                preview = ", ".join(f"`{name}/`" for name in extra_folders[:4])
-                more = f" (+{len(extra_folders) - 4} more)" if len(extra_folders) > 4 else ""
-                lines.append(f"- Other folders: {preview}{more}")
-        if msg_channels:
-            lines.append(
-                f"- `{MESSAGES_DIR_NAME}/`: "
-                + compact_bucket(
-                    msg_channels,
-                    strip_prefix=f"{MESSAGES_DIR_NAME}/",
-                    max_shown=6,
-                )
-            )
-        return "\n".join(lines)
-
-    def prompt_entries(
-        self,
-        *,
-        viewer_workgroup: str | None = None,
-        viewer_member: str | None = None,
-        include_messages: bool = True,
-        limit: int = 28,
-    ) -> tuple[list[SharedDocEntry], int]:
-        """Select up to `limit` visible `shared/` entries balanced across subdirectories.
-
-        Root reference docs and active message channels take priority, followed by deterministic
-        round-robin selection across workgroup and capability subdirectories (`tools/`, `sim/`,
-        `profiles/`, `scripts/`, `benchmarks/`, ...) so no populous folder silently starves
-        sibling shared tools from the prompt index. Returns `(selected_entries, omitted_count)`.
-        """
-        all_entries = self.list_entries(
-            viewer_workgroup=viewer_workgroup,
-            viewer_member=viewer_member,
-            include_messages=include_messages,
-        )
-        if len(all_entries) <= limit:
-            return (all_entries, 0)
-
-        rank_by_key = {entry.key: idx for idx, entry in enumerate(all_entries)}
-        selected: list[SharedDocEntry] = []
-        buckets: dict[str, list[SharedDocEntry]] = {}
-        for entry in all_entries:
-            if (entry.group == "" or entry.is_message_channel) and len(selected) < limit:
-                selected.append(entry)
-            else:
-                buckets.setdefault(entry.group, []).append(entry)
-
-        bucket_keys = list(buckets)
-        cursor = 0
-        while len(selected) < limit and bucket_keys:
-            active_keys: list[str] = []
-            for group_key in bucket_keys:
-                group_items = buckets[group_key]
-                if cursor < len(group_items):
-                    selected.append(group_items[cursor])
-                    if len(selected) >= limit:
-                        break
-                    if cursor + 1 < len(group_items):
-                        active_keys.append(group_key)
-            bucket_keys = active_keys
-            cursor += 1
-
-        selected.sort(key=lambda e: rank_by_key[e.key])
-        return (selected, max(0, len(all_entries) - len(selected)))
 
 
 def classify_shared_path(
@@ -741,27 +486,6 @@ def build_shared_entry(
         message_count=message_count,
         latest_timestamp=latest_timestamp,
     )
-
-
-def _extract_distinct_markdown_title(path: Path) -> str:
-    """Return a concise `# Heading` title from `path` only when it adds info beyond `path.stem`."""
-    try:
-        with path.open("rb") as handle:
-            head = handle.read(2048).decode("utf-8", errors="replace")
-    except OSError:
-        return ""
-    for raw_line in head.splitlines():
-        stripped = raw_line.strip()
-        if stripped.startswith("#"):
-            heading = clean_shared_preview_line(re.sub(r"^#+\s*", "", stripped))
-            if not heading:
-                return ""
-            norm_heading = re.sub(r"[^a-z0-9\u4e00-\u9fff]+", "", heading.lower())
-            norm_stem = re.sub(r"[^a-z0-9\u4e00-\u9fff]+", "", path.stem.lower())
-            if not norm_heading or norm_heading == norm_stem:
-                return ""
-            return heading[:48].rstrip() + ("…" if len(heading) > 48 else "")
-    return ""
 
 
 def clean_shared_preview_line(line: str) -> str:

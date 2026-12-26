@@ -1334,7 +1334,7 @@ def resolve_reference_explorer_model(
         upstream_dir = reference_dirs.get(ref_session.strip())
         if upstream_dir is None:
             return None
-        with suppress(OSError, ValueError, FileNotFoundError):
+        with suppress(OSError, sqlite3.Error, ValueError, FileNotFoundError):
             upstream_item = ExplorationPool(upstream_dir, read_only=True).get(ref_id.strip())
             if upstream_item.explorer_model:
                 return upstream_item.explorer_model

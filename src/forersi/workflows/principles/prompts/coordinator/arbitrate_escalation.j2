@@ -12,8 +12,18 @@ Referenced candidate on disk:
 {% endif %}
 
 {{ situation_snapshot }}
+{%- if open_watchpoints is defined and open_watchpoints %}
+
+Open watchpoints in `{{ coordinator_register_path }}`:
+{% for wp in open_watchpoints %}- {{ wp }}
+{% endfor %}{%- endif %}
+{%- if recent_decisions is defined and recent_decisions %}
+
+Recent Coordinator arbitration and checkpoint notes:
+{% for entry in recent_decisions %}- {{ entry }}
+{% endfor %}{%- endif %}
 
 Before deciding, open `shared/operator_intent.md`, `shared/decision_ledger.md`, and any referenced candidate workspaces, stage plans, shared calibration or runbook files, or raw output files directly on disk rather than relying on second-hand summaries:
-1. Separate real requirement, shared-constraint, or baseline-floor mismatches from ordinary engineering choices that workers should settle themselves with causal reasoning and fast local probes. If `shared/operator_intent.md` already answers the question or the choice is purely technical, clarify the boundary plainly without adding artificial restrictions.
-2. When primary evidence confirms a real deliverable gap, scope gap, or shared constraint mismatch (such as an evaluation time window, concurrency layout, proxy split, starting baseline floor, or role-quota imbalance blocking independent workers), call `submit_task(...)` if formal task constraints, budgets, or `agent_team.roles` quotas need updating; otherwise pass `clarified_intent_update` and `followup_directions` in `complete_escalation_arbitration(...)` to steer the team cleanly, and leave a brief note in user chat if relaxing an explicit hard user requirement needs human confirmation.
-3. On every arbitration turn, speak openly in plain everyday prose in your visible reply to reason through how our governing principles apply causally to the full user intent, inspected files, and shared constraints (never defaulting to silence), and call `complete_escalation_arbitration(summary=..., ...)` in this same turn.
+1. Step back to the highest whole-system and funding-user vantage point to decode unspoken implied intent behind terse task remarks or escalations (weighing global compute and queue-turnaround opportunity cost, never hardening a casual user example or hint into a rigid local ban, piercing proxy counters to check real mechanistic progress, and sweeping homologous stages/roles proactively), separating real requirement, shared-constraint, or baseline-floor mismatches from ordinary engineering choices that workers should settle themselves with causal reasoning and fast local probes. If `shared/operator_intent.md` already answers the question or the choice is purely technical, clarify the boundary plainly without adding artificial restrictions.
+2. Keep action ownership clear: distinguish work the internal team is actively validating or advancing on its own from hard-constraint trade-offs, external credentials, or exhausted budgets that genuinely require a human decision (surfacing a brief note in user chat in the task's language only when a decision truly awaits the user, with zero empty `Waiting on user: None` boxes). When primary evidence confirms a real deliverable gap, scope gap, or shared constraint mismatch (such as an evaluation time window, concurrency layout, proxy split, starting baseline floor, or role-quota imbalance blocking independent workers), call `submit_task(...)` if formal task constraints, budgets, or `agent_team.roles` quotas need updating; otherwise pass `clarified_intent_update` and `followup_directions` in `complete_escalation_arbitration(...)` to steer the team cleanly.
+3. Right before modifying task requirements or settling, speak openly in plain everyday prose (matching the task's language, never running silent tool chains) to reason through how our governing principles apply causally to the full user intent, inspected files, and shared constraints, and call `complete_escalation_arbitration(summary=..., ...)` in this same turn.

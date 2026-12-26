@@ -16,6 +16,7 @@ from rich.cells import cell_len, chop_cells
 from rich.console import (
     Console,
     ConsoleOptions,
+    Group,
     JustifyMethod,
     OverflowMethod,
     RenderableType,
@@ -137,6 +138,9 @@ Screen * {
     link-background-hover: transparent;
     link-color-hover: #2f6fed;
     link-style-hover: underline;
+}
+Screen Input {
+    scrollbar-size-horizontal: 0;
 }
 Tooltip, Tooltip:ansi, Toast, Toast:ansi {
     background: $surface;
@@ -276,17 +280,25 @@ class SelectableBody(Static):
         """Initialize an empty selectable body widget."""
         super().__init__(id=id, markup=False)
         self.raw_renderable: RenderableType = Text("")
+        self.cache_token: int | None = None
         self.cached_width: int = -1
         self.cached_lines: int = 1
         self.cached_visual: Content | None = None
-        self.visual_cache: dict[tuple[int, bool], tuple[Content, int]] = {}
+        self.visual_cache: dict[tuple[int, int, bool], tuple[Content, int]] = {}
 
-    def set_renderable(self, renderable: RenderableType) -> None:
-        """Store `renderable`, invalidate cached visual strips, and trigger layout refresh."""
+    def set_renderable(
+        self,
+        renderable: RenderableType,
+        *,
+        cache_token: int | None = None,
+    ) -> None:
+        """Store `renderable`, retaining bounded LRU visual strips when `cache_token` is provided."""
         self.raw_renderable = renderable
+        self.cache_token = cache_token
         self.cached_width = -1
         self.cached_visual = None
-        self.visual_cache.clear()
+        if cache_token is None:
+            self.visual_cache.clear()
         self.refresh(layout=True)
 
     def on_resize(self, event: events.Resize) -> None:
@@ -300,11 +312,13 @@ class SelectableBody(Static):
             self.refresh(layout=True)
 
     def ensure_visual(self, width: int) -> Content:
-        """Render `self.raw_renderable` into a `Content` visual at `width`, caching +/-1 scrollbar widths."""
+        """Render `self.raw_renderable` into a `Content` visual at `width`, caching recent states."""
         target_width = max(20, width)
-        cache_key = (target_width, ACTIVE_SYNTAX_LIGHT_THEME)
+        token_key = -id(self.raw_renderable) if self.cache_token is None else self.cache_token
+        cache_key = (token_key, target_width, ACTIVE_SYNTAX_LIGHT_THEME)
         hit = self.visual_cache.get(cache_key)
         if hit is not None:
+            self.visual_cache[cache_key] = self.visual_cache.pop(cache_key)
             self.cached_visual, self.cached_lines = hit
             self.cached_width = target_width
             return self.cached_visual
@@ -313,7 +327,7 @@ class SelectableBody(Static):
         )
         line_count = rendered.plain.count("\n") + 1
         visual = Content.from_rich_text(rendered, console=self.app.console)
-        if len(self.visual_cache) >= 4:
+        if len(self.visual_cache) >= 10:
             self.visual_cache.pop(next(iter(self.visual_cache)))
         self.visual_cache[cache_key] = (visual, line_count)
         self.cached_width = target_width
@@ -355,6 +369,7 @@ class MaxWidthBlock:
         self.renderable = renderable
         self.max_width = max_width
         self.indent = indent
+        self._selectable_cache: tuple[int, bool, list[Text]] | None = None
 
     def __rich_console__(self, console: Console, options: ConsoleOptions) -> RenderResult:
         """Yield wrapped lines capped at `self.max_width` (or `options.max_width` when `None`)."""
@@ -392,6 +407,7 @@ class OverviewNoteBlock:
         self.max_width = max_width
         self.rail_text = rail_text
         self.rail_style = rail_style if rail_style is not None else Style(dim=True)
+        self._selectable_cache: tuple[int, bool, list[Text]] | None = None
 
     def __rich_console__(self, console: Console, options: ConsoleOptions) -> RenderResult:
         """Yield lines prefixed with `self.rail_text` and capped at `self.max_width`."""
@@ -972,15 +988,44 @@ def renderable_to_selectable_text(
     width: int,
 ) -> Text:
     """Flatten `renderable` at `width` into a `rich.text.Text` preserving styles and `@click` meta."""
+    eff_width = max(20, width)
     if (
         isinstance(renderable, Text)
         and "\n" not in renderable.plain
-        and renderable.cell_len <= width
+        and renderable.cell_len <= eff_width
     ):
-        return renderable
-    lines = console.render_lines(
-        renderable, console.options.update_width(max(20, width)), pad=False
-    )
+        return renderable if renderable.plain else Text(" ", no_wrap=True)
+    if isinstance(renderable, Group):
+        pieces: list[Text] = []
+        opts = console.options.update_width(eff_width)
+        for child in renderable.renderables:
+            if isinstance(child, Text) and "\n" not in child.plain and child.cell_len <= eff_width:
+                pieces.append(child if child.plain else Text(" ", no_wrap=True))
+                continue
+            cached_sel = getattr(child, "_selectable_cache", None)
+            if (
+                cached_sel is not None
+                and cached_sel[0] == eff_width
+                and cached_sel[1] == ACTIVE_SYNTAX_LIGHT_THEME
+            ):
+                pieces.extend(cached_sel[2])
+                continue
+            child_rows: list[Text] = []
+            for segments in console.render_lines(child, opts, pad=False):
+                row = Text(no_wrap=True)
+                wrote = False
+                for seg in segments:
+                    if not seg.control and seg.text:
+                        wrote = True
+                        row.append(seg.text, style=seg.style)
+                if not wrote:
+                    row.append(" ")
+                child_rows.append(row)
+            if isinstance(child, (MaxWidthBlock, OverviewNoteBlock)):
+                child._selectable_cache = (eff_width, ACTIVE_SYNTAX_LIGHT_THEME, child_rows)
+            pieces.extend(child_rows)
+        return Text("\n", no_wrap=True).join(pieces) if pieces else Text(" ", no_wrap=True)
+    lines = console.render_lines(renderable, console.options.update_width(eff_width), pad=False)
     output = Text(no_wrap=True)
     for line_idx, segments in enumerate(lines):
         if line_idx:

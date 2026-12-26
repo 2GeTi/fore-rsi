@@ -89,6 +89,7 @@ META_KNOWLEDGE_SECTIONS_ZH: tuple[str, ...] = (
 )
 
 SLUG_SEGMENT_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
+SESSION_SLUG_SEGMENT_RE = re.compile(r"^[a-z0-9]+(?:[-_][a-z0-9]+)*$")
 LOG_STYLE_SLUG_RE = re.compile(
     r"^(?:item|exp|experiment|exploration|review|watchdog|round|note|step|attempt|run)-\d+$"
 )
@@ -98,7 +99,7 @@ INDEX_BULLET_RE = re.compile(
     r"^-\s+\[(.+)\]\(([a-z0-9][a-z0-9-]*/[a-z0-9][a-z0-9-]*\.md)\)\s*[:：]\s*(.+?)\s*$"
 )
 SESSION_INDEX_BULLET_RE = re.compile(
-    r"^[-*]\s+\[(.+?)\]\((?:\./)?([a-z0-9][a-z0-9-]*/[a-z0-9][a-z0-9-]*\.md)\)"
+    r"^[-*]\s+\[(.+?)\]\((?:\./)?([a-z0-9][a-z0-9_-]*/[a-z0-9][a-z0-9_-]*\.md)\)"
     r"(?:\s*(?:[:：—–]|\s-\s)\s*(.+?))?\s*$"
 )
 FENCE_RE = re.compile(r"^(`{3,}|~{3,})")
@@ -190,7 +191,7 @@ class KnowledgeBase:
         builtin_roots: Sequence[Path] | None = None,
         on_update: Callable[[], None] | None = None,
     ) -> None:
-        """Bind `<session_directory>/knowledge_base` and read-only `builtin_roots` (auto-discovered from `<session>/runtime/knowledge_bases/` when `None`)."""
+        """Bind `<session_directory>/knowledge_base` and read-only `builtin_roots` (auto-discovered from `<session>/runtime/knowledge/` when `None`)."""
         self.session_directory = session_directory.resolve()
         self.directory = self.session_directory / KNOWLEDGE_BASE_DIR_NAME
         resolved_roots = (
@@ -227,13 +228,6 @@ class KnowledgeBase:
             for root in self.builtin_roots
             if read_indexed_entries(root / kind, kind, source="builtin")
         ]
-
-    def active_session_index_path(self, kind: KnowledgeKind) -> Path | None:
-        """Return `<session>/knowledge_base/<kind>/index.md` when non-empty, else `None`."""
-        validate_kind(kind)
-        if self.list_session(kind):
-            return self.session_index_path(kind)
-        return None
 
     def session_signature(self) -> tuple[tuple[str, int, int], ...]:
         """Return a deterministic `(rel_path, mtime_ns, size)` signature of session knowledge files."""
@@ -335,7 +329,12 @@ class KnowledgeBase:
         """Remove a superseded or merged session knowledge entry and update `index.md` atomically."""
         validate_kind(kind)
         kind_dir = self.kind_directory(kind)
-        category, slug, _ = resolve_session_entry_path(kind_dir, entry_path, require_file=False)
+        category, slug, _ = resolve_session_entry_path(
+            kind_dir,
+            entry_path,
+            require_file=False,
+            allow_underscores=True,
+        )
         rel_path = f"{category}/{slug}.md"
         existing = self.list_session(kind)
         remaining = [item for item in existing if item.relative_path != rel_path]
@@ -462,6 +461,7 @@ def resolve_session_entry_path(
     entry_path: str | Path,
     *,
     require_file: bool = True,
+    allow_underscores: bool = False,
 ) -> tuple[str, str, Path]:
     """Validate `entry_path` and return `(category, slug, resolved_path)` inside `kind_directory`.
 
@@ -494,7 +494,13 @@ def resolve_session_entry_path(
         raise ValueError(
             f"Reserved entry filename {parts[1]!r}; write a topic entry '<category>/<slug>.md'."
         )
-    if not SLUG_SEGMENT_RE.match(category) or not SLUG_SEGMENT_RE.match(slug):
+    seg_re = SESSION_SLUG_SEGMENT_RE if allow_underscores else SLUG_SEGMENT_RE
+    cat_re = (
+        SESSION_SLUG_SEGMENT_RE
+        if (allow_underscores or (resolved_kind_dir / category).is_dir())
+        else SLUG_SEGMENT_RE
+    )
+    if not cat_re.match(category) or not seg_re.match(slug):
         raise ValueError(
             "Use lowercase kebab-case ASCII directory and file names ('<category>/<slug>.md', "
             f"letters/digits/hyphens only); got '{category}/{slug}.md'."
@@ -674,7 +680,8 @@ def validate_kind_directory(
                 )
             current_heading = heading_match.group(1).strip()
             continue
-        bullet_match = INDEX_BULLET_RE.match(raw_line)
+        bullet_re = INDEX_BULLET_RE if source == "builtin" else SESSION_INDEX_BULLET_RE
+        bullet_match = bullet_re.match(raw_line)
         if bullet_match is None:
             raise ValueError(
                 f"{index_path}:{line_number}: invalid index line {raw_line!r}; expected "
@@ -684,10 +691,19 @@ def validate_kind_directory(
             raise ValueError(
                 f"{index_path}:{line_number}: place bullet `{raw_line}` under a `## <Category>` heading."
             )
-        indexed_title, rel_posix, summary = bullet_match.groups()
+        indexed_title, rel_posix, raw_summary = bullet_match.groups()
         if rel_posix in seen_relpaths:
             raise ValueError(f"{index_path}:{line_number}: duplicate index entry {rel_posix!r}.")
-        _, _, target_path = resolve_session_entry_path(resolved_dir, rel_posix)
+        _, _, target_path = resolve_session_entry_path(
+            resolved_dir,
+            rel_posix,
+            allow_underscores=(source == "session"),
+        )
+        summary = (raw_summary or "").strip()
+        if not summary and source == "session":
+            _, summary = extract_markdown_title_and_summary(
+                target_path, rel_posix.split("/", 1)[1].removesuffix(".md")
+            )
         clean_summary = normalize_summary(summary)
         entry_title = validate_knowledge_markdown(target_path.read_text(encoding="utf-8"), kind)
         norm_indexed = " ".join(indexed_title.split())
@@ -830,7 +846,7 @@ def session_kind_signature(
             cat_dir.name.startswith(".")
             or cat_dir.is_symlink()
             or not cat_dir.is_dir()
-            or not SLUG_SEGMENT_RE.match(cat_dir.name)
+            or not SESSION_SLUG_SEGMENT_RE.match(cat_dir.name)
         ):
             continue
         try:
@@ -846,7 +862,7 @@ def session_kind_signature(
             ):
                 continue
             slug = child.stem
-            if not SLUG_SEGMENT_RE.match(slug) or LOG_STYLE_SLUG_RE.match(slug):
+            if not SESSION_SLUG_SEGMENT_RE.match(slug) or LOG_STYLE_SLUG_RE.match(slug):
                 continue
             try:
                 st = child.stat()
@@ -1099,8 +1115,8 @@ def normalize_category_title(
 
 
 def humanize_category_slug(category_slug: str) -> str:
-    """Convert kebab-case `category_slug` (`engine-scheduling`) into title case (`Engine Scheduling`)."""
-    return " ".join(part.capitalize() for part in category_slug.split("-") if part)
+    """Convert kebab/snake-case `category_slug` (`engine-scheduling`) into title case (`Engine Scheduling`)."""
+    return " ".join(part.capitalize() for part in re.split(r"[-_]+", category_slug) if part)
 
 
 def is_unfilled_placeholder(text: str) -> bool:
@@ -1130,7 +1146,7 @@ def infer_knowledge_package_name(kb_root: Path) -> str:
 def discover_persisted_session_knowledge_roots(session_directory: Path) -> tuple[Path, ...]:
     """Discover read-only knowledge roots persisted inside `session_directory` without mutating disk."""
     from forersi.config import WorkflowConfig
-    from forersi.workflow_runtimes.knowledge_bases import (
+    from forersi.workflow_runtimes.knowledge import (
         is_knowledge_tree_leaf_dir,
         load_snapshotted_session_knowledge_bases,
     )
@@ -1171,7 +1187,7 @@ def discover_persisted_session_knowledge_roots(session_directory: Path) -> tuple
                         if isinstance(raw_entry, str) and raw_entry.strip():
                             add_if_valid(Path(raw_entry))
 
-    # 3. Session-snapshotted knowledge packages under `<session>/runtime/knowledge_bases/<slug>/`.
+    # 3. Session-snapshotted knowledge packages under `<session>/runtime/knowledge/<slug>/`.
     for snap in load_snapshotted_session_knowledge_bases(session_root):
         add_if_valid(snap.directory)
 

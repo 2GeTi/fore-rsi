@@ -11,7 +11,6 @@ import os
 import subprocess
 import sys
 import tempfile
-import time
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
@@ -19,22 +18,36 @@ from typing import Literal
 
 from rich.text import Text
 from textual.app import ComposeResult
-from textual.containers import Horizontal, ItemGrid
+from textual.containers import Container, Horizontal, Vertical
+from textual.css.query import NoMatches, WrongType
 from textual.widgets import Button, Static
 
 from forersi.agent_runtimes import get_agent_runtime_class
 from forersi.agent_runtimes.account_profiles import (
     ISOLATED_PROFILE_HARNESSES,
+    DesktopAgyAccountStatus,
     SavedAccountProfile,
+    activate_account_profile,
     active_account_profile_stamp,
+    clear_session_auth_override,
+    configure_session_oauth_mode,
+    delete_account_profile,
     describe_session_auth,
-    format_compact_eta_seconds,
+    has_explicit_env_credentials,
+    import_desktop_agy_account,
+    inspect_desktop_agy_account,
     inspect_local_harness_account,
     list_account_profiles,
     models_match_quota_key,
     profile_exhausted_models,
 )
 from forersi.agent_runtimes.authentication import run_isolated_or_default_sign_in
+from forersi.agent_runtimes.quota_monitor import (
+    AccountQuota,
+    peek_cached_account_quota,
+    refresh_account,
+)
+from forersi.agent_runtimes.usage import TokenUsage, format_token_count, format_usd
 from forersi.utils.terminal import (
     call_terminal_rpc,
     ensure_terminal_pane,
@@ -48,20 +61,33 @@ from forersi.workflow_runtimes.quota_recovery import (
 from forersi.workflow_runtimes.task import TaskRevision
 from forersi.workflow_runtimes.task_state import normalize_budget_harness_key
 
-from .i18n import COLOR_AMBER, COLOR_GREEN, PauseDiagnostic, display_harness_badge
+from .budget_specs import format_backup_profile_quota
+from .i18n import COLOR_AMBER, COLOR_GREEN, COLOR_SKY, PauseDiagnostic, display_harness_badge
 from .team_snapshot import QuotaNoticeSnapshot
 from .work_progress_runtime import resolve_active_progress_runtime
 
 __all__ = [
+    "DesktopAgyActionButton",
+    "DesktopAgySyncRow",
     "HarnessAccountStatus",
     "SavedProfileButton",
     "SavedProfileDeleteButton",
     "SavedProfileRow",
+    "apikey_toggle_action_label",
     "bracket_button_label",
+    "execute_desktop_agy_import",
+    "execute_saved_profile_delete",
+    "execute_saved_profile_switch",
+    "format_session_api_keys_placeholder",
+    "logout_action_label",
+    "oauth_mode_action_label",
     "open_harness_login_pane",
+    "primary_login_action_label",
     "probe_harness_account_status",
+    "render_harness_account_summary",
     "resolve_paused_quota_harnesses",
     "run_login_flow",
+    "switch_session_to_local_oauth",
 ]
 
 type LoginLaunchMode = Literal["login", "add"]
@@ -73,7 +99,7 @@ HARNESS_PROVIDER_TITLES: dict[str, str] = {
     "pi": "Pi Agent",
 }
 NATIVE_LOGIN_HINTS: dict[str, str] = {
-    "antigravity": "agy acp --login",
+    "antigravity": "agy login",
     "codex": "codex login",
     "claude": "claude auth login",
     "pi": "pi auth login <provider>",
@@ -93,23 +119,11 @@ class HarnessAccountStatus:
 
 
 class SavedProfileButton(Button):
-    """One-click profile switch pill keeping `SavedAccountProfile` separate from widget IDs."""
+    """One-click profile switch action keeping `SavedAccountProfile` separate from widget IDs."""
 
     def __init__(self, profile: SavedAccountProfile, *, is_zh: bool = False) -> None:
-        suffix = ""
-        if profile.exhausted_models:
-            now = time.time()
-            future = [
-                reset for _, reset in profile.exhausted_models if reset is not None and reset > now
-            ]
-            suffix = (
-                f" · {format_compact_eta_seconds(max(future) - now)}"
-                if future
-                else (" · 耗尽" if is_zh else " · quota out")
-            )
-        label = bracket_button_label(f"⇄ {mask_email_short(profile.label, max_len=24)}{suffix}")
+        label = bracket_button_label("⇄ 切换" if is_zh else "⇄ Switch")
         super().__init__(label, classes="quick-btn")
-        self.column_width = label.cell_len + 3
         self.profile = profile
 
 
@@ -121,46 +135,562 @@ class SavedProfileDeleteButton(Button):
         self.profile = profile
 
 
-class SavedProfileRow(Horizontal):
-    """Display inactive selectable account profiles (`default` + isolated profiles) for one harness."""
+class DesktopAgyActionButton(Button):
+    """One-click Desktop `Antigravity.app` account import or switch action button."""
 
-    def __init__(self, harness: str, *, is_zh: bool) -> None:
+    def __init__(self, *, activate: bool, already_saved: bool, is_zh: bool) -> None:
+        if already_saved:
+            raw = "⇄ 切到桌面号" if is_zh else "⇄ Use Desktop"
+        elif activate:
+            raw = "⇄ 收录并切换" if is_zh else "⇄ Import & switch"
+        else:
+            raw = "+ 收录备选" if is_zh else "+ Save backup"
+        super().__init__(bracket_button_label(raw), classes="quick-btn")
+        self.activate = activate
+        self.already_saved = already_saved
+
+
+class DesktopAgySyncRow(Container):
+    """Read-only Desktop `Antigravity.app` discovery bar offering `<50ms` zero-browser profile import."""
+
+    def __init__(
+        self,
+        *,
+        is_zh: bool,
+        session_directory: Path,
+        desktop_status: DesktopAgyAccountStatus | None = None,
+    ) -> None:
+        super().__init__(id="desktop-agy-sync-row", classes="account-row desktop-sync-row")
+        self.is_zh = is_zh
+        self.session_directory = session_directory
+        self.desktop_status = (
+            inspect_desktop_agy_account() if desktop_status is None else desktop_status
+        )
+        self._api_key_mode = (
+            describe_session_auth("antigravity", session_directory).mode == "api_key"
+        )
+
+    def should_show(self) -> bool:
+        """Show only when Desktop `Antigravity.app` holds a valid account not active in CLI `agy`."""
+        return self.desktop_status.signed_in and (
+            not self.desktop_status.is_active_in_cli or self._api_key_mode
+        )
+
+    def compose(self) -> ComposeResult:
+        """Render the Desktop `Antigravity.app` email and one-click import/switch action(s)."""
+        visible = self.should_show()
+        self.display = visible
+        if not visible:
+            return
+        already_saved = self.desktop_status.matched_profile_id is not None
+        status_line = Text(no_wrap=True, overflow="ellipsis")
+        status_line.append(self.desktop_status.identity, style=f"bold {COLOR_SKY}")
+        note = (
+            (" (已在备选池)" if already_saved else " (未收录)")
+            if self.is_zh
+            else (" (in backup pool)" if already_saved else " (not saved)")
+        )
+        status_line.append(note, style="dim")
+
+        with Container(classes="account-identity-row"):
+            yield Static(
+                Text("  桌面当前号" if self.is_zh else "  Desktop app", style="dim"),
+                classes="account-provider",
+            )
+            yield Static(status_line, classes="account-status")
+        with Horizontal(classes="account-actions-row"):
+            if not already_saved:
+                yield DesktopAgyActionButton(
+                    activate=False,
+                    already_saved=False,
+                    is_zh=self.is_zh,
+                )
+            yield DesktopAgyActionButton(
+                activate=True,
+                already_saved=already_saved,
+                is_zh=self.is_zh,
+            )
+
+    async def reload_desktop_status(self) -> DesktopAgyAccountStatus:
+        """Re-inspect `antigravity-oauth-token-unified` off-thread and recompose only on change."""
+        next_status = await asyncio.to_thread(inspect_desktop_agy_account)
+        next_api_mode = (
+            await asyncio.to_thread(describe_session_auth, "antigravity", self.session_directory)
+        ).mode == "api_key"
+        if next_status != self.desktop_status or next_api_mode != self._api_key_mode:
+            self.desktop_status = next_status
+            self._api_key_mode = next_api_mode
+            await self.recompose()
+        return next_status
+
+
+class SavedProfileRow(Vertical):
+    """Display all inactive saved profiles with per-window remaining quota and reset timestamps."""
+
+    DEFAULT_CSS = """
+    SavedProfileRow {
+        layout: vertical;
+        height: auto;
+        margin-bottom: 1;
+        .backup-section-label {
+            height: 1;
+            color: $text-muted;
+        }
+        .backup-profile-card {
+            layout: vertical;
+            height: auto;
+            padding-left: 2;
+        }
+        .backup-profile-head {
+            layout: horizontal;
+            height: 1;
+            align-vertical: middle;
+        }
+        .backup-profile-identity {
+            width: 1fr;
+            min-width: 0;
+            height: 1;
+            overflow: hidden;
+            text-wrap: nowrap;
+            text-overflow: ellipsis;
+            content-align: left middle;
+        }
+        .backup-profile-actions {
+            width: auto;
+            height: 1;
+            align-vertical: middle;
+        }
+        .backup-profile-quota {
+            height: auto;
+            padding-left: 2;
+        }
+        &.-narrow {
+            .backup-profile-card {
+                padding-left: 1;
+            }
+            .backup-profile-head {
+                layout: vertical;
+                height: auto;
+                align-vertical: top;
+            }
+            .backup-profile-identity {
+                width: 100%;
+                height: auto;
+                text-wrap: wrap;
+                overflow: hidden;
+            }
+            .backup-profile-actions {
+                width: 100%;
+                height: 1;
+                padding-left: 1;
+            }
+            .backup-profile-quota {
+                padding-left: 1;
+            }
+        }
+    }
+    """
+
+    def __init__(
+        self,
+        harness: str,
+        *,
+        is_zh: bool,
+        narrow: bool = False,
+        desktop_matched_profile_id: str | None = None,
+    ) -> None:
         super().__init__(id=f"profiles-{harness}", classes="profile-row")
         self.harness = harness
         self.is_zh = is_zh
+        self.narrow = narrow
+        self.set_class(narrow, "-narrow")
+        self.desktop_matched_profile_id = desktop_matched_profile_id
         self.profiles = list_account_profiles(harness)
+        self.quotas_by_profile: dict[str, AccountQuota | None] = {
+            profile.profile_id: peek_cached_account_quota(harness, profile_id=profile.profile_id)
+            for profile in self.profiles
+            if not profile.is_active
+        }
+        self.checking_profiles: set[str] = set()
+        self._index_by_profile_id: dict[str, int] = {}
+
+    @property
+    def inactive_profiles(self) -> list[SavedAccountProfile]:
+        """Return all inactive selectable profiles in priority order without arbitrary slicing."""
+        return [profile for profile in self.profiles if not profile.is_active]
 
     def compose(self) -> ComposeResult:
-        """Render up to six alternative accounts, wrapping cleanly on narrow terminals."""
-        inactive = [profile for profile in self.profiles if not profile.is_active]
+        """Render the backup pool header and each backup profile's identity, actions, and quota."""
+        inactive = self.inactive_profiles
+        self._index_by_profile_id = {
+            profile.profile_id: idx for idx, profile in enumerate(inactive)
+        }
         self.display = bool(inactive)
         if not inactive:
             return
-        yield Static(
-            Text("备选账号：" if self.is_zh else "Accounts:", style="dim"),
-            classes="account-provider",
+        header = (
+            f"  备选账号 ({len(inactive)})"
+            if self.is_zh
+            else f"  Backup accounts ({len(inactive)})"
         )
-        switch_buttons = [SavedProfileButton(profile, is_zh=self.is_zh) for profile in inactive[:6]]
-        width = max(26, max(button.column_width + 5 for button in switch_buttons))
-        with ItemGrid(min_column_width=width):
-            for profile, switch_button in zip(inactive[:6], switch_buttons, strict=True):
-                with Horizontal(classes="profile-chip"):
-                    yield switch_button
-                    if profile.profile_id != "default":
-                        yield SavedProfileDeleteButton(profile)
+        yield Static(Text(header, style="dim"), classes="backup-section-label")
+        for idx, profile in enumerate(inactive):
+            with Vertical(classes="backup-profile-card"):
+                with Container(classes="backup-profile-head"):
+                    yield Static(
+                        self.render_profile_identity(profile),
+                        id=f"bkp-head-{self.harness}-{idx}",
+                        classes="backup-profile-identity",
+                    )
+                    with Horizontal(classes="backup-profile-actions"):
+                        yield SavedProfileButton(profile, is_zh=self.is_zh)
+                        if profile.profile_id != "default":
+                            yield SavedProfileDeleteButton(profile)
+                yield Static(
+                    self.render_profile_quota(profile),
+                    id=f"bkp-quota-{self.harness}-{idx}",
+                    classes="backup-profile-quota",
+                )
 
-    async def reload_profiles(self) -> None:
-        """Recompose only when the harness's profile list or active selection changes."""
+    def render_profile_identity(self, profile: SavedAccountProfile) -> Text:
+        """Render the backup account's full email/label and optional Desktop-active badge."""
+        line = Text(
+            no_wrap=not self.narrow,
+            overflow="fold" if self.narrow else "ellipsis",
+        )
+        line.append(profile.label, style="bold")
+        if (
+            self.desktop_matched_profile_id is not None
+            and profile.profile_id == self.desktop_matched_profile_id
+        ):
+            badge = " [桌面当前]" if self.is_zh else " [Desktop]"
+            line.append(badge, style=f"bold {COLOR_SKY}")
+        return line
+
+    def render_profile_quota(self, profile: SavedAccountProfile) -> Text:
+        """Render cached or live quota windows (or provider/exhaustion summary) for `profile`."""
+        quota = self.quotas_by_profile.get(profile.profile_id)
+        checking = profile.profile_id in self.checking_profiles and quota is None
+        return format_backup_profile_quota(
+            profile,
+            quota,
+            is_zh=self.is_zh,
+            narrow=self.narrow,
+            checking=checking,
+        )
+
+    def set_narrow(self, narrow: bool) -> None:
+        """Reflow backup identity wrapping and quota lines when crossing the narrow breakpoint."""
+        if narrow == self.narrow:
+            return
+        self.narrow = narrow
+        self.set_class(narrow, "-narrow")
+        for profile in self.inactive_profiles:
+            self._refresh_card_widgets(profile)
+
+    async def refresh_quotas(
+        self,
+        *,
+        session_directory: Path,
+        root_session_directory: Path,
+        requested: float,
+    ) -> None:
+        """Concurrently refresh inactive backup profile quotas (`<= 3` parallel queries)."""
+        targets = self.inactive_profiles
+        if not targets:
+            return
+        semaphore = asyncio.Semaphore(3)
+
+        async def query_one_backup(profile_id: str) -> None:
+            async with semaphore:
+                try:
+                    quota = await refresh_account(
+                        session_directory,
+                        self.harness,
+                        profile_id=profile_id,
+                        root_session_directory=root_session_directory,
+                        requested=requested,
+                        on_checking=lambda: self.mark_profile_checking(profile_id),
+                    )
+                except (OSError, ValueError, OverflowError):
+                    quota = None
+                latest_profiles = await asyncio.to_thread(list_account_profiles, self.harness)
+                refreshed = next(
+                    (item for item in latest_profiles if item.profile_id == profile_id),
+                    None,
+                )
+                self.update_profile_quota(profile_id, quota, refreshed_profile=refreshed)
+
+        await asyncio.gather(*(query_one_backup(profile.profile_id) for profile in targets))
+
+    def mark_profile_checking(self, profile_id: str) -> None:
+        """Display `Checking quota…` only when `profile_id` has no prior cached reading on disk."""
+        self.checking_profiles.add(profile_id)
+        if (
+            self.quotas_by_profile.get(profile_id) is None
+            and (profile := self._find_inactive(profile_id)) is not None
+        ):
+            self._refresh_card_widgets(profile)
+
+    def update_profile_quota(
+        self,
+        profile_id: str,
+        quota: AccountQuota | None,
+        *,
+        refreshed_profile: SavedAccountProfile | None = None,
+    ) -> None:
+        """Update `profile_id`'s quota display in place without rebuilding buttons or losing focus."""
+        self.checking_profiles.discard(profile_id)
+        if quota is not None or profile_id not in self.quotas_by_profile:
+            self.quotas_by_profile[profile_id] = quota
+        if refreshed_profile is not None:
+            self.profiles = tuple(
+                refreshed_profile if item.profile_id == profile_id else item
+                for item in self.profiles
+            )
+        if (profile := self._find_inactive(profile_id)) is not None:
+            self._refresh_card_widgets(profile)
+
+    async def reload_profiles(
+        self,
+        *,
+        desktop_matched_profile_id: str | None = None,
+    ) -> bool:
+        """Reload profiles and cached snapshots off-thread; recompose only when membership changes."""
         profiles = await asyncio.to_thread(list_account_profiles, self.harness)
-        if profiles != self.profiles:
-            self.profiles = profiles
+        inactive_ids = [p.profile_id for p in profiles if not p.is_active]
+        prior_inactive_ids = [p.profile_id for p in self.profiles if not p.is_active]
+        cached_map = await asyncio.to_thread(self._peek_many_quotas, inactive_ids)
+        for pid, cached in cached_map.items():
+            if cached is not None or pid not in self.quotas_by_profile:
+                self.quotas_by_profile[pid] = cached
+
+        membership_changed = inactive_ids != prior_inactive_ids or [
+            p.label for p in profiles if not p.is_active
+        ] != [p.label for p in self.profiles if not p.is_active]
+        desktop_changed = desktop_matched_profile_id != self.desktop_matched_profile_id
+        exhaustion_changed = profiles != self.profiles
+        self.profiles = profiles
+        self.desktop_matched_profile_id = desktop_matched_profile_id
+
+        if membership_changed:
             await self.recompose()
+            return True
+        if desktop_changed or exhaustion_changed:
+            for profile in self.inactive_profiles:
+                self._refresh_card_widgets(profile)
+        return False
+
+    def _peek_many_quotas(self, profile_ids: list[str]) -> dict[str, AccountQuota | None]:
+        """Read on-disk quota cache snapshots for `profile_ids` in `<1ms`."""
+        return {pid: peek_cached_account_quota(self.harness, profile_id=pid) for pid in profile_ids}
+
+    def _find_inactive(self, profile_id: str) -> SavedAccountProfile | None:
+        """Return the inactive `SavedAccountProfile` matching `profile_id`, if present."""
+        return next(
+            (
+                item
+                for item in self.profiles
+                if not item.is_active and item.profile_id == profile_id
+            ),
+            None,
+        )
+
+    def _refresh_card_widgets(self, profile: SavedAccountProfile) -> None:
+        """Update `#bkp-head-*` and `#bkp-quota-*` widgets for `profile` in place."""
+        idx = self._index_by_profile_id.get(profile.profile_id)
+        if idx is None:
+            return
+        with suppress(NoMatches, WrongType):
+            self.query_one(f"#bkp-head-{self.harness}-{idx}", Static).update(
+                self.render_profile_identity(profile)
+            )
+            self.query_one(f"#bkp-quota-{self.harness}-{idx}", Static).update(
+                self.render_profile_quota(profile)
+            )
 
 
 def bracket_button_label(raw_label: str) -> Text:
     """Wrap `raw_label` in `[...]` as a plain `rich.text.Text` so Textual does not strip Rich markup."""
     cleaned = raw_label.strip()
     return Text(cleaned if cleaned.startswith("[") and cleaned.endswith("]") else f"[{cleaned}]")
+
+
+def primary_login_action_label(harness_key: str, *, signed_in: bool, is_zh: bool) -> Text:
+    """Return `[+ Account]` when signed in on an isolated-profile harness, or `[Sign in]` when signed out."""
+    if not signed_in:
+        return bracket_button_label("登录" if is_zh else "Sign in")
+    if harness_key in ISOLATED_PROFILE_HARNESSES:
+        return bracket_button_label("+ 账号" if is_zh else "+ Account")
+    return bracket_button_label("换号" if is_zh else "Switch")
+
+
+def logout_action_label(*, is_zh: bool) -> Text:
+    """Return `[退出]` or `[Sign out]`."""
+    return bracket_button_label("退出" if is_zh else "Sign out")
+
+
+def apikey_toggle_action_label(
+    harness_key: str,
+    session_directory: Path,
+    *,
+    expanded: bool,
+) -> Text:
+    """Return `[✓ API Key]` when active, `[− API Key]` when expanded, or `[API Key]`."""
+    snap = describe_session_auth(harness_key, session_directory)
+    if snap.mode == "api_key" and snap.healthy_keys:
+        return bracket_button_label("✓ API Key")
+    if snap.mode == "api_key" and snap.all_keys:
+        return bracket_button_label("! API Key")
+    return bracket_button_label("− API Key" if expanded else "API Key")
+
+
+def oauth_mode_action_label(harness_key: str, session_directory: Path, *, is_zh: bool) -> Text:
+    """Return the bracketed label for switching `harness_key` back to local OAuth / account mode."""
+    active = describe_session_auth(harness_key, session_directory).mode != "api_key"
+    if is_zh:
+        return bracket_button_label("✓ 本机账号" if active else "用本机账号")
+    return bracket_button_label("✓ Account" if active else "Use Account")
+
+
+def format_session_api_keys_placeholder(
+    harness_key: str,
+    session_directory: Path,
+    *,
+    is_zh: bool,
+) -> str:
+    """Return a masked-input placeholder summarizing healthy and quarantined session API keys."""
+    snap = describe_session_auth(harness_key, session_directory)
+    if snap.mode == "api_key" and snap.all_keys:
+        healthy = len(snap.healthy_keys)
+        total = len(snap.all_keys)
+        quarantined = total - healthy
+        if quarantined > 0:
+            return (
+                f"已启用 {healthy}/{total} 把 Key（{quarantined} 把限流已隔离；填新 Key 替换）"
+                if is_zh
+                else f"{healthy}/{total} keys active ({quarantined} capped quarantined; enter to replace)"
+            )
+        return (
+            f"已启用 {healthy} 把 Key（填新 Key 替换，逗号/空格分隔）"
+            if is_zh
+            else f"{healthy} key(s) active (enter comma/space-separated keys to replace)"
+        )
+    if harness_key == "pi":
+        return (
+            "填入 1 或多把 Key（如 deepseek:sk-...，按槽位分流）"
+            if is_zh
+            else "1+ keys (e.g. deepseek:sk-..., pinned per slot)"
+        )
+    return (
+        "填入 1 或多把 API Key（逗号/空格分隔，按槽位固定分流）"
+        if is_zh
+        else "1+ API keys (comma/space-separated, pinned per slot)"
+    )
+
+
+def render_harness_account_summary(
+    account_status: HarnessAccountStatus,
+    harness_usage: TokenUsage,
+) -> Text:
+    """Render signed-in badge, identity, and cumulative spend/tokens for one backend."""
+    status_text = Text(no_wrap=True, overflow="ellipsis")
+    status_text.append(
+        account_status.status_badge,
+        style=f"bold {account_status.status_color}",
+    )
+    if harness_usage.total_tokens > 0 or harness_usage.cost_usd > 0:
+        status_text.append(
+            f"   {format_usd(harness_usage.cost_usd)} · {format_token_count(harness_usage.total_tokens)}",
+            style="dim",
+        )
+    return status_text
+
+
+def switch_session_to_local_oauth(harness_key: str, session_directory: Path) -> None:
+    """Switch `harness_key` in `session_directory` from session API keys back to local OAuth/profile."""
+    switch_fn = (
+        configure_session_oauth_mode
+        if has_explicit_env_credentials(harness_key)
+        else clear_session_auth_override
+    )
+    switch_fn(harness_key, session_directory)
+
+
+async def execute_desktop_agy_import(
+    *,
+    activate: bool,
+    already_saved: bool,
+    session_directory: Path,
+    is_zh: bool,
+) -> tuple[SavedAccountProfile | None, str]:
+    """Import or switch to Desktop `Antigravity.app`'s current account off-thread in `<50ms`."""
+    imported = await asyncio.to_thread(import_desktop_agy_account, activate=activate)
+    if imported is None:
+        return (
+            None,
+            "未检测到有效的桌面 Antigravity 登录凭据。"
+            if is_zh
+            else "No valid Desktop Antigravity OAuth sign-in found.",
+        )
+    if activate and describe_session_auth("antigravity", session_directory).mode == "api_key":
+        await asyncio.to_thread(switch_session_to_local_oauth, "antigravity", session_directory)
+    if activate:
+        notice = (
+            (
+                f"已切换 agy 至桌面当前账号 ({imported.label})"
+                if already_saved
+                else f"已收录并切换 agy 至桌面账号 ({imported.label})"
+            )
+            if is_zh
+            else (
+                f"Switched agy to Desktop account ({imported.label})"
+                if already_saved
+                else f"Imported & switched agy to Desktop account ({imported.label})"
+            )
+        )
+    else:
+        notice = (
+            f"已将桌面账号 ({imported.label}) 收录进 agy 备选池"
+            if is_zh
+            else f"Saved Desktop account ({imported.label}) to agy backup pool"
+        )
+    return imported, notice
+
+
+async def execute_saved_profile_switch(
+    profile: SavedAccountProfile,
+    *,
+    session_directory: Path,
+    is_zh: bool,
+) -> tuple[bool, str]:
+    """Activate `profile` off-thread and switch `session_directory` back to local account mode."""
+    harness_key = profile.harness
+    if not await asyncio.to_thread(activate_account_profile, harness_key, profile.profile_id):
+        return False, ""
+    if describe_session_auth(harness_key, session_directory).mode == "api_key":
+        await asyncio.to_thread(switch_session_to_local_oauth, harness_key, session_directory)
+    badge = display_harness_badge(harness_key)
+    notice = (
+        f"已切换 {badge} 账号 ({profile.label})"
+        if is_zh
+        else f"Switched {badge} account to {profile.label}"
+    )
+    return True, notice
+
+
+async def execute_saved_profile_delete(
+    profile: SavedAccountProfile,
+    *,
+    is_zh: bool,
+) -> tuple[bool, str]:
+    """Delete an inactive non-default `profile` directory off-thread."""
+    if not await asyncio.to_thread(delete_account_profile, profile.harness, profile.profile_id):
+        return False, ""
+    notice = (
+        f"已移除备选账号 {profile.label}" if is_zh else f"Removed saved account {profile.label}"
+    )
+    return True, notice
 
 
 def resolve_paused_quota_harnesses(
@@ -334,9 +864,6 @@ def probe_harness_account_status(
             else:
                 base = "✓ API Key" if is_zh else "✓ API key"
             email_suffix = ""
-        elif explicit_oauth and normalized == "antigravity":
-            base = "✓ OAuth 订阅" if is_zh else "✓ OAuth"
-            email_suffix = f" ({mask_email_short(snapshot.identity)})" if snapshot.identity else ""
         else:
             api_only = (
                 not explicit_oauth

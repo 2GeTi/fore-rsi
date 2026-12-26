@@ -16,6 +16,8 @@ from pathlib import Path
 from time import monotonic
 from typing import TYPE_CHECKING, Any
 
+from loguru import logger
+
 from forersi.agent_runtimes import canonical_harness_name
 from forersi.config import WorkflowConfig
 from forersi.reporting import BASELINE_ID
@@ -27,6 +29,7 @@ from forersi.workflow_runtimes.turn_errors import (
     AgentQuotaExhaustedError,
     AgentTransientTurnError,
     is_closed_runtime_turn_race,
+    is_conversation_local_turn_fault,
 )
 from forersi.workflow_runtimes.workspace_provisioning import remove_provisioned_workspace
 
@@ -55,6 +58,8 @@ ATTACHED_SIDECAR_NAME = "sidecar-checker"
 REVIEW_DURATIONS_FILENAME = "review_durations.jsonl"
 FAST_APPROVAL_SECONDS_THRESHOLD = 45.0
 FAST_APPROVAL_DRIFT_STREAK = 3
+MAX_ON_DEMAND_PARALLEL_CHECKERS = 4
+MAX_FRESH_CHECKER_RESPAWNS = 1
 
 
 class AttachedCheckerSidecar:
@@ -78,7 +83,7 @@ class AttachedCheckerSidecar:
         self.lease_lock = asyncio.Lock()
         self.pool_condition = asyncio.Condition(self.lease_lock)
         self.busy_checkers: set[CheckerAgent] = set()
-        self.spawning_checkers = 0
+        self._unconstructed_spawns = 0
         self.synced_revision_number = -1
         self.synced_checker_allocations: tuple[AgentAllocation, ...] = ()
         self.synced_prompts_dirs: tuple[Path, ...] = ()
@@ -302,7 +307,7 @@ class AttachedCheckerSidecar:
                     idle_members = [
                         m
                         for m in list(group.members_of_role(CheckerAgent))
-                        if m not in self.busy_checkers
+                        if m not in self.busy_checkers and not m.is_starting
                     ]
                 for member in idle_members:
                     member.sync_extra_role_tools(sub_wf.extra_role_tools(member))
@@ -335,6 +340,7 @@ class AttachedCheckerSidecar:
                     m
                     for m in list(group.members_of_role(CheckerAgent))
                     if m not in self.busy_checkers
+                    and not m.is_starting
                     and not m.agent_runtime.closed
                     and not m.state.is_terminal
                     and m.state != AgentState.RUNNING
@@ -352,44 +358,103 @@ class AttachedCheckerSidecar:
                         next_name = group.allocate_successor_member_name(prior_name)
                         if next_name not in group.saved_member_names:
                             group.saved_member_names.append(next_name)
+            evict_same_family: CheckerAgent | None = None
             async with self.pool_condition:
                 candidates = [
                     m
                     for m in group.members_of_role(CheckerAgent)
                     if m not in self.busy_checkers
+                    and not m.is_starting
                     and not m.agent_runtime.closed
                     and m.state.is_dispatchable_idle
                 ]
-                if candidates:
-                    chosen = next(
+                cross_family_idle = (
+                    next(
                         (
                             m
                             for m in candidates
-                            if author_family is None
-                            or infer_model_family(
+                            if infer_model_family(
                                 canonical_harness_name(m.agent_runtime.agent_config.harness),
                                 m.agent_runtime.agent_config.model,
                             )
                             != author_family
                         ),
-                        candidates[0],
+                        None,
                     )
-                    self.busy_checkers.add(chosen)
-                    return chosen
+                    if author_family is not None
+                    else (candidates[0] if candidates else None)
+                )
+                if cross_family_idle is not None:
+                    self.busy_checkers.add(cross_family_idle)
+                    return cross_family_idle
 
                 max_cap = sub_wf.agent_scheduler.max_concurrent_role(CheckerAgent)
                 live_members = [
                     m
                     for m in group.members_of_role(CheckerAgent)
-                    if not m.agent_runtime.closed
-                    and m.state not in (AgentState.RETIRED, AgentState.FAILED)
+                    if not m.agent_runtime.closed and not m.state.is_terminal
                 ]
-                current_count = len(live_members) + self.spawning_checkers
+                current_count = len(live_members) + self._unconstructed_spawns
                 can_spawn = max_cap == "unlimited" or current_count < max(1, int(max_cap))
-                if not can_spawn:
-                    await self.pool_condition.wait()
-                    continue
-                self.spawning_checkers += 1
+                if author_family is not None:
+                    sched = sub_wf.agent_scheduler
+                    has_cross_slot = sched.has_healthy_cross_family_slot(
+                        CheckerAgent, author_family
+                    )
+                    if can_spawn and sched.has_free_cross_family_slot(CheckerAgent, author_family):
+                        self._unconstructed_spawns += 1
+                    else:
+                        has_live_cross = any(
+                            infer_model_family(
+                                canonical_harness_name(m.agent_runtime.agent_config.harness),
+                                m.agent_runtime.agent_config.model,
+                            )
+                            != author_family
+                            for m in live_members
+                        )
+                        if has_live_cross or (self._unconstructed_spawns > 0 and has_cross_slot):
+                            await self.pool_condition.wait()
+                            continue
+                        if not can_spawn and candidates and has_cross_slot:
+                            evict_same_family = candidates[0]
+                            self.busy_checkers.add(evict_same_family)
+                        elif candidates:
+                            chosen = candidates[0]
+                            self.busy_checkers.add(chosen)
+                            return chosen
+                        elif not can_spawn:
+                            await self.pool_condition.wait()
+                            continue
+                        else:
+                            self._unconstructed_spawns += 1
+                else:
+                    if not can_spawn:
+                        await self.pool_condition.wait()
+                        continue
+                    self._unconstructed_spawns += 1
+
+            if evict_same_family is not None:
+                try:
+                    await self._retire_faulted_checker_seat(sub_wf, evict_same_family)
+                finally:
+                    async with self.pool_condition:
+                        self.busy_checkers.discard(evict_same_family)
+                        self.pool_condition.notify_all()
+                continue
+
+            constructed_holder: list[CheckerAgent] = []
+            unconstructed_claimed = False
+
+            def _claim_constructed(
+                member: CheckerAgent,
+                holder: list[CheckerAgent] = constructed_holder,
+            ) -> None:
+                nonlocal unconstructed_claimed
+                holder.append(member)
+                self.busy_checkers.add(member)
+                if not unconstructed_claimed:
+                    unconstructed_claimed = True
+                    self._unconstructed_spawns = max(0, self._unconstructed_spawns - 1)
 
             created: CheckerAgent | None = None
             try:
@@ -400,18 +465,26 @@ class AttachedCheckerSidecar:
                     workspace_id=sub_wf.active_workspace_id or "",
                     is_entry_agent=False,
                     preferred_exclude_family=author_family,
+                    on_constructed=_claim_constructed,
                 )
+            except BaseException:
+                async with self.pool_condition:
+                    for stale_member in constructed_holder:
+                        self.busy_checkers.discard(stale_member)
+                    self.pool_condition.notify_all()
+                raise
             finally:
                 active_names: frozenset[str] = frozenset()
                 persist_created_name = False
                 async with self.pool_condition:
-                    self.spawning_checkers = max(0, self.spawning_checkers - 1)
+                    if not unconstructed_claimed:
+                        self._unconstructed_spawns = max(0, self._unconstructed_spawns - 1)
                     if created is not None:
                         self.busy_checkers.add(created)
                         active_names = frozenset(
                             m.agent_name
                             for m in group.members_of_role(CheckerAgent)
-                            if m.state not in (AgentState.RETIRED, AgentState.FAILED)
+                            if not m.state.is_terminal
                         )
                         if (
                             sub_wf.checkpoint.checker_name is None
@@ -430,59 +503,131 @@ class AttachedCheckerSidecar:
             self.busy_checkers.discard(checker)
             self.pool_condition.notify_all()
 
+    async def _retire_faulted_checker_seat(
+        self,
+        sub_wf: SidecarCheckerWorkflow,
+        checker: CheckerAgent,
+    ) -> None:
+        """Archive `checker`'s usage/transcript and rotate its seat name onto a fresh successor."""
+        with suppress(OSError, ValueError):
+            sub_wf.record_member_turn_usage(checker)
+        prior_name = checker.agent_name
+        checker_group = checker.workgroup
+        next_name = checker_group.allocate_successor_member_name(prior_name)
+        if next_name not in checker_group.saved_member_names:
+            checker_group.saved_member_names.append(next_name)
+        if sub_wf.checkpoint.checker_name == prior_name:
+            sub_wf.checkpoint.checker_name = next_name
+        if prior_name in checker_group.agents:
+            await checker_group.discard_member(checker, forget_saved_name=True)
+
     async def execute_with_failover[T](
         self,
         *,
         author: BaseAgent | None,
         run_fn: Callable[[CheckerAgent], Any],
     ) -> tuple[CheckerAgent, T]:
-        """Run `run_fn(checker)` with transient retry and cross-account/model quota failover."""
+        """Run `run_fn(checker)` with local fresh-session respawn, transient retry, and quota failover."""
         sub_wf = await self.ensure_started()
         attempts = 0
+        fresh_respawns = 0
         while True:
-            checker = await self.acquire_checker(author=author)
+            checker: CheckerAgent | None = None
             try:
+                checker = await self.acquire_checker(author=author)
                 result: T = await run_fn(checker)
                 return checker, result
-            except AgentTransientTurnError:
+            except AgentTransientTurnError as transient_err:
                 attempts += 1
+                if checker is not None and (
+                    checker.agent_runtime.closed or checker.state.is_terminal
+                ):
+                    await self._retire_faulted_checker_seat(sub_wf, checker)
                 if attempts >= sub_wf.config.max_attempts:
+                    if (
+                        fresh_respawns < MAX_FRESH_CHECKER_RESPAWNS
+                        and not self.closing
+                        and not sub_wf.shutting_down
+                        and not sub_wf.stop_requested.is_set()
+                        and is_conversation_local_turn_fault(
+                            transient_err,
+                            model_verified=(
+                                checker.ensure_model_verified_from_history()
+                                if checker is not None
+                                else True
+                            ),
+                            include_exhausted_transient=True,
+                        )
+                    ):
+                        fresh_respawns += 1
+                        attempts = 0
+                        if checker is not None:
+                            await self._retire_faulted_checker_seat(sub_wf, checker)
+                        logger.warning(
+                            "Checker transient recovery exhausted on {}; archived session and respawning a fresh blank-slate Checker once: {}",
+                            checker.get_full_name() if checker is not None else "sidecar-checker",
+                            transient_err,
+                        )
+                        continue
                     raise
                 await asyncio.sleep(2.0)
             except AgentQuotaExhaustedError as quota_err:
+                before_replace: Callable[[], None] | None = None
+                if checker is not None:
 
-                def assign_checker_successor(
-                    prior_name: str = checker.agent_name,
-                    checker_group: Workgroup = checker.workgroup,
-                ) -> None:
-                    next_name = checker_group.allocate_successor_member_name(prior_name)
-                    if next_name not in checker_group.saved_member_names:
-                        checker_group.saved_member_names.append(next_name)
-                    if sub_wf.checkpoint.checker_name == prior_name:
-                        sub_wf.checkpoint.checker_name = next_name
+                    def assign_checker_successor(
+                        prior_name: str = checker.agent_name,
+                        checker_group: Workgroup = checker.workgroup,
+                    ) -> None:
+                        next_name = checker_group.allocate_successor_member_name(prior_name)
+                        if next_name not in checker_group.saved_member_names:
+                            checker_group.saved_member_names.append(next_name)
+                        if sub_wf.checkpoint.checker_name == prior_name:
+                            sub_wf.checkpoint.checker_name = next_name
+
+                    before_replace = assign_checker_successor
 
                 if not await sub_wf.resolve_quota_exhaustion(
                     checker,
                     quota_err,
                     required_roles=(CheckerAgent,),
                     sync_target_scheduler=self.parent.agent_scheduler,
-                    before_replace=assign_checker_successor,
+                    before_replace=before_replace,
                 ):
                     raise
             except RuntimeError as rt_err:
+                workflow_stopping = (
+                    self.closing or sub_wf.shutting_down or sub_wf.stop_requested.is_set()
+                )
                 if is_closed_runtime_turn_race(
                     rt_err,
                     checker,
-                    workflow_stopping=(
-                        self.closing or sub_wf.shutting_down or sub_wf.stop_requested.is_set()
-                    ),
+                    workflow_stopping=workflow_stopping,
                 ):
-                    if checker.agent_name in checker.workgroup.agents:
+                    if checker is not None and checker.agent_name in checker.workgroup.agents:
                         await checker.workgroup.discard_member(checker)
                     continue
+                verified = (
+                    checker.ensure_model_verified_from_history() if checker is not None else True
+                )
+                if not workflow_stopping and is_conversation_local_turn_fault(
+                    rt_err,
+                    model_verified=verified,
+                ):
+                    if checker is not None:
+                        await self._retire_faulted_checker_seat(sub_wf, checker)
+                    if fresh_respawns < MAX_FRESH_CHECKER_RESPAWNS:
+                        fresh_respawns += 1
+                        logger.warning(
+                            "Checker {} encountered local session/submission fault; archived usage and retrying once in a fresh zero-context Checker session: {}",
+                            checker.get_full_name() if checker is not None else "sidecar-checker",
+                            rt_err,
+                        )
+                        continue
                 raise
             finally:
-                await self.release_checker(checker)
+                if checker is not None:
+                    await self.release_checker(checker)
 
     def record_review_duration(
         self,
@@ -536,13 +681,67 @@ def build_checker_sidecar_submission(
     live_companion_checker = parent.agent_scheduler.companion_allocations.get("Checker", ())
     source_checker = live_companion_checker or effective_roles.get("Checker", ())
     checker_allocs = [a for a in source_checker if a.quota != 0]
-    if not checker_allocs:
-        for fallback_role in ("Explorer", "Supervisor", "Watchdog"):
-            candidates = [a for a in effective_roles.get(fallback_role, ()) if a.quota != 0]
-            if candidates:
-                checker_allocs = [candidates[0].model_copy(update={"quota": 1})]
-                break
     default_harness = canonical_harness_name(parent.default_agent_config.harness)
+    explorer_allocs = [a for a in effective_roles.get("Explorer", ()) if a.quota != 0]
+    target_parallel = 1
+    if explorer_allocs:
+        parallel_explorers = (
+            MAX_ON_DEMAND_PARALLEL_CHECKERS
+            if any(a.quota == "unlimited" for a in explorer_allocs)
+            else sum(int(a.quota) for a in explorer_allocs)
+        )
+        target_parallel = min(MAX_ON_DEMAND_PARALLEL_CHECKERS, max(1, parallel_explorers))
+    if not checker_allocs:
+        active_donors = [
+            a
+            for fallback_role in ("Explorer", "Supervisor", "Watchdog", "Experimenter")
+            for a in effective_roles.get(fallback_role, ())
+            if a.quota != 0
+        ]
+        if active_donors:
+            primary_family = infer_model_family(
+                canonical_harness_name(active_donors[0].harness)
+                if active_donors[0].harness is not None
+                else default_harness,
+                active_donors[0].model,
+            )
+            cross_seeds: list[AgentAllocation] = []
+            same_seed: list[AgentAllocation] = []
+            seen_families: set[str] = set()
+            for cand in active_donors:
+                fam = infer_model_family(
+                    canonical_harness_name(cand.harness)
+                    if cand.harness is not None
+                    else default_harness,
+                    cand.model,
+                )
+                if fam in seen_families:
+                    continue
+                seen_families.add(fam)
+                seed = cand.model_copy(
+                    update={"quota": 1, "specialty": "", "skills": (), "knowledge_bases": ()}
+                )
+                if fam != primary_family:
+                    cross_seeds.append(seed)
+                else:
+                    same_seed.append(seed)
+            ordered_seeds = [*cross_seeds, *same_seed]
+            checker_allocs = ordered_seeds[: max(1, target_parallel)]
+    if (
+        explorer_allocs
+        and not all(a.elastic_slots is False for a in checker_allocs)
+        and not any(a.quota == "unlimited" for a in checker_allocs)
+    ):
+        current_total = sum(int(a.quota) for a in checker_allocs)
+        if 0 < current_total < target_parallel:
+            extra = target_parallel - current_total
+            quotas = [int(a.quota) for a in checker_allocs]
+            for idx in range(extra):
+                quotas[idx % len(quotas)] += 1
+            checker_allocs = [
+                alloc.model_copy(update={"quota": q})
+                for alloc, q in zip(checker_allocs, quotas, strict=True)
+            ]
     seen_models = {
         (
             canonical_harness_name(a.harness) if a.harness is not None else default_harness,
@@ -551,23 +750,29 @@ def build_checker_sidecar_submission(
         )
         for a in checker_allocs
     }
-    for donor_role, donor_allocs in effective_roles.items():
-        if donor_role in ("Coordinator", "Checker"):
+    ordered_donors = sorted(
+        (
+            donor
+            for donor_role, donor_allocs in effective_roles.items()
+            if donor_role not in ("Coordinator", "Checker")
+            for donor in donor_allocs
+        ),
+        key=lambda d: 0 if d.quota != 0 else 1,
+    )
+    for donor in ordered_donors:
+        donor_key = (
+            canonical_harness_name(donor.harness) if donor.harness is not None else default_harness,
+            donor.model,
+            donor.effort,
+        )
+        if donor_key in seen_models:
             continue
-        for donor in donor_allocs:
-            donor_key = (
-                canonical_harness_name(donor.harness)
-                if donor.harness is not None
-                else default_harness,
-                donor.model,
-                donor.effort,
+        seen_models.add(donor_key)
+        checker_allocs.append(
+            donor.model_copy(
+                update={"quota": 0, "specialty": "", "skills": (), "knowledge_bases": ()}
             )
-            if donor_key in seen_models:
-                continue
-            seen_models.add(donor_key)
-            checker_allocs.append(
-                donor.model_copy(update={"quota": 0, "specialty": "", "skills": ()})
-            )
+        )
     sidecar_team = parent_sub.agent_team.model_copy(
         update={"roles": {CheckerAgent.role_name: checker_allocs}}
     )

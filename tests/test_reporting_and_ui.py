@@ -42,12 +42,10 @@ def test_reporting_markdown_frontier_brief_and_progress_charts(
     report_path = write_task_report(
         pool,
         submission.goal,
-        selecting_focuses=("explorer-2: quantized KV paging",),
     )
     brief_path = write_frontier_brief(
         pool,
         submission.goal,
-        selecting_focuses=("explorer-2: quantized KV paging",),
     )
 
     report_text = report_path.read_text(encoding="utf-8")
@@ -55,7 +53,7 @@ def test_reporting_markdown_frontier_brief_and_progress_charts(
     assert "SplitKGemv" in report_text
     assert "+48%" in report_text
     assert "SplitKGemv" in brief_text
-    assert "explorer-2: quantized KV paging" in brief_text
+    assert "ActivePrefillDrain" in brief_text
 
     assets_dir = pool.workspace / "report_assets"
     assert len(list(assets_dir.glob("*.png"))) >= 2

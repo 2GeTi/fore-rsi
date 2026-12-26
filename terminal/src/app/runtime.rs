@@ -29,8 +29,21 @@ impl App {
 
     pub(crate) fn shutdown_terminal_runtime(&mut self, terminal_id: crate::terminal::TerminalId) {
         if let Some(runtime) = self.terminal_runtimes.remove(&terminal_id) {
-            runtime.shutdown();
+            runtime.shutdown_in_background();
         }
+    }
+
+    pub(crate) fn shutdown_all_terminal_runtimes_and_wait(&mut self) {
+        for (_, runtime) in self.terminal_runtimes.drain_all() {
+            runtime.shutdown_in_background();
+        }
+        let detached_ids = std::mem::take(&mut self.state.terminal_runtime_shutdowns);
+        for terminal_id in detached_ids {
+            if let Some(runtime) = self.terminal_runtimes.remove(&terminal_id) {
+                runtime.shutdown_in_background();
+            }
+        }
+        crate::pane::join_pending_pane_reapers();
     }
 
     pub(crate) fn shutdown_detached_terminal_runtimes(&mut self) {

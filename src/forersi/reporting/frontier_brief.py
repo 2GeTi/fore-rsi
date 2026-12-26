@@ -26,6 +26,7 @@ from forersi.workflow_runtimes.exploration_pool import (
     ExplorationItemStatus,
     ExplorationPool,
     collect_workspace_code_footprint,
+    find_unabsorbed_adoptable_nodes,
     format_item_execution_efficiency,
     format_seconds,
     format_synthesis_cadence_summary,
@@ -118,7 +119,6 @@ def write_frontier_brief(
     items: Sequence[ExplorationItem] | None = None,
     usage: SessionUsageSummary | None = None,
     knowledge_base: KnowledgeBase | None = None,
-    selecting_focuses: Sequence[str] = (),
 ) -> Path:
     """Write a compact `<session>/explorations/frontier_brief.md` index without Matplotlib.
 
@@ -203,7 +203,6 @@ def write_frontier_brief(
         if item.exploration_id is not None
         and is_screen_verified_lookahead(item.exploration_id, items_by_id, trunk_ids)
     )
-    clean_focuses = [f.strip() for f in selecting_focuses if f and f.strip()]
     settled_items = [
         item
         for item in resolved_items
@@ -274,7 +273,6 @@ def write_frontier_brief(
         lines.extend(
             render_brief_active_lines(
                 active_items,
-                clean_focuses,
                 lookahead_ids=lookahead_ids,
                 directory=directory,
                 profile=profile,
@@ -578,15 +576,14 @@ def render_brief_mature_lines(
 
 def render_brief_active_lines(
     active_items: Sequence[ExplorationItem],
-    clean_focuses: Sequence[str],
     *,
     lookahead_ids: frozenset[str],
     directory: Path,
     profile: BriefBudgetProfile,
     is_zh: bool,
 ) -> list[str]:
-    """Render `Live In-Flight Branches` and active direction-selection focuses."""
-    if not active_items and not clean_focuses:
+    """Render `Live In-Flight Branches`."""
+    if not active_items:
         return []
     lines = ["## 在途活跃分支" if is_zh else "## Live In-Flight Branches", ""]
     shown_active = active_items[-profile.active_limit :] if profile.active_limit > 0 else ()
@@ -629,9 +626,6 @@ def render_brief_active_lines(
             if is_zh
             else f"- ({omitted_active} earlier active branches omitted; see `explorations/lineage.sqlite3`.)"
         )
-    focus_tag = "选方向调研中" if is_zh else "selecting direction"
-    for focus_entry in clean_focuses[:6]:
-        lines.append(f"- [{focus_tag}] {compact_report_cell(focus_entry, max_chars=160)}")
     lines.append("")
     return lines
 
@@ -990,7 +984,46 @@ def render_synthesis_reference_lines(
         and item.status != "rejected"
         and len(item.parent_exploration_ids) >= 2
     ]
-    if len(unmerged_leaves) < 2 and not unpromoted_ref_leaders and not synthesis_attempts:
+    scored_mature = [
+        it
+        for it in mature_items
+        if it.exploration_id not in (None, BASELINE_ID) and it.adopted_conditions
+    ]
+    primary_leader_id = (
+        scored_mature[0].exploration_id
+        if scored_mature and scored_mature[0].exploration_id
+        else (
+            mature_items[0].exploration_id
+            if mature_items and mature_items[0].exploration_id
+            else BASELINE_ID
+        )
+    )
+    unabsorbed = find_unabsorbed_adoptable_nodes(
+        resolved_items,
+        primary_leader_id=primary_leader_id,
+    )
+    unabsorbed_mature_nodes = [*unabsorbed.stepping_stones, *unabsorbed.orthogonal_mature]
+    unabsorbed_reusable_retired = list(unabsorbed.reusable_retired)
+    if pool is not None and unabsorbed_reusable_retired:
+        from forersi.workflow_runtimes.workspace_reclamation import resolve_parent_checkout_source
+
+        unabsorbed_reusable_retired = [
+            it
+            for it in unabsorbed_reusable_retired
+            if it.exploration_id is not None
+            and (
+                is_populated_checkout_directory(it.code_workspace_path)
+                or resolve_parent_checkout_source(pool, it.exploration_id) is not None
+            )
+        ]
+
+    if (
+        len(unmerged_leaves) < 2
+        and not unabsorbed_mature_nodes
+        and not unabsorbed_reusable_retired
+        and not unpromoted_ref_leaders
+        and not synthesis_attempts
+    ):
         return []
 
     def leaf_source_tag(leaf: ExplorationItem) -> str:
@@ -1027,7 +1060,27 @@ def render_synthesis_reference_lines(
             if is_zh
             else f"- Active synthesis cadence: {cadence_line}."
         )
-    if len(unmerged_leaves) >= 2:
+    if unabsorbed_mature_nodes:
+        shown_unabs = unabsorbed_mature_nodes[:MAX_FRONTIER_UNMERGED_LEAVES]
+        unabs_tags = ", ".join(
+            f"`#{it.exploration_id}` ({it.name}{leaf_source_tag(it)}"
+            + (f"; {'; '.join(it.reusable_contributions[:2])}" if it.reusable_contributions else "")
+            + ")"
+            for it in shown_unabs
+        )
+        if len(unabsorbed_mature_nodes) > len(shown_unabs):
+            extra_unabs = len(unabsorbed_mature_nodes) - len(shown_unabs)
+            unabs_tags += f" 等另 {extra_unabs} 个" if is_zh else f" (+{extra_unabs} more)"
+        if is_zh:
+            out.append(
+                f"- 尚未并入当前领跑主干 `#{primary_leader_id}` 祖先链的可吸纳成熟垫脚石或正交分支：{unabs_tags}。可直接传入 `parent_exploration_ids` 合流吸纳（将选定的开发起点排在首位），或单独基于它们分叉继续深挖。"
+            )
+        else:
+            out.append(
+                f"- Unabsorbed mature stepping stones and orthogonal branches (not yet in current leader `#{primary_leader_id}` ancestry): {unabs_tags}. "
+                "Pass directly in `parent_exploration_ids` to absorb (placing your chosen starting checkout base first) or branch from them directly."
+            )
+    elif len(unmerged_leaves) >= 2:
         shown_leaves = unmerged_leaves[-MAX_FRONTIER_UNMERGED_LEAVES:]
         leaf_tags = ", ".join(
             f"`#{it.exploration_id}` ({it.name}{leaf_source_tag(it)})" for it in shown_leaves
@@ -1044,6 +1097,25 @@ def render_synthesis_reference_lines(
                 f"- Independent unmerged mature branches: {leaf_tags}. Consider synthesizing when "
                 "complementary and clean to integrate (place the chosen starting checkout base first "
                 "in `parent_exploration_ids`); skip when mutually exclusive or awkward to merge."
+            )
+    if unabsorbed_reusable_retired:
+        shown_reus = unabsorbed_reusable_retired[:MAX_FRONTIER_REFERENCE_LEADERS]
+        reus_tags = ", ".join(
+            f"`#{it.exploration_id}` ({it.name}{leaf_source_tag(it)}: "
+            f"{compact_report_cell('; '.join(it.reusable_contributions), max_chars=96)})"
+            for it in shown_reus
+        )
+        if len(unabsorbed_reusable_retired) > len(shown_reus):
+            extra_reus = len(unabsorbed_reusable_retired) - len(shown_reus)
+            reus_tags += f" 等另 {extra_reus} 个" if is_zh else f" (+{extra_reus} more)"
+        if is_zh:
+            out.append(
+                f"- 尚未被成熟主干吸纳且留有可复用成果的已结算节点：{reus_tags}。可与任一成熟起点同时列入 `parent_exploration_ids`（例如 `['{primary_leader_id}', '<id>']`）吸纳其已验证代码与探针资产。"
+            )
+        else:
+            out.append(
+                f"- Unabsorbed settled retired nodes carrying verified `reusable_contributions`: {reus_tags}. "
+                f"Pair with a `mature` anchor in `parent_exploration_ids` (for example `['{primary_leader_id}', '<id>']`) to absorb their verified mechanisms or tooling."
             )
     if unpromoted_ref_leaders:
         shown_refs = unpromoted_ref_leaders[-MAX_FRONTIER_REFERENCE_LEADERS:]

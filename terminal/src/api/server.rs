@@ -34,7 +34,8 @@ pub(super) const APP_RESPONSE_TIMEOUT: Duration = Duration::from_secs(5);
 const INITIAL_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const KEEPALIVE_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 const STREAM_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
-const MAX_INITIAL_REQUEST_BYTES: usize = 16 * 1024 * 1024;
+const MAX_INITIAL_REQUEST_BYTES: usize = 64 * 1024 * 1024;
+const REQUEST_READ_CHUNK_BYTES: usize = 64 * 1024;
 const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(50);
 
 pub struct ServerHandle {
@@ -669,6 +670,17 @@ fn api_response_outcome(response: &str) -> &'static str {
     }
 }
 
+fn take_buffered_line(buffer: &mut Vec<u8>, newline_pos: usize) -> io::Result<Option<String>> {
+    let line = if newline_pos + 1 == buffer.len() {
+        std::mem::take(buffer)
+    } else {
+        buffer.drain(..=newline_pos).collect()
+    };
+    String::from_utf8(line)
+        .map(Some)
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
+}
+
 fn read_request_line_buffered(
     stream: &mut LocalStream,
     buffer: &mut Vec<u8>,
@@ -678,15 +690,19 @@ fn read_request_line_buffered(
     check_running: bool,
 ) -> std::io::Result<Option<String>> {
     if let Some(newline_pos) = buffer.iter().position(|&b| b == b'\n') {
-        let line: Vec<u8> = buffer.drain(..=newline_pos).collect();
-        return String::from_utf8(line)
-            .map(Some)
-            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err));
+        if newline_pos > max_bytes {
+            buffer.clear();
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "api request line is too large",
+            ));
+        }
+        return take_buffered_line(buffer, newline_pos);
     }
 
     set_local_stream_polling(stream, true)?;
     let deadline = Instant::now() + timeout;
-    let mut chunk = [0u8; 4096];
+    let mut chunk = vec![0u8; REQUEST_READ_CHUNK_BYTES];
 
     let result = loop {
         if check_running && !running.load(Ordering::Relaxed) {
@@ -702,8 +718,10 @@ fn read_request_line_buffered(
                 break Ok(None);
             }
             LocalStreamReadCount::Data(count) => {
+                let prev_len = buffer.len();
                 buffer.extend_from_slice(&chunk[..count]);
-                if let Some(newline_pos) = buffer.iter().position(|&b| b == b'\n') {
+                if let Some(rel_pos) = buffer[prev_len..].iter().position(|&b| b == b'\n') {
+                    let newline_pos = prev_len + rel_pos;
                     if newline_pos > max_bytes {
                         buffer.clear();
                         break Err(io::Error::new(
@@ -711,10 +729,7 @@ fn read_request_line_buffered(
                             "api request line is too large",
                         ));
                     }
-                    let line: Vec<u8> = buffer.drain(..=newline_pos).collect();
-                    break String::from_utf8(line)
-                        .map(Some)
-                        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err));
+                    break take_buffered_line(buffer, newline_pos);
                 }
                 if buffer.len() > max_bytes {
                     buffer.clear();

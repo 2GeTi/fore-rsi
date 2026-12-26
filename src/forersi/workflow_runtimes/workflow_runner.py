@@ -914,8 +914,8 @@ class WorkflowRunner:
             else:
                 if requested_skill_slugs != saved_skill_slugs:
                     conflicts.append("--skill")
-        if "--knowledge-base" in supplied_options:
-            from forersi.workflow_runtimes.knowledge_bases import (
+        if "--knowledge" in supplied_options:
+            from forersi.workflow_runtimes.knowledge import (
                 load_snapshotted_session_knowledge_bases,
                 resolve_knowledge_base_specs,
             )
@@ -936,10 +936,10 @@ class WorkflowRunner:
                     )
                 )
             except (OSError, ValueError):
-                conflicts.append("--knowledge-base")
+                conflicts.append("--knowledge")
             else:
                 if not set(requested_kb_slugs).issubset(set(saved_kb_slugs)):
-                    conflicts.append("--knowledge-base")
+                    conflicts.append("--knowledge")
         return conflicts
 
     @staticmethod
@@ -1119,6 +1119,9 @@ class WorkflowRunner:
             task=resolved_task,
             references=saved_refs,
             skills=overrides.skills if "--skill" in supplied_options else (),
+            knowledge_bases=(
+                overrides.knowledge_bases if "--knowledge" in supplied_options else ()
+            ),
             harness=str(record.get("harness") or AgentConfig.harness),
             entry_model=(
                 overrides.entry_model
@@ -1459,7 +1462,7 @@ class WorkflowRunner:
                 continue
             owned_cleanup_targets.append(target_dir)
             if (target_dir / EXPLORATIONS_DIR_NAME / EXPLORATION_DB_FILENAME).is_file():
-                with suppress(OSError, ValueError):
+                with suppress(OSError, sqlite3.Error, ValueError):
                     for item in ExplorationPool(target_dir, read_only=True).list():
                         if item.code_workspace_path:
                             common = resolve_git_common_dir(Path(item.code_workspace_path))

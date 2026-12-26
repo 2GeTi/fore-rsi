@@ -10,7 +10,7 @@ import re
 from collections import defaultdict
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 from rich.console import Group, RenderableType
 from rich.style import Style
@@ -23,11 +23,19 @@ from forersi.reporting import (
     Observation,
     format_improvement_percent,
     improvement_percent,
-    relative_improvement_percent,
 )
-from forersi.reporting.chart_layout import localize_metric_identifier
-from forersi.workflow_runtimes.exploration_pool import format_seconds
+from forersi.reporting.chart_layout import (
+    ChartScale,
+    ChartSessionMeta,
+    ChartYMode,
+    build_chart_scale,
+    localize_metric_identifier,
+    resolve_effective_y_mode,
+    supported_chart_y_modes,
+)
+from forersi.workflow_runtimes.exploration_pool import format_minute_duration
 
+from .charts_view import CHART_Y_MODE_OPTIONS
 from .detail_widgets import (
     PROSE_MAX_WIDTH,
     TABLE_MAX_WIDTH,
@@ -76,7 +84,6 @@ __all__ = [
     "OVERVIEW_NOTE_CELLS",
     "active_prenode_activities",
     "build_measurement_color_legend",
-    "format_overview_metric_cell",
     "format_subworkflow_progress_text",
     "render_overview_view",
 ]
@@ -114,72 +121,7 @@ def render_overview_view(details: ProgressDetails) -> RenderableType:
     if not goal and not items and not app.root_inner_sessions and pause_diag is None:
         return Text(app.empty_message(), style="dim")
 
-    parts: list[RenderableType] = []
-
-    # Section 1: Actionable resource-cleanup callout (shown only when active).
-    pending_cleanup = [
-        item.exploration_id for item in items if item.cleanup_pending and item.exploration_id
-    ]
-    if pending_cleanup:
-        warn = Text()
-        warn.append(
-            f"! {app.tr('Experiment cleanup unconfirmed')}  ",
-            style=f"bold {COLOR_ROSE}",
-        )
-        node_list = ", ".join(f"#{eid}" for eid in pending_cleanup)
-        warn.append(
-            app.tr("Verify jobs stopped before reusing resources: {nodes}").format(nodes=node_list),
-            style=COLOR_ROSE,
-        )
-        parts.append(MaxWidthBlock(warn, max_width=PROSE_MAX_WIDTH))
-
-    # Section 2: Collapsible task goal (major section fold + inline preview/full toggle when long).
-    if goal:
-        if parts:
-            parts.append(Text(""))
-        goal_heading, goal_sec_expanded = details.collapsible_section_heading(
-            app.tr("Goal"),
-            section_key="overview:goal",
-        )
-        parts.append(goal_heading)
-        if goal_sec_expanded:
-            compact_goal = clean_inline_latex(" ".join(goal.split()))
-            is_long_goal = (
-                display_cell_len(compact_goal) > GOAL_COLLAPSE_CELLS or goal.count("\n") >= 3
-            )
-            if not is_long_goal:
-                parts.append(
-                    MaxWidthBlock(ProseText(compact_goal), max_width=PROSE_MAX_WIDTH, indent="  ")
-                )
-            elif not details.is_section_expanded("overview:goal_full", default=False):
-                snippet = summarize_goal_preview(compact_goal, GOAL_PREVIEW_CELLS)
-                preview = ProseText(snippet)
-                preview.append("  ")
-                preview.append_text(
-                    format_action_button(
-                        f"▸ {app.tr('Show full goal')}",
-                        action="app.toggle_section('overview:goal_full', False)",
-                    )
-                )
-                parts.append(MaxWidthBlock(preview, max_width=PROSE_MAX_WIDTH, indent="  "))
-            else:
-                parts.append(
-                    MaxWidthBlock(
-                        details.cached_markdown(goal), max_width=PROSE_MAX_WIDTH, indent="  "
-                    )
-                )
-                collapse_line = Text("  ")
-                collapse_line.append_text(
-                    format_action_button(
-                        f"▾ {app.tr('Collapse goal')}",
-                        action="app.toggle_section('overview:goal_full', False)",
-                    )
-                )
-                parts.append(collapse_line)
-
     active_conditions = active_benchmark_conditions(details)
-
-    # Section 2a: Live inner experiment dashboard on Workflow-layer outer RSI sessions.
     is_root = getattr(app, "is_root_view", True)
     inner_pulse = (
         (
@@ -190,109 +132,214 @@ def render_overview_view(details: ProgressDetails) -> RenderableType:
         if is_root
         else None
     )
-    if inner_pulse is not None:
-        if parts:
-            parts.append(Text(""))
-        parts.extend(render_inner_experiment_pulse(details, inner_pulse))
-
-    # Section 2b: Subordinate subworkflows and task sessions.
     inner_sessions = getattr(app, "root_inner_sessions", ()) if is_root else ()
-    if inner_sessions:
-        if parts:
-            parts.append(Text(""))
-        inner_heading, inner_expanded = details.collapsible_section_heading(
-            app.tr("Subworkflows"),
-            section_key="overview:inner_sessions",
-            subtitle=app.tr("{count} runs").format(count=len(inner_sessions)),
-        )
-        parts.append(inner_heading)
-        if inner_expanded:
-            avail_w = min(TABLE_MAX_WIDTH, details.available_content_width())
-            prepared_rows: list[tuple[Text, Text, str, str, bool, Text, Text]] = []
-            max_name_w = 0
-            max_wf_w = 0
-            max_prog_w = 0
-            open_label = f"[{app.tr('Open →')}]"
-            open_w = display_cell_len(open_label)
-            for sess in inner_sessions:
-                ret_node = sess.primary_node_id or ""
-                click_meta = {"@click": f"app.open_inner_session({sess.name!r}, {ret_node!r})"}
-                name_txt = f"  {'● ' if sess.live else '○ '}{sess.name}"
-                max_name_w = max(max_name_w, display_cell_len(name_txt))
-                name_cell = Text("  ")
-                name_cell.append(
-                    name_txt[2:],
-                    style=Style(
-                        color=COLOR_SKY if sess.live else COLOR_BLUE,
-                        bold=True,
-                        meta=click_meta,
-                    ),
-                )
-                wf_label = (
-                    sess.workflow_name
-                    if sess.workflow_name and sess.workflow_name != sess.name
-                    else "—"
-                )
-                max_wf_w = max(max_wf_w, display_cell_len(wf_label))
-                wf_cell = Text(wf_label, style="dim")
-
-                chain = " → ".join(f"#{nid}" for nid in sess.node_ids) if sess.node_ids else ""
-                clean_nm = (
-                    " ".join(sess.primary_node_name.split())
-                    if (sess.node_ids and sess.primary_node_name)
-                    else ""
-                )
-
-                prog_txt = format_subworkflow_progress_text(
-                    app.tr,
-                    state=sess.state,
-                    node_count=sess.inner_node_count,
-                    mature_count=sess.inner_mature_count,
-                    knowledge_count=sess.knowledge_count,
-                )
-                max_prog_w = max(max_prog_w, display_cell_len(prog_txt))
-                prog_cell = Text(prog_txt, style=COLOR_SKY if sess.live else "dim")
-                open_cell = format_action_button(
-                    app.tr("Open →"),
-                    action=f"app.open_inner_session({sess.name!r}, {ret_node!r})",
-                )
-                prepared_rows.append(
-                    (name_cell, wf_cell, chain, clean_nm, sess.live, prog_cell, open_cell)
-                )
-
-            fixed_w = max_name_w + max_wf_w + max_prog_w + open_w
-            col_gap = 2 if fixed_w + 16 + 22 <= avail_w else 1
-            node_budget = max(10, avail_w - fixed_w - 4 * (col_gap * 2))
-            sess_table = Table(
-                box=None,
-                pad_edge=False,
-                show_header=False,
-                padding=(0, col_gap),
-                expand=False,
+    prenode_rows = tuple(active_prenode_activities(details))
+    static_section_sig = tuple(
+        (k, v)
+        for k, v in sorted(details.section_states.items())
+        if not k.startswith("overview:benchmark")
+    )
+    baseline_sig = tuple(
+        (key, base.value, base.source.exploration_id) for key, base in sorted(app.baselines.items())
+    )
+    static_key = (
+        app.language,
+        details.available_content_width(),
+        goal,
+        tuple(items),
+        baseline_sig,
+        inner_pulse,
+        inner_sessions,
+        prenode_rows,
+        app.show_live_progress,
+        round(app.usage_summary.active_seconds or 0.0) // 60,
+        app.active_nodes_timing_signature(include_minutes=True),
+        static_section_sig,
+    )
+    cached_static = details.overview_static_cache
+    if cached_static is not None and cached_static[0] == static_key:
+        head_parts, tail_parts = cached_static[1], cached_static[2]
+    else:
+        head_parts = []
+        # Section 1: Actionable resource-cleanup callout (shown only when active).
+        pending_cleanup = [
+            item.exploration_id for item in items if item.cleanup_pending and item.exploration_id
+        ]
+        if pending_cleanup:
+            warn = Text()
+            warn.append(
+                f"! {app.tr('Experiment cleanup unconfirmed')}  ",
+                style=f"bold {COLOR_ROSE}",
             )
-            for _ in range(5):
-                sess_table.add_column(no_wrap=True)
-            for (
-                name_cell,
-                wf_cell,
-                chain,
-                clean_nm,
-                is_live,
-                prog_cell,
-                open_cell,
-            ) in prepared_rows:
-                node_cell = Text(no_wrap=True)
-                if chain:
-                    node_cell.append(chain, style=f"bold {COLOR_BLUE}" if is_live else "dim")
-                    rem = node_budget - display_cell_len(chain) - 1
-                    if clean_nm and rem >= 4:
-                        nm_snip, _ = summarize_lead_text(clean_nm, rem)
-                        node_cell.append(f" {nm_snip}", style="" if is_live else "dim")
-                else:
-                    node_cell.append("—", style="dim")
-                sess_table.add_row(name_cell, wf_cell, node_cell, prog_cell, open_cell)
-            parts.append(MaxWidthBlock(sess_table, max_width=avail_w))
+            node_list = ", ".join(f"#{eid}" for eid in pending_cleanup)
+            warn.append(
+                app.tr("Verify jobs stopped before reusing resources: {nodes}").format(
+                    nodes=node_list
+                ),
+                style=COLOR_ROSE,
+            )
+            head_parts.append(MaxWidthBlock(warn, max_width=PROSE_MAX_WIDTH))
 
+        # Section 2: Collapsible task goal (major section fold + inline preview/full toggle when long).
+        if goal:
+            if head_parts:
+                head_parts.append(Text(""))
+            goal_heading, goal_sec_expanded = details.collapsible_section_heading(
+                app.tr("Goal"),
+                section_key="overview:goal",
+            )
+            head_parts.append(goal_heading)
+            if goal_sec_expanded:
+                compact_goal = clean_inline_latex(" ".join(goal.split()))
+                is_long_goal = (
+                    display_cell_len(compact_goal) > GOAL_COLLAPSE_CELLS or goal.count("\n") >= 3
+                )
+                if not is_long_goal:
+                    head_parts.append(
+                        MaxWidthBlock(
+                            ProseText(compact_goal), max_width=PROSE_MAX_WIDTH, indent="  "
+                        )
+                    )
+                elif not details.is_section_expanded("overview:goal_full", default=False):
+                    snippet = summarize_goal_preview(compact_goal, GOAL_PREVIEW_CELLS)
+                    preview = ProseText(snippet)
+                    preview.append("  ")
+                    preview.append_text(
+                        format_action_button(
+                            f"▸ {app.tr('Show full goal')}",
+                            action="app.toggle_section('overview:goal_full', False)",
+                        )
+                    )
+                    head_parts.append(
+                        MaxWidthBlock(preview, max_width=PROSE_MAX_WIDTH, indent="  ")
+                    )
+                else:
+                    head_parts.append(
+                        MaxWidthBlock(
+                            details.cached_markdown(goal), max_width=PROSE_MAX_WIDTH, indent="  "
+                        )
+                    )
+                    collapse_line = Text("  ")
+                    collapse_line.append_text(
+                        format_action_button(
+                            f"▾ {app.tr('Collapse goal')}",
+                            action="app.toggle_section('overview:goal_full', False)",
+                        )
+                    )
+                    head_parts.append(collapse_line)
+
+        # Section 2a: Live inner experiment dashboard on Workflow-layer outer RSI sessions.
+        if inner_pulse is not None:
+            if head_parts:
+                head_parts.append(Text(""))
+            head_parts.extend(render_inner_experiment_pulse(details, inner_pulse))
+
+        # Section 2b: Subordinate subworkflows and task sessions.
+        if inner_sessions:
+            if head_parts:
+                head_parts.append(Text(""))
+            inner_heading, inner_expanded = details.collapsible_section_heading(
+                app.tr("Subworkflows"),
+                section_key="overview:inner_sessions",
+                subtitle=app.tr("{count} runs").format(count=len(inner_sessions)),
+            )
+            head_parts.append(inner_heading)
+            if inner_expanded:
+                avail_w = min(TABLE_MAX_WIDTH, details.available_content_width())
+                prepared_rows: list[tuple[Text, Text, str, str, bool, Text, Text]] = []
+                max_name_w = 0
+                max_wf_w = 0
+                max_prog_w = 0
+                open_label = f"[{app.tr('Open →')}]"
+                open_w = display_cell_len(open_label)
+                for sess in inner_sessions:
+                    ret_node = sess.primary_node_id or ""
+                    click_meta = {"@click": f"app.open_inner_session({sess.name!r}, {ret_node!r})"}
+                    name_txt = f"  {'● ' if sess.live else '○ '}{sess.name}"
+                    max_name_w = max(max_name_w, display_cell_len(name_txt))
+                    name_cell = Text("  ")
+                    name_cell.append(
+                        name_txt[2:],
+                        style=Style(
+                            color=COLOR_SKY if sess.live else COLOR_BLUE,
+                            bold=True,
+                            meta=click_meta,
+                        ),
+                    )
+                    wf_label = (
+                        sess.workflow_name
+                        if sess.workflow_name and sess.workflow_name != sess.name
+                        else "—"
+                    )
+                    max_wf_w = max(max_wf_w, display_cell_len(wf_label))
+                    wf_cell = Text(wf_label, style="dim")
+
+                    chain = " → ".join(f"#{nid}" for nid in sess.node_ids) if sess.node_ids else ""
+                    clean_nm = (
+                        " ".join(sess.primary_node_name.split())
+                        if (sess.node_ids and sess.primary_node_name)
+                        else ""
+                    )
+
+                    prog_txt = format_subworkflow_progress_text(
+                        app.tr,
+                        state=sess.state,
+                        node_count=sess.inner_node_count,
+                        mature_count=sess.inner_mature_count,
+                        knowledge_count=sess.knowledge_count,
+                    )
+                    max_prog_w = max(max_prog_w, display_cell_len(prog_txt))
+                    prog_cell = Text(prog_txt, style=COLOR_SKY if sess.live else "dim")
+                    open_cell = format_action_button(
+                        app.tr("Open →"),
+                        action=f"app.open_inner_session({sess.name!r}, {ret_node!r})",
+                    )
+                    prepared_rows.append(
+                        (name_cell, wf_cell, chain, clean_nm, sess.live, prog_cell, open_cell)
+                    )
+
+                fixed_w = max_name_w + max_wf_w + max_prog_w + open_w
+                col_gap = 2 if fixed_w + 16 + 22 <= avail_w else 1
+                node_budget = max(10, avail_w - fixed_w - 4 * (col_gap * 2))
+                sess_table = Table(
+                    box=None,
+                    pad_edge=False,
+                    show_header=False,
+                    padding=(0, col_gap),
+                    expand=False,
+                )
+                for _ in range(5):
+                    sess_table.add_column(no_wrap=True)
+                for (
+                    name_cell,
+                    wf_cell,
+                    chain,
+                    clean_nm,
+                    is_live,
+                    prog_cell,
+                    open_cell,
+                ) in prepared_rows:
+                    node_cell = Text(no_wrap=True)
+                    if chain:
+                        node_cell.append(chain, style=f"bold {COLOR_BLUE}" if is_live else "dim")
+                        rem = node_budget - display_cell_len(chain) - 1
+                        if clean_nm and rem >= 4:
+                            nm_snip, _ = summarize_lead_text(clean_nm, rem)
+                            node_cell.append(f" {nm_snip}", style="" if is_live else "dim")
+                    else:
+                        node_cell.append("—", style="dim")
+                    sess_table.add_row(name_cell, wf_cell, node_cell, prog_cell, open_cell)
+                head_parts.append(MaxWidthBlock(sess_table, max_width=avail_w))
+
+        # Section 4: Complete exploration progress ordered by status and distinguished by color.
+        tail_parts = []
+        if items or prenode_rows:
+            tail_parts.extend(render_overview_explorations(details, items, prenode_rows))
+        elif not goal:
+            tail_parts.append(Text(app.empty_message(), style="dim"))
+        details.overview_static_cache = (static_key, head_parts, tail_parts)
+
+    parts: list[RenderableType] = list(head_parts)
     # Section 3: Condition-grouped benchmark tables (shown when numeric measurements exist).
     if active_conditions:
         measurement_blocks = render_overview_measurements(details, active_conditions, items)
@@ -300,17 +347,10 @@ def render_overview_view(details: ProgressDetails) -> RenderableType:
             if parts:
                 parts.append(Text(""))
             parts.extend(measurement_blocks)
-
-    # Section 4: Complete exploration progress ordered by status and distinguished by color.
-    prenode_rows = active_prenode_activities(details)
-    if items or prenode_rows:
+    if tail_parts:
         if parts:
             parts.append(Text(""))
-        parts.extend(render_overview_explorations(details, items, prenode_rows))
-    elif not goal:
-        if parts:
-            parts.append(Text(""))
-        parts.append(Text(app.empty_message(), style="dim"))
+        parts.extend(tail_parts)
 
     return Group(*parts)
 
@@ -597,6 +637,39 @@ def build_chart_kind_selector(
     return selector
 
 
+def build_chart_y_mode_selector(
+    *,
+    active_y_mode: ChartYMode,
+    supported_modes: frozenset[ChartYMode],
+    tr: Callable[[str], str],
+    is_zh: bool,
+) -> Text:
+    """Build transparent bracketed `Y-axis [Raw] [Gain %] [Multiple ×]` selector for `Overview`."""
+    selector = Text(no_wrap=True)
+    selector.append(f"{tr('Y-axis')} ", style="dim")
+    for idx, (mode_val, en_lbl, zh_lbl) in enumerate(CHART_Y_MODE_OPTIONS):
+        if idx > 0:
+            selector.append(" ")
+        lbl = zh_lbl if is_zh else en_lbl
+        selected = mode_val == active_y_mode
+        enabled = mode_val in supported_modes
+        style = (
+            Style(
+                color=COLOR_BLUE,
+                bold=True,
+                meta={"@click": f"app.set_chart_y_mode({mode_val!r})"},
+            )
+            if selected
+            else (
+                Style(dim=True, meta={"@click": f"app.set_chart_y_mode({mode_val!r})"})
+                if enabled
+                else Style(color="#64748b", dim=True)
+            )
+        )
+        selector.append(f"[{lbl}]", style=style)
+    return selector
+
+
 def render_overview_measurements(
     details: ProgressDetails,
     active_conditions: list[tuple[str, list[tuple[ComparisonKey, list[Observation]]]]],
@@ -610,158 +683,163 @@ def render_overview_measurements(
     is_zh = app.language == "zh"
     charts_view = getattr(app, "charts_view", None)
     active_kind = charts_view.chart_kind if charts_view is not None else "milestones"
+    requested_y_mode: ChartYMode = charts_view.y_mode if charts_view is not None else "raw"
+    any_supported_modes: set[ChartYMode] = {"raw"}
+    for _, cond_series in active_conditions:
+        for key, observations in cond_series:
+            any_supported_modes.update(
+                supported_chart_y_modes(key[3], app.baselines.get(key), observations)
+            )
+    effective_header_y_mode: ChartYMode = (
+        requested_y_mode if requested_y_mode in any_supported_modes else "raw"
+    )
     bench_heading, bench_expanded = details.collapsible_section_heading(
         app.tr("Benchmark comparison"),
         section_key="overview:benchmark",
     )
     legend = build_measurement_color_legend(app.tr)
+    y_selector = build_chart_y_mode_selector(
+        active_y_mode=effective_header_y_mode,
+        supported_modes=frozenset(any_supported_modes),
+        tr=app.tr,
+        is_zh=is_zh,
+    )
     selector = build_chart_kind_selector(active_kind=active_kind, tr=app.tr)
+    controls = Text.assemble(y_selector, "   ", selector, no_wrap=True)
     single_row_width = (
         display_cell_len(bench_heading.plain)
-        + 4
+        + 3
         + display_cell_len(legend.plain)
-        + 4
-        + display_cell_len(selector.plain)
+        + 3
+        + display_cell_len(controls.plain)
     )
+    controls_fit_header = (
+        display_cell_len(bench_heading.plain) + 3 + display_cell_len(controls.plain)
+    ) <= avail_width
     inline_legend = single_row_width <= avail_width
-    header_right = Text(no_wrap=True)
-    if inline_legend:
-        header_right.append_text(legend)
-        header_right.append("    ")
-    header_right.append_text(selector)
     header_bar = Table.grid(expand=True)
     header_bar.add_column(no_wrap=True)
     header_bar.add_column(justify="right", no_wrap=True)
-    header_bar.add_row(
-        bench_heading,
-        header_right,
-    )
+    if inline_legend:
+        header_bar.add_row(
+            bench_heading,
+            Text.assemble(legend, "   ", controls, no_wrap=True),
+        )
+    elif controls_fit_header:
+        header_bar.add_row(bench_heading, controls)
+    else:
+        header_bar.add_row(bench_heading, Text(""))
     blocks.append(header_bar)
     if not bench_expanded:
         return blocks
+    if not controls_fit_header:
+        blocks.append(Text.assemble("  ", y_selector, no_wrap=True))
+        blocks.append(Text.assemble("  ", selector, no_wrap=True))
     if not inline_legend:
         legend_line = Text("  ", no_wrap=True)
         legend_line.append_text(legend)
         blocks.append(legend_line)
 
-    # Stage: lock shared widths across conditions so columns line up without layout shift.
-    metric_labels = {
-        key: _format_overview_metric_label(key, is_zh=is_zh)
-        for _, cond_series in active_conditions
-        for key, _ in cond_series
-    }
-    max_metric_cells = max(
-        (display_cell_len(label.plain) for label in metric_labels.values()), default=18
+    # Stage: reuse Y-mode-independent node labels, metric labels, and ancestor-gain tiers across
+    # `raw` / `gain_pct` / `multiple` toggles so only active measurement cells reformat.
+    baseline_sig = tuple(
+        (key, base.value, base.source.exploration_id) for key, base in sorted(app.baselines.items())
     )
+    skel_key = (
+        app.language,
+        avail_width,
+        tuple(items),
+        baseline_sig,
+        app.active_nodes_timing_signature(include_minutes=False),
+    )
+    cached_skel = details.overview_benchmark_cache
+    if (
+        cached_skel is not None
+        and cached_skel[0] == skel_key
+        and isinstance(cached_skel[1], _BenchmarkSkeleton)
+    ):
+        skel = cached_skel[1]
+    else:
+        skel = _build_benchmark_skeleton(details, active_conditions, items, is_zh=is_zh)
+        details.overview_benchmark_cache = (skel_key, skel)
+
+    scales_by_key: dict[ComparisonKey, ChartScale | None] = {}
+    for _, cond_series in active_conditions:
+        for key, observations in cond_series:
+            if key in scales_by_key:
+                continue
+            baseline = app.baselines.get(key)
+            eff_mode = resolve_effective_y_mode(requested_y_mode, key[3], baseline, observations)
+            scales_by_key[key] = (
+                build_chart_scale(
+                    key[3],
+                    baseline,
+                    ChartSessionMeta(
+                        condition=key[0],
+                        metric=key[1],
+                        unit=key[2],
+                        is_zh=is_zh,
+                    ),
+                    y_mode=eff_mode,
+                    observations=observations,
+                )
+                if eff_mode != "raw"
+                else None
+            )
+
     metric_col_cap = 28 if avail_width < 96 else 36
-    metric_col_width = min(metric_col_cap, max(18, max_metric_cells))
+    metric_col_width = min(metric_col_cap, max(18, skel.max_metric_cells))
 
     baseline_label_cells = max(
         display_cell_len(f"#{BASELINE_ID}"),
         display_cell_len(app.tr("Baseline")),
     )
-    max_baseline_val_cells = max(
-        (
-            display_cell_len(
-                format_overview_metric_cell(
-                    details,
-                    BASELINE_ID,
-                    key,
-                    next((o for o in observations if o.exploration_id == BASELINE_ID), None),
-                ).plain
-            )
-            for _, cond_series in active_conditions
-            for key, observations in cond_series
-        ),
-        default=baseline_label_cells,
-    )
-    baseline_col_width = min(20, max(10, baseline_label_cells, max_baseline_val_cells))
-
-    max_cand_val_cells = max(
-        (
-            display_cell_len(
-                format_overview_metric_cell(
-                    details,
-                    obs.exploration_id,
-                    key,
-                    obs,
-                ).plain
-            )
-            for _, cond_series in active_conditions
-            for key, observations in cond_series
-            for obs in observations
-            if obs.exploration_id != BASELINE_ID
-        ),
-        default=14,
-    )
-    cand_col_min_width = min(22, max(14, max_cand_val_cells))
-    cand_col_slot = cand_col_min_width + 2  # +2 for `padding=(0, 1)` inter-column gap
-
-    items_by_id = {it.exploration_id: it for it in items if it.exploration_id is not None}
-    table_budget = max(44, avail_width - 2)  # -2 for `MaxWidthBlock(..., indent="  ")`
+    max_baseline_val_cells = baseline_label_cells
+    max_cand_val_cells = 14
+    table_budget = max(44, avail_width - 2)
+    dash_cell = Text("—", style="dim", no_wrap=True)
 
     conditions: list[_BenchmarkCondition] = []
-    for condition, series in active_conditions:
-        measured_ids = {obs.exploration_id for _, observations in series for obs in observations}
-        node_items = [
-            item
-            for item in items
-            if item.exploration_id == BASELINE_ID or item.exploration_id in measured_ids
-        ]
+    for cond_skel in skel.conditions:
         metric_rows: list[_BenchmarkMetricRow] = []
-        for key, observations in series:
-            baseline = app.baselines.get(key)
-            gains = (
-                improvement_percent(obs.measurement, baseline)
-                for obs in observations
-                if obs.exploration_id != BASELINE_ID and obs.measurement.status == "valid"
-            )
-            best_gain = max(
-                (gain for gain in gains if gain is not None and gain >= 0.5), default=None
-            )
+        for row_skel in cond_skel.rows:
+            row_scale = scales_by_key.get(row_skel.key)
+            formatted_cells: dict[str, Text] = {}
+            for eid, pre_cell in row_skel.cells.items():
+                cell = _render_preclassified_cell(pre_cell, row_scale, dash_cell=dash_cell)
+                formatted_cells[eid] = cell
+                c_w = cell.cell_len
+                if eid == BASELINE_ID:
+                    max_baseline_val_cells = max(max_baseline_val_cells, c_w)
+                elif pre_cell.has_observation:
+                    max_cand_val_cells = max(max_cand_val_cells, c_w)
             metric_rows.append(
                 _BenchmarkMetricRow(
-                    key=key,
-                    label=metric_labels[key],
-                    observations={obs.exploration_id: obs for obs in observations},
-                    best_gain=best_gain,
+                    key=row_skel.key,
+                    label=skel.metric_labels[row_skel.key],
+                    observations=row_skel.observations,
+                    best_gain=row_skel.best_gain,
+                    formatted_cells=formatted_cells,
                 )
             )
         conditions.append(
             _BenchmarkCondition(
-                name=condition,
+                name=cond_skel.name,
                 metric_rows=metric_rows,
-                baseline_item=next(
-                    (item for item in node_items if item.exploration_id == BASELINE_ID), None
-                ),
-                candidate_items=[item for item in node_items if item.exploration_id != BASELINE_ID],
+                baseline_item=cond_skel.baseline_item,
+                candidate_items=cond_skel.candidate_items,
             )
         )
 
-    # Stage: nodes-as-rows geometry, one `#ID name` row per node and one column per metric.
-    node_label_cells = max(
-        (
-            display_cell_len(
-                _format_overview_node_label(
-                    details, item, items_by_id=items_by_id, inline=True
-                ).plain
-            )
-            for cond in conditions
-            for item in cond.nodes
-        ),
-        default=16,
-    )
-    node_col_width = min(36, max(16, node_label_cells))
-    metric_header_cells = max(
-        (
-            display_cell_len(line)
-            for key in metric_labels
-            for line in _format_overview_metric_label(
-                key, is_zh=is_zh, stacked=True
-            ).plain.splitlines()
-        ),
-        default=12,
-    )
+    baseline_col_width = min(20, max(10, baseline_label_cells, max_baseline_val_cells))
+    cand_col_min_width = min(22, max(14, max_cand_val_cells))
+    cand_col_slot = cand_col_min_width + 2  # +2 for inter-column gap
+
+    node_col_width = min(36, max(16, skel.node_label_cells))
+    inline_node_labels = skel.inline_node_labels
+    stacked_metric_labels = skel.stacked_metric_labels
+    items_by_id = skel.items_by_id
+    metric_header_cells = skel.metric_header_cells
     metric_value_col_width = min(
         22, max(12, max_cand_val_cells, max_baseline_val_cells, metric_header_cells)
     )
@@ -785,9 +863,6 @@ def render_overview_measurements(
             blocks.append(cond_heading)
             if not cond_expanded:
                 continue
-        # Stage: pick the orientation that splits this condition into fewer side-by-side chunks.
-        # A few nodes read best as columns (metrics as rows, ties included); once the node columns
-        # overflow the pane while the metric columns still fit, `#0, #1, #2...` stack down as rows.
         column_chunks = math.ceil(max(1, len(cond.candidate_items)) / candidate_columns(cond))
         row_chunks = math.ceil(max(1, len(cond.metric_rows)) / max_metric_cols)
         if row_chunks < column_chunks:
@@ -795,11 +870,12 @@ def render_overview_measurements(
                 _render_nodes_as_rows(
                     details,
                     cond,
-                    items_by_id=items_by_id,
+                    inline_node_labels=inline_node_labels,
+                    stacked_metric_labels=stacked_metric_labels,
                     node_col_width=node_col_width,
                     metric_col_width=metric_value_col_width,
                     max_metric_cols=max_metric_cols,
-                    avail_width=avail_width,
+                    table_budget=table_budget,
                 )
             )
         else:
@@ -813,7 +889,6 @@ def render_overview_measurements(
                     cand_col_min_width=cand_col_min_width,
                     max_candidate_cols=candidate_columns(cond),
                     table_budget=table_budget,
-                    avail_width=avail_width,
                 )
             )
 
@@ -821,13 +896,308 @@ def render_overview_measurements(
 
 
 @dataclass(frozen=True, slots=True)
+class _PreclassifiedCell:
+    """Y-mode-independent preclassified cell inputs cached across `raw` / `gain_pct` / `multiple`."""
+
+    kind: Literal["baseline", "static", "reference", "valid"]
+    raw_value: float | None = None
+    val_str: str = ""
+    gain_label: str = ""
+    control_suffix: str = ""
+    tier: str = "neutral"
+    is_winner: bool = False
+    ref_val_style: str | Style = ""
+    ref_gain_style: str | Style = ""
+    static_cell: Text | None = None
+    has_observation: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class _BenchmarkRowSkeleton:
+    """Y-mode-independent observations and preclassified cells for one metric row."""
+
+    key: ComparisonKey
+    observations: dict[str, Observation]
+    best_gain: float | None
+    cells: dict[str, _PreclassifiedCell]
+
+
+@dataclass(frozen=True, slots=True)
+class _BenchmarkConditionSkeleton:
+    """Y-mode-independent measured nodes and metric row skeletons for one condition."""
+
+    name: str
+    rows: list[_BenchmarkRowSkeleton]
+    baseline_item: ExplorationItem | None
+    candidate_items: list[ExplorationItem]
+
+
+@dataclass(frozen=True, slots=True)
+class _BenchmarkSkeleton:
+    """Y-mode-independent labels, node colors, and ancestor-gain classifications for `Overview`."""
+
+    items_by_id: dict[str, ExplorationItem]
+    metric_labels: dict[ComparisonKey, Text]
+    stacked_metric_labels: dict[ComparisonKey, Text]
+    inline_node_labels: dict[str, Text]
+    max_metric_cells: int
+    node_label_cells: int
+    metric_header_cells: int
+    conditions: list[_BenchmarkConditionSkeleton]
+
+
+def _render_preclassified_cell(
+    pre: _PreclassifiedCell,
+    scale: ChartScale | None,
+    *,
+    dash_cell: Text,
+) -> Text:
+    """Format a `_PreclassifiedCell` in O(1) for active `scale` (`None` means `'raw'`)."""
+    if pre.kind == "static":
+        return pre.static_cell if pre.static_cell is not None else dash_cell
+    if pre.kind == "baseline":
+        assert pre.raw_value is not None
+        lead_txt = (
+            f"{scale.badge_text(pre.raw_value, mathtext=False)} ({pre.val_str})"
+            if scale is not None
+            else pre.val_str
+        )
+        return Text(f"{lead_txt}{pre.control_suffix}", style="dim", no_wrap=True)
+    if pre.kind == "reference":
+        assert pre.raw_value is not None
+        if scale is not None:
+            rel_txt = scale.badge_text(pre.raw_value, mathtext=False)
+            return Text.assemble(
+                (rel_txt, pre.ref_gain_style),
+                (f" ({pre.val_str})", pre.ref_val_style),
+                no_wrap=True,
+            )
+        return Text.assemble(
+            (pre.val_str, pre.ref_val_style),
+            (f" ({pre.gain_label})", pre.ref_gain_style),
+            no_wrap=True,
+        )
+
+    assert pre.raw_value is not None
+    if scale is not None:
+        rel_label = scale.badge_text(pre.raw_value, mathtext=False)
+        if pre.tier == "parent":
+            return Text.assemble(
+                (rel_label, f"bold {COLOR_GREEN}" if pre.is_winner else COLOR_GREEN),
+                (f" ({pre.val_str})", "bold" if pre.is_winner else "dim"),
+                no_wrap=True,
+            )
+        if pre.tier in ("baseline_only", "parent_only"):
+            return Text.assemble(
+                (rel_label, COLOR_LIME), (f" ({pre.val_str})", "dim"), no_wrap=True
+            )
+        if pre.tier == "regressed":
+            return Text.assemble(
+                (rel_label, COLOR_ROSE), (f" ({pre.val_str})", "dim"), no_wrap=True
+            )
+        return Text.assemble((rel_label, "dim"), (f" ({pre.val_str})", "dim"), no_wrap=True)
+
+    if pre.tier == "parent":
+        return Text.assemble(
+            (pre.val_str, "bold" if pre.is_winner else ""),
+            (f" ({pre.gain_label})", f"bold {COLOR_GREEN}" if pre.is_winner else COLOR_GREEN),
+            no_wrap=True,
+        )
+    if pre.tier in ("baseline_only", "parent_only"):
+        return Text.assemble((pre.val_str, ""), (f" ({pre.gain_label})", COLOR_LIME), no_wrap=True)
+    if pre.tier == "regressed":
+        return Text.assemble(
+            (pre.val_str, "dim"),
+            (f" ({pre.gain_label})", COLOR_ROSE),
+            no_wrap=True,
+        )
+    return Text(pre.val_str, style="dim", no_wrap=True)
+
+
+def _build_benchmark_skeleton(
+    details: ProgressDetails,
+    active_conditions: list[tuple[str, list[tuple[ComparisonKey, list[Observation]]]]],
+    items: list[ExplorationItem],
+    *,
+    is_zh: bool,
+) -> _BenchmarkSkeleton:
+    """Precompute Y-mode-independent labels, node colors, and ancestor gain tiers once per snapshot."""
+    app = details.app
+    items_by_id = (
+        app.items_by_id
+        if (items is app.items and app.items_by_id)
+        else {it.exploration_id: it for it in items if it.exploration_id is not None}
+    )
+    metric_labels = {
+        key: _format_overview_metric_label(key, is_zh=is_zh)
+        for _, cond_series in active_conditions
+        for key, _ in cond_series
+    }
+    stacked_metric_labels = {
+        key: _format_overview_metric_label(key, is_zh=is_zh, stacked=True) for key in metric_labels
+    }
+    max_metric_cells = max(
+        (display_cell_len(label.plain) for label in metric_labels.values()), default=18
+    )
+    metric_header_cells = max(
+        (
+            display_cell_len(line)
+            for lbl in stacked_metric_labels.values()
+            for line in lbl.plain.splitlines()
+        ),
+        default=12,
+    )
+    failed_cell = Text(app.tr("Failed"), style=COLOR_ROSE, no_wrap=True)
+    inline_node_labels: dict[str, Text] = {}
+    node_label_cells = 16
+    cond_skeletons: list[_BenchmarkConditionSkeleton] = []
+
+    for condition, series in active_conditions:
+        measured_ids = {obs.exploration_id for _, observations in series for obs in observations}
+        node_items = [
+            item
+            for item in items
+            if item.exploration_id == BASELINE_ID or item.exploration_id in measured_ids
+        ]
+        for item in node_items:
+            eid = item.exploration_id or ""
+            if eid not in inline_node_labels:
+                lbl = _format_overview_node_label(
+                    details, item, items_by_id=items_by_id, inline=True
+                )
+                inline_node_labels[eid] = lbl
+                node_label_cells = max(node_label_cells, lbl.cell_len)
+
+        row_skeletons: list[_BenchmarkRowSkeleton] = []
+        for key, observations in series:
+            baseline = app.baselines.get(key)
+            obs_by_id = {obs.exploration_id: obs for obs in observations}
+            gains = (
+                improvement_percent(obs.measurement, baseline)
+                for obs in observations
+                if obs.exploration_id != BASELINE_ID and obs.measurement.status == "valid"
+            )
+            best_gain = max(
+                (gain for gain in gains if gain is not None and gain >= 0.5), default=None
+            )
+            cells: dict[str, _PreclassifiedCell] = {}
+            if baseline is not None:
+                ctrl_sfx = (
+                    f" ({app.tr('control #{source}').format(source=baseline.source.exploration_id)})"
+                    if baseline.source.exploration_id != BASELINE_ID
+                    else ""
+                )
+                cells[BASELINE_ID] = _PreclassifiedCell(
+                    kind="baseline",
+                    raw_value=baseline.value,
+                    val_str=format_overview_number(baseline.value),
+                    control_suffix=ctrl_sfx,
+                )
+            elif (
+                base_obs := obs_by_id.get(BASELINE_ID)
+            ) is not None and base_obs.measurement.status == "failed":
+                cells[BASELINE_ID] = _PreclassifiedCell(kind="static", static_cell=failed_cell)
+
+            for eid, obs in obs_by_id.items():
+                if eid == BASELINE_ID:
+                    continue
+                m = obs.measurement
+                if m.status == "failed":
+                    cells[eid] = _PreclassifiedCell(
+                        kind="static", static_cell=failed_cell, has_observation=True
+                    )
+                    continue
+                val_str = format_overview_number(m.value) if m.value is not None else "—"
+                if m.status == "reference":
+                    ref_gain = improvement_percent(m, baseline, allow_reference=True)
+                    if ref_gain is None or m.value is None:
+                        cells[eid] = _PreclassifiedCell(
+                            kind="static",
+                            static_cell=Text(val_str, style=COLOR_AMBER, no_wrap=True),
+                            has_observation=True,
+                        )
+                    else:
+                        rv_style, rg_style = gain_tier_styles(
+                            gain_tier(ref_gain, ref_gain), is_reference=True
+                        )
+                        cells[eid] = _PreclassifiedCell(
+                            kind="reference",
+                            raw_value=m.value,
+                            val_str=val_str,
+                            gain_label=format_improvement_percent(ref_gain),
+                            ref_val_style=rv_style,
+                            ref_gain_style=rg_style,
+                            has_observation=True,
+                        )
+                    continue
+                gain = improvement_percent(m, baseline)
+                if gain is None or m.value is None:
+                    cells[eid] = _PreclassifiedCell(
+                        kind="static",
+                        static_cell=Text(val_str, style=COLOR_SKY, no_wrap=True),
+                        has_observation=True,
+                    )
+                    continue
+                item_obj = items_by_id.get(eid)
+                tier = (
+                    classify_measurement_gain(
+                        item_obj, m, baselines=app.baselines, items_by_id=items_by_id
+                    )
+                    if item_obj is not None
+                    else ("parent" if gain > 0.05 else ("regressed" if gain < -0.05 else "neutral"))
+                )
+                is_winner = (
+                    best_gain is not None and tier == "parent" and abs(gain - best_gain) < 1e-6
+                )
+                cells[eid] = _PreclassifiedCell(
+                    kind="valid",
+                    raw_value=m.value,
+                    val_str=val_str,
+                    gain_label=format_improvement_percent(gain),
+                    tier=tier,
+                    is_winner=is_winner,
+                    has_observation=True,
+                )
+            row_skeletons.append(
+                _BenchmarkRowSkeleton(
+                    key=key,
+                    observations=obs_by_id,
+                    best_gain=best_gain,
+                    cells=cells,
+                )
+            )
+        cond_skeletons.append(
+            _BenchmarkConditionSkeleton(
+                name=condition,
+                rows=row_skeletons,
+                baseline_item=next(
+                    (item for item in node_items if item.exploration_id == BASELINE_ID), None
+                ),
+                candidate_items=[item for item in node_items if item.exploration_id != BASELINE_ID],
+            )
+        )
+
+    return _BenchmarkSkeleton(
+        items_by_id=items_by_id,
+        metric_labels=metric_labels,
+        stacked_metric_labels=stacked_metric_labels,
+        inline_node_labels=inline_node_labels,
+        max_metric_cells=max_metric_cells,
+        node_label_cells=node_label_cells,
+        metric_header_cells=metric_header_cells,
+        conditions=cond_skeletons,
+    )
+
+
+@dataclass(frozen=True, slots=True)
 class _BenchmarkMetricRow:
-    """One metric of a benchmark condition with its per-node observations and best gain."""
+    """One metric of a benchmark condition with its per-node observations and pre-formatted cells."""
 
     key: ComparisonKey
     label: Text
     observations: dict[str, Observation]
     best_gain: float | None
+    formatted_cells: dict[str, Text]
 
 
 @dataclass(frozen=True, slots=True)
@@ -846,6 +1216,70 @@ class _BenchmarkCondition:
         return [*head, *self.candidate_items]
 
 
+def _fit_aligned_cell(cell: Text, width: int, *, right: bool) -> Text:
+    """Pad or ellipsis-clip a single-line `Text` cell to exact terminal column `width`."""
+    c_len = cell.cell_len
+    if c_len == width:
+        return cell
+    if c_len > width:
+        clipped = cell.copy()
+        clipped.no_wrap = True
+        clipped.truncate(width, overflow="ellipsis")
+        return clipped
+    pad = " " * (width - c_len)
+    if right:
+        return Text.assemble(pad, cell, no_wrap=True)
+    padded = cell.copy()
+    padded.no_wrap = True
+    padded.append(pad)
+    return padded
+
+
+def _assemble_aligned_row(
+    cells: Sequence[Text],
+    widths: Sequence[int],
+    *,
+    right_flags: Sequence[bool],
+    indent: str = "  ",
+) -> list[Text]:
+    """Assemble 1- or 2-line borderless aligned `Text` rows without `rich.table.Table` solver cost."""
+    has_multiline = any("\n" in c.plain for c in cells)
+    if not has_multiline:
+        line = Text(indent, no_wrap=True)
+        for idx, (cell, col_w, is_right) in enumerate(zip(cells, widths, right_flags, strict=True)):
+            if idx > 0:
+                line.append("  ")
+            line.append_text(_fit_aligned_cell(cell, col_w, right=is_right))
+        return [line]
+
+    split_cols = [c.split("\n") for c in cells]
+    max_lines = max(len(parts) for parts in split_cols)
+    out_lines: list[Text] = []
+    for line_idx in range(max_lines):
+        line = Text(indent, no_wrap=True)
+        for col_idx, (parts, col_w, is_right) in enumerate(
+            zip(split_cols, widths, right_flags, strict=True)
+        ):
+            if col_idx > 0:
+                line.append("  ")
+            offset = max_lines - len(parts)
+            sub_cell = parts[line_idx - offset] if line_idx >= offset else Text("", no_wrap=True)
+            line.append_text(_fit_aligned_cell(sub_cell, col_w, right=is_right))
+        out_lines.append(line)
+    return out_lines
+
+
+def _distribute_equal_widths(
+    total_budget: int, count: int, min_width: int, max_width: int = 26
+) -> list[int]:
+    """Distribute `total_budget` (including `2 * (count - 1)` inter-column gaps) across `count` columns."""
+    if count <= 0:
+        return []
+    usable = max(count * min_width, total_budget - 2 * (count - 1))
+    base, rem = divmod(usable, count)
+    return [min(max_width, max(min_width, base + (1 if i < rem else 0))) for i in range(count)]
+
+
 def _render_nodes_as_columns(
     details: ProgressDetails,
     cond: _BenchmarkCondition,
@@ -856,100 +1290,74 @@ def _render_nodes_as_columns(
     cand_col_min_width: int,
     max_candidate_cols: int,
     table_budget: int,
-    avail_width: int,
 ) -> list[RenderableType]:
     """Render metrics as rows with `#0` then candidate nodes as columns, chunked side by side."""
     app = details.app
     baseline_item = cond.baseline_item
     baseline_span = (baseline_col_width + 2) if baseline_item is not None else 0
-    remaining_for_candidates = table_budget - (metric_col_width + 2) - baseline_span
+    remaining_for_candidates = max(0, table_budget - (metric_col_width + 2) - baseline_span)
     candidate_chunks = (
         split_balanced_chunks(cond.candidate_items, max_candidate_cols)
         if cond.candidate_items
         else [[]]
     )
     cols_per_chunk = len(candidate_chunks[0])
-    effective_cand_width = (
-        min(20, max(cand_col_min_width, remaining_for_candidates // cols_per_chunk - 2))
-        if cols_per_chunk > 0
-        else cand_col_min_width
+    cand_widths = _distribute_equal_widths(
+        remaining_for_candidates,
+        cols_per_chunk,
+        cand_col_min_width,
+        max_width=24 if len(candidate_chunks) == 1 else 28,
     )
-    hint_cells = min(14, max(8, effective_cand_width))
-    cand_col_slot = cand_col_min_width + 2
+    hint_cells = min(14, max(8, cand_widths[0] if cand_widths else cand_col_min_width))
 
     blocks: list[RenderableType] = []
     for chunk_idx, chunk in enumerate(candidate_chunks):
         if chunk_idx > 0:
             blocks.append(Text(""))
         pad_cols = cols_per_chunk - len(chunk) if len(candidate_chunks) > 1 else 0
-        table = Table(
-            expand=True,
-            padding=(0, 1),
-            border_style="dim",
-            header_style="bold dim",
-            pad_edge=False,
-            box=None,
-        )
-        table.add_column(
-            app.tr("Metric"),
-            width=metric_col_width,
-            no_wrap=True,
-            overflow="ellipsis",
-        )
+        widths = [
+            metric_col_width,
+            *([baseline_col_width] if baseline_item is not None else []),
+            *cand_widths[: len(chunk) + pad_cols],
+        ]
+        right_flags = [False, *([True] * (len(widths) - 1))]
+
+        header_cells: list[Text] = [Text(app.tr("Metric"), style="bold dim", no_wrap=True)]
         if baseline_item is not None:
-            table.add_column(
+            header_cells.append(
                 _format_overview_node_label(
                     details,
                     baseline_item,
                     items_by_id=items_by_id,
                     max_hint_cells=baseline_col_width,
-                ),
-                justify="right",
-                width=baseline_col_width,
-                no_wrap=True,
+                )
             )
         for cand_item in chunk:
-            table.add_column(
+            header_cells.append(
                 _format_overview_node_label(
                     details,
                     cand_item,
                     items_by_id=items_by_id,
                     max_hint_cells=hint_cells,
-                ),
-                justify="right",
-                ratio=1,
-                no_wrap=True,
-            )
-        for _ in range(pad_cols):
-            table.add_column("", justify="right", ratio=1)
-
-        for row in cond.metric_rows:
-            cells: list[RenderableType] = [row.label]
-            node_ids = [
-                *([BASELINE_ID] if baseline_item is not None else []),
-                *(cand_item.exploration_id or "" for cand_item in chunk),
-            ]
-            cells.extend(
-                format_overview_metric_cell(
-                    details,
-                    eid,
-                    row.key,
-                    row.observations.get(eid),
-                    item_map=row.observations,
-                    best_col_gain=row.best_gain,
                 )
-                for eid in node_ids
             )
-            cells.extend(Text("") for _ in range(pad_cols))
-            table.add_row(*cells)
+        header_cells.extend(Text("", no_wrap=True) for _ in range(pad_cols))
+        blocks.extend(_assemble_aligned_row(header_cells, widths, right_flags=right_flags))
 
-        # Cap narrow 1-chunk tables so small node counts stay compact on ultrawide monitors,
-        # while allowing wide node counts to use the full available terminal width.
-        natural_width = metric_col_width + 2 + baseline_span + cols_per_chunk * (cand_col_slot + 2)
-        table_max_width = (
-            min(avail_width, natural_width) if len(candidate_chunks) == 1 else avail_width
-        )
-        blocks.append(MaxWidthBlock(table, max_width=table_max_width, indent="  "))
+        node_ids = [
+            *([BASELINE_ID] if baseline_item is not None else []),
+            *(cand_item.exploration_id or "" for cand_item in chunk),
+        ]
+        for row in cond.metric_rows:
+            row_cells: list[Text] = [
+                row.label,
+                *(
+                    row.formatted_cells.get(eid, Text("—", style="dim", no_wrap=True))
+                    for eid in node_ids
+                ),
+                *(Text("", no_wrap=True) for _ in range(pad_cols)),
+            ]
+            blocks.extend(_assemble_aligned_row(row_cells, widths, right_flags=right_flags))
     return blocks
 
 
@@ -957,49 +1365,45 @@ def _render_nodes_as_rows(
     details: ProgressDetails,
     cond: _BenchmarkCondition,
     *,
-    items_by_id: dict[str, ExplorationItem],
+    inline_node_labels: dict[str, Text],
+    stacked_metric_labels: dict[ComparisonKey, Text],
     node_col_width: int,
     metric_col_width: int,
     max_metric_cols: int,
-    avail_width: int,
+    table_budget: int,
 ) -> list[RenderableType]:
     """Render `#0` then candidate nodes as rows with one column per metric, chunked by metrics."""
     app = details.app
     metric_chunks = split_balanced_chunks(cond.metric_rows, max_metric_cols)
     cols_per_chunk = len(metric_chunks[0]) if metric_chunks else 1
+    remaining_for_metrics = max(0, table_budget - (node_col_width + 2))
+    m_widths = _distribute_equal_widths(
+        remaining_for_metrics,
+        cols_per_chunk,
+        metric_col_width,
+        max_width=24 if len(metric_chunks) == 1 else 28,
+    )
+
     blocks: list[RenderableType] = []
+    failed_cell = Text(app.tr("Failed"), style=f"dim {COLOR_ROSE}", no_wrap=True)
+    dash_cell = Text("—", style="dim", no_wrap=True)
     for chunk_idx, chunk in enumerate(metric_chunks):
         if chunk_idx > 0:
             blocks.append(Text(""))
         pad_cols = cols_per_chunk - len(chunk) if len(metric_chunks) > 1 else 0
-        table = Table(
-            expand=True,
-            padding=(0, 1),
-            border_style="dim",
-            header_style="bold dim",
-            pad_edge=False,
-            box=None,
-        )
-        table.add_column(
-            app.tr("Node"),
-            width=node_col_width,
-            no_wrap=True,
-            overflow="ellipsis",
-        )
-        for row in chunk:
-            table.add_column(
-                _format_overview_metric_label(row.key, is_zh=app.language == "zh", stacked=True),
-                justify="right",
-                ratio=1,
-                min_width=metric_col_width,
-            )
-        for _ in range(pad_cols):
-            table.add_column("", justify="right", ratio=1)
+        widths = [node_col_width, *m_widths[: len(chunk) + pad_cols]]
+        right_flags = [False, *([True] * (len(widths) - 1))]
+
+        header_cells: list[Text] = [
+            Text(app.tr("Node"), style="bold dim", no_wrap=True),
+            *(stacked_metric_labels[row.key] for row in chunk),
+            *(Text("", no_wrap=True) for _ in range(pad_cols)),
+        ]
+        blocks.extend(_assemble_aligned_row(header_cells, widths, right_flags=right_flags))
 
         for item in cond.nodes:
             eid = item.exploration_id or ""
             node_observations = [row.observations.get(eid) for row in chunk]
-            # A node whose every metric failed reads as one `Failed` instead of a row of dashes.
             all_failed = (
                 eid != BASELINE_ID
                 and len(node_observations) > 1
@@ -1010,35 +1414,14 @@ def _render_nodes_as_rows(
                     for obs in node_observations
                 )
             )
-            cells: list[RenderableType] = [
-                _format_overview_node_label(details, item, items_by_id=items_by_id, inline=True)
-            ]
+            row_cells: list[Text] = [inline_node_labels[eid]]
             for col_idx, row in enumerate(chunk):
                 if all_failed:
-                    cells.append(
-                        Text(app.tr("Failed"), style=f"dim {COLOR_ROSE}", no_wrap=True)
-                        if col_idx == 0
-                        else Text("—", style="dim", no_wrap=True)
-                    )
-                    continue
-                cells.append(
-                    format_overview_metric_cell(
-                        details,
-                        eid,
-                        row.key,
-                        row.observations.get(eid),
-                        item_map=row.observations,
-                        best_col_gain=row.best_gain,
-                    )
-                )
-            cells.extend(Text("") for _ in range(pad_cols))
-            table.add_row(*cells)
-
-        natural_width = node_col_width + 2 + cols_per_chunk * (metric_col_width + 2)
-        table_max_width = (
-            min(avail_width, natural_width) if len(metric_chunks) == 1 else avail_width
-        )
-        blocks.append(MaxWidthBlock(table, max_width=table_max_width, indent="  "))
+                    row_cells.append(failed_cell if col_idx == 0 else dash_cell)
+                else:
+                    row_cells.append(row.formatted_cells.get(eid, dash_cell))
+            row_cells.extend(Text("", no_wrap=True) for _ in range(pad_cols))
+            blocks.extend(_assemble_aligned_row(row_cells, widths, right_flags=right_flags))
     return blocks
 
 
@@ -1098,102 +1481,6 @@ def _format_overview_node_label(
         label.append(" " if inline else "\n")
         label.append(hint, style=Style(dim=True, meta=click))
     return label
-
-
-def format_overview_metric_cell(
-    details: ProgressDetails,
-    exploration_id: str,
-    key: ComparisonKey,
-    observation: Observation | None,
-    *,
-    item_map: dict[str, Observation] | None = None,
-    best_col_gain: float | None = None,
-) -> Text:
-    """Format one `value (+gain%)` cell using `#0` and measured-ancestor progress for color."""
-    app = details.app
-    baseline = app.baselines.get(key)
-    if exploration_id == BASELINE_ID:
-        if baseline is not None:
-            cell = Text(format_overview_number(baseline.value), style="dim", no_wrap=True)
-            if baseline.source.exploration_id != BASELINE_ID:
-                tag = app.tr("control #{source}").format(source=baseline.source.exploration_id)
-                cell.append(f" ({tag})", style="dim")
-            return cell
-        if observation is not None and observation.measurement.status == "failed":
-            return Text(app.tr("Failed"), style=COLOR_ROSE, no_wrap=True)
-        return Text("—", style="dim", no_wrap=True)
-
-    if observation is None:
-        return Text("—", style="dim", no_wrap=True)
-    measurement = observation.measurement
-    if measurement.status == "failed":
-        return Text(app.tr("Failed"), style=COLOR_ROSE, no_wrap=True)
-    if measurement.status == "reference":
-        val = format_overview_number(measurement.value) if measurement.value is not None else "—"
-        ref_gain = improvement_percent(measurement, baseline, allow_reference=True)
-        if ref_gain is None:
-            return Text(val, style=COLOR_AMBER, no_wrap=True)
-        ref_val_style, ref_gain_style = gain_tier_styles(
-            gain_tier(ref_gain, ref_gain), is_reference=True
-        )
-        return Text.assemble(
-            (val, ref_val_style),
-            (f" ({format_improvement_percent(ref_gain)})", ref_gain_style),
-            no_wrap=True,
-        )
-
-    val_str = format_overview_number(measurement.value) if measurement.value is not None else "—"
-    gain = improvement_percent(measurement, baseline)
-    if gain is None:
-        return Text(val_str, style=COLOR_SKY, no_wrap=True)
-
-    items_by_id = {it.exploration_id: it for it in app.items if it.exploration_id is not None}
-    item_obj = items_by_id.get(exploration_id)
-    tier = (
-        classify_measurement_gain(
-            item_obj, measurement, baselines=app.baselines, items_by_id=items_by_id
-        )
-        if item_obj is not None
-        else ("parent" if gain > 0.05 else ("regressed" if gain < -0.05 else "neutral"))
-    )
-    if item_obj is None and item_map and gain > 0.05:
-        for ancestor_id in observation.ancestor_ids:
-            if ancestor_id == BASELINE_ID:
-                continue
-            anc_obs = item_map.get(ancestor_id)
-            if (
-                anc_obs is not None
-                and anc_obs.measurement.status == "valid"
-                and anc_obs.measurement.value is not None
-            ):
-                anc_gain = relative_improvement_percent(measurement, anc_obs.measurement.value)
-                if anc_gain is not None and anc_gain <= 0.05:
-                    tier = "baseline_only"
-                    break
-
-    is_winner = best_col_gain is not None and tier == "parent" and abs(gain - best_col_gain) < 1e-6
-    gain_label = format_improvement_percent(gain)
-    if tier == "parent":
-        return Text.assemble(
-            (val_str, "bold" if is_winner else ""),
-            (f" ({gain_label})", f"bold {COLOR_GREEN}" if is_winner else COLOR_GREEN),
-            no_wrap=True,
-        )
-    if tier in ("baseline_only", "parent_only"):
-        return Text.assemble(
-            (val_str, ""),
-            (f" ({gain_label})", COLOR_LIME),
-            no_wrap=True,
-        )
-    if tier == "regressed":
-        # A drop against the strongest measured parent stays rose even while ancestors keep the
-        # node above `#0`, so the cross-node table never paints a regression as progress.
-        return Text.assemble(
-            (val_str, "dim"),
-            (f" ({gain_label})", COLOR_ROSE),
-            no_wrap=True,
-        )
-    return Text(val_str, style="dim", no_wrap=True)
 
 
 def active_prenode_activities(details: ProgressDetails) -> list[tuple[str, str]]:
@@ -1295,7 +1582,9 @@ def append_overview_branch_rows(
 ) -> None:
     """Append formatted exploration rows onto `blocks` with smart vertical rhythm."""
     app = details.app
-    items_by_id = {it.exploration_id: it for it in app.items if it.exploration_id is not None}
+    items_by_id = app.items_by_id or {
+        it.exploration_id: it for it in app.items if it.exploration_id is not None
+    }
     prev_had_body = False
     for idx, item in enumerate(branch_items):
         eid = item.exploration_id or ""
@@ -1369,21 +1658,16 @@ def append_overview_branch_rows(
                 )
             )
 
-        effective_elapsed = (
-            app.usage_summary.active_seconds
-            if app.show_live_progress or item.active_work_started_at_seconds is not None
-            else None
-        )
-        node_secs = item.node_duration_seconds(effective_elapsed)
+        timings = app.resolve_item_phase_timings(item, status=status)
         # Single-channel status rule: leading glyph (`✓` mature, `●` active, `○` retired) and
         # session-wide `#pause-bar` already encode primary status & pause state; append text only
         # when a specific sub-phase (`queued`, `running`, `awaiting review`, or `blocked`)
         # adds genuinely new information.
         phase_qualifier = ""
         if status == "experimenting":
-            if item.estimated_seconds and not has_body:
+            if timings.estimated_experiment_seconds and not has_body:
                 phase_qualifier = app.tr("Running · est. {duration}").format(
-                    duration=format_seconds(item.estimated_seconds)
+                    duration=format_minute_duration(timings.estimated_experiment_seconds)
                 )
             else:
                 phase_qualifier = app.status_phase_label(status)
@@ -1391,8 +1675,8 @@ def append_overview_branch_rows(
             phase_qualifier = app.status_phase_label(status)
         if phase_qualifier:
             meta_parts.append(phase_qualifier)
-        if node_secs is not None and node_secs > 0:
-            meta_parts.append(format_seconds(node_secs))
+        if timings.total_seconds > 0 or timings.active_phase is not None:
+            meta_parts.append(format_minute_duration(timings.total_seconds))
 
         row.append("   ", style="dim")
         for idx, part in enumerate(meta_parts):

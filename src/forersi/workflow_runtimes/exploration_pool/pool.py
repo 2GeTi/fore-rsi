@@ -30,6 +30,7 @@ from forersi.utils.paths import remove_directory_tree, replace_path, write_priva
 from forersi.workflow_runtimes.experiment_report import (
     EXPERIMENT_REPORT_FILENAME,
     EXPERIMENT_REPORT_MARKDOWN_FILENAME,
+    RetryEvaluationRecord,
     StageEvaluationRecord,
 )
 from forersi.workflow_runtimes.exploration_pool.lineage_queries import build_comparison_catalog
@@ -120,6 +121,8 @@ class ExplorationPool:
         self.active_work_span_counts: dict[str, int] = {}
         self.closed_active_work_spans: dict[str, list[tuple[float, float]]] = {}
         self.progress_field_cache: dict[str, tuple[object, tuple[object, ...] | None]] = {}
+        self._cached_progress_token: tuple[object, ...] | None = None
+        self._cached_session_progress: SessionProgress = SessionProgress()
         if not read_only:
             self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
             self.initialize_schema()
@@ -212,24 +215,51 @@ class ExplorationPool:
 
     def read_progress(self) -> tuple[builtins.list[ExplorationItem], SessionProgress]:
         """Read a single transactional snapshot of all items and team scheduling metadata."""
-        try:
-            with self.connection() as database, database:
-                database.execute("BEGIN")
-                validate_exploration_schema(database)
-                items = read_items(database, session_directory=self.directory.parent)
-                row = database.execute("SELECT * FROM session_progress").fetchone()
-                slots = (
-                    None
-                    if row["explorer_quota"] is None
-                    else (row["active_explorers"], row["explorer_quota"])
-                )
-                return items, SessionProgress(
-                    slots,
-                    row["experiment_blocker"],
-                    frozenset(json.loads(row["blocked_experiments"])),
-                )
-        except FileNotFoundError:
-            return [], SessionProgress()
+        with self.cache_lock:
+            token = database_commit_token(self.database_path)
+            if token is None and not self.database_path.exists():
+                return [], SessionProgress()
+            if (
+                token is not None
+                and token == self.cached_token
+                and token == self._cached_progress_token
+            ):
+                return list(self.cached_all_items), self._cached_session_progress
+            try:
+                with self.connection() as database, database:
+                    database.execute("BEGIN")
+                    validate_exploration_schema(database)
+                    if token is not None and token == self.cached_token:
+                        items_tuple = self.cached_all_items
+                    else:
+                        items_tuple = tuple(
+                            read_items(database, session_directory=self.directory.parent)
+                        )
+                    row = database.execute("SELECT * FROM session_progress").fetchone()
+                    slots = (
+                        None
+                        if row["explorer_quota"] is None
+                        else (row["active_explorers"], row["explorer_quota"])
+                    )
+                    progress = SessionProgress(
+                        slots,
+                        row["experiment_blocker"],
+                        frozenset(json.loads(row["blocked_experiments"])),
+                    )
+                    post_token = database_commit_token(self.database_path)
+            except FileNotFoundError:
+                return [], SessionProgress()
+            self.cached_all_items = items_tuple
+            self.cached_items_by_id = {
+                item.exploration_id: item for item in items_tuple if item.exploration_id is not None
+            }
+            self.cached_catalog = None
+            self.cached_catalog_landmarks = None
+            valid_token = post_token if post_token == token else None
+            self.cached_token = valid_token
+            self._cached_progress_token = valid_token
+            self._cached_session_progress = progress
+            return list(items_tuple), progress
 
     def changes(self) -> Generator[bool]:
         """Yield True whenever another connection commits to the SQLite pool, or False if unchanged.
@@ -578,19 +608,18 @@ class ExplorationPool:
             "adopted_conditions": [],
         }
 
+        duration_secs = item.current_experiment_seconds()
+        unit_secs = (
+            max(0, item.experiment_unit_seconds)
+            if item.experiment_unit_seconds is not None and item.experiment_unit_seconds > 0
+            else (duration_secs * max(1, item.required_units) if duration_secs > 0 else None)
+        )
+
         archive_stem: str | None = None
         if mode == "advance":
             if had_evaluation:
                 history = item.prior_stage_evaluations
                 stage_number = history[-1].stage + 1 if history else 1
-                duration_secs = max(0, item.experiment_duration_seconds or 0)
-                unit_secs = (
-                    max(0, item.experiment_unit_seconds)
-                    if item.experiment_unit_seconds is not None
-                    else (
-                        duration_secs * max(1, item.required_units) if duration_secs > 0 else None
-                    )
-                )
                 stage = StageEvaluationRecord(
                     stage=stage_number,
                     duration_seconds=duration_secs,
@@ -614,13 +643,24 @@ class ExplorationPool:
                     ).exists():
                         archive_stem = f"{base_stem}-{collision_idx}"
                         collision_idx += 1
-        elif has_report_files:
-            attempt = 1
-            while (directory / f"experiment_report.attempt-{attempt}.json").exists() or (
-                directory / f"experiment_report.attempt-{attempt}.md"
-            ).exists():
-                attempt += 1
-            archive_stem = f"experiment_report.attempt-{attempt}"
+        elif had_evaluation:
+            retry_history = item.prior_retry_evaluations
+            attempt = (retry_history[-1].attempt + 1) if retry_history else 1
+            if has_report_files:
+                while any(directory.glob(f"experiment_report.attempt-{attempt}*.json")) or any(
+                    directory.glob(f"experiment_report.attempt-{attempt}*.md")
+                ):
+                    attempt += 1
+                tag_suffix = f"-{duration_secs}s" if duration_secs > 0 else ""
+                archive_stem = f"experiment_report.attempt-{attempt}{tag_suffix}"
+            if duration_secs > 0 or item.measured_at_seconds is not None:
+                retry_record = RetryEvaluationRecord(
+                    attempt=attempt,
+                    duration_seconds=duration_secs,
+                    unit_seconds=unit_secs,
+                    measured_at_seconds=item.measured_at_seconds,
+                )
+                changes["prior_retry_evaluations"] = [*retry_history, retry_record]
 
         if archive_stem is not None:
             for report in (report_json, report_md):
@@ -1419,6 +1459,7 @@ class ExplorationPool:
                     pre_data_version is None or post_data_version != pre_data_version
                 )
         with self.cache_lock:
+            self._cached_progress_token = None
             if invalidate_items or external_write_seen:
                 self.cached_token = None
                 self.cached_catalog = None
@@ -1473,6 +1514,20 @@ class ExplorationPool:
                 self.cached_catalog_landmarks = None
                 self.cached_token = database_commit_token(self.database_path)
                 return self.cached_all_items
+            return ()
+        if (
+            self.read_only
+            and not require_db
+            and token is not None
+            and token[1] == 0
+            and token[4] == 0
+        ):
+            # Concurrent writer created a 0-byte `lineage.sqlite3` before committing `initialize_schema`.
+            self.cached_token = None
+            self.cached_all_items = ()
+            self.cached_items_by_id = {}
+            self.cached_catalog = None
+            self.cached_catalog_landmarks = None
             return ()
         if token is not None and token == self.cached_token:
             return self.cached_all_items

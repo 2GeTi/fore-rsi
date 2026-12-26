@@ -91,6 +91,12 @@ from .i18n import (
     translate,
 )
 from .inner_session_panes import InnerSessionPaneRegistry
+from .node_timing import (
+    NodePhaseTimings,
+    SessionPhaseTimingContext,
+    is_co_lease_standby_node,
+    resolve_node_phase_timings,
+)
 from .pause_recovery import (
     ACTIONABLE_PAUSE_KINDS,
     PauseAlertResolution,
@@ -133,6 +139,7 @@ from .team_snapshot import (
     PAUSED_PANE_STATES,
     TERMINAL_PANE_STATES,
 )
+from .work_progress_runner import enclosing_viewer_pane_alive
 from .work_progress_runtime import (
     progress_runtime_stamp_path,
     resolve_active_progress_runtime,
@@ -184,7 +191,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
     BINDINGS: ClassVar[list[BindingType]] = [
         Binding("escape", "return_parent_session", show=False),
         Binding("backspace", "return_parent_session", show=False),
-        Binding("b", "open_budget_settings", show=False),
+        Binding("b,a", "open_budget_settings", show=False),
         Binding("r,R", "resume_viewed_session", show=False),
         Binding("1", "switch_upper_view('exploration')", show=False),
         Binding("2", "switch_upper_view('team')", show=False),
@@ -197,6 +204,10 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         Binding("l,right_square_bracket", "pan_graph_horizontal(16)", show=False),
         Binding("H", "pan_graph_horizontal(-40)", show=False),
         Binding("L", "pan_graph_horizontal(40)", show=False),
+        Binding("y", "cycle_chart_y_mode(1)", show=False),
+        Binding("Y", "cycle_chart_y_mode(-1)", show=False),
+        Binding("x", "cycle_chart_axis(1)", show=False),
+        Binding("X", "cycle_chart_axis(-1)", show=False),
     ]
 
     CSS = WORK_PROGRESS_APP_CSS
@@ -232,6 +243,13 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         self._controls_timer: Timer | None = None
         self._deferred_refresh_timer: Timer | None = None
         self._background_tasks: set[asyncio.Task[object]] = set()
+        self._initial_ppid = os.getppid()
+        self._hidden_poll_skip = 0
+        self._pending_hidden_redraw = False
+        self._pool_version = 0
+        self._last_dag_render_sig: object = None
+        self._last_team_render_sig: object = None
+        self._last_tab_labels_sig: tuple[UiLanguage, bool] | None = None
         self.last_data_signature: object = None
         self.reset_viewed_session_state()
 
@@ -345,7 +363,15 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
 
     def display_status(self, item: ExplorationItem) -> DisplayStatus:
         """Return the item phase used for filtering, ordering, and choosing its visual style."""
-        return "blocked" if self.item_blocker(item) else item.status
+        if self.item_blocker(item):
+            return "blocked"
+        if (
+            item.status == "experimenting"
+            and (self.show_live_progress or bool(self.phase_timing_context.active_leases_by_node))
+            and is_co_lease_standby_node(item, self.phase_timing_context)
+        ):
+            return "queued_for_experiment"
+        return item.status
 
     def inactive_exploration_label(
         self,
@@ -397,15 +423,138 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
     ) -> str:
         """Label the saved phase and qualify it when an item or session is inactive."""
         subphase = self.live_exploring_subphase(item) if status == "exploring" else None
-        if subphase == "blind_check":
-            phase = self.tr("Awaiting review")
+        inactive = self.inactive_exploration_label(status, item)
+        if subphase == "blind_check" or (status == "pending_confirmation" and not inactive):
+            phase = self.tr("Reviewing")
         elif subphase == "waiting":
             phase = self.tr("Waiting")
         else:
             phase = self.status_phase_label(status)
-        if lifecycle := self.inactive_exploration_label(status, item):
-            return self.tr("{phase} ({state})").format(phase=phase, state=lifecycle)
+        if inactive:
+            return self.tr("{phase} ({state})").format(phase=phase, state=inactive)
         return phase
+
+    def live_active_seconds(self, *, now_epoch: float | None = None) -> float | None:
+        """Return a smooth monotonic 1-second active session clock while running, or static active time."""
+        if not self.show_live_progress:
+            return (
+                self.phase_timing_context.saved_elapsed
+                if self.phase_timing_context.saved_elapsed is not None
+                else self.usage_summary.active_seconds
+            )
+        current_epoch = time.time() if now_epoch is None else now_epoch
+        candidate: float | None = None
+        # Only interpolate against persisted `wall_end` when `workflow.json` confirms a live host PID
+        # (`WorkflowState.RUNNING`) so offline folders without `workflow.json` never add stale days.
+        if (
+            self.workflow_state == WorkflowState.RUNNING
+            and self.phase_timing_context.elapsed_anchor is not None
+        ):
+            saved_elapsed, wall_end = self.phase_timing_context.elapsed_anchor
+            candidate = saved_elapsed + max(0.0, current_epoch - wall_end)
+        else:
+            raw_base = (
+                self.phase_timing_context.saved_elapsed
+                if self.phase_timing_context.saved_elapsed is not None
+                else self.usage_summary.active_seconds
+            )
+            if raw_base is not None:
+                base_active = float(raw_base)
+                now_mono = time.monotonic()
+                if self._live_clock_anchor_base != base_active:
+                    self._live_clock_anchor_base = base_active
+                    self._live_clock_anchor_mono = now_mono
+                has_live_work = bool(
+                    self.phase_timing_context.live_turn_starts_by_node
+                    or self.phase_timing_context.active_leases_by_node
+                    or self.phase_timing_context.queued_starts_by_node
+                )
+                candidate = (
+                    base_active + max(0.0, now_mono - self._live_clock_anchor_mono)
+                    if has_live_work
+                    else base_active
+                )
+        if candidate is None:
+            return None
+        if self._live_clock_high_water is not None and candidate < self._live_clock_high_water:
+            return self._live_clock_high_water
+        self._live_clock_high_water = candidate
+        return candidate
+
+    def resolve_item_phase_timings(
+        self,
+        item: ExplorationItem | None,
+        *,
+        status: DisplayStatus | None = None,
+        subphase: str | None = None,
+        now_epoch: float | None = None,
+    ) -> NodePhaseTimings:
+        """Resolve single-owner `NodePhaseTimings` for `item` against the current session clock."""
+        if item is None:
+            return NodePhaseTimings()
+        resolved_status = self.display_status(item) if status is None else status
+        resolved_subphase = (
+            (self.live_exploring_subphase(item) if resolved_status == "exploring" else None)
+            if subphase is None
+            else subphase
+        )
+        current_epoch = time.time() if now_epoch is None else now_epoch
+        return resolve_node_phase_timings(
+            item,
+            status=resolved_status,
+            subphase=resolved_subphase,
+            inactive=bool(self.inactive_exploration_label(resolved_status, item)),
+            show_live_progress=self.show_live_progress,
+            live_active_seconds=self.live_active_seconds(now_epoch=current_epoch),
+            now_epoch=current_epoch,
+            context=self.phase_timing_context,
+        )
+
+    def active_nodes_timing_signature(
+        self,
+        *,
+        include_minutes: bool,
+        now_epoch: float | None = None,
+    ) -> tuple[tuple[object, ...], ...]:
+        """Return in-flight node status and timing signatures for deduplicated UI render caches.
+
+        With `include_minutes=False`, tracks discrete display status, active phase, co-lease
+        standby, and estimated duration so elapsed-clock flushes never trigger O(N) DAG relayouts.
+        With `include_minutes=True`, includes each non-settled node's minute-bucketed
+        `display_signature()` so `Overview` and `Cost & usage` refresh on exact 1-minute boundaries.
+        """
+        current_epoch = time.time() if now_epoch is None else now_epoch
+        entries: list[tuple[object, ...]] = []
+        for item in self.items:
+            eid = item.exploration_id
+            if eid is None or item.status in ("mature", "retired", "rejected"):
+                continue
+            status = self.display_status(item)
+            subphase = (
+                self.live_exploring_subphase(item)
+                if (self.show_live_progress and status == "exploring")
+                else None
+            )
+            timings = self.resolve_item_phase_timings(
+                item,
+                status=status,
+                subphase=subphase,
+                now_epoch=current_epoch,
+            )
+            if include_minutes:
+                entries.append((eid, status, subphase, timings.display_signature()))
+            else:
+                entries.append(
+                    (
+                        eid,
+                        status,
+                        subphase,
+                        timings.active_phase,
+                        timings.co_lease_standby,
+                        timings.estimated_experiment_seconds,
+                    )
+                )
+        return tuple(entries)
 
     def item_blocker(self, item: ExplorationItem) -> str | None:
         """Return a localized explanation when `item` has unconfirmed cleanup or failed allocation."""
@@ -712,6 +861,11 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
     def reset_viewed_session_state(self) -> None:
         """Reset in-memory view fields when initializing or switching outer/inner sessions."""
         self.team_snapshot = AgentTeamSnapshot()
+        self.phase_timing_context = SessionPhaseTimingContext()
+        self._live_clock_anchor_base: float | None = None
+        self._live_clock_anchor_mono: float = 0.0
+        self._live_clock_high_water: float | None = None
+        self._last_live_tick_second: int = -1
         self.node_inner_sessions: dict[str, tuple[NodeInnerSession, ...]] = {}
         self.reference_model_cache: dict[str, str] = {}
         self.active_graph_mode: Literal["exploration", "team", "charts"] = "exploration"
@@ -735,6 +889,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         self.meta_knowledge_entries: list[KnowledgeEntry] = []
         self.shared_entries: list[SharedDocEntry] = []
         self.items: list[ExplorationItem] = []
+        self.items_by_id: dict[str, ExplorationItem] = {}
         self.baselines: dict[ComparisonKey, MeasuredBaseline] = {}
         self.comparable_groups: dict[ComparisonKey, list[Observation]] = {}
         self.resource_telemetry: ResourceTelemetrySnapshot | None = None
@@ -742,6 +897,10 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         self.inner_experiment_pulse_polled = False
         self.selected: GraphNode | None = None
         self.last_data_signature = None
+        self._pool_version += 1
+        self._last_dag_render_sig = None
+        self._last_team_render_sig = None
+        self._last_tab_labels_sig = None
 
     def rebind_session_directory(self, target_dir: Path) -> None:
         """Re-point read-only session stores to `target_dir` for instant nested-session switching."""
@@ -753,6 +912,8 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             self.graph.initial_viewport_centered = False
         if hasattr(self, "charts_view"):
             self.charts_view.reset_for_session()
+        self.details.overview_static_cache = None
+        self.details.overview_benchmark_cache = None
         self.details.reset_node_state()
 
     async def action_open_inner_session(
@@ -827,10 +988,28 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             return True
         return False
 
+    def _enclosing_terminal_lost(self) -> bool:
+        """Return `True` when this embedded pane lost its owning `forersi-terminal` server."""
+        return not enclosing_viewer_pane_alive(
+            self.root_session_directory.name,
+            self._initial_ppid,
+            in_managed_pane=inside_forersi_pane(),
+        )
+
     async def refresh_items(self) -> None:
         """Serialize and coalesce incremental session polls across the 1-second timer and manual wakes."""
+        if self._enclosing_terminal_lost():
+            self.exit(None)
+            return
         if self.check_stamp_reload():
             return
+        if self.initial_redraw_done and not self.viewer_active:
+            self._hidden_poll_skip += 1
+            if self._hidden_poll_skip < 5:
+                return
+            self._hidden_poll_skip = 0
+        else:
+            self._hidden_poll_skip = 0
         if self.initial_redraw_done and (
             self.pointer_button_down or bool(getattr(self.screen, "_selecting", False))
         ):
@@ -883,8 +1062,13 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         )
         next_sig = snapshot.data_signature()
         changed = snapshot.pool_changed or (next_sig != self.last_data_signature)
+        if snapshot.pool_changed or len(snapshot.items) != len(self.items):
+            self._pool_version += 1
 
         self.items = list(snapshot.items)
+        self.items_by_id = {
+            item.exploration_id: item for item in self.items if item.exploration_id is not None
+        }
         self.session_progress = snapshot.session_progress
         self.baselines = snapshot.baselines
         self.comparable_groups = snapshot.comparable_groups
@@ -903,6 +1087,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         self.meta_knowledge_entries = list(snapshot.meta_knowledge_entries)
         self.shared_entries = list(snapshot.shared_entries)
         self.team_snapshot = snapshot.team_snapshot
+        self.phase_timing_context = snapshot.phase_timing_context
         self.node_inner_sessions = snapshot.node_inner_sessions
         self.resource_telemetry = snapshot.resource_telemetry
         self.inner_experiment_pulse = snapshot.inner_experiment_pulse
@@ -980,34 +1165,64 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         ):
             changed = True
 
+        if not self.show_live_progress:
+            self._live_clock_high_water = None
+            self._last_live_tick_second = -1
+
+        now_epoch = time.time()
+        live_clock = self.live_active_seconds(now_epoch=now_epoch)
+        live_second = int(live_clock) if live_clock is not None else int(now_epoch)
+        live_second_ticked = self.show_live_progress and (
+            live_second != self._last_live_tick_second
+        )
+        if self.show_live_progress:
+            self._last_live_tick_second = live_second
+
         if changed or (self.selected is None and (self.items or self.report_paths)):
-            self.redraw()
+            if self.viewer_active or not self.initial_redraw_done:
+                self._pending_hidden_redraw = False
+                self.redraw()
+            else:
+                self._pending_hidden_redraw = True
             if (
                 snapshot.pool_changed
+                and self.viewer_active
                 and self.active_graph_mode != "charts"
                 and hasattr(self.charts_view, "prewarm_selected_chart")
             ):
                 self.charts_view.prewarm_selected_chart()
-        elif clock_changed:
-            self.update_cost_badge()
-            if self.details_visible and self.details.tab == "cost-tab":
+        elif self.viewer_active:
+            if clock_changed:
+                self.update_cost_badge()
+            if live_second_ticked and self.active_graph_mode == "exploration":
+                self.graph.tick_live_durations(now_epoch=now_epoch)
+            if self.details_visible and (
+                (self.details.tab == "cost-tab" and (clock_changed or live_second_ticked))
+                or (live_second_ticked and self.details.tab == "overview-tab")
+                or (
+                    live_second_ticked
+                    and self.details.tab in ("proposal-tab", "experiment")
+                    and isinstance(self.selected, ExplorationItem)
+                    and self.resolve_item_phase_timings(
+                        self.selected, now_epoch=now_epoch
+                    ).active_phase
+                    is not None
+                )
+            ):
                 self.details.show_selection()
 
         await self.sync_sidebar_resume_metadata()
-        if self.show_live_progress:
-            self.presence_poll_tick += 1
-            if self.presence_poll_tick >= 3:
-                self.presence_poll_tick = 0
-                await self.sync_terminal_client_presence()
-        else:
-            self.presence_poll_tick = 2
+        self.presence_poll_tick += 1
+        if self.presence_poll_tick >= 3 or not self.viewer_active:
+            self.presence_poll_tick = 0
+            await self.sync_terminal_client_presence()
         if (
             self.root_inner_sessions
             or self.inner_panes.has_mounted_panes
             or not self.inner_panes.reconciled_server_panes
         ):
             await self.sync_inner_session_sidebar_panes()
-        if self.details_visible:
+        if self.details_visible and self.viewer_active:
             await self.details.refresh_file()
 
     # -------------------------------------------------------------------------
@@ -1075,15 +1290,42 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
                 graph_tabs.active = target_graph_tab
 
         if self.active_graph_mode == "team":
-            self.team_graph.show_team(
+            team_sig = (
                 self.team_snapshot,
-                live=self.show_live_progress,
-                completed=self.workflow_state == WorkflowState.COMPLETED,
+                self.show_live_progress,
+                self.workflow_state == WorkflowState.COMPLETED,
+                self.language,
             )
+            if team_sig != self._last_team_render_sig:
+                self._last_team_render_sig = team_sig
+                self.team_graph.show_team(
+                    self.team_snapshot,
+                    live=self.show_live_progress,
+                    completed=self.workflow_state == WorkflowState.COMPLETED,
+                )
         elif self.active_graph_mode == "charts":
             self.charts_view.refresh()
         else:
-            self.graph.show_items(self.items, selection, self.report_paths)
+            dag_sig = (
+                self._pool_version,
+                self.language,
+                self.graph.zoom_percent,
+                self.show_live_progress,
+                self.workflow_state == WorkflowState.COMPLETED,
+                self.task_stop.is_budget_limit if self.task_stop is not None else None,
+                self.session_progress.blocked_experiments,
+                tuple(self.report_paths),
+                self.node_inner_sessions,
+                self.active_nodes_timing_signature(include_minutes=False),
+            )
+            if dag_sig != self._last_dag_render_sig:
+                self._last_dag_render_sig = dag_sig
+                self.graph.show_items(self.items, selection, self.report_paths)
+            else:
+                if not nodes_equal(selection, self.graph.selected):
+                    self.graph.update_selection(selection)
+                if self.show_live_progress:
+                    self.graph.tick_live_durations()
 
         self.sync_upper_graph_visibility(
             has_graph_nodes=has_graph_nodes,
@@ -1134,6 +1376,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             return
         self.graph.focus()
         if self.graph.change_zoom(step):
+            self._last_dag_render_sig = None
             self.redraw()
             self.graph.call_after_refresh(self.graph.reveal_selection)
 
@@ -1202,6 +1445,29 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
     def action_set_chart_axis(self, axis: str) -> None:
         """Switch X-axis mode (`'time'`, `'step'`, `'cost'`, `'calls'`, `'tokens'`, `'compute'`)."""
         self.charts_view.set_axis_mode(axis)
+
+    def action_cycle_chart_axis(self, delta: int = 1) -> None:
+        """Step forward or backward across chart X-axes (`x` / `X`) when `Progress charts` is active."""
+        if self.active_graph_mode == "charts":
+            self.charts_view.cycle_axis_mode(delta)
+
+    def action_set_chart_y_mode(self, mode: str) -> None:
+        """Switch Y-axis scale (`'raw'`, `'gain_pct'`, `'multiple'`) across charts and `Overview`."""
+        if (
+            self.charts_view.set_y_mode(mode)
+            and self.details_visible
+            and self.details.tab == "overview-tab"
+        ):
+            self.details.show_selection()
+
+    def action_cycle_chart_y_mode(self, delta: int = 1) -> None:
+        """Cycle Y-axis scale (`y` / `Y`) across `Raw`, `Gain %`, and `Multiple ×`."""
+        if (
+            self.charts_view.cycle_y_mode(delta)
+            and self.details_visible
+            and self.details.tab == "overview-tab"
+        ):
+            self.details.show_selection()
 
     def action_set_chart_kind(self, kind: str) -> None:
         """Switch active chart view between `'milestones'` and `'search'`."""
@@ -1322,7 +1588,15 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
 
     async def poll_ui_controls(self) -> None:
         """Coalesce language sync, host theme sync, SSH client mode, and sidebar request-file checks."""
+        if self._enclosing_terminal_lost():
+            self.exit(None)
+            return
         if self.check_stamp_reload():
+            return
+        if not self.viewer_active:
+            await self.watch_sidebar_view_request()
+            await self.watch_sidebar_resume_request()
+            await self.watch_sidebar_stop_request()
             return
         self.sync_language()
         await self.sync_client_theme()
@@ -1719,10 +1993,13 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         self.redraw()
 
     def sync_tab_labels(self) -> None:
-        """Synchronize tab labels for `self.language`."""
-        graph_label = (
-            "Oversight steps" if (not self.items and self.report_paths) else "Exploration graph"
-        )
+        """Synchronize tab labels for `self.language` only when language or graph mode label changes."""
+        is_oversight_only = bool(not self.items and self.report_paths)
+        label_sig = (self.language, is_oversight_only)
+        if label_sig == self._last_tab_labels_sig:
+            return
+        self._last_tab_labels_sig = label_sig
+        graph_label = "Oversight steps" if is_oversight_only else "Exploration graph"
         for tab_id, label in (
             ("exploration-graph-tab", graph_label),
             ("team-graph-tab", "Agent team"),
@@ -1746,6 +2023,9 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             if hasattr(self, "details"):
                 self.details.file_cache.clear()
                 self.details.pane_signatures.clear()
+                self.details.pane_render_history.clear()
+                self.details.overview_static_cache = None
+                self.details.overview_benchmark_cache = None
                 await self.details.refresh_file()
                 self.details.show_selection()
             if hasattr(self, "charts_view"):
@@ -1755,7 +2035,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             self.redraw()
 
     def set_viewer_active(self, active: bool) -> None:
-        """Resume 14.3 FPS animations immediately when viewed; pause to 0 FPS when detached/hidden."""
+        """Resume 14.3 FPS animations and flush pending redraws immediately when viewed; throttle when hidden."""
         if active == self.viewer_active:
             return
         self.viewer_active = active
@@ -1763,6 +2043,12 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             self.graph.sync_animation_timer()
         if hasattr(self, "team_graph"):
             self.team_graph.sync_animation_timer()
+        if active and self.initial_redraw_done:
+            self._hidden_poll_skip = 0
+            if self._pending_hidden_redraw:
+                self._pending_hidden_redraw = False
+                self.redraw()
+            self.call_later(self.refresh_items)
 
     def on_app_focus(self, _event: events.AppFocus) -> None:
         """Resume smooth animations the instant the user focuses or switches to `Work progress`."""

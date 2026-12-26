@@ -35,7 +35,6 @@ __all__ = [
     "format_bounded_inbox_notes",
     "format_direct_speaker_note",
     "is_direct_oversight_sender",
-    "list_team_members",
     "send_team_message",
     "step_model_tool_name",
     "strip_self_speaker_prefix",
@@ -371,36 +370,6 @@ def build_step_submission_tool(agent: BaseAgent, model_cls: type[BaseModel]) -> 
     tool_fn.__annotations__ = annotations
     tool_fn.__signature__ = inspect.Signature(parameters, return_annotation=dict[str, object])
     return submit_step_model
-
-
-async def list_team_members(
-    role: str | None = None,
-    workgroup: str | None = None,
-    node_id: str | None = None,
-    include_retired: bool = False,
-    limit: int = 50,
-    *,
-    caller: BaseAgent,
-) -> dict[str, object]:
-    """List live team members, their roles, active steps/nodes, CLI harnesses, and native session IDs.
-
-    Filter large teams with `role`, `workgroup`, or `node_id` (capped at `limit`, up to 500);
-    pass `include_retired=true` to include parked members, and use `send_team_message` for
-    cross-harness team coordination across `global`, `workgroup`, or `member` scopes.
-    """
-    matched = caller.base_workflow.list_team_members(
-        caller=caller,
-        role=role,
-        workgroup=workgroup,
-        node_id=node_id,
-        include_retired=include_retired,
-    )
-    cap = max(1, min(limit, 500))
-    return {
-        "total_matching": len(matched),
-        "truncated": len(matched) > cap,
-        "members": matched[:cap],
-    }
 
 
 async def send_team_message(
