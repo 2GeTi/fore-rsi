@@ -1,34 +1,29 @@
 ---
 name: cache-compile-and-warm-load
-description: Eliminate 10-to-15-minute cold JIT kernel recompilations and repeated checkpoint disk reads at session startup by binding persistent compiler caches to host storage, verifying safetensors shard completeness, pre-warming Host-RAM PageCache, and managing GPU IPC weight daemons.
+description: Bind persistent compiler and JIT caches across container or server restarts, verify safetensors shard completeness, pre-warm reclaimable Host-RAM PageCache, and manage SGLang or vLLM GPU IPC weight daemons when cold kernel compilation or checkpoint disk I/O slows down iteration.
 ---
 
 # Persistent Compiler Caching and Warm Weight Loading
 
-Run this skill at the start of an inference campaign (`STUDY_ENVIRONMENT` and `#0` setup) whenever engine restarts, container launches, or new candidate worktrees would otherwise recompile Triton, TileLang, TorchInductor, FlashInfer, or C++ extensions from scratch or reread hundred-gigabyte checkpoints from cold storage.
+Resolve `scripts/warm_weights.py` relative to this `SKILL.md` directory. All subcommands run on Python 3.10+ with zero third-party packages.
 
-## 1. Judge the load and startup path on four dimensions
+## 1. Separate fixed startup cost from steady-state serving
 
-Before changing launch scripts, locate where fixed startup wall-clock goes and account it separately from per-request serving latency:
+Account process startup (`init`, shard headers, disk or IPC weight load, JIT kernel compilation, device graph capture, and warmup requests) separately from timed serving TTFT and TPOT. Confirm warmup completion by checking populated compiler cache directories and zero JIT compilation events inside the timed window rather than sleeping for a fixed number of seconds.
 
-| Dimension | Options | Diagnostic Question |
+| Startup Bottleneck | Observable Symptom | Fix |
 | --- | --- | --- |
-| Source | Network filesystem / local NVMe / OS PageCache / GPU IPC | Where do checkpoint bytes travel from on each restart? |
-| Format | Many small per-tensor reads vs coalesced `safetensors` shards | Is startup limited by byte volume or round-trip syscall count? |
-| Placement | Host staging + H2D copy vs direct zero-copy IPC device pointers | Does every restart re-deserialize and re-copy identical weights? |
-| Duplication | Ephemeral container `/tmp` JIT builds vs shared host cache mounts | Does `docker run --rm` or a fresh worktree wipe compiled kernels? |
+| Ephemeral container `/tmp` cache | 10-15 min Triton, TileLang, or Inductor rebuild after `docker run --rm` | Bind host-persistent cache directories per hostname and build slot |
+| Cold network or NVMe shard reads | 60-300 s checkpoint load across `TP/DP/EP` restarts | Pre-warm reclaimable OS PageCache via `prewarm-pagecache` |
+| Repeated identical-topology restarts | Re-deserializing identical shard layouts on every trial | Attach zero-copy GPU IPC weight daemon (`sglang-daemon` or `vllm-daemon`) |
+| Unverified or partial download | Worker crash mid-load on truncated or `.incomplete` shard | Run `verify-shards` against `*.safetensors.index.json` upfront |
 
-Accounting rules from upstream production harnesses:
+## 2. Bind per-host persistent compiler caches
 
-- Split fixed process startup (`init`, `header`, `io`, `tensor instantiation`, `JIT compile`, `graph capture`, `warmup`) from steady-state request timing; never amortize startup into TTFT or TPOT.
-- Validate warmup by cache-hit criteria rather than total elapsed seconds: check populated compiler cache directories, graph-capture bucket logs, and zero JIT compilation events during the timed window. Mismatched warmup shapes silently warm the wrong kernel specializations.
-
-## 2. Bind per-host persistent compiler caches and verify multi-node connectivity
-
-Export a persistent cache root (never an unmounted `/tmp` inside `docker run --rm`, which wipes compiled binaries on container exit and costs 10-15 minutes per restart). When multiple hosts share an NFS or Lustre filesystem, isolate every writable compiler and JIT cache under `<cache_dir>/hosts/<hostname>/` (and `TORCH_EXTENSIONS_DIR` per build slot) so concurrent nodes never corrupt SQLite/file locks or cross-host binaries, sharing only read-only `$CACHE_HOME/hf` weights and captured reference tensors across hosts:
+Isolate writable compiler and JIT caches under `hosts/$(hostname -s)` whenever multiple nodes share NFS or Lustre storage so concurrent workers never corrupt SQLite cache locks or cross-host binaries. Share only read-only `$CACHE_HOME/hf` weights across hosts:
 
 ```bash
-export CACHE_HOME="/path/to/persistent/cache_root"
+export CACHE_HOME="/data/persistent_inference_cache"
 HOST_CACHE="$CACHE_HOME/hosts/$(hostname -s)"
 mkdir -p "$HOST_CACHE"/{triton,tilelang,inductor,flashinfer,sglang_jit,ccache,xdg} \
   "$HOST_CACHE/torch_ext/slot_${SLOT_ID:-0}" "$CACHE_HOME/hf"
@@ -44,53 +39,44 @@ export CCACHE_DIR="$HOST_CACHE/ccache"
 export XDG_CACHE_HOME="$HOST_CACHE/xdg"
 export HF_HOME="$CACHE_HOME/hf"
 
-# Skip redundant startup version checks and 65k-shape eager precompile sweeps during iteration:
 export SGLANG_JIT_DEEPGEMM_PRECOMPILE=0
 export SGLANG_SKIP_SGL_KERNEL_VERSION_CHECK=1
 export FLASHINFER_DISABLE_VERSION_CHECK=1
 ```
 
-When launching inside Docker, mount `-v "$CACHE_HOME:$CACHE_HOME"` explicitly and check any existing wrapper scripts (such as vendor `serve-*.sh` launchers) that override `TRITON_CACHE_DIR`, `TILELANG_CACHE_DIR`, or `TORCHINDUCTOR_CACHE_DIR` back to `/tmp`. On multi-node clusters, run a `<5 s` dual-ended cross-host connectivity and RDMA/NIC/GID consistency precheck during `STUDY_ENVIRONMENT`, scope `find` and `grep` strictly to session-owned directories (never scanning shared NFS/Lustre root trees), and make health-timeout watchdogs compiler-aware so active `compile_worker`, `ptxas`, `nvcc`, `mxcc`, or `tilelang` subprocesses compiling a cold long-context shape are never killed as a hung `/health` endpoint.
+Mount `-v "$CACHE_HOME:$CACHE_HOME"` into Docker containers and inspect any vendor launcher scripts that reset cache variables back to `/tmp`. Keep health-check timeouts aware of active `ptxas`, `nvcc`, `mxcc`, or `tilelang` compiler subprocesses during first-run long-context warmup.
 
-## 3. Verify checkpoint shards and pre-warm Host-RAM PageCache or GPU IPC
+| Accelerator Platform | Additional Cache and Environment Variables |
+| --- | --- |
+| NVIDIA CUDA | `CUDA_CACHE_PATH="$HOST_CACHE/nv_ComputeCache"` and `CUDA_CACHE_MAXSIZE=2147483648` |
+| AMD ROCm / HIP | `MIOPEN_USER_DB_PATH="$HOST_CACHE/miopen_db"`, `MIOPEN_CUSTOM_CACHE_DIR="$HOST_CACHE/miopen_cache"`, `PYTORCH_TUNABLEOP_FILENAME="$HOST_CACHE/tunableop_%d.csv"` |
+| MetaX MACA | `MACA_PATH=/opt/maca` and `/opt/maca/lib:/opt/maca/lib64:/opt/maca/ompi/lib` on `LD_LIBRARY_PATH` |
+| Huawei Ascend NPU | `ASCEND_CACHE_PATH="$HOST_CACHE/ascend_atc"` and `TORCH_NPU_COMPILER_CACHE_DIR="$HOST_CACHE/npu_inductor"` |
 
-Use `scripts/warm_weights.py` (zero third-party dependencies, Python 3.10+) to check structural shard integrity and eliminate cold disk I/O:
+## 3. Verify shards and warm PageCache or GPU IPC daemons
 
-```bash
-WARM_SCRIPT="<session>/runtime/skills/skills/cache-compile-and-warm-load/scripts/warm_weights.py"
-
-# 1) Verify shard completeness against *.safetensors.index.json weight_map (.incomplete = in-flight)
-python3 "$WARM_SCRIPT" verify-shards --model-path "$MODEL_PATH"
-
-# 2) Fault shards into reclaimable OS PageCache (>35 GB/s RAM reads across any TP/DP/EP reshard)
-python3 "$WARM_SCRIPT" prewarm-pagecache --model-path "$MODEL_PATH" --threads 16
-```
-
-Unlike copying weights into `/dev/shm` (`Shmem`, which pins non-reclaimable tmpfs memory and risks host OOM), `prewarm-pagecache` checks `MemAvailable >= 1.30x` checkpoint size first and uses `POSIX_FADV_WILLNEED` plus parallel 16 MiB sequential reads so pages remain kernel-reclaimable.
-
-When HBM headroom can absorb `~300-600 MiB` of per-device sidecar context and the sharding tuple `(model, TP, DP, PP, EP, dtype, quant)` stays fixed across restarts, attach zero-copy GPU IPC weight daemons (`<1 s` weight load):
+Fault checkpoint shards into reclaimable Linux PageCache (checks `MemAvailable >= 1.30x` checkpoint size first, avoiding non-reclaimable `/dev/shm` tmpfs pinning):
 
 ```bash
-# SGLang zero-copy IPC daemon (supports BF16/FP16 and block-wise FP8 checkpoints)
-python3 "$WARM_SCRIPT" sglang-daemon start \
-  --state-dir "$CACHE_HOME/wc_state" --model-path "$MODEL_PATH" --tp 4
-# Launch server with printed SGLANG_WEIGHT_CACHE_* env vars and --weight-cache-mode client
-
-# vLLM preload IPC daemon
-python3 "$WARM_SCRIPT" vllm-daemon start \
-  --state-dir "$CACHE_HOME/wc_state" --model-path "$MODEL_PATH" --tp 4
-# Launch server with --load-format ipc_cache
+python3 scripts/warm_weights.py verify-shards --model-path "$MODEL_PATH"
+python3 scripts/warm_weights.py prewarm-pagecache --model-path "$MODEL_PATH" --threads 16
 ```
 
-Always run `sglang-daemon stop` or `vllm-daemon stop` before changing `TP/DP/EP/PP` topology so old sidecars release HBM cleanly. When multiple accelerator cards are available for the campaign, keep resident servers warm in HBM across trials and combine with `hot-reload-live-server` rather than tearing down weights between candidates.
+When per-device HBM headroom can spare 300-600 MiB for a sidecar context and the sharding tuple `(model, TP, DP, PP, EP, dtype, quant)` stays fixed, start a zero-copy GPU IPC weight daemon for sub-second weight attachment:
 
-## Platform-specific cache variables
+```bash
+# SGLang IPC daemon (BF16, FP16, and block-wise FP8 checkpoints; pass printed env + --weight-cache-mode client)
+python3 scripts/warm_weights.py sglang-daemon start \
+  --state-dir "$CACHE_HOME/wc_state" --model-path "$MODEL_PATH" --tp 4
 
-- NVIDIA CUDA: also export `CUDA_CACHE_PATH="$HOST_CACHE/nv_ComputeCache"` and `CUDA_CACHE_MAXSIZE=2147483648` to persist PTX-to-SASS driver JIT binaries per host.
-- AMD ROCm / HIP: also export `MIOPEN_USER_DB_PATH="$HOST_CACHE/miopen_db"`, `MIOPEN_CUSTOM_CACHE_DIR="$HOST_CACHE/miopen_cache"`, and `PYTORCH_TUNABLEOP_FILENAME="$HOST_CACHE/tunableop_%d.csv"`.
-- MetaX MACA: ensure `MACA_PATH=/opt/maca` and `/opt/maca/lib:/opt/maca/lib64:/opt/maca/ompi/lib` sit on `LD_LIBRARY_PATH` before JIT compilation; persist `TILELANG_CACHE_DIR` and `TRITON_CACHE_DIR` per host on disk because cold TileLang/MACA builds take 10-15 minutes.
-- Huawei Ascend NPU: also export `ASCEND_CACHE_PATH="$HOST_CACHE/ascend_atc"` and `TORCH_NPU_COMPILER_CACHE_DIR="$HOST_CACHE/npu_inductor"` so CANN graph/operator binaries persist across restarts.
+# vLLM preload IPC daemon (launch vllm serve with --load-format ipc_cache)
+python3 scripts/warm_weights.py vllm-daemon start \
+  --state-dir "$CACHE_HOME/wc_state" --model-path "$MODEL_PATH" --tp 4
+
+# Always stop active IPC daemons before changing TP/DP/EP/PP sharding:
+python3 scripts/warm_weights.py sglang-daemon stop --state-dir "$CACHE_HOME/wc_state"
+```
 
 ## Attribution
 
-Adapted from Apache-2.0 startup-accounting, shard-verification, IPC weight-cache, and environment conventions in `InferMatrixLab/InferRSI` (`weight-loading-optimization`), `foundation-model-stack/fastsafetensors`, and `sgl-project/sglang` (`env-var-conventions`, `weight_cache`).
+Adapted from Apache-2.0 startup-accounting, shard-verification, IPC weight-cache, and environment conventions in `InferMatrixLab/InferRSI`, `foundation-model-stack/fastsafetensors`, and `sgl-project/sglang` (`env-var-conventions`, `weight_cache`).

@@ -21,7 +21,7 @@ ForeRSI searches five locations in priority order when resolving `--skill` or `B
 
 ## Skill layout
 
-Place `SKILL.md` with YAML frontmatter (`name` and `description`) at the root of each leaf skill directory alongside any helper scripts or reference notes:
+Place `SKILL.md` with YAML frontmatter (`name` and `description`) at the root of each leaf skill directory alongside any helper scripts or reference notes. Keep one `SKILL.md` at the root of a cohesive multi-module toolkit so ForeRSI snapshots the entire package atomically as a single skill, and reference bundled files using paths relative to `SKILL.md` (`scripts/...` and `references/...`):
 
 ```text
 local/skills/
@@ -60,12 +60,12 @@ Each session snapshots mounted skills into `<session>/runtime/skills/` and inher
 
 ## Packaged inference acceleration skills
 
-ForeRSI ships five zero-dependency inference experiment-acceleration skills under `skills/inference/`, mounted automatically by `--workflow task-inference` (and available on demand in any workflow via `--skill inference` or by individual skill name):
+ForeRSI ships five zero-dependency inference experiment-acceleration skills under `skills/inference/`, mounted automatically by `--workflow task-inference`. You can also mount them in other workflows with `--skill inference` or by individual skill name:
 
-| Skill | Purpose and Bundled Assets |
-| --- | --- |
-| `inference/cache-compile-and-warm-load` | Bind persistent compiler/JIT caches across restarts and containers, verify `safetensors` shard indices, pre-warm Host-RAM PageCache, and manage GPU IPC weight daemons (`scripts/warm_weights.py`). |
-| `inference/profile-stage-bottlenecks` | Capture and parse stage-separated prefill/decode PyTorch traces across CUDA, ROCm, MetaX MACA, and Ascend NPU, run three-table fusion/overlap triage against upstream catalogs, scan real env gates, and compute GEMM Roofline saveable bounds (`scripts/stage_trace_inventory.py`, `scripts/analyze_llm_torch_profile.py`, `scripts/diff_inventory.py`, `scripts/scan_env_gates.py`, `references/`). |
-| `inference/replay-layer-in-seconds` | Capture Rank-0 target and speculative draft sublayer activations, physical strides, and MoE/sparse routing skew, apply universal kernel correctness rules, and replay candidate kernels on 1 accelerator in `<5 s` (`scripts/layer_capture_replay.py`). |
-| `inference/hot-reload-live-server` | Hot-rebind modified Python, Triton, TileLang, and precompiled C++ callables across all SGLang (engine + external plugins + pre-captured speculative multi-graphs) and vLLM/vLLM-Ascend worker ranks in `2-8 s` with `ProcessStateGuard` and atomic rollback (`scripts/sglang_hot_hook.py`, `scripts/vllm_hot_extension.py`, `scripts/ast_hot_rebind.py`). |
-| `inference/fast-screen-and-kl-verify` | Run 2-second greedy, teacher-forced probability, and `k3` KL parity gates across flushed and prefix-cached states, abort non-improving candidates early via Ville's inequality confidence sequences, and decouple remote SSH multi-stage sweeps inside detached `tmux` or `setsid` sessions (`scripts/fast_eval_gates.py`). |
+| Skill | Purpose | Bundled Assets |
+| --- | --- | --- |
+| `inference/cache-compile-and-warm-load` | Bind per-host persistent compiler/JIT caches across restarts, verify `safetensors` shard indices, pre-warm Host-RAM PageCache, and manage GPU IPC weight daemons. | `scripts/warm_weights.py` |
+| `inference/profile-stage-bottlenecks` | Capture and parse stage-separated prefill/decode PyTorch traces across CUDA, ROCm, MetaX MACA, and Ascend NPU, print three-table fusion/overlap triage, scan real env gates, and compute GEMM Roofline floors. | `scripts/stage_trace_inventory.py`, `scripts/analyze_llm_torch_profile.py`, `scripts/scan_env_gates.py`, `scripts/diff_inventory.py`, `references/` |
+| `inference/replay-layer-in-seconds` | Snapshot Rank-0 target and draft sublayer activations, physical strides, and live sparse routing indices, check kernel correctness rules, and replay candidate kernels on 1 accelerator in under 5 seconds. | `scripts/layer_capture_replay.py` |
+| `inference/hot-reload-live-server` | Hot-rebind modified Python, Triton, TileLang, and precompiled C++ callables across live SGLang and vLLM/vLLM-Ascend worker ranks in 2-8 seconds with process-state guards and atomic rollback. | `scripts/sglang_hot_hook.py`, `scripts/vllm_hot_extension.py`, `scripts/ast_hot_rebind.py` |
+| `inference/fast-screen-and-kl-verify` | Run 2-second greedy, teacher-forced probability, and `k3` KL parity checks across flushed and prefix-cached states, stop clear losers early via confidence sequences, and run remote SSH sweeps in detached `tmux` sessions. | `scripts/fast_eval_gates.py` |

@@ -21,7 +21,7 @@ ForeRSI 支持按需向工作角色挂载外部 Agent Skill，同时完整保留
 
 ## 技能目录结构
 
-在每个叶子技能根目录下放置带 `name` 与 `description` 头部元信息的 `SKILL.md`，并按需附带脚本或参考说明：
+在每个叶子技能根目录下放置带 `name` 与 `description` 头部元信息的 `SKILL.md`，并按需附带脚本或参考说明。一套多模块内聚工具包只在顶层放置一份 `SKILL.md`，让 ForeRSI 将整套子模块作为单个技能原子快照；`SKILL.md` 内统一用相对本目录的 `scripts/...` 与 `references/...` 路径引用随附文件：
 
 ```text
 local/skills/
@@ -60,12 +60,12 @@ forersi resume --session sglang-opt --skill ./custom-kernel-skill
 
 ## 随包内置推理实验加速技能
 
-ForeRSI 在 `skills/inference/` 下内置了五个零第三方依赖的跨平台推理实验加速技能，运行 `--workflow task-inference` 时自动挂载（其他工作流也可通过 `--skill inference` 或单个技能短名按需选挂）：
+ForeRSI 在 `skills/inference/` 下内置了五个零第三方依赖的跨平台推理实验加速技能，运行 `--workflow task-inference` 时自动挂载。其他工作流也可通过 `--skill inference` 或单个技能短名按需选挂：
 
-| 技能路径 | 用途与随附脚本/参考表 |
-| --- | --- |
-| `inference/cache-compile-and-warm-load` | 挂载宿主机持久编译与 JIT 缓存、校验 `safetensors` 分片完整性、预热主机内存 PageCache 并管理 GPU IPC 权重守护进程（`scripts/warm_weights.py`）。 |
-| `inference/profile-stage-bottlenecks` | 跨 CUDA、ROCm、沐曦 MACA 与昇腾 NPU 采集并解析 Prefill/Decode 分阶段轨迹，对照上游融合与重叠目录输出三表分诊，扫描真实源码环境变量门控并计算 GEMM Roofline 可省微秒上限（`scripts/stage_trace_inventory.py`、`scripts/analyze_llm_torch_profile.py`、`scripts/diff_inventory.py`、`scripts/scan_env_gates.py`、`references/`）。 |
-| `inference/replay-layer-in-seconds` | 非侵入抓取 Rank 0 主模型与投机草稿层输入张量、物理非连续 stride 及稀疏路由分布，遵循通用核正确性准则，在单张空闲加速卡上 5 秒内回放校验候选算子（`scripts/layer_capture_replay.py`）。 |
-| `inference/hot-reload-live-server` | 在常驻多卡 SGLang（含外部插件与预热期预捕获投机多图）及 vLLM/vLLM-Ascend 服务上 2 到 8 秒原地热替换 Python、Triton、TileLang 与预编译 C++ 算子，带 `ProcessStateGuard` 状态守卫与原子回滚（`scripts/sglang_hot_hook.py`、`scripts/vllm_hot_extension.py`、`scripts/ast_hot_rebind.py`）。 |
-| `inference/fast-screen-and-kl-verify` | 2 秒内完成无缓存与前缀缓存命中双态下的贪心、teacher-forced 概率及 `k3` KL 校验，基于随时有效置信序列提前淘汰劣化方案，并通过独立 `tmux` 或 `setsid` 远端守护会话实现与本地轮询解耦的抗 SSH 闪断评测（`scripts/fast_eval_gates.py`）。 |
+| 技能路径 | 用途 | 随附脚本与参考表 |
+| --- | --- | --- |
+| `inference/cache-compile-and-warm-load` | 按宿主机隔离挂载持久编译与 JIT 缓存、校验 `safetensors` 分片完整性、预热可回收主机内存 PageCache 并管理 GPU IPC 权重守护进程。 | `scripts/warm_weights.py` |
+| `inference/profile-stage-bottlenecks` | 跨 CUDA、ROCm、沐曦 MACA 与昇腾 NPU 采集并解析 Prefill/Decode 分阶段轨迹，输出融合与重叠三表分诊，扫描运行源码环境变量门控并计算 GEMM Roofline 下界。 | `scripts/stage_trace_inventory.py`、`scripts/analyze_llm_torch_profile.py`、`scripts/scan_env_gates.py`、`scripts/diff_inventory.py`、`references/` |
+| `inference/replay-layer-in-seconds` | 非侵入抓取 Rank 0 主模型与投机草稿层激活、非连续内存 stride 及实时稀疏路由分布，核对算子核正确性规则，在单张加速卡上 5 秒内回放校验候选算子。 | `scripts/layer_capture_replay.py` |
+| `inference/hot-reload-live-server` | 在常驻多卡 SGLang 及 vLLM/vLLM-Ascend 服务上 2 到 8 秒原地热替换 Python、Triton、TileLang 与预编译 C++ 算子，带进程状态守卫与原子回滚。 | `scripts/sglang_hot_hook.py`、`scripts/vllm_hot_extension.py`、`scripts/ast_hot_rebind.py` |
+| `inference/fast-screen-and-kl-verify` | 2 秒内完成无缓存与前缀缓存命中双态下的贪心、teacher-forced 概率及 `k3` KL 校验，通过随时有效置信序列提前淘汰劣化方案，并在独立 `tmux` 会话中承载远端抗断连评测。 | `scripts/fast_eval_gates.py` |
