@@ -1046,6 +1046,30 @@ def collect_external_agy_and_claude_entries(
                     if sub_brain.is_dir() and sub_brain not in agy_brain_roots:
                         agy_brain_roots.append(sub_brain)
 
+    claude_profile_roots: list[Path] = []
+    claude_account_root = remote_user_state_directory() / "account_profiles" / "claude"
+    active_claude_id = str(
+        read_json_dictionary(claude_account_root / "active.json").get("profile_id") or ""
+    ).strip()
+    if active_claude_id and active_claude_id not in ("default", "none"):
+        cand_active_claude = claude_account_root / "profiles" / active_claude_id
+        if cand_active_claude.is_dir():
+            claude_profile_roots.append(cand_active_claude)
+    env_claude_dir = os.environ.get("CLAUDE_CONFIG_DIR", "").strip()
+    if env_claude_dir and not remote_is_foreign_os_path(env_claude_dir):
+        cand_env_claude = Path(env_claude_dir).expanduser()
+        if cand_env_claude.is_dir() and cand_env_claude not in claude_profile_roots:
+            claude_profile_roots.append(cand_env_claude)
+    default_claude_dir = Path.home() / ".claude"
+    if default_claude_dir.is_dir() and default_claude_dir not in claude_profile_roots:
+        claude_profile_roots.append(default_claude_dir)
+    claude_profiles_root = claude_account_root / "profiles"
+    if claude_profiles_root.is_dir():
+        with suppress(OSError):
+            for prof_dir in sorted(claude_profiles_root.iterdir()):
+                if prof_dir.is_dir() and prof_dir not in claude_profile_roots:
+                    claude_profile_roots.append(prof_dir)
+
     external_entries: dict[str, Path] = {}
     for workflow_root, root_prefix in workflow_roots:
         if is_remote_relocated_session_directory(
@@ -1120,44 +1144,104 @@ def collect_external_agy_and_claude_entries(
 
         claude_dir = workflow_root / "runtime" / "harnesses" / "claude"
         if claude_dir.is_dir():
-            session_files: list[Path] = []
+            claude_bindings: list[tuple[str, dict[str, object]]] = []
             with suppress(OSError):
-                session_files = sorted(claude_dir.glob("member-*.session"))
-            for session_file in session_files:
-                stem = session_file.name.split(".", 1)[0]
-                if not stem.startswith("member-"):
-                    continue
-                parsed = read_json_dictionary(session_file)
-                conv_id = str(parsed.get("id") or "").strip()
-                raw_link = str(parsed.get("transcript_link") or "").strip()
-                if (
-                    not conv_id
-                    or "/" in conv_id
-                    or "\\" in conv_id
-                    or not raw_link
-                    or remote_is_foreign_os_path(raw_link)
-                ):
-                    continue
-                link_path = Path(raw_link).expanduser()
-                if not link_path.is_file():
-                    continue
-                owned_claude = claude_dir / "projects" / "agents" / stem / f"{conv_id}.jsonl"
-                use_external = not owned_claude.is_file()
-                if not use_external:
+                for history_file in sorted(claude_dir.glob("member-*.history-sessions")):
+                    stem = history_file.name.split(".", 1)[0]
+                    if not stem.startswith("member-"):
+                        continue
                     with suppress(OSError):
-                        if not os.path.samefile(link_path, owned_claude):
-                            ext_st = link_path.stat()
-                            own_st = owned_claude.stat()
-                            use_external = (ext_st.st_size, ext_st.st_mtime_ns) > (
-                                own_st.st_size,
-                                own_st.st_mtime_ns,
-                            )
-                if use_external:
+                        for raw_line in history_file.read_text(
+                            encoding="utf-8", errors="replace"
+                        ).splitlines():
+                            stripped = raw_line.strip()
+                            if not stripped:
+                                continue
+                            with suppress(ValueError):
+                                parsed_hist = json.loads(stripped)
+                                if isinstance(parsed_hist, dict):
+                                    claude_bindings.append((stem, parsed_hist))
+                for session_file in sorted(claude_dir.glob("member-*.session")):
+                    stem = session_file.name.split(".", 1)[0]
+                    if not stem.startswith("member-"):
+                        continue
+                    parsed_sess = read_json_dictionary(session_file)
+                    if parsed_sess:
+                        claude_bindings.append((stem, parsed_sess))
+
+            for stem, parsed in claude_bindings:
+                conv_id = str(parsed.get("id") or "").strip()
+                if not conv_id or "/" in conv_id or "\\" in conv_id:
+                    continue
+                raw_link = str(parsed.get("transcript_link") or "").strip()
+                raw_previous = parsed.get("previous_transcript_links")
+                all_links = [
+                    raw_link,
+                    *(
+                        str(item).strip()
+                        for item in (raw_previous if isinstance(raw_previous, list) else ())
+                        if isinstance(item, str) and str(item).strip()
+                    ),
+                ]
+                candidate_paths: list[Path] = []
+                bound_link_present = False
+                for idx, link_str in enumerate(all_links):
+                    if not link_str or remote_is_foreign_os_path(link_str):
+                        continue
+                    link_cand = Path(link_str).expanduser()
+                    if link_cand not in candidate_paths:
+                        candidate_paths.append(link_cand)
+                    if idx == 0:
+                        with suppress(OSError):
+                            bound_link_present = link_cand.is_file()
+
+                if not bound_link_present:
+                    raw_profile = str(parsed.get("native_profile") or "").strip()
+                    search_profiles: list[Path] = []
+                    if raw_profile and not remote_is_foreign_os_path(raw_profile):
+                        search_profiles.append(Path(raw_profile).expanduser())
+                    for fb_prof in claude_profile_roots:
+                        if fb_prof not in search_profiles:
+                            search_profiles.append(fb_prof)
+                    for prof_dir in search_profiles:
+                        projects_root = prof_dir / "projects"
+                        if not projects_root.is_dir():
+                            continue
+                        with suppress(OSError):
+                            for cand in sorted(projects_root.glob(f"*/{conv_id}.jsonl")):
+                                if cand not in candidate_paths:
+                                    candidate_paths.append(cand)
+
+                owned_claude = claude_dir / "projects" / "agents" / stem / f"{conv_id}.jsonl"
+                best_claude: Path | None = None
+                best_claude_key = (-1, -1)
+                if owned_claude.is_file():
+                    with suppress(OSError):
+                        own_st = owned_claude.stat()
+                        best_claude_key = (own_st.st_size, own_st.st_mtime_ns)
+                for cand in candidate_paths:
+                    with suppress(OSError):
+                        if cand.is_symlink():
+                            resolved_target = cand.resolve()
+                            if not remote_path_is_inside(resolved_target, workflow_root):
+                                continue
+                        if not cand.is_file():
+                            continue
+                        if owned_claude.is_file() and os.path.samefile(cand, owned_claude):
+                            continue
+                        ext_st = cand.stat()
+                        if not cand.is_symlink() and ext_st.st_nlink > 1:
+                            continue
+                        cand_key = (ext_st.st_size, ext_st.st_mtime_ns)
+                        if cand_key > best_claude_key:
+                            best_claude_key = cand_key
+                            best_claude = cand
+                if best_claude is not None:
                     virtual_posix = (
                         f"{root_prefix}runtime/harnesses/claude/projects/agents/{stem}"
                         f"/{conv_id}.jsonl"
                     )
-                    external_entries[virtual_posix] = link_path
+                    external_entries[virtual_posix] = best_claude
     return external_entries
 
 

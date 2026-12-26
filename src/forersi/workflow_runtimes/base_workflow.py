@@ -326,6 +326,8 @@ class BaseWorkflow(ABC):
         self.prior_state: WorkflowState | None = None
         self.on_resumed: Callable[[], None] | None = None
         self.operator_transcript_sigs: dict[str, tuple[tuple[str, int, int], ...]] = {}
+        self.member_tool_call_counts: dict[str, int] = self._load_persisted_member_tool_calls()
+        self._saved_tool_calls_warmed = False
         self.shutting_down = False
         self.pausing_on_shutdown = False
         self.storage_abandoned = False
@@ -637,6 +639,9 @@ class BaseWorkflow(ABC):
                 self.cache_directory.mkdir(parents=True, exist_ok=True)
         if self.resume:
             self.ensure_node_usage_loaded()
+        if self.resume or self.standby:
+            with suppress(OSError, sqlite3.Error, ValueError, RuntimeError):
+                await self.refresh_member_tool_calls(include_saved=True)
         try:
             async with self.subflow_tasks:
                 try:
@@ -718,6 +723,12 @@ class BaseWorkflow(ABC):
                         snapshot_portable_harness_storage, self.session_directory
                     )
                     self.last_portable_snapshot_at = time.monotonic()
+                with suppress(OSError, sqlite3.Error, ValueError, RuntimeError):
+                    await self.refresh_member_tool_calls(include_saved=True)
+                    self.publish_agent_states(
+                        paused_all=final_paused,
+                        completed_all=not final_paused,
+                    )
                 await self.mount_post_run_transcript_panes(workspace_id, paused=final_paused)
             await self.after_run_teardown()
         return outcome or WorkflowState.COMPLETED
@@ -2463,16 +2474,136 @@ class BaseWorkflow(ABC):
             / BaseWorkflow.COORDINATOR_ROTATE_REQUEST_NAME
         )
 
+    def _load_persisted_member_tool_calls(self) -> dict[str, int]:
+        """Seed in-memory `member_tool_call_counts` from existing `<session>/runtime/agent_states.json`."""
+        states_file = self.runtime_directory / "agent_states.json"
+        if not states_file.is_file():
+            return {}
+        seeded: dict[str, int] = {}
+        with suppress(OSError, UnicodeError, json.JSONDecodeError):
+            parsed = json.loads(states_file.read_text(encoding="utf-8"))
+            raw_members = parsed.get("members") if isinstance(parsed, Mapping) else None
+            if isinstance(raw_members, list):
+                for entry in raw_members:
+                    if not isinstance(entry, Mapping):
+                        continue
+                    wg = str(entry.get("workgroup") or "").strip()
+                    ag = str(entry.get("agent") or "").strip()
+                    raw_tc = entry.get("tool_calls")
+                    if wg and ag and isinstance(raw_tc, int) and not isinstance(raw_tc, bool):
+                        seeded[f"{wg}/{ag}"] = max(0, int(raw_tc))
+        return seeded
+
+    async def refresh_member_tool_calls(
+        self,
+        *,
+        include_saved: bool = False,
+    ) -> bool:
+        """Refresh `self.member_tool_call_counts` and live pane step badges off the `asyncio` event loop."""
+        from forersi.agent_runtimes.saved_transcript import discover_saved_members
+        from forersi.workflow_runtimes.inflight_pulse import count_member_tool_calls
+
+        live_targets: list[tuple[str, str, BaseAgent, tuple[Path, ...]]] = []
+        for group in tuple(self.workgroups.values()):
+            for agent in tuple(group.agents.values()):
+                runtime = agent.agent_runtime
+                if runtime.closed:
+                    continue
+                if self.standby and not include_saved and runtime.dormant:
+                    continue
+                live_targets.append(
+                    (
+                        group.workgroup_name,
+                        agent.agent_name,
+                        agent,
+                        runtime.conversation_files(),
+                    )
+                )
+
+        known_saved_pairs: set[tuple[str, str]] = set()
+        if include_saved:
+            known_saved_pairs.update(self.paused_checkpoint_members())
+            known_saved_pairs.update(self.saved_live_member_states())
+            for group in tuple(self.workgroups.values()):
+                for full_key in tuple(group.retired_records):
+                    wg_part, sep, ag_part = full_key.partition("/")
+                    wg_name = wg_part.strip() if sep and wg_part.strip() else group.workgroup_name
+                    ag_name = ag_part.strip() if sep else full_key.strip()
+                    if wg_name and ag_name:
+                        known_saved_pairs.add((wg_name, ag_name))
+
+        session_dir = self.session_directory
+
+        def _compute_off_loop() -> dict[tuple[str, str], int]:
+            computed: dict[tuple[str, str], int] = {}
+            live_pairs: set[tuple[str, str]] = set()
+            for wg_name, ag_name, _agent, active_files in live_targets:
+                pair = (wg_name, ag_name)
+                live_pairs.add(pair)
+                computed[pair] = count_member_tool_calls(
+                    session_dir,
+                    wg_name,
+                    ag_name,
+                    active_files=active_files,
+                )
+            if include_saved:
+                all_saved = known_saved_pairs | discover_saved_members(session_dir)
+                for wg_name, ag_name in all_saved - live_pairs:
+                    computed[wg_name, ag_name] = count_member_tool_calls(
+                        session_dir,
+                        wg_name,
+                        ag_name,
+                    )
+            return computed
+
+        if not live_targets and not include_saved:
+            return False
+
+        computed_counts = await asyncio.to_thread(_compute_off_loop)
+        snapshot_dirty = False
+        pane_updates: list[tuple[BaseAgent, int]] = []
+        live_agent_by_pair = {(wg, ag): agent for wg, ag, agent, _ in live_targets}
+        for (wg_name, ag_name), steps in computed_counts.items():
+            member_key = f"{wg_name}/{ag_name}"
+            if self.member_tool_call_counts.get(member_key) != steps:
+                self.member_tool_call_counts[member_key] = steps
+                snapshot_dirty = True
+            live_agent = live_agent_by_pair.get((wg_name, ag_name))
+            if live_agent is not None:
+                runtime = live_agent.agent_runtime
+                runtime.desired_pane_tool_calls = steps
+                if runtime.pane_id is not None and runtime.current_pane_tool_calls != steps:
+                    pane_updates.append((live_agent, steps))
+        if include_saved:
+            self._saved_tool_calls_warmed = True
+        if pane_updates:
+            await asyncio.gather(
+                *(ag.agent_runtime.publish_tool_calls_to_pane(steps) for ag, steps in pane_updates),
+                return_exceptions=True,
+            )
+        return snapshot_dirty
+
     async def poll_operator_chat_lifecycle(self) -> None:
-        """Sync `operator_chat_owned` transcript watermarks (<5ms) and fulfill confirmed rotations."""
-        if self.storage_abandoned or self.standby or self.shutting_down:
+        """Sync operator chat watermarks, live member tool-call step badges, and confirmed rotations."""
+        if self.storage_abandoned or self.shutting_down:
+            return
+        has_woken_standby_agent = any(
+            not agent.agent_runtime.closed and not agent.agent_runtime.dormant
+            for group in tuple(self.workgroups.values())
+            for agent in tuple(group.agents.values())
+        )
+        if self.standby and not has_woken_standby_agent and self._saved_tool_calls_warmed:
             return
         rotate_req = self.coordinator_rotate_request_path(self.session_directory)
         ui_requested = rotate_req.is_file()
         states_dirty = False
         for group in tuple(self.workgroups.values()):
             for agent in tuple(group.agents.values()):
-                if not agent.agent_runtime.operator_chat_owned or agent.agent_runtime.closed:
+                if (
+                    not agent.agent_runtime.operator_chat_owned
+                    or agent.agent_runtime.closed
+                    or (self.standby and agent.agent_runtime.dormant)
+                ):
                     continue
                 if (
                     agent.agent_runtime.sync_profile_reload_if_needed()
@@ -2512,8 +2643,12 @@ class BaseWorkflow(ABC):
                             rotate_req.unlink(missing_ok=True)
                         ui_requested = False
                     await execute_rot()
-        if states_dirty:
+        need_saved_backfill = not self._saved_tool_calls_warmed
+        steps_dirty = await self.refresh_member_tool_calls(include_saved=need_saved_backfill)
+        if states_dirty or steps_dirty:
             self.publish_agent_states()
+        if need_saved_backfill and steps_dirty and self.standby:
+            await sync_workflow_sidebar_panes(self, include_live_panes=True)
 
     def on_usage_updated(self, summary: SessionUsageSummary) -> None:
         """Optional event-loop hook invoked when turn or report usage snapshots are refreshed."""
@@ -2781,7 +2916,10 @@ class BaseWorkflow(ABC):
             if not any(ws.get("workspace_id") == workspace_id for ws in workspaces):
                 return
             paused_set = (
-                (self.paused_checkpoint_members() or discover_saved_members(self.session_directory))
+                (
+                    self.paused_checkpoint_members()
+                    or await asyncio.to_thread(discover_saved_members, self.session_directory)
+                )
                 if paused
                 else set()
             )
@@ -2790,12 +2928,19 @@ class BaseWorkflow(ABC):
                 preserved_states = {
                     pair: st for pair, st in preserved_states.items() if st == "failed"
                 }
+            known_tool_calls = {
+                (wg_part, ag_part): steps
+                for full_key, steps in self.member_tool_call_counts.items()
+                for wg_part, sep, ag_part in (full_key.partition("/"),)
+                if sep and wg_part and ag_part
+            }
             await mount_saved_member_panes(
                 session_name,
                 self.session_directory,
                 workspace_id,
                 paused_members=paused_set,
                 member_states=preserved_states or None,
+                member_tool_calls=known_tool_calls or None,
                 role_configs=self.saved_standby_role_configs(),
                 inner_session_name=self.subworkflow_pane_prefix,
             )

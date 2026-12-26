@@ -18,6 +18,7 @@ from loguru import logger
 
 from forersi.agent_runtimes.base_runtime import (
     AGENT_STATE_METADATA_KEY,
+    AGENT_TOOL_CALLS_METADATA_KEY,
     member_pane_key,
     parse_member_pane_key,
 )
@@ -323,12 +324,11 @@ class InnerSessionPaneRegistry:
             if mounted_panes_intact and mounted_state.session_signature == combined_signature:
                 continue
 
-            saved_pairs = await asyncio.to_thread(discover_saved_members, session_directory)
-            roster = resolve_external_session_member_roster(
+            saved_pairs, roster = await asyncio.to_thread(
+                _load_inner_member_roster,
                 session_directory,
                 workflow_state=inner_session.state,
                 session_live=inner_session.live,
-                saved_pairs=saved_pairs,
             )
             inactive_sig_lookup = dict(inactive_transcript_sigs) if inactive_transcript_sigs else {}
             all_mounted = True
@@ -339,6 +339,7 @@ class InnerSessionPaneRegistry:
                 member_state,
                 model_badge,
                 transcript_path,
+                tool_calls,
             ) in roster:
                 is_live_coordinator = (
                     inner_session.live
@@ -348,14 +349,19 @@ class InnerSessionPaneRegistry:
                 has_transcript = (workgroup_name, agent_name) in saved_pairs or (
                     bool(transcript_path) and not is_ssh_mirror and Path(transcript_path).is_file()
                 )
-                if not has_transcript and not is_live_coordinator and member_state == "retired":
-                    continue
                 pane_key = (
                     f"forersi.inner.{inner_session.name}."
                     f"{member_pane_key(workgroup_name, agent_name)}"
                 )
-                active_pane_keys.add(pane_key)
                 existing_pane = panes_by_key.get(pane_key)
+                if (
+                    not has_transcript
+                    and existing_pane is None
+                    and not is_live_coordinator
+                    and member_state == "retired"
+                ):
+                    continue
+                active_pane_keys.add(pane_key)
                 existing_pane_id = existing_pane[0] if existing_pane is not None else ""
                 existing_dormant = existing_pane[2] if existing_pane is not None else True
                 is_pane_viewed = bool(existing_pane_id and existing_pane_id in viewed_pane_ids)
@@ -382,6 +388,7 @@ class InnerSessionPaneRegistry:
                     hydrate_full_dormant,
                     member_state,
                     model_badge,
+                    tool_calls,
                     language,
                     transcript_signature,
                 )
@@ -400,6 +407,7 @@ class InnerSessionPaneRegistry:
                     "forersi_group_order": workgroup_order(workgroup_name),
                     "forersi_member": agent_name,
                     AGENT_STATE_METADATA_KEY: member_state,
+                    AGENT_TOOL_CALLS_METADATA_KEY: str(max(0, int(tool_calls))),
                 }
                 try:
                     if attach_live_now:
@@ -493,6 +501,23 @@ class InnerSessionPaneRegistry:
                     terminal_id=terminal_id,
                 )
         return True
+
+
+def _load_inner_member_roster(
+    session_directory: Path,
+    *,
+    workflow_state: str,
+    session_live: bool,
+) -> tuple[set[tuple[str, str]], list[tuple[str, str, str, str, str, int]]]:
+    """Discover saved transcript members and resolve the external member roster off the UI loop."""
+    pairs = discover_saved_members(session_directory)
+    roster = resolve_external_session_member_roster(
+        session_directory,
+        workflow_state=workflow_state,
+        session_live=session_live,
+        saved_pairs=pairs,
+    )
+    return (pairs, roster)
 
 
 def _fast_harnesses_roster_signature(harnesses_directory: Path) -> tuple[object, ...] | None:

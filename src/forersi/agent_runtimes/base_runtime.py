@@ -76,6 +76,7 @@ from forersi.workflow_runtimes.task_state import normalize_budget_harness_key
 type MessageDeliveryMode = Literal["queue", "steer"]
 
 AGENT_STATE_METADATA_KEY = "forersi_state"
+AGENT_TOOL_CALLS_METADATA_KEY = "forersi_tool_calls"
 LOOPBACK_MCP_TIMEOUT_SECONDS = 86_400
 PAUSED_PANE_STATES: frozenset[str] = frozenset({"paused", "quota_exhausted"})
 TERMINAL_PANE_STATES: frozenset[str] = frozenset({"retired", "failed"})
@@ -124,6 +125,7 @@ def resolve_inactive_member_state(
 
 __all__ = [
     "AGENT_STATE_METADATA_KEY",
+    "AGENT_TOOL_CALLS_METADATA_KEY",
     "COMPLETED_WORKFLOW_TOKENS",
     "HIBERNATABLE_PANE_STATES",
     "LOOPBACK_MCP_TIMEOUT_SECONDS",
@@ -277,6 +279,8 @@ class AgentRuntime(ABC):
         self.awaiting_background_tasks = False
         self.preempt_lock = asyncio.Lock()
         self.current_pane_state = "ready"
+        self.current_pane_tool_calls = 0
+        self.desired_pane_tool_calls = 0
         self.step_completed = False
         self.step_completed_at: float | None = None
         self.last_stream_activity_at = 0.0
@@ -1379,24 +1383,39 @@ class AgentRuntime(ABC):
         _ = model, session_dir
         return False
 
-    async def publish_agent_state_to_pane(self, state: str) -> None:
-        """Publish `state` to the terminal sidebar badge and schedule idle hibernation if unviewed.
+    async def publish_agent_state_to_pane(
+        self,
+        state: str,
+        *,
+        tool_calls: int | None = None,
+    ) -> None:
+        """Publish `state` (and latest `tool_calls`) to the terminal sidebar badge and schedule idle hibernation.
 
-        Called by `BaseAgent.set_state`. Serialized by `self.pane_state_lock` so rapid transitions
-        (`running` -> `sleeping` -> `retired`) arrive at the terminal server in exact order.
+        Called by `BaseAgent.set_state` and `sync_workflow_sidebar_panes`. Serialized by
+        `self.pane_state_lock` so rapid transitions (`running` -> `sleeping` -> `retired`) and tool
+        step counts arrive at the terminal server in exact order.
         """
         async with self.pane_state_lock:
             self.current_pane_state = state
+            target_steps = max(
+                0,
+                int(self.desired_pane_tool_calls if tool_calls is None else tool_calls),
+            )
+            self.desired_pane_tool_calls = target_steps
             if state in QUIESCENT_PANE_STATES:
                 self.turn_in_progress = False
             if self.pane_id is None:
                 return
+            self.current_pane_tool_calls = target_steps
             try:
                 await report_terminal_metadata(
                     self.terminal_session_name,
                     "pane",
                     self.pane_id,
-                    {AGENT_STATE_METADATA_KEY: state},
+                    {
+                        AGENT_STATE_METADATA_KEY: state,
+                        AGENT_TOOL_CALLS_METADATA_KEY: str(target_steps),
+                    },
                 )
             except (OSError, subprocess.CalledProcessError) as error:
                 logger.warning(
@@ -1411,6 +1430,35 @@ class AgentRuntime(ABC):
                 get_pane_activation_manager(self.terminal_session_name).release_turn_permit(self)
             elif state != "ready":
                 get_pane_activation_manager(self.terminal_session_name).notify_member_idle(self)
+
+    async def publish_tool_calls_to_pane(self, tool_calls: int) -> None:
+        """Publish an updated `forersi_tool_calls` integer badge to `self.pane_id` mid-turn.
+
+        Called by `BaseWorkflow.poll_operator_chat_lifecycle` whenever a live member executes new
+        tools during an in-flight turn. Serialized by `self.pane_state_lock` and elided when the
+        pane is not yet mounted or already displays `tool_calls`.
+        """
+        target_steps = max(0, int(tool_calls))
+        async with self.pane_state_lock:
+            self.desired_pane_tool_calls = target_steps
+            if self.pane_id is None or target_steps == self.current_pane_tool_calls:
+                return
+            self.current_pane_tool_calls = target_steps
+            try:
+                await report_terminal_metadata(
+                    self.terminal_session_name,
+                    "pane",
+                    self.pane_id,
+                    {AGENT_TOOL_CALLS_METADATA_KEY: str(target_steps)},
+                )
+            except (OSError, subprocess.CalledProcessError) as error:
+                logger.warning(
+                    "Could not publish {} tool_calls {} to pane {}: {}",
+                    self.agent_name,
+                    target_steps,
+                    self.pane_id,
+                    error,
+                )
 
     def native_session_id(self) -> str | None:
         """Return this member's native CLI conversation, thread, or session identifier if bound."""
@@ -1706,11 +1754,14 @@ class AgentRuntime(ABC):
             workgroup_order,
         )
 
+        target_steps = max(0, int(self.desired_pane_tool_calls))
+        self.current_pane_tool_calls = target_steps
         pane_metadata = {
             "forersi_group": self.workgroup_name,
             "forersi_group_order": workgroup_order(self.workgroup_name),
             "forersi_member": self.agent_name,
             AGENT_STATE_METADATA_KEY: initial_state,
+            AGENT_TOOL_CALLS_METADATA_KEY: str(target_steps),
         }
         if self.inner_session_name:
             pane_metadata["forersi_inner_session"] = self.inner_session_name
@@ -1808,11 +1859,14 @@ class AgentRuntime(ABC):
         """
         from forersi.agent_runtimes.saved_transcript import workgroup_order
 
+        target_steps = max(0, int(self.desired_pane_tool_calls))
+        self.current_pane_tool_calls = target_steps
         pane_metadata = {
             "forersi_group": self.workgroup_name,
             "forersi_group_order": workgroup_order(self.workgroup_name),
             "forersi_member": self.agent_name,
             AGENT_STATE_METADATA_KEY: initial_state,
+            AGENT_TOOL_CALLS_METADATA_KEY: str(target_steps),
         }
         if self.inner_session_name:
             pane_metadata["forersi_inner_session"] = self.inner_session_name

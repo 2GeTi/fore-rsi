@@ -293,18 +293,23 @@ async def resume_existing_workflow(
                     await terminal.start_server(saved=True)
                 bind_session_storage(name, config.output_dir)
                 workspace_id = await terminal.prepare()
-                saved_pairs = discover_saved_members(session_dir)
-                roster = resolve_external_session_member_roster(
-                    session_dir,
-                    workflow_state=observed_state.value,
-                    session_live=False,
-                    saved_pairs=saved_pairs,
-                )
+
+                def _load_offline_roster() -> list[tuple[str, str, str, str, str, int]]:
+                    pairs = discover_saved_members(session_dir)
+                    return resolve_external_session_member_roster(
+                        session_dir,
+                        workflow_state=observed_state.value,
+                        session_live=False,
+                        saved_pairs=pairs,
+                    )
+
+                roster = await asyncio.to_thread(_load_offline_roster)
                 await mount_saved_member_panes(
                     name,
                     session_dir,
                     workspace_id,
-                    member_states={(wg, ag): st for wg, ag, st, _, _ in roster},
+                    member_states={(wg, ag): st for wg, ag, st, _, _, _ in roster},
+                    member_tool_calls={(wg, ag): tc for wg, ag, _, _, _, tc in roster},
                 )
                 return False
         else:

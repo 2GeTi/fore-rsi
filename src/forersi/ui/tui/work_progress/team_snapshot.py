@@ -64,6 +64,7 @@ class AgentMemberSnapshot:
     monitoring_gpu: bool = False
     active_subagents: int = 0
     max_subagents: int | None = None
+    tool_calls: int = 0
     compaction_events: int = 0
     rotation_recommended: bool = False
 
@@ -114,6 +115,8 @@ def build_agent_team_snapshot(
     watchdog_review_count: int = 0,
     report_names: Sequence[str] = (),
     phase_timing_context: SessionPhaseTimingContext | None = None,
+    fallback_tool_calls: Mapping[tuple[str, str], int] | None = None,
+    discovered_saved_members: Mapping[tuple[str, str], tuple[str, str]] | None = None,
 ) -> AgentTeamSnapshot:
     """Merge live `agent_states.json`, `checkpoint.json`, reports, and pool items generically."""
     standby_ids = (
@@ -130,7 +133,10 @@ def build_agent_team_snapshot(
     experimenter_units: dict[str, list[str]] = {}
     pending_conclusion_ids: list[str] = []
     pending_slots = 0
-    saved_members: dict[tuple[str, str], tuple[str, str]] = {}
+    saved_members: dict[tuple[str, str], tuple[str, str]] = (
+        dict(discovered_saved_members) if discovered_saved_members else {}
+    )
+    fallback_steps = fallback_tool_calls or {}
     checkpoint_agent_items: dict[str, str] = {}
     pool_queues: dict[str, list[str]] = {}
     active_links: list[tuple[str, str]] = []
@@ -413,6 +419,13 @@ def build_agent_team_snapshot(
         is_resource_pool = wg == "experimenters" or bool(units)
         if state == "ready" and wg != "global" and role != "Coordinator" and step_name:
             state = "running"
+        raw_tc = raw.get("tool_calls")
+        has_recorded_tc = isinstance(raw_tc, int) and not isinstance(raw_tc, bool)
+        member_tool_calls = (
+            max(0, int(raw_tc)) if has_recorded_tc else max(0, int(fallback_steps.get((wg, ag), 0)))
+        )
+        if member_tool_calls == 0 and (wg, ag) in fallback_steps:
+            member_tool_calls = max(0, int(fallback_steps[(wg, ag)]))
         members.append(
             AgentMemberSnapshot(
                 workgroup=wg,
@@ -434,6 +447,7 @@ def build_agent_team_snapshot(
                 max_subagents=(
                     int(raw["max_subagents"]) if isinstance(raw.get("max_subagents"), int) else None
                 ),
+                tool_calls=member_tool_calls,
                 compaction_events=(
                     max(0, int(raw["compaction_events"]))
                     if isinstance(raw.get("compaction_events"), int)
@@ -491,6 +505,7 @@ def build_agent_team_snapshot(
                     slot_stage=stage,
                     leased_units=units if is_resource_pool else (),
                     monitoring_gpu=monitoring_gpu if is_resource_pool else False,
+                    tool_calls=max(0, int(fallback_steps.get((wg, ag), 0))),
                 )
             )
 

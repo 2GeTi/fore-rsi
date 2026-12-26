@@ -620,6 +620,9 @@ class SessionPollCache:
         raw_states = read_json_file_dict(self.agent_states_path) if states_sig is not None else None
         if raw_ckpt is None and ckpt_sig is not None:
             raw_ckpt = read_json_file_dict(self.checkpoint_path)
+        fallback_tool_calls, discovered_saved_members = self._resolve_team_transcript_fallbacks(
+            raw_states
+        )
         self.team_state_sig = combined_sig
         self.team_snapshot = build_agent_team_snapshot(
             raw_states,
@@ -629,8 +632,65 @@ class SessionPollCache:
             watchdog_review_count=len(report_paths),
             report_names=report_names,
             phase_timing_context=phase_timing_context,
+            fallback_tool_calls=fallback_tool_calls,
+            discovered_saved_members=discovered_saved_members,
         )
         return self.team_snapshot
+
+    def _resolve_team_transcript_fallbacks(
+        self,
+        raw_states: Mapping[str, object] | None,
+    ) -> tuple[dict[tuple[str, str], int], dict[tuple[str, str], tuple[str, str]]]:
+        """Backfill `tool_calls` and saved members from transcripts when `agent_states.json` is absent or legacy."""
+        from forersi.agent_runtimes.base_runtime import COMPLETED_WORKFLOW_TOKENS
+        from forersi.agent_runtimes.saved_transcript import (
+            discover_saved_members,
+            infer_member_role_name,
+        )
+        from forersi.workflow_runtimes.inflight_pulse import count_member_tool_calls
+
+        raw_members = (
+            raw_states.get("members")
+            if isinstance(raw_states, Mapping) and isinstance(raw_states.get("members"), list)
+            else None
+        )
+        missing_pairs: set[tuple[str, str]] = set()
+        recorded_pairs: set[tuple[str, str]] = set()
+        if isinstance(raw_members, list):
+            for entry in raw_members:
+                if not isinstance(entry, Mapping):
+                    continue
+                wg = str(entry.get("workgroup") or "").strip()
+                ag = str(entry.get("agent") or "").strip()
+                if not wg or not ag:
+                    continue
+                recorded_pairs.add((wg, ag))
+                raw_tc = entry.get("tool_calls")
+                if (
+                    not isinstance(raw_tc, int)
+                    or isinstance(raw_tc, bool)
+                    or (self.last_raw_state != WorkflowState.RUNNING.value and raw_tc == 0)
+                ):
+                    missing_pairs.add((wg, ag))
+
+        discovered_saved: dict[tuple[str, str], tuple[str, str]] = {}
+        if raw_members is None:
+            normalized_wf = (self.last_raw_state or "").strip().lower()
+            completed = normalized_wf in COMPLETED_WORKFLOW_TOKENS
+            default_saved_state = "retired" if completed else "paused"
+            for wg, ag in discover_saved_members(self.session_directory):
+                discovered_saved[wg, ag] = (infer_member_role_name(wg, ag), default_saved_state)
+                missing_pairs.add((wg, ag))
+        elif missing_pairs or self.last_raw_state != WorkflowState.RUNNING.value:
+            for pair in discover_saved_members(self.session_directory):
+                if pair not in recorded_pairs:
+                    missing_pairs.add(pair)
+
+        fallback_steps = {
+            (wg, ag): count_member_tool_calls(self.session_directory, wg, ag)
+            for wg, ag in missing_pairs
+        }
+        return (fallback_steps, discovered_saved)
 
     def read_task_metadata(self) -> tuple[str, TaskBudgets]:
         """Read the latest accepted task goal and budgets from `revision_<N>.json` or `report.md`."""

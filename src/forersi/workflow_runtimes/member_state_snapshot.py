@@ -99,6 +99,7 @@ def build_member_state_entry(
     max_subagents: int = AgentConfig.DEFAULT_MAX_SUBAGENTS,
     native_session_id: str | None = None,
     transcript_path: str | None = None,
+    tool_calls: int = 0,
     compaction_events: int = 0,
     rotation_recommended: bool = False,
     paused_all: bool = False,
@@ -138,6 +139,7 @@ def build_member_state_entry(
         "max_subagents": max_subagents,
         "native_session_id": native_session_id,
         "transcript_path": transcript_path,
+        "tool_calls": max(0, int(tool_calls)),
         "compaction_events": compaction_events,
         "rotation_recommended": False if inactive_all else rotation_recommended,
     }
@@ -155,6 +157,12 @@ def build_live_member_state_entry(
     runtime = agent.agent_runtime
     model, effort = runtime.model_selection()
     files = runtime.conversation_files()
+    workgroup = agent.workgroup.workgroup_name
+    member_key = f"{workgroup}/{agent.agent_name}"
+    tool_calls = max(
+        0,
+        workflow.member_tool_call_counts.get(member_key, runtime.desired_pane_tool_calls),
+    )
     state_val = resolve_effective_member_state(workflow, agent)
     rotation_due = (not inactive_all) and (
         should_rotate_conversation(
@@ -190,6 +198,7 @@ def build_live_member_state_entry(
         max_subagents=agent.effective_max_subagents(),
         native_session_id=runtime.native_session_id(),
         transcript_path=str(files[-1]) if files else None,
+        tool_calls=tool_calls,
         compaction_events=agent.observed_compaction_events,
         rotation_recommended=rotation_due,
         paused_all=paused_all,
@@ -335,6 +344,10 @@ def build_saved_member_state_entry(
     transcript_files = list_saved_member_transcript_files(
         workflow.session_directory, workgroup, agent_name
     )
+    tool_calls = max(
+        0,
+        workflow.member_tool_call_counts.get(f"{workgroup}/{agent_name}", 0),
+    )
     max_subagents = (
         generic_role_cfg.max_subagents
         if (generic_role_cfg is not None and generic_role_cfg.max_subagents is not None)
@@ -356,6 +369,7 @@ def build_saved_member_state_entry(
         knowledge=saved_kbs,
         max_subagents=max_subagents,
         transcript_path=str(transcript_files[-1]) if transcript_files else None,
+        tool_calls=tool_calls,
         paused_all=paused_all,
         completed_all=completed_all,
     )
@@ -473,7 +487,7 @@ def publish_workflow_agent_states(
         and workflow.prior_state.value == "completed"
     )
     effective_completed = completed_all or is_completed_standby
-    effective_paused = paused_all and not effective_completed
+    effective_paused = (paused_all or workflow.standby) and not effective_completed
     inactive_all = effective_paused or effective_completed
     if workflow.storage_abandoned or (workflow.shutting_down and not inactive_all):
         return
@@ -550,7 +564,7 @@ def publish_workflow_agent_states(
                     **extra_entry,
                     "state": "failed" if prior_preserved == "failed" else "retired",
                 }
-            elif prior_preserved in ("quota_exhausted", "auth_required", "failed"):
+            elif prior_preserved in PRESERVED_PAUSE_MEMBER_STATES:
                 extra_entry = {**extra_entry, "state": prior_preserved}
             live_keys.add(extra_key)
             members.append(extra_entry)
@@ -599,10 +613,9 @@ def publish_workflow_agent_states(
                         if effective_completed:
                             if entry.get("state") != "failed":
                                 entry["state"] = "retired"
-                        elif (
-                            effective_paused
-                            and entry.get("state") not in PRESERVED_PAUSE_MEMBER_STATES
-                        ):
+                        elif (effective_paused or workflow.standby) and entry.get(
+                            "state"
+                        ) not in PRESERVED_PAUSE_MEMBER_STATES:
                             entry["state"] = "paused"
                         if inactive_all:
                             entry["step"] = None
@@ -610,9 +623,15 @@ def publish_workflow_agent_states(
                             entry["item_ids"] = []
                             entry["active_subagents"] = 0
                             entry["rotation_recommended"] = False
-                        live_keys.add(
-                            (str(entry.get("workgroup") or ""), str(entry.get("agent") or ""))
-                        )
+                        entry_wg = str(entry.get("workgroup") or "")
+                        entry_ag = str(entry.get("agent") or "")
+                        cached_tc = workflow.member_tool_call_counts.get(f"{entry_wg}/{entry_ag}")
+                        raw_tc = entry.get("tool_calls")
+                        if cached_tc is not None:
+                            entry["tool_calls"] = max(0, int(cached_tc))
+                        elif not isinstance(raw_tc, int) or isinstance(raw_tc, bool):
+                            entry["tool_calls"] = 0
+                        live_keys.add((entry_wg, entry_ag))
                         members.append(entry)
 
     if inactive_all and not members:
@@ -634,6 +653,14 @@ def publish_workflow_agent_states(
                         entry["item_ids"] = []
                         entry["active_subagents"] = 0
                         entry["rotation_recommended"] = False
+                        entry_wg = str(entry.get("workgroup") or "")
+                        entry_ag = str(entry.get("agent") or "")
+                        cached_tc = workflow.member_tool_call_counts.get(f"{entry_wg}/{entry_ag}")
+                        raw_tc = entry.get("tool_calls")
+                        if cached_tc is not None:
+                            entry["tool_calls"] = max(0, int(cached_tc))
+                        elif not isinstance(raw_tc, int) or isinstance(raw_tc, bool):
+                            entry["tool_calls"] = 0
                 paused_payload = (
                     json.dumps(
                         {
@@ -741,6 +768,11 @@ def _project_team_member_listing(
         "max_subagents": entry.get("max_subagents"),
         "native_session_id": entry.get("native_session_id"),
         "transcript_path": entry.get("transcript_path"),
+        "tool_calls": (
+            max(0, int(raw_tc))
+            if isinstance(raw_tc := entry.get("tool_calls"), int) and not isinstance(raw_tc, bool)
+            else 0
+        ),
     }
     if include_self:
         projected["is_self"] = is_self

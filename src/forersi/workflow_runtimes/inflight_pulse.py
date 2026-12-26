@@ -16,6 +16,7 @@ import json
 import os
 import re
 import sqlite3
+import stat
 import threading
 from collections import OrderedDict
 from collections.abc import Mapping, Sequence
@@ -25,7 +26,10 @@ from pathlib import Path
 
 import psutil
 
-from forersi.agent_runtimes.saved_transcript import list_saved_member_transcript_files
+from forersi.agent_runtimes.saved_transcript import (
+    encode_member_stem,
+    list_saved_member_transcript_files,
+)
 from forersi.agent_runtimes.usage import collect_session_usage
 from forersi.agent_runtimes.usage_store import MemberUsage, stat_sig
 from forersi.workflow_runtimes.exploration_pool import (
@@ -40,6 +44,7 @@ __all__ = [
     "InFlightPulseMonitor",
     "InFlightWakeCriteria",
     "MemberInFlightPulse",
+    "count_member_tool_calls",
     "is_live_pid",
     "load_agent_states_payload",
     "read_agent_state_rows",
@@ -306,6 +311,7 @@ class TranscriptIncrementalCursor:
     last_error_signature: str = ""
     writes_since_last_exec: int = 0
     open_tools: dict[str, str] = field(default_factory=dict)
+    seen_tool_call_ids: OrderedDict[str, None] = field(default_factory=OrderedDict)
 
 
 @dataclass(slots=True)
@@ -764,12 +770,31 @@ class InFlightPulseMonitor:
         transcript_path: Path,
         *,
         current_compactions: int = 0,
+        pre_resolved: bool = False,
     ) -> TranscriptIncrementalCursor:
         """Seek to the last committed newline offset of `transcript_path` and parse new rows only."""
-        try:
-            resolved = transcript_path.resolve()
-        except OSError:
+        if pre_resolved:
             resolved = transcript_path
+        else:
+            try:
+                resolved = transcript_path.resolve()
+            except OSError:
+                resolved = transcript_path
+
+        try:
+            quick_stat = os.stat(resolved)
+        except OSError:
+            return TranscriptIncrementalCursor()
+        with self.lock:
+            cached_fast = self.transcript_cursors.get(resolved)
+            if (
+                cached_fast is not None
+                and cached_fast.inode == quick_stat.st_ino
+                and cached_fast.mtime_ns == quick_stat.st_mtime_ns
+                and cached_fast.file_size == quick_stat.st_size
+            ):
+                self.transcript_cursors.move_to_end(resolved)
+                return cached_fast
 
         try:
             with resolved.open("rb") as stream:
@@ -791,7 +816,11 @@ class InFlightPulseMonitor:
                     ):
                         cursor = TranscriptIncrementalCursor(inode=file_stat.st_ino)
                     else:
-                        cursor = replace(cached, open_tools=dict(cached.open_tools))
+                        cursor = replace(
+                            cached,
+                            open_tools=dict(cached.open_tools),
+                            seen_tool_call_ids=OrderedDict(cached.seen_tool_call_ids),
+                        )
 
                 if cursor.offset > 0:
                     stream.seek(cursor.offset)
@@ -1174,7 +1203,9 @@ def apply_pulse_jsonl_record(
                     record_tool_invocation(
                         cursor,
                         str(call.get("name") or call.get("tool_name") or "").strip(),
-                        str(call.get("id") or f"agy-{cursor.tool_calls_total}-{idx}"),
+                        str(
+                            call.get("id") or f"agy-{cursor.offset}-{cursor.tool_calls_total}-{idx}"
+                        ),
                         tool_input=call.get("args") or call.get("arguments"),
                         current_compactions=current_compactions,
                         is_sidechain=is_sidechain,
@@ -1285,6 +1316,13 @@ def record_tool_invocation(
     normalized = tool_name.strip().lower()
     if not normalized:
         return
+    if call_id:
+        if call_id in cursor.seen_tool_call_ids:
+            cursor.seen_tool_call_ids.move_to_end(call_id)
+            return
+        cursor.seen_tool_call_ids[call_id] = None
+        if len(cursor.seen_tool_call_ids) > 512:
+            cursor.seen_tool_call_ids.popitem(last=False)
     cursor.in_turn_preamble = False
     if not is_sidechain and normalized not in ("update_focus", "update_steps", "todowrite"):
         cursor.step_had_tool_call = True
@@ -1626,3 +1664,301 @@ def resolve_bound_workspace_path(
         ):
             return cand
     return None
+
+
+_SHARED_TOOL_STEP_MONITOR = InFlightPulseMonitor()
+_MEMBER_SAVED_FILES_LOCK = threading.Lock()
+_MAX_CACHED_MEMBER_FILE_LISTS = 2048
+_RESOLVED_SESSION_DIRS: OrderedDict[Path, Path] = OrderedDict()
+_HARNESS_SCOPE_SIGS_CACHE: OrderedDict[
+    Path,
+    tuple[int, dict[str, tuple[tuple[str, tuple[int, int] | None], ...]]],
+] = OrderedDict()
+_MEMBER_SAVED_FILES_CACHE: OrderedDict[
+    tuple[Path, str, str], tuple[tuple[object, ...], tuple[Path, ...]]
+] = OrderedDict()
+
+
+def count_member_tool_calls(
+    session_directory: Path,
+    workgroup_name: str,
+    agent_name: str,
+    *,
+    active_files: Sequence[Path] = (),
+) -> int:
+    """Return cumulative tool-call steps executed by `(workgroup_name, agent_name)` in `O(1)` / `O(delta)`.
+
+    Called on worker threads by `BaseWorkflow.refresh_member_tool_calls`, `BaseAgent.set_state`,
+    `sidebar_panes.sync_workflow_sidebar_panes`, `saved_transcript` offline/standby/mirror roster
+    hydration, and `SessionPollCache` fallback views. Caches per-member saved transcript discovery
+    behind lightweight binding-marker `stat` signatures (deferring cache insertion while a newly
+    bound conversation ID awaits first-turn JSONL materialization) and advances byte-offset
+    `TranscriptIncrementalCursor`s without full-file rescans.
+    """
+    session_root = _resolve_session_root_cached(session_directory)
+    stem = encode_member_stem(workgroup_name, agent_name)
+    cache_key = (session_root, workgroup_name, agent_name)
+    binding_sig = _member_binding_signature(session_root, stem)
+    saved_files: tuple[Path, ...] | None = None
+    with _MEMBER_SAVED_FILES_LOCK:
+        cached = _MEMBER_SAVED_FILES_CACHE.get(cache_key)
+        if cached is not None and cached[0] == binding_sig:
+            _MEMBER_SAVED_FILES_CACHE.move_to_end(cache_key)
+            saved_files = cached[1]
+    if saved_files is None:
+        discovered = tuple(
+            list_saved_member_transcript_files(session_root, workgroup_name, agent_name)
+        )
+        # Never freeze a partial history list while a newly bound `.id` / `.session` (including
+        # 2nd+ in-place rotations) has not yet written its `.jsonl` file on disk.
+        if (
+            discovered or all(marker is None for marker in binding_sig[1:])
+        ) and _active_bindings_materialized(session_root, stem, discovered):
+            with _MEMBER_SAVED_FILES_LOCK:
+                _MEMBER_SAVED_FILES_CACHE[cache_key] = (binding_sig, discovered)
+                _MEMBER_SAVED_FILES_CACHE.move_to_end(cache_key)
+                while len(_MEMBER_SAVED_FILES_CACHE) > _MAX_CACHED_MEMBER_FILE_LISTS:
+                    _MEMBER_SAVED_FILES_CACHE.popitem(last=False)
+        saved_files = discovered
+    merged = _merge_member_transcript_paths(
+        saved_files,
+        active_files,
+        saved_pre_resolved=True,
+    )
+    total = 0
+    for path in merged:
+        total += _SHARED_TOOL_STEP_MONITOR.advance_transcript_cursor(
+            path, pre_resolved=True
+        ).tool_calls_total
+    return max(0, total)
+
+
+def _resolve_session_root_cached(session_directory: Path) -> Path:
+    """Resolve `session_directory` once and memoize to avoid repeated `realpath` walks per member."""
+    with _MEMBER_SAVED_FILES_LOCK:
+        cached = _RESOLVED_SESSION_DIRS.get(session_directory)
+        if cached is not None:
+            return cached
+    try:
+        resolved = session_directory.resolve()
+    except OSError:
+        resolved = session_directory
+    with _MEMBER_SAVED_FILES_LOCK:
+        _RESOLVED_SESSION_DIRS[session_directory] = resolved
+        if len(_RESOLVED_SESSION_DIRS) > 256:
+            _RESOLVED_SESSION_DIRS.popitem(last=False)
+    return resolved
+
+
+def _dir_mtime_ns(path: Path) -> int | None:
+    """Return directory `st_mtime_ns` in one `os.stat` call, or `None` when absent."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return st.st_mtime_ns if stat.S_ISDIR(st.st_mode) else None
+
+
+def _scoped_binding_signatures(
+    harness_dir: Path,
+    dir_mtime_ns: int,
+    stem: str,
+) -> tuple[tuple[str, tuple[int, int] | None], ...]:
+    """Return `(filename, stat_sig)` for `<stem>.scope-*` files using one `scandir` per `dir_mtime_ns`."""
+    with _MEMBER_SAVED_FILES_LOCK:
+        cached = _HARNESS_SCOPE_SIGS_CACHE.get(harness_dir)
+        if cached is not None and cached[0] == dir_mtime_ns:
+            _HARNESS_SCOPE_SIGS_CACHE.move_to_end(harness_dir)
+            by_stem = cached[1]
+            return by_stem.get(stem, ())
+
+    grouped: dict[str, list[tuple[str, tuple[int, int] | None]]] = {}
+    with suppress(OSError), os.scandir(harness_dir) as entries:
+        for entry in entries:
+            name = entry.name
+            scope_pos = name.find(".scope-")
+            if scope_pos <= 0:
+                continue
+            entry_stem = name[:scope_pos]
+            grouped.setdefault(entry_stem, []).append((name, stat_sig(Path(entry.path))))
+    by_stem = {k: tuple(sorted(v)) for k, v in grouped.items()}
+    with _MEMBER_SAVED_FILES_LOCK:
+        _HARNESS_SCOPE_SIGS_CACHE[harness_dir] = (dir_mtime_ns, by_stem)
+        _HARNESS_SCOPE_SIGS_CACHE.move_to_end(harness_dir)
+        while len(_HARNESS_SCOPE_SIGS_CACHE) > 256:
+            _HARNESS_SCOPE_SIGS_CACHE.popitem(last=False)
+    return by_stem.get(stem, ())
+
+
+def _member_binding_signature(
+    session_root: Path,
+    stem: str,
+) -> tuple[object, ...]:
+    """Build a lightweight `stat` signature covering active harness rotation, scope, and checkpoint markers."""
+    runtime_root = session_root / "runtime"
+    ckpt_sig = stat_sig(runtime_root / "workflow" / "checkpoint.json")
+    harnesses_root = runtime_root / "harnesses"
+    if _dir_mtime_ns(harnesses_root) is None:
+        return (ckpt_sig,)
+    agy_dir = harnesses_root / "agy"
+    agy_mtime = _dir_mtime_ns(agy_dir)
+    agy_sig = (
+        (
+            agy_mtime,
+            stat_sig(agy_dir / f"{stem}.id"),
+            stat_sig(agy_dir / f"{stem}.history-ids"),
+            _scoped_binding_signatures(agy_dir, agy_mtime, stem),
+            _dir_mtime_ns(agy_dir / "conversations" / stem),
+        )
+        if agy_mtime is not None
+        else None
+    )
+    claude_dir = harnesses_root / "claude"
+    claude_mtime = _dir_mtime_ns(claude_dir)
+    claude_sig = (
+        (
+            claude_mtime,
+            stat_sig(claude_dir / f"{stem}.session"),
+            stat_sig(claude_dir / f"{stem}.history-sessions"),
+            _scoped_binding_signatures(claude_dir, claude_mtime, stem),
+            _dir_mtime_ns(claude_dir / "projects" / "agents" / stem),
+        )
+        if claude_mtime is not None
+        else None
+    )
+    codex_dir = harnesses_root / "codex"
+    codex_mtime = _dir_mtime_ns(codex_dir)
+    codex_sig: tuple[object, ...] | None = None
+    if codex_mtime is not None:
+        from forersi.agent_runtimes.codex.threads import snapshot_codex_dir_tree_sig
+        from forersi.sessions.manager import session_index_path
+
+        idx_db = session_index_path()
+        codex_sig = (
+            codex_mtime,
+            stat_sig(codex_dir / f"{stem}.id"),
+            stat_sig(codex_dir / f"{stem}.history-ids"),
+            _scoped_binding_signatures(codex_dir, codex_mtime, stem),
+            stat_sig(idx_db),
+            stat_sig(Path(f"{idx_db}-wal")),
+            snapshot_codex_dir_tree_sig(codex_dir / "sessions"),
+        )
+    pi_member_dir = harnesses_root / "pi" / stem
+    pi_mtime = _dir_mtime_ns(pi_member_dir)
+    pi_sig = (pi_mtime, stat_sig(pi_member_dir / "session.jsonl")) if pi_mtime is not None else None
+    return (ckpt_sig, agy_sig, claude_sig, codex_sig, pi_sig)
+
+
+def _active_bindings_materialized(
+    session_root: Path,
+    stem: str,
+    discovered: Sequence[Path],
+) -> bool:
+    """Return whether every currently bound active/scoped conversation ID has materialized in `discovered`."""
+    harnesses_root = session_root / "runtime" / "harnesses"
+    agy_dir = harnesses_root / "agy"
+    agy_mtime = _dir_mtime_ns(agy_dir)
+    if agy_mtime is not None:
+        agy_id_files = [
+            agy_dir / f"{stem}.id",
+            *(
+                agy_dir / name
+                for name, _ in _scoped_binding_signatures(agy_dir, agy_mtime, stem)
+                if name.endswith(".id")
+            ),
+        ]
+        for id_file in agy_id_files:
+            with suppress(OSError):
+                if (
+                    id_file.is_file()
+                    and (cid := id_file.read_text(encoding="utf-8", errors="replace").strip())
+                    and not any(cid in path.parts for path in discovered)
+                ):
+                    return False
+
+    claude_dir = harnesses_root / "claude"
+    claude_mtime = _dir_mtime_ns(claude_dir)
+    if claude_mtime is not None:
+        claude_meta_files = [
+            claude_dir / f"{stem}.session",
+            *(
+                claude_dir / name
+                for name, _ in _scoped_binding_signatures(claude_dir, claude_mtime, stem)
+                if name.endswith(".session")
+            ),
+        ]
+        for meta_file in claude_meta_files:
+            with suppress(OSError, ValueError):
+                if meta_file.is_file():
+                    payload = json.loads(meta_file.read_text(encoding="utf-8", errors="replace"))
+                    if isinstance(payload, Mapping):
+                        cid = str(payload.get("id") or "").strip()
+                        raw_link = str(payload.get("transcript_link") or "").strip()
+                        link_name = Path(raw_link).name if raw_link else ""
+                        if (cid or link_name) and not any(
+                            (cid and path.name == f"{cid}.jsonl")
+                            or (link_name and path.name == link_name)
+                            for path in discovered
+                        ):
+                            return False
+
+    codex_dir = harnesses_root / "codex"
+    codex_mtime = _dir_mtime_ns(codex_dir)
+    if codex_mtime is not None:
+        codex_id_files = [
+            codex_dir / f"{stem}.id",
+            *(
+                codex_dir / name
+                for name, _ in _scoped_binding_signatures(codex_dir, codex_mtime, stem)
+                if name.endswith(".id") and not name.endswith(".history-ids")
+            ),
+        ]
+        for id_file in codex_id_files:
+            with suppress(OSError):
+                if (
+                    id_file.is_file()
+                    and (tid := id_file.read_text(encoding="utf-8", errors="replace").strip())
+                    and not any(tid in path.name for path in discovered)
+                ):
+                    return False
+
+    return True
+
+
+def _conversation_file_dedup_key(path: Path) -> str:
+    """Return a conversation-scoped deduplication key collapsing native and mirrored transcripts."""
+    if path.name == "transcript.jsonl" and ".system_generated" in path.parts:
+        sys_idx = path.parts.index(".system_generated")
+        if sys_idx >= 1:
+            return f"agy:{path.parts[sys_idx - 1]}"
+    if (
+        path.suffix == ".jsonl"
+        and path.name != "session.jsonl"
+        and not path.name.startswith(("archive-", "scope-"))
+    ):
+        return f"jsonl:{path.name}"
+    return str(path)
+
+
+def _merge_member_transcript_paths(
+    saved_files: Sequence[Path],
+    active_files: Sequence[Path],
+    *,
+    saved_pre_resolved: bool = False,
+) -> tuple[Path, ...]:
+    """Merge chronological member transcripts, preferring the fresher larger copy per conversation."""
+    if not active_files and len(saved_files) <= 1 and saved_pre_resolved:
+        return tuple(saved_files)
+    by_key: OrderedDict[str, tuple[Path, int]] = OrderedDict()
+    for is_saved, group in ((True, saved_files), (False, active_files)):
+        for raw_path in group:
+            try:
+                resolved = raw_path if (is_saved and saved_pre_resolved) else raw_path.resolve()
+                size = os.stat(resolved).st_size
+            except OSError:
+                continue
+            dedup_key = _conversation_file_dedup_key(resolved)
+            prior = by_key.get(dedup_key)
+            if prior is None or size >= prior[1]:
+                by_key[dedup_key] = (resolved, size)
+    return tuple(entry[0] for entry in by_key.values())

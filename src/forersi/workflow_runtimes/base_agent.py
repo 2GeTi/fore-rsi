@@ -283,6 +283,10 @@ class BaseAgent:
             context_scope_root=workflow.context_scope_root,
         )
         self.agent_runtime.operator_chat_owned = self.operator_chat_owned
+        self.agent_runtime.desired_pane_tool_calls = max(
+            0,
+            workflow.member_tool_call_counts.get(self.get_full_name(), 0),
+        )
         self.agent_runtime.skill_directories = self.mounted_skill_directories()
         self.agent_runtime.bind_terminal_scope(
             terminal_session_name=workflow.terminal_session_name,
@@ -2562,9 +2566,22 @@ class BaseAgent:
         return True
 
     async def set_state(self, state: AgentState) -> None:
-        """Transition `self.state` and update the agent's status badge in the terminal sidebar."""
+        """Transition `self.state` and update the agent's status and step badges in the terminal sidebar."""
         if self.state != state:
             self.state = state
+            if not self.base_workflow.storage_abandoned and not self.agent_runtime.closed:
+                from forersi.workflow_runtimes.inflight_pulse import count_member_tool_calls
+
+                with suppress(OSError, ValueError):
+                    steps = await asyncio.to_thread(
+                        count_member_tool_calls,
+                        self.base_workflow.session_directory,
+                        self.workgroup.workgroup_name,
+                        self.agent_name,
+                        active_files=self.agent_runtime.conversation_files(),
+                    )
+                    self.agent_runtime.desired_pane_tool_calls = steps
+                    self.base_workflow.member_tool_call_counts[self.get_full_name()] = steps
             self.base_workflow.publish_agent_states()
             await self.agent_runtime.publish_agent_state_to_pane(
                 self.base_workflow.effective_sidebar_state(self)

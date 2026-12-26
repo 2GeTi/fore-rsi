@@ -1503,9 +1503,9 @@ fn fore_rsi_sidebar_footer_actions_and_bilingual_chrome() {
             member_row(&en_rows, "designer-1", "waiting").expect("designer-1 row");
         assert_eq!(coordinator_state_x, designer_state_x, "{en_text}");
         assert!(en_rows[designer_row].contains("○ designer-1"), "{en_text}");
-        // A name too long for the space left of the state column is ellipsized; the column holds.
+        // A name too long for the space left of the state column is ellipsized preserving its seat suffix; the column holds.
         let (_, experimenter_state_x) =
-            member_row(&en_rows, "experimente…", "waiting").expect("truncated experimenter row");
+            member_row(&en_rows, "experimen…-2", "waiting").expect("truncated experimenter-2 row");
         assert_eq!(experimenter_state_x, designer_state_x, "{en_text}");
         let en_buf = en_frame.to_ratatui_buffer().expect("english buffer");
         let designer_row = designer_row as u16;
@@ -1643,8 +1643,8 @@ fn fore_rsi_sidebar_footer_actions_and_bilingual_chrome() {
             "{auth_text}"
         );
 
-        // When `forersi_session_dir` is present (`⚙ 账号与预算` visible), `auth_required` routes
-        // `(需登录)` exclusively onto `! 账号与预算 (需登录)` rather than member rows.
+        // When `forersi_session_dir` is present (`⚙ 账号与预算` visible), `auth_required` marks
+        // both the affected seat and `! 账号与预算 (需登录)`.
         state.overlay = None;
         let mut budget_auth_snap = snap.clone();
         budget_auth_snap.panes[0].tokens.push((
@@ -1672,7 +1672,7 @@ fn fore_rsi_sidebar_footer_actions_and_bilingual_chrome() {
         let budget_auth_text = budget_auth_rows.join("\n");
         assert!(
             budget_auth_text.contains("! 账号与预算 (需登录)")
-                && member_row(&budget_auth_rows, "coordinator", "需登录").is_none(),
+                && member_row(&budget_auth_rows, "coordinator", "需登录").is_some(),
             "{budget_auth_text}"
         );
 
@@ -2017,7 +2017,8 @@ fn fore_rsi_sidebar_footer_actions_and_bilingual_chrome() {
         let (pos_7, x_7) = member_row(&expanded_old_rows, "explorer-7", "已退役")
             .or_else(|| member_row(&expanded_old_rows, "explorer-7", "退役"))
             .expect("explorer-7 retired row");
-        let (pos_7_2, x_7_2) = member_row(&expanded_old_rows, "explorer-7-2", "休眠")
+        let (pos_7_2, x_7_2) = member_row(&expanded_old_rows, "explorer-7-2", "已暂停")
+            .or_else(|| member_row(&expanded_old_rows, "explorer-7-2", "暂停"))
             .expect("explorer-7-2 successor row");
         let (pos_8, x_8) = member_row(&expanded_old_rows, "explorer-8", "额度耗尽")
             .or_else(|| member_row(&expanded_old_rows, "explorer-8", "缺额度"))

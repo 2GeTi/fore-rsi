@@ -33,6 +33,7 @@ from loguru import logger
 
 from forersi.agent_runtimes.base_runtime import (
     AGENT_STATE_METADATA_KEY,
+    AGENT_TOOL_CALLS_METADATA_KEY,
     member_pane_key,
     parse_member_pane_key,
 )
@@ -585,13 +586,21 @@ class RemoteSessionMirror:
         workflow_state = str(record.get("state") or WorkflowState.STOPPED.value)
         session_live = workflow_state == WorkflowState.RUNNING.value
         language = read_ui_language(ui_language_path())
-        saved_pairs = await asyncio.to_thread(discover_saved_members, self.mirror_directory)
-        roster = resolve_external_session_member_roster(
-            self.mirror_directory,
-            workflow_state=workflow_state,
-            session_live=session_live,
-            saved_pairs=saved_pairs,
-        )
+
+        def _load_mirror_roster() -> tuple[
+            set[tuple[str, str]],
+            list[tuple[str, str, str, str, str, int]],
+        ]:
+            pairs = discover_saved_members(self.mirror_directory)
+            resolved_roster = resolve_external_session_member_roster(
+                self.mirror_directory,
+                workflow_state=workflow_state,
+                session_live=session_live,
+                saved_pairs=pairs,
+            )
+            return (pairs, resolved_roster)
+
+        saved_pairs, roster = await asyncio.to_thread(_load_mirror_roster)
         console_environment: dict[str, str] = {
             "TERM": os.environ.get("TERM") or "xterm-256color",
         }
@@ -605,7 +614,8 @@ class RemoteSessionMirror:
             agent_name,
             member_state,
             model_badge,
-            *_,
+            _transcript_path,
+            tool_calls,
         ) in roster:
             pane_key = member_pane_key(workgroup_name, agent_name)
             existing_pane = panes_by_key.get(pane_key)
@@ -616,6 +626,7 @@ class RemoteSessionMirror:
             )
             if (
                 (workgroup_name, agent_name) not in saved_pairs
+                and existing_pane is None
                 and not is_live_coordinator
                 and member_state == "retired"
             ):
@@ -640,6 +651,7 @@ class RemoteSessionMirror:
                 hydrate_full_dormant,
                 member_state,
                 model_badge,
+                tool_calls,
                 language,
                 transcript_signature,
             )
@@ -657,6 +669,7 @@ class RemoteSessionMirror:
                 "forersi_group_order": workgroup_order(workgroup_name),
                 "forersi_member": agent_name,
                 AGENT_STATE_METADATA_KEY: member_state,
+                AGENT_TOOL_CALLS_METADATA_KEY: str(max(0, int(tool_calls))),
             }
             try:
                 if attach_live_now:
