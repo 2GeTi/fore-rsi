@@ -213,6 +213,11 @@ class TaskStop:
         """Return whether this stop represents a resumable time, token, or cost budget cap."""
         return self.cause in ("deadline", "budget")
 
+    @property
+    def is_natural_completion(self) -> bool:
+        """Return whether this stop represents a verified goal or stop-condition completion."""
+        return not self.is_budget_limit and self.cause != "operator"
+
 
 # ------------------------------------------------------------------
 # Reference landmark single-source persistence and merged readers

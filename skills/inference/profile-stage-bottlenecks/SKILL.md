@@ -1,78 +1,80 @@
 ---
 name: profile-stage-bottlenecks
-description: Capture stage-separated prefill and decode PyTorch profiler traces across SGLang, vLLM, and TensorRT-LLM, render kernel, overlap-opportunity, and fuse-pattern triage tables against upstream catalogs, recover Python source stacks across Kineto and python_function traces, and compute GEMM Roofline saveable bounds.
+description: Capture and parse stage-separated prefill and decode PyTorch profiler traces on SGLang, vLLM, TensorRT-LLM, or TokenSpeed across CUDA, ROCm, MetaX MACA, and Ascend NPU. Use when attributing GPU kernel hotspots, host dispatch gaps, stream overlap, fusion opportunities, or real environment-variable gates.
 ---
 
-# Stage-Separated Profiler Triage, Fusion Catalog Lookup, and Roofline Attribution
+# Stage-Separated Profiler Triage, Catalog Lookup, and Env-Gate Verification
 
-Use this skill during `#0` baseline profiling and whenever the limiting bottleneck shifts. Work top-down from the frozen serving objective (TTFT, TPOT, or steady-state goodput) to stage-separated timelines before editing any kernel or scheduler flag: a faster kernel on an overlapped or off-critical-path stream is not a faster service.
+All scripts live under `scripts/` relative to this `SKILL.md` directory and run on Python 3.10+ with zero third-party packages.
 
-## 1. Non-negotiable stage-capture invariants
+| Script | Responsibility |
+| --- | --- |
+| `scripts/stage_trace_inventory.py` | Capture stage-split `EXTEND` and `DECODE` eager traces, reconstruct Kineto or MACA `python_function` call stacks, strip first-use compile noise, and compute GEMM Roofline floors |
+| `scripts/analyze_llm_torch_profile.py` | Print three compact Markdown triage tables: kernel source mapping, stream overlap opportunities, and fusion opportunities |
+| `scripts/scan_env_gates.py` | Walk AST function scopes on observed eager call stacks to find reachable environment reads and conditional `if` gates in running source |
+| `scripts/diff_inventory.py` | Compare baseline and variant `op_inventory.csv` or `op_inventory.json` at `family`, `code`, or `row` granularity |
 
-1. Separate prefill (`EXTEND`) from decode (`DECODE`): prefill is typically compute-bound or collective-bound across thousands of tokens, while decode is memory-bandwidth-bound or host-dispatch-bound at small batch sizes. Profiling one mixed prompt hides both limits.
-2. Pair an eager mapping trace with an optional formal graph-on trace: replaying a static device graph (`CUDA Graph`, `HIP Graph`, `MACA Graph`, `ACLGraph`) hides individual kernels inside one graph-launch event and skips Python forward frames. Capture a graph-off mapping pass to recover `kernel -> runtime launch -> cpu_op -> Python file:line:func`, and compare against a graph-on formal pass when diagnosing stream overlap or launch gaps.
-3. Warm up with shape-matched requests and use unique non-cached token sequences (plus cache flush) before arming `/start_profile` so cold JIT compilation (`Triton`, `TileLang`, `TorchInductor`), autotuning (`do_bench`), and unintended prefix-cache hits never pollute the active window.
+## 1. Stage-capture prerequisites
 
-## 2. Run source-attributed Roofline inventory and three-table fusion triage
+1. Separate prefill (`EXTEND`) from decode (`DECODE`): prefill and decode execute distinct kernel families and hit different compute, collective, or memory-bandwidth limits.
+2. Capture an eager mapping pass (`--cuda-graph-backend-decode disabled --cuda-graph-backend-prefill disabled` or `--disable-cuda-graph`): static device graphs collapse all kernels into one graph-launch event without Python forward frames. Pair the eager mapping trace with an optional graph-on formal trace when measuring stream overlap or launch gaps.
+3. Warm up with shape-matched requests, use unique non-cached prompts, and disable or flush prefix caches before arming `/start_profile` so cold JIT compilation, autotuning (`do_bench`), and radix-cache hits do not distort steady-state counts. Always inspect `site-packages` inside the running server environment rather than assuming a local repo checkout matches the deployed version.
 
-All scripts live under `scripts/` and require zero third-party packages:
+## 2. Capture, parse Roofline inventory, and run three-table triage
 
 ```bash
-PROF_DIR="<session>/runtime/skills/skills/profile-stage-bottlenecks"
-
-# A) Capture stage-separated eager traces from SGLang (or pass --engine vllm --no-profile-by-stage)
-python3 "$PROF_DIR/scripts/stage_trace_inventory.py" capture \
+# 1) Capture stage-separated eager traces (pass --engine vllm --no-profile-by-stage for vLLM)
+python3 scripts/stage_trace_inventory.py capture \
   --engine sglang --url http://127.0.0.1:30000 \
-  --out-dir /path/to/traces/base_eager \
+  --out-dir runs/traces/base_eager \
   --num-steps 5 --warmup-requests 2 --prompt-words 1024 --max-new-tokens 16
 
-# B) Recover Kineto or python_function call stacks, host launch gaps, and GEMM Roofline floors
-python3 "$PROF_DIR/scripts/stage_trace_inventory.py" parse /path/to/traces/base_eager \
-  --out-dir /path/to/traces/base_eager/inventory --rank 0 \
+# 2) Recover Python file:line:func stacks, host launch gaps, and GEMM Roofline saveable bounds
+python3 scripts/stage_trace_inventory.py parse runs/traces/base_eager \
+  --out-dir runs/traces/base_eager/inventory --rank 0 \
   --hardware-json '{"name":"target-accel","hbm_gbs":3350,"peak_tops":{"BF16":989,"FP8":1979,"INT8":1979}}'
 
-# C) Render SGLang/vLLM/TensorRT-LLM three-table triage (kernel, overlap-opportunity, fuse-pattern)
-python3 "$PROF_DIR/scripts/analyze_llm_torch_profile.py" \
-  --framework auto --input /path/to/traces/base_eager
+# 3) Print kernel, overlap-opportunity, and fuse-opportunity tables
+#    (for graph-off + graph-on overlap triage, pass --mapping-input DIR_EAGER --formal-input DIR_GRAPH)
+python3 scripts/analyze_llm_torch_profile.py \
+  --framework auto --input runs/traces/base_eager
 ```
 
-For vLLM live capture, launch `vllm serve` with `--profiler-config '{"profiler":"torch","torch_profiler_dir":"/path/to/traces/vllm_map"}'` and pass that exact `--out-dir`. For two-trace overlap triage (graph-off mapping + graph-on formal), pass `--mapping-input <eager_dir> --formal-input <graph_dir>` to `analyze_llm_torch_profile.py`.
+For vLLM live capture, start `vllm serve` with `--profiler-config '{"profiler":"torch","torch_profiler_dir":"runs/traces/vllm_map"}'` and pass that directory as `--out-dir`.
 
-## 3. Attribute the dominant scope and check upstream catalogs before inventing kernels
+## 3. Route the dominant bottleneck before editing code
 
-Classify the top steady-state scopes from `stage_summary.json` and the three triage tables:
+Do not read `references/` upfront. Consult the reference catalogs only when the triage tables expose split adjacent kernels or exposed collective/branch windows:
 
-| Observed Dominant Cost | Physical Reading | Next Diagnostic or Optimization Action |
+| Dominant Signal in `stage_summary.json` / Triage Tables | Physical Cause | Next Step |
 | --- | --- | --- |
-| High `exposed_host_or_bubble_gap_us` (`device_duty_cycle_pct` low) | Accelerator idles waiting on Python dispatch, `.item()` / `.cpu()` syncs, or stream waits | Enable static device graphs, remove host syncs, or overlap scheduler prep before touching kernels |
-| `work_kind == "communication"` dominates `pct_stage_busy` | Exposed collectives (`nccl`, `rccl`, `mccl`, `hccl`) serialize step progress | Check `references/overlap-catalog.md` for custom all-reduce, fused `allreduce_rmsnorm`, or dual-stream shared-expert / routed-expert overlap |
-| Split adjacent kernels (`add + rmsnorm + quant`, `qknorm + rope + kv_store`, `silu_mul + quant`, MoE permute) | Extra DRAM round-trips between producer and consumer ops | Consult `references/fuse-overlap-catalog.md` and `references/vllm-torch-compile-fusions.md` first to see whether a mainline fusion is disabled or shape-gated |
-| Single `compute` kernel with large `saveable_us_max` above `roofline_floor_us_avg` | Suboptimal GEMM/MoE/attention tiling or quantization layout | Extract Rank-0 tensors with `replay-layer-in-seconds` for `<5 s` single-device tuning |
-| `gpu_us_avg` already near `roofline_floor_us_avg` (L1/L2 ceiling reached) | Kernel saturates HBM bandwidth or tensor cores for current bytes/FLOPs | Change total bytes or step count structurally (fused dynamic quantization, KV layout, or block-parallel speculative decoding such as `DFlash2` / `DSpine2` / `MTP`) and estimate end-to-end gain via Amdahl's law `S = 1 / sum(f_i / s_i)` |
+| High `exposed_host_or_bubble_gap_us` (low `device_duty_cycle_pct`) | Host dispatch gaps, `.item()` / `.cpu()` syncs, or Python overhead | Enable device graphs, remove host syncs, or overlap scheduler prep before touching kernels |
+| `work_kind == "communication"` dominates `pct_stage_busy` | Exposed `nccl`, `rccl`, `mccl`, or `hccl` collectives serialize the step | Search `references/overlap-catalog.md` for `allreduce_fusion`, SBO, or dual-stream branch overlap |
+| Split adjacent kernels (`add + rmsnorm + quant`, `qknorm + rope + kv_store`, `silu_mul + quant`) | Redundant DRAM round-trips between producer and consumer ops | Grep `references/fuse-overlap-catalog.md` and `references/vllm-torch-compile-fusions.md` for existing mainline fusions |
+| Single compute kernel with large `saveable_us_max` above `roofline_floor_us_avg` | Suboptimal GEMM, MoE, or attention tiling for current shape/quantization | Snapshot Rank-0 tensors and tune on 1 device in under 5 s |
+| `gpu_us_avg` already near `roofline_floor_us_avg` | Kernel saturates HBM bandwidth or tensor cores for current bytes/FLOPs | Reduce total bytes or step count structurally (quantization layout, KV compression, or speculative decoding) |
 
-## 4. Verify real environment gates and A/B operator diffs
+## 4. Verify real environment gates and A/B call-site diffs
 
-Never trust `environ.py` comments or group headers; inspect the running `site-packages` source and confirm A/B call deltas at `--level code`:
+Section comments in `environ.py` frequently lag behind real `if` guards. Scan the running Python/C++ source tree against observed call stacks and verify A/B dispatch changes at `--level code`:
 
 ```bash
-# Discover all env vars read inside observed eager forward functions (or pass --env-var <NAME>)
-python3 "$PROF_DIR/scripts/scan_env_gates.py" \
-  --inventory /path/to/traces/base_eager/inventory/op_inventory.json \
-  --source-root /path/to/running/sglang_or_plugin --out /path/to/traces/env_leads
+python3 scripts/scan_env_gates.py \
+  --inventory runs/traces/base_eager/inventory/op_inventory.json \
+  --source-root /opt/conda/lib/python3.10/site-packages/sglang \
+  --out runs/traces/env_leads
 
-# Confirm an env flag or patch actually changed kernel dispatch at the target Python call site
-python3 "$PROF_DIR/scripts/diff_inventory.py" \
-  --baseline /path/to/traces/base_eager/inventory/op_inventory.csv \
-  --variant /path/to/traces/variant_eager/inventory/op_inventory.csv \
-  --level code --out /path/to/traces/ab_diff
+python3 scripts/diff_inventory.py \
+  --baseline runs/traces/base_eager/inventory/op_inventory.csv \
+  --variant runs/traces/variant_eager/inventory/op_inventory.csv \
+  --level code --out runs/traces/ab_diff
 ```
 
-## Platform-specific profiler notes
+## Platform notes
 
-- NVIDIA CUDA and AMD ROCm/HIP: Kineto emits `cuda_runtime` / `cuda_driver` or `hip_runtime` launch events with `args.stack` (`cublas`/`cutlass`/`deep_gemm`/`nccl` on CUDA; `rocblas`/`hipblaslt`/`composable_kernel`/`rccl` on ROCm).
-- MetaX MACA (`mx-smi`, `torch 2.10+metax`): `nsys` and `ncu` are absent, and `torch.profiler` (`with_stack=True`) leaves `args.stack` empty while emitting `python_function` (`Python id` / `Python parent id`) and `mtgpu_runtime` events. `stage_trace_inventory.py` recovers full engine and external-plugin stacks via `bisect` containment and classifies `mcblas`, `mctlass`, and `mccl` kernels.
-- Huawei Ascend NPU (`npu-smi`, `torch_npu.profiler`): `AscendCL` / `acl_runtime` launches pair with `aclnnMatmul`, `aclnnQuantMatmul`, `aclnnGroupedMatmul`, and `hccl` / `hcom` collectives; pass `--rank-tag rank` when filenames use `_rank0` suffixes.
+- MetaX MACA (`torch 2.10+metax`): `nsys` and `ncu` are unavailable, and `with_stack=True` emits `python_function` (`Python id` / `Python parent id`) plus `mtgpu_runtime` events instead of `args.stack`. `stage_trace_inventory.py` reconstructs full stacks automatically; ensure `MACA_PATH=/opt/maca` and `/opt/maca/lib:/opt/maca/lib64:/opt/maca/ompi/lib` are in `LD_LIBRARY_PATH`.
+- Huawei Ascend NPU (`torch_npu.profiler`): pairs `AscendCL` / `acl_runtime` launches with `aclnn*` and `hccl` / `hcom` kernels; pass `--rank-tag rank` when trace filenames use `_rank0` suffixes.
 
 ## Attribution
 
-Adapted from Apache-2.0 profiler triage, fusion catalogs, eager stack-recovery, and ceiling-analysis playbooks in `sgl-project/sglang` (`llm-torch-profiler-analysis`), `Truth-Ke/InferRSI-Serving` (`eager`), `InferMatrixLab/InferRSI` (`diagnose-inference-bottleneck`, `performance-ceiling-analysis`), and `Aston-zeal/RSInfer-ascend`.
+Adapted from Apache-2.0 profiler triage, fusion catalogs, and eager stack-recovery playbooks in `sgl-project/sglang` (`llm-torch-profiler-analysis`), `Truth-Ke/InferRSI-Serving` (`sglang-eager-op-inventory`), `InferMatrixLab/InferRSI`, and `Aston-zeal/RSInfer-ascend`.

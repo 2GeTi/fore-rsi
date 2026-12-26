@@ -506,7 +506,7 @@ impl ClientShellState {
         let show_fore_rsi_alert = self.config.fore_rsi
             && self.overlay.is_none()
             && surface.popup.is_none()
-            && layout.mobile_header.is_empty()
+            && (layout.mobile_header.is_empty() || self.mode != ClientShellMode::Navigate)
             && render::sidebar_fore_rsi::has_non_progress_global_alert(snapshot);
         if has_config_diagnostic
             || active_lifecycle.is_some()
@@ -710,6 +710,7 @@ impl ClientShellState {
             self.hits.panes.clear();
             self.hits.pane_splits.clear();
             self.hits.popup = None;
+            self.hits.fore_rsi_alert_detail = Rect::default();
             self.hits.fore_rsi_alert_resume = Rect::default();
             self.hits.fore_rsi_alert_budget = Rect::default();
         }

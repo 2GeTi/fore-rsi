@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sys
 from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from pathlib import Path
@@ -106,6 +107,11 @@ class ForersiMaintainWorkflow(
         try:
             await run_maintenance_subflow(self, workspace_id)
         finally:
+            active_exc = sys.exc_info()[1]
+            if active_exc is not None and not (
+                isinstance(active_exc, asyncio.CancelledError) and self.is_concluding_as_completed()
+            ):
+                self.pausing_on_shutdown = True
             if not watchdog_task.done():
                 watchdog_task.cancel()
             with suppress(asyncio.CancelledError):

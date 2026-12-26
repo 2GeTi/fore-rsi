@@ -171,13 +171,16 @@ class AttachedCheckerSidecar:
             checker.agent_runtime.agent_config.model,
         )
 
-    async def close(self) -> None:
+    async def close(self, *, completed: bool = False) -> None:
         """Shut down the resident `SidecarCheckerWorkflow` cleanly when parent exits."""
         self.closing = True
         sub_wf = self.subworkflow
         if sub_wf is not None:
             sub_wf.attached_close_event.set()
-            sub_wf.request_operator_stop("Parent session closing")
+            if completed:
+                sub_wf.notify_operator_interrupt()
+            else:
+                sub_wf.request_operator_stop("Parent session closing")
         if self.runner_task is not None and not self.runner_task.done():
             with suppress(TimeoutError, asyncio.CancelledError, OSError, RuntimeError):
                 await asyncio.wait_for(self.runner_task, timeout=10.0)

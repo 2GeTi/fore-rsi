@@ -110,14 +110,14 @@ that improve c=16 throughput without regressing c=1 TPOT or GSM8K accuracy.
 
 ## Agent team
 - Explorer (4 total, elastic slots enabled):
-    - 1 general slot on codex (gpt-5.4, high): mount all session skills
-    - 1 first-principles slot on claude (claude-opus-4-6, high): mount only
+    - 1 general slot on codex (gpt-5.4, medium): mount all session skills
+    - 1 first-principles slot on claude (claude-opus-4-6, medium): mount only
       `profile-stage-bottlenecks` and `replay-layer-in-seconds`
-    - 2 specialized slots on codex (gpt-5.4, high) for `kernel-and-attention`
+    - 2 specialized slots on codex (gpt-5.4, medium) for `kernel-and-attention`
       and `scheduler-and-ipc`, mounting matching subsystem skills
 - Experimenter: 1 on codex (gpt-5.4-mini, medium), mounting only
   `cache-compile-and-warm-load`, `hot-reload-live-server`, and `cluster-eval`
-- Checker: 1 on claude (claude-opus-4-6, high)
+- Checker: 1 on claude (claude-opus-4-6, medium)
 - Watchdog: 1 on codex (gpt-5.4-mini, low)
 
 ## Evaluation
@@ -245,7 +245,7 @@ Launch `forersi` interactively once to follow guided terminal sign-in for any un
 
 | `--harness` | Interactive sign-in | Headless API or token variables | Profile directory override |
 | --- | --- | --- | --- |
-| `pi` | Built-in provider selector (subscription OAuth such as Google AI Ultra or ChatGPT Codex, plus API keys) | `PI_API_KEYS` (`provider:key` pool), or single-provider `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `DEEPSEEK_API_KEY`, `OPENROUTER_API_KEY`, `MOONSHOT_API_KEY`, `GEMINI_API_KEY`, `GOOGLE_API_KEY`, `XAI_API_KEY`, `MISTRAL_API_KEY`, `GROQ_API_KEY` | `PI_CODING_AGENT_DIR` |
+| `pi` | Built-in provider selector (subscription OAuth such as Google AI Ultra or ChatGPT Codex, plus API keys) | `PI_API_KEYS` (`provider:key` pool) or provider variables such as `DEEPSEEK_API_KEY` and `OPENROUTER_API_KEY` | `PI_CODING_AGENT_DIR` |
 | `codex` | Browser login, device code, or API key | `OPENAI_API_KEY`, `OPENAI_API_KEYS`, or `codex login --with-api-key` | `CODEX_HOME` |
 | `claude` | Claude subscription or Console OAuth | `ANTHROPIC_API_KEY`, `ANTHROPIC_API_KEYS`, or `CLAUDE_CODE_OAUTH_TOKEN` | `CLAUDE_CONFIG_DIR` |
 | `agy` | Antigravity sign-in (`agy login`) or Gemini API key | `GEMINI_API_KEY`, `GEMINI_API_KEYS`, or `AGY_ADC_AUTH=true` with `gcloud` ADC | Isolated account profiles (file-backed OAuth) |
@@ -356,6 +356,7 @@ While attached to a workspace, the left sidebar footer provides session lifecycl
 | `[+2h & Resume]`, `[+$80 & Resume]`, `[+500M & Resume]` | Extend a reached runtime, USD, or token budget cap and resume in one click |
 | `[Sign in / Switch]` | Re-authenticate or switch to another saved account when sign-in expires or hits a cap |
 | `[○ Auto-resume]` | Wait for a provider-reported quota reset timestamp and resume automatically (matches `--auto-resume-on-quota-reset`) |
+| `[Details]` (or click alert text) | Open the full untruncated pause or fault diagnostic modal with log context, member jump, and clipboard copy |
 
 Pausing a session via `[|| Pause]` (or when a budget or API quota limit pauses execution) halts new LLM turns without running `cleanup_command` against healthy background benchmarks; on resume, `Experimenter` inspects the live PIDs and `artifacts/` outputs directly so long multi-GPU runs are never wasted. Running `forersi stop`, `forersi delete`, double `Ctrl+C`, or `[■ Terminate]` terminates local and remote experiment processes immediately so shared accelerators never leak.
 
@@ -455,7 +456,11 @@ Attach to any active or saved session to explore the live `Work progress` canvas
 
 ### Work progress workspace
 
-The left sidebar lists every agent pane, lifecycle controls, the Accounts & Budgets button, and active or saved inner sessions, while the top-right masthead badge displays cumulative spend alongside active runtime and any configured USD, token, or time budget caps. Both the sidebar and `Work progress` Agent team cards distinguish `running` (executing an LLM turn), `waiting` (0-token event wait on an in-flight background experiment, queued evaluation, blind `Checker` review, or live inner session), and `sleeping` (truly idle with no pending downstream work). Exploration cards place `#ID` on the top border rail, show full node titles up to 64 display cells across one or two balanced lines, and pair total node duration on the status row with a minute-and-hour summary of the Explore, Queue, Experiment, and Review phases that have run. Batch co-leased runs waiting for hardware stay in Queue until their turn starts, and selecting a card displays role attribution, spend, and all phase durations across two header lines on the Proposal and Experiments tabs. Exploration cards list up to three metrics in aligned columns (ordered by `#0`'s condition sequence), each led by its net change against the strongest measured parent (or `#0`), and color every measured row by meaning alone, even on unadopted cards: full `"valid"` evaluations read green when they rise, rose when they drop, and sky when flat, while fast-screen `"reference"` rows stay amber with a rose change on a drop. When a row compares against a parent other than `#0`, a right-hand column adds its semantically colored cumulative change against `#0` (for example `+1.03% #47  +20.8% #0`), and narrow cards fold that column first. A node's `Proposal` page shows its expected targets in the same aligned table as `Experiments`, comparing each target against its parents (strongest first) and `#0`; with several conditions, each condition name gets its own heading line and the numbers stay aligned across conditions, so long condition names never squeeze values into ellipses. Click any sidebar entry to switch panes; selecting a dormant or background member opens a foldable conversation history from Turn 1 with single-line speaker attribution, and selecting the Coordinator of a live child session or `--ssh` remote session connects directly to its native interactive CLI.
+The left sidebar lists every agent pane, session controls, the Accounts & Budgets entry, and any nested inner sessions, while the top-right badge tracks cumulative spend and active runtime against your configured limits. Both the sidebar and the Agent team canvas separate active, standby, and historical seats by color and icon: running turns light up live, members waiting on an experiment or review hold at zero tokens, and paused standby seats stay readable in steel-slate `‖` while permanently rotated-out or finished seats fade out with `·`. Clicking any dormant member opens its foldable conversation transcript from Turn 1, and clicking the Coordinator of a live child or `--ssh` session connects straight to its interactive CLI.
+
+Amber and rose badges mark only the specific seat that hit a quota limit, sign-in prompt, or runtime error, so manual team pauses never look like an alarm wall. When an exception, multi-branch fault, backend login failure, or `--ssh` drop pauses execution, the top alert bar stays compact on one or two lines without pushing the canvas off screen. Click `[Details]` or the alert headline on any terminal pane, or press `d` in `Work progress`, to open the full wrapped diagnostic modal with the trailing `runtime/workflow.log` error block, one-click clipboard copy, and a direct jump to the affected member pane.
+
+Each exploration card places `#ID` on its top border, pairs total node runtime with minute-and-hour durations across Explore, Queue, Experiment, and Review, and keeps co-leased runs waiting for hardware in Queue until execution starts. Cards align up to three metrics in `#0` condition order, leading each row with net gain over the strongest measured parent: full `"valid"` runs appear in green when improved, rose when regressed, and sky when flat, while fast `"reference"` screens stay amber and turn their delta rose on a drop. Rows compared against a non-`#0` parent add a right-hand cumulative delta against `#0` on wide viewports, and the Proposal and Experiments tabs share the same aligned multi-condition table alongside role attribution and spend.
 
 Keyboard shortcuts when `Work progress` is focused:
 
@@ -468,6 +473,7 @@ Keyboard shortcuts when `Work progress` is focused:
 | `x` / `X` | Cycle the Progress charts X-axis across active runtime, step, USD cost, calls, tokens, and compute |
 | `o` / `c` / `m` / `k` | Switch the lower detail pane between Overview, Cost & usage, Message space, and Task knowledge (selecting a card adds Proposal, Experiments, or Watchdog report tabs) |
 | `b` or `a` | Open the Accounts & Budgets modal |
+| `d` | Open or close the full pause and fault diagnostic modal when an alert has extended details |
 | `r` or `R` | Resume a paused or interrupted session from its latest checkpoint, or confirm an in-place conversation refresh when a live idle Coordinator reaches the compaction rotation threshold |
 | `Esc` or `Backspace` | Return from an inner session view to its parent session |
 | `Ctrl+B` then `q` | Detach back to your shell while keeping active agents running |

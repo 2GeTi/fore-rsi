@@ -183,11 +183,20 @@ fn render_header_button(
             .bg(palette.surface0)
             .add_modifier(Modifier::BOLD),
     );
-    if snapshot
-        .agents
-        .iter()
-        .any(|agent| agent.agent_status == crate::api::types::AgentStatus::Blocked)
-    {
+    let fore_rsi_alert_color = config
+        .fore_rsi
+        .then(|| {
+            super::render::sidebar_fore_rsi::fore_rsi_mobile_attention_color(snapshot, palette)
+        })
+        .flatten();
+    let badge_color = fore_rsi_alert_color.or_else(|| {
+        snapshot
+            .agents
+            .iter()
+            .any(|agent| agent.agent_status == crate::api::types::AgentStatus::Blocked)
+            .then_some(palette.red)
+    });
+    if let Some(color) = badge_color {
         put_text(
             buffer,
             area.right().saturating_sub(1),
@@ -197,7 +206,7 @@ fn render_header_button(
                 crate::api::types::AgentStatus::Blocked,
                 config.status_indicators,
             ),
-            Style::default().fg(palette.red).bg(palette.surface0),
+            Style::default().fg(color).bg(palette.surface0),
         );
     }
 }
@@ -239,6 +248,11 @@ fn render_agent_summary(
     snapshot: &ClientShellSnapshot,
     config: &ClientShellConfig,
 ) {
+    if super::render::sidebar_fore_rsi::render_fore_rsi_mobile_summary(
+        buffer, area, snapshot, config,
+    ) {
+        return;
+    }
     use crate::api::types::AgentStatus;
     let counts = [
         (AgentStatus::Blocked, "blocked"),
@@ -379,6 +393,9 @@ pub(super) fn render_mobile_switcher(
     Clear.render(area, buffer);
     buffer.set_style(area, Style::default().bg(palette.panel_bg));
     hits.mobile_switch = Rect::default();
+    hits.fore_rsi_alert_detail = Rect::default();
+    hits.fore_rsi_alert_resume = Rect::default();
+    hits.fore_rsi_alert_budget = Rect::default();
     if area.height <= 2 {
         *scroll = 0;
         put_text(
@@ -610,6 +627,40 @@ fn mobile_items(
             });
         }
     }
+    if let Some(fore_rows) = super::render::sidebar_fore_rsi::collect_fore_rsi_mobile_rows(
+        snapshot,
+        active_endpoint_id,
+        &HashSet::new(),
+        config,
+        content_width,
+    ) {
+        items.extend(fore_rows.into_iter().map(|row| MobileItem {
+            lines: row.lines,
+            background: row.background,
+            target: row.target,
+        }));
+        let menu_title = if super::render::sidebar_fore_rsi::ui_language_is_chinese() {
+            "菜单"
+        } else {
+            "menu"
+        };
+        items.push(MobileItem::section(menu_title, palette));
+        for (index, (label, _)) in super::global_menu::global_menu_items(snapshot, config.fore_rsi)
+            .into_iter()
+            .enumerate()
+        {
+            items.push(MobileItem {
+                lines: vec![Line::from(Span::styled(
+                    format!("  {label}"),
+                    Style::default().fg(palette.overlay1).bg(palette.panel_bg),
+                ))],
+                background: palette.panel_bg,
+                target: Some(ClientMobileTarget::Menu(index)),
+            });
+        }
+        return items;
+    }
+
     let agents = super::aggregate_navigation::aggregate_agent_rows(
         endpoints,
         active_endpoint_id,
@@ -1046,6 +1097,32 @@ impl ClientShellState {
                 if self.focus_or_activate(
                     endpoint_id,
                     ClientEndpointFocusTarget::Pane(pane_id),
+                    outcome,
+                ) {
+                    self.mode = ClientShellMode::Terminal;
+                    self.navigate_workspace_id = None;
+                }
+            }
+            Some(ClientMobileTarget::ForeRsiView {
+                progress_pane_id,
+                root_session_dir,
+                inner_session,
+                default_open,
+            }) => {
+                if let Some(inner) = inner_session.as_deref() {
+                    super::render::sidebar_fore_rsi::expand_inner_session(
+                        &mut self.collapsed_groups,
+                        inner,
+                        default_open,
+                    );
+                }
+                let _ = super::render::sidebar_fore_rsi::request_fore_rsi_view_switch(
+                    &root_session_dir,
+                    inner_session.as_deref(),
+                );
+                if self.focus_or_activate(
+                    self.active_endpoint_id.clone(),
+                    ClientEndpointFocusTarget::Pane(progress_pane_id),
                     outcome,
                 ) {
                     self.mode = ClientShellMode::Terminal;

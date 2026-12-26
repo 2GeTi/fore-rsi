@@ -28,7 +28,11 @@ from forersi.agent_runtimes.account_profiles import (
     record_profile_quota_exhausted,
     select_healthy_backup_profile,
 )
-from forersi.agent_runtimes.base_runtime import MessageDeliveryMode, PromptStartTimeout
+from forersi.agent_runtimes.base_runtime import (
+    PRESERVED_PAUSE_MEMBER_STATES,
+    MessageDeliveryMode,
+    PromptStartTimeout,
+)
 from forersi.agent_runtimes.saved_transcript import list_saved_member_transcript_files
 from forersi.agent_runtimes.tool_mcp import register_agent_tool
 from forersi.agent_runtimes.turn_attribution import (
@@ -2514,12 +2518,25 @@ class BaseAgent:
             )
 
     def promote_paused_entry_state(self) -> None:
-        """Promote a standby `PAUSED` or `QUOTA_EXHAUSTED` entry agent to `READY` when woken."""
-        if self.state.is_paused_like:
+        """Promote a dormant standby entry agent (`PAUSED`/`QUOTA_EXHAUSTED`/`FAILED`/`RETIRED`/`auth_required`) to `READY` when woken."""
+        state_changed = self.state in (
+            AgentState.PAUSED,
+            AgentState.QUOTA_EXHAUSTED,
+            AgentState.FAILED,
+            AgentState.RETIRED,
+        )
+        prior_auth = set(self.base_workflow.auth_required_harnesses)
+        if state_changed:
             self.state = AgentState.READY
+        self.base_workflow.set_harness_auth_required(
+            self.agent_runtime.harness_name,
+            False,
+        )
+        auth_changed = self.base_workflow.auth_required_harnesses != prior_auth
+        if state_changed and not auth_changed:
             self.base_workflow.publish_agent_states()
-            if self.on_entry_activated is not None:
-                self.on_entry_activated()
+        if (state_changed or auth_changed) and self.on_entry_activated is not None:
+            self.on_entry_activated()
 
     async def reset_conversation(self, *, allow_operator_chat_reset: bool = False) -> bool:
         """Archive and reset this member's native conversation at a clean unit-of-work boundary."""
@@ -2670,7 +2687,9 @@ class BaseAgent:
         """Retire or pause the agent, close its native runtime, and release its scheduler slot."""
         self.step_tool_calls = None
         fast = self.base_workflow.shutting_down
-        pausing = fast and bool(self.base_workflow.stop_reason)
+        pausing = fast and (
+            self.base_workflow.pausing_on_shutdown or bool(self.base_workflow.stop_reason)
+        )
         can_preserve_pane = (
             not fast
             and not pausing
@@ -2698,7 +2717,7 @@ class BaseAgent:
                 preserve_retired_pane=preserve_retired_pane,
             )
             if pausing:
-                if self.state != AgentState.QUOTA_EXHAUSTED:
+                if self.state.value not in PRESERVED_PAUSE_MEMBER_STATES:
                     await self.set_state(AgentState.PAUSED)
             else:
                 self.state = AgentState.RETIRED

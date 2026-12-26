@@ -63,9 +63,9 @@ sglang-opt    rsi-default    running         running
 
 | 列名 | 取值与含义 |
 | --- | --- |
-| `WORKFLOW_STATE` | `running`、`completed`、`stopped`、`failed`、`interrupted`（记录为运行中但宿主进程已退出）、`incompatible`（存档损坏或格式不兼容）、`unknown`、`—` |
-| `TERMINAL_SERVER` | `running`、`stopped`、`unavailable`（本地终端服务不可达）、`—` |
-| `REMOTE_STATUS`（仅 `--ssh`） | `running`、`standby`（远端仅开启待命查看视图）、`stopped`、`—` |
+| `WORKFLOW_STATE` | `running`、`completed`、`stopped`、`failed`、`interrupted`（记录为运行中但宿主进程已退出）、`incompatible`（存档损坏或格式不兼容）、`unknown`，未记录时显示占位短横线 |
+| `TERMINAL_SERVER` | `running`、`stopped`、`unavailable`（本地终端服务不可达），未记录时显示占位短横线 |
+| `REMOTE_STATUS`（仅 `--ssh`） | `running`、`standby`（远端仅开启待命查看视图）、`stopped`，未记录时显示占位短横线 |
 
 通过 `--ssh` 远程查看、后台恢复、前景接入或停止远端会话：
 
@@ -84,8 +84,8 @@ forersi stop --ssh gpu-box --session sglang-opt
 
 | 参数 | 默认值 | 说明 |
 | --- | --- | --- |
-| `-h`、`--help` | — | 打印帮助说明并以退出码 `0` 结束 |
-| `--version` | — | 打印当前安装的 `forersi` 版本号并以退出码 `0` 结束 |
+| `-h`、`--help` | 无 | 打印帮助说明并以退出码 `0` 结束 |
+| `--version` | 无 | 打印当前安装的 `forersi` 版本号并以退出码 `0` 结束 |
 | `--session NAME` / `DIR` | `default` | 会话名称（1 到 64 个 ASCII 字母、数字、`.`、`_` 或 `-`，不可为 `help`）或本地会话目录路径 |
 | `--ssh HOST` | 无 | 远程 SSH 主机（`[user@]host` 或 SSH 配置别名），通过增量同步在本地终端渲染界面 |
 | `--output-dir PATH` | `./outputs` | 存放 `<output-dir>/<session>/` 的父目录；相对路径按所在 Git 仓库根目录解析，非 Git 目录按当前目录解析 |

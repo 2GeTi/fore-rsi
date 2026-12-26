@@ -194,13 +194,15 @@ ToastRack, ToastRack:ansi {
     text-style: dim !important;
 }
 #pause-bar {
-    height: 1;
+    layout: horizontal;
+    height: auto;
     margin: 0 2 1 2;
-    padding: 0 1;
-    background: $surface;
+    padding: 0;
+    background: $background;
     color: $text;
     align-vertical: middle;
 }
+#pause-bar.-stacked { layout: vertical; }
 #pause-bar-text {
     width: 1fr;
     min-width: 0;
@@ -210,10 +212,13 @@ ToastRack, ToastRack:ansi {
     text-wrap: nowrap;
     text-overflow: ellipsis;
 }
-#pause-bar > Button,
-#pause-bar > Button:hover,
-#pause-bar > Button:focus,
-#pause-bar > Button.-active {
+#pause-bar.-stacked > #pause-bar-text { width: 100%; }
+#pause-bar-actions { width: auto; height: 1; align-vertical: middle; }
+#pause-bar.-stacked > #pause-bar-actions { width: 100%; align-horizontal: right; }
+#pause-bar-actions > Button,
+#pause-bar-actions > Button:hover,
+#pause-bar-actions > Button:focus,
+#pause-bar-actions > Button.-active {
     width: auto;
     min-width: 0;
     height: 1;
@@ -224,28 +229,17 @@ ToastRack, ToastRack:ansi {
     tint: transparent;
     text-style: bold !important;
 }
-#pause-btn-primary {
-    background: #2563eb !important;
-    color: #ffffff !important;
-    text-style: bold;
-}
-#pause-btn-primary:hover,
-#pause-btn-primary:focus,
-#pause-btn-primary.-active {
+#pause-btn-primary { background: #2563eb !important; color: #ffffff !important; }
+#pause-btn-primary:hover, #pause-btn-primary:focus, #pause-btn-primary.-active {
     background: #1d4ed8 !important;
     color: #ffffff !important;
 }
-.pause-secondary-btn {
-    background: $background !important;
-    color: $text !important;
-    text-style: bold;
-}
-.pause-secondary-btn:hover,
-.pause-secondary-btn:focus,
-.pause-secondary-btn.-active {
+.pause-secondary-btn { background: $background !important; color: $text-muted !important; }
+#pause-btn-details { color: #2f6fed !important; }
+.pause-secondary-btn:hover, .pause-secondary-btn:focus, .pause-secondary-btn.-active,
+#pause-btn-details:hover, #pause-btn-details:focus, #pause-btn-details.-active {
     background: $background !important;
     color: #2f6fed !important;
-    text-style: bold;
 }
 #progress-panels { height: 1fr; }
 #graphs { height: 1fr; padding: 0 2; overflow: hidden; }
@@ -285,6 +279,11 @@ class SelectableBody(Static):
         self.cached_lines: int = 1
         self.cached_visual: Content | None = None
         self.visual_cache: dict[tuple[int, int, bool], tuple[Content, int]] = {}
+
+    @property
+    def link_style(self) -> Style:
+        """Preserve each `@click` span's own semantic foreground color without `$link-color` gray override."""
+        return self.styles.link_style
 
     def set_renderable(
         self,
@@ -795,13 +794,12 @@ def format_action_button(
     action: str,
     color: str = COLOR_BLUE,
 ) -> Text:
-    """Build a crisp bracketed `[label]` clickable Rich action pill with full-span `@click` metadata."""
-    meta = {"@click": action}
-    pill = Text(no_wrap=True)
-    pill.append("[", style=Style(color=color, dim=True, meta=meta))
-    pill.append(label, style=Style(color=color, bold=True, meta=meta))
-    pill.append("]", style=Style(color=color, dim=True, meta=meta))
-    return pill
+    """Build a crisp transparent `[label]` clickable Rich action pill with semantic foreground color."""
+    return Text(
+        f"[{label.strip()}]",
+        style=Style(color=color, bold=True, meta={"@click": action}),
+        no_wrap=True,
+    )
 
 
 def divide_cjk_line(text: str, width: int, *, fold: bool = True) -> list[int]:

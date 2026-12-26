@@ -629,6 +629,7 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
     standalone_one_shot = workflow.attached_parent is None
     while (
         not workflow.shutting_down
+        and not workflow.attached_close_event.is_set()
         and not workflow.stop_requested.is_set()
         and not workflow.task.should_stop
     ):
@@ -1061,11 +1062,15 @@ async def wait_for_watchdog_anomaly(
 
     while (
         not workflow.shutting_down
+        and not workflow.attached_close_event.is_set()
         and not workflow.stop_requested.is_set()
         and not workflow.task.should_stop
     ):
         if parent is not None and (
-            parent.shutting_down or parent.stop_requested.is_set() or parent.task.should_stop
+            workflow.attached_close_event.is_set()
+            or parent.shutting_down
+            or parent.stop_requested.is_set()
+            or parent.task.should_stop
         ):
             return [], ()
 
@@ -1471,7 +1476,11 @@ async def wait_for_watchdog_anomaly(
             if not isinstance(rec, dict) or rec.get("state") != WorkflowState.RUNNING.value:
                 return ["standalone_reference_inspection"], pulses
 
-        wait_events = [workflow.stop_requested.wait(), workflow.operator_interrupt.wait()]
+        wait_events = [
+            workflow.attached_close_event.wait(),
+            workflow.stop_requested.wait(),
+            workflow.operator_interrupt.wait(),
+        ]
         if parent is not None and isinstance(
             parent_wake := getattr(parent, "watchdog_wake", None), asyncio.Event
         ):

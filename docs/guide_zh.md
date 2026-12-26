@@ -108,14 +108,14 @@ python eval.py --output-dir "$ARTIFACTS_DIR"
 
 ## 团队分工
 - Explorer（共 4 槽位，开启弹性并发槽位）：
-    - 1 名通用槽位 codex (gpt-5.4, high)：挂载会话全部技能
-    - 1 名第一性原理槽位 claude (claude-opus-4-6, high)：仅挂载
+    - 1 名通用槽位 codex (gpt-5.4, medium)：挂载会话全部技能
+    - 1 名第一性原理槽位 claude (claude-opus-4-6, medium)：仅挂载
       `profile-stage-bottlenecks` 与 `replay-layer-in-seconds`
-    - 2 名专项槽位 codex (gpt-5.4, high)：分别聚焦 `kernel-and-attention`
+    - 2 名专项槽位 codex (gpt-5.4, medium)：分别聚焦 `kernel-and-attention`
       与 `scheduler-and-ipc`，挂载对应子系统技能
 - Experimenter：1 名 codex (gpt-5.4-mini, medium)，仅挂载
   `cache-compile-and-warm-load`、`hot-reload-live-server` 与 `cluster-eval`
-- Checker：1 名 claude (claude-opus-4-6, high)
+- Checker：1 名 claude (claude-opus-4-6, medium)
 - Watchdog：1 名 codex (gpt-5.4-mini, low)
 
 ## 评测命令
@@ -243,7 +243,7 @@ ForeRSI 原生调度 Pi、OpenAI Codex、Claude Code 与 Google Antigravity 四�
 
 | 后端参数 | 前景交互登录方式 | 无头环境常用凭据变量 | 配置目录覆盖变量 |
 | --- | --- | --- | --- |
-| `pi` | 内置供应商选择界面（支持 Google AI Ultra、ChatGPT Codex 等订阅 OAuth 与各家 API Key） | `PI_API_KEYS`（`provider:key` 多密钥池），或单供应商 `OPENAI_API_KEY`、`ANTHROPIC_API_KEY`、`DEEPSEEK_API_KEY`、`OPENROUTER_API_KEY`、`MOONSHOT_API_KEY`、`GEMINI_API_KEY`、`GOOGLE_API_KEY`、`XAI_API_KEY`、`MISTRAL_API_KEY`、`GROQ_API_KEY` | `PI_CODING_AGENT_DIR` |
+| `pi` | 内置供应商选择界面（支持 Google AI Ultra、ChatGPT Codex 等订阅 OAuth 与各家 API Key） | `PI_API_KEYS`（`provider:key` 多密钥池）或 `DEEPSEEK_API_KEY`、`OPENROUTER_API_KEY` 等单供应商变量 | `PI_CODING_AGENT_DIR` |
 | `codex` | 浏览器登录、设备码或 API Key | `OPENAI_API_KEY`、`OPENAI_API_KEYS` 或先执行 `codex login --with-api-key` | `CODEX_HOME` |
 | `claude` | Claude 订阅账号或 Console OAuth | `ANTHROPIC_API_KEY`、`ANTHROPIC_API_KEYS` 或 `CLAUDE_CODE_OAUTH_TOKEN` | `CLAUDE_CONFIG_DIR` |
 | `agy` | Antigravity 登录（`agy login`）或 Gemini Key | `GEMINI_API_KEY`、`GEMINI_API_KEYS`，或设 `AGY_ADC_AUTH=true` 使用 `gcloud` ADC | 面板多账号隔离目录（文件令牌） |
@@ -354,6 +354,7 @@ forersi --session nightly-run
 | `[+2h 并恢复]`、`[+$80 并恢复]`、`[+500M 并恢复]` | 遇到时长、美元或 Token 预算上限暂停时，一键追加额度并立即续跑 |
 | `[去登录 / 换号]` | 登录态失效或单账号限流时，直接打开账号面板完成登录或切换备选账号 |
 | `[○ 自动续跑]` | 开启后在服务商返回的确定性额度重置时刻到期后自动恢复，与命令行 `--auto-resume-on-quota-reset` 对应 |
+| `[详情]`（或点击顶部告警文字） | 按需展开未截断的完整暂停或异常原因、日志尾部摘录、报错成员定位与一键复制面板 |
 
 点击 `[|| 暂停]` 或因触达预算、API 额度上限进入暂停时，系统只停止发起新的模型回合，不会触发 `cleanup_command` 强杀正在健康运行的后台压测；恢复运行后，`Experimenter` 会直接检查原进程与已落盘的 `artifacts/` 结果，避免多卡长实验因暂停或换号作废。显式执行 `forersi stop`、`forersi delete`、连按两次 `Ctrl+C` 或点击 `[■ 终止]` 时，则会立即终止本地与远端实验进程以释放加速卡。
 
@@ -453,7 +454,11 @@ forersi resume --session /data/runs/sglang-round1
 
 ### Work progress 界面与快捷键
 
-左侧边栏列出所有角色对话窗格、运行状态按钮、账号与预算入口，以及内嵌或关联的子会话列表；右上角状态徽标同步展示累计花费、活跃运行时长及已配置的费用、Token 或时间预算上限。左侧边栏与 `Work progress` 的 Agent 团队拓扑卡片会明确区分 `运行中`（当前正在执行大模型回合）、`等待中`（零 Token 挂起等待后台在途实验、排队评测、独立 `Checker` 盲审或运行中的内层子会话唤醒）与 `休眠`（名下无任何在途等待工作的真正空闲态）。探索图节点卡片将 `#ID` 收进顶框左导轨，用一到两行完整展示 32 个汉字以内的节点标题，在状态栏给出节点总耗时，并在下方按分钟与小时单行列出已发生的探索、排队、实验与审查耗时。当前活跃阶段在卡片上高亮显示，批量共租中等待硬件空闲的候场节点归入排队计时，选中卡片后可在方案页与实验页顶部查看角色归属、花费与五项阶段总时间。探索图节点卡片按 `#0` 声明的统一工况顺序，把最多三项指标排成对齐的几列，每行先给出相对最强已测父节点（或 `#0`）的净涨跌幅，并且只靠颜色表达含义，未采纳节点也一样：全量 `"valid"` 评测上升为绿色、下降为玫红、持平为青色，`"reference"` 快筛数值保持琥珀色，下降时涨跌幅转为玫红。当这一行比较的父节点不是 `#0` 时，最右侧还会按同一套配色对齐列出相对 `#0` 的累计变化（例如 `+1.03% #47  +20.8% #0`），卡片变窄时这一列最先收起。节点方案页的预期目标与实验数据页使用同一种对齐表格，依次对比各父节点（最强的排在最前）和 `#0`；多个工况时工况名单独占一行标题，各工况下的数值列上下严格对齐，再长的工况名也不会把数值挤成省略号。点击侧栏任意条目即可切换窗格：点击休眠或后台成员可从第 1 轮起按单行说话人前缀折叠浏览完整对话与工具记录，选中运行中的子会话或 `--ssh` 远端会话的 Coordinator 时则会按需直连其原生交互终端。
+左侧边栏列出所有成员窗格、运行控制按钮、账号与预算入口以及关联的子会话，右上角徽标实时对照预算上限显示累计花费与活跃运行时长。侧边栏与 Agent 团队视图用统一的颜色和图标区分在岗与历史席位：正在推理的席位保持高亮，零 Token 等待实验或盲审结果的席位显示为等待态，会话暂停时仍在编制的待命席位以沉稳钢蓝灰 `‖` 保持清晰可读，因上下文轮换或会话完结退出的历史席位则连同 `·` 一并淡化。点击任意休眠成员可从第 1 轮起折叠浏览完整对话与工具记录，点击运行中子会话或 `--ssh` 远端会话的 Coordinator 则直接接入其实时交互终端。
+
+琥珀色与玫红标记只落在真正触发额度耗尽、待登录或运行报错的源头席位上，手动暂停整支团队时界面依然安静清爽。当代码异常、并发多分支故障、CLI 登录失效或 `--ssh` 断流导致暂停时，顶部提示栏保持一到两行紧凑排布，不挤占下方工作区。在任意终端窗格点击告警标题或 `[详情]`，或在 `Work progress` 按 `d`，即可打开完整折行的诊断弹窗，查看未截断原因与 `runtime/workflow.log` 尾部错误摘录，并支持一键复制或直跳报错成员窗格。
+
+探索图每张节点卡片在顶框标注 `#ID`，在状态行旁按分钟与小时列出已发生的探索、排队、实验和审查耗时，批量共租中候场的节点在轮到硬件前计入排队时间。卡片按 `#0` 的工况顺序对齐展示最多三项指标，每行优先列出相对最强已测父节点的净变化：全量 `"valid"` 评测提升为绿色、回退为玫红、持平为青色，快筛 `"reference"` 数据保持琥珀色并在回退时将涨跌幅标为玫红。父节点不是 `#0` 时，宽屏卡片右侧会附列相对 `#0` 的累计变化；选中卡片后，下方方案页与实验数据页共用同一套多工况对齐表格，并在页首汇总角色归属、花费与各阶段耗时。
 
 在 `Work progress` 焦点下可直接使用的快捷键：
 
@@ -466,6 +471,7 @@ forersi resume --session /data/runs/sglang-round1
 | `x` / `X` | 在进展曲线页循环切换活跃时间、评测步数、美元花费、调用次数、Token 与实验算力横轴 |
 | `o` / `c` / `m` / `k` | 在下方详情区切换概览、成本与用量、消息空间与任务知识库（选中节点卡片时额外展示方案、实验或巡查报告页） |
 | `b` 或 `a` | 打开账号与预算管理面板 |
+| `d` | 当会话存在完整暂停或故障说明时，打开或关闭完整异常与暂停诊断弹窗 |
 | `r` 或 `R` | 从断点恢复已暂停或意外中断的会话；当运行中且空闲的 Coordinator 达到多次压缩换新水位时，按 `R` 可在确认后原位无损换新对话窗口 |
 | `Esc` 或 `Backspace` | 从子会话视图返回上一级父会话 |
 | `Ctrl+B` 松开再按 `q` | 退回当前 Shell 并保持运行中的团队继续在后台工作 |

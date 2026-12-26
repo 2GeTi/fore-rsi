@@ -7,12 +7,10 @@ from __future__ import annotations
 
 import json
 import re
-import sqlite3
 import time
 from collections.abc import Mapping
 from contextlib import suppress
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Any, Literal
 
 from forersi.agent_runtimes.account_profiles import extract_quota_reset_hint
@@ -31,20 +29,17 @@ from forersi.reporting import (
     improvement_percent,
     relative_improvement_percent,
 )
-from forersi.sessions.manager import resolve_session_storage
 from forersi.utils.text import contains_cjk
 from forersi.workflow_runtimes.experiment_report import ExperimentMetricResult
 from forersi.workflow_runtimes.exploration_pool import (
     ExplorationItem,
     ExplorationItemStatus,
-    ExplorationPool,
 )
 from forersi.workflow_runtimes.quota_recovery import (
     AUTH_STOP_KEYWORDS,
     QUOTA_AUTO_RESUME_GRACE_SECONDS,
     ROLLING_QUOTA_KEYWORDS,
     format_compact_eta_seconds,
-    inspect_paused_session_quota_state,
     parse_quota_stop_actor_and_model,
 )
 
@@ -57,11 +52,13 @@ __all__ = [
     "COLOR_LIME",
     "COLOR_ROSE",
     "COLOR_SKY",
+    "COLOR_SLATE",
     "STATUS_STYLES",
     "DisplayStatus",
     "GainTier",
     "PauseDiagnostic",
     "classify_measurement_gain",
+    "clean_model_label",
     "compact_metric_unit",
     "compact_node_owner_badge",
     "display_harness_badge",
@@ -108,6 +105,27 @@ class PauseDiagnostic:
     reset_eta: str | None = None
     quota_reset_due: bool = False
     auto_resume_ready: bool = False
+    full_detail: str = ""
+    actor_member: str | None = None
+    has_more_detail: bool = False
+
+    @property
+    def accent_color(self) -> str:
+        """Return semantic border/headline color matching `self.kind` and quota readiness."""
+        if self.kind == "fault":
+            return COLOR_ROSE
+        if self.kind == "quota" and self.quota_reset_due:
+            return COLOR_GREEN
+        if self.kind in ("quota", "auth", "budget", "deadline"):
+            return COLOR_AMBER
+        return COLOR_SLATE
+
+    @property
+    def glyph(self) -> str:
+        """Return single-cell leading status glyph (`●`, `■`, or `!`)."""
+        if self.kind == "quota" and self.quota_reset_due:
+            return "●"
+        return "■" if self.kind in ("budget", "deadline") else "!"
 
 
 COLOR_BLUE = "#2f6fed"
@@ -117,6 +135,7 @@ COLOR_LIME = "#65a30d"
 COLOR_AMBER = "#c27803"
 COLOR_ROSE = "#e11d48"
 COLOR_LAVENDER = "#7c3aed"
+COLOR_SLATE = "#64748b"
 
 ACTIVE_STATUSES: frozenset[DisplayStatus] = frozenset(
     {
@@ -202,6 +221,10 @@ DEPLOYED_INNER_SUMMARY_RE = re.compile(r"^Deployed onto inner session `?([^`.]+?
 AUDITING_NODES_SUMMARY_RE = re.compile(r"^Auditing (\d+) node\(s\) in `?([^`.]+?)`?\.?$")
 MEMBER_INDEX_SUFFIX_RE = re.compile(r"^(.+?)([-_]\d+)$")
 AUTO_WORKGROUP_RE = re.compile(r"^workgroup-\d+$")
+_FAULT_BRANCH_SPLIT_RE = re.compile(r"(?m)^(?=\[\d+/\d+\]\s)")
+ACTOR_MEMBER_TOKEN_RE = re.compile(
+    r"(?<![A-Za-z0-9_./-])([a-z][a-z0-9_-]{1,31})/([a-z][a-z0-9_]*(?:-\d+)*)(?![A-Za-z0-9_./-])"
+)
 
 
 def measurement_parent_gains(
@@ -496,7 +519,10 @@ def resolve_node_role_model(
         return clean_model_label(direct)
 
     if role == "explorer" and item.reused_from:
-        return resolve_cached_reference_model(app, item.reused_from)
+        reference_models: Mapping[str, str] | None = getattr(app, "reference_models", None)
+        return clean_model_label(
+            reference_models.get(item.reused_from) if reference_models is not None else None
+        )
 
     raw_agent_name = {
         "explorer": item.explorer_name,
@@ -905,6 +931,21 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Refresh now [R]": "立即刷新 [R]",
     "Cancel [Esc]": "取消 [Esc]",
     "Refreshing {agent} conversation in place…": "正在原位刷新 {agent} 对话窗口…",
+    "Details": "详情",
+    "Details [d]": "详情 [d]",
+    "Pause & fault diagnostics": "异常与暂停诊断",
+    "Show full reason": "展开完整原因",
+    "Collapse": "收起",
+    "Copy details": "复制详情",
+    "Copy [c]": "复制 [c]",
+    "Close [Esc]": "关闭 [Esc]",
+    "Open {member} →": "定位 {member} →",
+    "Open inner session →": "进入子会话 →",
+    "Inner session": "关联子会话",
+    "Associated member": "关联成员",
+    "Workflow log": "运行日志",
+    "Recent workflow.log error excerpt": "workflow.log 尾部异常摘录",
+    "Copied full diagnostic details": "已复制完整诊断信息",
 }
 
 
@@ -928,25 +969,136 @@ def summarize_pause_reason(
     paused_at_epoch: float | None = None,
     now_epoch: float | None = None,
     auto_resume_enabled: bool = False,
-    session_directory: Path | None = None,
+    quota_inspection: tuple[float | None, bool] | None = None,
+    task_stop_evidence: str | None = None,
+    ssh_disconnect_error: str | None = None,
 ) -> PauseDiagnostic | None:
     """Classify and localize why a session is currently paused, stopped, or failed."""
+    is_zh = language == "zh"
+    if ssh_disconnect_error and (stripped_ssh := ssh_disconnect_error.strip()):
+        ssh_target, remote_name, ssh_err = "", "", stripped_ssh
+        if stripped_ssh.startswith("{"):
+            with suppress(json.JSONDecodeError, TypeError, ValueError):
+                if isinstance(parsed := json.loads(stripped_ssh), dict):
+                    ssh_target = str(parsed.get("ssh_target") or "").strip()
+                    remote_name = str(parsed.get("remote_session") or "").strip()
+                    ssh_err = str(parsed.get("error") or "").strip() or stripped_ssh
+        badge = f" ({ssh_target})" if ssh_target else ""
+        title = f"SSH 远端连接已断开{badge}" if is_zh else f"SSH stream disconnected{badge}"
+        clean_err = " ".join(ssh_err.split())
+        short_err = clean_err if len(clean_err) <= 44 else f"{clean_err[:41]}..."
+        short = f"{title}{'：' if is_zh else ': '}{short_err}" if short_err else title
+        detail = (
+            f"{clean_err}（后台正在自动尝试重连）。"
+            if is_zh
+            else f"{clean_err} (reconnecting in background)."
+        )
+        note = (
+            "本机查看器正在后台退避重连，远端会话与实验不会因本机断流而终止。"
+            if is_zh
+            else "The local viewer is retrying the SSH stream in the background; remote execution continues undisturbed."
+        )
+        cmd = (
+            f"\n{'手动重连命令：' if is_zh else 'Manual reconnect command: '}forersi --ssh {ssh_target} --session {remote_name}"
+            if (ssh_target and remote_name)
+            else ""
+        )
+        return PauseDiagnostic(
+            "fault",
+            "interrupted",
+            short,
+            title,
+            detail,
+            detail,
+            full_detail=f"{ssh_err}\n\n{note}{cmd}".strip(),
+            has_more_detail=True,
+        )
+
     if state_value in (None, "running", "unknown"):
         return None
-    is_zh = language == "zh"
-    raw = " ".join((task_stop_reason or stop_reason or "").split()).strip()
+
+    primary_raw = task_stop_reason or stop_reason or ""
+    raw_blocks: list[str] = []
+    for candidate in (primary_raw, stop_reason if task_stop_reason else None, task_stop_evidence):
+        if (
+            candidate
+            and (cleaned := _clean_multiline_diagnostics(candidate))
+            and not any(cleaned in b for b in raw_blocks)
+        ):
+            raw_blocks.append(cleaned)
+    raw_multiline = "\n\n".join(raw_blocks)
+    raw = " ".join(primary_raw.split()).strip()
     lower = raw.lower()
+    fault_branches = [
+        " ".join(branch.split()).lower()
+        for branch in _FAULT_BRANCH_SPLIT_RE.split(primary_raw.strip())
+        if branch.strip()
+    ] or ([lower] if lower else [])
     clean_raw = strip_raw_json_diagnostics(raw)
+    detected_actor = extract_pause_actor_member(raw_multiline or raw)
+
+    def _diag(
+        kind: PauseKind,
+        sidebar_token: str,
+        short_masthead: str,
+        title: str,
+        detail: str,
+        toast: str | None = None,
+        *,
+        exhausted_model: str | None = None,
+        reset_eta: str | None = None,
+        quota_reset_due: bool = False,
+        auto_resume_ready: bool = False,
+        actor_override: str | None = None,
+        trivial: bool = False,
+    ) -> PauseDiagnostic:
+        resolved_toast = detail if toast is None else toast
+        has_extra = bool(
+            raw_multiline and not trivial and raw_multiline not in (detail, short_masthead)
+        )
+        if kind == "fault":
+            full_body = (
+                f"{raw_multiline}\n\n{detail}"
+                if (raw_multiline and raw_multiline not in detail)
+                else (raw_multiline or detail)
+            )
+        elif has_extra:
+            full_body = (
+                f"{detail}\n\n{'原始说明：' if is_zh else 'Raw diagnostic:'}\n{raw_multiline}"
+            )
+        else:
+            full_body = detail
+        has_more = not trivial and bool(
+            kind == "fault"
+            or "\n" in full_body
+            or len(clean_raw) > 52
+            or "..." in short_masthead
+            or (task_stop_evidence and task_stop_evidence.strip())
+        )
+        return PauseDiagnostic(
+            kind,
+            sidebar_token,
+            short_masthead,
+            title,
+            detail,
+            resolved_toast,
+            exhausted_model=exhausted_model,
+            reset_eta=reset_eta,
+            quota_reset_due=quota_reset_due,
+            auto_resume_ready=auto_resume_ready,
+            full_detail=full_body.strip(),
+            actor_member=actor_override or detected_actor,
+            has_more_detail=has_more,
+        )
 
     if task_stop_cause == "deadline":
         title = "运行时间已达上限" if is_zh else "Time budget reached"
-        short = "运行时间已达上限" if is_zh else "Time budget reached"
         detail = (
             "已达到设定的运行时间上限。"
             if is_zh
             else (clean_raw or "Configured time limit reached.")
         )
-        return PauseDiagnostic("deadline", "stopped_deadline", short, title, detail, detail)
+        return _diag("deadline", "stopped_deadline", title, title, detail)
 
     if task_stop_cause == "budget":
         title = "预算已达上限" if is_zh else "Cost / token budget reached"
@@ -956,13 +1108,11 @@ def summarize_pause_reason(
             if is_zh
             else (clean_raw or "Configured cost or token budget reached.")
         )
-        return PauseDiagnostic("budget", "stopped_budget", short, title, detail, detail)
+        return _diag("budget", "stopped_budget", short, title, detail)
 
     if task_stop_cause == "condition":
         title = "已达标停止" if is_zh else "Stop condition met"
-        return PauseDiagnostic(
-            "condition", "stopped_condition", title, title, clean_raw or title, clean_raw or title
-        )
+        return _diag("condition", "stopped_condition", title, title, clean_raw or title)
 
     if state_value == "completed":
         title = "任务已完成" if is_zh else "Session completed"
@@ -971,168 +1121,188 @@ def summarize_pause_reason(
             if (is_zh and not contains_cjk(clean_raw))
             else (clean_raw or title)
         )
-        return PauseDiagnostic("completed", "completed", title, title, msg, msg)
+        return _diag(
+            "completed",
+            "completed",
+            title,
+            title,
+            msg,
+            trivial=not raw_multiline or ("\n" not in raw_multiline and len(clean_raw) <= 52),
+        )
 
-    if "per-harness budget reached" in lower or any(kw in lower for kw in ROLLING_QUOTA_KEYWORDS):
+    if fault_branches and all(
+        "per-harness budget reached" in branch or any(kw in branch for kw in ROLLING_QUOTA_KEYWORDS)
+        for branch in fault_branches
+    ):
         member, model = parse_quota_stop_actor_and_model(raw)
-        reset_due = False
-        auto_resume_ready = False
         is_user_harness_cap = "per-harness budget reached" in lower
         current_epoch = time.time() if now_epoch is None else now_epoch
-        deterministic_reset: float | None = None
-        switched_ready = False
-        if not is_user_harness_cap and paused_at_epoch is not None and paused_at_epoch > 0.0:
-            _, deterministic_reset, switched_ready = inspect_paused_session_quota_state(
-                session_directory,
-                stop_reason=raw,
-                paused_at=paused_at_epoch,
-                now_epoch=current_epoch,
-            )
+        _ = paused_at_epoch
+        deterministic_reset, switched_ready = (
+            (None, False) if (is_user_harness_cap or quota_inspection is None) else quota_inspection
+        )
 
+        eta: str | None = None
+        reset_due = switched_ready
+        auto_resume_ready = auto_resume_enabled if switched_ready else False
+        if not switched_ready:
+            if deterministic_reset is not None:
+                rem = deterministic_reset - current_epoch
+                if rem <= 0.0:
+                    reset_due = True
+                    auto_resume_ready = (
+                        (-rem) >= QUOTA_AUTO_RESUME_GRACE_SECONDS if auto_resume_enabled else False
+                    )
+                else:
+                    eta = format_compact_eta_seconds(rem)
+            elif not is_user_harness_cap:
+                eta = extract_quota_reset_hint(raw, now=current_epoch)
+
+        actor_zh = format_member_actor_zh(member) if is_zh else ""
+        who = (
+            (f"{actor_zh} 使用的 {model}" if (actor_zh and model) else (model or "当前模型"))
+            if is_zh
+            else (f"{model} on {member}" if (member and model) else (model or "Active model"))
+        )
+        m_name = model or ("当前模型" if is_zh else "Active model")
         if switched_ready:
-            if is_zh:
-                title = "备用账号已就绪"
-                short = "备用账号已就绪，可恢复运行"
-                detail = "当前后端已切换到可用账号，可直接恢复运行。"
-                toast = "已切换到可用账号，可从断点恢复运行。"
-            else:
-                title = "Healthy account active"
-                short = "Healthy account active; ready to resume"
-                detail = "Switched to a healthy account; ready to resume."
-                toast = "Healthy account active; ready to resume."
-            return PauseDiagnostic(
-                "quota",
-                "paused_quota_ready",
-                short,
-                title,
-                detail,
-                toast,
-                exhausted_model=model or None,
-                reset_eta=None,
-                quota_reset_due=True,
-                auto_resume_ready=auto_resume_enabled,
-            )
-
-        if deterministic_reset is not None:
-            remaining_seconds = deterministic_reset - current_epoch
-            if remaining_seconds <= 0.0:
-                reset_due = True
-                auto_resume_ready = (
-                    (-remaining_seconds) >= QUOTA_AUTO_RESUME_GRACE_SECONDS
-                    if auto_resume_enabled
-                    else False
-                )
-                eta = None
-            else:
-                eta = format_compact_eta_seconds(remaining_seconds)
-        else:
-            eta = None if is_user_harness_cap else extract_quota_reset_hint(raw, now=current_epoch)
-
-        if reset_due:
-            if is_zh:
-                title = "模型额度重置时间已到"
-                short = f"{model} 额度预计已重置" if model else "额度预计已重置"
-                actor_zh = format_member_actor_zh(member)
-                who = (
-                    f"{actor_zh} 使用的 {model}" if (actor_zh and model) else (model or "当前模型")
-                )
-                if auto_resume_enabled:
-                    detail = f"{who} 预计额度重置时间已到，正在自动尝试恢复…"
-                    toast = f"{model or '当前模型'} 预计额度重置时间已到，正在从断点恢复运行…"
-                else:
-                    detail = f"{who} 预计额度重置时间已到。"
-                    toast = f"{model or '当前模型'} 预计额度重置时间已到，可恢复运行。"
-            else:
-                title = "Quota reset window reached"
-                short = f"{model} quota reset ready" if model else "Quota reset ready"
-                who = f"{model} on {member}" if (member and model) else (model or "Active model")
-                if auto_resume_enabled:
-                    detail = f"{who} passed its quota reset window; auto-resuming…"
-                    toast = f"{model or 'Active model'} quota reset window reached; resuming…"
-                else:
-                    detail = f"{who} passed its quota reset window."
-                    toast = f"{model or 'Active model'} quota reset window reached."
-            return PauseDiagnostic(
-                "quota",
-                "paused_quota_ready",
-                short,
-                title,
-                detail,
-                toast,
-                exhausted_model=model or None,
-                reset_eta=None,
-                quota_reset_due=True,
-                auto_resume_ready=auto_resume_ready,
-            )
-
-        if is_zh:
-            title = "当前模型额度已用尽"
-            eta_part = f"（约 {eta} 后重置）" if eta else ""
-            short = f"{model} 额度已用尽{eta_part}" if model else f"当前模型额度已用尽{eta_part}"
-            actor_zh = format_member_actor_zh(member)
-            who = f"{actor_zh} 使用的 {model}" if (actor_zh and model) else (model or "当前模型")
-            detail = f"{who} 达到额度上限{eta_part}。"
-            toast = f"{model or '当前模型'} 额度尚未重置{eta_part}，可换号或切换模型。"
-        else:
-            title = "Model quota reached"
-            eta_part = f" (resets in {eta})" if eta else ""
+            title = "备用账号已就绪" if is_zh else "Healthy account active"
             short = (
-                f"{model} quota reached{eta_part}" if model else f"Model quota reached{eta_part}"
+                "备用账号已就绪，可恢复运行" if is_zh else "Healthy account active; ready to resume"
             )
-            who = f"{model} on {member}" if (member and model) else (model or "Active model")
-            detail = f"{who} hit its quota limit{eta_part}."
-            toast = f"Out of quota: {model or 'active model'}{eta_part}."
-        return PauseDiagnostic(
+            detail = (
+                "当前后端已切换到可用账号，可直接恢复运行。"
+                if is_zh
+                else "Switched to a healthy account; ready to resume."
+            )
+            toast = "已切换到可用账号，可从断点恢复运行。" if is_zh else short + "."
+        elif reset_due:
+            title = "模型额度重置时间已到" if is_zh else "Quota reset window reached"
+            short = (
+                (f"{model} 额度预计已重置" if model else "额度预计已重置")
+                if is_zh
+                else (f"{model} quota reset ready" if model else "Quota reset ready")
+            )
+            detail = (
+                (
+                    f"{who} 预计额度重置时间已到，正在自动尝试恢复…"
+                    if auto_resume_enabled
+                    else f"{who} 预计额度重置时间已到。"
+                )
+                if is_zh
+                else (
+                    f"{who} passed its quota reset window; auto-resuming…"
+                    if auto_resume_enabled
+                    else f"{who} passed its quota reset window."
+                )
+            )
+            toast = (
+                (
+                    f"{m_name} 预计额度重置时间已到，正在从断点恢复运行…"
+                    if auto_resume_enabled
+                    else f"{m_name} 预计额度重置时间已到，可恢复运行。"
+                )
+                if is_zh
+                else (
+                    f"{m_name} quota reset window reached; resuming…"
+                    if auto_resume_enabled
+                    else f"{m_name} quota reset window reached."
+                )
+            )
+        else:
+            title = "当前模型额度已用尽" if is_zh else "Model quota reached"
+            eta_part = (f"（约 {eta} 后重置）" if is_zh else f" (resets in {eta})") if eta else ""
+            short = (
+                (f"{model} 额度已用尽{eta_part}" if model else f"{title}{eta_part}")
+                if is_zh
+                else (f"{model} quota reached{eta_part}" if model else f"{title}{eta_part}")
+            )
+            detail = (
+                f"{who} 达到额度上限{eta_part}。"
+                if is_zh
+                else f"{who} hit its quota limit{eta_part}."
+            )
+            toast = (
+                f"{m_name} 额度尚未重置{eta_part}，可换号或切换模型。"
+                if is_zh
+                else f"Out of quota: {model or 'active model'}{eta_part}."
+            )
+
+        return _diag(
             "quota",
-            "paused_quota",
+            "paused_quota_ready" if reset_due else "paused_quota",
             short,
             title,
             detail,
             toast,
             exhausted_model=model or None,
-            reset_eta=eta,
+            reset_eta=None if reset_due else eta,
+            quota_reset_due=reset_due,
+            auto_resume_ready=auto_resume_ready,
+            actor_override=member or detected_actor,
         )
 
-    if any(kw in lower for kw in AUTH_STOP_KEYWORDS):
+    if fault_branches and all(
+        any(kw in branch for kw in AUTH_STOP_KEYWORDS) for branch in fault_branches
+    ):
         title = "需要完成账号登录" if is_zh else "Sign-in required"
         detail = (
             "当前运行后端需要登录授权。" if is_zh else "The active backend requires authentication."
         )
-        return PauseDiagnostic("auth", "paused_auth", title, title, detail, detail)
+        return _diag("auth", "paused_auth", title, title, detail)
 
-    if (
-        task_stop_cause == "operator"
-        or not raw
+    is_standard_operator_msg = (
+        not raw
+        or lower in ("paused from ui", "stopped from ui", "paused by user", "stopped by user")
         or lower.startswith(("paused by ", "stopped by user", "paused from ui", "stopped from ui"))
-    ):
+    )
+    if task_stop_cause == "operator" or is_standard_operator_msg:
         is_term = task_stop_cause == "operator"
-        tok = "stopped" if is_term else "paused"
-        if is_zh:
-            title = "已手动终止" if is_term else "已暂停"
-            detail = "会话已手动终止。" if is_term else "会话处于暂停待命状态。"
-        else:
-            title = "Terminated" if is_term else "Paused"
-            detail = "Session terminated by operator." if is_term else "Session is paused."
-        return PauseDiagnostic("operator", tok, title, title, detail, detail)
-
-    if any(
-        kw in lower
-        for kw in (
-            "server_not_running",
-            "turn interrupted",
-            "failed to submit",
-            "connection reset",
-            "broken pipe",
+        title = (
+            ("已手动终止" if is_term else "已暂停")
+            if is_zh
+            else ("Terminated" if is_term else "Paused")
         )
+        detail = (
+            ("会话已手动终止。" if is_term else "会话处于暂停待命状态。")
+            if is_zh
+            else ("Session terminated by operator." if is_term else "Session is paused.")
+        )
+        has_custom_note = bool(
+            raw_multiline
+            and not is_standard_operator_msg
+            and ("\n" in raw_multiline or len(clean_raw) > 52)
+        )
+        return _diag(
+            "operator",
+            "stopped" if is_term else "paused",
+            title,
+            title,
+            detail,
+            trivial=not has_custom_note,
+        )
+
+    if fault_branches and all(
+        any(
+            kw in branch
+            for kw in (
+                "server_not_running",
+                "turn interrupted",
+                "failed to submit",
+                "connection reset",
+                "broken pipe",
+            )
+        )
+        for branch in fault_branches
     ):
         sidebar_tok = "interrupted" if state_value == "interrupted" else "paused_fault"
-        if is_zh:
-            title = "终端连接曾中断"
-            detail = "终端重连期间中断了当前轮次，已完成节点与检查点均完好保留。"
-        else:
-            title = "Workspace connection interrupted"
-            detail = "An in-flight agent turn was interrupted on terminal disconnect; checkpoints are intact."
-        return PauseDiagnostic("fault", sidebar_tok, title, title, detail, detail)
+        title = "终端连接曾中断" if is_zh else "Workspace connection interrupted"
+        detail = (
+            "终端重连期间中断了当前轮次，已完成节点与检查点均完好保留。"
+            if is_zh
+            else "An in-flight agent turn was interrupted on terminal disconnect; checkpoints are intact."
+        )
+        return _diag("fault", sidebar_tok, title, title, detail)
 
     sidebar_tok = (
         "failed"
@@ -1140,18 +1310,42 @@ def summarize_pause_reason(
         else ("interrupted" if state_value == "interrupted" else "paused_fault")
     )
     title = "运行异常暂停" if is_zh else "Paused on runtime error"
-    short_raw = clean_raw if len(clean_raw) <= 56 else f"{clean_raw[:53]}..."
-    short = (f"{title}：{short_raw}" if is_zh else f"{title}: {short_raw}") if short_raw else title
+    first_line = (
+        strip_raw_json_diagnostics(raw_multiline.splitlines()[0]) if raw_multiline else clean_raw
+    ) or clean_raw
+    extra_count = max(0, len(raw_multiline.splitlines()) - 1) if raw_multiline else 0
+    suffix = (
+        (f" (+{extra_count} 项)" if is_zh else f" (+{extra_count} more)") if extra_count else ""
+    )
+    cap = max(28, 56 - len(suffix))
+    short_raw = first_line if len(first_line) <= cap else f"{first_line[: cap - 3]}..."
+    sep = "：" if is_zh else ": "
+    short = f"{title}{sep}{short_raw}{suffix}" if short_raw else title
     if is_zh:
-        if clean_raw and contains_cjk(clean_raw):
-            detail = f"{clean_raw}（检查点已保存）。"
-        elif clean_raw:
-            detail = f"异常原因：{clean_raw}（检查点已保存）。"
-        else:
-            detail = "运行过程中遇到临时异常，检查点已保存。"
+        prefix = "" if (not clean_raw or contains_cjk(clean_raw)) else "异常原因："
+        detail = (
+            f"{prefix}{first_line}（检查点已保存）。"
+            if clean_raw
+            else "运行过程中遇到临时异常，检查点已保存。"
+        )
     else:
-        detail = f"{clean_raw} (checkpoint saved)." if clean_raw else "Paused on runtime error."
-    return PauseDiagnostic("fault", sidebar_tok, short, title, detail, detail)
+        detail = f"{first_line} (checkpoint saved)." if clean_raw else "Paused on runtime error."
+    note = (
+        "检查点已保存，修复或确认后可直接恢复运行。"
+        if is_zh
+        else "Checkpoint saved; ready to resume once inspected."
+    )
+    return PauseDiagnostic(
+        "fault",
+        sidebar_tok,
+        short,
+        title,
+        detail,
+        detail,
+        full_detail=(f"{raw_multiline}\n\n{note}" if raw_multiline else detail).strip(),
+        actor_member=detected_actor,
+        has_more_detail=True,
+    )
 
 
 # ------------------------------------------------------------------
@@ -1209,103 +1403,6 @@ def resolve_node_author_name(item: ExplorationItem | None) -> str:
     return ""
 
 
-def resolve_cached_reference_model(app: Any, reused_from: str) -> str:
-    """Look up a reused node's original creator model from sibling `<output_dir>/<ref_session>` once."""
-    cache: dict[str, str] | None = getattr(app, "reference_model_cache", None)
-    if cache is None:
-        cache = {}
-        with suppress(AttributeError):
-            app.reference_model_cache = cache
-    if reused_from in cache:
-        return cache[reused_from]
-
-    result = ""
-    session_dir: Path | None = getattr(app, "session_directory", None)
-    if session_dir is not None:
-        output_root = session_dir.parent
-        current_reference = reused_from
-        visited: set[str] = set()
-        for _ in range(4):
-            if current_reference in visited:
-                break
-            visited.add(current_reference)
-            reference_session, separator, reference_id = current_reference.rpartition(" #")
-            if not separator or not reference_session.strip() or not reference_id.strip():
-                break
-            reference_name = reference_session.strip()
-            reference_dir = output_root / reference_name
-            if not reference_dir.is_dir():
-                with suppress(OSError):
-                    reference_dir = (
-                        resolve_session_storage(reference_name, output_root) / reference_name
-                    )
-            if not reference_dir.is_dir():
-                break
-            source_item: ExplorationItem | None = None
-            with suppress(OSError, sqlite3.Error, ValueError):
-                source_item = ExplorationPool(reference_dir, read_only=True).get(
-                    reference_id.strip()
-                )
-            if source_item is None:
-                break
-            if source_item.explorer_model:
-                result = clean_model_label(source_item.explorer_model)
-                break
-            if source_item.reused_from:
-                current_reference = source_item.reused_from
-                continue
-            if source_item.explorer_name:
-                result = read_saved_agent_model(
-                    reference_dir, source_item.workgroup_name, source_item.explorer_name
-                )
-            break
-    cache[reused_from] = result
-    return result
-
-
-def read_saved_agent_model(
-    session_dir: Path,
-    workgroup_name: str | None,
-    agent_name: str,
-) -> str:
-    """Read `(workgroup_name, agent_name)`'s primary model from a saved session directory."""
-    wg_hint, bare_agent = split_member_reference(agent_name)
-    agent_candidates = {bare_agent, agent_name.strip()} - {""}
-    effective_wg = workgroup_name or wg_hint or None
-    with suppress(OSError, ValueError):
-        states = json.loads((session_dir / "runtime" / "agent_states.json").read_text("utf-8"))
-        for entry in states.get("members", ()):
-            if (
-                isinstance(entry, dict)
-                and entry.get("agent") in agent_candidates
-                and (not effective_wg or entry.get("workgroup") == effective_wg)
-                and (raw := str(entry.get("model") or "").strip())
-            ):
-                return clean_model_label(raw)
-    with suppress(OSError, ValueError):
-        usage = json.loads((session_dir / "runtime" / "usage.json").read_text("utf-8"))
-        for entry in usage.get("members", ()):
-            if (
-                isinstance(entry, dict)
-                and entry.get("agent") in agent_candidates
-                and (not effective_wg or entry.get("workgroup") == effective_wg)
-            ):
-                by_model = entry.get("by_model")
-                if isinstance(by_model, dict) and by_model:
-                    best = max(
-                        by_model.items(),
-                        key=lambda kv: (
-                            int(kv[1].get("total_tokens", 0)) if isinstance(kv[1], dict) else 0
-                        ),
-                    )[0]
-                    if best:
-                        return clean_model_label(str(best))
-                models = entry.get("models")
-                if isinstance(models, list) and models and models[0]:
-                    return clean_model_label(str(models[0]))
-    return ""
-
-
 def format_member_actor_zh(raw_member: str) -> str:
     """Format `explorers/explorer-7` or `global/coordinator` into natural Chinese (`探索者 explorer-7`)."""
     _, agent = split_member_reference(raw_member)
@@ -1320,6 +1417,36 @@ def format_member_actor_zh(raw_member: str) -> str:
 
 def strip_raw_json_diagnostics(raw: str) -> str:
     """Remove raw JSON RPC payloads and ephemeral terminal pane IDs from user-facing messages."""
-    no_json = re.sub(r"\{[^{}]*(?:\{[^{}]*\}[^{}]*)*\}", "", raw)
-    no_term = re.sub(r"\bterm_[0-9_a-zA-Z]+\b", "", no_json)
-    return " ".join(no_term.split()).strip(" :;,-")
+    return " ".join(_clean_multiline_diagnostics(raw).split()).strip(" :;,-")
+
+
+def _clean_multiline_diagnostics(raw: str) -> str:
+    """Strip ephemeral terminal pane IDs and raw JSON RPC blobs while preserving multi-line structure."""
+    if not raw or not raw.strip():
+        return ""
+    no_term = re.sub(r"\bterm_[0-9_a-zA-Z]+\b", "", raw.replace("\r\n", "\n").replace("\r", "\n"))
+    cleaned_lines: list[str] = []
+    for line in no_term.splitlines():
+        stripped = re.sub(r"\{[^{}\n]*(?:\{[^{}\n]*\}[^{}\n]*)*\}", "", line).rstrip()
+        if stripped.strip():
+            cleaned_lines.append(stripped)
+        elif cleaned_lines and cleaned_lines[-1] != "":
+            cleaned_lines.append("")
+    return "\n".join(cleaned_lines).strip()
+
+
+def extract_pause_actor_member(raw_text: str) -> str | None:
+    """Extract a canonical `<workgroup>/<agent>` team member identifier from raw pause/fault text."""
+    if not raw_text:
+        return None
+    for match in ACTOR_MEMBER_TOKEN_RE.finditer(raw_text):
+        workgroup, agent = match.group(1), match.group(2)
+        if (
+            workgroup == "global"
+            or workgroup in WORKGROUP_NAMES_EN
+            or bool(AUTO_WORKGROUP_RE.match(workgroup))
+            or (workgroup.endswith("s") and "-" in agent and agent.rsplit("-", 1)[-1].isdigit())
+        ):
+            return f"{workgroup}/{agent}"
+    quota_member, _ = parse_quota_stop_actor_and_model(raw_text)
+    return quota_member if (quota_member and "/" in quota_member) else None

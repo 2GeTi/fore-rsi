@@ -160,15 +160,34 @@ pub(in crate::client::shell) fn has_workflow_agent_panes(snapshot: &ClientShellS
     })
 }
 
+pub(super) fn is_paused_or_stopped_workflow_status(status: Option<&str>) -> bool {
+    matches!(
+        status,
+        Some(
+            "paused"
+                | "paused_quota"
+                | "paused_quota_ready"
+                | "paused_auth"
+                | "paused_fault"
+                | "stopped"
+                | "stopped_budget"
+                | "stopped_deadline"
+                | "interrupted"
+                | "failed"
+        )
+    )
+}
+
 /// Return whether any workflow-managed pane owns a live agent in an active execution state.
 pub(in crate::client::shell) fn has_active_workflow_agents(snapshot: &ClientShellSnapshot) -> bool {
-    match workflow_status_token(snapshot) {
-        Some("running" | "pausing" | "stopping") => return true,
-        Some(
-            "paused" | "stopped" | "stopped_budget" | "stopped_deadline" | "stopped_condition"
-            | "completed" | "failed" | "interrupted",
-        ) => return false,
-        _ => {}
+    let wf_status = workflow_status_token(snapshot);
+    if matches!(wf_status, Some("running" | "pausing" | "stopping")) {
+        return true;
+    }
+    if is_paused_or_stopped_workflow_status(wf_status)
+        || matches!(wf_status, Some("completed" | "stopped_condition"))
+    {
+        return false;
     }
     snapshot.panes.iter().any(|pane| {
         if token(&pane.tokens, INNER_SESSION_TOKEN).is_some() {
@@ -494,6 +513,7 @@ pub(super) struct InnerCatalogEntry<'a> {
     pub(super) name: &'a str,
     pub(super) node_badge: &'a str,
     pub(super) live: bool,
+    pub(super) completed: bool,
 }
 
 pub(super) fn root_session_dir_for(snapshot: &ClientShellSnapshot) -> Option<Cow<'_, str>> {
@@ -546,6 +566,13 @@ pub(in crate::client::shell) fn request_fore_rsi_open_budget(
     root_session_dir: &str,
 ) -> std::io::Result<()> {
     write_runtime_request(root_session_dir, ".view-request", b"open_budget\n")
+}
+
+/// Write `<root_session_dir>/runtime/.view-request` (`open_alert_detail`) to pop open `PauseDetailModal`.
+pub(in crate::client::shell) fn request_fore_rsi_open_alert_detail(
+    root_session_dir: &str,
+) -> std::io::Result<()> {
+    write_runtime_request(root_session_dir, ".view-request", b"open_alert_detail\n")
 }
 
 /// Write `<root_session_dir>/runtime/.view-request` (`resume_alert`) to trigger 1-click alert recovery.
@@ -644,15 +671,17 @@ pub(super) fn parse_inner_catalog(snapshot: &ClientShellSnapshot) -> Vec<InnerCa
         };
         let name = raw_name.trim();
         let live_flag = raw_live.trim();
-        if name.is_empty() || !matches!(live_flag, "0" | "1") {
+        if name.is_empty() || !matches!(live_flag, "0" | "1" | "2") {
             continue;
         }
         let node_badge = raw_badge.trim();
         let live = live_flag == "1";
+        let completed = live_flag == "2";
         entries.push(InnerCatalogEntry {
             name,
             node_badge,
             live,
+            completed,
         });
     }
     entries

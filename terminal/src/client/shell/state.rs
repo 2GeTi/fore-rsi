@@ -83,6 +83,12 @@ pub(super) enum ClientMobileTarget {
         endpoint_id: ClientEndpointId,
         pane_id: String,
     },
+    ForeRsiView {
+        progress_pane_id: String,
+        root_session_dir: String,
+        inner_session: Option<String>,
+        default_open: bool,
+    },
     Menu(usize),
 }
 
@@ -140,6 +146,7 @@ pub(super) struct ShellHitMap {
     pub(super) sidebar_pause: Rect,
     pub(super) sidebar_finish: Rect,
     pub(super) sidebar_budget: Rect,
+    pub(super) fore_rsi_alert_detail: Rect,
     pub(super) fore_rsi_alert_resume: Rect,
     pub(super) fore_rsi_alert_budget: Rect,
     pub(super) sidebar_detach: Rect,

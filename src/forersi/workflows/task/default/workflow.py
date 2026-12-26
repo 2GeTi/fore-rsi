@@ -102,9 +102,7 @@ from forersi.workflow_runtimes.turn1_briefing import (
 )
 from forersi.workflow_runtimes.turn_errors import (
     AgentKickedTurnError,
-    AgentTurnError,
     archive_and_reset_git_workspace,
-    first_recoverable_fault,
     snapshot_git_workspace_patch,
 )
 from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
@@ -296,45 +294,6 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
     # Primary lifecycle entry points and offline session recovery
     # ------------------------------------------------------------------
 
-    async def run(self, workspace_id: str) -> WorkflowState:
-        """Execute `BaseWorkflow.run`, pausing resumably on recoverable faults, and flush `report.md`.
-
-        Called by `WorkflowRunner.run()`. Persists `checkpoint.json`, `agent_states.json`, and
-        `report.md` / `usage.json` on exit; returns `WorkflowState.STOPPED` when paused by fault so
-        `forersi resume` can continue cleanly without losing in-flight progress.
-        """
-        paused_by_fault = False
-        try:
-            try:
-                return await super().run(workspace_id)
-            except* AgentTurnError as faults:
-                recoverable = first_recoverable_fault(faults)
-                if recoverable is None and self.task.current_task is None:
-                    raise
-                first_fault = recoverable or faults.exceptions[0]
-                if not self.stop_reason:
-                    self.stop_reason = str(first_fault)
-                self.report_outcome = self.report_outcome or self.stop_reason
-                logger.error("Workflow paused on runtime/quota fault: {}", first_fault)
-                paused_by_fault = True
-                self.save_checkpoint()
-        finally:
-            if paused_by_fault:
-                self.publish_agent_states(paused_all=True)
-            if not self.standby and not self.storage_abandoned:
-                if self.task.current_task is not None:
-                    await self.publish_task_report(
-                        outcome=self.report_outcome
-                        or (self.task.recorded_stop.reason if self.task.recorded_stop else None)
-                        or self.stop_reason
-                    )
-                else:
-                    self.flush_usage(
-                        active_seconds=self.task.elapsed_seconds,
-                        items=self.exploration_pool.list(),
-                    )
-        return WorkflowState.STOPPED
-
     async def run_workflow(self, workspace_id: str) -> Literal[WorkflowState.STOPPED] | None:
         """Coordinate startup intake, standby/resume, dynamic worker pools, and attached sidecars.
 
@@ -487,6 +446,8 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                     task_handle.cancel()
             await asyncio.gather(stop_waiter, *active_handles, return_exceptions=True)
             active_exc = sys.exc_info()[1]
+            if active_exc is not None:
+                self.pausing_on_shutdown = True
             cancelled_hard_stop = (
                 isinstance(active_exc, asyncio.CancelledError) and not self.standby
             )
@@ -506,7 +467,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                     requeue=task_stop is None or task_stop.is_budget_limit,
                 )
             await self.promotion_hooks.drain()
-            await self.checker_sidecar.close()
+            await self.checker_sidecar.close(completed=self.is_concluding_as_completed(active_exc))
 
         return await self.finalize_run_outcome()
 

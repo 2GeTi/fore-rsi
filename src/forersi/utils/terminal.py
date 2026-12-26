@@ -674,7 +674,7 @@ def clip_dormant_text_for_argv(
     dormant_text: str,
     max_chars: int = ARGV_DORMANT_TEXT_CHAR_CAP,
 ) -> str:
-    """Clip `dormant_text` to `max_chars` preserving line-0 header and whole OSC-777 lines."""
+    """Clip `dormant_text` to `max_chars` preserving line-0 header, Turn-1 head, and latest tail."""
     if len(dormant_text) <= max_chars:
         return dormant_text
     lines = dormant_text.splitlines()
@@ -682,22 +682,42 @@ def clip_dormant_text_for_argv(
         return ""
     header_count = 2 if len(lines) >= 2 and not lines[1] else 1
     header_lines = lines[:header_count]
+    body_lines = lines[header_count:]
     header_block = "\n".join(header_lines)
     remaining_budget = max_chars - len(header_block) - 2
-    if remaining_budget <= 0:
+    if remaining_budget <= 0 or not body_lines:
         return header_lines[0][:max_chars]
+
+    notice = "\x1b[0;2m…\x1b[0m"
+    head_cap = remaining_budget // 5 if remaining_budget >= 240 else 0
+    selected_head: list[str] = []
+    head_chars = 0
+    head_end = 0
+    while head_end < len(body_lines) and head_cap > 0:
+        addition = len(body_lines[head_end]) + 1
+        if head_chars + addition > head_cap:
+            break
+        selected_head.append(body_lines[head_end])
+        head_chars += addition
+        head_end += 1
+
+    tail_budget = remaining_budget - head_chars - (len(notice) + 1 if selected_head else 0)
     selected_tail: list[str] = []
     used_chars = 0
-    for line in reversed(lines[header_count:]):
+    for idx in range(len(body_lines) - 1, head_end - 1, -1):
+        line = body_lines[idx]
         addition = len(line) + 1
-        if used_chars + addition > remaining_budget:
-            if not selected_tail and not line.startswith("\x1b]777;fold;"):
-                selected_tail.append(line[-remaining_budget:])
+        if used_chars + addition > tail_budget:
+            if not selected_tail and tail_budget > 0 and not line.startswith("\x1b]777;fold;"):
+                selected_tail.append(line[-tail_budget:])
             break
         selected_tail.append(line)
         used_chars += addition
     selected_tail.reverse()
-    return "\n".join([*header_lines, *selected_tail]) + "\n"
+
+    if selected_head and (len(selected_head) + len(selected_tail)) < len(body_lines):
+        return "\n".join([*header_lines, *selected_head, notice, *selected_tail]) + "\n"
+    return "\n".join([*header_lines, *selected_head, *selected_tail]) + "\n"
 
 
 async def open_keepalive_rpc_connection(socket_path: Path) -> TerminalRpcConnection:

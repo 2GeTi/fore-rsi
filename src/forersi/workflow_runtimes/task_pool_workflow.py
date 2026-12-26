@@ -46,6 +46,7 @@ from forersi.agent_runtimes.usage import (
     collect_session_usage,
     format_token_count,
     format_usd,
+    normalize_short_harness,
     save_session_usage,
 )
 from forersi.config import (
@@ -265,6 +266,32 @@ class TaskPoolWorkflow(BaseWorkflow):
             self.exploration_pool.on_settled = self.request_workspace_reclamation
         self.knowledge_base.on_update = self.request_report_refresh
 
+    def has_owned_exploration_pool(self) -> bool:
+        """Return `True` when this workflow owns its local session `ExplorationPool` and reports."""
+        return self.owns_exploration_pool and getattr(self, "attached_parent", None) is None
+
+    def on_turn_fault_pause(self, stop_reason: str) -> None:
+        """Latch `report_outcome` and save `checkpoint.json` when pausing on a recoverable turn fault."""
+        self.report_outcome = self.report_outcome or stop_reason
+        self.save_checkpoint()
+
+    async def after_run_teardown(self) -> None:
+        """Flush `<session>/report.md` or `<session>/runtime/usage.json` after member sessions close."""
+        if self.standby or self.storage_abandoned:
+            return
+        if self.task.current_task is not None and self.has_owned_exploration_pool():
+            outcome_text = (
+                self.report_outcome
+                or (self.task.recorded_stop.reason if self.task.recorded_stop else None)
+                or self.stop_reason
+            )
+            await self.publish_task_report(outcome=outcome_text)
+        else:
+            self.flush_usage(
+                active_seconds=self.task.elapsed_seconds,
+                items=(self.exploration_pool.list() if self.has_owned_exploration_pool() else ()),
+            )
+
     def on_session_knowledge_bases_refreshed(self) -> None:
         """Refresh `self.knowledge_base.builtin_roots`, `runtime/workflow.json`, and `report.md` after dynamic knowledge-base snapshotting."""
         if hasattr(self, "knowledge_base"):
@@ -292,36 +319,61 @@ class TaskPoolWorkflow(BaseWorkflow):
         saved_coordinator_name: str | None = None,
     ) -> CoordinatorT:
         """Start `coordinator_class` live, or mount dormant standby panes when `self.standby` is set."""
+        from forersi.agent_runtimes import get_agent_runtime_class
         from forersi.agent_runtimes.saved_transcript import mount_saved_member_panes
+        from forersi.workflow_runtimes.member_state_snapshot import (
+            read_preserved_pause_member_states,
+        )
 
+        is_completed_standby = self.standby and self.prior_state == WorkflowState.COMPLETED
         if self.standby:
             expected_coord = saved_coordinator_name or coordinator_class.role_name.lower()
-            base_coord_key = member_pane_key(
-                self.workgroups.global_workgroup.workgroup_name, expected_coord
-            )
+            global_wg = self.workgroups.global_workgroup.workgroup_name
+            base_coord_key = member_pane_key(global_wg, expected_coord)
             coord_key = (
                 f"forersi.inner.{self.subworkflow_pane_prefix}.{base_coord_key}"
                 if self.subworkflow_pane_prefix
                 else base_coord_key
             )
             await self.focus_work_progress_if_viewing_key(coord_key)
+            preserved_states = read_preserved_pause_member_states(self.runtime_directory)
+            if is_completed_standby:
+                preserved_states = {
+                    pair: st for pair, st in preserved_states.items() if st == "failed"
+                }
+            prior_coord_state = preserved_states.get((global_wg, expected_coord))
+            if prior_coord_state == "failed":
+                coord_initial_state = AgentState.FAILED
+            elif is_completed_standby:
+                coord_initial_state = AgentState.RETIRED
+            elif prior_coord_state == "quota_exhausted":
+                coord_initial_state = AgentState.QUOTA_EXHAUSTED
+            else:
+                coord_initial_state = AgentState.PAUSED
+                if prior_coord_state == "auth_required":
+                    entry_harness = normalize_short_harness(
+                        get_agent_runtime_class(self.default_agent_config.harness).harness_name
+                    )
+                    if entry_harness:
+                        self.auth_required_harnesses.add(entry_harness)
             coordinator, _ = await asyncio.gather(
                 self.start_entry_agent(
                     coordinator_class,
                     workspace_id,
                     focus_pane=False,
                     dormant=True,
-                    initial_state=AgentState.PAUSED,
+                    initial_state=coord_initial_state,
                 ),
                 mount_saved_member_panes(
                     self.terminal_session_name,
                     self.session_directory,
                     workspace_id,
-                    paused_members=self.paused_checkpoint_members(),
-                    role_configs=self.saved_standby_role_configs(),
-                    skip_members=(
-                        (self.workgroups.global_workgroup.workgroup_name, expected_coord),
+                    paused_members=(
+                        set() if is_completed_standby else self.paused_checkpoint_members()
                     ),
+                    member_states=preserved_states or None,
+                    role_configs=self.saved_standby_role_configs(),
+                    skip_members=((global_wg, expected_coord),),
                     inner_session_name=self.subworkflow_pane_prefix,
                 ),
             )
@@ -358,7 +410,10 @@ class TaskPoolWorkflow(BaseWorkflow):
             coordinator.agent_name
         )
         if self.standby:
-            self.publish_agent_states(paused_all=True)
+            if is_completed_standby:
+                self.publish_agent_states(completed_all=True)
+            else:
+                self.publish_agent_states(paused_all=True)
         else:
             self.save_checkpoint()
             self.publish_agent_states()
@@ -416,7 +471,7 @@ class TaskPoolWorkflow(BaseWorkflow):
                 )
 
     def on_standby_coordinator_activated(self) -> None:
-        """Greet and orient the user when clicking the dormant `PAUSED` Coordinator wakes it to `READY`."""
+        """Greet and orient the user when clicking a dormant standby Coordinator wakes it to `READY`."""
         if (
             self.shutting_down
             or self.active_event.is_set()
@@ -425,6 +480,7 @@ class TaskPoolWorkflow(BaseWorkflow):
                 self.task.current_task is None
                 and self.task.recorded_stop is None
                 and not self.stop_reason
+                and self.prior_state != WorkflowState.COMPLETED
             )
         ):
             return
@@ -977,7 +1033,10 @@ class TaskPoolWorkflow(BaseWorkflow):
         if self.coordinator is not None and self.coordinator.state in (
             AgentState.PAUSED,
             AgentState.QUOTA_EXHAUSTED,
+            AgentState.FAILED,
+            AgentState.RETIRED,
         ):
+            self.set_harness_auth_required(self.coordinator.agent_runtime.harness_name, False)
             await self.coordinator.set_state(AgentState.READY)
         self.was_activated = True
         self.active_event.set()
@@ -1006,6 +1065,21 @@ class TaskPoolWorkflow(BaseWorkflow):
                 if not waiter.done():
                     waiter.cancel()
             await asyncio.gather(*waiters, return_exceptions=True)
+
+    def is_concluding_as_completed(
+        self,
+        active_exception: BaseException | None = None,
+    ) -> bool:
+        """Return whether this workflow is concluding naturally (`COMPLETED`) rather than pausing."""
+        if (
+            self.pausing_on_shutdown
+            or active_exception is not None
+            or self.operator_pause_reason is not None
+            or bool(self.stop_reason)
+        ):
+            return False
+        task_stop = self.task.recorded_stop
+        return task_stop is not None and task_stop.is_natural_completion
 
     def before_finish_operator_stop(self) -> None:
         """Run subclass preparation before recording a terminal operator `TaskStop`."""
@@ -1182,12 +1256,23 @@ class TaskPoolWorkflow(BaseWorkflow):
                                 "with `submit_task`."
                             )
                     if self.coordinator is not None:
+                        await self.coordinator.agent_runtime.activate_for_viewer()
+                        self.set_harness_auth_required(
+                            self.coordinator.agent_runtime.harness_name,
+                            False,
+                        )
                         if self.coordinator.state in (
                             AgentState.PAUSED,
                             AgentState.QUOTA_EXHAUSTED,
+                            AgentState.FAILED,
+                            AgentState.RETIRED,
                         ):
                             await self.coordinator.set_state(AgentState.READY)
-                        await self.coordinator.agent_runtime.activate_for_viewer()
+                        else:
+                            self.publish_agent_states()
+                            await self.coordinator.agent_runtime.publish_agent_state_to_pane(
+                                self.effective_sidebar_state(self.coordinator)
+                            )
                         terminal_id = self.coordinator.agent_runtime.terminal_id
                         if terminal_id is not None:
                             await run_terminal(
@@ -1195,9 +1280,10 @@ class TaskPoolWorkflow(BaseWorkflow):
                                 self.coordinator.agent_runtime.terminal_session_name,
                                 capture_output=True,
                             )
-                        self.subflow_tasks.create_task(
-                            self.prompt_coordinator_for_resume_decision()
-                        )
+                        if not self.resume_guidance_sent:
+                            self.subflow_tasks.create_task(
+                                self.prompt_coordinator_for_resume_decision()
+                            )
                 finally:
                     request_file.unlink(missing_ok=True)
             if await self.should_exit_unattached_standby(is_active=self.active_event.is_set()):

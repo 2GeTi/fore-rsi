@@ -51,6 +51,7 @@ from .i18n import (
     COLOR_LAVENDER,
     COLOR_ROSE,
     COLOR_SKY,
+    COLOR_SLATE,
     format_model_effort_badge,
 )
 from .resource_status import read_resource_telemetry
@@ -133,6 +134,7 @@ class AgentTeamGraph(VirtualizedCardCanvas[TeamPlacedCard]):
         *,
         live: bool,
         completed: bool = False,
+        standby_live: bool = False,
     ) -> None:
         """Partition pools data-driven into columns, bake cards, route collaboration wires, and flush."""
         old_size = (self.canvas_width, self.canvas_height)
@@ -184,6 +186,7 @@ class AgentTeamGraph(VirtualizedCardCanvas[TeamPlacedCard]):
                 width=CTRL_WIDTH,
                 live=live,
                 completed=completed,
+                standby_live=standby_live,
                 review_count=reports_by_agent.get(entry_member.agent, 0),
                 in_aux_pool=False,
             )
@@ -519,11 +522,14 @@ class AgentTeamGraph(VirtualizedCardCanvas[TeamPlacedCard]):
             member.effort,
             max_cells=max(8, width - 5),
         )
-        base_glyph = (
-            "✕"
-            if eff_state == "failed"
-            else ("!" if eff_state in ("auth_required", "quota_exhausted") else "○")
-        )
+        base_glyph = {
+            "failed": "✕",
+            "auth_required": "!",
+            "quota_exhausted": "!",
+            "paused": "‖",
+            "retired": "·",
+            "completed": "✓",
+        }.get(eff_state, "○")
 
         def build_interior(spinner: str | None) -> list[Text]:
             glyph = spinner if (spinner is not None and working) else base_glyph
@@ -554,6 +560,53 @@ class AgentTeamGraph(VirtualizedCardCanvas[TeamPlacedCard]):
             member=member,
         )
 
+    @staticmethod
+    def _resolve_member_card_visual(
+        eff_state: str,
+        *,
+        live: bool,
+        working: bool,
+        active_color: str | None,
+        is_sleeping: bool,
+        ready_color: str = "default",
+        bold_idle_name: bool = True,
+        alert_override: bool = False,
+        color_status_when_idle: bool = True,
+    ) -> tuple[str, bool, str, str]:
+        """Resolve `(border_color, muted, name_style, status_style)` uniformly across all member cards."""
+        is_alert = eff_state in ("auth_required", "quota_exhausted") or alert_override
+        if eff_state == "failed":
+            color, muted = COLOR_ROSE, False
+        elif is_alert:
+            color, muted = COLOR_AMBER, False
+        elif active_color is not None:
+            color, muted = active_color, False
+        elif is_sleeping:
+            color, muted = COLOR_LAVENDER, False
+        elif eff_state == "paused":
+            color, muted = COLOR_SLATE, False
+        elif eff_state == "ready" and live:
+            color, muted = ready_color, False
+        else:
+            color, muted = "default", True
+
+        name_style = (
+            "dim"
+            if muted
+            else ("bold" if (working or (bold_idle_name and eff_state != "paused")) else "")
+        )
+        if muted:
+            status_style = "dim"
+        elif eff_state == "paused":
+            status_style = COLOR_SLATE
+        elif (working or is_alert) and color != "default":
+            status_style = f"bold {color}"
+        elif color_status_when_idle and color != "default":
+            status_style = color
+        else:
+            status_style = ""
+        return (color, muted, name_style, status_style)
+
     def build_control_column_card(
         self,
         member: AgentMemberSnapshot,
@@ -563,88 +616,71 @@ class AgentTeamGraph(VirtualizedCardCanvas[TeamPlacedCard]):
         width: int,
         live: bool,
         completed: bool,
+        standby_live: bool = False,
         review_count: int = 0,
         in_aux_pool: bool = False,
     ) -> TeamPlacedCard:
         """Build a 4-row Column 0 entry or auxiliary oversight/review card."""
-        eff_state = effective_member_state(member.state, live=live, completed=completed)
-        working = live and eff_state in ("running", "queued")
-        is_waiting = live and eff_state == "waiting"
-        is_sleeping = live and eff_state == "sleeping"
-        auth_needed = eff_state == "auth_required"
-        quota_out = eff_state == "quota_exhausted"
         is_entry = not in_aux_pool and member.workgroup == "global"
+        entry_live = live or (
+            standby_live and is_entry and member.state in ("ready", "running", "queued")
+        )
+        eff_state = effective_member_state(member.state, live=entry_live, completed=completed)
+        working = entry_live and eff_state in ("running", "queued")
+        is_waiting = entry_live and eff_state == "waiting"
+        is_sleeping = entry_live and eff_state == "sleeping"
         refresh_due = (
-            live
+            entry_live
             and is_entry
             and member.rotation_recommended
             and not working
-            and not auth_needed
-            and eff_state not in (PAUSED_PANE_STATES | TERMINAL_PANE_STATES)
+            and eff_state not in ({"auth_required"} | PAUSED_PANE_STATES | TERMINAL_PANE_STATES)
         )
-        active_color = (
+        role_color = (
             COLOR_LAVENDER
             if is_entry
             else (
                 COLOR_SKY if (not in_aux_pool or member.workgroup == "watchdogs") else COLOR_AMBER
             )
         )
-        color = (
-            COLOR_ROSE
-            if eff_state == "failed"
-            else (
-                COLOR_AMBER
-                if (auth_needed or quota_out or refresh_due)
-                else (
-                    COLOR_LAVENDER
-                    if is_sleeping
-                    else (active_color if (is_entry or working or is_waiting) else "default")
-                )
-            )
+        color, muted, name_style, status_style = self._resolve_member_card_visual(
+            eff_state,
+            live=entry_live,
+            working=working,
+            active_color=(
+                role_color if (entry_live and (is_entry or working or is_waiting)) else None
+            ),
+            is_sleeping=is_sleeping,
+            alert_override=refresh_due,
+            color_status_when_idle=(not in_aux_pool or is_waiting or is_sleeping),
         )
-        muted_states = ("paused",) if in_aux_pool else ("paused", "retired")
-        muted = (
-            eff_state in muted_states or (eff_state == "sleeping" and not live)
-        ) and not working
-
-        if in_aux_pool:
-            item_badge = (
-                " ".join(f"#{eid}" for eid in member.item_ids) if (working or is_waiting) else ""
-            )
-            top_line = format_left_right_card_line(
-                left=Text(member.agent, style="dim" if muted else "bold", no_wrap=True),
-                right=Text(item_badge, style=f"bold {active_color}", no_wrap=True),
+        item_badge = (
+            " ".join(f"#{eid}" for eid in member.item_ids)
+            if (in_aux_pool and (working or is_waiting))
+            else ""
+        )
+        top_line = (
+            format_left_right_card_line(
+                left=Text(member.agent, style=name_style, no_wrap=True),
+                right=Text(item_badge, style=f"bold {role_color}", no_wrap=True),
                 width=width,
             )
-        else:
-            top_line = padded_card_line(
-                Text(member.agent, style="dim" if muted else "bold", no_wrap=True),
-                width,
-            )
-
+            if in_aux_pool
+            else padded_card_line(Text(member.agent, style=name_style, no_wrap=True), width)
+        )
         if refresh_due:
             status_text = self.app.tr("Compacted {count}x (press R to refresh)").format(
                 count=max(2, member.compaction_events)
             )
         else:
             status_text = self.describe_member_activity(member, eff_state)
-            if review_count > 0 and not working and not auth_needed and not quota_out:
+            if (
+                review_count > 0
+                and not working
+                and eff_state not in ("auth_required", "quota_exhausted")
+            ):
                 reviews_note = self.app.tr("{count} reviews").format(count=review_count)
                 status_text = f"{status_text} · {reviews_note}"
-
-        status_style = (
-            "dim"
-            if muted
-            else (
-                f"bold {color}"
-                if (working or auth_needed or quota_out or refresh_due) and color != "default"
-                else (
-                    color
-                    if ((not in_aux_pool or is_waiting or is_sleeping) and color != "default")
-                    else ""
-                )
-            )
-        )
         return self.bake_team_member_card(
             member,
             x=x,
@@ -680,59 +716,40 @@ class AgentTeamGraph(VirtualizedCardCanvas[TeamPlacedCard]):
         is_waiting = live and (ex_state == "waiting" or awaiting_exp or awaiting_review)
         is_sleeping = live and ex_state == "sleeping" and not is_waiting
         is_queued = awaiting_exp and item_id in queued_ids
-
-        if ex_state == "failed":
-            color, muted = COLOR_ROSE, False
-        elif ex_state in ("auth_required", "quota_exhausted"):
-            color, muted = COLOR_AMBER, False
-        elif working:
-            color, muted = COLOR_BLUE, False
-        elif is_queued:
-            color, muted = COLOR_AMBER, False
-        elif is_waiting:
-            color, muted = COLOR_SKY, False
-        elif is_sleeping:
-            color, muted = COLOR_LAVENDER, False
-        elif ex_state == "ready" and live:
-            color, muted = "default", False
-        else:
-            color, muted = "default", True
-
+        active_color = (
+            COLOR_BLUE
+            if working
+            else (COLOR_AMBER if is_queued else (COLOR_SKY if is_waiting else None))
+        )
+        color, muted, name_style, status_style = self._resolve_member_card_visual(
+            ex_state,
+            live=live,
+            working=working,
+            active_color=active_color,
+            is_sleeping=is_sleeping,
+            bold_idle_name=False,
+        )
         item_badge = " ".join(f"#{eid}" for eid in member.item_ids[:2]) if member.item_ids else ""
         badge_style = (
-            COLOR_SKY
-            if is_waiting and not is_queued
-            else (COLOR_AMBER if is_queued else ("dim" if muted else f"bold {COLOR_BLUE}"))
+            COLOR_AMBER
+            if is_queued
+            else (
+                COLOR_SKY
+                if is_waiting
+                else (
+                    COLOR_SLATE
+                    if ex_state == "paused"
+                    else ("dim" if muted else f"bold {COLOR_BLUE}")
+                )
+            )
         )
         ex_label = self.describe_member_activity(member, ex_state, queued_ids=queued_ids)
         if review_count > 0 and not working and not is_waiting:
-            reviews_note = self.app.tr("{count} reviews").format(count=review_count)
-            ex_label = f"{ex_label} · {reviews_note}"
+            ex_label = f"{ex_label} · {self.app.tr('{count} reviews').format(count=review_count)}"
         top_line = format_left_right_card_line(
-            left=Text(
-                member.agent,
-                style="bold" if working else ("dim" if muted else ""),
-                no_wrap=True,
-            ),
+            left=Text(member.agent, style=name_style, no_wrap=True),
             right=Text(item_badge, style=badge_style, no_wrap=True),
             width=width,
-        )
-        ex_status_style = (
-            f"bold {COLOR_AMBER}"
-            if ex_state in ("auth_required", "quota_exhausted")
-            else (
-                f"bold {COLOR_BLUE}"
-                if working
-                else (
-                    COLOR_AMBER
-                    if is_queued
-                    else (
-                        COLOR_SKY
-                        if is_waiting
-                        else (COLOR_LAVENDER if is_sleeping else ("dim" if muted else ""))
-                    )
-                )
-            )
         )
         wire_ids = (
             member.item_ids
@@ -751,7 +768,7 @@ class AgentTeamGraph(VirtualizedCardCanvas[TeamPlacedCard]):
                 eff_state=ex_state,
                 top_line=top_line,
                 status_text=ex_label,
-                status_style=ex_status_style,
+                status_style=status_style,
             ),
             wire_ids,
         )
@@ -776,57 +793,33 @@ class AgentTeamGraph(VirtualizedCardCanvas[TeamPlacedCard]):
             and (eff_state == "waiting" or (member.monitoring_gpu and bool(active_ids)))
         )
         is_sleeping = live and not working and not is_waiting and eff_state == "sleeping"
-        if eff_state == "failed":
-            color, muted = COLOR_ROSE, False
-        elif eff_state in ("auth_required", "quota_exhausted"):
-            color, muted = COLOR_AMBER, False
-        elif working or member.leased_units or is_waiting:
-            color, muted = COLOR_SKY, False
-        elif is_sleeping:
-            color, muted = COLOR_LAVENDER, False
-        elif eff_state == "ready" and live:
-            color, muted = COLOR_GREEN, False
-        else:
-            color, muted = "default", True
-
+        color, muted, name_style, status_style = self._resolve_member_card_visual(
+            eff_state,
+            live=live,
+            working=working,
+            active_color=COLOR_SKY
+            if (live and (working or member.leased_units or is_waiting))
+            else None,
+            is_sleeping=is_sleeping,
+            ready_color=COLOR_GREEN,
+        )
+        is_paused = eff_state == "paused"
         item_badge = " ".join(f"#{eid}" for eid in active_ids)
         units_str = ", ".join(member.leased_units)
+        chip_color = "dim" if muted else (COLOR_SLATE if is_paused else COLOR_SKY)
+        badge_color = "dim" if muted else (COLOR_SLATE if is_paused else f"bold {COLOR_SKY}")
         right_chip = Text(no_wrap=True)
+        if units_str:
+            right_chip.append(units_str, style=chip_color)
         if units_str and item_badge:
-            right_chip.append(units_str, style="dim" if muted else COLOR_SKY)
             right_chip.append(" · ", style="dim")
-            right_chip.append(item_badge, style="dim" if muted else f"bold {COLOR_SKY}")
-        elif item_badge:
-            right_chip.append(item_badge, style="dim" if muted else f"bold {COLOR_SKY}")
-        elif units_str:
-            right_chip.append(units_str, style="dim" if muted else COLOR_SKY)
+        if item_badge:
+            right_chip.append(item_badge, style=badge_color)
 
         top_line = format_left_right_card_line(
-            left=Text(member.agent, style="dim" if muted else "bold", no_wrap=True),
+            left=Text(member.agent, style=name_style, no_wrap=True),
             right=right_chip,
             width=width,
-        )
-        status_text = self.describe_member_activity(member, eff_state)
-        status_style = (
-            "dim"
-            if muted
-            else (
-                f"bold {COLOR_AMBER}"
-                if eff_state in ("auth_required", "quota_exhausted")
-                else (
-                    f"bold {COLOR_SKY}"
-                    if working
-                    else (
-                        COLOR_SKY
-                        if is_waiting
-                        else (
-                            COLOR_LAVENDER
-                            if is_sleeping
-                            else (COLOR_GREEN if color == COLOR_GREEN else "")
-                        )
-                    )
-                )
-            )
         )
         return self.bake_team_member_card(
             member,
@@ -838,7 +831,7 @@ class AgentTeamGraph(VirtualizedCardCanvas[TeamPlacedCard]):
             working=working,
             eff_state=eff_state,
             top_line=top_line,
-            status_text=status_text,
+            status_text=self.describe_member_activity(member, eff_state),
             status_style=status_style,
         )
 
@@ -1057,7 +1050,7 @@ class CoordinatorRefreshModal(ModalScreen[bool]):
     CSS = """
     CoordinatorRefreshModal {
         align: center middle;
-        background: transparent;
+        background: $background 78%;
         #coord-refresh-dialog {
             width: 72;
             max-width: 94%;
@@ -1084,16 +1077,26 @@ class CoordinatorRefreshModal(ModalScreen[bool]):
             width: auto;
             min-width: 0;
             margin-left: 1;
-            padding: 0 1;
+            padding: 0;
             border: none !important;
+            tint: transparent;
             text-style: bold;
         }
         #coord-refresh-confirm {
+            padding: 0 1;
             background: #2563eb !important;
             color: #ffffff !important;
         }
+        #coord-refresh-confirm:hover, #coord-refresh-confirm:focus {
+            background: #1d4ed8 !important;
+            color: #ffffff !important;
+        }
         #coord-refresh-cancel {
-            background: $panel !important;
+            background: $background !important;
+            color: $text-muted !important;
+        }
+        #coord-refresh-cancel:hover, #coord-refresh-cancel:focus {
+            background: $background !important;
             color: $text !important;
         }
     }
@@ -1116,12 +1119,15 @@ class CoordinatorRefreshModal(ModalScreen[bool]):
 
     def compose(self) -> ComposeResult:
         """Compose title, Class-1 carry-over explanation, and Confirm / Cancel buttons."""
+        cancel_clean = self.cancel_label.strip()
+        if not (cancel_clean.startswith("[") and cancel_clean.endswith("]")):
+            cancel_clean = f"[{cancel_clean}]"
         with Vertical(id="coord-refresh-dialog"):
             yield Static(self.title_text, id="coord-refresh-title")
             yield Static(self.body_text, id="coord-refresh-body")
             with Horizontal(id="coord-refresh-actions"):
-                yield Button(self.cancel_label, id="coord-refresh-cancel")
-                yield Button(self.confirm_label, id="coord-refresh-confirm")
+                yield Button(Text(cancel_clean), id="coord-refresh-cancel")
+                yield Button(Text(self.confirm_label.strip()), id="coord-refresh-confirm")
 
     @on(Button.Pressed, "#coord-refresh-confirm")
     def action_confirm(self) -> None:

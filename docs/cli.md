@@ -63,9 +63,9 @@ Status values printed by `forersi list` and `forersi list --ssh`:
 
 | Column | Values |
 | --- | --- |
-| `WORKFLOW_STATE` | `running`, `completed`, `stopped`, `failed`, `interrupted` (recorded running after host exit), `incompatible` (corrupted or superseded saved format), `unknown`, `—` |
-| `TERMINAL_SERVER` | `running`, `stopped`, `unavailable` (local terminal server unreachable), `—` |
-| `REMOTE_STATUS` (`--ssh` only) | `running`, `standby` (remote viewer active without a running workflow), `stopped`, `—` |
+| `WORKFLOW_STATE` | `running`, `completed`, `stopped`, `failed`, `interrupted` (recorded running after host exit), `incompatible` (corrupted or superseded saved format), `unknown`, or a placeholder dash when unrecorded |
+| `TERMINAL_SERVER` | `running`, `stopped`, `unavailable` (local terminal server unreachable), or a placeholder dash when unrecorded |
+| `REMOTE_STATUS` (`--ssh` only) | `running`, `standby` (remote viewer active without a running workflow), `stopped`, or a placeholder dash when unrecorded |
 
 Inspect, resume, attach to, or stop an existing remote session over SSH:
 
@@ -84,8 +84,8 @@ Inside an attached workspace, click the detach button in the sidebar footer or p
 
 | Option | Default | Description |
 | --- | --- | --- |
-| `-h`, `--help` | — | Print help text and exit `0` |
-| `--version` | — | Print installed `forersi` version and exit `0` |
+| `-h`, `--help` | None | Print help text and exit `0` |
+| `--version` | None | Print installed `forersi` version and exit `0` |
 | `--session NAME` / `DIR` | `default` | Session name (1 to 64 ASCII letters, digits, `.`, `_`, or `-`, excluding `help`) or local directory path |
 | `--ssh HOST` | None | Remote SSH host (`[user@]host` or SSH config alias) rendered locally via delta sync |
 | `--output-dir PATH` | `./outputs` | Parent directory storing `<output-dir>/<session>/`; relative paths resolve against the enclosing Git root, or current directory outside Git |

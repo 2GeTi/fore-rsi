@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Any
 from forersi.agent_runtimes.base_runtime import (
     PAUSED_PANE_STATES,
     TERMINAL_PANE_STATES,
+    resolve_inactive_member_state,
 )
 from forersi.agent_runtimes.usage_store import (
     infer_role_name,
@@ -604,16 +605,8 @@ def count_working_members(
 
 
 def effective_member_state(raw_state: str, *, live: bool, completed: bool) -> str:
-    """Resolve member state across live, paused (preserving quota exhaustion & retired slots), and completed runs."""
-    if live:
-        return raw_state
-    if raw_state == "failed":
-        return "failed"
-    if not completed and raw_state == "quota_exhausted":
-        return "quota_exhausted"
-    if raw_state == "retired":
-        return "retired"
-    return "paused"
+    """Resolve member state across live, paused (preserving quota/auth & retired slots), and completed runs."""
+    return raw_state if live else resolve_inactive_member_state(raw_state, completed=completed)
 
 
 def humanize_custom_step(step: str, item_tag: str) -> str:

@@ -12,6 +12,7 @@ import subprocess
 import time
 from collections.abc import Coroutine
 from contextlib import suppress
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, ClassVar, Literal
 
@@ -47,9 +48,8 @@ from forersi.workflow_runtimes.exploration_pool import (
 )
 from forersi.workflow_runtimes.knowledge_base import KnowledgeEntry
 from forersi.workflow_runtimes.quota_recovery import (
-    effective_quota_auto_resume_enabled,
-    read_saved_paused_at_epoch,
     set_quota_auto_resume_enabled,
+    spawn_detached_session_resume,
 )
 from forersi.workflow_runtimes.run_state import WorkflowState
 from forersi.workflow_runtimes.shared_docs import SharedDocEntry
@@ -87,7 +87,6 @@ from .i18n import (
     STATUS_STYLES,
     DisplayStatus,
     PauseDiagnostic,
-    summarize_pause_reason,
     translate,
 )
 from .inner_session_panes import InnerSessionPaneRegistry
@@ -101,8 +100,12 @@ from .pause_recovery import (
     ACTIONABLE_PAUSE_KINDS,
     PauseAlertResolution,
     PauseAlertTarget,
+    PauseDetailModal,
+    build_pause_bar_spec,
+    copy_to_clipboard_nonblocking,
     extend_paused_session_budget,
-    resolve_pause_alert_targets,
+    format_pause_detail_copy_text,
+    load_pause_detail_context,
     resolve_sidebar_budget_attention,
 )
 from .resource_status import InnerExperimentPulse, ResourceTelemetrySnapshot
@@ -116,7 +119,6 @@ from .sidebar_controls import (
     build_budget_settings_modal,
     build_coordinator_refresh_modal,
     consume_sidebar_request_file,
-    effective_session_auto_resume,
     focus_team_member_pane,
     publish_sidebar_resume_metadata,
     query_terminal_viewer_active,
@@ -126,7 +128,6 @@ from .sidebar_controls import (
     resolve_inner_target_directory,
     resume_child_session,
     resume_root_session,
-    spawn_due_child_auto_resumes,
     terminate_root_session,
     write_coordinator_rotate_request,
 )
@@ -192,6 +193,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         Binding("escape", "return_parent_session", show=False),
         Binding("backspace", "return_parent_session", show=False),
         Binding("b,a", "open_budget_settings", show=False),
+        Binding("d", "open_pause_details", show=False),
         Binding("r,R", "resume_viewed_session", show=False),
         Binding("1", "switch_upper_view('exploration')", show=False),
         Binding("2", "switch_upper_view('team')", show=False),
@@ -264,6 +266,10 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         self.resuming_session = False
         self.stopping_mode: Literal["pause", "finish"] | None = None
         self.root_stopping_mode: Literal["pause", "finish"] | None = None
+        self.ssh_disconnect_error: str | None = None
+        self.root_ssh_disconnect_error: str | None = None
+        self.root_auto_resume = False
+        self.root_pause_diag: PauseDiagnostic | None = None
 
         self.language_path = ui_language_path()
         self.language_mtime_ns: int | None = None
@@ -311,8 +317,12 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
 
     @property
     def show_live_progress(self) -> bool:
-        """Return `True` while the workflow is still running without a recorded `TaskStop`."""
-        return self.task_stop is None and self.workflow_state in (None, WorkflowState.RUNNING)
+        """Return `True` while the workflow is still running without a recorded `TaskStop` or SSH drop."""
+        return (
+            self.task_stop is None
+            and self.ssh_disconnect_error is None
+            and self.workflow_state in (None, WorkflowState.RUNNING)
+        )
 
     @property
     def effective_root_workflow_state(self) -> WorkflowState | None:
@@ -589,75 +599,24 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
                 return self.tr("Waiting for task submission…")
         return self.tr("No explorations to display")
 
-    def current_pause_diagnostic(self) -> PauseDiagnostic | None:
-        """Return localized pause/stop diagnosis for the currently viewed session."""
-        paused_at = read_saved_paused_at_epoch(self.session_directory)
-        if paused_at is None and self.last_workflow_sig is not None:
-            paused_at = self.last_workflow_sig[0] / 1_000_000_000.0
-        return summarize_pause_reason(
-            state_value=self.workflow_state.value if self.workflow_state is not None else None,
-            stop_reason=self.stop_reason,
-            task_stop_cause=self.task_stop.cause if self.task_stop is not None else None,
-            task_stop_reason=self.task_stop.reason if self.task_stop is not None else None,
-            language=self.language,
-            paused_at_epoch=paused_at,
-            auto_resume_enabled=effective_session_auto_resume(
-                self.root_session_directory,
-                self.root_inner_sessions,
-                self.session_directory,
-            ),
-            session_directory=self.session_directory,
+    @property
+    def is_completed_session(self) -> bool:
+        """Return `True` when the viewed session reached completion or its declared stop condition."""
+        return self.workflow_state == WorkflowState.COMPLETED or (
+            self.task_stop is not None and self.task_stop.is_natural_completion
         )
+
+    def current_pause_diagnostic(self) -> PauseDiagnostic | None:
+        """Return off-thread polled localized pause/stop diagnosis for the currently viewed session."""
+        return self.pause_diagnostic
 
     def root_pause_diagnostic(self) -> PauseDiagnostic | None:
-        """Return localized pause/stop diagnosis for the root session controlling the left sidebar."""
-        stop = self.effective_root_task_stop
-        root_state = self.effective_root_workflow_state
-        reason = self.stop_reason if self.is_root_view else self.root_stop_reason
-        signature = self.last_workflow_sig if self.is_root_view else self.last_root_workflow_sig
-        paused_at = read_saved_paused_at_epoch(self.root_session_directory)
-        if paused_at is None and signature is not None:
-            paused_at = signature[0] / 1_000_000_000.0
-        return summarize_pause_reason(
-            state_value=root_state.value if root_state is not None else None,
-            stop_reason=reason,
-            task_stop_cause=stop.cause if stop is not None else None,
-            task_stop_reason=stop.reason if stop is not None else None,
-            language=self.language,
-            paused_at_epoch=paused_at,
-            auto_resume_enabled=effective_quota_auto_resume_enabled(self.root_session_directory),
-            session_directory=self.root_session_directory,
-        )
+        """Return off-thread polled localized pause/stop diagnosis for the root session."""
+        return self.pause_diagnostic if self.is_root_view else self.root_pause_diag
 
     def resolve_pause_alerts(self) -> PauseAlertResolution:
-        """Resolve active-view `#pause-bar`, cross-page global alert, and child pause targets."""
-        root_live = (
-            self.effective_root_workflow_state in (None, WorkflowState.RUNNING)
-            and self.effective_root_task_stop is None
-        )
-        root_auto = effective_quota_auto_resume_enabled(self.root_session_directory)
-        viewed_auto = (
-            root_auto
-            if self.is_root_view
-            else effective_session_auto_resume(
-                self.root_session_directory,
-                self.root_inner_sessions,
-                self.session_directory,
-            )
-        )
-        return resolve_pause_alert_targets(
-            viewed_directory=self.session_directory,
-            root_directory=self.root_session_directory,
-            is_root_view=self.is_root_view,
-            viewed_live=self.show_live_progress,
-            root_live=root_live,
-            viewed_diagnostic=self.current_pause_diagnostic(),
-            root_diagnostic=self.root_pause_diagnostic(),
-            inner_sessions=self.root_inner_sessions,
-            language=self.language,
-            viewed_auto_resume=viewed_auto,
-            root_auto_resume=root_auto,
-        )
+        """Return off-thread polled `#pause-bar`, cross-page global alert, and child pause targets."""
+        return self.pause_alerts
 
     @property
     def effective_stopping_mode(self) -> Literal["pause", "finish"] | None:
@@ -747,23 +706,17 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             pause_txt = Static(id="pause-bar-text", markup=False)
             pause_txt.auto_links = False
             yield pause_txt
-            primary_btn = Button(Text("[▶ 恢复运行]"), id="pause-btn-primary")
-            primary_btn.can_focus = False
-            yield primary_btn
-            auto_btn = Button(
-                Text("[○ 自动续跑]"),
-                id="pause-btn-autoresume",
-                classes="pause-secondary-btn",
-            )
-            auto_btn.can_focus = False
-            yield auto_btn
-            cfg_btn = Button(
-                Text("[账号与预算]"),
-                id="pause-btn-settings",
-                classes="pause-secondary-btn",
-            )
-            cfg_btn.can_focus = False
-            yield cfg_btn
+            with Horizontal(id="pause-bar-actions"):
+                for btn_id, init_lbl, cls_name, shown in (
+                    ("pause-btn-details", "[详情]", "pause-secondary-btn", False),
+                    ("pause-btn-primary", "[▶ 恢复运行]", "", True),
+                    ("pause-btn-autoresume", "[○ 自动续跑]", "pause-secondary-btn", True),
+                    ("pause-btn-settings", "[账号与预算]", "pause-secondary-btn", True),
+                ):
+                    p_btn = Button(Text(init_lbl), id=btn_id, classes=cls_name)
+                    p_btn.can_focus = False
+                    p_btn.display = shown
+                    yield p_btn
         with ProgressPanels(id="progress-panels"):
             with Vertical(id="graphs"):
                 yield EmptyBrandState(self.tr("No explorations to display"), id="empty")
@@ -867,7 +820,10 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         self._live_clock_high_water: float | None = None
         self._last_live_tick_second: int = -1
         self.node_inner_sessions: dict[str, tuple[NodeInnerSession, ...]] = {}
-        self.reference_model_cache: dict[str, str] = {}
+        self.reference_models: dict[str, str] = {}
+        self.viewed_auto_resume = False
+        self.pause_diagnostic: PauseDiagnostic | None = None
+        self.pause_alerts = PauseAlertResolution(None, None, None)
         self.active_graph_mode: Literal["exploration", "team", "charts"] = "exploration"
         self.user_selected_graph_tab = False
         self.session_progress = SessionProgress()
@@ -879,6 +835,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         self.workflow_state: WorkflowState | None = None
         self.stop_reason: str | None = None
         self.standby_live = False
+        self.ssh_disconnect_error = None
         self.last_workflow_sig: tuple[int, int] | None = None
         self.last_pause_masthead = ""
         self.published_controls: SidebarControlTuple | None = None
@@ -1040,6 +997,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             asyncio.to_thread(
                 self.poll_cache.poll,
                 is_root_view=self.is_root_view,
+                language=self.language,
                 entry_archive_path=self.entry_archive_path,
             )
         )
@@ -1101,6 +1059,14 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         self.root_stop_reason = snapshot.root_stop_reason
         self.root_task_stop = snapshot.root_task_stop
         self.root_stopping_mode = snapshot.root_stopping_mode
+        self.ssh_disconnect_error = snapshot.ssh_disconnect_error
+        self.root_ssh_disconnect_error = snapshot.root_ssh_disconnect_error
+        self.reference_models = snapshot.reference_models
+        self.viewed_auto_resume = snapshot.viewed_auto_resume
+        self.root_auto_resume = snapshot.root_auto_resume
+        self.pause_diagnostic = snapshot.pause_diagnostic
+        self.root_pause_diag = snapshot.root_pause_diagnostic
+        self.pause_alerts = snapshot.pause_alerts
 
         pause_diag = self.current_pause_diagnostic()
         current_masthead = pause_diag.short_masthead if pause_diag is not None else ""
@@ -1149,15 +1115,17 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             if self.is_root_view:
                 changed = True
 
-        spawn_due_child_auto_resumes(
-            self.root_session_directory,
-            root_inner_sessions=self.root_inner_sessions,
-            root_task_stop=self.root_task_stop,
-            root_workflow_state=self.root_workflow_state,
-            root_diag=root_diag,
-            stopping_mode=self.effective_stopping_mode,
-            auto_resumed_sigs=self.auto_resumed_child_quota_sigs,
-        )
+        if self.effective_stopping_mode is None and inside_forersi_pane():
+            for child_name, child_parent_dir, due_sig in snapshot.due_child_auto_resumes:
+                if (child_name, due_sig) not in self.auto_resumed_child_quota_sigs:
+                    self.auto_resumed_child_quota_sigs.add((child_name, due_sig))
+                    self._spawn_background_task(
+                        asyncio.to_thread(
+                            spawn_detached_session_resume,
+                            child_name,
+                            child_parent_dir,
+                        )
+                    )
 
         if self.charts_view.charts_tab_available() != self.charts_tab.display or (
             self.active_graph_mode == "charts"
@@ -1293,7 +1261,8 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             team_sig = (
                 self.team_snapshot,
                 self.show_live_progress,
-                self.workflow_state == WorkflowState.COMPLETED,
+                self.is_completed_session,
+                self.standby_live,
                 self.language,
             )
             if team_sig != self._last_team_render_sig:
@@ -1301,7 +1270,8 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
                 self.team_graph.show_team(
                     self.team_snapshot,
                     live=self.show_live_progress,
-                    completed=self.workflow_state == WorkflowState.COMPLETED,
+                    completed=self.is_completed_session,
+                    standby_live=self.standby_live,
                 )
         elif self.active_graph_mode == "charts":
             self.charts_view.refresh()
@@ -1311,7 +1281,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
                 self.language,
                 self.graph.zoom_percent,
                 self.show_live_progress,
-                self.workflow_state == WorkflowState.COMPLETED,
+                self.is_completed_session,
                 self.task_stop.is_budget_limit if self.task_stop is not None else None,
                 self.session_progress.blocked_experiments,
                 tuple(self.report_paths),
@@ -1631,6 +1601,9 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             self.exit("reload")
             return
         if payload == "open_budget":
+            if self._pending_hidden_redraw:
+                self._pending_hidden_redraw = False
+                self.redraw()
             if isinstance(self.screen, BudgetHarnessModal):
                 self.screen.dismiss(None)
             else:
@@ -1642,6 +1615,19 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             return
         if payload == "resume_alert":
             await self.execute_pause_recovery(self.resolve_pause_alerts().global_alert_target)
+            return
+        if payload == "open_alert_detail":
+            if self._pending_hidden_redraw:
+                self._pending_hidden_redraw = False
+                self.redraw()
+            if isinstance(self.screen, PauseDetailModal):
+                return
+            if isinstance(self.screen, ModalScreen):
+                self.screen.dismiss(None)
+            resolution = self.resolve_pause_alerts()
+            await self.action_open_pause_details(
+                resolution.global_alert_target or resolution.active_bar_target
+            )
             return
         if isinstance(self.screen, ModalScreen):
             self.screen.dismiss(None)
@@ -1706,6 +1692,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             viewed_pause_diag=self.current_pause_diagnostic(),
             viewed_live_progress=self.show_live_progress,
             team_snapshot=self.team_snapshot,
+            root_auto_resume=self.root_auto_resume,
         )
         self.push_screen(modal, self.on_budget_modal_closed)
 
@@ -1755,6 +1742,77 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
                 return
         await self.resume_target_session(target_directory)
 
+    @on(Button.Pressed, "#pause-btn-details")
+    async def handle_pause_bar_details(self) -> None:
+        """Open `PauseDetailModal` showing full untruncated pause or fault details."""
+        await self.action_open_pause_details()
+
+    def _active_pause_detail_target(self) -> PauseAlertTarget | None:
+        """Resolve the best available `PauseAlertTarget` for on-demand diagnostic inspection."""
+        resolution = self.resolve_pause_alerts()
+        if resolution.active_bar_target is not None:
+            return resolution.active_bar_target
+        if resolution.global_alert_target is not None:
+            return resolution.global_alert_target
+        if (diag := self.current_pause_diagnostic()) is not None:
+            return PauseAlertTarget(
+                self.session_directory,
+                diag,
+                is_delegated=False,
+                auto_resume_enabled=self.viewed_auto_resume,
+            )
+        return None
+
+    async def action_open_pause_details(
+        self,
+        explicit_target: PauseAlertTarget | None = None,
+    ) -> None:
+        """Open `PauseDetailModal` off-thread with full untruncated text and trailing log excerpt."""
+        if isinstance(self.screen, PauseDetailModal):
+            self.screen.dismiss(None)
+            return
+        target = explicit_target or self._active_pause_detail_target()
+        if target is None:
+            return
+        spec = build_pause_bar_spec(target, language=self.language)
+        primary_lbl = (
+            spec.primary_label if target.diagnostic.kind in ACTIONABLE_PAUSE_KINDS else None
+        )
+        context = await asyncio.to_thread(load_pause_detail_context, target)
+
+        async def _handle_detail_outcome(action_token: str | None) -> None:
+            if not action_token:
+                return
+            if action_token == "recover":
+                await self.execute_pause_recovery(target)
+            elif action_token.startswith("inner:"):
+                inner_name = action_token.removeprefix("inner:").strip()
+                if inner_name:
+                    await self.action_open_inner_session(inner_name)
+            elif action_token.startswith("member:"):
+                member_key = action_token.removeprefix("member:").strip()
+                if "/" in member_key:
+                    wg_name, ag_name = member_key.split("/", 1)
+                    await self.action_activate_team_member(wg_name, ag_name)
+
+        self.push_screen(
+            PauseDetailModal(
+                context,
+                primary_label=primary_lbl,
+                language=self.language,
+            ),
+            _handle_detail_outcome,
+        )
+
+    async def action_copy_pause_details(self) -> None:
+        """Copy full untruncated pause or fault details directly from `Overview`."""
+        target = self._active_pause_detail_target()
+        if target is None:
+            return
+        context = await asyncio.to_thread(load_pause_detail_context, target)
+        copy_to_clipboard_nonblocking(self, format_pause_detail_copy_text(context, self.language))
+        self.notify(self.tr("Copied full diagnostic details"), timeout=4.0)
+
     @on(Button.Pressed, "#pause-btn-primary")
     async def handle_pause_bar_primary(self) -> None:
         """Execute the 1-click primary recovery action from `#pause-bar`."""
@@ -1762,7 +1820,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
 
     @on(Button.Pressed, "#pause-btn-autoresume")
     async def handle_pause_bar_autoresume(self) -> None:
-        """Toggle `auto_resume_on_quota_reset` in 1 click directly on `#pause-bar`."""
+        """Toggle `auto_resume_on_quota_reset` off-thread in 1 click directly on `#pause-bar`."""
         target = self.resolve_pause_alerts().active_bar_target
         target_directory = (
             target.session_directory.resolve()
@@ -1770,16 +1828,39 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             else self.session_directory.resolve()
         )
         current_enabled = (
-            target.auto_resume_enabled
-            if target is not None
-            else effective_session_auto_resume(
-                self.root_session_directory,
-                self.root_inner_sessions,
-                target_directory,
-            )
+            target.auto_resume_enabled if target is not None else self.viewed_auto_resume
         )
-        set_quota_auto_resume_enabled(target_directory, not current_enabled)
+        new_enabled = not current_enabled
+        await asyncio.to_thread(set_quota_auto_resume_enabled, target_directory, new_enabled)
+        if target is not None:
+            updated_target = replace(target, auto_resume_enabled=new_enabled)
+            self.pause_alerts = PauseAlertResolution(
+                active_bar_target=updated_target,
+                global_alert_target=(
+                    updated_target
+                    if (
+                        self.pause_alerts.global_alert_target is not None
+                        and self.pause_alerts.global_alert_target.session_directory.resolve()
+                        == target_directory
+                    )
+                    else self.pause_alerts.global_alert_target
+                ),
+                child_target=(
+                    updated_target
+                    if (
+                        self.pause_alerts.child_target is not None
+                        and self.pause_alerts.child_target.session_directory.resolve()
+                        == target_directory
+                    )
+                    else self.pause_alerts.child_target
+                ),
+            )
+        if target_directory == self.session_directory.resolve():
+            self.viewed_auto_resume = new_enabled
+        if target_directory == self.root_session_directory.resolve():
+            self.root_auto_resume = new_enabled
         self.show_session_status()
+        self._schedule_refresh(0.05)
 
     @on(Button.Pressed, "#pause-btn-settings")
     async def handle_pause_bar_settings(self) -> None:
@@ -1912,34 +1993,11 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             self.resuming_session = False
             await self.sync_sidebar_resume_metadata()
 
-    def update_pause_action_bar(
-        self,
-        pause_diag: PauseDiagnostic | None = None,
-    ) -> bool:
+    def update_pause_action_bar(self) -> bool:
         """Show or hide `#pause-bar` with co-located 1-click recovery buttons on root and inner views."""
-        if pause_diag is not None:
-            target = (
-                PauseAlertTarget(
-                    self.session_directory,
-                    pause_diag,
-                    is_delegated=False,
-                    auto_resume_enabled=effective_session_auto_resume(
-                        self.root_session_directory,
-                        self.root_inner_sessions,
-                        self.session_directory,
-                    ),
-                )
-                if pause_diag.kind in ACTIONABLE_PAUSE_KINDS
-                else None
-            )
-        else:
-            target = self.resolve_pause_alerts().active_bar_target
         return render_pause_action_bar(
             self.query_one("#pause-bar", Horizontal),
-            target=target,
-            viewed_directory=self.session_directory,
-            viewed_budgets=self.task_budgets,
-            viewed_usage=self.usage_summary,
+            target=self.resolve_pause_alerts().active_bar_target,
             language=self.language,
         )
 
@@ -1986,11 +2044,13 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             self.apply_language(language)
 
     def apply_language(self, language: UiLanguage) -> None:
-        """Update all static headings and tab titles to `language`."""
+        """Update all static headings and tab titles to `language` and schedule off-thread re-poll."""
         self.language = language
         self.sync_tab_labels()
         self.update_pause_action_bar()
         self.redraw()
+        if self.initial_redraw_done:
+            self._schedule_refresh(0.0)
 
     def sync_tab_labels(self) -> None:
         """Synchronize tab labels for `self.language` only when language or graph mode label changes."""
@@ -2049,6 +2109,12 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
                 self._pending_hidden_redraw = False
                 self.redraw()
             self.call_later(self.refresh_items)
+
+    def on_resize(self) -> None:
+        """Re-evaluate 1-row vs 2-row `#pause-bar` stacking when terminal dimensions change."""
+        with suppress(NoMatches, WrongType):
+            if self.query_one("#pause-bar", Horizontal).display:
+                self.update_pause_action_bar()
 
     def on_app_focus(self, _event: events.AppFocus) -> None:
         """Resume smooth animations the instant the user focuses or switches to `Work progress`."""

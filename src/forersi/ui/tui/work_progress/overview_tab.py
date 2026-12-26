@@ -70,6 +70,7 @@ from .i18n import (
     localize_workgroup_name,
     resolve_node_display_color,
 )
+from .pause_recovery import render_overview_pause_card
 from .resource_status import (
     InnerExperimentPulse,
     read_inner_experiment_pulse,
@@ -118,7 +119,9 @@ def render_overview_view(details: ProgressDetails) -> RenderableType:
     items: list[ExplorationItem] = app.items
     goal = clean_goal_display(app.task_goal)
     pause_diag = app.current_pause_diagnostic()
-    if not goal and not items and not app.root_inner_sessions and pause_diag is None:
+    pause_target = app.resolve_pause_alerts().active_bar_target
+    diag_for_overview = pause_target.diagnostic if pause_target is not None else pause_diag
+    if not goal and not items and not app.root_inner_sessions and diag_for_overview is None:
         return Text(app.empty_message(), style="dim")
 
     active_conditions = active_benchmark_conditions(details)
@@ -146,6 +149,7 @@ def render_overview_view(details: ProgressDetails) -> RenderableType:
         app.language,
         details.available_content_width(),
         goal,
+        diag_for_overview,
         tuple(items),
         baseline_sig,
         inner_pulse,
@@ -161,11 +165,19 @@ def render_overview_view(details: ProgressDetails) -> RenderableType:
         head_parts, tail_parts = cached_static[1], cached_static[2]
     else:
         head_parts = []
+        # Section 0: Collapsible pause & fault diagnostic card when an untruncated reason exists.
+        if diag_for_overview is not None and (
+            diag_for_overview.kind == "fault" or diag_for_overview.has_more_detail
+        ):
+            head_parts.extend(render_overview_pause_card(details, diag_for_overview))
+
         # Section 1: Actionable resource-cleanup callout (shown only when active).
         pending_cleanup = [
             item.exploration_id for item in items if item.cleanup_pending and item.exploration_id
         ]
         if pending_cleanup:
+            if head_parts:
+                head_parts.append(Text(""))
             warn = Text()
             warn.append(
                 f"! {app.tr('Experiment cleanup unconfirmed')}  ",
@@ -335,7 +347,7 @@ def render_overview_view(details: ProgressDetails) -> RenderableType:
         tail_parts = []
         if items or prenode_rows:
             tail_parts.extend(render_overview_explorations(details, items, prenode_rows))
-        elif not goal:
+        elif not goal and not head_parts:
             tail_parts.append(Text(app.empty_message(), style="dim"))
         details.overview_static_cache = (static_key, head_parts, tail_parts)
 

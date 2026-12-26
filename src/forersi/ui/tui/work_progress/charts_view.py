@@ -644,7 +644,7 @@ class ProgressChartsView(Static):
         if target is None or not target.is_file():
             return
         try:
-            open_file_in_system_viewer(target)
+            await asyncio.to_thread(open_file_in_system_viewer, target)
         except OSError as exc:
             app.notify(str(exc), severity="error")
 

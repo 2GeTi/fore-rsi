@@ -69,6 +69,7 @@ from forersi.utils.terminal import (
     report_terminal_metadata,
 )
 from forersi.workflow_runtimes.session_location import rebase_session_internal_path
+from forersi.workflow_runtimes.task_state import read_task_stop
 
 __all__ = [
     "TranscriptTurnRecord",
@@ -221,6 +222,14 @@ async def mount_saved_member_panes(
     )
 
 
+def _session_reached_stop_condition(session_directory: Path) -> bool:
+    """Return `True` when `<session>/runtime/task/stop.json` records a natural completion."""
+    with suppress(OSError, ValueError):
+        stop = read_task_stop(session_directory)
+        return stop is not None and stop.is_natural_completion
+    return False
+
+
 def resolve_external_session_member_roster(
     session_directory: Path,
     *,
@@ -229,10 +238,22 @@ def resolve_external_session_member_roster(
     saved_pairs: AbstractSet[tuple[str, str]] | None = None,
 ) -> list[tuple[str, str, str, str, str]]:
     """Hydrate `(workgroup, agent, state, model_badge, transcript_path)` from `agent_states.json`."""
-    inactive_fallback_state = (
-        "paused" if workflow_state in ("stopped", "paused", "interrupted", "failed") else "retired"
+    from forersi.agent_runtimes.base_runtime import (
+        COMPLETED_WORKFLOW_TOKENS,
+        RESUMABLE_PAUSED_WORKFLOW_TOKENS,
+        resolve_inactive_member_state,
     )
+
     resolved_session_root = session_directory.resolve()
+    normalized_wf = workflow_state.strip().lower()
+    is_completed_run = normalized_wf in COMPLETED_WORKFLOW_TOKENS or (
+        normalized_wf == "stopped" and _session_reached_stop_condition(resolved_session_root)
+    )
+    inactive_fallback_state = (
+        "paused"
+        if (not is_completed_run and normalized_wf in RESUMABLE_PAUSED_WORKFLOW_TOKENS)
+        else "retired"
+    )
     is_ssh_mirror = False
     workflow_record_path = (
         resolved_session_root / WorkflowConfig.RUNTIME_DIR_NAME / WorkflowConfig.SESSION_RECORD_NAME
@@ -258,18 +279,14 @@ def resolve_external_session_member_roster(
                 if not workgroup_name or not agent_name:
                     continue
                 member_state = str(entry.get("state") or "").strip().lower()
-                if not session_live and member_state in (
-                    "",
-                    "running",
-                    "queued",
-                    "ready",
-                    "waiting",
-                    "sleeping",
-                ):
-                    member_state = inactive_fallback_state
+                if not session_live:
+                    member_state = resolve_inactive_member_state(
+                        member_state,
+                        completed=is_completed_run,
+                        fallback=inactive_fallback_state,
+                    )
                 elif (
-                    session_live
-                    and workgroup_name == "global"
+                    workgroup_name == "global"
                     and agent_name == "coordinator"
                     and member_state in ("", "waiting", "sleeping")
                 ):

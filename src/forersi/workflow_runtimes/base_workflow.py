@@ -58,6 +58,7 @@ from forersi.workflow_runtimes.knowledge import (
 from forersi.workflow_runtimes.member_state_snapshot import (
     list_workflow_team_members,
     publish_workflow_agent_states,
+    read_preserved_pause_member_states,
     resolve_effective_member_state,
     sync_workflow_sidebar_panes,
 )
@@ -328,6 +329,7 @@ class BaseWorkflow(ABC):
         self.on_resumed: Callable[[], None] | None = None
         self.operator_transcript_sigs: dict[str, tuple[tuple[str, int, int], ...]] = {}
         self.shutting_down = False
+        self.pausing_on_shutdown = False
         self.storage_abandoned = False
         self.stop_reason: str | None = None
         self.node_usage_loaded = False
@@ -577,13 +579,25 @@ class BaseWorkflow(ABC):
     async def close_workflow(self) -> None:
         """Optional hook invoked as `run_workflow` exits, before awaiting `subflow_tasks`."""
 
+    def on_turn_fault_pause(self, stop_reason: str) -> None:
+        """Persist resumable checkpoint state before closing members when a turn fault pauses execution."""
+        _ = stop_reason
+        self.save_checkpoint()
+
+    async def after_run_teardown(self) -> None:
+        """Run optional post-close report or usage publication after all member runtimes close."""
+
     async def run(self, workspace_id: str) -> WorkflowState:
         """Execute `run_workflow`, drain `subflow_tasks`, and close all agent sessions concurrently.
 
         Called by `WorkflowRunner.run` while `self.tool_mcp_host` is serving role tools.
         """
+        from forersi.workflow_runtimes.turn_errors import extract_turn_faults
+
         outcome: WorkflowState | None = None
         failed = False
+        paused_on_fault = False
+        self.pausing_on_shutdown = False
         self.active_workspace_id = workspace_id
         if not self.standby:
             with suppress(OSError):
@@ -602,26 +616,48 @@ class BaseWorkflow(ABC):
                     raise
                 finally:
                     self.shutting_down = True
-                    if failed or outcome == WorkflowState.STOPPED or bool(self.stop_reason):
+                    self.pausing_on_shutdown = (
+                        failed or outcome == WorkflowState.STOPPED or bool(self.stop_reason)
+                    )
+                    if self.pausing_on_shutdown:
                         self.mark_session_stopping_mode("pause")
                         self.publish_agent_states(paused_all=True)
                     await self.close_workflow()
         except BaseException as error:
-            failed = True
             self.shutting_down = True
             if not self.stop_reason and not isinstance(error, asyncio.CancelledError):
                 self.stop_reason = self.describe_unhandled_failure(error)
-            raise
+            turn_faults = extract_turn_faults(error)
+            if turn_faults:
+                failed = False
+                paused_on_fault = True
+                outcome = WorkflowState.STOPPED
+                if not self.stop_reason:
+                    self.stop_reason = str(turn_faults[0])
+                logger.error("Workflow paused on runtime/quota fault: {}", self.stop_reason)
+                self.on_turn_fault_pause(self.stop_reason)
+            else:
+                failed = True
+                raise
         finally:
             self.shutting_down = True
             self.flush_pending_usage()
-            final_paused = failed or outcome == WorkflowState.STOPPED or bool(self.stop_reason)
+            final_paused = (
+                failed
+                or paused_on_fault
+                or outcome == WorkflowState.STOPPED
+                or bool(self.stop_reason)
+            )
+            self.pausing_on_shutdown = final_paused
             if final_paused:
                 self.mark_session_stopping_mode("pause")
                 self.publish_agent_states(paused_all=True)
             if self.workgroups:
                 results = await asyncio.gather(
-                    *(workgroup.close_members() for workgroup in tuple(self.workgroups.values())),
+                    *(
+                        workgroup.close_members(retire=not final_paused)
+                        for workgroup in tuple(self.workgroups.values())
+                    ),
                     return_exceptions=True,
                 )
                 for result in results:
@@ -631,6 +667,8 @@ class BaseWorkflow(ABC):
                         logger.warning(
                             "Workgroup member cleanup failed during shutdown: {}", result
                         )
+            if not final_paused and not self.standby and not self.storage_abandoned:
+                self.publish_agent_states(completed_all=True)
             if not self.standby and not self.storage_abandoned:
                 if (
                     self.portable_snapshot_task is not None
@@ -648,6 +686,7 @@ class BaseWorkflow(ABC):
                     )
                     self.last_portable_snapshot_at = time.monotonic()
                 await self.mount_post_run_transcript_panes(workspace_id, paused=final_paused)
+            await self.after_run_teardown()
         return outcome or WorkflowState.COMPLETED
 
     async def start_entry_agent(
@@ -2083,9 +2122,18 @@ class BaseWorkflow(ABC):
         self.auth_badge_sync_tasks.add(task)
         task.add_done_callback(self.auth_badge_sync_tasks.discard)
 
-    def publish_agent_states(self, *, paused_all: bool = False) -> None:
+    def publish_agent_states(
+        self,
+        *,
+        paused_all: bool = False,
+        completed_all: bool = False,
+    ) -> None:
         """Persist `<session>/runtime/agent_states.json` for real-time `Agent team` visualization."""
-        publish_workflow_agent_states(self, paused_all=paused_all)
+        publish_workflow_agent_states(
+            self,
+            paused_all=paused_all,
+            completed_all=completed_all,
+        )
 
     def mark_session_stopping_mode(self, mode: Literal["pause", "finish"]) -> None:
         """Mark an active `RUNNING` `runtime/workflow.json` as shutting down (`pause` or `finish`).
@@ -2626,20 +2674,53 @@ class BaseWorkflow(ABC):
         )
 
     def describe_unhandled_failure(self, error: BaseException) -> str:
-        """Unwrap `BaseExceptionGroup` leaves and append any unexpected MCP tool crash detail."""
-        leaf: BaseException = error
-        while isinstance(leaf, BaseExceptionGroup) and leaf.exceptions:
-            leaf = leaf.exceptions[0]
-        headline = str(leaf).strip() or type(leaf).__name__
-        tool_errors = [
-            agent.last_unexpected_tool_error
-            for group in tuple(self.workgroups.values())
-            for agent in tuple(group.agents.values())
-            if agent.last_unexpected_tool_error
-        ]
-        if tool_errors and tool_errors[-1] not in headline:
-            return f"{headline} ({tool_errors[-1]})"
-        return headline
+        """Flatten `BaseExceptionGroup` leaves preserving multi-branch details and tool errors."""
+        leaves: list[BaseException] = []
+
+        def _collect_leaves(exc: BaseException) -> None:
+            if isinstance(exc, BaseExceptionGroup) and exc.exceptions:
+                for sub in exc.exceptions:
+                    _collect_leaves(sub)
+            else:
+                leaves.append(exc)
+
+        _collect_leaves(error)
+        non_cancelled = [exc for exc in leaves if not isinstance(exc, asyncio.CancelledError)]
+        active_leaves = non_cancelled or leaves or [error]
+
+        formatted_leaves: list[str] = []
+        for leaf in active_leaves:
+            raw_msg = str(leaf).strip()
+            type_name = type(leaf).__name__
+            if not raw_msg:
+                desc = type_name
+            elif type(leaf) not in (RuntimeError, ValueError) and not raw_msg.startswith(type_name):
+                desc = f"{type_name}: {raw_msg}"
+            else:
+                desc = raw_msg
+            if desc not in formatted_leaves:
+                formatted_leaves.append(desc)
+
+        if len(formatted_leaves) == 1:
+            body = formatted_leaves[0]
+        else:
+            total = len(formatted_leaves)
+            lines = [formatted_leaves[0]]
+            for idx, extra in enumerate(formatted_leaves[1:], start=2):
+                lines.append(f"[{idx}/{total}] {extra}")
+            body = "\n".join(lines)
+
+        tool_errors: list[str] = []
+        for group in tuple(self.workgroups.values()):
+            for agent in tuple(group.agents.values()):
+                if err_txt := (agent.last_unexpected_tool_error or "").strip():
+                    tagged = f"{group.workgroup_name}/{agent.agent_name}: {err_txt}"
+                    if err_txt not in body and tagged not in tool_errors:
+                        tool_errors.append(tagged)
+        if tool_errors:
+            extra_block = "\n".join(f"Tool error ({item})" for item in tool_errors)
+            return f"{body}\n{extra_block}"
+        return body
 
     async def mount_post_run_transcript_panes(self, workspace_id: str, *, paused: bool) -> None:
         """Keep agent entries visible in the left sidebar as read-only transcripts after live panes close."""
@@ -2668,21 +2749,11 @@ class BaseWorkflow(ABC):
                 if paused
                 else set()
             )
-            preserved_states: dict[tuple[str, str], str] = {}
-            states_file = self.runtime_directory / "agent_states.json"
-            if states_file.is_file():
-                with suppress(OSError, UnicodeError, json.JSONDecodeError):
-                    raw_states = json.loads(states_file.read_text(encoding="utf-8"))
-                    entries = raw_states.get("members") if isinstance(raw_states, dict) else None
-                    if isinstance(entries, list):
-                        for entry in entries:
-                            if not isinstance(entry, dict):
-                                continue
-                            wg = str(entry.get("workgroup") or "").strip()
-                            ag = str(entry.get("agent") or "").strip()
-                            st = str(entry.get("state") or "").strip()
-                            if wg and ag and st in ("quota_exhausted", "failed", "retired"):
-                                preserved_states[wg, ag] = st
+            preserved_states = read_preserved_pause_member_states(self.runtime_directory)
+            if not paused:
+                preserved_states = {
+                    pair: st for pair, st in preserved_states.items() if st == "failed"
+                }
             await mount_saved_member_panes(
                 session_name,
                 self.session_directory,

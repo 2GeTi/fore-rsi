@@ -160,6 +160,11 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
         try:
             self.lead_subflow_concluded = await run_supervision_subflow(self, workspace_id)
         finally:
+            active_exc = sys.exc_info()[1]
+            if active_exc is not None and not (
+                isinstance(active_exc, asyncio.CancelledError) and self.is_concluding_as_completed()
+            ):
+                self.pausing_on_shutdown = True
             if not watchdog_task.done():
                 watchdog_task.cancel()
             with suppress(asyncio.CancelledError):
