@@ -43,6 +43,7 @@ from forersi.workflow_runtimes.exploration_pool import (
 )
 
 from .checkpoint import EvaluationMode, checkpoint_file_path, load_checkpoint, save_checkpoint
+from .experiment_timing import pop_active_lease_and_advance_standby
 from .promotion_hooks import HOOKS_DIR_NAME, publish_runtime_hook_alert
 
 if TYPE_CHECKING:
@@ -205,7 +206,7 @@ async def teardown_experiment_lease(
             ev.set()
 
     if lease is None or (local_dead and cmd_ok):
-        had_lease = table.active_leases.pop(eid, None) is not None
+        had_lease = pop_active_lease_and_advance_standby(table, eid) is not None
         if had_lease:
             table.deferred_until_queue_change.clear()
         if deferred:
@@ -546,7 +547,7 @@ async def verify_and_release_interrupted_lease(
                     f"Local PID {lease.pid} for `#{eid}` is still alive; terminate it before "
                     f"releasing leased units {list(lease.units)}."
                 )
-        table.active_leases.pop(eid, None)
+        pop_active_lease_and_advance_standby(table, eid)
         table.deferred_until_queue_change.clear()
 
     with suppress(FileNotFoundError):

@@ -46,6 +46,12 @@ from forersi.workflow_runtimes.task_state import (
     read_reference_landmarks,
 )
 
+from .node_timing import (
+    PhaseTimingPollCache,
+    extract_active_leases_from_snapshots,
+    is_active_lease_standby,
+    is_co_lease_standby_node,
+)
 from .subworkflow_sessions import (
     extract_managed_checkpoint_refs,
     file_stat_signature,
@@ -326,6 +332,7 @@ def read_inner_experiment_pulse(session_directory: Path) -> InnerExperimentPulse
 
     db_path = target_dir / "explorations" / "lineage.sqlite3"
     inner_ckpt_path = target_dir / WorkflowConfig.RUNTIME_DIR_NAME / "workflow" / "checkpoint.json"
+    inner_states_path = target_dir / WorkflowConfig.RUNTIME_DIR_NAME / "agent_states.json"
     landmarks_path = target_dir / "shared" / REFERENCE_LANDMARKS_FILENAME
     inner_task_dir = target_dir / WorkflowConfig.RUNTIME_DIR_NAME / "task"
     rev_sigs: list[tuple[str, tuple[int, int] | None]] = []
@@ -340,6 +347,7 @@ def read_inner_experiment_pulse(session_directory: Path) -> InnerExperimentPulse
         target_dir,
         file_stat_signature(db_path),
         file_stat_signature(inner_ckpt_path),
+        file_stat_signature(inner_states_path),
         file_stat_signature(landmarks_path),
         tuple(rev_sigs),
     )
@@ -368,7 +376,7 @@ def read_inner_experiment_pulse(session_directory: Path) -> InnerExperimentPulse
         for key, observations in groups.items()
         if (baseline := comparison_baseline(observations, baseline_index)) is not None
     }
-    leased_by_item = read_leases_by_item(target_dir)
+    inner_timing_ctx = PhaseTimingPollCache(target_dir).poll()
     landmarks = read_reference_landmarks(target_dir)
 
     mature_count = 0
@@ -378,7 +386,9 @@ def read_inner_experiment_pulse(session_directory: Path) -> InnerExperimentPulse
     pending_review_count = 0
     retired_count = 0
     for it in inner_items:
-        st = it.status
+        st = (
+            "queued_for_experiment" if is_co_lease_standby_node(it, inner_timing_ctx) else it.status
+        )
         has_valid = any(m.status == "valid" and m.value is not None for m in it.measurements)
         if st == "mature":
             mature_count += 1
@@ -525,13 +535,22 @@ def read_inner_experiment_pulse(session_directory: Path) -> InnerExperimentPulse
         if not eid or eid == BASELINE_ID or it.status in ("mature", "retired", "rejected"):
             continue
         has_valid = any(m.status == "valid" and m.value is not None for m in it.measurements)
-        units, lease_owner = leased_by_item.get(eid, ((), ""))
-        owner = short_agent_name(lease_owner or it.experimenter_name or it.explorer_name or "")
-        if it.status == "experimenting":
+        lease = inner_timing_ctx.active_leases_by_node.get(eid)
+        owner = short_agent_name(
+            (lease.owner if lease is not None else "")
+            or it.experimenter_name
+            or it.explorer_name
+            or ""
+        )
+        eff_status = (
+            "queued_for_experiment" if is_co_lease_standby_node(it, inner_timing_ctx) else it.status
+        )
+        units = lease.units if (lease is not None and eff_status != "queued_for_experiment") else ()
+        if eff_status == "experimenting":
             prio = 0
-        elif it.status == "pending_confirmation" or has_valid:
+        elif eff_status == "pending_confirmation" or has_valid:
             prio = 1
-        elif it.status == "queued_for_experiment":
+        elif eff_status == "queued_for_experiment":
             prio = 2
         else:
             prio = 3
@@ -542,7 +561,7 @@ def read_inner_experiment_pulse(session_directory: Path) -> InnerExperimentPulse
                 InnerActiveItemRow(
                     item_id=eid,
                     name=it.name,
-                    status=it.status,
+                    status=eff_status,
                     has_valid_measurements=has_valid,
                     leased_units=units,
                     owner=owner,
@@ -701,49 +720,40 @@ def read_active_unit_leases(
     """Return `(leased_by_unit_id, unmapped_item_owner_leases)` for currently running experiments."""
     leased_by_unit: dict[str, tuple[str, str]] = {}
     unmapped: list[tuple[str, str]] = []
-    leases_by_item = read_leases_by_item(target_dir)
-    for item_id, (units, owner) in leases_by_item.items():
-        if units:
-            for uid in units:
-                leased_by_unit[uid] = (item_id, owner)
-        else:
-            unmapped.append((item_id, owner))
-
-    pool_items: Sequence[ExplorationItem] = fallback_items
-    if not pool_items and not leased_by_unit and not unmapped:
-        db_path = target_dir / "explorations" / "lineage.sqlite3"
-        if db_path.is_file():
-            with suppress(OSError, sqlite3.Error, ValueError, TypeError):
-                pool_items = ExplorationPool(target_dir, read_only=True).list()
-    for it in pool_items:
-        eid = it.exploration_id or ""
-        if it.status == "experimenting" and eid and eid not in leases_by_item:
-            unmapped.append((eid, it.experimenter_name or ""))
-    return leased_by_unit, unmapped
-
-
-def read_leases_by_item(target_dir: Path) -> dict[str, tuple[tuple[str, ...], str]]:
-    """Map `item_id -> (leased_unit_ids, owner)` from `<target_dir>/runtime/workflow/checkpoint.json`."""
-    out: dict[str, tuple[tuple[str, ...], str]] = {}
+    states = read_json_file_dict(target_dir / WorkflowConfig.RUNTIME_DIR_NAME / "agent_states.json")
     ckpt = read_json_file_dict(
         target_dir / WorkflowConfig.RUNTIME_DIR_NAME / "workflow" / "checkpoint.json"
     )
-    runs = ckpt.get("interrupted_runs") if ckpt else None
-    if not isinstance(runs, Mapping):
-        return out
-    for raw_item_id, meta in runs.items():
-        item_id = str(raw_item_id).strip()
-        if not item_id or not isinstance(meta, Mapping):
-            continue
-        owner = str(meta.get("owner") or "").strip()
-        raw_units = meta.get("units")
-        units = (
-            tuple(str(u).strip() for u in raw_units if str(u).strip())
-            if isinstance(raw_units, list)
-            else ()
-        )
-        out[item_id] = (units, owner)
-    return out
+    active_leases = extract_active_leases_from_snapshots(states, ckpt)
+    ordered_leases = sorted(
+        active_leases.items(),
+        key=lambda kv: (
+            1 if is_active_lease_standby(kv[0], active_leases) else 0,
+            kv[1].order_index,
+        ),
+    )
+    for item_id, lease in ordered_leases:
+        if lease.units:
+            for uid in lease.units:
+                leased_by_unit.setdefault(uid, (item_id, lease.owner))
+        elif not is_active_lease_standby(item_id, active_leases):
+            unmapped.append((item_id, lease.owner))
+
+    has_authoritative_live_leases = isinstance(states, Mapping) and isinstance(
+        states.get("hardware_leases"), list
+    )
+    if not active_leases and not has_authoritative_live_leases:
+        pool_items: Sequence[ExplorationItem] = fallback_items
+        if not pool_items:
+            db_path = target_dir / "explorations" / "lineage.sqlite3"
+            if db_path.is_file():
+                with suppress(OSError, sqlite3.Error, ValueError, TypeError):
+                    pool_items = ExplorationPool(target_dir, read_only=True).list()
+        for it in pool_items:
+            eid = it.exploration_id or ""
+            if it.status == "experimenting" and eid:
+                unmapped.append((eid, it.experimenter_name or ""))
+    return leased_by_unit, unmapped
 
 
 def _parse_host_resource_snapshot(
@@ -827,6 +837,7 @@ def compute_files_signature(
         file_stat_signature(
             target_dir / WorkflowConfig.RUNTIME_DIR_NAME / "workflow" / "checkpoint.json"
         ),
+        file_stat_signature(target_dir / WorkflowConfig.RUNTIME_DIR_NAME / "agent_states.json"),
         file_stat_signature(target_dir / "explorations" / "lineage.sqlite3"),
         exp_ids,
     )

@@ -82,6 +82,8 @@ from .experiment_timing import (
     calibrate_experiment_duration_estimate,
     close_queue_wait,
     open_queue_wait,
+    pop_active_lease_and_advance_standby,
+    reconcile_completed_lease_queue_wait,
     resolve_settled_experiment_timing,
     restore_checkpoint_leases_and_queue,
 )
@@ -89,6 +91,7 @@ from .lease_teardown import is_pid_alive, teardown_owner_experiment_leases
 from .state_machine import (
     EXPERIMENTER_STATE_GRAPH,
     ActiveExperimentLease,
+    CompletedUnreportedRun,
     ExperimenterStep,
 )
 from .tools import ExperimenterAgent
@@ -169,7 +172,7 @@ class ExperimentLeaseTable:
         self._worker_locks: dict[int, asyncio.Lock] = {}
         self._proactive_infra_agent: ExperimenterAgent | None = None
         self._proactive_infra_preempted: bool = False
-        self._completed_unreported_runs: dict[str, tuple[str, int | None, int, bool]] = {}
+        self._completed_unreported_runs: dict[str, CompletedUnreportedRun] = {}
         self._workers_in_run_step: set[int] = set()
 
     def _worker_lock(self, worker_index: int) -> asyncio.Lock:
@@ -1224,6 +1227,8 @@ class ExperimentLeaseTable:
                 experiment_commands=list(lease.experiment_commands),
                 estimated_seconds=lease.estimated_seconds,
                 shared_pipeline=lease.shared_pipeline,
+                co_lease_standby=lease.co_lease_standby,
+                promoted_standby_seconds=lease.promoted_standby_seconds,
             )
             for eid, lease in self.active_leases.items()
         }
@@ -2228,6 +2233,7 @@ class ExperimentLeaseTable:
             started_at_elapsed=started_elapsed,
             estimated_seconds=calibrated_estimate,
             shared_pipeline=is_co_leased,
+            co_lease_standby=is_co_leased,
         )
         self.active_leases[eid] = lease
         self.workflow.exploration_pool.update(
@@ -2272,16 +2278,48 @@ class ExperimentLeaseTable:
             for u in other.units
         }
         freed_units = [u for u in lease.units if u not in still_leased]
-        duration_seconds = lease.measured_duration_seconds()
-        unit_count = max(1, len(lease.units))
-        self._completed_unreported_runs[eid] = (
-            owner,
-            duration_seconds,
-            unit_count,
-            lease.shared_pipeline,
+        now_mono = time.monotonic()
+        now_epoch = time.time()
+        cur_elapsed = round(self.workflow.sample_active_work_clock(), 3)
+        duration_seconds = lease.measured_duration_seconds(
+            now_monotonic=now_mono,
+            now_epoch=now_epoch,
         )
-        self.active_leases.pop(eid, None)
-        self.last_hardware_busy_epoch = time.time()
+        unsettled_standby = (
+            max(0.0, cur_elapsed - lease.started_at_elapsed)
+            if (lease.co_lease_standby and lease.started_at_elapsed is not None)
+            else 0.0
+        )
+        promoted_standby = 0.0 if lease.co_lease_standby else lease.promoted_standby_seconds
+        post_promote = (
+            0.0
+            if lease.co_lease_standby
+            else (
+                max(0.0, cur_elapsed - lease.started_at_elapsed)
+                if lease.started_at_elapsed is not None
+                else float("inf")
+            )
+        )
+        unit_count = max(1, len(lease.units))
+        is_shared = lease.shared_pipeline
+        pop_active_lease_and_advance_standby(
+            self,
+            eid,
+            settle_released_standby=False,
+            now_elapsed=cur_elapsed,
+            now_epoch=now_epoch,
+            now_monotonic=now_mono,
+        )
+        self._completed_unreported_runs[eid] = CompletedUnreportedRun(
+            owner=owner,
+            duration_seconds=duration_seconds,
+            leased_unit_count=unit_count,
+            shared_pipeline=is_shared,
+            unsettled_standby_window=unsettled_standby,
+            promoted_standby_seconds=promoted_standby,
+            post_promote_window=post_promote,
+        )
+        self.last_hardware_busy_epoch = now_epoch
         self.deferred_until_queue_change.clear()
         self.workflow.publish_agent_states()
         self.notify_queue()
@@ -2299,10 +2337,15 @@ class ExperimentLeaseTable:
     def _requeue_unreported_runs_for_owner(self, owner: str) -> None:
         """Re-queue any run whose units were released mid-turn if the turn exited before `submit_experiment_report`."""
         requeued_any = False
-        for eid, (run_owner, _, _, _) in list(self._completed_unreported_runs.items()):
-            if run_owner and run_owner != owner:
+        for eid, unreported in list(self._completed_unreported_runs.items()):
+            if unreported.owner and unreported.owner != owner:
                 continue
             self._completed_unreported_runs.pop(eid, None)
+            if unreported.unsettled_standby_window > 0.0:
+                self.node_queued_seconds[eid] = round(
+                    self.node_queued_seconds.get(eid, 0.0) + unreported.unsettled_standby_window,
+                    3,
+                )
             with suppress(FileNotFoundError):
                 item = self.workflow.exploration_pool.get(eid)
                 if item.status == "experimenting" and eid not in self.active_leases:
@@ -2328,7 +2371,7 @@ class ExperimentLeaseTable:
     ) -> None:
         """Release any hardware units held by `exploration_id`."""
         eid = exploration_id.strip()
-        had_lease = self.active_leases.pop(eid, None) is not None
+        had_lease = pop_active_lease_and_advance_standby(self, eid) is not None
         if had_lease:
             self.last_hardware_busy_epoch = time.time()
             self.deferred_until_queue_change.clear()
@@ -2358,9 +2401,15 @@ class ExperimentLeaseTable:
     ) -> None:
         """Return a queued/active item back to `exploring` (or `retired`) and wake its Explorer."""
         eid = exploration_id.strip()
-        if self.active_leases.pop(eid, None) is not None:
+        if pop_active_lease_and_advance_standby(self, eid) is not None:
             self.last_hardware_busy_epoch = time.time()
-        self._completed_unreported_runs.pop(eid, None)
+        if (
+            unreported := self._completed_unreported_runs.pop(eid, None)
+        ) is not None and unreported.unsettled_standby_window > 0.0:
+            self.node_queued_seconds[eid] = round(
+                self.node_queued_seconds.get(eid, 0.0) + unreported.unsettled_standby_window,
+                3,
+            )
         if eid in self.fifo_queue:
             self.fifo_queue.remove(eid)
         self.queued_modes.pop(eid, None)
@@ -2394,6 +2443,7 @@ class ExperimentLeaseTable:
         verified_workspace_fingerprint: str | None = None,
         settled_at_monotonic: float | None = None,
         settled_at_epoch: float | None = None,
+        settled_at_elapsed: float | None = None,
         fallback_started_monotonic: float | None = None,
     ) -> ExperimentReportSubmission:
         """Validate `<item_dir>/experiment_report.json` (plus optional `.md`), update `ExplorationPool`, and free lease."""
@@ -2432,7 +2482,19 @@ class ExperimentLeaseTable:
 
         end_mono = time.monotonic() if settled_at_monotonic is None else settled_at_monotonic
         end_epoch = time.time() if settled_at_epoch is None else settled_at_epoch
-        lease = self.active_leases.pop(eid, None)
+        end_elapsed = (
+            round(self.workflow.sample_active_work_clock(), 3)
+            if settled_at_elapsed is None
+            else round(settled_at_elapsed, 3)
+        )
+        lease = pop_active_lease_and_advance_standby(
+            self,
+            eid,
+            settle_released_standby=False,
+            now_elapsed=end_elapsed,
+            now_epoch=end_epoch,
+            now_monotonic=end_mono,
+        )
         if lease is not None:
             self.last_hardware_busy_epoch = end_epoch
         if eid in self.fifo_queue:
@@ -2462,6 +2524,14 @@ class ExperimentLeaseTable:
             end_epoch=end_epoch,
             fallback_started_monotonic=fallback_started_monotonic,
             max_inventory_units=len(self.resource_units),
+        )
+        reconcile_completed_lease_queue_wait(
+            self,
+            eid,
+            lease=lease,
+            pre_released=pre_released,
+            settled_duration_seconds=duration_seconds,
+            end_elapsed=end_elapsed,
         )
 
         pool_updates: dict[str, object] = {
@@ -2509,6 +2579,7 @@ class ExperimentLeaseTable:
         """Compute workspace fingerprint off the event loop before committing `publish_report_from_disk`."""
         settled_mono = time.monotonic()
         settled_epoch = time.time()
+        settled_elapsed = round(self.workflow.sample_active_work_clock(), 3)
         eid = exploration_id.strip()
         item = self.workflow.exploration_pool.get(eid)
         verified_fp = (
@@ -2523,6 +2594,7 @@ class ExperimentLeaseTable:
             verified_workspace_fingerprint=verified_fp,
             settled_at_monotonic=settled_mono,
             settled_at_epoch=settled_epoch,
+            settled_at_elapsed=settled_elapsed,
             fallback_started_monotonic=fallback_started_monotonic,
         )
 

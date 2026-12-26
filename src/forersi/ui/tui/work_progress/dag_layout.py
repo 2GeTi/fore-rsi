@@ -211,10 +211,12 @@ class RenderedCard:
     header_right_style: str = ""
     title_lines: tuple[str, ...] = ()
     raw_status_label: str = ""
+    status_total_label: str = ""
     display_status: DisplayStatus | None = None
     active_status_for_label: DisplayStatus | None = None
     subphase: str | None = None
     active_phase: ActiveNodePhase | None = None
+    timing_display_sig: tuple[object, ...] = ()
     baked: BakedCometBox | None = field(default=None, repr=False)
     painted_tick: int | None = None
 
@@ -712,8 +714,10 @@ def _tokenize_title_units(clean_title: str) -> list[tuple[str, bool]]:
             continue
         if ch.isascii() and (ch.isalnum() or ch in "_#./+-=:"):
             start = idx
-            while idx < n and clean_title[idx].isascii() and (
-                clean_title[idx].isalnum() or clean_title[idx] in "_#./+-=:"
+            while (
+                idx < n
+                and clean_title[idx].isascii()
+                and (clean_title[idx].isalnum() or clean_title[idx] in "_#./+-=:")
             ):
                 idx += 1
             units.append((clean_title[start:idx], need_space and bool(units)))
@@ -834,22 +838,21 @@ def measure_card_natural_width(
         title_inner = title_cells
     else:
         title_inner = max(min_inner, min(max_inner, (title_cells + 1) // 2 + 2))
-        while title_inner < max_inner and len(
-            _pack_title_lines_unbounded(title_label, title_inner)
-        ) > 2:
+        while (
+            title_inner < max_inner
+            and len(_pack_title_lines_unbounded(title_label, title_inner)) > 2
+        ):
             title_inner += 2
         title_inner = min(max_inner, title_inner)
 
     status_left = cell_width(f"{status_glyph} {status_label}".strip())
     lineage_cells = cell_width(lineage_tag) if lineage_tag else 0
-    status_inner = status_left + (2 + lineage_cells if lineage_cells else 0)
+    status_inner = status_left + (3 + lineage_cells if lineage_cells else 0)
     body_inner = max((row.cell_len for row in body_rows), default=0)
     left_rail_cells = (cell_width(header_left) + 4) if header_left else 0
     right_rail_cells = (cell_width(owner_tag) + 4) if owner_tag else 0
     rail_outer = (
-        left_rail_cells + right_rail_cells + 4
-        if (left_rail_cells or right_rail_cells)
-        else 0
+        left_rail_cells + right_rail_cells + 4 if (left_rail_cells or right_rail_cells) else 0
     )
     desired_outer = max(
         title_inner + 4,
@@ -861,9 +864,15 @@ def measure_card_natural_width(
 
 
 def count_default_body_rows(item: ExplorationItem | None) -> int:
-    """Estimate the number of metric/stage rows for `item` when `layout()` runs standalone."""
+    """Estimate the number of phase + metric rows for `item` when `layout()` runs standalone."""
     if item is None:
         return 1
+    has_phase = bool(
+        item.started_at_seconds is not None
+        or item.total_experiment_seconds() > 0
+        or not item.reused_from
+    )
+    phase_extra = 1 if has_phase else 0
     valid = [m for m in item.measurements if m.status == "valid" and m.value is not None]
     ref = [m for m in item.measurements if m.status == "reference" and m.value is not None]
     is_base = item.exploration_id == "0"
@@ -887,10 +896,10 @@ def count_default_body_rows(item: ExplorationItem | None) -> int:
             else 0
         )
         total_base = valid_count + ref_count
-        return total_base if total_base > 0 else 1
+        return (total_base + phase_extra) if total_base > 0 else 1
     valid_count = len(select_card_measurements(valid, {}, is_baseline=True)) if valid else 0
     if valid_count >= MAX_CARD_METRIC_ROWS or not ref:
-        return valid_count if valid_count > 0 else 1
+        return (valid_count + phase_extra) if valid_count > 0 else 1
     valid_conds = {compact_condition_label(m.condition) or m.condition for m in valid}
     distinct_ref = [
         m for m in ref if (compact_condition_label(m.condition) or m.condition) not in valid_conds
@@ -909,7 +918,7 @@ def count_default_body_rows(item: ExplorationItem | None) -> int:
         else 0
     )
     total = min(MAX_CARD_METRIC_ROWS, valid_count + ref_count)
-    return total if total > 0 else 1
+    return (total + phase_extra) if total > 0 else 1
 
 
 def format_parent_lineage_tag(
@@ -1358,7 +1367,7 @@ def format_title_row(
 
 
 def format_status_row(card: RenderedCard, spinner: str | None) -> Text:
-    """Build row 2 pairing the left status indicator with a right-aligned lineage tag."""
+    """Build row 2 pairing status + total node duration on the left with lineage on the right."""
     glyph = spinner if spinner is not None else card.status_glyph
     if card.muted and not card.selected:
         status_style = "dim"
@@ -1374,6 +1383,13 @@ def format_status_row(card: RenderedCard, spinner: str | None) -> Text:
         status_style = card.color
 
     left = Text(f"{glyph} {card.status_label}", style=status_style, no_wrap=True)
+    if card.status_total_label:
+        total_style = (
+            "dim" if (card.muted and not card.selected) else ("bold" if card.selected else "")
+        )
+        left.append(" · ", style="dim")
+        left.append(card.status_total_label, style=total_style)
+
     tag_style = (
         "dim"
         if (card.muted and not card.selected)
@@ -1388,9 +1404,10 @@ def format_status_row(card: RenderedCard, spinner: str | None) -> Text:
         return padded_card_line(left, card.width)
 
     inner_width = card.width - 4
-    max_left = max(8, inner_width - right.cell_len - 2)
+    min_gap = 2 if card.width <= 36 else 3
+    max_left = max(8, inner_width - right.cell_len - min_gap)
     if left.cell_len > max_left:
         left.truncate(max_left, overflow="ellipsis")
-    gap = max(2, inner_width - left.cell_len - right.cell_len)
+    gap = max(min_gap, inner_width - left.cell_len - right.cell_len)
     combined = Text.assemble(left, " " * gap, right)
     return padded_card_line(combined, card.width)

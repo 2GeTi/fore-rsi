@@ -11,12 +11,14 @@ detection, recursive-CTE DAG cycle checks, and `ExitStack`-paired item file help
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 from collections.abc import Collection, Sequence
 from contextlib import ExitStack, suppress
 from os import SEEK_END
 from pathlib import Path
 from stat import S_ISREG
+from urllib.parse import quote
 
 from forersi.utils.paths import write_private_text
 from forersi.workflow_runtimes.experiment_report import (
@@ -25,6 +27,7 @@ from forersi.workflow_runtimes.experiment_report import (
     StageEvaluationRecord,
 )
 from forersi.workflow_runtimes.exploration_pool.models import (
+    EXPLORATIONS_DIR_NAME,
     PROGRESS_FILENAME,
     ExplorationItem,
     progress_markdown,
@@ -78,6 +81,7 @@ EXPLORATION_TABLE_COLUMNS: tuple[tuple[str, str], ...] = (
     ("active_work_started_at_seconds", "REAL"),
     ("evaluation_step", "INTEGER"),
     ("prior_stage_evaluations", "TEXT NOT NULL DEFAULT '[]'"),
+    ("prior_retry_evaluations", "TEXT NOT NULL DEFAULT '[]'"),
     ("experiment_commands", "TEXT NOT NULL DEFAULT '[]'"),
     ("estimated_seconds", "INTEGER"),
     ("experiment_duration_seconds", "INTEGER"),
@@ -124,6 +128,7 @@ ADDITIVE_EXPLORATION_COLUMNS: dict[str, str] = {
     "mechanism_family": "TEXT NOT NULL DEFAULT ''",
     "external_refs": "TEXT NOT NULL DEFAULT '[]'",
     "reusable_contributions": "TEXT NOT NULL DEFAULT '[]'",
+    "prior_retry_evaluations": "TEXT NOT NULL DEFAULT '[]'",
 }
 
 RETIRED_EXPLORATION_COLUMNS: frozenset[str] = frozenset(
@@ -161,12 +166,15 @@ JSON_SERIALIZED_COLUMNS: tuple[str, ...] = (
     "experiment_commands",
     "profile_paths",
     "prior_stage_evaluations",
+    "prior_retry_evaluations",
     "target_metrics",
     "measurements",
     "adopted_conditions",
     "external_refs",
     "reusable_contributions",
 )
+
+_ARCHIVED_ATTEMPT_FILE_RE = re.compile(r"^experiment_report\.attempt-(\d+)(?:-(\d+)s)?\.json$")
 
 
 def database_commit_token(database_path: Path) -> tuple[object, ...] | None:
@@ -294,6 +302,10 @@ def row_values(item: ExplorationItem) -> dict[str, object]:
             [stage.model_dump(mode="json") for stage in item.prior_stage_evaluations],
             ensure_ascii=False,
         ),
+        "prior_retry_evaluations": json.dumps(
+            [retry.model_dump(mode="json") for retry in item.prior_retry_evaluations],
+            ensure_ascii=False,
+        ),
         "parent_exploration_ids": json.dumps(item.parent_exploration_ids, ensure_ascii=False),
         "required_parent_exploration_id": item.required_parent_exploration_id,
         "provisioned_from_parent_id": item.provisioned_from_parent_id,
@@ -356,10 +368,24 @@ def item_from_row(
         fields["profile_paths"] = []
     if fields.get("reusable_contributions") is None:
         fields["reusable_contributions"] = []
+    if fields.get("prior_retry_evaluations") is None:
+        fields["prior_retry_evaluations"] = []
     if "cleanup_pending" in fields:
         fields["cleanup_pending"] = bool(fields["cleanup_pending"])
     if fields.get("required_units") is None:
         fields["required_units"] = 1
+    if (
+        not fields["prior_retry_evaluations"]
+        and session_directory is not None
+        and fields.get("exploration_id") is not None
+        and isinstance(fields.get("name"), str)
+    ):
+        fields["prior_retry_evaluations"] = _backfill_legacy_retry_evaluations(
+            session_directory,
+            exploration_id=str(fields["exploration_id"]),
+            name=fields["name"],
+            required_units=max(1, int(fields["required_units"])),
+        )
     if fields.get("execution_mode") not in (None, "hot_reload", "warm_reuse", "cold_start"):
         fields["execution_mode"] = None
     for sec_key in ("startup_load_seconds", "active_eval_seconds"):
@@ -378,6 +404,75 @@ def item_from_row(
             exploration_id=str(raw_exploration_id) if raw_exploration_id is not None else None,
         )
     return ExplorationItem.model_validate(fields)
+
+
+def _backfill_legacy_retry_evaluations(
+    session_directory: Path,
+    *,
+    exploration_id: str,
+    name: str,
+    required_units: int,
+) -> list[dict[str, object]]:
+    """Hydrate `prior_retry_evaluations` from legacy `experiment_report.attempt-*.json` files."""
+    key = quote(exploration_id, safe="").replace(".", "%2E").replace("-", "%2D")
+    label = re.sub(r'[<>:"/\\|?*\x00-\x1f\x7f]|[ .]+$', "-", name)
+    item_dir = session_directory / EXPLORATIONS_DIR_NAME / f"{key}-{label}"
+    if not item_dir.is_dir():
+        return []
+    try:
+        attempt_files = sorted(item_dir.glob("experiment_report.attempt-*.json"))
+    except OSError:
+        return []
+    records: list[dict[str, object]] = []
+    for idx, report_path in enumerate(attempt_files, start=1):
+        match = _ARCHIVED_ATTEMPT_FILE_RE.match(report_path.name)
+        attempt_num = int(match.group(1)) if match is not None else idx
+        dur_secs = int(match.group(2)) if (match is not None and match.group(2) is not None) else 0
+        meas_at: float | None = None
+        if dur_secs <= 0:
+            with suppress(OSError, ValueError, TypeError):
+                payload = json.loads(report_path.read_text(encoding="utf-8"))
+                if isinstance(payload, dict):
+                    raw_direct = payload.get("experiment_duration_seconds") or payload.get(
+                        "duration_seconds"
+                    )
+                    if (
+                        isinstance(raw_direct, int | float)
+                        and not isinstance(raw_direct, bool)
+                        and float(raw_direct) > 0.0
+                    ):
+                        dur_secs = max(1, round(float(raw_direct)))
+                    if dur_secs <= 0:
+                        load_s = payload.get("startup_load_seconds")
+                        act_s = payload.get("active_eval_seconds")
+                        span = (
+                            float(load_s)
+                            if isinstance(load_s, int | float) and not isinstance(load_s, bool)
+                            else 0.0
+                        ) + (
+                            float(act_s)
+                            if isinstance(act_s, int | float) and not isinstance(act_s, bool)
+                            else 0.0
+                        )
+                        if span > 0.0:
+                            dur_secs = max(1, round(span))
+                    raw_mat = payload.get("measured_at_seconds")
+                    if (
+                        isinstance(raw_mat, int | float)
+                        and not isinstance(raw_mat, bool)
+                        and float(raw_mat) >= 0.0
+                    ):
+                        meas_at = float(raw_mat)
+        if dur_secs > 0 or meas_at is not None:
+            records.append(
+                {
+                    "attempt": max(1, attempt_num),
+                    "duration_seconds": max(0, dur_secs),
+                    "unit_seconds": max(0, dur_secs) * required_units if dur_secs > 0 else None,
+                    "measured_at_seconds": meas_at,
+                }
+            )
+    return records
 
 
 def read_items(

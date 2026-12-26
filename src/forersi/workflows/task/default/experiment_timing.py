@@ -26,7 +26,7 @@ from forersi.reporting import BASELINE_ID
 from forersi.workflow_runtimes.exploration_pool import ExplorationItem
 from forersi.workflow_runtimes.task import project_wall_epoch_to_active_clock
 
-from .state_machine import ActiveExperimentLease
+from .state_machine import ActiveExperimentLease, CompletedUnreportedRun
 
 if TYPE_CHECKING:
     from forersi.workflow_runtimes.experiment_report import ExperimentReportSubmission
@@ -37,9 +37,13 @@ if TYPE_CHECKING:
 __all__ = [
     "calibrate_experiment_duration_estimate",
     "close_queue_wait",
+    "has_overlapping_active_runner",
     "open_queue_wait",
+    "pop_active_lease_and_advance_standby",
+    "reconcile_completed_lease_queue_wait",
     "resolve_settled_experiment_timing",
     "restore_checkpoint_leases_and_queue",
+    "settle_lease_standby_wait",
 ]
 
 
@@ -59,7 +63,8 @@ def calibrate_experiment_duration_estimate(
         if item.reused_from or item.status == "rejected":
             continue
         for stage in item.prior_stage_evaluations:
-            if stage.duration_seconds <= 0:
+            stage_dur = stage.effective_duration_seconds()
+            if stage_dur <= 0:
                 continue
             usable = [
                 m
@@ -76,9 +81,9 @@ def calibrate_experiment_duration_estimate(
             target_bucket = (
                 full_samples if any(m.status == "valid" for m in usable) else screen_samples
             )
-            target_bucket.append((order_key, int(stage.duration_seconds)))
+            target_bucket.append((order_key, stage_dur))
 
-        cur_dur = int(item.experiment_duration_seconds or 0)
+        cur_dur = item.current_experiment_seconds()
         if item.status == "experimenting" or cur_dur <= 0:
             continue
         usable_cur = [
@@ -146,6 +151,173 @@ def close_queue_wait(table: ExperimentLeaseTable, exploration_id: str) -> float:
     return delta
 
 
+def has_overlapping_active_runner(
+    table: ExperimentLeaseTable,
+    lease: ActiveExperimentLease,
+) -> bool:
+    """Return `True` when another active non-standby lease holds units overlapping `lease.units`."""
+    lease_units = set(lease.units)
+    return any(
+        not other.co_lease_standby
+        and (bool(set(other.units) & lease_units) if (other.units and lease_units) else True)
+        for other in table.active_leases.values()
+        if other.item_id != lease.item_id
+    )
+
+
+def settle_lease_standby_wait(
+    table: ExperimentLeaseTable,
+    lease: ActiveExperimentLease,
+    *,
+    now_elapsed: float | None = None,
+    now_epoch: float | None = None,
+    now_monotonic: float | None = None,
+) -> float:
+    """Fold a co-leased standby lease's waiting span into `node_queued_seconds` and advance its start clock."""
+    if not lease.co_lease_standby:
+        return 0.0
+    cur_elapsed = (
+        round(table.workflow.sample_active_work_clock(), 3)
+        if now_elapsed is None
+        else round(now_elapsed, 3)
+    )
+    cur_epoch = time.time() if now_epoch is None else now_epoch
+    cur_mono = time.monotonic() if now_monotonic is None else now_monotonic
+    delta = (
+        max(0.0, cur_elapsed - lease.started_at_elapsed)
+        if lease.started_at_elapsed is not None
+        else 0.0
+    )
+    if delta > 0.0:
+        table.node_queued_seconds[lease.item_id] = round(
+            table.node_queued_seconds.get(lease.item_id, 0.0) + delta,
+            3,
+        )
+        lease.promoted_standby_seconds = round(lease.promoted_standby_seconds + delta, 3)
+    lease.started_at_elapsed = cur_elapsed
+    lease.started_at_epoch = cur_epoch
+    lease.started_at_monotonic = cur_mono
+    lease.co_lease_standby = False
+    return delta
+
+
+def _promote_unblocked_standby_leases(
+    table: ExperimentLeaseTable,
+    *,
+    now_elapsed: float,
+    now_epoch: float,
+    now_monotonic: float,
+) -> None:
+    """Promote the earliest waiting standby lease on each unit set that no longer has an active runner."""
+    for candidate in table.active_leases.values():
+        if candidate.co_lease_standby and not has_overlapping_active_runner(table, candidate):
+            settle_lease_standby_wait(
+                table,
+                candidate,
+                now_elapsed=now_elapsed,
+                now_epoch=now_epoch,
+                now_monotonic=now_monotonic,
+            )
+
+
+def pop_active_lease_and_advance_standby(
+    table: ExperimentLeaseTable,
+    exploration_id: str,
+    *,
+    settle_released_standby: bool = True,
+    now_elapsed: float | None = None,
+    now_epoch: float | None = None,
+    now_monotonic: float | None = None,
+) -> ActiveExperimentLease | None:
+    """Remove `exploration_id`'s active lease, optionally settle aborted standby wait, and promote siblings.
+
+    Pass `settle_released_standby=False` on benchmark-completion paths (`finish_hardware_run_and_release_units`
+    and `publish_report_from_disk`) so `released.started_at_monotonic` stays intact for duration
+    measurement and `reconcile_completed_lease_queue_wait` credits only non-executing wait residuals.
+    """
+    eid = exploration_id.strip()
+    released = table.active_leases.pop(eid, None)
+    if released is None:
+        return None
+    cur_elapsed = (
+        round(table.workflow.sample_active_work_clock(), 3)
+        if now_elapsed is None
+        else round(now_elapsed, 3)
+    )
+    cur_epoch = time.time() if now_epoch is None else now_epoch
+    cur_mono = time.monotonic() if now_monotonic is None else now_monotonic
+    if settle_released_standby and released.co_lease_standby:
+        settle_lease_standby_wait(
+            table,
+            released,
+            now_elapsed=cur_elapsed,
+            now_epoch=cur_epoch,
+            now_monotonic=cur_mono,
+        )
+    _promote_unblocked_standby_leases(
+        table,
+        now_elapsed=cur_elapsed,
+        now_epoch=cur_epoch,
+        now_monotonic=cur_mono,
+    )
+    return released
+
+
+def reconcile_completed_lease_queue_wait(
+    table: ExperimentLeaseTable,
+    exploration_id: str,
+    *,
+    lease: ActiveExperimentLease | None,
+    pre_released: CompletedUnreportedRun | None,
+    settled_duration_seconds: int | None,
+    end_elapsed: float,
+) -> None:
+    """Reconcile co-lease standby wait in `node_queued_seconds` when an evaluation run completes.
+
+    Handles both out-of-order foreground completion while `co_lease_standby` is still `True`
+    (crediting `max(0, standby_window - actual_run_seconds)` to queue wait) and same-turn batch
+    settlement right after a sibling release promoted `lease` (reclassifying any portion of
+    `promoted_standby_seconds` that actually executed before promotion out of `node_queued_seconds`).
+    """
+    eid = exploration_id.strip()
+    if not eid:
+        return
+    actual_run = max(0.0, float(settled_duration_seconds or 0))
+    unsettled_standby = 0.0
+    promoted_standby = 0.0
+    post_promote = 0.0
+    if lease is not None:
+        if lease.co_lease_standby and lease.started_at_elapsed is not None:
+            unsettled_standby = max(0.0, end_elapsed - lease.started_at_elapsed)
+        elif lease.promoted_standby_seconds > 0.0:
+            promoted_standby = lease.promoted_standby_seconds
+            post_promote = (
+                max(0.0, end_elapsed - lease.started_at_elapsed)
+                if lease.started_at_elapsed is not None
+                else float("inf")
+            )
+    elif pre_released is not None:
+        unsettled_standby = pre_released.unsettled_standby_window
+        promoted_standby = pre_released.promoted_standby_seconds
+        post_promote = pre_released.post_promote_window
+
+    if unsettled_standby > 0.0:
+        residual_wait = max(0.0, unsettled_standby - actual_run)
+        if residual_wait > 0.0:
+            table.node_queued_seconds[eid] = round(
+                table.node_queued_seconds.get(eid, 0.0) + residual_wait,
+                3,
+            )
+    if promoted_standby > 0.0 and actual_run > post_promote:
+        overlap = min(promoted_standby, actual_run - post_promote)
+        if overlap > 0.0:
+            updated = round(max(0.0, table.node_queued_seconds.get(eid, 0.0) - overlap), 3)
+            if updated > 0.0:
+                table.node_queued_seconds[eid] = updated
+            else:
+                table.node_queued_seconds.pop(eid, None)
+
+
 def restore_checkpoint_leases_and_queue(table: ExperimentLeaseTable) -> None:
     """Rehydrate `node_queued_seconds`, pause-safe `active_leases`, and `fifo_queue` on resume."""
     workflow = table.workflow
@@ -193,7 +365,9 @@ def restore_checkpoint_leases_and_queue(table: ExperimentLeaseTable) -> None:
             # Anchor monotonic elapsed strictly to pause-excluded active-clock delta so offline
             # pause windows never inflate measured or displayed experiment durations.
             if restored_elapsed is not None:
-                restored_mono: float | None = now_mono - max(0.0, now_active_clock - restored_elapsed)
+                restored_mono: float | None = now_mono - max(
+                    0.0, now_active_clock - restored_elapsed
+                )
             elif restored_epoch is not None:
                 restored_mono = now_mono - max(0.0, now_epoch - restored_epoch)
             else:
@@ -209,6 +383,25 @@ def restore_checkpoint_leases_and_queue(table: ExperimentLeaseTable) -> None:
                     else calibrate_experiment_duration_estimate(pool_snapshot, mode)[0]
                 )
             )
+            restored_cmds = tuple(saved.experiment_commands)
+            if saved.co_lease_standby is not None:
+                is_standby = bool(saved.co_lease_standby)
+            else:
+                saved_unit_set = set(saved.units)
+                is_standby = (
+                    bool(saved.shared_pipeline)
+                    and saved.pid is None
+                    and not restored_cmds
+                    and any(
+                        not prior.co_lease_standby
+                        and (
+                            bool(set(prior.units) & saved_unit_set)
+                            if (prior.units and saved_unit_set)
+                            else True
+                        )
+                        for prior in table.active_leases.values()
+                    )
+                )
             table.active_leases[eid] = ActiveExperimentLease(
                 item_id=eid,
                 owner=saved.owner or "",
@@ -232,12 +425,20 @@ def restore_checkpoint_leases_and_queue(table: ExperimentLeaseTable) -> None:
                 started_at_monotonic=restored_mono,
                 started_at_epoch=restored_epoch,
                 started_at_elapsed=restored_elapsed,
-                experiment_commands=tuple(saved.experiment_commands),
+                experiment_commands=restored_cmds,
                 estimated_seconds=restored_estimate,
                 shared_pipeline=bool(saved.shared_pipeline),
+                co_lease_standby=is_standby,
+                promoted_standby_seconds=max(0.0, float(saved.promoted_standby_seconds)),
             )
 
     if table.active_leases:
+        _promote_unblocked_standby_leases(
+            table,
+            now_elapsed=round(now_active_clock, 3),
+            now_epoch=now_epoch,
+            now_monotonic=now_mono,
+        )
         table.last_hardware_busy_epoch = now_epoch
 
     pending = {
@@ -276,7 +477,7 @@ def resolve_settled_experiment_timing(
     submission: ExperimentReportSubmission,
     item: ExplorationItem,
     lease: ActiveExperimentLease | None,
-    pre_released: tuple[str, int | None, int, bool] | None,
+    pre_released: CompletedUnreportedRun | None,
     end_mono: float,
     end_epoch: float,
     fallback_started_monotonic: float | None,
@@ -311,7 +512,7 @@ def resolve_settled_experiment_timing(
     )
     is_shared_pipeline = bool(
         (lease is not None and lease.shared_pipeline)
-        or (pre_released is not None and pre_released[3])
+        or (pre_released is not None and pre_released.shared_pipeline)
     )
     if lease is not None:
         duration_seconds = lease.measured_duration_seconds(
@@ -321,7 +522,8 @@ def resolve_settled_experiment_timing(
         if lease.units:
             leased_unit_count = max(1, len(lease.units))
     elif pre_released is not None:
-        _, duration_seconds, leased_unit_count, _ = pre_released
+        duration_seconds = pre_released.duration_seconds
+        leased_unit_count = max(1, pre_released.leased_unit_count)
     elif fallback_started_monotonic is not None:
         raw_span = max(0.0, end_mono - fallback_started_monotonic)
         duration_seconds = max(1, round(raw_span)) if raw_span > 0.0 else 0
@@ -330,7 +532,7 @@ def resolve_settled_experiment_timing(
             min(int(item.required_units or 1), max(1, max_inventory_units)),
         )
 
-    if is_shared_pipeline and reported_eval_span > 0.0:
+    if (is_shared_pipeline or duration_seconds is None) and reported_eval_span > 0.0:
         duration_seconds = max(1, round(reported_eval_span))
     elif (
         reported_eval_span > 0.0
@@ -344,7 +546,5 @@ def resolve_settled_experiment_timing(
         )
         duration_seconds = max(duration_seconds, min(wall_cap, round(reported_eval_span)))
 
-    unit_seconds = (
-        duration_seconds * leased_unit_count if duration_seconds is not None else None
-    )
+    unit_seconds = duration_seconds * leased_unit_count if duration_seconds is not None else None
     return duration_seconds, unit_seconds, resolved_estimate

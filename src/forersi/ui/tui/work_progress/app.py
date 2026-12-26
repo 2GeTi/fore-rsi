@@ -94,6 +94,7 @@ from .inner_session_panes import InnerSessionPaneRegistry
 from .node_timing import (
     NodePhaseTimings,
     SessionPhaseTimingContext,
+    is_co_lease_standby_node,
     resolve_node_phase_timings,
 )
 from .pause_recovery import (
@@ -362,7 +363,15 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
 
     def display_status(self, item: ExplorationItem) -> DisplayStatus:
         """Return the item phase used for filtering, ordering, and choosing its visual style."""
-        return "blocked" if self.item_blocker(item) else item.status
+        if self.item_blocker(item):
+            return "blocked"
+        if (
+            item.status == "experimenting"
+            and (self.show_live_progress or bool(self.phase_timing_context.active_leases_by_node))
+            and is_co_lease_standby_node(item, self.phase_timing_context)
+        ):
+            return "queued_for_experiment"
+        return item.status
 
     def inactive_exploration_label(
         self,
@@ -500,6 +509,52 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             now_epoch=current_epoch,
             context=self.phase_timing_context,
         )
+
+    def active_nodes_timing_signature(
+        self,
+        *,
+        include_minutes: bool,
+        now_epoch: float | None = None,
+    ) -> tuple[tuple[object, ...], ...]:
+        """Return in-flight node status and timing signatures for deduplicated UI render caches.
+
+        With `include_minutes=False`, tracks discrete display status, active phase, co-lease
+        standby, and estimated duration so elapsed-clock flushes never trigger O(N) DAG relayouts.
+        With `include_minutes=True`, includes each non-settled node's minute-bucketed
+        `display_signature()` so `Overview` and `Cost & usage` refresh on exact 1-minute boundaries.
+        """
+        current_epoch = time.time() if now_epoch is None else now_epoch
+        entries: list[tuple[object, ...]] = []
+        for item in self.items:
+            eid = item.exploration_id
+            if eid is None or item.status in ("mature", "retired", "rejected"):
+                continue
+            status = self.display_status(item)
+            subphase = (
+                self.live_exploring_subphase(item)
+                if (self.show_live_progress and status == "exploring")
+                else None
+            )
+            timings = self.resolve_item_phase_timings(
+                item,
+                status=status,
+                subphase=subphase,
+                now_epoch=current_epoch,
+            )
+            if include_minutes:
+                entries.append((eid, status, subphase, timings.display_signature()))
+            else:
+                entries.append(
+                    (
+                        eid,
+                        status,
+                        subphase,
+                        timings.active_phase,
+                        timings.co_lease_standby,
+                        timings.estimated_experiment_seconds,
+                    )
+                )
+        return tuple(entries)
 
     def item_blocker(self, item: ExplorationItem) -> str | None:
         """Return a localized explanation when `item` has unconfirmed cleanup or failed allocation."""
@@ -1142,7 +1197,8 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             if live_second_ticked and self.active_graph_mode == "exploration":
                 self.graph.tick_live_durations(now_epoch=now_epoch)
             if self.details_visible and (
-                (self.details.tab == "cost-tab" and clock_changed)
+                (self.details.tab == "cost-tab" and (clock_changed or live_second_ticked))
+                or (live_second_ticked and self.details.tab == "overview-tab")
                 or (
                     live_second_ticked
                     and self.details.tab in ("proposal-tab", "experiment")
@@ -1250,15 +1306,6 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         elif self.active_graph_mode == "charts":
             self.charts_view.refresh()
         else:
-            exploring_subphases = (
-                tuple(
-                    (it.exploration_id, self.live_exploring_subphase(it))
-                    for it in self.items
-                    if it.status == "exploring" and it.exploration_id is not None
-                )
-                if self.show_live_progress
-                else ()
-            )
             dag_sig = (
                 self._pool_version,
                 self.language,
@@ -1269,8 +1316,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
                 self.session_progress.blocked_experiments,
                 tuple(self.report_paths),
                 self.node_inner_sessions,
-                exploring_subphases,
-                self.phase_timing_context,
+                self.active_nodes_timing_signature(include_minutes=False),
             )
             if dag_sig != self._last_dag_render_sig:
                 self._last_dag_render_sig = dag_sig

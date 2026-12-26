@@ -71,7 +71,11 @@ from forersi.workflow_runtimes.workspace_reclamation import (
 from forersi.workflows.sidecar.checker.checker import KnowledgeNoteProposal
 
 from .checkpoint import EvaluationMode, NextAction, TargetProfileStudyMode
-from .experiment_timing import calibrate_experiment_duration_estimate
+from .experiment_timing import (
+    calibrate_experiment_duration_estimate,
+    has_overlapping_active_runner,
+    settle_lease_standby_wait,
+)
 from .lease_teardown import (
     InterruptedLeaseDisposition,
     find_units_requiring_cleanup_command,
@@ -1661,12 +1665,20 @@ class ExperimenterAgent(BaseAgent):
     # ------------------------------------------------------------------
 
     def active_usage_node_ids(self) -> tuple[str, ...]:
-        """Expose leased node IDs owned by this Experimenter for `agent_states.json` and usage attribution."""
-        return tuple(
-            eid
+        """Expose leased node IDs actively executing on this Experimenter for `agent_states.json` and usage attribution."""
+        owned = [
+            (eid, lease)
             for eid, lease in self.workflow.experiments.active_leases.items()
             if lease.owner == self.agent_name
+        ]
+        non_standby = [(eid, lease) for eid, lease in owned if not lease.co_lease_standby]
+        candidates = non_standby if non_standby else owned
+        executing = tuple(
+            eid
+            for eid, lease in candidates
+            if lease.pid is not None or bool(lease.experiment_commands)
         )
+        return executing if executing else tuple(eid for eid, _ in candidates)
 
     def has_inflight_external_wait(self) -> bool:
         """Return `True` while holding active hardware leases or waiting on busy capacity for queued runs."""
@@ -2037,6 +2049,11 @@ class ExperimenterAgent(BaseAgent):
                 )
             except ValueError as error:
                 raise ToolError(str(error)) from error
+        elif lease.co_lease_standby and not has_overlapping_active_runner(
+            self.workflow.experiments,
+            lease,
+        ):
+            settle_lease_standby_wait(self.workflow.experiments, lease)
         lease.owner = self.agent_name
         lease.pid = pid
         lease.note = note.strip()
@@ -2064,6 +2081,7 @@ class ExperimenterAgent(BaseAgent):
         lease.due_at_monotonic = time.monotonic() + lease.check_after_seconds
         self.tracked_in_turn.add(eid)
         self.workflow.save_checkpoint()
+        self.workflow.publish_agent_states()
         return {
             "exploration_id": eid,
             "state": "running",

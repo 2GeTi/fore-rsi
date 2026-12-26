@@ -17,9 +17,11 @@ from forersi.agent_runtimes.base_runtime import (
 from forersi.agent_runtimes.usage_store import (
     infer_role_name,
     parse_member_seat_and_generation,
+    split_member_reference,
 )
 
 from .canvas_view import LINE_DOWN, LINE_LEFT, LINE_RIGHT, LINE_UP
+from .node_timing import SessionPhaseTimingContext, is_co_lease_standby_node
 
 if TYPE_CHECKING:
     from forersi.workflow_runtimes.exploration_pool import ExplorationItem
@@ -110,8 +112,18 @@ def build_agent_team_snapshot(
     explorer_slots: tuple[int, int | str] | None = None,
     watchdog_review_count: int = 0,
     report_names: Sequence[str] = (),
+    phase_timing_context: SessionPhaseTimingContext | None = None,
 ) -> AgentTeamSnapshot:
     """Merge live `agent_states.json`, `checkpoint.json`, reports, and pool items generically."""
+    standby_ids = (
+        {
+            it.exploration_id
+            for it in items
+            if it.exploration_id and is_co_lease_standby_node(it, phase_timing_context)
+        }
+        if phase_timing_context is not None
+        else set()
+    )
     slot_meta: dict[str, tuple[str | None, str | None]] = {}
     experimenter_items: dict[str, list[str]] = {}
     experimenter_units: dict[str, list[str]] = {}
@@ -153,8 +165,9 @@ def build_agent_team_snapshot(
         for ck_key, ck_val in raw_checkpoint.items():
             if ck_key.endswith("_name") and isinstance(ck_val, str) and ck_val.strip():
                 role_stem = ck_key.removesuffix("_name")
-                ag_name = ck_val.strip()
-                wg_name = "global" if role_stem == "coordinator" else f"{role_stem}s"
+                wg_hint, bare_ag = split_member_reference(ck_val)
+                ag_name = bare_ag or ck_val.strip()
+                wg_name = wg_hint or ("global" if role_stem == "coordinator" else f"{role_stem}s")
                 role_title = infer_role_name(role_stem, {})
                 saved_members[wg_name, ag_name] = (role_title, "paused")
                 if observing_cid and role_stem == "supervisor":
@@ -191,7 +204,8 @@ def build_agent_team_snapshot(
                                 and field_v.strip()
                                 and ocid
                             ):
-                                checkpoint_agent_items[field_v.strip()] = ocid
+                                _, bare_assigned = split_member_reference(field_v)
+                                checkpoint_agent_items[bare_assigned or field_v.strip()] = ocid
 
         if isinstance(expl_slots := raw_checkpoint.get("explorer_pool_slots"), list):
             for entry in expl_slots:
@@ -241,9 +255,10 @@ def build_agent_team_snapshot(
                 if not agent_name:
                     continue
                 eid_str = str(item_id_key)
-                id_bucket = experimenter_items.setdefault(agent_name, [])
-                if eid_str not in id_bucket:
-                    id_bucket.append(eid_str)
+                if eid_str not in standby_ids:
+                    id_bucket = experimenter_items.setdefault(agent_name, [])
+                    if eid_str not in id_bucket:
+                        id_bucket.append(eid_str)
                 raw_units = run_val.get("units")
                 if isinstance(raw_units, list):
                     unit_bucket = experimenter_units.setdefault(agent_name, [])
@@ -261,32 +276,35 @@ def build_agent_team_snapshot(
             continue
         if item.workgroup_name and item.workgroup_name not in authored_workgroups:
             authored_workgroups.append(item.workgroup_name)
-        if item.explorer_name:
-            experiment_authors[eid] = item.explorer_name
-        if item.status == "queued_for_experiment":
+        _, bare_explorer = split_member_reference(item.explorer_name)
+        _, bare_experimenter = split_member_reference(item.experimenter_name)
+        _, bare_checker = split_member_reference(item.checker_name)
+        if bare_explorer:
+            experiment_authors[eid] = bare_explorer
+        if item.status == "queued_for_experiment" or eid in standby_ids:
             queued_ids.append(eid)
             if (
                 eid == "0"
-                and item.explorer_name
-                and slot_meta.get(item.explorer_name, (None, None))[1] is None
+                and bare_explorer
+                and slot_meta.get(bare_explorer, (None, None))[1] is None
             ):
-                slot_meta[item.explorer_name] = ("await_experiment", eid)
+                slot_meta[bare_explorer] = ("await_experiment", eid)
         elif item.status == "experimenting":
-            if item.experimenter_name:
-                id_bucket = experimenter_items.setdefault(item.experimenter_name, [])
+            if bare_experimenter:
+                id_bucket = experimenter_items.setdefault(bare_experimenter, [])
                 if eid not in id_bucket:
                     id_bucket.append(eid)
             if (
                 eid == "0"
-                and item.explorer_name
-                and slot_meta.get(item.explorer_name, (None, None))[1] is None
+                and bare_explorer
+                and slot_meta.get(bare_explorer, (None, None))[1] is None
             ):
-                slot_meta[item.explorer_name] = ("await_experiment", eid)
-        elif item.checker_name and item.status in ("exploring", "mature"):
+                slot_meta[bare_explorer] = ("await_experiment", eid)
+        elif bare_checker and item.status in ("exploring", "mature"):
             cand = (int(eid) if eid.isdecimal() else -1, eid)
-            prior = checker_active_items.get(item.checker_name)
+            prior = checker_active_items.get(bare_checker)
             if prior is None or cand > prior:
-                checker_active_items[item.checker_name] = cand
+                checker_active_items[bare_checker] = cand
 
     reports_by_agent: dict[str, int] = {}
     for fname in report_names:

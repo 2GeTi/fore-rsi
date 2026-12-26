@@ -58,6 +58,7 @@ from .i18n import (
     COLOR_LAVENDER,
     COLOR_SKY,
     PauseDiagnostic,
+    localize_role_noun,
     translate,
 )
 from .pause_recovery import (
@@ -691,7 +692,7 @@ def render_masthead_cost_badge(
     tooltip_lines = [translate("Click for cost & usage details", language)]
     if usage_summary.by_role:
         role_parts = ", ".join(
-            f"{role} {format_token_count(u.total_tokens)}"
+            f"{localize_role_noun(role, language)} {format_token_count(u.total_tokens)}"
             + (f" ({format_usd(u.cost_usd, partial=u.unpriced_tokens > 0)})" if u.has_cost else "")
             for role, u in usage_summary.by_role.items()
         )

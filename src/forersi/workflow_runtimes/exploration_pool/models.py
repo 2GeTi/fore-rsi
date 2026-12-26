@@ -30,6 +30,7 @@ from forersi.workflow_runtimes.experiment_report import (
     ExecutionMode,
     ExperimentMetricResult,
     MetricTarget,
+    RetryEvaluationRecord,
     StageEvaluationRecord,
 )
 from forersi.workflow_runtimes.types import BASELINE_ID, RequiredText, SingleLineText
@@ -52,6 +53,7 @@ __all__ = [
     "claim_uncovered_active_work_window",
     "format_compact_duration",
     "format_item_execution_efficiency",
+    "format_minute_duration",
     "format_seconds",
     "latest_closed_overlap_end",
     "merge_closed_active_work_interval",
@@ -272,6 +274,10 @@ class ExplorationItem(ExplorationSubmission):
         default_factory=list,
         description="Archived stage evaluations preserved across `advance_experiment` iterations.",
     )
+    prior_retry_evaluations: list[RetryEvaluationRecord] = Field(
+        default_factory=list,
+        description="Archived attempt timings preserved across `retry_experiment` resets.",
+    )
     experiment_commands: list[RequiredText] = Field(
         default_factory=list,
         description="Concrete shell commands constructed and executed by the Experimenter.",
@@ -358,33 +364,53 @@ class ExplorationItem(ExplorationSubmission):
             and any(m.status in ("valid", "reference") for m in self.measurements)
         )
 
+    def current_experiment_seconds(self) -> int:
+        """Return measured wall-clock seconds of the active/latest round (with load+eval fallback)."""
+        if (self.experiment_duration_seconds or 0) > 0:
+            return int(self.experiment_duration_seconds or 0)
+        span = float(self.startup_load_seconds or 0.0) + float(self.active_eval_seconds or 0.0)
+        return max(1, round(span)) if span > 0.0 else 0
+
     def total_experiment_seconds(self) -> int:
-        """Return cumulative measured benchmark wall-clock seconds across all evaluations on this node."""
-        prior_seconds = sum(
-            stage.duration_seconds
-            for stage in self.prior_stage_evaluations
-            if stage.duration_seconds > 0
+        """Return cumulative measured benchmark wall-clock seconds across all stages and retries."""
+        prior_stage_secs = sum(
+            stage.effective_duration_seconds() for stage in self.prior_stage_evaluations
         )
-        return prior_seconds + max(0, self.experiment_duration_seconds or 0)
+        prior_retry_secs = sum(
+            retry.duration_seconds
+            for retry in self.prior_retry_evaluations
+            if retry.duration_seconds > 0
+        )
+        return prior_stage_secs + prior_retry_secs + self.current_experiment_seconds()
 
     def total_experiment_unit_seconds(self) -> int:
-        """Return cumulative measured resource-unit-seconds across all evaluations on this node."""
+        """Return cumulative measured resource-unit-seconds across all stages and retries."""
         unit_scale = max(1, self.required_units)
-        prior_units = sum(
+        prior_stage_units = sum(
             (
                 stage.unit_seconds
-                if stage.unit_seconds is not None
-                else stage.duration_seconds * unit_scale
+                if stage.unit_seconds is not None and stage.unit_seconds > 0
+                else stage.effective_duration_seconds() * unit_scale
             )
             for stage in self.prior_stage_evaluations
-            if (stage.unit_seconds or stage.duration_seconds) > 0
+            if (stage.unit_seconds or stage.effective_duration_seconds()) > 0
         )
+        prior_retry_units = sum(
+            (
+                retry.unit_seconds
+                if retry.unit_seconds is not None and retry.unit_seconds > 0
+                else retry.duration_seconds * unit_scale
+            )
+            for retry in self.prior_retry_evaluations
+            if (retry.unit_seconds or retry.duration_seconds) > 0
+        )
+        current_secs = self.current_experiment_seconds()
         latest_units = (
             self.experiment_unit_seconds
-            if self.experiment_unit_seconds is not None
-            else (self.experiment_duration_seconds or 0) * unit_scale
+            if self.experiment_unit_seconds is not None and self.experiment_unit_seconds > 0
+            else current_secs * unit_scale
         )
-        return prior_units + max(0, latest_units)
+        return prior_stage_units + prior_retry_units + max(0, latest_units)
 
     def node_lifespan_seconds(self, current_elapsed_seconds: float | None = None) -> int | None:
         """Return session-clock lifespan from node creation to settlement (or live clock)."""
@@ -751,6 +777,18 @@ def format_seconds(seconds: int) -> str:
     return f"{remaining_seconds}s"
 
 
+def format_minute_duration(seconds: int | float) -> str:
+    """Format `seconds` into clean minute/hour units (`<1m`, `1m`, `13m`, `1h 22m`, `2h 4m`)."""
+    total = max(0, round(float(seconds)))
+    if total < 60:
+        return "<1m"
+    total_minutes = (total + 30) // 60
+    hours, minutes = divmod(total_minutes, 60)
+    if hours > 0:
+        return f"{hours}h {minutes}m" if minutes > 0 else f"{hours}h"
+    return f"{minutes}m"
+
+
 def format_compact_duration(seconds: int) -> str:
     """Format duration seconds compactly (`42s`, `7m20s`, `23m`, `1h12m`) for badges and charts."""
     total = max(0, int(seconds))
@@ -797,7 +835,7 @@ def progress_markdown(item: ExplorationItem) -> str:
             )
     node_dur = item.node_duration_seconds()
     node_duration_line = (
-        f"- Node duration: {format_seconds(node_dur)}\n"
+        f"- Node duration: {format_minute_duration(node_dur)}\n"
         if node_dur is not None and node_dur > 0
         else ""
     )
@@ -824,10 +862,11 @@ def progress_markdown(item: ExplorationItem) -> str:
         ("Checker", item.checker_name, item.checker_model),
         ("Experimenter", item.experimenter_name, item.experimenter_model),
     ):
-        if agent_name and model_name:
-            role_bits.append(f"{role_label}: `{agent_name}` (`{model_name}`)")
-        elif agent_name:
-            role_bits.append(f"{role_label}: `{agent_name}`")
+        clean_agent = agent_name.rsplit("/", 1)[-1].strip() if agent_name else ""
+        if clean_agent and model_name:
+            role_bits.append(f"{role_label}: `{clean_agent}` (`{model_name}`)")
+        elif clean_agent:
+            role_bits.append(f"{role_label}: `{clean_agent}`")
         elif model_name:
             role_bits.append(f"{role_label}: `{model_name}`")
     owners_line = f"- Attribution: {', '.join(role_bits)}\n" if role_bits else ""

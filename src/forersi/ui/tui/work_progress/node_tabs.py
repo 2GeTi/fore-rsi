@@ -18,6 +18,7 @@ from rich.table import Table
 from rich.text import Text
 
 from forersi.agent_runtimes.usage import format_token_count, format_usd
+from forersi.agent_runtimes.usage_store import split_member_reference
 from forersi.reporting import (
     BASELINE_ID,
     ComparisonKey,
@@ -29,6 +30,7 @@ from forersi.reporting import (
 )
 from forersi.reporting.chart_layout import localize_metric_identifier
 from forersi.workflow_runtimes.experiment_report import ExperimentMetricResult
+from forersi.workflow_runtimes.exploration_pool import format_minute_duration
 
 from .detail_widgets import (
     PROSE_MAX_WIDTH,
@@ -61,7 +63,7 @@ from .i18n import (
     resolve_node_display_color,
     resolve_node_role_model,
 )
-from .node_timing import ActiveNodePhase, NodePhaseTimings, format_phase_duration
+from .node_timing import ActiveNodePhase, NodePhaseTimings
 from .overview_tab import build_measurement_color_legend, format_subworkflow_progress_text
 from .subworkflow_sessions import NodeInnerSession
 
@@ -508,7 +510,7 @@ def render_experiments_view(details: ProgressDetails, item: ExplorationItem) -> 
     elif status == "experimenting" and not inactive:
         parts.append(Text(app.tr("Experiment running…"), style=f"bold {COLOR_SKY}"))
     elif status == "queued_for_experiment" and not inactive:
-        parts.append(Text(app.tr("Queued for experiment"), style=f"bold {COLOR_AMBER}"))
+        parts.append(Text(app.tr("Queued"), style=f"bold {COLOR_AMBER}"))
     elif not item.measurements and not item.experiment_result:
         parts.append(Text(app.tr("No experiment result yet"), style="dim"))
 
@@ -627,35 +629,45 @@ def render_node_header_block(
         attribution_segments.append(reused_text)
     else:
         if item.explorer_name or explorer_model:
+            exp_wg_hint, bare_explorer = split_member_reference(item.explorer_name)
             owner_role = resolve_node_agent_role(
-                app, item.explorer_name, item.workgroup_name, "Explorer"
+                app,
+                item.explorer_name,
+                item.workgroup_name or exp_wg_hint or None,
+                "Explorer",
             )
             attribution_segments.append(
-                format_role_owner(app.tr(owner_role), item.explorer_name, explorer_model)
+                format_role_owner(app.tr(owner_role), bare_explorer or None, explorer_model)
             )
-            if item.explorer_name:
-                seen_participants.add((item.explorer_name, owner_role))
+            if bare_explorer:
+                seen_participants.add((bare_explorer, owner_role))
         elif item.workgroup_name:
             attribution_segments.append(
                 f"{app.tr('Team')} {localize_workgroup_name(item.workgroup_name, app.language)}"
             )
     if item.experimenter_name or experimenter_model:
-        eval_role = resolve_node_agent_role(app, item.experimenter_name, None, "Experimenter")
-        key = (item.experimenter_name or "", eval_role)
-        if not item.experimenter_name or key not in seen_participants:
+        eval_wg_hint, bare_experimenter = split_member_reference(item.experimenter_name)
+        eval_role = resolve_node_agent_role(
+            app, item.experimenter_name, eval_wg_hint or None, "Experimenter"
+        )
+        key = (bare_experimenter, eval_role)
+        if not bare_experimenter or key not in seen_participants:
             attribution_segments.append(
-                format_role_owner(app.tr(eval_role), item.experimenter_name, experimenter_model)
+                format_role_owner(app.tr(eval_role), bare_experimenter or None, experimenter_model)
             )
-            if item.experimenter_name:
+            if bare_experimenter:
                 seen_participants.add(key)
     if not item.reused_from and (item.checker_name or checker_model):
-        reviewer_role = resolve_node_agent_role(app, item.checker_name, None, "Checker")
-        key = (item.checker_name or "", reviewer_role)
-        if not item.checker_name or key not in seen_participants:
+        chk_wg_hint, bare_checker = split_member_reference(item.checker_name)
+        reviewer_role = resolve_node_agent_role(
+            app, item.checker_name, chk_wg_hint or None, "Checker"
+        )
+        key = (bare_checker, reviewer_role)
+        if not bare_checker or key not in seen_participants:
             attribution_segments.append(
-                format_role_owner(app.tr(reviewer_role), item.checker_name, checker_model)
+                format_role_owner(app.tr(reviewer_role), bare_checker or None, checker_model)
             )
-            if item.checker_name:
+            if bare_checker:
                 seen_participants.add(key)
 
     if (
@@ -1183,13 +1195,14 @@ def render_collapsible_controls(
 
 
 def format_role_owner(role_label: str, agent_name: str | None, model_name: str) -> str:
-    """Format `<Role> <agent>/<short_model>` cleanly without nested parentheses."""
+    """Format `<Role> <agent>/<short_model>` cleanly without nested parentheses or workgroup prefixes."""
+    _, bare_agent = split_member_reference(agent_name)
     short_model = format_model_effort_badge(model_name) if model_name else ""
-    if agent_name and short_model:
-        return f"{role_label} {agent_name}/{short_model}"
+    if bare_agent and short_model:
+        return f"{role_label} {bare_agent}/{short_model}"
     if short_model:
         return f"{role_label} {short_model}"
-    return f"{role_label} {agent_name}"
+    return f"{role_label} {bare_agent}"
 
 
 def format_node_phase_timing_line(
@@ -1230,33 +1243,37 @@ def format_node_phase_timing_line(
         ("reviewing", app.tr("Review"), timings.review_seconds, timings.has_review_history),
     )
 
+    is_zh = app.language == "zh"
     line = Text()
     for idx, (phase_key, label, secs, has_history) in enumerate(phase_entries):
         if idx > 0:
             line.append("   ")
         is_active = timings.active_phase == phase_key
+        est_clause = ""
+        if (
+            phase_key == "experimenting"
+            and timings.estimated_experiment_seconds
+            and (is_active or (status == "experimenting" and not timings.co_lease_standby))
+        ):
+            est_txt = format_minute_duration(timings.estimated_experiment_seconds)
+            est_clause = f" (预计 {est_txt})" if is_zh else f" (est. {est_txt})"
         if is_active:
             p_style = active_colors[phase_key]
-            val = format_phase_duration(secs)
-            if phase_key == "experimenting" and timings.estimated_experiment_seconds:
-                val = f"{val} / ~{format_phase_duration(timings.estimated_experiment_seconds)}"
-            line.append(f"{label} ", style=p_style)
-            line.append(val, style=p_style)
+            val = format_minute_duration(secs)
+            line.append(f"{label} {val}", style=p_style)
+            if est_clause:
+                line.append(est_clause, style=COLOR_SKY)
         elif has_history:
-            val = format_phase_duration(secs)
-            if (
-                phase_key == "experimenting"
-                and status == "experimenting"
-                and timings.estimated_experiment_seconds
-            ):
-                val = f"{val} / ~{format_phase_duration(timings.estimated_experiment_seconds)}"
+            val = format_minute_duration(secs)
             line.append(f"{label} ", style="dim")
             line.append(val, style="")
+            if est_clause:
+                line.append(est_clause, style="dim")
         else:
             line.append(f"{label} —", style="dim")
 
     line.append("   ")
-    total_val = format_phase_duration(timings.total_seconds)
+    total_val = format_minute_duration(timings.total_seconds)
     if timings.active_phase is not None:
         line.append(f"{app.tr('Total')} ", style="bold")
         line.append(total_val, style="bold")

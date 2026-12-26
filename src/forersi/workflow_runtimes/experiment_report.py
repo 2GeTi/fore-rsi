@@ -37,6 +37,7 @@ __all__ = [
     "ExperimentReportSubmission",
     "MetricTarget",
     "ParentMetricValue",
+    "RetryEvaluationRecord",
     "StageEvaluationRecord",
 ]
 
@@ -170,6 +171,24 @@ class StageEvaluationRecord(BaseModel):
     active_eval_seconds: NonNegativeSeconds | None = None
     profile_paths: list[RequiredText] = Field(default_factory=list)
     measurements: list[ExperimentMetricResult] = Field(default_factory=list)
+
+    def effective_duration_seconds(self) -> int:
+        """Return recorded wall-clock seconds, falling back to `startup_load_seconds + active_eval_seconds`."""
+        if self.duration_seconds > 0:
+            return int(self.duration_seconds)
+        span = float(self.startup_load_seconds or 0.0) + float(self.active_eval_seconds or 0.0)
+        return max(1, round(span)) if span > 0.0 else 0
+
+
+class RetryEvaluationRecord(BaseModel):
+    """Archived completion timing from an earlier `retry_experiment` evaluation attempt."""
+
+    model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
+
+    attempt: PositiveInt
+    duration_seconds: int = Field(default=0, ge=0)
+    unit_seconds: int | None = Field(default=None, ge=0)
+    measured_at_seconds: FiniteFloat | None = Field(default=None, ge=0)
 
 
 @dataclass(frozen=True)

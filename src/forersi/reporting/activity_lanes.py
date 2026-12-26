@@ -42,6 +42,7 @@ from forersi.agent_runtimes.usage import (
 from forersi.agent_runtimes.usage_store import (
     AGENT_NUMBER_SUFFIX_RE,
     infer_role_name,
+    localize_role_noun,
     parse_member_seat_and_generation,
     stat_sig,
     workgroup_rank,
@@ -512,16 +513,27 @@ def _extract_session_lanes(
             )
             ensure_builder(em_wg, em_ag, fallback_kind="measuring")
             for stg in item.prior_stage_evaluations:
-                if stg.measured_at_seconds is not None and stg.duration_seconds > 0:
+                stg_dur = stg.effective_duration_seconds()
+                if stg.measured_at_seconds is not None and stg_dur > 0:
                     s_end = project_time(float(stg.measured_at_seconds))
                     s_start = project_time(
-                        max(0.0, float(stg.measured_at_seconds) - float(stg.duration_seconds))
+                        max(0.0, float(stg.measured_at_seconds) - float(stg_dur))
                     )
                     if s_end > s_start:
                         compute_leases_by_agent[em_ag].append(
                             ActivitySpan(s_start, s_end, "measuring", eid, outcome, True)
                         )
-            dur = float(item.experiment_duration_seconds or 0)
+            for rt in item.prior_retry_evaluations:
+                if rt.measured_at_seconds is not None and rt.duration_seconds > 0:
+                    r_end = project_time(float(rt.measured_at_seconds))
+                    r_start = project_time(
+                        max(0.0, float(rt.measured_at_seconds) - float(rt.duration_seconds))
+                    )
+                    if r_end > r_start:
+                        compute_leases_by_agent[em_ag].append(
+                            ActivitySpan(r_start, r_end, "measuring", eid, outcome, True)
+                        )
+            dur = float(item.current_experiment_seconds())
             if t_meas is not None and (
                 dur > 0.0 or (has_structured_activity and t_start is not None)
             ):
@@ -995,7 +1007,7 @@ def _bound_lane_pool_count(
         sample = folded_tail[0]
         role_stem = AGENT_NUMBER_SUFFIX_RE.sub("", sample.label) or sample.role.lower()
         folded_label = (
-            f"其余 {len(folded_tail)} 名 {role_stem}"
+            f"其余 {len(folded_tail)} 名{localize_role_noun(sample.role or role_stem, 'zh')}"
             if is_zh
             else f"{role_stem} (+{len(folded_tail)})"
         )

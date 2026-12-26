@@ -26,6 +26,7 @@ __all__ = [
     "EXPERIMENTER_STATE_GRAPH",
     "EXPLORER_STATE_GRAPH",
     "ActiveExperimentLease",
+    "CompletedUnreportedRun",
     "ExperimenterStep",
     "ExplorerSlot",
     "ExplorerStep",
@@ -336,6 +337,8 @@ class ActiveExperimentLease:
     experiment_commands: tuple[str, ...] = ()
     estimated_seconds: int | None = None
     shared_pipeline: bool = False
+    co_lease_standby: bool = False
+    promoted_standby_seconds: float = 0.0
     # The host description can change or disappear while this run is active.
     unit_descriptions: dict[str, str] = field(default_factory=dict)
 
@@ -375,6 +378,19 @@ class ActiveExperimentLease:
             current_epoch = time.time() if now_epoch is None else now_epoch
             return max(0.0, current_epoch - self.started_at_epoch)
         return None
+
+
+@dataclass(frozen=True, slots=True)
+class CompletedUnreportedRun:
+    """Hardware run timing captured on `release_experiment_units` awaiting `submit_experiment_report`."""
+
+    owner: str
+    duration_seconds: int | None
+    leased_unit_count: int
+    shared_pipeline: bool
+    unsettled_standby_window: float = 0.0
+    promoted_standby_seconds: float = 0.0
+    post_promote_window: float = 0.0
 
 
 def compute_desired_active_explorers(

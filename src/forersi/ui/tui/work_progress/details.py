@@ -363,15 +363,7 @@ class ProgressDetails(Vertical):
             )
             avail_width = self.available_content_width()
             prenode_sig = tuple(active_prenode_activities(self))
-            exploring_subphase_sig = (
-                tuple(
-                    (it.exploration_id, self.app.live_exploring_subphase(it))
-                    for it in self.app.items
-                    if it.status == "exploring" and it.exploration_id is not None
-                )
-                if self.app.show_live_progress
-                else ()
-            )
+            active_timing_sig = self.app.active_nodes_timing_signature(include_minutes=True)
             sig = (
                 lang,
                 avail_width,
@@ -383,7 +375,7 @@ class ProgressDetails(Vertical):
                 self.app.has_task_report,
                 self.app.session_progress,
                 prenode_sig,
-                exploring_subphase_sig,
+                active_timing_sig,
                 tuple(self.app.items),
                 self.app.root_inner_sessions,
                 getattr(self.app, "inner_experiment_pulse", None),
@@ -425,6 +417,7 @@ class ProgressDetails(Vertical):
                 usage.unpriced_models,
                 self.app.task_budgets,
                 getattr(self.app, "resource_telemetry", None),
+                self.app.active_nodes_timing_signature(include_minutes=True),
                 section_sig,
             )
             if self.pane_signatures.get(pane_id) != sig:
@@ -528,7 +521,7 @@ class ProgressDetails(Vertical):
 
         status_label = self.app.exploration_status_label(self.app.display_status(item), item)
         blocker = self.app.item_blocker(item)
-        timings = self.app.resolve_item_phase_timings(item)
+        timings_sig = self.app.resolve_item_phase_timings(item).display_signature()
         if self.tab == "experiment":
             baseline_sig = tuple(
                 (key, base.value, base.source.exploration_id)
@@ -543,7 +536,7 @@ class ProgressDetails(Vertical):
                 self.available_content_width(),
                 item,
                 status_label,
-                timings,
+                timings_sig,
                 baseline_sig,
                 parent_items_sig,
                 self.app.usage_summary.by_node.get(item.exploration_id)
@@ -565,7 +558,7 @@ class ProgressDetails(Vertical):
             item,
             status_label,
             blocker,
-            timings,
+            timings_sig,
             self.app.team_snapshot.members,
             self.app.usage_summary.by_node.get(item.exploration_id)
             if item.exploration_id is not None

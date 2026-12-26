@@ -141,6 +141,7 @@ class SessionViewSnapshot:
             self.meta_knowledge_entries,
             self.shared_entries,
             self.team_snapshot,
+            self.phase_timing_context.lease_status_signature(),
             self.node_inner_sessions,
             self.resource_telemetry,
             self.inner_experiment_pulse,
@@ -271,8 +272,12 @@ class SessionPollCache:
         knowledge_entries = tuple(self.knowledge_base.list_all(KNOWLEDGE_KIND))
         meta_knowledge_entries = tuple(self.knowledge_base.list_all(META_KNOWLEDGE_KIND))
         shared_entries = tuple(self.shared_docs.list_entries())
-        team_snapshot = self.read_team_snapshot(report_paths, raw_ckpt=raw_ckpt)
         phase_timing_context = self.phase_timing_cache.poll(raw_checkpoint=raw_ckpt)
+        team_snapshot = self.read_team_snapshot(
+            report_paths,
+            raw_ckpt=raw_ckpt,
+            phase_timing_context=phase_timing_context,
+        )
 
         discovered_subs = discover_session_subworkflows(self.session_directory)
         node_inner_sessions = resolve_node_inner_sessions(
@@ -439,6 +444,7 @@ class SessionPollCache:
         report_paths: tuple[Path, ...],
         *,
         raw_ckpt: Mapping[str, object] | None = None,
+        phase_timing_context: SessionPhaseTimingContext | None = None,
     ) -> AgentTeamSnapshot:
         """Read `runtime/agent_states.json` + `checkpoint.json` + pool into `AgentTeamSnapshot`."""
         states_sig = file_stat_signature(self.agent_states_path)
@@ -459,7 +465,12 @@ class SessionPollCache:
             for it in self.items
         )
         slots_sig = self.session_progress.explorer_slots
-        combined_sig = (states_sig, ckpt_sig, report_names, items_sig, slots_sig)
+        leases_sig = (
+            tuple(sorted(phase_timing_context.active_leases_by_node.items()))
+            if phase_timing_context is not None
+            else ()
+        )
+        combined_sig = (states_sig, ckpt_sig, report_names, items_sig, slots_sig, leases_sig)
         if combined_sig == self.team_state_sig:
             return self.team_snapshot
         raw_states = read_json_file_dict(self.agent_states_path) if states_sig is not None else None
@@ -473,6 +484,7 @@ class SessionPollCache:
             explorer_slots=slots_sig,
             watchdog_review_count=len(report_paths),
             report_names=report_names,
+            phase_timing_context=phase_timing_context,
         )
         return self.team_snapshot
 

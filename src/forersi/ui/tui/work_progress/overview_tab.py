@@ -33,7 +33,7 @@ from forersi.reporting.chart_layout import (
     resolve_effective_y_mode,
     supported_chart_y_modes,
 )
-from forersi.workflow_runtimes.exploration_pool import format_seconds
+from forersi.workflow_runtimes.exploration_pool import format_minute_duration
 
 from .charts_view import CHART_Y_MODE_OPTIONS
 from .detail_widgets import (
@@ -152,7 +152,8 @@ def render_overview_view(details: ProgressDetails) -> RenderableType:
         inner_sessions,
         prenode_rows,
         app.show_live_progress,
-        round(app.usage_summary.active_seconds or 0.0),
+        round(app.usage_summary.active_seconds or 0.0) // 60,
+        app.active_nodes_timing_signature(include_minutes=True),
         static_section_sig,
     )
     cached_static = details.overview_static_cache
@@ -744,7 +745,13 @@ def render_overview_measurements(
     baseline_sig = tuple(
         (key, base.value, base.source.exploration_id) for key, base in sorted(app.baselines.items())
     )
-    skel_key = (app.language, avail_width, tuple(items), baseline_sig)
+    skel_key = (
+        app.language,
+        avail_width,
+        tuple(items),
+        baseline_sig,
+        app.active_nodes_timing_signature(include_minutes=False),
+    )
     cached_skel = details.overview_benchmark_cache
     if (
         cached_skel is not None
@@ -1651,21 +1658,16 @@ def append_overview_branch_rows(
                 )
             )
 
-        effective_elapsed = (
-            app.usage_summary.active_seconds
-            if app.show_live_progress or item.active_work_started_at_seconds is not None
-            else None
-        )
-        node_secs = item.node_duration_seconds(effective_elapsed)
+        timings = app.resolve_item_phase_timings(item, status=status)
         # Single-channel status rule: leading glyph (`✓` mature, `●` active, `○` retired) and
         # session-wide `#pause-bar` already encode primary status & pause state; append text only
         # when a specific sub-phase (`queued`, `running`, `awaiting review`, or `blocked`)
         # adds genuinely new information.
         phase_qualifier = ""
         if status == "experimenting":
-            if item.estimated_seconds and not has_body:
+            if timings.estimated_experiment_seconds and not has_body:
                 phase_qualifier = app.tr("Running · est. {duration}").format(
-                    duration=format_seconds(item.estimated_seconds)
+                    duration=format_minute_duration(timings.estimated_experiment_seconds)
                 )
             else:
                 phase_qualifier = app.status_phase_label(status)
@@ -1673,8 +1675,8 @@ def append_overview_branch_rows(
             phase_qualifier = app.status_phase_label(status)
         if phase_qualifier:
             meta_parts.append(phase_qualifier)
-        if node_secs is not None and node_secs > 0:
-            meta_parts.append(format_seconds(node_secs))
+        if timings.total_seconds > 0 or timings.active_phase is not None:
+            meta_parts.append(format_minute_duration(timings.total_seconds))
 
         row.append("   ", style="dim")
         for idx, part in enumerate(meta_parts):

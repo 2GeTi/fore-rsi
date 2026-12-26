@@ -987,7 +987,7 @@ class AgentTeamGraph(VirtualizedCardCanvas[TeamPlacedCard]):
         if eff_state not in PAUSED_PANE_STATES:
             if member.slot_stage == "await_experiment" and item_tag:
                 if member.item_id in queued_ids:
-                    return self.app.tr("Queued {item} for experiment").format(item=item_tag)
+                    return self.app.tr("Queued {item}").format(item=item_tag)
                 return self.app.tr("Waiting on {item} experiment").format(item=item_tag)
             if member.slot_stage == "blind_check" and item_tag:
                 return self.app.tr("Waiting on {item} review").format(item=item_tag)
