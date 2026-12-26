@@ -65,6 +65,7 @@ from forersi.workflow_runtimes.task_pool_workflow import (
 from forersi.workflow_runtimes.task_state import (
     DEFAULT_IMPASSE_RESTUDY_STREAK,
     TaskStop,
+    read_no_external_benchmarks_confirmed,
     read_reference_landmarks,
     record_checker_falsified_landmarks,
 )
@@ -2109,8 +2110,15 @@ class ExplorerPoolDriver:
             active_explorer_slots=read_active_explorer_slot_count(self.workflow.session_directory),
         )
         net_state = (self.workflow.checkpoint.network_reachability or "").strip().lower()
+        no_benchmarks = read_no_external_benchmarks_confirmed(self.workflow.session_directory)
         closed_door_streak = (
-            count_trailing_closed_door_candidates(items) if net_state != "offline" else 0
+            count_trailing_closed_door_candidates(
+                items,
+                no_external_benchmarks=no_benchmarks,
+                workflow_name=self.workflow.workflow_name,
+            )
+            if net_state != "offline"
+            else 0
         )
         if (
             hardware_settled_delta < impasse_streak

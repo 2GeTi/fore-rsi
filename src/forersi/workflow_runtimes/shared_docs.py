@@ -32,6 +32,7 @@ __all__ = [
     "SharedDocs",
     "SharedVisibilityScope",
     "count_cached_corpus_entries",
+    "list_cached_corpus_entries",
     "normalize_team_message_newlines",
     "probe_network_reachability",
 ]
@@ -551,26 +552,36 @@ def probe_network_reachability(
     return status
 
 
+def list_cached_corpus_entries(
+    *,
+    literature_dir: Path | None,
+    repos_dir: Path | None,
+) -> tuple[tuple[Path, ...], tuple[Path, ...]]:
+    """Return `(cached_fulltext_entries, cached_git_repo_dirs)` validated on disk in O(entries)."""
+    papers: list[Path] = []
+    if literature_dir is not None and literature_dir.is_dir():
+        with suppress(OSError):
+            for entry in sorted(literature_dir.iterdir(), key=lambda p: p.name):
+                if not entry.name.startswith(".") and (entry.is_dir() or entry.is_file()):
+                    papers.append(entry)
+    repos: list[Path] = []
+    if repos_dir is not None and repos_dir.is_dir():
+        with suppress(OSError):
+            for entry in sorted(repos_dir.iterdir(), key=lambda p: p.name):
+                if (
+                    not entry.name.startswith(".")
+                    and entry.is_dir()
+                    and ((entry / ".git").exists() or (entry / "HEAD").is_file())
+                ):
+                    repos.append(entry)
+    return tuple(papers), tuple(repos)
+
+
 def count_cached_corpus_entries(
     *,
     literature_dir: Path | None,
     repos_dir: Path | None,
 ) -> tuple[int, int]:
     """Return `(cached_fulltext_papers, cached_git_repos)` on disk in O(entries)."""
-    papers = 0
-    if literature_dir is not None and literature_dir.is_dir():
-        with suppress(OSError):
-            for entry in literature_dir.iterdir():
-                if not entry.name.startswith(".") and (entry.is_dir() or entry.is_file()):
-                    papers += 1
-    repos = 0
-    if repos_dir is not None and repos_dir.is_dir():
-        with suppress(OSError):
-            for entry in repos_dir.iterdir():
-                if (
-                    not entry.name.startswith(".")
-                    and entry.is_dir()
-                    and ((entry / ".git").exists() or (entry / "HEAD").is_file())
-                ):
-                    repos += 1
-    return papers, repos
+    papers, repos = list_cached_corpus_entries(literature_dir=literature_dir, repos_dir=repos_dir)
+    return len(papers), len(repos)

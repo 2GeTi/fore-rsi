@@ -14,12 +14,13 @@ import json
 import math
 import re
 from collections.abc import Mapping, Sequence
+from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, cast
 
 from forersi.config import WorkflowConfig
-from forersi.utils.paths import write_private_text
+from forersi.utils.paths import replace_path, write_private_text
 
 if TYPE_CHECKING:
     from forersi.workflow_runtimes.task import ReferenceBenchmark
@@ -28,6 +29,7 @@ TASK_DIR_NAME = "task"
 TASK_STOP_FILENAME = "stop.json"
 TASK_ELAPSED_FILENAME = "elapsed.json"
 TASK_CADENCE_REVISIONS_FILENAME = "cadence_revisions.json"
+KNOWLEDGE_CURATION_REQUESTS_FILENAME = "knowledge_curation_requests.json"
 SHARED_SUBDIR_NAME = "shared"
 REFERENCE_LANDMARKS_FILENAME = "reference_landmarks.json"
 DEFAULT_MAX_INFLIGHT_SYNTHESES = 2
@@ -79,6 +81,7 @@ __all__ = [
     "DEFAULT_MAX_INFLIGHT_SYNTHESES",
     "DEFAULT_MIN_NON_MERGE_NODES_BETWEEN_SYNTHESES",
     "DEFAULT_WATCHDOG_REFLECTION_INTERVAL",
+    "KNOWLEDGE_CURATION_REQUESTS_FILENAME",
     "REFERENCE_LANDMARKS_FILENAME",
     "TASK_CADENCE_REVISIONS_FILENAME",
     "TASK_DIR_NAME",
@@ -87,18 +90,22 @@ __all__ = [
     "CostBudgetRemaining",
     "ExplorationCadencePolicy",
     "HarnessBudgetSpec",
+    "KnowledgeCurationRequest",
     "MetricDirection",
     "ReferenceLandmark",
     "ReferenceLandmarkKind",
     "TaskBudgets",
     "TaskStop",
     "compute_cost_budget_remaining",
+    "enqueue_knowledge_curation_request",
     "is_cadence_override_superseded",
+    "knowledge_curation_requests_path",
     "merge_harness_budget_spec",
     "normalize_budget_harness_key",
     "parse_reference_landmarks",
     "parse_task_budgets",
     "parse_task_exploration_policy",
+    "pop_knowledge_curation_request",
     "read_latest_task_revision",
     "read_latest_task_revision_with_number",
     "read_no_external_benchmarks_confirmed",
@@ -1121,3 +1128,115 @@ def read_task_stop(session_directory: Path) -> TaskStop | None:
         return TaskStop(**raw)
     except (json.JSONDecodeError, TypeError) as error:
         raise ValueError(f"Invalid task stop record at {stop_file}: {error}") from error
+
+
+@dataclass(frozen=True, slots=True)
+class KnowledgeCurationRequest:
+    """Coalesced cross-process knowledge flush and blind-spot scouting request."""
+
+    flush_unsettled_batch: bool = False
+    scout_focuses: tuple[str, ...] = ()
+    reason: str = ""
+
+    @property
+    def has_work(self) -> bool:
+        """Return `True` when an immediate curation flush or at least one scout focus is queued."""
+        return self.flush_unsettled_batch or bool(self.scout_focuses)
+
+
+def knowledge_curation_requests_path(session_directory: Path) -> Path:
+    """Return `<session>/runtime/workflow/knowledge_curation_requests.json`."""
+    return (
+        session_directory.expanduser().resolve()
+        / WorkflowConfig.RUNTIME_DIR_NAME
+        / WorkflowConfig.WORKFLOW_RUNTIME_DIR_NAME
+        / KNOWLEDGE_CURATION_REQUESTS_FILENAME
+    )
+
+
+def _read_knowledge_curation_request_file(queue_file: Path) -> KnowledgeCurationRequest:
+    """Parse an existing `knowledge_curation_requests.json` file, returning an empty request on missing/corrupt data."""
+    if not queue_file.is_file():
+        return KnowledgeCurationRequest()
+    try:
+        raw = json.loads(queue_file.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        return KnowledgeCurationRequest()
+    if not isinstance(raw, Mapping):
+        return KnowledgeCurationRequest()
+    flush_flag = raw.get("flush_unsettled_batch") is True
+    raw_focuses = raw.get("scout_focuses")
+    focuses: list[str] = []
+    if isinstance(raw_focuses, list):
+        for entry in raw_focuses:
+            if (
+                isinstance(entry, str)
+                and (cleaned := " ".join(entry.strip().split()))
+                and cleaned not in focuses
+            ):
+                focuses.append(cleaned)
+    raw_reason = raw.get("reason")
+    reason = " ".join(raw_reason.strip().split()) if isinstance(raw_reason, str) else ""
+    return KnowledgeCurationRequest(
+        flush_unsettled_batch=flush_flag,
+        scout_focuses=tuple(focuses),
+        reason=reason,
+    )
+
+
+def enqueue_knowledge_curation_request(
+    session_directory: Path,
+    *,
+    flush_unsettled_batch: bool = False,
+    scout_focus: str | Sequence[str] | None = None,
+    reason: str = "",
+) -> Path | None:
+    """Atomically coalesce a cross-process curation flush and/or `scout_focus` onto `session_directory`.
+
+    Called by `RsiDefaultWorkflow.request_knowledge_curation_flush` when forwarding outer
+    `Coordinator` or `Watchdog` requests into a managed `<inner_session>/` so the inner session's
+    `sidecar-knowledge-live` curates and scouts directly into `<inner_session>/knowledge/`.
+    """
+    incoming_focuses: list[str] = []
+    if isinstance(scout_focus, str):
+        if cleaned := " ".join(scout_focus.strip().split()):
+            incoming_focuses.append(cleaned)
+    elif isinstance(scout_focus, Sequence):
+        for item in scout_focus:
+            if (
+                isinstance(item, str)
+                and (cleaned := " ".join(item.strip().split()))
+                and cleaned not in incoming_focuses
+            ):
+                incoming_focuses.append(cleaned)
+    if not flush_unsettled_batch and not incoming_focuses:
+        return None
+
+    queue_file = knowledge_curation_requests_path(session_directory)
+    existing = _read_knowledge_curation_request_file(queue_file)
+    merged_focuses = list(existing.scout_focuses)
+    for foc in incoming_focuses:
+        if foc not in merged_focuses:
+            merged_focuses.append(foc)
+    clean_reason = " ".join(reason.strip().split()) or existing.reason
+    payload = {
+        "flush_unsettled_batch": bool(existing.flush_unsettled_batch or flush_unsettled_batch),
+        "scout_focuses": merged_focuses,
+        "reason": clean_reason,
+    }
+    queue_file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    staging_file = queue_file.with_name(f".{KNOWLEDGE_CURATION_REQUESTS_FILENAME}.tmp")
+    write_private_text(staging_file, json.dumps(payload, indent=2, ensure_ascii=False) + "\n")
+    replace_path(staging_file, queue_file)
+    return queue_file
+
+
+def pop_knowledge_curation_request(session_directory: Path) -> KnowledgeCurationRequest | None:
+    """Atomically read and unlink pending `<session>/runtime/workflow/knowledge_curation_requests.json`."""
+    queue_file = knowledge_curation_requests_path(session_directory)
+    if not queue_file.is_file():
+        return None
+    req = _read_knowledge_curation_request_file(queue_file)
+    with suppress(OSError):
+        queue_file.unlink(missing_ok=True)
+    return req if req.has_work else None

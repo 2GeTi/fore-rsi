@@ -73,6 +73,8 @@ class RsiCheckpoint(LeadCheckerCheckpoint):
     exploration_policy_revision: int = 0
     knowledge_curation_interval_override: int | None = None
     watchdog_reflection_interval_override: int | None = None
+    pending_inner_knowledge_flush: bool = False
+    pending_inner_scout_focuses: list[str] = Field(default_factory=list)
 
     @field_validator("wake_after_inner_events", mode="after")
     @classmethod

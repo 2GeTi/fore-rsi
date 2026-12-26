@@ -5,18 +5,27 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 # `sidecar-knowledge-live`
 
-`sidecar-knowledge-live` curates `<session>/knowledge/` incrementally during an active task, workflow-evolution, or infrastructure-maintenance session, and can also watch a read-only `--reference` session standalone.
+`sidecar-knowledge-live` runs asynchronously in the background during an active task, workflow-evolution, or infrastructure-maintenance session to curate `<session>/knowledge/` and scout uncovered technical blind spots without blocking `Explorer` implementation turns or claiming `Experimenter` hardware leases. It can also monitor a read-only `--reference` session standalone.
 
-## How it runs
+## Dual-duty non-blocking loop
 
-When `constraints.knowledge_curation_interval` is positive (default 3 settled empirical nodes) and `Knowledge` or donor quota is active, the host workflow initializes `subworkflows/sidecar-knowledge-live/` at zero tokens as soon as the task is published. `knowledge-1` appears as sleeping in the left sidebar without starting any LLM CLI process until a batch is due. Setting `knowledge_curation_interval` to 0 stops automatic batch curation and reclaims any unused subworkflow directory while keeping manual flushes available as long as `Knowledge` or donor quota remains active; explicitly setting `Knowledge` role quota to 0 disables both automatic curation and manual flushes and reclaims any unused subworkflow directory. A single background coroutine compares newly settled non-imported `ExplorationPool` empirical node IDs against `processed_node_ids` in `checkpoint.json`. Explicit flushes from `Coordinator` or `Watchdog` wake curation immediately, and healthy session completions run a bounded tail flush while skipping immediately if the parent exits on budget, quota, or operator stop.
+When `constraints.knowledge_curation_interval` is positive (default 3 settled empirical nodes) and `Knowledge` or donor quota is active, the host workflow initializes `subworkflows/sidecar-knowledge-live/` at zero tokens as soon as the task is published. `knowledge-1` mounts `general/research-and-learning` meta-knowledge plus any parent domain knowledge packages read-only, resting at zero tokens in the sidebar until a bounded event wakes it:
 
-On each batch, `knowledge-1` inspects trajectories across all roles alongside workspace diffs and raw `artifacts/`. It edits pure-cognitive nine-section `<category>/<slug>.md` cards in place inside the target directory, storing source coordinates in `code_refs.md` and optional probes under 15 seconds in the sibling companion folder without OS symlinks. Attached runs write to the host `<parent_session>/knowledge/` directory, whereas standalone runs write to their own session knowledge folder or an explicit `output_dir` package so `--reference` directories stay read-only. Every turn rebuilds `index.md`, validates sections and relative links in under 3 ms, and passes the diff through `sidecar-checker` with sub-millisecond memory rollback on rejection.
+```text
+Event wake (`target_profile.md` | settled batch | impasse streak | `knowledge_scout_focus`)
+  --> unified `curate_live_turn` (snapshot -> `knowledge-1` + `<15s` probe -> blind `Checker`)
+  --> latch `processed_node_ids` & `scouted_trigger_signatures` -> refresh `frontier_brief.md`
+```
+
+1. Empirical curation and write-time belief revision: Once unsettled empirical nodes reach `knowledge_curation_interval` (or on an explicit flush or normal session closeout), `knowledge-1` inspects trajectories across all roles, complete owning codebase modules, official framework docs, and raw `artifacts/`. It factors verified mechanisms into pure-cognitive atomic nine-section `<category>/<slug>.md` cards (storing source coordinates in `code_refs.md` and optional 15-second probes in the sibling companion folder without OS symlinks) and edits or deletes disproved cards in place at write time while repairing `../<category>/<slug>.md` links. Attached runs write to `<parent_session>/knowledge/`, whereas standalone runs write to their own session knowledge folder or an explicit `output_dir` package so `--reference` directories stay read-only.
+2. Bounded proactive blind-spot scouting: Without polling in a background loop, `sidecar-knowledge-live` wakes on deduplicated trigger signatures during live runs when a task session's `shared/target_profile.md` first lands with sparse session-established primary coverage (while respecting `no_external_benchmarks=True` on self-contained tasks), when `ExplorationPool` hits a layer-aligned stagnation or closed-door zero-external-source streak, or when `Watchdog` or `Coordinator` passes `knowledge_scout_focus` (routed persistently from outer `rsi-default` into managed `<inner_session>/knowledge/`). On a scouting wake, `knowledge-1` pulls full-text papers, official manuals, and shallow-cloned reference repositories into `SharedCache` for the top one or two uncovered bottlenecks, runs an exit-0 local probe under 15 seconds (`PYTHONDONTWRITEBYTECODE=1`), and discloses explicitly in Sections 5 and 6 that the card awaits full session benchmark confirmation.
+
+Setting `knowledge_curation_interval` to 0 disables automatic batch and automatic scouting wakes while keeping explicit `flush_knowledge_curation` and `knowledge_scout_focus` requests available while `Knowledge` quota is active. Automatic scouting also stays dormant at zero tokens when network reachability is `offline`. Every approved turn refreshes `<session>/knowledge/index.md` and `explorations/frontier_brief.md` immediately; rejected turns roll back from memory in under 1 ms while still latching trigger signatures so failed scouts never retry in a loop.
 
 ## Standalone launch
 
 ```bash
 forersi run --workflow sidecar-knowledge-live \
   --reference my-task-run \
-  --task "Curate verified empirical breakthroughs and failure boundaries from my-task-run"
+  --task "Curate verified empirical breakthroughs and scout uncovered bottlenecks for my-task-run"
 ```

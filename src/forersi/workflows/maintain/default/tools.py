@@ -307,6 +307,7 @@ class CoordinatorAgent(BaseCoordinatorAgent):
         *,
         allow_remote_pr_actions: bool = False,
         flush_knowledge_curation: bool = False,
+        knowledge_scout_focus: str | None = None,
         workflow: ForersiMaintainWorkflow,
     ) -> dict[str, object]:
         """Publish or revise a repository maintenance or PR review task (`Maintainer` + `Checker` + `Watchdog` + optional `Knowledge`)."""
@@ -333,9 +334,12 @@ class CoordinatorAgent(BaseCoordinatorAgent):
                 "and `knowledge_curation_interval > 0`)."
             ),
         )
-        if flush_knowledge_curation:
+        clean_scout_focus = " ".join((knowledge_scout_focus or "").split()) or None
+        if flush_knowledge_curation or clean_scout_focus is not None:
             workflow.request_knowledge_curation_flush(
-                reason="Coordinator requested live knowledge curation flush."
+                reason="Coordinator requested live knowledge curation or blind-spot scouting.",
+                scout_focus=clean_scout_focus,
+                flush_unsettled_batch=bool(flush_knowledge_curation),
             )
         else:
             workflow.notify_knowledge_curation_progress()
@@ -343,6 +347,7 @@ class CoordinatorAgent(BaseCoordinatorAgent):
             **result,
             "allow_remote_pr_actions": workflow.checkpoint.allow_remote_pr_actions,
             "knowledge_curation_flushed": bool(flush_knowledge_curation),
+            "knowledge_scout_focus": clean_scout_focus,
         }
 
     async def authorize_remote_pr_actions(

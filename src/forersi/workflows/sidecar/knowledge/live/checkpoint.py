@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Checkpoint schema for `sidecar-knowledge-live` (`processed_node_ids` batch watermark only)."""
+"""Checkpoint schema for `sidecar-knowledge-live` empirical watermarks and bounded scouting."""
 
 from __future__ import annotations
 
@@ -16,3 +16,5 @@ class SidecarKnowledgeLiveCheckpoint(KnowledgeCheckpointBase):
     """Durable checkpoint persisted at `<sidecar>/runtime/workflow/checkpoint.json`."""
 
     processed_node_ids: list[str] = Field(default_factory=list)
+    scouted_trigger_signatures: list[str] = Field(default_factory=list)
+    pending_scout_focuses: list[str] = Field(default_factory=list)

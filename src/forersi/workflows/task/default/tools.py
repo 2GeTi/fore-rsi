@@ -182,6 +182,7 @@ class CoordinatorAgent(BaseCoordinatorAgent):
         submission_file: SubmissionFileInput = None,
         *,
         flush_knowledge_curation: bool = False,
+        knowledge_scout_focus: str | None = None,
         workflow: TaskDefaultWorkflow,
     ) -> dict[str, object]:
         """Publish or revise the task declaration via `task_submission` or `submission_file`, persisting `shared/operator_intent.md`."""
@@ -214,9 +215,12 @@ class CoordinatorAgent(BaseCoordinatorAgent):
         await workflow.activate_from_coordinator()
         if previous is not None:
             await workflow.on_coordinator_task_revised(previous, revision)
-        if flush_knowledge_curation:
+        clean_scout_focus = " ".join((knowledge_scout_focus or "").split()) or None
+        if flush_knowledge_curation or clean_scout_focus is not None:
             workflow.request_knowledge_curation_flush(
-                reason=f"coordinator_revision_{revision.revision_number}"
+                reason=f"coordinator_revision_{revision.revision_number}",
+                scout_focus=clean_scout_focus,
+                flush_unsettled_batch=bool(flush_knowledge_curation),
             )
         else:
             workflow.notify_knowledge_curation_progress()
@@ -226,6 +230,7 @@ class CoordinatorAgent(BaseCoordinatorAgent):
                 (workflow.session_directory / "shared" / "operator_intent.md").resolve()
             ),
             "knowledge_curation_flushed": bool(flush_knowledge_curation),
+            "knowledge_scout_focus": clean_scout_focus,
         }
 
     async def request_exploration_direction(
@@ -533,6 +538,7 @@ class ExplorerAgent(BaseAgent):
             self.step_next_state = ExplorerStep.SELECT_DIRECTION
             self.workflow.explorers.wake_all()
         self.workflow.save_checkpoint()
+        self.workflow.notify_knowledge_curation_progress()
         settled_out: dict[str, object] = {
             "completed_study_mode": study_mode,
             "continue_study": False,

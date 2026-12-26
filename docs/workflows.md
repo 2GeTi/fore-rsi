@@ -25,7 +25,7 @@ Each built-in workflow documents its own roles, directory conventions, and exten
 | Infrastructure | `forersi-maintain` | Updates ForeRSI runtimes, terminal, workflows, and docs in Git worktrees | [maintain/default/README.md](../src/forersi/workflows/maintain/default/README.md) |
 | Sidecar | `sidecar-checker` | Reviews baselines, imports, candidate promotions, and knowledge diffs in a fresh session | [sidecar/checker/README.md](../src/forersi/workflows/sidecar/checker/README.md) |
 | Sidecar | `sidecar-watchdog` | Runs incremental circuit-breaker checks and periodic strategic reflections to steer or reset drifted workers | [sidecar/watchdog/README.md](../src/forersi/workflows/sidecar/watchdog/README.md) |
-| Sidecar | `sidecar-knowledge-live` | Synthesizes settled empirical trajectories into `<session>/knowledge/` during live task runs | [sidecar/knowledge/README.md](../src/forersi/workflows/sidecar/knowledge/README.md) |
+| Sidecar | `sidecar-knowledge-live` | Curates settled empirical trajectories and scouts uncovered primary blind spots into `<session>/knowledge/` | [sidecar/knowledge/README.md](../src/forersi/workflows/sidecar/knowledge/README.md) |
 | Sidecar | `sidecar-knowledge-distill` | Distills transferable mechanisms and boundaries from `--reference` sessions into a knowledge package | [sidecar/knowledge/README.md](../src/forersi/workflows/sidecar/knowledge/README.md) |
 | Sidecar | `sidecar-knowledge-survey` | Cross-verifies upstream repositories, full papers, and issues into a domain knowledge package | [sidecar/knowledge/README.md](../src/forersi/workflows/sidecar/knowledge/README.md) |
 
@@ -262,7 +262,7 @@ Base submission hooks check parent anchors, released hardware resources, non-emp
 
 ### Bundle skills, knowledge packages, and promotion hooks
 
-Declare optional skills and read-only knowledge packages on any `BaseWorkflow` subclass, or pass `--skill` and `--knowledge` on the CLI. Knowledge packages under `knowledge/` and `local/knowledge/` pair `index.md` with nine-section cognitive articles at `<category>/<slug>.md`. Companion source coordinates, optional 15-second probes, and private local overlays live in the matching `<category>/<slug>/` directory (see the [Knowledge Guide](../knowledge/README.md)). ForeRSI snapshots mounted packages and merged local overlays into `<session>/runtime/knowledge/`, keeping them separate from the live `<session>/knowledge/` folder curated by `sidecar-knowledge-live`:
+Declare optional skills and read-only knowledge packages on any `BaseWorkflow` subclass, or pass `--skill` and `--knowledge` on the CLI. Knowledge packages under `knowledge/` and `local/knowledge/` pair `index.md` with nine-section cognitive articles at `<category>/<slug>.md`, while companion source coordinates (`code_refs.md`), multi-file implementations, 15-second probes, and private local overlays live in the matching `<category>/<slug>/` directory (see the [Knowledge Guide](../knowledge/README.md)). Across live curation, distillation, and external surveys, `sidecar-knowledge-*` mounts `general/research-and-learning` meta-knowledge by default, recording exact measurement provenance in Section 5 while parameterizing host constants and stratifying cross-platform applicability into three tiers in Sections 2 and 6. ForeRSI snapshots mounted packages and merged local overlays into `<session>/runtime/knowledge/`, keeping them separate from the live `<session>/knowledge/` folder curated by `sidecar-knowledge-live`:
 
 | Capability | Class attribute or hook | Runtime behavior |
 | --- | --- | --- |

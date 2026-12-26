@@ -25,7 +25,7 @@ ForeRSI 的工作流就是普通的 Python 类。你可以直接在命令行运�
 | 基础设施层 | `forersi-maintain` | 在独立 Git 工作树中演进 ForeRSI 运行时、终端与文档 | [maintain/default/README.md](../src/forersi/workflows/maintain/default/README.md) |
 | 通用子工作流 | `sidecar-checker` | 在全新会话中盲审基线、历史导入、候选晋级与知识修订差异 | [sidecar/checker/README.md](../src/forersi/workflows/sidecar/checker/README.md) |
 | 通用子工作流 | `sidecar-watchdog` | 执行轻量增量熔断巡检与周期战略反思，纠偏或秒级重置偏航槽位 | [sidecar/watchdog/README.md](../src/forersi/workflows/sidecar/watchdog/README.md) |
-| 通用子工作流 | `sidecar-knowledge-live` | 在任务运行期间按结算批次将全角色实验证据整理进 `<session>/knowledge/` | [sidecar/knowledge/README.md](../src/forersi/workflows/sidecar/knowledge/README.md) |
+| 通用子工作流 | `sidecar-knowledge-live` | 在任务运行期间按结算批次整理实证卡片并异步主动拓荒盲区，写入 `<session>/knowledge/` | [sidecar/knowledge/README.md](../src/forersi/workflows/sidecar/knowledge/README.md) |
 | 通用子工作流 | `sidecar-knowledge-distill` | 从 `--reference` 历史会话提炼可迁移机制与边界，合入持久知识包 | [sidecar/knowledge/README.md](../src/forersi/workflows/sidecar/knowledge/README.md) |
 | 通用子工作流 | `sidecar-knowledge-survey` | 交叉核验外部开源仓库、完整论文与 Issue 历史，构建领域知识包 | [sidecar/knowledge/README.md](../src/forersi/workflows/sidecar/knowledge/README.md) |
 
@@ -262,7 +262,7 @@ class KernelTaskWorkflow(TaskDefaultWorkflow):
 
 ### 绑定技能、知识包与晋级发布钩子
 
-你可以在任意 `BaseWorkflow` 子类上声明默认技能与只读知识包，或在命令行传入 `--skill` 与 `--knowledge`。位于 `knowledge/` 与 `local/knowledge/` 下的知识包由 `index.md` 与九小节认知文章 `<category>/<slug>.md` 组成。代码坐标文件、按需选配的 15 秒探针以及本地私有叠加配套文件均放在同名 `<category>/<slug>/` 目录下，详见[知识库说明](../knowledge/README_zh.md)。ForeRSI 会将已挂载知识包连同本地叠加配套文件快照至 `<session>/runtime/knowledge/`，与运行期由 `sidecar-knowledge-live` 维护的 `<session>/knowledge/` 产出目录分开存放：
+你可以在任意 `BaseWorkflow` 子类上声明默认技能与只读知识包，或在命令行传入 `--skill` 与 `--knowledge`。位于 `knowledge/` 与 `local/knowledge/` 下的知识包由 `index.md` 与九小节认知文章 `<category>/<slug>.md` 组成，代码坐标文件（`code_refs.md`）、多文件实现、15 秒探针以及本地私有叠加配套文件均放在同名 `<category>/<slug>/` 目录下，详见[知识库说明](../knowledge/README_zh.md)。在运行期整理、跨场提纯与外部调研三种模式下，`sidecar-knowledge-*` 默认挂载 `general/research-and-learning` 元知识切片，在第 5 节如实记录实验数据出处的同时将硬件与规模常数抽为显式参数，并在第 2 节与第 6 节按跨平台通用层、重标定参数层与厂商专属约束层做三层定界。ForeRSI 会将已挂载知识包连同本地叠加配套文件快照至 `<session>/runtime/knowledge/`，与运行期由 `sidecar-knowledge-live` 维护的 `<session>/knowledge/` 产出目录分开存放：
 
 | 扩展能力 | 类属性或可覆盖钩子 | 运行期行为 |
 | --- | --- | --- |

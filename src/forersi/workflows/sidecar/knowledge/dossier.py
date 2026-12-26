@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Full-lifecycle `0..N` multi-role empirical dossier builder for `live` and `distill` curation."""
+"""Full-lifecycle `0..N` multi-role empirical and blind-spot dossier builder for `live` and `distill`."""
 
 from __future__ import annotations
 
@@ -21,11 +21,21 @@ from forersi.reporting import BASELINE_ID
 from forersi.utils.paths import write_private_text
 from forersi.workflow_runtimes.experiment_report import EXPERIMENT_REPORT_FILENAME
 from forersi.workflow_runtimes.exploration_pool import (
+    ACTIVE_EXPLORATION_STATUSES,
     EXPLORATION_DB_FILENAME,
     EXPLORATIONS_DIR_NAME,
     ExplorationItem,
     ExplorationPool,
+    compute_settled_since_primary_advance,
     is_zero_hardware_local_retirement,
+    summarize_research_grounding,
+)
+from forersi.workflow_runtimes.knowledge_store import validate_knowledge_tree
+from forersi.workflow_runtimes.oversight_spend import resolve_session_workflow_and_external_refs
+from forersi.workflow_runtimes.shared_docs import list_cached_corpus_entries
+from forersi.workflow_runtimes.task_state import (
+    read_no_external_benchmarks_confirmed,
+    read_reference_landmarks,
 )
 from forersi.workflow_runtimes.telemetry_header import resolve_cache_subdirs
 from forersi.workflow_runtimes.watchdog_reports import WatchdogReports
@@ -78,32 +88,54 @@ def write_empirical_dossier(
     target_sessions: Sequence[Path],
     target_knowledge_dir: Path,
     focus_node_ids: Sequence[str] = (),
+    scout_triggers: Sequence[str] = (),
+    scout_focuses: Sequence[str] = (),
     mode_label: str = "live",
 ) -> tuple[Path, tuple[Path, ...]]:
-    """Materialize a `0..N` multi-role empirical dossier on disk and return `(dossier_path, evidence_roots)`.
+    """Materialize a `0..N` multi-role empirical and blind-spot dossier on disk.
 
     Called by `SidecarKnowledgeLiveWorkflow` and `SidecarKnowledgeDistillWorkflow` before launching
     a `knowledge-1` turn so `knowledge-1` and `sidecar-checker` inspect complete `0..N` trajectories
-    across `Explorer`, `Experimenter`, `Checker`, and `Watchdog` alongside raw `artifacts/` and diffs.
+    across `Explorer`, `Experimenter`, `Checker`, and `Watchdog` alongside raw `artifacts/`, full
+    owning workspace modules, and `SharedCache` primary-source coverage gaps.
     """
     focus_set = {nid.strip() for nid in focus_node_ids if nid.strip()}
+    clean_triggers = [trig.strip() for trig in scout_triggers if trig.strip()]
+    clean_focuses = [" ".join(foc.split()) for foc in scout_focuses if foc and foc.strip()]
     evidence_roots: list[Path] = []
     if target_knowledge_dir.exists():
         evidence_roots.append(target_knowledge_dir.resolve())
 
+    existing_cards = ()
+    if (target_knowledge_dir / "index.md").is_file():
+        with suppress(OSError, ValueError):
+            existing_cards = validate_knowledge_tree(target_knowledge_dir)
+
     lines: list[str] = [
-        f"# Full-Lifecycle `0..N` Empirical Dossier (`{mode_label}`)",
+        f"# Full-Lifecycle `0..N` Empirical & Blind-Spot Dossier (`{mode_label}`)",
         "",
         f"- Target knowledge directory: `{target_knowledge_dir.resolve()}` "
-        f"(existing index: `{(target_knowledge_dir / 'index.md').resolve()}`)",
-        "- Verification rule: treat every `record.md` narrative, `target_profile.md` note, and existing "
-        "knowledge card as a conditioned hypothesis. Cross-check all numbers and mechanisms against raw "
-        "`artifacts/`, candidate workspace diffs (`workspace.patch` / checkout), `experiment_report.json`, "
-        "and `Checker` / `Watchdog` logs before writing or revising any 9-section card.",
+        f"(existing index: `{(target_knowledge_dir / 'index.md').resolve()}`, "
+        f"`{len(existing_cards)}` validated card(s))",
+        "- Verification rule: treat every `record.md` narrative, `target_profile.md` note, external "
+        "paper/README claim, and existing knowledge card as a conditioned hypothesis. Cross-check "
+        "all numbers and mechanisms against complete owning workspace source modules, raw "
+        "`artifacts/`, `experiment_report.json`, unpacked primary sources in `cache/{repos,literature}/`, "
+        "and executed `< 15 s` local probes before writing or revising any 9-section card.",
     ]
     if focus_set:
         ordered_focus = ", ".join(f"`#{nid}`" for nid in focus_node_ids if nid.strip())
-        lines.append(f"- Newly settled empirical batch triggering this turn: {ordered_focus}")
+        lines.append(f"- Newly settled empirical batch triggering Duty-1 curation: {ordered_focus}")
+    if clean_triggers:
+        lines.append(
+            "- Bounded proactive scouting triggers active on this turn (Duty 2): "
+            + "; ".join(clean_triggers)
+        )
+    if clean_focuses:
+        lines.append(
+            "- Explicit blind-spot scouting focus requested by `Watchdog` / `Coordinator`: "
+            + " | ".join(clean_focuses)
+        )
 
     for raw_session in target_sessions:
         session_dir = raw_session.expanduser().resolve()
@@ -133,14 +165,63 @@ def write_empirical_dossier(
             candidate = session_dir / rel_shared
             if candidate.is_file():
                 lines.append(f"- `{rel_shared}`: `{candidate.resolve()}`")
-        for label, cdir in (("Literature cache", lit_dir), ("Repository cache", repos_dir)):
-            if cdir.is_dir():
-                entries = sorted(p.name for p in _safe_iterdir(cdir) if not p.name.startswith("."))
-                preview = ", ".join(f"`{name}`" for name in entries[:8]) or "empty"
-                more = f" (+{len(entries) - 8} more)" if len(entries) > 8 else ""
+        lit_entries, repo_entries = list_cached_corpus_entries(
+            literature_dir=lit_dir,
+            repos_dir=repos_dir,
+        )
+        for label, cdir, valid_entries in (
+            ("Literature cache", lit_dir, lit_entries),
+            ("Repository cache", repos_dir, repo_entries),
+        ):
+            entries = [p.name for p in valid_entries]
+            preview = ", ".join(f"`{name}`" for name in entries[:8]) or "empty"
+            more = f" (+{len(entries) - 8} more)" if len(entries) > 8 else ""
+            lines.append(
+                f"- {label} (`{cdir.resolve()}`): {len(entries)} item(s) ({preview}{more})"
+            )
+
+        wf_name, session_ext_refs = resolve_session_workflow_and_external_refs(session_dir)
+        no_benchmarks = read_no_external_benchmarks_confirmed(session_dir)
+
+        pool, items = _load_pool_readonly(session_dir)
+        if items:
+            total_cand, ext_grounded, fam_count, closed_streak = summarize_research_grounding(
+                items,
+                session_external_refs=session_ext_refs,
+                no_external_benchmarks=no_benchmarks,
+                workflow_name=wf_name,
+            )
+            landmarks = read_reference_landmarks(session_dir)
+            stagnant_streak = compute_settled_since_primary_advance(
+                items,
+                landmarks=landmarks,
+                workflow_name=wf_name,
+            )
+            active_items = [it for it in items if it.status in ACTIVE_EXPLORATION_STATUSES]
+            lines.extend(
+                [
+                    "",
+                    "### Blind-Spot & External Research Coverage Snapshot",
+                    f"- External grounding across `{total_cand}` non-baseline candidate(s): "
+                    f"`{ext_grounded}` externally grounded, `{fam_count}` distinct mechanism family/families, "
+                    f"trailing closed-door zero-external-ref streak `{closed_streak}`, "
+                    f"settled-since-primary-advance streak `{stagnant_streak}`"
+                    + (" (`no_external_benchmarks=True` confirmed)." if no_benchmarks else "."),
+                ]
+            )
+            if session_ext_refs:
                 lines.append(
-                    f"- {label} (`{cdir.resolve()}`): {len(entries)} item(s) ({preview}{more})"
+                    "- Session-level external primary references: "
+                    + ", ".join(f"`{ref}`" for ref in session_ext_refs[:8])
                 )
+            if active_items:
+                active_bits = [
+                    f"`#{it.exploration_id}` `{it.name}` (`{it.status}`"
+                    + (f", family=`{it.mechanism_family}`" if it.mechanism_family else "")
+                    + f", external_refs={len(it.external_refs)})"
+                    for it in active_items[:8]
+                ]
+                lines.append("- Active in-flight branches: " + "; ".join(active_bits))
 
         lines.extend(["", "### All-Role `0..N` Full-Lifecycle Transcripts & Oversight Logs"])
         transcript_rows = _collect_all_role_transcripts(session_dir)
@@ -157,7 +238,6 @@ def write_empirical_dossier(
             )
 
         lines.extend(["", "### `0..N` Exploration Nodes, Raw `artifacts/`, and Counter-Evidence"])
-        pool, items = _load_pool_readonly(session_dir)
         if pool is None or not items:
             lines.append("- No `ExplorationPool` items recorded in `explorations/lineage.sqlite3`.")
             continue
@@ -305,12 +385,6 @@ def _extract_counterevidence_mentions(record_path: Path) -> list[str]:
                 if len(matches) >= 3:
                     break
     return matches
-
-
-def _safe_iterdir(directory: Path) -> list[Path]:
-    with suppress(OSError):
-        return list(directory.iterdir())
-    return []
 
 
 def _file_size_bytes(path: Path) -> int:

@@ -25,6 +25,9 @@ from forersi.workflow_runtimes.base_agent import BaseAgent, ExpectedToolCalls
 from forersi.workflow_runtimes.base_workflow import ReferenceSession
 from forersi.workflow_runtimes.knowledge import (
     KnowledgeOutputScope,
+    SnapshottedKnowledge,
+    load_snapshotted_session_knowledge,
+    parse_knowledge_slice_spec,
     resolve_knowledge_output_target,
 )
 from forersi.workflow_runtimes.knowledge_store import (
@@ -84,9 +87,13 @@ if TYPE_CHECKING:
 
 KNOWLEDGE_WORKGROUP_NAME = "knowledge"
 KNOWLEDGE_OUTPUT_ENV_VAR = "FORERSI_KNOWLEDGE_OUTPUT"
+DEFAULT_META_KNOWLEDGE_PACKAGE = "general"
+DEFAULT_META_KNOWLEDGE_SUBTOPIC = "research-and-learning"
+DEFAULT_META_KNOWLEDGE_SLICE = f"{DEFAULT_META_KNOWLEDGE_PACKAGE}/{DEFAULT_META_KNOWLEDGE_SUBTOPIC}"
 _MAX_BLIND_REWORK_ROUNDS = 1
 
 __all__ = [
+    "DEFAULT_META_KNOWLEDGE_SLICE",
     "KNOWLEDGE_OUTPUT_ENV_VAR",
     "KNOWLEDGE_WORKGROUP_NAME",
     "KnowledgeAgent",
@@ -344,23 +351,107 @@ class KnowledgeAgent(BaseAgent):
         super().__init__(agent_name, workgroup, agent_config, workflow=workflow, tools=tools)
         self.refresh_system_prompt()
 
+    def mounted_knowledge_slices(
+        self,
+    ) -> tuple[tuple[SnapshottedKnowledge, str | None, Path], ...]:
+        """Mount built-in `general/research-and-learning` meta-knowledge alongside domain packages.
+
+        Ensures `knowledge-1` always carries the three-pillar meta-knowledge toolbox even when
+        the user did not pass `--knowledge general`, while deduplicating any domain knowledge
+        packages mounted on the sidecar, `attached_parent`, or `--reference` sessions without
+        polluting `target_knowledge_dir`.
+        """
+        if not self.mounts_session_knowledge:
+            return ()
+        own_kbs = self.workflow.session_knowledge
+        inherited_kbs = self.workflow.inherited_domain_knowledge()
+        all_kbs = tuple(dict.fromkeys((*own_kbs, *inherited_kbs)))
+        if not all_kbs:
+            return ()
+
+        slices: list[tuple[SnapshottedKnowledge, str | None, Path]] = []
+        seen: set[tuple[str, str | None]] = set()
+
+        def add_slice(kb: SnapshottedKnowledge, subtopic: str | None) -> None:
+            key = (kb.slug, subtopic)
+            if key in seen:
+                return
+            focus_dir = kb.resolve_focus_directory(subtopic) if subtopic else kb.directory
+            seen.add(key)
+            slices.append((kb, subtopic, focus_dir))
+
+        meta_kb = next(
+            (
+                kb
+                for kb in all_kbs
+                if kb.slug == DEFAULT_META_KNOWLEDGE_PACKAGE
+                or kb.name == DEFAULT_META_KNOWLEDGE_PACKAGE
+            ),
+            None,
+        )
+        if (
+            meta_kb is not None
+            and DEFAULT_META_KNOWLEDGE_SUBTOPIC in meta_kb.available_categories()
+        ):
+            add_slice(meta_kb, DEFAULT_META_KNOWLEDGE_SUBTOPIC)
+
+        requested = (
+            self.agent_runtime.agent_config.knowledge
+            if hasattr(self, "agent_runtime")
+            else self._allocated_knowledge_names
+        )
+        if requested:
+            for raw_spec in requested:
+                pkg_tok, subtopic = parse_knowledge_slice_spec(raw_spec)
+                pkg_low = pkg_tok.lower()
+                matched = next(
+                    (
+                        kb
+                        for kb in all_kbs
+                        if kb.slug == pkg_tok
+                        or kb.name == pkg_tok
+                        or kb.slug.lower() == pkg_low
+                        or kb.name.lower() == pkg_low
+                    ),
+                    None,
+                )
+                if matched is not None:
+                    add_slice(matched, subtopic)
+        else:
+            explicit_general = self.workflow.explicitly_mounted_full_general_knowledge()
+            for kb in all_kbs:
+                if meta_kb is not None and kb.slug == meta_kb.slug and not explicit_general:
+                    continue
+                add_slice(kb, None)
+        return tuple(slices)
+
     def refresh_system_prompt(self) -> None:
-        """Render `common/system.j2` + `knowledge/system.j2` for the active knowledge workflow."""
+        """Render `common/system.j2` + `knowledge/system.j2` with mounted meta-knowledge, domain slices, and paired local overlay."""
         target_dir = self.workflow.resolve_target_knowledge_dir()
         paired_overlay_dir = self.workflow.resolve_paired_overlay_dir(target_dir)
+        kb_ctx = self.seat_prompt_knowledge_context(self.workflow.knowledge_store)
+        meta_dir = next(
+            (
+                entry["focus_directory"]
+                for entry in kb_ctx.get("mounted_knowledge_slices", ())
+                if entry.get("slug") == DEFAULT_META_KNOWLEDGE_PACKAGE
+                and entry.get("subtopic") == DEFAULT_META_KNOWLEDGE_SUBTOPIC
+            ),
+            None,
+        )
+        shared_ctx = {
+            "role_name": self.role_name,
+            "target_knowledge_dir": target_dir,
+            "paired_overlay_dir": paired_overlay_dir,
+            "article_template_path": knowledge_template_path(language="en"),
+            "article_zh_template_path": knowledge_template_path(language="zh"),
+            "meta_knowledge_dir": meta_dir,
+            **kb_ctx,
+        }
         prompt = merge_prompts(
             [
-                self.workflow.render_role_prompt("common/system.j2", {"role_name": self.role_name}),
-                self.workflow.render_role_prompt(
-                    "knowledge/system.j2",
-                    {
-                        "role_name": self.role_name,
-                        "target_knowledge_dir": target_dir,
-                        "paired_overlay_dir": paired_overlay_dir,
-                        "article_template_path": knowledge_template_path(language="en"),
-                        "article_zh_template_path": knowledge_template_path(language="zh"),
-                    },
-                ),
+                self.workflow.render_role_prompt("common/system.j2", shared_ctx),
+                self.workflow.render_role_prompt("knowledge/system.j2", shared_ctx),
             ]
         )
         self.update_system_prompt(prompt)
@@ -516,6 +607,7 @@ class KnowledgeWorkflowBase[
     lead_checkpoint_field = "knowledge_name"
     owns_exploration_pool: ClassVar[bool] = False
     companion_role_names: ClassVar[frozenset[str]] = frozenset({"Checker"})
+    knowledge: ClassVar[tuple[str | Path, ...]] = (DEFAULT_META_KNOWLEDGE_SLICE,)
     knowledge_review_mode: ClassVar[KnowledgeReviewMode] = "live"
 
     def __init__(
@@ -525,13 +617,14 @@ class KnowledgeWorkflowBase[
         *,
         cache_directory: Path | None = None,
     ) -> None:
-        super().__init__(config, session_directory, cache_directory=cache_directory)
         self.attached_parent: TaskPoolWorkflow | None = None
         self.parent_checker_sidecar: AttachedCheckerSidecar | None = None
         self.parent_prompts_dirs: tuple[Path, ...] = ()
         self._owned_checker_sidecar: AttachedCheckerSidecar | None = None
         self._cached_target_shared_docs: tuple[Path, SharedDocs] | None = None
+        super().__init__(config, session_directory, cache_directory=cache_directory)
         self.bind_reference_sessions(())
+        self.on_session_knowledge_refreshed()
 
     def bind_reference_sessions(self, reference_sessions: Sequence[ReferenceSession]) -> None:
         """Bind `--reference` sessions, defaulting to the enclosing parent session under `subworkflows/`."""
@@ -543,8 +636,16 @@ class KnowledgeWorkflowBase[
                 super().bind_reference_sessions(
                     (ReferenceSession(name=enclosing_parent.name, directory=enclosing_parent),)
                 )
+                if hasattr(self, "knowledge_store"):
+                    self.knowledge_store.package_roots = (
+                        self.effective_knowledge_roots() or self.knowledge_dirs
+                    )
                 return
         super().bind_reference_sessions(reference_sessions)
+        if hasattr(self, "knowledge_store"):
+            self.knowledge_store.package_roots = (
+                self.effective_knowledge_roots() or self.knowledge_dirs
+            )
 
     async def after_lead_subflow(self) -> None:
         """Shut down standalone `AttachedCheckerSidecar` cleanly when owned by this session."""
@@ -586,7 +687,8 @@ class KnowledgeWorkflowBase[
             return resolved
         if enclosing is not None and not persisted_refs:
             return enclosing
-        raw_target = (self.checkpoint.target_session or "").strip()
+        ckpt = getattr(self, "checkpoint", None)
+        raw_target = (ckpt.target_session or "").strip() if ckpt is not None else ""
         if raw_target:
             _, _, candidate = resolve_monitored_session_target(sibling_root, raw_target)
             if candidate.is_dir() or not persisted_refs:
@@ -666,9 +768,65 @@ class KnowledgeWorkflowBase[
             cur = cur.parent
         return resolved_cand
 
+    def explicitly_mounted_full_general_knowledge(self) -> bool:
+        """Return `True` when CLI `--knowledge`, parent session, or `extra_knowledge` mounted full `general`."""
+        raw_specs: list[str] = [*(str(s) for s in self.config.knowledge)]
+        if self.task.current_task is not None:
+            raw_specs.extend(self.task.current_task.task_submission.extra_knowledge)
+        if self.attached_parent is not None:
+            raw_specs.extend(str(s) for s in self.attached_parent.config.knowledge)
+            if self.attached_parent.task.current_task is not None:
+                raw_specs.extend(
+                    self.attached_parent.task.current_task.task_submission.extra_knowledge
+                )
+        for raw in raw_specs:
+            for token in raw.split(","):
+                cleaned = token.strip().strip("/\\").lower()
+                if cleaned == DEFAULT_META_KNOWLEDGE_PACKAGE or cleaned.endswith(
+                    f"/{DEFAULT_META_KNOWLEDGE_PACKAGE}"
+                ):
+                    return True
+        return False
+
+    def inherited_domain_knowledge(self) -> tuple[SnapshottedKnowledge, ...]:
+        """Return read-only domain knowledge packages snapshotted on `attached_parent` or `--reference` sessions."""
+        seen_slugs = {kb.slug.lower() for kb in self.session_knowledge}
+        inherited: list[SnapshottedKnowledge] = []
+        if self.attached_parent is not None:
+            for kb in self.attached_parent.session_knowledge:
+                key = kb.slug.lower()
+                if key not in seen_slugs and kb.directory.is_dir():
+                    seen_slugs.add(key)
+                    inherited.append(kb)
+            return tuple(inherited)
+
+        for ref_dir in self.resolve_all_reference_session_dirs():
+            if ref_dir == self.session_directory.resolve() or not ref_dir.is_dir():
+                continue
+            for kb in load_snapshotted_session_knowledge(ref_dir):
+                key = kb.slug.lower()
+                if key not in seen_slugs and kb.directory.is_dir():
+                    seen_slugs.add(key)
+                    inherited.append(kb)
+        return tuple(inherited)
+
+    def effective_knowledge_roots(self) -> tuple[Path, ...]:
+        """Include built-in meta-knowledge snapshot plus any `attached_parent` / `--reference` domain snapshots."""
+        return tuple(
+            dict.fromkeys(
+                (
+                    *super().effective_knowledge_roots(),
+                    *(kb.directory for kb in self.inherited_domain_knowledge()),
+                )
+            )
+        )
+
     def workflow_accessible_directories(self) -> tuple[Path, ...]:
         """Grant native tool access to `<session>`, `<target_knowledge_dir>`, `--reference`, and `cache/`."""
-        dirs: list[Path] = [*super().workflow_accessible_directories()]
+        dirs: list[Path] = [
+            *super().workflow_accessible_directories(),
+            *(kb.directory for kb in self.inherited_domain_knowledge()),
+        ]
         if self.attached_parent is not None:
             dirs.extend(self.attached_parent.workflow_accessible_directories())
         for ref_dir in self.resolve_all_reference_session_dirs():
@@ -817,7 +975,9 @@ class KnowledgeWorkflowBase[
 
         paired_local_root: Path | None = None
         created_local_root = False
-        if paired_overlay_dir is not None and (anchor := locate_public_knowledge_anchor(target_dir)):
+        if paired_overlay_dir is not None and (
+            anchor := locate_public_knowledge_anchor(target_dir)
+        ):
             base_dir, _ = anchor
             cand_local_root = base_dir / "local"
             if (
@@ -1072,10 +1232,15 @@ class KnowledgeWorkflowBase[
                             await asyncio.to_thread(empty_cand.rmdir)
 
     def _refresh_mounted_knowledge_stores(self) -> None:
-        """Refresh session `KnowledgeStore` views after an approved knowledge turn."""
+        """Refresh session `KnowledgeStore` views and trigger parent `frontier_brief.md` republish."""
         self.refresh_session_knowledge()
+        self.on_session_knowledge_refreshed()
         if self.attached_parent is not None:
             self.attached_parent.refresh_session_knowledge()
+            if callable(
+                refresh_hook := getattr(self.attached_parent, "request_report_refresh", None)
+            ):
+                refresh_hook()
 
     def _consume_feedback_and_bump_turn(
         self,

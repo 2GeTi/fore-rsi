@@ -658,11 +658,21 @@ class ForersiMaintainWorkflow(
         if not self.shutting_down:
             self.knowledge_live_sidecar.notify_progress()
 
-    def request_knowledge_curation_flush(self, *, reason: str = "") -> None:
-        """Request an immediate `AttachedKnowledgeLiveSidecar` curation pass over settled candidates."""
+    def request_knowledge_curation_flush(
+        self,
+        *,
+        reason: str = "",
+        scout_focus: str | None = None,
+        flush_unsettled_batch: bool = True,
+    ) -> None:
+        """Request an immediate `AttachedKnowledgeLiveSidecar` curation flush and/or scout."""
         _ = reason
-        if not self.shutting_down:
-            self.knowledge_live_sidecar.request_flush()
+        if self.shutting_down:
+            return
+        if flush_unsettled_batch:
+            self.knowledge_live_sidecar.request_flush(scout_focus=scout_focus)
+        elif scout_focus and scout_focus.strip():
+            self.knowledge_live_sidecar.request_scout(scout_focus)
 
     def _apply_watchdog_pool_mutations(
         self,

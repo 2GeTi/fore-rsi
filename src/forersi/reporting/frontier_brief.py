@@ -1355,7 +1355,13 @@ def render_knowledge_index_lines(
         tag = "本场知识" if is_zh else "session"
         for entry in shown:
             rel_entry = relative_posix_path(entry.path, session_directory)
-            out.append(f"- [{tag}] `{rel_entry}` ({entry.title})")
+            code_hint = ""
+            if entry.companion_assets:
+                rel_assets = relative_posix_path(entry.assets_directory, session_directory)
+                code_hint = f"；配套代码：`{rel_assets}/`" if is_zh else f"; code: `{rel_assets}/`"
+            summary_snippet = compact_report_cell(entry.summary, max_chars=130)
+            detail = f": {summary_snippet}" if summary_snippet else ""
+            out.append(f"- [{tag}] `{rel_entry}` ({entry.title}{code_hint}){detail}")
         if len(session_entries) > len(shown):
             omitted = len(session_entries) - len(shown)
             idx_rel = relative_posix_path(

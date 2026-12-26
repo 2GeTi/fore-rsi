@@ -227,7 +227,7 @@ Six built-in roles divide that work:
 | Checker | Blind verification | Independently checks baselines, code edits, evaluation parity, knowledge diffs, and stop conditions in a fresh context |
 | Experimenter | Experiment pool | Manages shared hardware slots, runs benchmarks, and confirms processes and devices are released |
 | Watchdog | Session oversight | Wakes on physical progress anomalies to check raw diffs and exit codes, steer healthy slots, reset drifted turns with clean handoff briefings, and repair invalid pool records |
-| Knowledge | Knowledge pool | Synthesizes settled empirical trajectories and primary sources into verified 9-section articles, updating or removing disproved claims in place |
+| Knowledge | Knowledge pool | Synthesizes empirical trajectories and primary sources into verified 9-section articles, prunes disproved claims at write time, and scouts uncovered primary bottlenecks non-blockingly |
 
 ### Built-in workflows and sidecars
 
@@ -241,7 +241,7 @@ Every built-in workflow shares the same scheduler, pane manager, and exploration
 | `forersi-maintain` | Infrastructure layer | Repository maintenance workflow for evolving ForeRSI runtimes, terminal, built-in workflows, and docs in Git worktrees |
 | `sidecar-checker` | Reusable sidecar | Fresh-context cross-family blind verification (attached automatically or run standalone with `--reference`) |
 | `sidecar-watchdog` | Reusable sidecar | Anomaly-triggered oversight and pool repair for live or saved sessions (attached or standalone with `--reference`) |
-| `sidecar-knowledge-live` | Reusable sidecar | Continuously synthesizes settled empirical trajectories into `<session>/knowledge/` during live task runs |
+| `sidecar-knowledge-live` | Reusable sidecar | Curates settled empirical trajectories and scouts uncovered primary blind spots into `<session>/knowledge/` during live runs |
 | `sidecar-knowledge-distill` | Reusable sidecar | Distills transferable mechanisms and boundaries from a `--reference` session into a reusable knowledge package |
 | `sidecar-knowledge-survey` | Reusable sidecar | Surveys upstream source repositories, papers, and issue histories into a verified domain knowledge package |
 | Local directory or Python target | Custom workflow | Custom Python workflow package, script file, or `module:ClassName` built on top-level `forersi` exports |

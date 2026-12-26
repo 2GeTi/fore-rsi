@@ -71,6 +71,7 @@ from forersi.workflow_runtimes.shared_docs import (
     NETWORK_REACHABILITY_ENV_VAR,
     SHARED_DIR_NAME,
     count_cached_corpus_entries,
+    list_cached_corpus_entries,
 )
 from forersi.workflow_runtimes.skills import load_snapshotted_session_skills, session_skills_root
 from forersi.workflow_runtimes.task_state import REFERENCE_LANDMARKS_FILENAME, ReferenceLandmark
@@ -436,8 +437,17 @@ def build_zero_prose_telemetry_header(
             if ctx.landmarks
             else "no external anchors declared yet (open frontier anchored on #0 and target_profile invariants)"
         )
+        wf_name, session_ext_refs = spend_mod.resolve_session_workflow_and_external_refs(
+            ctx.session_dir,
+            checkpoint_data=ctx.checkpoint_data,
+        )
         cand_total, ext_grounded, mech_fams, closed_streak = pool_mod.summarize_research_grounding(
-            ctx.items
+            ctx.items,
+            session_external_refs=session_ext_refs,
+            no_external_benchmarks=task_state.read_no_external_benchmarks_confirmed(
+                ctx.session_dir
+            ),
+            workflow_name=wf_name,
         )
         grounding_txt = ""
         if cand_total > 0:
@@ -730,7 +740,16 @@ def collect_session_telemetry_metrics(
     sp = ctx.spend_split
     settled_n = len(ctx.settled_candidates)
     exec_eff = pool_mod.summarize_execution_efficiency(ctx.items)
-    _, ext_grounded, mech_fams, closed_streak = pool_mod.summarize_research_grounding(ctx.items)
+    wf_name, session_ext_refs = spend_mod.resolve_session_workflow_and_external_refs(
+        ctx.session_dir,
+        checkpoint_data=ctx.checkpoint_data,
+    )
+    _, ext_grounded, mech_fams, closed_streak = pool_mod.summarize_research_grounding(
+        ctx.items,
+        session_external_refs=session_ext_refs,
+        no_external_benchmarks=task_state.read_no_external_benchmarks_confirmed(ctx.session_dir),
+        workflow_name=wf_name,
+    )
     q_stats, _ = _summarize_evaluation_queue_backlog(ctx)
     return {
         "elapsed_seconds": elapsed,
@@ -752,7 +771,9 @@ def collect_session_telemetry_metrics(
         ),
         "mature_non_baseline": len(ctx.mature_candidates),
         "settled_since_primary_advance": pool_mod.compute_settled_since_primary_advance(
-            ctx.items, landmarks=ctx.landmarks
+            ctx.items,
+            landmarks=ctx.landmarks,
+            workflow_name=wf_name,
         ),
         "local_self_retire_streak": pool_mod.count_trailing_local_self_retirements(ctx.items),
         "zero_hardware_retire_streak": pool_mod.count_trailing_zero_hardware_retirements(ctx.items),
@@ -1757,24 +1778,23 @@ def _format_member_mount_clause(
 def _format_cache_recency_clause(ctx: _SessionTelemetryContext) -> str:
     """Summarize session-added primary `cache/` entries and newest entry age when non-empty."""
     lit_dir, repos_dir = resolve_cache_subdirs(ctx.session_dir)
-    mtimes = [
-        entry.stat().st_mtime
-        for root in (lit_dir, repos_dir)
-        if root.is_dir()
-        for entry in _safe_iterdir(root)
-        if not entry.name.startswith(".") and (entry.is_dir() or entry.is_file())
-    ]
+    lit_entries, repo_entries = list_cached_corpus_entries(
+        literature_dir=lit_dir,
+        repos_dir=repos_dir,
+    )
+    mtimes: list[float] = []
+    for entry in (*lit_entries, *repo_entries):
+        with suppress(OSError):
+            mtimes.append(entry.stat().st_mtime)
     if not mtimes:
         return ""
     now_ep = time.time()
     cur_el = float(ctx.eff_budget.effective_elapsed_seconds or ctx.usage.active_seconds or 0.0)
     birth_ep = now_ep - max(cur_el, 0.0) - 60.0
-    task_dir = ctx.session_dir / WorkflowConfig.RUNTIME_DIR_NAME / "task"
-    for rev_name in ("revision_1.json", "revision_0001.json"):
-        if (rev_file := task_dir / rev_name).is_file():
-            with suppress(OSError):
-                birth_ep = min(birth_ep, rev_file.stat().st_mtime - 5.0)
-            break
+    rev_file = ctx.session_dir / WorkflowConfig.RUNTIME_DIR_NAME / "task" / "revision_1.json"
+    if rev_file.is_file():
+        with suppress(OSError):
+            birth_ep = min(birth_ep, rev_file.stat().st_mtime - 5.0)
     added_n = sum(1 for mt in mtimes if mt >= birth_ep)
     return f" ({added_n} added/updated in this session, newest entry {max(0, round(now_ep - max(mtimes)))}s ago)"
 

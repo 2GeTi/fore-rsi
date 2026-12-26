@@ -30,13 +30,17 @@ from forersi.workflow_runtimes.lead_checker_workflow import (
 from forersi.workflow_runtimes.oversight_spend import (
     collect_richer_session_usage,
     compute_oversight_spend_breakdown,
+    resolve_session_workflow_and_external_refs,
 )
 from forersi.workflow_runtimes.session_monitor import (
     count_settled_candidates_behind_external_reference,
     count_trailing_non_mature_candidates,
     read_active_explorer_slot_count,
 )
-from forersi.workflow_runtimes.task_state import read_reference_landmarks
+from forersi.workflow_runtimes.task_state import (
+    read_no_external_benchmarks_confirmed,
+    read_reference_landmarks,
+)
 from forersi.workflow_runtimes.types import SingleLineText
 
 AUDITORS_WORKGROUP_NAME = "watchdogs"
@@ -375,12 +379,18 @@ class SidecarWatchdogCheckpoint(LeadCheckerCheckpoint):
             return reasons
 
         landmarks = read_reference_landmarks(session_dir)
+        no_benchmarks = read_no_external_benchmarks_confirmed(session_dir)
+        wf_name, session_ext_refs = resolve_session_workflow_and_external_refs(session_dir)
         slots = read_active_explorer_slot_count(session_dir)
         item_list = list(items)
 
         streak = max(
             count_trailing_non_mature_candidates(item_list),
-            compute_settled_since_primary_advance(item_list, landmarks=landmarks),
+            compute_settled_since_primary_advance(
+                item_list,
+                landmarks=landmarks,
+                workflow_name=wf_name,
+            ),
         )
         retired_attr = f"{attr_prefix}retired_streak_watermark"
         if streak == 0:
@@ -422,7 +432,12 @@ class SidecarWatchdogCheckpoint(LeadCheckerCheckpoint):
                 f"{reason_prefix}external_reference_lag_streak(settled_behind_reference={ref_lag})"
             )
 
-        closed_door = count_trailing_closed_door_candidates(item_list)
+        closed_door = count_trailing_closed_door_candidates(
+            item_list,
+            session_external_refs=session_ext_refs,
+            no_external_benchmarks=no_benchmarks,
+            workflow_name=wf_name,
+        )
         cd_attr = f"{attr_prefix}closed_door_streak_watermark"
         if closed_door < base_stall_floor:
             setattr(self, cd_attr, 0)

@@ -150,6 +150,13 @@ class WatchdogDecision(BaseModel):
         ),
     )
     flush_knowledge_curation: bool = Field(default=False)
+    knowledge_scout_focus: str | None = Field(
+        default=None,
+        description=(
+            "Optional bounded technical blind-spot focus for `sidecar-knowledge-live` (`knowledge-1`) "
+            "to scout asynchronously via primary full-text docs/papers/cloned repos and a `<15s` local probe."
+        ),
+    )
     next_check_after_seconds: int | None = Field(default=None, ge=1)
     expected_delta_evidence: str = Field(default="")
     horizon_mode: WatchdogHorizonMode = Field(default="normal")
@@ -180,6 +187,14 @@ class WatchdogDecision(BaseModel):
         if raw_target is None or not isinstance(raw_target, str):
             return raw_target
         return normalize_watchdog_member_key(raw_target) or None
+
+    @field_validator("knowledge_scout_focus", mode="before")
+    @classmethod
+    def normalize_knowledge_scout_focus(cls, raw_focus: object) -> object:
+        """Collapse whitespace on `knowledge_scout_focus` and turn blank strings into `None`."""
+        if raw_focus is None or not isinstance(raw_focus, str):
+            return raw_focus
+        return " ".join(raw_focus.strip().split()) or None
 
 
 class CoordinatorAgent(BaseCoordinatorAgent):
@@ -347,6 +362,7 @@ class AuditorAgent(BaseAgent):
         knowledge_curation_interval: int | None = None,
         watchdog_reflection_interval: int | None = None,
         flush_knowledge_curation: bool = False,
+        knowledge_scout_focus: str | None = None,
         next_check_after_seconds: int | None = None,
         expected_delta_evidence: str = "",
         horizon_mode: WatchdogHorizonMode = "normal",
@@ -394,6 +410,7 @@ class AuditorAgent(BaseAgent):
                     else None
                 ),
                 flush_knowledge_curation=bool(flush_knowledge_curation),
+                knowledge_scout_focus=knowledge_scout_focus,
                 next_check_after_seconds=(
                     int(next_check_after_seconds) if next_check_after_seconds is not None else None
                 ),
@@ -426,6 +443,7 @@ class AuditorAgent(BaseAgent):
                 )
             )
             or decision.flush_knowledge_curation
+            or bool(decision.knowledge_scout_focus)
         )
         if self.workflow.attached_parent is None:
             if (

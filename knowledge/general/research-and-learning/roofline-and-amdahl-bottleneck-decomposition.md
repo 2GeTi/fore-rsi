@@ -109,7 +109,9 @@ def dag_longest_path(
     def finish(name: str) -> float:
         if name not in memo:
             sp = by_name[name]
-            dur = override_durations.get(name, sp.duration_s) if override_durations else sp.duration_s
+            dur = (
+                override_durations.get(name, sp.duration_s) if override_durations else sp.duration_s
+            )
             memo[name] = max((finish(p) for p in sp.predecessors), default=0.0) + dur
         return memo[name]
 
@@ -166,7 +168,7 @@ An operator with zero exclusive critical-path ceiling today (because a slower pa
 
 Amdahl [3] established the serial-fraction speedup ceiling, Graham [4] bounded parallel list-scheduling makespans via critical-path length plus total work divided by processor count, Williams, Waterman, and Patterson [1] unified compute and bandwidth bounds into the visual Roofline model, and Curtsinger and Berger [2] introduced virtual-speedup causal profiling (`Coz`) to measure $\partial T_{\text{e2e}} / \partial d_v$ empirically in live multi-threaded binaries.
 
-Within `knowledge/general/`, use these ceilings as the $g_{\text{base}}$ feasibility gate inside [conditional-priors-and-falsification-probes](../research-and-learning/conditional-priors-and-falsification-probes.md), verify baseline profiler assumptions via [primary-source-triangulation-and-git-archaeology](../research-and-learning/primary-source-triangulation-and-git-archaeology.md), screen candidates sequentially with [anytime-valid-sequential-screening-and-proxy-calibration](../research-and-learning/anytime-valid-sequential-screening-and-proxy-calibration.md), and measure tail P99 impacts cleanly using [paired-variance-reduction-and-tail-sensitive-metrics](../validation-and-modeling/paired-variance-reduction-and-tail-sensitive-metrics.md).
+Within `knowledge/general/`, feed critical-path sink shares into external foraging prioritization via [epistemic-foraging-and-cross-disciplinary-domain-mastery](../research-and-learning/epistemic-foraging-and-cross-disciplinary-domain-mastery.md), use these ceilings as the $g_{\text{base}}$ feasibility gate inside [conditional-priors-and-falsification-probes](../research-and-learning/conditional-priors-and-falsification-probes.md), verify baseline profiler assumptions via [primary-source-triangulation-and-git-archaeology](../research-and-learning/primary-source-triangulation-and-git-archaeology.md), screen candidates sequentially with [anytime-valid-sequential-screening-and-proxy-calibration](../research-and-learning/anytime-valid-sequential-screening-and-proxy-calibration.md), and measure tail P99 impacts cleanly using [paired-variance-reduction-and-tail-sensitive-metrics](../validation-and-modeling/paired-variance-reduction-and-tail-sensitive-metrics.md).
 
 ## References
 

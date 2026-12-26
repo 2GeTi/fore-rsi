@@ -18,5 +18,7 @@ In structured YAML or JSON task files, set explicit `output_dir: local/knowledge
 
 ## Two-stage pipeline
 
-1. `SURVEY_AND_SCREEN` pulls shallow-cloned open-source repositories under `cache/repos/`, full-text papers or manuals under `cache/literature/`, and failure-boundary Issues or PRs, screening weak-baseline inflation and planning local verification probes under 15 seconds.
-2. `AUTHOR_KNOWLEDGE` runs local verification probes when executable, then writes or revises pure-cognitive 9-section `<category>/<slug>.md` cards in place inside the target 5-tier knowledge directory. Source coordinates go into `code_refs.md` and on-demand probes live in the sibling companion folder, while disproved cards are updated or removed and every turn diff passes through `sidecar-checker`.
+`knowledge-1` mounts `general/research-and-learning` meta-knowledge by default to anchor domain learning on conservation-law shelves, cross-disciplinary mathematical isomorphisms, and high-severity falsification probes:
+
+1. `SURVEY_AND_SCREEN` pulls official architecture manuals and full-text papers under `cache/literature/` alongside shallow-cloned open-source repositories and failure-boundary Issues or PRs under `cache/repos/`, auditing weak-baseline inflation and planning local verification probes under 15 seconds.
+2. `AUTHOR_KNOWLEDGE` executes those local verification probes (`PYTHONDONTWRITEBYTECODE=1`, pairing asymmetric forward checks with boundary counterexamples), authors pure-cognitive atomic nine-section `<category>/<slug>.md` cards in place inside the target 5-tier knowledge directory (placing source coordinates in `code_refs.md` and companion modules or probes in `./<slug>/`, with zero-fork `local/knowledge/` overlays supported) while revising or removing disproved cards at write time, validates sections and relative links, and passes the turn diff through `sidecar-checker`.

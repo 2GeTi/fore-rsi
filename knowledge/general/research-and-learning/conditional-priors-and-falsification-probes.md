@@ -75,7 +75,7 @@ Never record a negative experiment as an unconditional ban. Store every rejected
 
 First, measure $f_{\text{sink}}$ and $\epsilon_{\text{noise}}$ on the live frontier baseline. If the target sub-component accounts for less time than the integration tax $c_{\text{tax}} / (1 + c_{\text{tax}})$, stop immediately with zero edits.
 
-Second, inspect the upstream paper or commit diff to estimate $g_{\text{base}}$. Check whether the author's baseline disabled caching, batching, algebraic passes, or compiler flags that are already active in your workspace.
+Second, inspect the upstream paper, commit diff, or knowledge card's Section 5 (`Experimental Setup`) and three-tier Section 2/6 scope to separate its universal invariant from host-specific parameters and estimate $g_{\text{base}}$. Do not skip a card merely because Section 5 was measured on a different GPU vendor or dataset when its Tier-1 invariant applies to your bottleneck; instead, plug your local hardware parameters (such as warp or wavefront width, SRAM capacity, or Roofline ridge point) into its parameterized model and check whether the author's baseline omitted optimizations already active in your workspace.
 
 Third, run a sub-15-second paired probe covering both your target input distribution and a boundary counterexample where the mechanism's premise fails. Use paired bootstrap resampling across matched inputs so host jitter cannot masquerade as an algorithmic improvement.
 
@@ -190,12 +190,13 @@ Logging that persistent GEMM tiles regressed without recording that the trial ra
 
 Karl Popper's falsification criterion and John R. Platt's Strong Inference [1] establish why deductive exclusion of rival hypotheses progresses faster than accumulating confirmatory runs. George E. P. Box's iterative criticism loop [6] further separates core mathematical laws from auxiliary implementation choices so engineers repair fixable bottlenecks without discarding valid physical bounds.
 
-Within the general knowledge package, connect this workflow to four companion cards:
+Within the general knowledge package, connect this workflow to five companion cards:
 
+- Forage unfamiliar domains and enforce Mayo probe severity upstream with [epistemic-foraging-and-cross-disciplinary-domain-mastery](../research-and-learning/epistemic-foraging-and-cross-disciplinary-domain-mastery.md).
+- Factor atomic cards and execute write-time Type-I/Type-II belief revision with [atomic-knowledge-synthesis-and-dependency-aware-belief-revision](../research-and-learning/atomic-knowledge-synthesis-and-dependency-aware-belief-revision.md).
 - Reconcile conflicting papers and repository history upstream with [primary-source-triangulation-and-git-archaeology](../research-and-learning/primary-source-triangulation-and-git-archaeology.md).
 - Bound hardware and DAG critical-path headroom upfront with [roofline-and-amdahl-bottleneck-decomposition](../research-and-learning/roofline-and-amdahl-bottleneck-decomposition.md).
 - Prevent preprocessing and temporal split leakage with [leakage-free-split-first-validation-pipelines](../validation-and-modeling/leakage-free-split-first-validation-pipelines.md).
-- Consolidate validated mechanisms cleanly using [single-owner-deep-modules](../architecture-and-code/single-owner-deep-modules.md).
 
 ## References
 

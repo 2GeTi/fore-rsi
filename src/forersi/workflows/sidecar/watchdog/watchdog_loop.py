@@ -757,13 +757,23 @@ async def apply_watchdog_decision(
     flushed_knowledge = False
     if (
         parent is not None
-        and decision.flush_knowledge_curation
+        and (decision.flush_knowledge_curation or bool(decision.knowledge_scout_focus))
         and callable(flush_hook := getattr(parent, "request_knowledge_curation_flush", None))
     ):
-        flush_hook(reason=f"watchdog_review_{review_number}")
-        flushed_knowledge = True
-        applied_meta["knowledge_curation_flushed"] = True
-        report_lines.append("- Triggered immediate `sidecar-knowledge-live` curation flush.")
+        flush_hook(
+            reason=f"watchdog_review_{review_number}",
+            scout_focus=decision.knowledge_scout_focus,
+            flush_unsettled_batch=decision.flush_knowledge_curation,
+        )
+        flushed_knowledge = decision.flush_knowledge_curation
+        if decision.flush_knowledge_curation:
+            applied_meta["knowledge_curation_flushed"] = True
+            report_lines.append("- Triggered immediate `sidecar-knowledge-live` curation flush.")
+        if decision.knowledge_scout_focus:
+            applied_meta["knowledge_scout_focus"] = decision.knowledge_scout_focus
+            report_lines.append(
+                f"- Requested non-blocking `sidecar-knowledge-live` blind-spot scout: {decision.knowledge_scout_focus}"
+            )
 
     steer_hook = getattr(parent, "execute_watchdog_steers", None) if parent is not None else None
     queued_payload = {
@@ -840,6 +850,7 @@ async def apply_watchdog_decision(
         or bool(cleaned_graduation)
         or bool(applied_policy)
         or flushed_knowledge
+        or bool(decision.knowledge_scout_focus)
     )
     applied_meta["is_intervention"] = is_intervention
     if not (parent is None or is_intervention or bool(cleaned_summary) or bool(cleaned_check)):

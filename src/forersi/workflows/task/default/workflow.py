@@ -970,15 +970,25 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         return applied
 
     def notify_knowledge_curation_progress(self) -> None:
-        """Wake `AttachedKnowledgeLiveSidecar` to check settled empirical nodes against the active interval."""
+        """Wake `AttachedKnowledgeLiveSidecar` to check settled nodes and bounded scouting triggers."""
         if not self.shutting_down:
             self.knowledge_live_sidecar.notify_progress()
 
-    def request_knowledge_curation_flush(self, *, reason: str = "") -> None:
-        """Request an immediate `AttachedKnowledgeLiveSidecar` curation pass over pending empirical nodes."""
+    def request_knowledge_curation_flush(
+        self,
+        *,
+        reason: str = "",
+        scout_focus: str | None = None,
+        flush_unsettled_batch: bool = True,
+    ) -> None:
+        """Request an immediate `AttachedKnowledgeLiveSidecar` curation flush and/or blind-spot scout."""
         _ = reason
-        if not self.shutting_down:
-            self.knowledge_live_sidecar.request_flush()
+        if self.shutting_down:
+            return
+        if flush_unsettled_batch:
+            self.knowledge_live_sidecar.request_flush(scout_focus=scout_focus)
+        elif scout_focus and scout_focus.strip():
+            self.knowledge_live_sidecar.request_scout(scout_focus)
 
     def _iter_active_saved_member_specs(
         self,

@@ -106,6 +106,8 @@ from forersi.workflow_runtimes.task import (
 from forersi.workflow_runtimes.task_state import (
     CADENCE_CONSTRAINT_FIELDS,
     CADENCE_DEFAULT_VALUES,
+    knowledge_curation_requests_path,
+    pop_knowledge_curation_request,
     read_latest_task_revision_with_number,
     resolve_exploration_cadence_policy,
 )
@@ -1214,6 +1216,7 @@ class TaskPoolWorkflow(BaseWorkflow):
             if ext_rev is not None and self.active_event.is_set() and not self.shutting_down:
                 await self.on_external_task_revision(ext_rev)
             if self.active_event.is_set() and not self.shutting_down:
+                self.drain_external_knowledge_curation_requests()
                 await self.reconcile_live_quota_recovery()
                 self._check_coupled_session_budget_limit()
             if not self.shutting_down:
@@ -1234,6 +1237,33 @@ class TaskPoolWorkflow(BaseWorkflow):
                 self.request_operator_stop(reason, finish_task=finish_task)
                 return
             await asyncio.sleep(WorkflowConfig.STOP_POLL_INTERVAL_SECONDS)
+
+    def drain_external_knowledge_curation_requests(self) -> bool:
+        """Consume cross-process `knowledge_curation_requests.json` once `TaskRevision` #1 is persisted."""
+        if self.task.current_task is None:
+            return False
+        flush_hook = getattr(self, "request_knowledge_curation_flush", None)
+        if not callable(flush_hook):
+            return False
+        if not knowledge_curation_requests_path(self.session_directory).is_file():
+            return False
+        req = pop_knowledge_curation_request(self.session_directory)
+        if req is None:
+            return False
+        if req.scout_focuses:
+            for idx, focus in enumerate(req.scout_focuses):
+                flush_hook(
+                    reason=req.reason,
+                    scout_focus=focus,
+                    flush_unsettled_batch=(req.flush_unsettled_batch and idx == 0),
+                )
+        elif req.flush_unsettled_batch:
+            flush_hook(
+                reason=req.reason,
+                scout_focus=None,
+                flush_unsettled_batch=True,
+            )
+        return True
 
     async def watch_resume_requests(self) -> None:
         """Watch `<session>/runtime/.resume-request` and client presence while in standby."""
@@ -1753,6 +1783,7 @@ class TaskPoolWorkflow(BaseWorkflow):
                 write_private_text(record_path, json.dumps(record, indent=2) + "\n")
         with suppress(OSError):
             coordinator_events_path(session_directory).unlink(missing_ok=True)
+            knowledge_curation_requests_path(session_directory).unlink(missing_ok=True)
         reclaim_retired_workspaces(
             pool,
             (session_directory / cls.WORKSPACES_DIR_NAME).resolve(),

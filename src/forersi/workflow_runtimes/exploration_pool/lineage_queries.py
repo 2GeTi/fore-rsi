@@ -633,22 +633,75 @@ def has_external_primary_grounding(item: ExplorationItem) -> bool:
     return bool(blob and _EXTERNAL_REF_HINT_RE.search(blob))
 
 
-def count_trailing_closed_door_candidates(items: Sequence[ExplorationItem]) -> int:
-    """Count trailing hardware-settled session-native candidates lacking external primary grounding and failing to promote `adopted_conditions`."""
+def _is_milestone_promotion_pool(
+    items: Sequence[ExplorationItem],
+    *,
+    landmarks: Sequence[ReferenceLandmark] = (),
+    workflow_name: str = "",
+) -> bool:
+    """Return `True` when `items` advances via blind-reviewed `mature` milestones rather than quantitative `adopted_conditions`."""
+    clean_wf = workflow_name.strip().lower()
+    if clean_wf in ("forersi-maintain", "rsi-default"):
+        return True
+    if clean_wf in ("task-default", "task-inference"):
+        return False
+    non_base = [it for it in items if it.exploration_id != BASELINE_ID]
+    if (
+        non_base
+        and any(it.workgroup_name in ("maintainers", "supervisors") for it in non_base)
+        and not any(it.workgroup_name == "explorers" for it in non_base)
+    ):
+        return True
+    return not landmarks and not any(
+        it.measurements or it.prior_stage_evaluations or it.target_metrics or it.adopted_conditions
+        for it in items
+    )
+
+
+def count_trailing_closed_door_candidates(
+    items: Sequence[ExplorationItem],
+    *,
+    session_external_refs: Sequence[str] = (),
+    no_external_benchmarks: bool = False,
+    workflow_name: str = "",
+) -> int:
+    """Count trailing settled session-native candidates lacking external primary grounding and failing to promote.
+
+    Respects `no_external_benchmarks=True` on self-contained tasks, session-level external primary
+    references (such as `forersi-maintain`'s `checkpoint.external_primary_references`), outer
+    `rsi-default` workflow overlay candidates, and non-quantitative milestone `mature` promotions.
+    """
+    if no_external_benchmarks:
+        return 0
+    clean_wf = workflow_name.strip().lower()
+    if clean_wf == "rsi-default" or (
+        not clean_wf
+        and any(
+            it.workgroup_name == "supervisors" for it in items if it.exploration_id != BASELINE_ID
+        )
+    ):
+        return 0
+    is_milestone_pool = _is_milestone_promotion_pool(items, workflow_name=clean_wf)
+    has_session_ext_grounding = any(
+        is_genuine_external_reference(ref) for ref in session_external_refs
+    )
+    if is_milestone_pool and has_session_ext_grounding:
+        return 0
+
     candidates = [
         (index, item)
         for index, item in enumerate(items)
         if item.exploration_id != BASELINE_ID
         and item.reused_from is None
         and item.status in ("mature", "retired")
-        and not is_zero_hardware_local_retirement(item)
+        and (is_milestone_pool or not is_zero_hardware_local_retirement(item))
+        and not _is_superseded_zero_hw_draft(item)
     ]
     ordered = sorted(candidates, key=lambda entry: item_settlement_order_key(entry[0], entry[1]))
     streak = 0
     for _, item in reversed(ordered):
-        if has_external_primary_grounding(item) or (
-            item.status == "mature" and bool(item.adopted_conditions)
-        ):
+        promoted = item.status == "mature" and (is_milestone_pool or bool(item.adopted_conditions))
+        if has_external_primary_grounding(item) or promoted:
             break
         streak += 1
     return streak
@@ -656,6 +709,10 @@ def count_trailing_closed_door_candidates(items: Sequence[ExplorationItem]) -> i
 
 def summarize_research_grounding(
     items: Sequence[ExplorationItem],
+    *,
+    session_external_refs: Sequence[str] = (),
+    no_external_benchmarks: bool = False,
+    workflow_name: str = "",
 ) -> tuple[int, int, int, int]:
     """Return `(non_baseline_candidates, externally_grounded_count, distinct_mechanism_families, trailing_closed_door_streak)`."""
     non_base = [
@@ -666,7 +723,15 @@ def summarize_research_grounding(
         and item.status != "rejected"
         and not _is_superseded_zero_hw_draft(item)
     ]
-    grounded = sum(1 for item in non_base if has_external_primary_grounding(item))
+    session_grounded = _is_milestone_promotion_pool(
+        items,
+        workflow_name=workflow_name,
+    ) and any(is_genuine_external_reference(ref) for ref in session_external_refs)
+    grounded = (
+        len(non_base)
+        if session_grounded
+        else sum(1 for item in non_base if has_external_primary_grounding(item))
+    )
     families = {
         item.mechanism_family.strip().lower()
         for item in non_base
@@ -676,7 +741,12 @@ def summarize_research_grounding(
         len(non_base),
         grounded,
         len(families),
-        count_trailing_closed_door_candidates(items),
+        count_trailing_closed_door_candidates(
+            items,
+            session_external_refs=session_external_refs,
+            no_external_benchmarks=no_external_benchmarks,
+            workflow_name=workflow_name,
+        ),
     )
 
 
@@ -924,18 +994,18 @@ def compute_settled_since_primary_advance(
     items: Sequence[ExplorationItem],
     *,
     landmarks: Sequence[ReferenceLandmark] = (),
+    workflow_name: str = "",
 ) -> int:
-    """Count hardware-settled session candidates since the frontier last crossed an active floor/target milestone (or advanced an open frontier).
+    """Count settled session candidates since the frontier last crossed an active floor/target milestone (or promoted a milestone).
 
-    Excludes `adopted_conditions=[]` stepping-stone/foundation nodes, zero-hardware fast probe
-    self-retirements (`has_experiment=False`) or queue dedupes (`disposition="supersede"`),
-    sub-floor micro-gains on any axis where a stronger reproducible external floor
-    (`oss_floor` / `official_reference`) has neither been matched/beaten nor marked
-    `falsified_by_checker`, and sub-target or unanchored auxiliary micro-promotions while any
-    unfalsified floor or `leaderboard_target` milestone remains unbeaten (resetting to `0` only
-    when a `mature` node clears `strongest_floor` and reaches at least one previously unbeaten
-    `leaderboard_target`, or advances the frontier when no unbeaten floor or `leaderboard_target`
-    remains).
+    On quantitative evaluation pools (`task-*`), excludes `adopted_conditions=[]` stepping-stone
+    nodes, zero-hardware fast probe self-retirements (`has_experiment=False`) or queue dedupes
+    (`disposition="supersede"`), sub-floor micro-gains on any axis where a stronger reproducible
+    external floor (`oss_floor` / `official_reference`) remains unbeaten and unfalsified, and
+    sub-target or unanchored auxiliary micro-promotions while any unfalsified floor or
+    `leaderboard_target` milestone remains unbeaten. On milestone-promotion pools (`forersi-maintain`,
+    outer `rsi-default`, or qualitative zero-metric pools), each blind-reviewed `status == "mature"`
+    promotion resets stagnation to `0` while rejected/retired candidates increment the streak.
     """
     item_list = list(items)
     settled_session = [
@@ -952,6 +1022,15 @@ def compute_settled_since_primary_advance(
         settled_session,
         key=lambda entry: item_settlement_order_key(entry[0], entry[1]),
     )
+    if _is_milestone_promotion_pool(item_list, landmarks=landmarks, workflow_name=workflow_name):
+        stagnant = 0
+        for _, candidate in ordered_settled:
+            if candidate.status == "mature":
+                stagnant = 0
+            elif not _is_superseded_zero_hw_draft(candidate):
+                stagnant += 1
+        return stagnant
+
     baseline_index, grouped = group_measurements(item_list, include_stage_history=False)
     comparable = comparable_groups(item_list, grouped)
 
