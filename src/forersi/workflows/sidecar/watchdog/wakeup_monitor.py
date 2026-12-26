@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import json
 import sqlite3
 import time
 from collections.abc import Mapping, Sequence
@@ -28,7 +29,10 @@ from forersi.workflow_runtimes.inflight_pulse import (
     MemberInFlightPulse,
     read_agent_state_rows,
 )
-from forersi.workflow_runtimes.lead_checker_workflow import LeadCheckerPoolWorkflow
+from forersi.workflow_runtimes.lead_checker_workflow import (
+    CHECKPOINT_FILENAME,
+    LeadCheckerPoolWorkflow,
+)
 from forersi.workflow_runtimes.run_state import WorkflowState
 from forersi.workflow_runtimes.session_monitor import (
     derive_session_checkin_horizon_seconds,
@@ -288,11 +292,13 @@ async def wait_for_watchdog_anomaly(
             if "cold_start_experiment_runbook_ready" not in ckpt.deferred_wake_reasons:
                 ckpt.deferred_wake_reasons.append("cold_start_experiment_runbook_ready")
 
+        cold_start_baseline = _is_cold_start_baseline(parent, target_dir)
         if not ckpt.seen_baseline_settled and any(
             it.exploration_id == BASELINE_ID and it.status in ("mature", "retired") for it in items
         ):
             ckpt.seen_baseline_settled = True
-            reasons.append("baseline_settled")
+            if cold_start_baseline:
+                reasons.append("baseline_settled")
 
         # Stage: Target pool settlements and anomaly streaks.
         if items:
@@ -419,7 +425,33 @@ async def wait_for_watchdog_anomaly(
         has_active_pool_items = any(
             it.status in ("exploring", "queued_for_experiment", "experimenting") for it in items
         )
-        if ckpt.next_check_at_epoch is None:
+        has_live_non_coord_pulses = any(
+            p.state in ("running", "queued")
+            and (p.role or "").lower() != "coordinator"
+            and not p.member.endswith("/coordinator")
+            for p in pulses
+        )
+        outer_bootstrap_in_flight = bool(
+            getattr(parent, "inner_bootstrap_in_progress", False)
+            or (
+                not cold_start_baseline
+                and inner_dir is None
+                and not has_active_pool_items
+                and not has_live_non_coord_pulses
+            )
+        )
+        outer_dormant_with_guarded_inner = bool(
+            outer_bootstrap_in_flight
+            or (
+                inner_dir is not None
+                and inner_has_own_watchdog
+                and not has_active_pool_items
+                and not has_live_non_coord_pulses
+            )
+        )
+        if outer_dormant_with_guarded_inner:
+            ckpt.next_check_at_epoch = None
+        elif ckpt.next_check_at_epoch is None:
             derived_horizon = cap_watchdog_checkin_horizon(
                 workflow,
                 target_dir,
@@ -447,7 +479,8 @@ async def wait_for_watchdog_anomaly(
                 ckpt.next_check_after_seconds = MAX_WATCHDOG_CHECKIN_SECONDS
                 ckpt.next_check_at_epoch = max_due
         if (
-            ckpt.next_check_at_epoch is not None
+            not outer_dormant_with_guarded_inner
+            and ckpt.next_check_at_epoch is not None
             and now_wall >= ckpt.next_check_at_epoch
             and (not in_quiet_window or ckpt.horizon_mode == "tight")
         ):
@@ -639,6 +672,27 @@ def resolve_edit_exempt_target_roles(
         if isinstance(lead_role_name, str) and lead_role_name.strip():
             return frozenset({lead_role_name.strip()})
     return frozenset()
+
+
+def _is_cold_start_baseline(parent: object, target_dir: Path) -> bool:
+    """Return whether `#0` was cold-start authored/evaluated rather than pre-seeded from a known workflow."""
+    parent_ckpt = getattr(parent, "checkpoint", None)
+    if isinstance(raw_attr := getattr(parent_ckpt, "cold_start_baseline", None), bool):
+        return raw_attr
+    ckpt_file = (
+        target_dir
+        / WorkflowConfig.RUNTIME_DIR_NAME
+        / WorkflowConfig.WORKFLOW_RUNTIME_DIR_NAME
+        / CHECKPOINT_FILENAME
+    )
+    if ckpt_file.is_file():
+        with suppress(OSError, UnicodeError, json.JSONDecodeError):
+            payload = json.loads(ckpt_file.read_text(encoding="utf-8"))
+            if isinstance(payload, Mapping) and isinstance(
+                disk_val := payload.get("cold_start_baseline"), bool
+            ):
+                return disk_val
+    return True
 
 
 def _evaluate_queue_circuit_breakers(

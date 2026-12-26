@@ -30,7 +30,7 @@ __all__ = [
 
 SUPERVISORS_WORKGROUP_NAME = "supervisors"
 MIN_OUTER_WAKE_EVENTS = 3
-DEFAULT_OUTER_WAKE_EVENTS = 4
+DEFAULT_OUTER_WAKE_EVENTS = 6
 
 
 class FirstLapHypothesis(BaseModel):
@@ -75,6 +75,11 @@ class RsiCheckpoint(LeadCheckerCheckpoint):
     watchdog_reflection_interval_override: int | None = None
     pending_inner_knowledge_flush: bool = False
     pending_inner_scout_focuses: list[str] = Field(default_factory=list)
+    staged_inner_workflow: str | None = None
+    staged_inner_roles: dict[str, list[dict[str, object]]] = Field(default_factory=dict)
+    staged_inner_task_file: str | None = None
+    auto_launch_inner_session: bool | None = None
+    last_reviewed_graduation_bytes: int = 0
 
     @field_validator("wake_after_inner_events", mode="after")
     @classmethod

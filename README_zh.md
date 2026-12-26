@@ -141,7 +141,7 @@ forersi --session my-serving \
 
 启动自有任务时重点确认以下四项：
 
-- 选对 `--workflow`：代码工程、算法竞赛与表格建模单层直跑传 `--workflow task-default`；大模型推理优化单层直跑传 `--workflow task-inference`（自动挂载内置五项推理加速技能）；省略 `--workflow` 则运行双层 `rsi-default`，由外层监督团队在遇到共性流程瓶颈时在线改进工作流提示词与钩子。
+- 选对 `--workflow`：省略 `--workflow` 默认运行双层 `rsi-default`，无需额外的外层冷启动推理开销即可直接拉起内层任务会话，内层健康推进期外层保持 0 Token 休眠，仅在浮现流程瓶颈或整波结算时唤醒改进工作流。需要纯单层直跑时，代码工程、算法竞赛与表格建模传 `--workflow task-default`，大模型推理优化传 `--workflow task-inference` 并自动挂载内置五项推理加速技能。
 - 写好 `my-task.md`：写清目标指标与不可退让的公平边界、结果写入 `$ARTIFACTS_DIR` 的评测命令、本地显卡配额或通过免密 `ssh` 与 `rsync` 驱动远端常驻容器的方式，以及角色并发和时长或费用预算（见[编写任务说明](docs/guide_zh.md#编写任务说明)与[示例任务](tasks/README_zh.md)）。
 - 挂载技能与知识包：只在 `my-task.md` 正文里提名字不会加载外部路径。在命令行传入 `--skill` 或 `--knowledge` 指定目录路径，或指定放在 Git 忽略目录 `local/skills/`、`local/knowledge/` 及用户配置目录里的名称，ForeRSI 会将它们快照进会话 `runtime/skills/` 与 `runtime/knowledge/`。挂载后即可在任务书中按角色或 `Explorer` 分组分配专属子集（见[挂载自定义与私有技能](docs/guide_zh.md#挂载自定义与私有技能)与[挂载自定义与私有知识包](docs/guide_zh.md#挂载自定义与私有知识包)）。
 - 单队列多方向开 `--elastic-slots`：多条 `Explorer` 探索分支共用单台实验机或单个远端容器排队评测时，加上 `--elastic-slots` 允许角色在前序分支等待评测期间扩展至最高 2 倍槽位继续写新方案，防止实验排队堵住探索。

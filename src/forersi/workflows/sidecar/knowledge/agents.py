@@ -39,13 +39,11 @@ from forersi.workflow_runtimes.knowledge_store import (
     is_companion_overlay_only_dir,
     knowledge_template_path,
     locate_public_knowledge_anchor,
-    rebuild_knowledge_index,
     resolve_sibling_local_overlay_dir,
     resolve_sibling_local_overlay_path,
     restore_knowledge_files,
     snapshot_knowledge_files,
-    validate_companion_overlay_tree,
-    validate_knowledge_tree,
+    verify_knowledge_turn_precheck,
 )
 from forersi.workflow_runtimes.lead_checker_workflow import (
     LeadCheckerCheckpoint,
@@ -74,10 +72,7 @@ from forersi.workflow_runtimes.task_pool_workflow import (
 from forersi.workflow_runtimes.turn_errors import AgentStepSubmissionError
 from forersi.workflow_runtimes.types import RequiredText
 from forersi.workflow_runtimes.workgroup import Workgroup
-from forersi.workflow_runtimes.working_register import (
-    append_working_register_reminder,
-    should_replenish_full_principles,
-)
+from forersi.workflow_runtimes.working_register import append_working_register_reminder
 from forersi.workflows.principles import resolve_principle_paths
 from forersi.workflows.sidecar.checker.attach import AttachedCheckerSidecar
 from forersi.workflows.sidecar.checker.checker import KnowledgeReviewMode, KnowledgeReviewSpec
@@ -343,6 +338,7 @@ class KnowledgeAgent(BaseAgent):
         self.workflow = workflow
         self.active_target_knowledge_dir: Path | None = None
         self.active_paired_overlay_dir: Path | None = None
+        self.active_before_files: Mapping[str, bytes] | None = None
         self.pending_turn_submission: KnowledgeTurnSubmission | None = None
         tools = [
             register_agent_tool(self.submit_knowledge_turn),
@@ -488,21 +484,27 @@ class KnowledgeAgent(BaseAgent):
         if not target_dir.is_dir():
             await asyncio.to_thread(initialize_empty_knowledge_tree, target_dir)
         try:
-            await asyncio.to_thread(rebuild_knowledge_index, target_dir)
-            articles = await asyncio.to_thread(validate_knowledge_tree, target_dir)
-            if paired_overlay is not None and (
-                paired_overlay.exists() or paired_overlay.is_symlink()
-            ):
-                await asyncio.to_thread(
-                    validate_companion_overlay_tree,
-                    paired_overlay,
-                    base_package_root=target_dir,
+            changed_rels: tuple[str, ...] | None = None
+            if self.active_before_files is not None:
+                after_now = await asyncio.to_thread(
+                    snapshot_knowledge_files,
+                    target_dir,
+                    overlay_root=paired_overlay,
                 )
+                turn_diff = diff_knowledge_snapshots(self.active_before_files, after_now)
+                changed_rels = (*turn_diff.added, *turn_diff.modified)
+            articles, executed_probes = await asyncio.to_thread(
+                verify_knowledge_turn_precheck,
+                target_dir,
+                overlay_root=paired_overlay,
+                changed_rel_paths=changed_rels,
+            )
         except ValueError as error:
             raise ToolError(
                 f"9-section knowledge validation failed in `{target_dir}`: {error}. "
-                "Fix the file or broken relative link directly in place with your native tools "
-                "and call `submit_knowledge_turn` again."
+                "Fix the file, citation index, bytecode residue, `verify_probe.py` probe, or "
+                "broken relative link directly in place with your native tools and call "
+                "`submit_knowledge_turn` again."
             ) from error
 
         self.pending_turn_submission = submission
@@ -510,6 +512,7 @@ class KnowledgeAgent(BaseAgent):
             "recorded": True,
             "target_knowledge_dir": str(target_dir),
             "validated_articles": len(articles),
+            "executed_probes": list(executed_probes),
         }
 
 
@@ -999,7 +1002,8 @@ class KnowledgeWorkflowBase[
         )
 
         turn_num = self.checkpoint.curation_turn_number + 1
-        compacted_now = agent.reanchor_due
+        register_reanchor_due = agent.reanchor_due
+        compacted_now = agent.compaction_reanchor_due
         feedback = (self.checkpoint.pending_feedback or "").strip() or None
         if feedback:
             agent.add_to_inbox(
@@ -1019,11 +1023,6 @@ class KnowledgeWorkflowBase[
             "curation_turn_number": turn_num,
             "steering_feedback": feedback,
             "compaction_reanchor_due": compacted_now,
-            "replenish_full_principles": should_replenish_full_principles(
-                turn_index=turn_num,
-                compacted=compacted_now,
-                stage_inflection=bool(feedback),
-            ),
             "principle_paths": standards,
             "principle_reanchor_paths": standards,
             "tool": "submit_knowledge_turn",
@@ -1055,7 +1054,7 @@ class KnowledgeWorkflowBase[
             active_step=active_gate.step,
             active_member=agent.get_full_name(),
             compaction_events=agent.observed_compaction_events,
-            compaction_reanchor_due=compacted_now,
+            compaction_reanchor_due=register_reanchor_due,
             latest_steers=[feedback] if feedback else (),
             dynamic_sections=(("Active Knowledge Directory & Turn Context", dynamic_kb_lines),),
             default_topics=("ui_copy", "code_style", "eval"),
@@ -1063,6 +1062,7 @@ class KnowledgeWorkflowBase[
 
         agent.active_target_knowledge_dir = target_dir
         agent.active_paired_overlay_dir = paired_overlay_dir
+        agent.active_before_files = before_files
         agent.pending_turn_submission = None
         committed_cleanly = False
         try:
@@ -1213,6 +1213,7 @@ class KnowledgeWorkflowBase[
         finally:
             agent.active_target_knowledge_dir = None
             agent.active_paired_overlay_dir = None
+            agent.active_before_files = None
             if not committed_cleanly:
                 with suppress(OSError):
                     await asyncio.to_thread(

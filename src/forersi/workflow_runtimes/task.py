@@ -240,13 +240,14 @@ class TaskConstraints(BaseModel):
             "source repositories so slots are not interrupted mechanically)."
         ),
     )
-    knowledge_curation_interval: Annotated[int, Field(strict=True, ge=0)] = Field(
-        default=DEFAULT_KNOWLEDGE_CURATION_INTERVAL,
+    knowledge_curation_interval: Annotated[int, Field(strict=True, ge=0)] | None = Field(
+        default=None,
         description=(
-            "Number of newly settled empirical exploration nodes between background "
-            "`sidecar-knowledge-live` curation waves into `<session>/knowledge/` "
-            "(defaults to `3`; set to `0` to disable automatic live and default closeout curation "
-            "at zero background overhead, responding only to explicit manual flushes)."
+            "Optional number of newly settled empirical exploration nodes between background "
+            "`sidecar-knowledge-live` curation waves into `<session>/knowledge/`. When omitted or "
+            "`null`, scales adaptively with active exploration concurrency as `max(6, explorer_slots)`; "
+            "set an explicit positive integer when requested, or `0` to disable automatic live and "
+            "default closeout curation at zero background overhead."
         ),
     )
     watchdog_reflection_interval: Annotated[int, Field(strict=True, ge=0)] = Field(

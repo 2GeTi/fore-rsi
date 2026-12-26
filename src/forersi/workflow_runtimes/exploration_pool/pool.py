@@ -778,8 +778,8 @@ class ExplorationPool:
 
         return changes
 
-    def remove_unsettled_baseline(self) -> bool:
-        """Delete an unsettled `#0` row when zero derived nodes exist so a new team can recreate `#0`."""
+    def remove_unsettled_baseline(self, *, allow_settled_bootstrap: bool = False) -> bool:
+        """Delete an isolated `#0` row when zero derived nodes exist so bootstrap or a new team can recreate `#0`."""
         if self.read_only or not self.database_path.is_file():
             return False
         removed_dir: Path | None = None
@@ -788,7 +788,7 @@ class ExplorationPool:
                 baseline = self.fetch_item(database, BASELINE_ID)
             except FileNotFoundError:
                 return False
-            if baseline.status in SETTLED_EXPLORATION_STATUSES:
+            if not allow_settled_bootstrap and baseline.status in SETTLED_EXPLORATION_STATUSES:
                 return False
             has_other = (
                 database.execute(

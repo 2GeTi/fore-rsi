@@ -48,8 +48,6 @@ from forersi.workflows.principles import PrincipleTopic, resolve_principle_paths
 __all__ = [
     "OPERATOR_INTENT_CONTEXT_HEADING",
     "OPERATOR_INTENT_DELTA_HEADING",
-    "PERIODIC_PRINCIPLE_REPLENISH_STRIDE",
-    "STAGNATION_PRINCIPLE_REPLENISH_STEP",
     "WORKING_REGISTER_FILENAME",
     "WORKING_REGISTER_HEADING",
     "WORKING_REGISTER_NOTE_FILENAME",
@@ -66,14 +64,11 @@ __all__ = [
     "read_operator_intent_block_signatures",
     "read_operator_intent_snapshot",
     "restore_operator_intent_delivery",
-    "should_replenish_full_principles",
     "working_register_path",
 ]
 
 OPERATOR_INTENT_CONTEXT_HEADING = WorkflowConfig.OPERATOR_INTENT_CONTEXT_HEADING
 OPERATOR_INTENT_DELTA_HEADING = "# Task Requirements Update (`shared/operator_intent.md` delta)"
-PERIODIC_PRINCIPLE_REPLENISH_STRIDE = 6
-STAGNATION_PRINCIPLE_REPLENISH_STEP = 4
 WORKING_REGISTER_FILENAME = "working_register.md"
 WORKING_REGISTER_NOTE_FILENAME = "working_register_notes.md"
 WORKING_REGISTER_HEADING = WorkflowConfig.WORKING_REGISTER_HEADING
@@ -1014,24 +1009,6 @@ def build_and_persist_working_register(
         reg_file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         write_private_text(reg_file, rendered)
     return rendered, reanchor_paths
-
-
-def should_replenish_full_principles(
-    *,
-    turn_index: int,
-    stride: int = PERIODIC_PRINCIPLE_REPLENISH_STRIDE,
-    compacted: bool = False,
-    stage_inflection: bool = False,
-    stagnant_streak: int = 0,
-) -> bool:
-    """Return `True` when a multi-turn conversation should receive a full 5-principle refresh."""
-    if (
-        compacted
-        or stage_inflection
-        or (stagnant_streak > 0 and stagnant_streak % STAGNATION_PRINCIPLE_REPLENISH_STEP == 0)
-    ):
-        return True
-    return turn_index > 1 and (turn_index % max(2, stride) == 0)
 
 
 def format_working_register_reminder(

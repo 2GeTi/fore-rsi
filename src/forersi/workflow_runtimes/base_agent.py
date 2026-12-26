@@ -546,14 +546,23 @@ class BaseAgent:
         return not self.agent_runtime.has_saved_conversation()
 
     @property
+    def compaction_reanchor_due(self) -> bool:
+        """Return `True` strictly after a real context compaction event on the active conversation."""
+        if self.role_name == "Checker":
+            return False
+        return (
+            self.observed_compaction_events > self.last_reanchored_compaction_events
+            or self.compaction_detected_since_last_step
+        )
+
+    @property
     def reanchor_due(self) -> bool:
-        """Return `True` on anchor turns (fresh Turn 1, pending `Turn1Briefing`, or new compaction)."""
+        """Return `True` on anchor turns (fresh Turn 1, pending `Turn1Briefing`, or real compaction)."""
         if self.role_name == "Checker":
             return False
         return (
             self._is_fresh_window_turn1()
-            or self.observed_compaction_events > self.last_reanchored_compaction_events
-            or self.compaction_detected_since_last_step
+            or self.compaction_reanchor_due
             or has_pending_turn1_briefing(self)
         )
 
@@ -1507,9 +1516,7 @@ class BaseAgent:
             current_intent_blocks = (
                 read_operator_intent_block_signatures(full_intent_text) if current_digest else ()
             )
-            needs_full_intent = (
-                is_fresh_turn1 or pending_handoff is not None or reanchor_triggered
-            )
+            needs_full_intent = is_fresh_turn1 or pending_handoff is not None or reanchor_triggered
             if (
                 current_digest
                 and not intent_already_in_transcript
@@ -1531,9 +1538,7 @@ class BaseAgent:
                     )
                 self.last_dispatched_operator_intent_digest = current_digest
                 self.last_dispatched_operator_intent_blocks = current_intent_blocks
-            elif current_digest and (
-                intent_already_in_transcript or payload_carries_full_intent
-            ):
+            elif current_digest and (intent_already_in_transcript or payload_carries_full_intent):
                 self.last_dispatched_operator_intent_digest = current_digest
                 self.last_dispatched_operator_intent_blocks = current_intent_blocks
             else:

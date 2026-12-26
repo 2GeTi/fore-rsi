@@ -35,7 +35,7 @@ REFERENCE_LANDMARKS_FILENAME = "reference_landmarks.json"
 DEFAULT_MAX_INFLIGHT_SYNTHESES = 2
 DEFAULT_MIN_NON_MERGE_NODES_BETWEEN_SYNTHESES = 3
 DEFAULT_IMPASSE_RESTUDY_STREAK = 3
-DEFAULT_KNOWLEDGE_CURATION_INTERVAL = 3
+DEFAULT_KNOWLEDGE_CURATION_INTERVAL = 6
 DEFAULT_WATCHDOG_REFLECTION_INTERVAL = 5
 CADENCE_CONSTRAINT_FIELDS: tuple[str, ...] = (
     "max_inflight_syntheses",
@@ -115,6 +115,7 @@ __all__ = [
     "read_task_revision_by_number",
     "read_task_stop",
     "record_checker_falsified_landmarks",
+    "resolve_default_knowledge_curation_interval",
     "resolve_exploration_cadence_policy",
     "write_discovered_landmarks",
 ]
@@ -788,15 +789,82 @@ def _coerce_non_negative_int(raw: object, *, minimum: int, default: int) -> int:
     return default
 
 
+def _extract_raw_knowledge_curation_interval(payload: Mapping[str, object] | None) -> int | None:
+    """Return an explicitly configured `constraints.knowledge_curation_interval`, or `None` when omitted."""
+    if not isinstance(payload, Mapping):
+        return None
+    sub = payload.get("task_submission", payload)
+    raw_constraints = sub.get("constraints") if isinstance(sub, Mapping) else None
+    if not isinstance(raw_constraints, Mapping):
+        return None
+    raw_kb = raw_constraints.get("knowledge_curation_interval")
+    if isinstance(raw_kb, int) and not isinstance(raw_kb, bool) and raw_kb >= 0:
+        return int(raw_kb)
+    return None
+
+
+def resolve_default_knowledge_curation_interval(
+    session_directory: Path | None = None,
+    *,
+    payload: Mapping[str, object] | None = None,
+) -> int:
+    """Resolve adaptive default `max(6, explorer_slots)` for `sidecar-knowledge-live` batch curation."""
+    explorer_slots = 0
+    if session_directory is not None:
+        resolved = session_directory.expanduser().resolve()
+        states_file = resolved / WorkflowConfig.RUNTIME_DIR_NAME / "agent_states.json"
+        if states_file.is_file():
+            try:
+                raw_states = json.loads(states_file.read_text(encoding="utf-8"))
+            except (OSError, UnicodeError, json.JSONDecodeError):
+                raw_states = None
+            members = raw_states.get("members") if isinstance(raw_states, Mapping) else None
+            if isinstance(members, list):
+                explorer_slots = sum(
+                    1
+                    for entry in members
+                    if isinstance(entry, Mapping)
+                    and entry.get("role") == "Explorer"
+                    and str(entry.get("state") or "").strip().lower() not in ("retired", "failed")
+                )
+        if explorer_slots <= 0 and payload is None:
+            payload = read_latest_task_revision(resolved)
+
+    if explorer_slots <= 0 and isinstance(payload, Mapping):
+        sub = payload.get("task_submission", payload)
+        team = sub.get("agent_team") if isinstance(sub, Mapping) else None
+        roles = team.get("roles") if isinstance(team, Mapping) else None
+        raw_explorers = roles.get("Explorer") if isinstance(roles, Mapping) else None
+        if isinstance(raw_explorers, list):
+            for alloc in raw_explorers:
+                if isinstance(alloc, Mapping):
+                    quota = alloc.get("quota")
+                    if isinstance(quota, int) and not isinstance(quota, bool) and quota > 0:
+                        explorer_slots += quota
+    return max(DEFAULT_KNOWLEDGE_CURATION_INTERVAL, explorer_slots)
+
+
 def parse_task_exploration_policy(
     payload: Mapping[str, object] | None,
+    *,
+    session_directory: Path | None = None,
 ) -> ExplorationCadencePolicy:
     """Extract declared `ExplorationCadencePolicy` fields from a raw `revision_<N>.json` mapping."""
     if not isinstance(payload, Mapping):
-        return ExplorationCadencePolicy()
+        return ExplorationCadencePolicy(
+            knowledge_curation_interval=resolve_default_knowledge_curation_interval(
+                session_directory
+            )
+        )
     sub = payload.get("task_submission", payload)
     raw_constraints = sub.get("constraints") if isinstance(sub, Mapping) else None
     constraints = raw_constraints if isinstance(raw_constraints, Mapping) else {}
+    explicit_kb = _extract_raw_knowledge_curation_interval(payload)
+    resolved_kb = (
+        explicit_kb
+        if explicit_kb is not None
+        else resolve_default_knowledge_curation_interval(session_directory, payload=payload)
+    )
     return ExplorationCadencePolicy(
         max_inflight_syntheses=_coerce_non_negative_int(
             constraints.get("max_inflight_syntheses"),
@@ -813,11 +881,7 @@ def parse_task_exploration_policy(
             minimum=1,
             default=DEFAULT_IMPASSE_RESTUDY_STREAK,
         ),
-        knowledge_curation_interval=_coerce_non_negative_int(
-            constraints.get("knowledge_curation_interval"),
-            minimum=0,
-            default=DEFAULT_KNOWLEDGE_CURATION_INTERVAL,
-        ),
+        knowledge_curation_interval=resolved_kb,
         watchdog_reflection_interval=_coerce_non_negative_int(
             constraints.get("watchdog_reflection_interval"),
             minimum=0,
@@ -904,16 +968,22 @@ def is_cadence_override_superseded(
     *,
     policy_revision: int,
     latest_revision: int,
-    current_value: int,
+    current_value: int | None,
     recorded_value: int | None,
     explicit_cadence_revisions: Mapping[str, int],
+    has_recorded_revision: bool | None = None,
 ) -> bool:
     """Return `True` when a newer `TaskRevision` explicitly set or changed `field_name` past `policy_revision`."""
     if policy_revision <= 0 or latest_revision <= policy_revision:
         return False
     if explicit_cadence_revisions.get(field_name, 0) > policy_revision:
         return True
-    return recorded_value is not None and current_value != recorded_value
+    has_recorded = (
+        (recorded_value is not None)
+        if has_recorded_revision is None
+        else bool(has_recorded_revision)
+    )
+    return has_recorded and current_value != recorded_value
 
 
 def resolve_exploration_cadence_policy(
@@ -943,7 +1013,10 @@ def resolve_exploration_cadence_policy(
             if revision_number is not None
             else read_latest_task_revision_with_number(resolved_dir)[0]
         )
-    declared_now = parse_task_exploration_policy(latest_payload)
+    declared_now = parse_task_exploration_policy(
+        latest_payload,
+        session_directory=resolved_dir,
+    )
 
     ckpt: Mapping[str, object]
     if checkpoint_data is not None:
@@ -1014,7 +1087,7 @@ def resolve_exploration_cadence_policy(
         explicit_revs = read_task_cadence_revisions(resolved_dir)
         recorded_payload = read_task_revision_by_number(resolved_dir, policy_rev)
         declared_at_override = (
-            parse_task_exploration_policy(recorded_payload)
+            parse_task_exploration_policy(recorded_payload, session_directory=resolved_dir)
             if recorded_payload is not None
             else None
         )
@@ -1061,13 +1134,10 @@ def resolve_exploration_cadence_policy(
             "knowledge_curation_interval",
             policy_revision=policy_rev,
             latest_revision=latest_num,
-            current_value=declared_now.knowledge_curation_interval,
-            recorded_value=(
-                declared_at_override.knowledge_curation_interval
-                if declared_at_override is not None
-                else None
-            ),
+            current_value=_extract_raw_knowledge_curation_interval(latest_payload),
+            recorded_value=_extract_raw_knowledge_curation_interval(recorded_payload),
             explicit_cadence_revisions=explicit_revs,
+            has_recorded_revision=recorded_payload is not None,
         ):
             ovr_kb = None
         if is_cadence_override_superseded(

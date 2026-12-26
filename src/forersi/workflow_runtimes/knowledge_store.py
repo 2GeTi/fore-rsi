@@ -29,11 +29,14 @@ Simplified Chinese):
 
 from __future__ import annotations
 
+import ast
 import difflib
 import json
 import os
 import re
 import shutil
+import subprocess
+import sys
 import threading
 from collections import OrderedDict
 from collections.abc import Callable, Mapping, Sequence
@@ -46,6 +49,7 @@ from forersi.utils.paths import remove_directory_tree, replace_path, write_priva
 from forersi.utils.text import contains_cjk
 
 __all__ = [
+    "DEFAULT_KNOWLEDGE_PROBE_TIMEOUT_SECONDS",
     "HTML_COMMENT_RE",
     "IGNORED_KNOWLEDGE_ASSET_NAMES",
     "INDEX_FILENAME",
@@ -78,11 +82,13 @@ __all__ = [
     "validate_companion_overlay_tree",
     "validate_knowledge_markdown",
     "validate_knowledge_tree",
+    "verify_knowledge_turn_precheck",
 ]
 
 KNOWLEDGE_DIR_NAME = "knowledge"
 INDEX_FILENAME = "index.md"
 LOCAL_OVERLAY_SNAPSHOT_PREFIX = "@local/"
+DEFAULT_KNOWLEDGE_PROBE_TIMEOUT_SECONDS = 15.0
 _TEMPLATES_DIR = (Path(__file__).resolve().parent / "templates" / KNOWLEDGE_DIR_NAME).resolve()
 
 KNOWLEDGE_SECTIONS_EN: tuple[str, ...] = (
@@ -497,7 +503,17 @@ def validate_knowledge_markdown(
             )
 
     ref_heading, ref_body = sections[-1]
-    _validate_references_section(ref_body, heading=ref_heading, source_label=source_label)
+    ref_count = _validate_references_section(
+        ref_body,
+        heading=ref_heading,
+        source_label=source_label,
+    )
+    _validate_inline_citation_bounds(
+        markdown_text,
+        ref_heading=ref_heading,
+        ref_count=ref_count,
+        source_label=source_label,
+    )
     _validate_prose_craft(markdown_text, source_label=source_label)
     return " ".join(title.split()), lead_summary
 
@@ -1006,6 +1022,73 @@ def validate_knowledge_tree(
     return entries
 
 
+def verify_knowledge_turn_precheck(
+    root: Path,
+    *,
+    overlay_root: Path | None = None,
+    source: Literal["session", "builtin"] = "builtin",
+    changed_rel_paths: Sequence[str] | None = None,
+    probe_timeout_seconds: float = DEFAULT_KNOWLEDGE_PROBE_TIMEOUT_SECONDS,
+) -> tuple[list[KnowledgeEntry], tuple[str, ...]]:
+    """Run deterministic 0-false-positive prechecks before committing a `Knowledge` turn.
+
+    Called symmetrically across `sidecar-knowledge-{live,distill,survey}` inside
+    `KnowledgeAgent.submit_knowledge_turn` so mechanical issues raise `ToolError` for in-turn
+    self-repair before invoking `sidecar-checker` blind substantive review.
+
+    Precheck pipeline:
+        verify zero `__pycache__` / `.pyc` / `.pyo` residue in `root` (and `overlay_root`)
+            --> `rebuild_knowledge_index(root)`
+            --> `validate_knowledge_tree(root)` (9 sections, links, `[k]` bounds `1..N`, public path leaks)
+            --> `validate_companion_overlay_tree(overlay_root, base_package_root=root)` when present
+            --> parse AST of touched companion `<category>/<slug>/**/*.py` files
+            --> execute explicit zero-arg `<category>/<slug>/verify_probe.py` probes (`python -B`, `<15s`)
+            --> re-verify zero `__pycache__` / `.pyc` / `.pyo` residue
+    """
+    resolved_root = root.expanduser().resolve()
+    resolved_overlay = (
+        Path(os.path.abspath(overlay_root.expanduser())) if overlay_root is not None else None
+    )
+    _assert_zero_bytecode_residue(resolved_root)
+    if resolved_overlay is not None and resolved_overlay.is_dir():
+        _assert_zero_bytecode_residue(resolved_overlay)
+
+    rebuild_knowledge_index(resolved_root)
+    entries = validate_knowledge_tree(resolved_root, source=source)
+    if resolved_overlay is not None and (
+        resolved_overlay.exists() or resolved_overlay.is_symlink()
+    ):
+        validate_companion_overlay_tree(
+            resolved_overlay,
+            base_package_root=resolved_root,
+        )
+    _assert_zero_bytecode_residue(resolved_root)
+    if resolved_overlay is not None and resolved_overlay.is_dir():
+        _assert_zero_bytecode_residue(resolved_overlay)
+
+    entries_by_rel = {entry.relative_path: entry for entry in entries}
+    target_entries = _select_touched_entries(entries_by_rel, changed_rel_paths)
+    bounded_timeout = max(
+        1.0,
+        min(DEFAULT_KNOWLEDGE_PROBE_TIMEOUT_SECONDS, float(probe_timeout_seconds)),
+    )
+    executed_probes: list[str] = []
+    for entry in target_entries:
+        for probe_rel in _verify_entry_companion_probes(
+            entry,
+            resolved_root=resolved_root,
+            overlay_root=resolved_overlay,
+            timeout_seconds=bounded_timeout,
+        ):
+            if probe_rel not in executed_probes:
+                executed_probes.append(probe_rel)
+
+    _assert_zero_bytecode_residue(resolved_root)
+    if resolved_overlay is not None and resolved_overlay.is_dir():
+        _assert_zero_bytecode_residue(resolved_overlay)
+    return entries, tuple(executed_probes)
+
+
 def snapshot_knowledge_files(
     root: Path,
     *,
@@ -1377,6 +1460,11 @@ _HIDDEN_LINK_DEF_RE = re.compile(r"^\s*\[[^\]]+\]:(?:\s|$)")
 _NUMBERED_REF_BULLET_RE = re.compile(r"^-\s+\[(\d+)\]\s+(\S.*)$")
 _CLICKABLE_HTTP_LINK_RE = re.compile(r"\[[^\]\n]+\]\(\s*https?://[^)\s]+\s*\)")
 _RAW_HTTP_URL_RE = re.compile(r"https?://\S+")
+_BARE_ARXIV_RE = re.compile(r"\barXiv\s*:\s*\d{4}\.\d{4,5}(?:v\d+)?\b", re.IGNORECASE)
+_EPHEMERAL_CACHE_REF_RE = re.compile(r"(?:^|[\s`(/])cache/(?:repos|literature)(?:/|[\s`.,;)]|$)")
+_MARKDOWN_LINK_SPAN_RE = re.compile(r"!?\[[^\[\]\n]*\]\([^()\n]*\)")
+_INLINE_CITATION_GROUP_RE = re.compile(r"(?<![!A-Za-z0-9_`])\[(\d+(?:\s*,\s*\d+)*)\](?!\s*[\(:])")
+_MATH_INTERVAL_PREFIX_RE = re.compile(r"(?:\binterval|\brange|∈|区间)\s*$", re.IGNORECASE)
 
 
 def _validate_references_section(
@@ -1384,7 +1472,7 @@ def _validate_references_section(
     *,
     heading: str,
     source_label: str,
-) -> None:
+) -> int:
     """Verify `## References` / `## 参考资料` uses `- [1] ...` items and clickable `https://` links."""
     without_comments = _HTML_COMMENT_RE.sub("", body)
     active_fence: str | None = None
@@ -1424,6 +1512,16 @@ def _validate_references_section(
                 f"`{m_bare.group(0)[:80]}`; format external URLs as clickable Markdown links "
                 "`[label](https://...)`."
             )
+        if m_arxiv := _BARE_ARXIV_RE.search(without_clickable_links):
+            raise ValueError(
+                f"{source_label}: section `## {heading}` leaves bare unlinked `{m_arxiv.group(0)}`; "
+                "format as `[arXiv:...](https://arxiv.org/abs/...)`."
+            )
+        if _EPHEMERAL_CACHE_REF_RE.search(without_clickable_links):
+            raise ValueError(
+                f"{source_label}: section `## {heading}` cites an ephemeral local `cache/` path "
+                f"(`{stripped[:95]}`); cite permanent upstream URLs/commits or session node artifacts."
+            )
 
     if not numbered_indices:
         raise ValueError(
@@ -1435,6 +1533,233 @@ def _validate_references_section(
             f"{source_label}: section `## {heading}` reference numbers must run sequentially "
             f"`1..{len(numbered_indices)}` (`- [1] ...`, `- [2] ...`); got `{numbered_indices}`."
         )
+    return len(numbered_indices)
+
+
+def _validate_inline_citation_bounds(
+    markdown_text: str,
+    *,
+    ref_heading: str,
+    ref_count: int,
+    source_label: str,
+) -> None:
+    """Verify inline `[k]` / `[1, 2]` citations in body prose fall within Section-9 `1..ref_count`."""
+    body_before_refs = markdown_text.rsplit(f"## {ref_heading}", 1)[0]
+    without_comments = _HTML_COMMENT_RE.sub(
+        lambda m: "\n" * m.group(0).count("\n"),
+        body_before_refs.lstrip("\ufeff"),
+    )
+    without_display_math = _DISPLAY_MATH_RE.sub(
+        lambda m: "\n" * m.group(0).count("\n"),
+        without_comments,
+    )
+    active_fence: str | None = None
+    for line_no, raw_line in enumerate(without_display_math.splitlines(), start=1):
+        stripped = raw_line.strip()
+        fence_match = _FENCE_RE.match(stripped)
+        if fence_match is not None:
+            marker = fence_match.group(1)
+            if active_fence is None:
+                active_fence = marker[0] * len(marker)
+            elif stripped.startswith(active_fence[0]) and len(marker) >= len(active_fence):
+                active_fence = None
+            continue
+        if active_fence is not None or not stripped:
+            continue
+        if stripped.startswith("|") and stripped.endswith("|"):
+            continue
+        unmasked = _MARKDOWN_LINK_SPAN_RE.sub(
+            " ",
+            _INLINE_CODE_RE.sub(" ", _INLINE_MATH_RE.sub(" ", raw_line)),
+        )
+        for m_cite in _INLINE_CITATION_GROUP_RE.finditer(unmasked):
+            raw_tokens = [tok.strip() for tok in m_cite.group(1).split(",") if tok.strip()]
+            if not raw_tokens or not all(tok.isdigit() for tok in raw_tokens):
+                continue
+            nums = [int(tok) for tok in raw_tokens]
+            prefix = unmasked[max(0, m_cite.start() - 24) : m_cite.start()]
+            if len(nums) == 2 and (nums[0] == 0 or _MATH_INTERVAL_PREFIX_RE.search(prefix)):
+                continue
+            for idx in nums:
+                if idx < 1 or idx > ref_count:
+                    raise ValueError(
+                        f"{source_label}:{line_no}: inline citation `[{m_cite.group(1)}]` references "
+                        f"`[{idx}]`, outside Section 9 range `1..{ref_count}` (`{stripped[:95]}`)."
+                    )
+
+
+def _assert_zero_bytecode_residue(root: Path) -> None:
+    """Reject any `__pycache__` directory or `.pyc` / `.pyo` file inside `root`."""
+    if not root.is_dir():
+        return
+    for candidate in _iter_tree_paths(root):
+        if candidate.name == "__pycache__" or candidate.suffix in (".pyc", ".pyo"):
+            raise ValueError(
+                f"Bytecode artifact `{candidate}` found inside `{root}`; run Python probes with "
+                "`PYTHONDONTWRITEBYTECODE=1` (`python3 -B`) and remove `__pycache__` / `.pyc` files."
+            )
+
+
+def _select_touched_entries(
+    entries_by_rel: Mapping[str, KnowledgeEntry],
+    changed_rel_paths: Sequence[str] | None,
+) -> list[KnowledgeEntry]:
+    """Select newly added or modified entries (including companion and `@local/` overlay edits)."""
+    if changed_rel_paths is None:
+        return [entries_by_rel[key] for key in sorted(entries_by_rel)]
+    selected: set[str] = set()
+    for raw_rel in changed_rel_paths:
+        clean = raw_rel.strip().removeprefix(LOCAL_OVERLAY_SNAPSHOT_PREFIX).lstrip("./")
+        if not clean or clean == INDEX_FILENAME:
+            continue
+        if clean in entries_by_rel:
+            selected.add(clean)
+            continue
+        parts = clean.split("/")
+        if len(parts) >= 3:
+            owner_card = f"{parts[0]}/{parts[1]}.md"
+            if owner_card in entries_by_rel:
+                selected.add(owner_card)
+    return [entries_by_rel[key] for key in sorted(selected)]
+
+
+def _collect_regular_python_files(assets_dir: Path | None) -> tuple[Path, ...]:
+    """Return regular non-symlink `.py` files under `assets_dir`, or `()` when absent."""
+    if assets_dir is None or assets_dir.is_symlink() or not assets_dir.is_dir():
+        return ()
+    resolved_dir = assets_dir.resolve(strict=True)
+    py_files: list[Path] = []
+    for candidate in _iter_tree_paths(resolved_dir):
+        rel_parts = candidate.relative_to(resolved_dir).parts
+        if _is_ignored_asset_parts(rel_parts) or candidate.is_symlink() or not candidate.is_file():
+            continue
+        if candidate.suffix == ".py":
+            py_files.append(candidate)
+    return tuple(py_files)
+
+
+def _verify_entry_companion_probes(
+    entry: KnowledgeEntry,
+    *,
+    resolved_root: Path,
+    overlay_root: Path | None = None,
+    timeout_seconds: float,
+) -> tuple[str, ...]:
+    """Syntax-check companion `.py` files and run explicit zero-arg `verify_probe.py` under `python -B`."""
+    base_assets_dir = (
+        entry.assets_directory.resolve(strict=True)
+        if not entry.assets_directory.is_symlink() and entry.assets_directory.is_dir()
+        else None
+    )
+    resolved_ov_root = (
+        overlay_root.resolve(strict=True)
+        if overlay_root is not None and not overlay_root.is_symlink() and overlay_root.is_dir()
+        else None
+    )
+    ov_cand = (
+        resolved_ov_root / entry.category / entry.slug if resolved_ov_root is not None else None
+    )
+    overlay_assets_dir = (
+        ov_cand.resolve(strict=True)
+        if ov_cand is not None and not ov_cand.is_symlink() and ov_cand.is_dir()
+        else None
+    )
+
+    scoped_py_files: list[tuple[Path, Path, str]] = [
+        *[
+            (
+                py_file,
+                base_assets_dir,
+                py_file.relative_to(resolved_root).as_posix(),
+            )
+            for py_file in _collect_regular_python_files(base_assets_dir)
+            if base_assets_dir is not None
+        ],
+        *[
+            (
+                py_file,
+                overlay_assets_dir,
+                f"{LOCAL_OVERLAY_SNAPSHOT_PREFIX}{py_file.relative_to(resolved_ov_root).as_posix()}",
+            )
+            for py_file in _collect_regular_python_files(overlay_assets_dir)
+            if overlay_assets_dir is not None and resolved_ov_root is not None
+        ],
+    ]
+    if not scoped_py_files:
+        return ()
+
+    probe_targets: list[tuple[Path, Path, str]] = []
+    for py_file, owning_assets_dir, rel_label in scoped_py_files:
+        source_text = py_file.read_text(encoding="utf-8")
+        try:
+            tree = ast.parse(source_text, filename=str(py_file))
+        except SyntaxError as error:
+            raise ValueError(
+                f"{py_file}:{error.lineno}: Python syntax error: {error.msg}"
+            ) from error
+        if py_file.name == "verify_probe.py":
+            has_falsification = any(
+                isinstance(node, ast.Assert | ast.Raise)
+                and not (
+                    isinstance(node, ast.Assert)
+                    and isinstance(node.test, ast.Constant)
+                    and node.test.value is True
+                )
+                for node in ast.walk(tree)
+            )
+            if not has_falsification:
+                raise ValueError(
+                    f"{py_file}: explicit `verify_probe.py` must contain at least one non-trivial "
+                    "`assert` or `raise` falsification check (not a bare exit-0 stub)."
+                )
+            probe_targets.append((py_file, owning_assets_dir, rel_label))
+
+    if not probe_targets:
+        return ()
+
+    py_path_entries = [str(d) for d in (overlay_assets_dir, base_assets_dir) if d is not None]
+    existing_py_path = os.environ.get("PYTHONPATH", "").strip()
+    if existing_py_path:
+        py_path_entries.append(existing_py_path)
+    probe_env = {
+        **os.environ,
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "PYTHONPATH": os.pathsep.join(py_path_entries),
+    }
+
+    executed: list[str] = []
+    for target_py, owning_assets_dir, rel_label in probe_targets:
+        try:
+            completed = subprocess.run(
+                [sys.executable, "-B", str(target_py)],
+                cwd=str(owning_assets_dir),
+                env=probe_env,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=timeout_seconds,
+                check=False,
+            )
+        except subprocess.TimeoutExpired as error:
+            raise ValueError(
+                f"Companion probe `{rel_label}` exceeded `{timeout_seconds:.1f}s` budget; "
+                "keep `verify_probe.py` probes under `< 15s`."
+            ) from error
+        if completed.returncode != 0:
+            tail = (completed.stderr or completed.stdout or "").strip()[-400:]
+            raise ValueError(
+                f"Companion probe `{rel_label}` exited with code `{completed.returncode}`: "
+                f"{tail or 'no output'}"
+            )
+        executed.append(rel_label)
+
+    if base_assets_dir is not None:
+        _assert_zero_bytecode_residue(base_assets_dir)
+    if overlay_assets_dir is not None:
+        _assert_zero_bytecode_residue(overlay_assets_dir)
+    return tuple(executed)
 
 
 def _validate_prose_craft(markdown_text: str, *, source_label: str) -> None:

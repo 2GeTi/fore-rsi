@@ -37,10 +37,7 @@ from forersi.workflow_runtimes.turn_errors import (
     AgentTransientTurnError,
     is_closed_runtime_turn_race,
 )
-from forersi.workflow_runtimes.working_register import (
-    append_working_register_reminder,
-    should_replenish_full_principles,
-)
+from forersi.workflow_runtimes.working_register import append_working_register_reminder
 from forersi.workflow_runtimes.workspace_patches import archive_retired_workspace
 from forersi.workflow_runtimes.workspace_provisioning import (
     compute_workspace_fingerprint,
@@ -361,7 +358,7 @@ async def run_maintainer_graph_cycle(
 
     s1_spec = MAINTAIN_STATE_GRAPH.get(MaintainStep.SCOPE_AND_DESIGN)
     assert s1_spec.template is not None
-    compacted_stage1 = maintainer.reanchor_due
+    compacted_stage1 = maintainer.compaction_reanchor_due
     stage1_ctx: dict[str, object] = {
         "revision": revision.revision_number,
         "task_file": revision.revision_file_path.resolve(),
@@ -380,11 +377,6 @@ async def run_maintainer_graph_cycle(
         "principle_paths": principle_paths,
         "principle_reanchor_paths": [str(p) for p in principle_paths],
         "compaction_reanchor_due": compacted_stage1,
-        "replenish_full_principles": should_replenish_full_principles(
-            turn_index=maintainer.review_number,
-            compacted=compacted_stage1,
-            stage_inflection=bool(feedback),
-        ),
         "shared_directory": workflow.shared_directory,
         "step_tool": ScopeAndDesignPlan.tool_name,
     }
@@ -476,7 +468,7 @@ async def run_maintainer_graph_cycle(
                         if maintainer.current_execution is not None
                         else ()
                     )
-                    compacted_exec = maintainer.reanchor_due
+                    compacted_exec = maintainer.compaction_reanchor_due
                     execution = await cycle.run_step(
                         "execution",
                         SliceExecutionReport,
@@ -502,10 +494,6 @@ async def run_maintainer_graph_cycle(
                             "principle_paths": principle_paths,
                             "principle_reanchor_paths": [str(p) for p in principle_paths],
                             "compaction_reanchor_due": compacted_exec,
-                            "replenish_full_principles": should_replenish_full_principles(
-                                turn_index=len(completed_ids) + 1,
-                                compacted=compacted_exec,
-                            ),
                             "create_tool": create_maintenance_candidate.__name__,
                             "step_tool": SliceExecutionReport.tool_name,
                         },
@@ -617,7 +605,7 @@ async def run_maintainer_graph_cycle(
             latest_exec = maintainer.current_execution
             final_defects = latest_exec.unresolved_defects if latest_exec is not None else []
             final_touched = latest_exec.touched_or_reviewed_files if latest_exec is not None else []
-            compacted_settle = maintainer.reanchor_due
+            compacted_settle = maintainer.compaction_reanchor_due
             decision = await cycle.run_step(
                 None,
                 MaintenanceTurnDecision,
@@ -643,10 +631,6 @@ async def run_maintainer_graph_cycle(
                     "stop_conditions": tuple(revision.task_submission.constraints.stop_conditions),
                     "principle_reanchor_paths": [str(p) for p in principle_paths],
                     "compaction_reanchor_due": compacted_settle,
-                    "replenish_full_principles": should_replenish_full_principles(
-                        turn_index=maintainer.review_number + len(completed_ids),
-                        compacted=compacted_settle,
-                    ),
                     "tool": MaintenanceTurnDecision.tool_name,
                 },
                 validate=lambda item: asyncio.to_thread(

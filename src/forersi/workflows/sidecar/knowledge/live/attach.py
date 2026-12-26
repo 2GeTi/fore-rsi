@@ -634,7 +634,15 @@ def build_knowledge_live_sidecar_submission(
         ]
 
     knowledge_allocs = [
-        alloc.model_copy(update={"quota": 1 if alloc.quota != 0 else 0}) for alloc in raw_allocs
+        alloc.model_copy(
+            update={
+                "quota": 1 if alloc.quota != 0 else 0,
+                "specialty": "",
+                "skills": (),
+                "knowledge": (),
+            }
+        )
+        for alloc in raw_allocs
     ]
     default_harness = canonical_harness_name(parent.default_agent_config.harness)
 
@@ -674,7 +682,14 @@ def build_knowledge_live_sidecar_submission(
 
     derived_checker_sub = build_checker_sidecar_submission(parent, revision)
     checker_allocs = [
-        alloc.model_copy(update={"quota": 1 if alloc.quota != 0 else 0})
+        alloc.model_copy(
+            update={
+                "quota": 1 if alloc.quota != 0 else 0,
+                "specialty": "",
+                "skills": (),
+                "knowledge": (),
+            }
+        )
         for alloc in derived_checker_sub.agent_team.roles.get("Checker", ())
     ]
     active_kb_families = list(
@@ -723,7 +738,9 @@ def build_knowledge_live_sidecar_submission(
             checker_allocs = [
                 promoted,
                 *[
-                    a.model_copy(update={"quota": 0})
+                    a.model_copy(
+                        update={"quota": 0, "specialty": "", "skills": (), "knowledge": ()}
+                    )
                     for a in checker_allocs
                     if (
                         canonical_harness_name(a.harness)

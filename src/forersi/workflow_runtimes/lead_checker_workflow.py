@@ -1790,6 +1790,7 @@ class LeadCheckerPoolWorkflow[
                 recorded_c.knowledge_curation_interval if recorded_c is not None else None
             ),
             explicit_cadence_revisions=explicit_revs,
+            has_recorded_revision=recorded_c is not None,
         ):
             ckpt.knowledge_curation_interval_override = None
         if hasattr(

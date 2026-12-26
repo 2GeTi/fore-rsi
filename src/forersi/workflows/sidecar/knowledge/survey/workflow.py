@@ -137,7 +137,8 @@ class SidecarKnowledgeSurveyWorkflow(
         """Run Phase 1 (`SURVEY_AND_SCREEN`) pulling multi-source evidence into `SharedCache`."""
         agent.refresh_system_prompt()
         agent.sync_accessible_directories()
-        compacted_now = agent.reanchor_due
+        register_reanchor_due = agent.reanchor_due
+        compacted_now = agent.compaction_reanchor_due
         feedback = (self.checkpoint.pending_feedback or "").strip() or None
         if feedback:
             agent.add_to_inbox(feedback, sender="coordinator", coalesce_key="operator_steering")
@@ -153,7 +154,6 @@ class SidecarKnowledgeSurveyWorkflow(
                 "repos_cache_dir": self.shared_cache.repos_dir.resolve(),
                 "steering_feedback": feedback,
                 "compaction_reanchor_due": compacted_now,
-                "replenish_full_principles": not self.checkpoint.screening_completed,
                 "principle_paths": standards,
                 "principle_reanchor_paths": standards,
                 "tool": "complete_survey_screening",
@@ -184,7 +184,7 @@ class SidecarKnowledgeSurveyWorkflow(
             active_step=SurveyStep.SURVEY_AND_SCREEN.value,
             active_member=agent.get_full_name(),
             compaction_events=agent.observed_compaction_events,
-            compaction_reanchor_due=compacted_now,
+            compaction_reanchor_due=register_reanchor_due,
             latest_steers=[feedback] if feedback else (),
             dynamic_sections=(("Multi-Source Survey & Credibility Screening", screening_lines),),
             default_topics=("eval", "ui_copy", "code_style"),

@@ -4,24 +4,22 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 #}
 {{ change_ledger_headline | default("Objective change ledger: unavailable") }}
 
-Please run Pass 1 of 2 of our fresh, zero-context blind Workflow-layer review (code layout, delta-only hygiene, rendered prompts, and task-agnostic craft) for task revision {{ revision }} (`{{ task_file }}`).
-- What we are reviewing: `{{ "whole-session finish sign-off" if (is_finish is defined and is_finish) else (("workflow candidate #" ~ candidate.exploration_id ~ " (" ~ candidate.name ~ ")") if (candidate is defined and candidate) else "workflow candidate") }}`
-{% if baseline_path is defined and baseline_path %}- Baseline `#0` directory: `{{ baseline_path }}`
-{% endif %}{% if inherited_prompt_directories is defined and inherited_prompt_directories %}- Inherited parent prompt directories: {{ inherited_prompt_directories | human_list(code=true) }}
+Pass 1 of 2: blind Workflow-layer code, delta-only packaging, and rendered-prompt review for task revision {{ revision }} (`{{ task_file }}`).
+- Target: `{{ "whole-session finish sign-off" if (is_finish is defined and is_finish) else (("workflow candidate #" ~ candidate.exploration_id ~ " (" ~ candidate.name ~ ")") if (candidate is defined and candidate) else "workflow candidate") }}`
+{% if baseline_path is defined and baseline_path %}- Baseline `#0`: `{{ baseline_path }}`
+{% endif %}{% if inherited_prompt_directories is defined and inherited_prompt_directories %}- Inherited prompt directories: {{ inherited_prompt_directories | human_list(code=true) }}
 {% endif %}{% if operator_intent_path is defined and operator_intent_path %}- Task requirements: `{{ operator_intent_path }}`
-{% endif %}{% if principle_paths is defined and principle_paths %}- Primary principle standards on disk: {% for p in principle_paths %}`{{ p }}`{% if not loop.last %}, {% endif %}{% endfor %}
+{% endif %}{% if principle_paths is defined and principle_paths %}- Principle standards: {% for p in principle_paths %}`{{ p }}`{% if not loop.last %}, {% endif %}{% endfor %}
 {% endif %}{% if coordinator_transcript_paths is defined and coordinator_transcript_paths %}- Outer `Coordinator` transcripts: {{ coordinator_transcript_paths | human_list(code=true) }}
 {% endif %}{% if prompt_volume is defined and prompt_volume %}- Prompt volume snapshot: {{ prompt_volume | human_kv }}
 {% endif %}{% if candidate is defined and candidate %}
-Candidate `#{{ candidate.exploration_id }}` ({{ candidate.name }}, status `{{ candidate.status }}`, parents: {{ candidate.parent_exploration_ids | human_list(prefix="#", code=true) }}):
-- Candidate overlay directory on disk: `{{ candidate.code_workspace_path }}`
+- Candidate `#{{ candidate.exploration_id }}` ({{ candidate.name }}, status `{{ candidate.status }}`, parents: {{ candidate.parent_exploration_ids | human_list(prefix="#", code=true) }}): overlay `{{ candidate.code_workspace_path }}`
 {% endif %}{% if pool_items is defined and pool_items %}
-Workflow candidates in the outer pool:
+Outer pool candidates:
 {% for item in pool_items %}- `#{{ item.exploration_id }}` ({{ item.name }}, status `{{ item.status }}`, parents: {{ item.parent_exploration_ids | human_list(prefix="#", code=true) }}, directory `{{ item.code_workspace_path }}`)
 {% endfor %}{% endif %}
 
-Note that `Supervisor`'s narratives and `record.md` are deliberately withheld so you can inspect the workflow package firsthand:
-1. Weigh Line 1's objective change ledger against the real causal problem size on behalf of the real end user and long-term workflow simplicity (flagging unmotivated code bloat, sharded micro-files, anti-idiomatic glue bypassing native `BaseWorkflow`/`StateGraph`/Jinja2 mechanisms, append-only prompt patch walls or negative ban walls that fail to delete superseded prose, brittle keyword/numeric gates, or weakened inner `Experimenter`/`Checker`/`Watchdog` duties), then read `{{ task_file }}` and every candidate `.py`, `.j2`, `README.md`, and `knowledge/` file in full (`inspected_candidate_files`).
-2. Run local synchronous Bash checks (`verification_commands_run`), including 0-token `forersi check --static-only --workflow <candidate_dir>` (plus synchronous headless `forersi check --detach --workflow <candidate_dir> --task <inner_task>` when structural prompt or state-graph changes warrant checking cross-role contracts), standalone import/load, full `.j2` prompt rendering outside `git diff`, and step/tool invariants (`ExpectedToolCalls`, `retry_prompt`, turn-start inbox notes) from a collaborator's perspective.
-3. Confirm delta-only packaging (zero unchanged inherited copies), historical physical invariants (`git log`, `lineage.sqlite3`, `workflow_archive/`), single-owner net subtraction (explicit `__all__` paired with PEP 8 `_name` private internals, zero shallow single-caller micro-helpers, top-down layout), synchronized workflow `README.md` docs, and positive causal human prompt prose verified via a counterfactual cross-domain substitution test (substituting a pure CPU compiler, database, or Web task so zero single-task hardware terms like `GPU`/`hot-reload`, magic numeric counters, or single-incident chat regexes leak into reusable workflow layers).
-4. In this same assistant response, speak openly in plain everyday prose in your visible reply to explain the governing principles and causal reasoning behind your Pass-1 findings (never defaulting to silence or reciting bare clause tags), record every defect in `code_and_prompt_defects`, and invoke `{{ step_tool | default("submit_workflow_code_and_craft_audit") }}` at the end of the turn.
+1. Read `{{ task_file }}` and every candidate `.py`, `.j2`, `README.md`, and `knowledge/` file in full (`inspected_candidate_files`) alongside inherited parent files, weighing Line 1's change ledger against causal problem size.
+2. Run synchronous local checks (`verification_commands_run`), including `forersi check --static-only --workflow <candidate_dir>`, standalone import/load, full `.j2` cross-section rendering outside `git diff`, and `ExpectedToolCalls` / `retry_prompt` contract checks.
+3. Verify delta-only hygiene (zero unchanged base copies), preserved `git log` / `lineage.sqlite3` / `workflow_archive/` invariants, PEP 8 `_name` + `__all__` layout, synchronized `README.md`, and counterfactual cross-domain neutrality (zero single-task hardware terms, magic counters, or chat regexes).
+4. Explain your Pass-1 findings plainly in visible prose, record any defects in `code_and_prompt_defects`, and invoke `{{ step_tool | default("submit_workflow_code_and_craft_audit") }}` in this same turn.

@@ -298,7 +298,8 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
                 landed_intervention_count=landed_interventions,
                 open_intervention_count=len(still_open_interventions),
             )
-            compacted_now = auditor.reanchor_due
+            register_reanchor_due = auditor.reanchor_due
+            compacted_now = auditor.compaction_reanchor_due
             active_policy_txt = format_active_wake_policy_summary(
                 workflow.checkpoint.wake_policy,
                 snoozed_member_steps=workflow.checkpoint.snoozed_member_steps,
@@ -322,7 +323,6 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
                     "principle_paths": standards,
                     "principle_reanchor_paths": reanchor_paths,
                     "compaction_reanchor_due": compacted_now,
-                    "replenish_full_principles": compacted_now,
                     "telemetry_header": header,
                     "watchdog_self_telemetry": watchdog_self_telemetry,
                     "watchdog_reflection_interval": reflection_interval,
@@ -366,7 +366,7 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
                 active_step="watchdog_review",
                 active_member=auditor.get_full_name(),
                 compaction_events=auditor.observed_compaction_events,
-                compaction_reanchor_due=compacted_now,
+                compaction_reanchor_due=register_reanchor_due,
                 dynamic_sections=(
                     (
                         "Watchdog Continuity, Wake Policy & Intervention Follow-Through",

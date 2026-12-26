@@ -70,10 +70,7 @@ from forersi.workflow_runtimes.turn_errors import (
     is_conversation_local_turn_fault,
     isolate_local_worker_fault,
 )
-from forersi.workflow_runtimes.working_register import (
-    append_working_register_reminder,
-    should_replenish_full_principles,
-)
+from forersi.workflow_runtimes.working_register import append_working_register_reminder
 from forersi.workflow_runtimes.workspace_provisioning import compute_workspace_fingerprint
 from forersi.workflows.principles import resolve_principle_paths
 
@@ -1868,7 +1865,8 @@ class ExperimentLeaseTable:
         exploration_id: str | None = None,
     ) -> str:
         """Render `common/user.j2` + `template` for `agent`."""
-        compacted_now = agent.reanchor_due
+        register_reanchor_due = agent.reanchor_due
+        compacted_now = agent.compaction_reanchor_due
         enriched = dict(context)
         enriched.setdefault("member_specialty", agent.specialty)
         enriched.setdefault("mounted_skills", agent.mounted_skills())
@@ -1888,13 +1886,6 @@ class ExperimentLeaseTable:
         enriched.setdefault(
             "eval_turnaround_summary",
             summarize_evaluation_turnaround_telemetry(pool_items_now),
-        )
-        enriched.setdefault(
-            "replenish_full_principles",
-            should_replenish_full_principles(
-                turn_index=len(pool_items_now) + 1,
-                compacted=compacted_now,
-            ),
         )
         user_hdr = self.workflow.render_role_prompt(
             "common/user.j2",
@@ -1940,7 +1931,7 @@ class ExperimentLeaseTable:
             active_step=agent.active_step_name or template,
             active_member=agent.get_full_name(),
             compaction_events=agent.observed_compaction_events,
-            compaction_reanchor_due=compacted_now,
+            compaction_reanchor_due=register_reanchor_due,
             dynamic_sections=dyn_sections,
             default_topics=("eval", "oversight", "code_style"),
             items=pool_items_now,

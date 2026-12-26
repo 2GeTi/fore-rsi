@@ -295,7 +295,14 @@ def build_watchdog_sidecar_submission(
         return None
 
     auditor_allocs = [
-        alloc.model_copy(update={"quota": 1 if alloc.quota != 0 else 0})
+        alloc.model_copy(
+            update={
+                "quota": 1 if alloc.quota != 0 else 0,
+                "specialty": "",
+                "skills": (),
+                "knowledge": (),
+            }
+        )
         for alloc in raw_watchdog_allocs
     ]
     default_harness = canonical_harness_name(parent.default_agent_config.harness)
@@ -322,7 +329,9 @@ def build_watchdog_sidecar_submission(
                 continue
             seen_models.add(donor_key)
             auditor_allocs.append(
-                donor.model_copy(update={"quota": 0, "specialty": "", "skills": ()})
+                donor.model_copy(
+                    update={"quota": 0, "specialty": "", "skills": (), "knowledge": ()}
+                )
             )
     if not auditor_allocs:
         auditor_allocs.append(

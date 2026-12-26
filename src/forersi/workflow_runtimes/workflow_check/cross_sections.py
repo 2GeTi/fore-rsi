@@ -1005,8 +1005,8 @@ def profile_continuous_window_growth(
                     t_overrides[k] = turn_idx
                 elif "first_turn" in low or "is_cold_start" in low or "is_initial" in low:
                     t_overrides[k] = turn_idx == 1
-                elif "compaction_reanchor_due" in low or "replenish_full_principles" in low:
-                    t_overrides.setdefault(k, turn_idx == 1)
+                elif "compaction_reanchor_due" in low:
+                    t_overrides.setdefault(k, False)
             for sticky_key in b.sticky_true_booleans:
                 t_overrides[sticky_key] = True
             for guard_key in b.negated_latch_guards:

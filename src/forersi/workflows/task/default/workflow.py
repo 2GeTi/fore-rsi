@@ -824,8 +824,8 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         )
         base_kb = (
             int(constraints.knowledge_curation_interval)
-            if constraints is not None
-            else DEFAULT_KNOWLEDGE_CURATION_INTERVAL
+            if (constraints is not None and constraints.knowledge_curation_interval is not None)
+            else max(DEFAULT_KNOWLEDGE_CURATION_INTERVAL, self.authorized_explorer_slots())
         )
         base_wd = (
             int(constraints.watchdog_reflection_interval)
@@ -939,6 +939,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                 recorded_c.knowledge_curation_interval if recorded_c is not None else None
             ),
             explicit_cadence_revisions=explicit_revs,
+            has_recorded_revision=recorded_c is not None,
         ):
             ckpt.knowledge_curation_interval_override = None
         if is_cadence_override_superseded(

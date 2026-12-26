@@ -842,7 +842,11 @@ def build_checker_sidecar_submission(
         and not had_nonzero_source_checker
         and ("Checker" not in required_roles)
     )
-    checker_allocs = [a for a in source_checker if a.quota != 0]
+    checker_allocs = [
+        a.model_copy(update={"specialty": "", "skills": (), "knowledge": ()})
+        for a in source_checker
+        if a.quota != 0
+    ]
     default_harness = canonical_harness_name(parent.default_agent_config.harness)
 
     def alloc_family(alloc: AgentAllocation) -> str:

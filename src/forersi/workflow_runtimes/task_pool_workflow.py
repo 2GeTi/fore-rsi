@@ -172,6 +172,7 @@ __all__ = [
     "record_operator_intent",
     "resolve_coordinator_task_submission",
     "resume_pool_workflow",
+    "scrub_unauthorized_quota_switches",
     "split_operator_intent_document",
     "stop_pool_workflow",
 ]
@@ -2384,7 +2385,7 @@ def _extract_operator_raw_texts(workflow: TaskPoolWorkflow) -> str:
     return "\n".join(chunks).lower()
 
 
-def _scrub_unauthorized_quota_switches(
+def scrub_unauthorized_quota_switches(
     workflow: TaskPoolWorkflow,
     task_submission: TaskSubmission,
     effective_roles: Mapping[str, list[AgentAllocation]],
@@ -2488,7 +2489,7 @@ async def commit_coordinator_task_submission(
         if workflow.task.current_task is None
         else (True if workflow.config.auto_resume_on_quota_reset else None)
     )
-    task_submission, effective_roles = _scrub_unauthorized_quota_switches(
+    task_submission, effective_roles = scrub_unauthorized_quota_switches(
         workflow,
         task_submission,
         effective_roles,
