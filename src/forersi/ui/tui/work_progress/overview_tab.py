@@ -870,10 +870,10 @@ def render_overview_measurements(
         if cond_idx > 0:
             blocks.append(Text(""))
         if single_condition:
-            blocks.append(Text(f"  ◆ {cond.name}", style=f"bold {COLOR_BLUE}"))
+            blocks.append(ProseText(f"  ◆\u00a0{cond.name}", style=f"bold {COLOR_BLUE}"))
         else:
             cond_heading, cond_expanded = details.collapsible_section_heading(
-                f"◆ {cond.name}",
+                f"◆\u00a0{cond.name}",
                 section_key=f"overview:benchmark:{cond.name}",
                 indent="  ",
             )

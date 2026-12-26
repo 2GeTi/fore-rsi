@@ -331,11 +331,16 @@ class ProgressDetails(Vertical):
                 tabs.active = self.tab
 
     def on_resize(self, event: events.Resize) -> None:
-        """Reflow responsive `Overview` and `Experiments` tables only when the pane width changes."""
+        """Reflow responsive `Overview`, `Cost & usage`, `Proposal`, and `Experiments` views on resize."""
         if event.size.width <= 0 or event.size.width == self.last_resize_width:
             return
         self.last_resize_width = event.size.width
-        if self.is_mounted and self.tab in ("overview-tab", "experiment"):
+        if self.is_mounted and self.tab in (
+            "overview-tab",
+            "cost-tab",
+            "proposal-tab",
+            "experiment",
+        ):
             self.show_selection()
 
     def available_content_width(self) -> int:
@@ -345,7 +350,7 @@ class ProgressDetails(Vertical):
         scrollbar so right-aligned table columns never lose their last cell to the scrollbar.
         """
         raw_width = self.size.width or self.app.size.width or TABLE_MAX_WIDTH
-        return max(72, raw_width - 5)
+        return max(32, raw_width - 5)
 
     def show_selection(self) -> None:
         """Switch `#detail-switcher` to the active tab and refresh its body only if changed."""
@@ -417,25 +422,35 @@ class ProgressDetails(Vertical):
         if self.tab == "cost-tab":
             usage = self.app.usage_summary
             hb_sig = tuple(sorted(self.app.task_budgets.harness_budgets.items()))
+            members_sig = tuple(
+                (m.workgroup, m.agent, m.role, m.harness, m.models, m.usage) for m in usage.members
+            )
+            node_titles_sig = tuple(
+                (it.exploration_id, it.name, it.reused_from) for it in self.app.items
+            )
             sig = (
                 session_scope,
                 lang,
+                self.available_content_width(),
                 usage.total,
                 tuple(usage.by_harness.items()),
+                tuple(usage.by_role.items()),
+                tuple(usage.by_model.items()),
                 self.app.task_budgets.time_budget,
                 self.app.task_budgets.token_budget,
                 self.app.task_budgets.cost_budget,
                 hb_sig,
+                self.app.team_snapshot.quota_notices,
                 self.app.workflow_state,
                 self.app.stop_reason,
                 pause_sig,
                 usage.experiment_seconds,
                 usage.experiment_unit_seconds,
                 round(usage.active_seconds or 0.0),
-                len(usage.members),
+                members_sig,
                 tuple(usage.by_node.items()),
+                node_titles_sig,
                 usage.unpriced_models,
-                self.app.task_budgets,
                 getattr(self.app, "resource_telemetry", None),
                 self.app.active_nodes_timing_signature(include_minutes=True),
                 section_sig,
@@ -554,28 +569,31 @@ class ProgressDetails(Vertical):
         status_label = self.app.exploration_status_label(self.app.display_status(item), item)
         blocker = self.app.item_blocker(item)
         timings_sig = self.app.resolve_item_phase_timings(item).display_signature()
+        avail_width = self.available_content_width()
+        baseline_sig = tuple(
+            (key, base.value, base.source.exploration_id)
+            for key, base in sorted(self.app.baselines.items())
+        )
+        parent_id_set = set(item.parent_exploration_ids) | {BASELINE_ID}
+        parent_items_sig = tuple(it for it in self.app.items if it.exploration_id in parent_id_set)
+        node_usage_sig = (
+            self.app.usage_summary.by_node.get(item.exploration_id)
+            if item.exploration_id is not None
+            else None
+        )
+        node_sessions_sig = self.app.node_inner_sessions.get(item.exploration_id or "", ())
         if self.tab == "experiment":
-            baseline_sig = tuple(
-                (key, base.value, base.source.exploration_id)
-                for key, base in self.app.baselines.items()
-            )
-            parent_id_set = set(item.parent_exploration_ids) | {BASELINE_ID}
-            parent_items_sig = tuple(
-                it for it in self.app.items if it.exploration_id in parent_id_set
-            )
             sig = (
                 session_scope,
                 lang,
-                self.available_content_width(),
+                avail_width,
                 item,
                 status_label,
                 timings_sig,
                 baseline_sig,
                 parent_items_sig,
-                self.app.usage_summary.by_node.get(item.exploration_id)
-                if item.exploration_id is not None
-                else None,
-                self.app.node_inner_sessions.get(item.exploration_id or "", ()),
+                node_usage_sig,
+                node_sessions_sig,
                 section_sig,
             )
             if self.pane_signatures.get(pane_id) != sig:
@@ -589,15 +607,16 @@ class ProgressDetails(Vertical):
         sig = (
             session_scope,
             lang,
+            avail_width,
             item,
             status_label,
             blocker,
             timings_sig,
+            baseline_sig,
+            parent_items_sig,
             self.app.team_snapshot.members,
-            self.app.usage_summary.by_node.get(item.exploration_id)
-            if item.exploration_id is not None
-            else None,
-            self.app.node_inner_sessions.get(item.exploration_id or "", ()),
+            node_usage_sig,
+            node_sessions_sig,
             record_cached[:2] if record_cached else None,
             section_sig,
         )

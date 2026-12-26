@@ -533,7 +533,11 @@ def compact_node_owner_badge(
             short_model = compact_model_badge(raw_model, max_cells=model_budget)
             author_budget = max(3, max_cells - 1 - cell_len(short_model))
             short_author = compact_author_badge(author, max_cells=author_budget)
-            if short_author and short_model and cell_len(f"{short_author} {short_model}") <= max_cells:
+            if (
+                short_author
+                and short_model
+                and cell_len(f"{short_author} {short_model}") <= max_cells
+            ):
                 return f"{short_author} {short_model}"
         if cell_len(semantic_author) <= max_cells:
             return semantic_author
@@ -781,8 +785,6 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Review": "审查",
     "Reviewing": "审查中",
     "Running (est. {duration})": "实验中（预计 {duration}）",
-    "estimated {duration}": "预计 {duration}",
-    "actual {duration}": "实际 {duration}",
     "Adopted conditions": "采纳工况",
     "Reusable contributions": "可复用产出",
     "Mechanism family": "机制类别",
@@ -863,7 +865,6 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Idle": "休眠",
     "Retired": "已退役",
     "retired": "已退役",
-    "Finished": "已结束",
     "{count} reviews": "已发 {count} 份报告",
     "Team": "负责组",
     "Coordinator": "协调",
@@ -890,10 +891,12 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Published": "已发布",
     "Metric": "指标",
     "Measured value": "实验值",
+    "Value": "实验值",
     "Baseline": "基线",
     "vs #{id}": "相比 #{id}",
     "vs strongest #{id}": "相比最强 #{id}",
     "Expected value": "预期值",
+    "Expected": "预期值",
     "Control baseline": "对照基线",
     "Failed": "失败",
     "Improved": "有效提升",
@@ -946,13 +949,7 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Cap reached": "已达上限",
     "Partial quota": "部分模型限流",
     "Failover active": "已自动接力",
-    "Compute slots": "实验资源",
-    "{online} online, {busy} in use ({total} total)": "已申请 {online}，使用中 {busy}（共 {total}）",
-    "{online} online, {busy} in use": "已申请 {online}，使用中 {busy}",
-    "Local host": "本机资源",
     "Remote host ({host})": "远端主机（{host}）",
-    "{cores} cores{ram}, {free:.1f} GiB free": "{cores} 核{ram}，磁盘可用 {free:.1f} GiB",
-    "{cores} cores{ram}": "{cores} 核{ram}",
     "Compute & local resources": "实验与本机资源",
     "Compute & remote resources": "实验与远端资源",
     "Local machine": "本机环境",

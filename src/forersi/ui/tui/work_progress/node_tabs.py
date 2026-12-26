@@ -279,9 +279,10 @@ def render_proposal_expected_targets(
     reference_ids = [*parent_ids, BASELINE_ID]
     avail_width = details.available_content_width()
     multi_condition = len(by_condition) > 1
+    val_header = app.tr("Expected" if avail_width < 56 else "Expected value")
     headers = [
         Text(app.tr("Metric"), style="bold dim", no_wrap=True),
-        Text(app.tr("Expected value"), style="bold dim", no_wrap=True),
+        Text(val_header, style="bold dim", no_wrap=True),
         *(
             format_reference_column_header(
                 details, item, pid, items_by_id=items_by_id, strongest=pid == strongest_id
@@ -294,7 +295,7 @@ def render_proposal_expected_targets(
         named = multi_condition or condition.strip().lower() not in ("", "default")
         heading = (
             MaxWidthBlock(
-                Text(f"◆ {condition}", style=f"bold {COLOR_BLUE}"),
+                ProseText(f"◆\u00a0{condition}", style=f"bold {COLOR_BLUE}"),
                 max_width=avail_width,
                 indent="  ",
             )
@@ -351,10 +352,16 @@ def render_aligned_comparison_tables(
         for col in range(len(headers))
     ]
     budget = max(16, available_width - 2)
-    readable_label = min(natural[0], 20)
+    readable_label = min(natural[0], 14 if budget < 48 else 20)
 
     def column_gap(chunk: Sequence[int]) -> int:
-        return 3 if len(chunk) >= 3 else 4
+        preferred = 3 if len(chunk) >= 3 else 4
+        raw_nums = natural[1] + sum(natural[col] for col in chunk)
+        num_gaps = len(chunk) + 1
+        for cand_gap in (preferred, 2, 1):
+            if cand_gap <= preferred and readable_label + raw_nums + cand_gap * num_gaps <= budget:
+                return cand_gap
+        return 1
 
     def fixed_width(chunk: Sequence[int]) -> int:
         return (
@@ -373,7 +380,9 @@ def render_aligned_comparison_tables(
         if chunk_idx > 0:
             blocks.append(Text(""))
         columns = (0, 1, *chunk)
-        widths = [max(4, min(natural[0], budget - fixed_width(chunk))), *natural[1:]]
+        rem_label = budget - fixed_width(chunk)
+        label_w = max(1, min(natural[0], rem_label))
+        widths = [label_w, *natural[1:]]
         grid = partial(
             _comparison_grid,
             headers,
@@ -908,9 +917,10 @@ def render_measurements(details: ProgressDetails, item: ExplorationItem) -> list
     meas_bar.add_column(no_wrap=True)
     meas_bar.add_column(justify="right", no_wrap=True)
     meas_bar.add_row(meas_heading, build_measurement_color_legend(app.tr))
+    val_header = app.tr("Value" if avail_width < 56 else "Measured value")
     headers = [
         Text(app.tr("Metric"), style="bold dim", no_wrap=True),
-        Text(app.tr("Measured value"), style="bold dim", no_wrap=True),
+        Text(val_header, style="bold dim", no_wrap=True),
         *(
             format_reference_column_header(
                 details, item, pid, items_by_id=items_by_id, strongest=pid == strongest_id
@@ -922,7 +932,7 @@ def render_measurements(details: ProgressDetails, item: ExplorationItem) -> list
     for condition, group_results in by_condition.items():
         if multi_condition:
             cond_header, cond_expanded = details.collapsible_section_heading(
-                f"◆ {condition}",
+                f"◆\u00a0{condition}",
                 section_key=f"node:meas_cond:{condition}",
                 subtitle=str(len(group_results)),
                 indent="  ",
@@ -932,7 +942,7 @@ def render_measurements(details: ProgressDetails, item: ExplorationItem) -> list
             cond_expanded = True
             heading = (
                 MaxWidthBlock(
-                    Text(f"◆ {condition}", style=f"bold {COLOR_BLUE}"),
+                    ProseText(f"◆\u00a0{condition}", style=f"bold {COLOR_BLUE}"),
                     max_width=avail_width,
                     indent="  ",
                 )

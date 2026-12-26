@@ -105,12 +105,18 @@ ANSI_THEME_ALIASES: dict[str, str] = {
 ACTIVE_SYNTAX_LIGHT_THEME = False
 
 _CJK_RANGES = r"\u2e80-\u9fff\uf900-\ufaff\u3040-\u30ff\uac00-\ud7af"
-_NON_CJK_WORD = rf"[^ \t\r\n\f\v\u00a0{_CJK_RANGES}]+"
+_CJK_OPEN_PUNCT = r"（《【「『“‘"
+_OPEN_PUNCT = rf"{_CJK_OPEN_PUNCT}("
+_CLOSE_PUNCT = r"，。、；：！？）》】」』”’…)\]"
+_NON_CJK_CORE = rf"[^ \t\r\n\f\v\u00a0{_CJK_RANGES}{_CJK_OPEN_PUNCT}]+"
+_NON_CJK_WORD = rf"[{_CJK_OPEN_PUNCT}]*{_NON_CJK_CORE}"
 CJK_WORD_UNIT_RE = re.compile(
     rf"[ \t\r\n\f\v]*(?:"
-    rf"[（《【「『“‘]*[{_CJK_RANGES}][，。、；：！？）》】」』”’…—·]*"
+    rf"[{_OPEN_PUNCT}]*[{_CJK_RANGES}][{_CLOSE_PUNCT}—·]*"
     rf"|"
-    rf"{_NON_CJK_WORD}(?:\u00a0(?:{_NON_CJK_WORD}|[（《【「『“‘]*[{_CJK_RANGES}]))*[，。、；：！？）》】」』”’…]*"
+    rf"{_NON_CJK_WORD}(?:\u00a0(?:{_NON_CJK_WORD}|[{_OPEN_PUNCT}]*[{_CJK_RANGES}]))*[{_CLOSE_PUNCT}]*"
+    rf"|"
+    rf"[{_CJK_OPEN_PUNCT}\u00a0]+"
     rf")[ \t\r\n\f\v]*"
 )
 _TOKEN_BREAK_DELIMS = frozenset("/-_?&=:#+~")
