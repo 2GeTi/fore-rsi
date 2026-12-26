@@ -73,6 +73,10 @@ from forersi.agent_runtimes.ephemeral import (
 )
 from forersi.agent_runtimes.installation import find_installed_cli, get_or_install_cli
 from forersi.agent_runtimes.pricing import int_field
+from forersi.agent_runtimes.session_profiles import (
+    probe_session_oauth_pool_login,
+    select_ephemeral_session_oauth_profile,
+)
 from forersi.agent_runtimes.tool_mcp import AgentTool, ToolMcpHost
 from forersi.config import AgentConfig, ReasoningEffort
 from forersi.workflow_runtimes.skills import stage_merged_codex_home
@@ -187,6 +191,35 @@ class CodexAgentRuntime(AgentRuntime):
         return cls.find_executable() or fallback
 
     @classmethod
+    async def _has_session_oauth_login(
+        cls,
+        executable: Path,
+        *,
+        model: str | None,
+        session_dir: Path | None,
+    ) -> bool:
+        explicit_oauth = (
+            describe_session_auth("codex", session_dir, default_model=model).mode == "oauth"
+        )
+
+        async def _probe_one(profile_id: str | None) -> bool:
+            candidate_home = (
+                resolve_profile_config_dir("codex", profile_id) if profile_id is not None else None
+            )
+            return await cls.is_authenticated(
+                executable,
+                codex_home=candidate_home,
+                ignore_ambient_api_key=explicit_oauth,
+            )
+
+        return await probe_session_oauth_pool_login(
+            "codex",
+            session_dir,
+            model=model,
+            probe_profile=_probe_one,
+        )
+
+    @classmethod
     async def can_open_standby(
         cls,
         *,
@@ -204,12 +237,8 @@ class CodexAgentRuntime(AgentRuntime):
                 )
             ) is not None:
                 return keys_ok
-            explicit_oauth = (
-                describe_session_auth("codex", session_dir, default_model=model).mode == "oauth"
-            )
-            return await cls.is_authenticated(
-                executable,
-                ignore_ambient_api_key=explicit_oauth,
+            return await cls._has_session_oauth_login(
+                executable, model=model, session_dir=session_dir
             )
         except (
             OSError,
@@ -264,10 +293,7 @@ class CodexAgentRuntime(AgentRuntime):
         """Probe Codex account/provider readiness and run `codex login` if unauthenticated."""
         if await cls.verify_session_api_keys_or_exit(model=model, session_dir=session_dir):
             return
-        explicit_oauth = (
-            describe_session_auth("codex", session_dir, default_model=model).mode == "oauth"
-        )
-        if await cls.is_authenticated(executable, ignore_ambient_api_key=explicit_oauth):
+        if await cls._has_session_oauth_login(executable, model=model, session_dir=session_dir):
             return
         if not await run_isolated_or_default_sign_in(
             "codex",
@@ -357,10 +383,11 @@ class CodexAgentRuntime(AgentRuntime):
             writable_roots=writable_roots,
         )
         key_entry = self.resolve_member_api_key_entry()
+        member_profile_id = self.resolve_member_oauth_profile_id()
         profile_home = (
             materialize_session_key_home("codex", self.workflow_directory, key_entry)
             if key_entry is not None
-            else resolve_profile_config_dir("codex")
+            else resolve_profile_config_dir("codex", member_profile_id)
         )
         member_home_root = (
             self.harness_dir(self.workflow_directory) / "homes" / self.get_agent_file_path("").name
@@ -479,7 +506,10 @@ class CodexAgentRuntime(AgentRuntime):
         if self.app_server is None:
             raise RuntimeError("Start the Codex app-server before attaching the TUI.")
         return {
-            **harness_launch_environment_overrides("codex"),
+            **harness_launch_environment_overrides(
+                "codex",
+                profile_id=self.resolve_member_oauth_profile_id(),
+            ),
             **self.member_session_key_overrides(),
             "CODEX_HOME": str(self.app_server.codex_home),
             CodexAppServer.TOKEN_ENV: self.app_server.token,
@@ -797,7 +827,10 @@ class CodexAgentRuntime(AgentRuntime):
         if self.launched_auto_compact_tokens is not None:
             return self.launched_auto_compact_tokens
         if self.last_native_config is not None:
-            codex_home = self.last_codex_home or resolve_profile_config_dir("codex")
+            codex_home = self.last_codex_home or resolve_profile_config_dir(
+                "codex",
+                self.resolve_member_oauth_profile_id(),
+            )
             active_model = configured_codex_model(
                 self.last_native_config, self.model_selection()[0]
             )
@@ -988,6 +1021,7 @@ class CodexAgentRuntime(AgentRuntime):
         read_only: bool = False,
         auto_compact_tokens: int = AgentConfig.AUTO_COMPACT_TOKENS,
         context_scope_root: Path | None = None,
+        profile_id: str | None = None,
     ) -> EphemeralSubagentResult:
         """Execute `codex exec --ephemeral --json` without persisting host threads."""
         resolved_cwd = cwd.resolve()
@@ -1013,16 +1047,31 @@ class CodexAgentRuntime(AgentRuntime):
             if item != resolved_cwd:
                 add_dir_args.extend(["--add-dir", str(item)])
         sandbox_mode = "read-only" if read_only else "danger-full-access"
+        shard_seed = f"{cwd}:{prompt[:256]}"
         auth_mode, key_entry, session_dir = select_ephemeral_session_api_key(
             "codex",
             (context_scope_root, cwd, *extra_directories),
-            shard_seed=f"{cwd}:{prompt[:256]}",
+            shard_seed=shard_seed,
             default_model=model,
+        )
+        effective_profile = (
+            profile_id
+            if profile_id is not None
+            else (
+                select_ephemeral_session_oauth_profile(
+                    "codex",
+                    (context_scope_root, cwd, *extra_directories),
+                    shard_seed=shard_seed,
+                    default_model=model,
+                )[0]
+                if key_entry is None
+                else None
+            )
         )
         codex_home = (
             materialize_session_key_home("codex", session_dir, key_entry)
             if key_entry is not None
-            else resolve_profile_config_dir("codex")
+            else resolve_profile_config_dir("codex", effective_profile)
         )
         key_overrides = session_key_launch_overrides(
             "codex", session_dir, entry=key_entry, auth_mode=auth_mode
@@ -1096,7 +1145,11 @@ class CodexAgentRuntime(AgentRuntime):
                 cmd,
                 cwd=cwd,
                 stdin_text=prompt,
-                env=apply_harness_profile_environment("codex", extra_overrides=env_overrides),
+                env=apply_harness_profile_environment(
+                    "codex",
+                    profile_id=effective_profile,
+                    extra_overrides=env_overrides,
+                ),
                 timeout_seconds=timeout_seconds,
             )
             last_msg = (

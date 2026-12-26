@@ -23,6 +23,7 @@ RESUME_OVERRIDE_OPTIONS = frozenset(
         "--workflow",
         "--skill",
         "--knowledge",
+        "--account-profile",
         "--cache-dir",
         "--model",
         "--effort",
@@ -38,6 +39,7 @@ CHECK_REJECTED_OPTIONS = frozenset(
     {
         "--session",
         "--ssh",
+        "--account-profile",
         "--max-attempts",
         "--elastic-slots",
         "--no-elastic-slots",
@@ -333,6 +335,38 @@ def validate_config(config: Config, arguments: Sequence[str]) -> None:
 
         try:
             canonical_harness_name(config.workflow.harness)
+        except ValueError as error:
+            print(f"forersi: {error}", file=sys.stderr)
+            raise SystemExit(2) from None
+
+    if config.workflow.account_profiles:
+        from forersi.agent_runtimes.session_profiles import (
+            parse_cli_account_profile_specs,
+            validate_cli_account_profile_specs,
+        )
+
+        try:
+            parse_cli_account_profile_specs(
+                config.workflow.account_profiles,
+                default_harness=config.workflow.harness_or_default,
+            )
+            if config.session_action == "run" or config.workflow.harness is not None:
+                validate_cli_account_profile_specs(
+                    config.workflow.account_profiles,
+                    default_harness=config.workflow.harness_or_default,
+                )
+            else:
+                prefixed_specs = tuple(
+                    raw_spec.strip()
+                    for raw_entry in config.workflow.account_profiles
+                    for raw_spec in raw_entry.split(";")
+                    if ":" in raw_spec.strip()
+                )
+                if prefixed_specs:
+                    validate_cli_account_profile_specs(
+                        prefixed_specs,
+                        default_harness=config.workflow.harness_or_default,
+                    )
         except ValueError as error:
             print(f"forersi: {error}", file=sys.stderr)
             raise SystemExit(2) from None

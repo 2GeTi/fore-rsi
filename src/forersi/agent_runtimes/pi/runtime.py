@@ -30,7 +30,6 @@ from forersi.agent_runtimes.account_profiles import (
     describe_session_auth,
     harness_launch_environment_overrides,
     has_local_pi_credentials,
-    maybe_prefer_healthy_pi_oauth_profile,
     resolve_profile_config_dir,
     select_ephemeral_session_api_key,
     session_key_launch_overrides,
@@ -58,6 +57,10 @@ from forersi.agent_runtimes.ephemeral import (
 from forersi.agent_runtimes.installation import find_installed_cli, get_or_install_cli
 from forersi.agent_runtimes.pi.ephemeral import PiEphemeralStreamAccumulator
 from forersi.agent_runtimes.pricing import load_pricing_overrides
+from forersi.agent_runtimes.session_profiles import (
+    ordered_session_oauth_profiles_for_auth,
+    select_ephemeral_session_oauth_profile,
+)
 from forersi.agent_runtimes.tool_mcp import AgentTool, ToolMcpHost
 from forersi.config import AgentConfig, ReasoningEffort
 from forersi.utils.paths import replace_path, stage_runtime_asset, write_private_text
@@ -167,6 +170,43 @@ class PiAgentRuntime(AgentRuntime):
         )
 
     @classmethod
+    async def _check_session_oauth_credentials(
+        cls,
+        executable: Path,
+        *,
+        model: str | None,
+        session_dir: Path | None,
+    ) -> tuple[bool, str | None]:
+        auth_mode = describe_session_auth("pi", session_dir, default_model=model).mode
+        extra = session_key_launch_overrides("pi", session_dir, entry=None, auth_mode=auth_mode)
+        ordered, restricted = await asyncio.to_thread(
+            ordered_session_oauth_profiles_for_auth,
+            "pi",
+            session_dir,
+            model=model,
+        )
+        if ordered:
+            last_provider: str | None = None
+            for candidate in ordered:
+                env = apply_harness_profile_environment(
+                    "pi",
+                    extra_overrides=extra,
+                    profile_id=candidate.profile_id,
+                )
+                ready, provider = await cls.check_credentials(
+                    executable, model=model, environment=env
+                )
+                if ready:
+                    return (True, provider)
+                if provider is not None:
+                    last_provider = provider
+            return (False, last_provider)
+        if restricted:
+            return (False, None)
+        environment = apply_harness_profile_environment("pi", extra_overrides=extra)
+        return await cls.check_credentials(executable, model=model, environment=environment)
+
+    @classmethod
     async def ensure_authenticated(
         cls,
         executable: Path,
@@ -174,26 +214,26 @@ class PiAgentRuntime(AgentRuntime):
         model: str | None = None,
         session_dir: Path | None = None,
     ) -> None:
-        """Verify Pi provider credentials and launch Pi's native provider selector if missing.
+        """Verify Pi provider credentials across the session pool and launch Pi's selector if missing.
 
-        Called by `sessions.host` on the foreground terminal before starting a session.
+        Called by `sessions.host` on the foreground TTY before launching or resuming a `pi` session.
+        Validates active session API keys via 1-token generation probe or checks enabled OAuth
+        profiles in compatibility/exhaustion order without mutating global `active.json`; raises
+        `SystemExit` if interactive sign-in is cancelled.
 
         Authentication flow:
-            check_credentials(model)
-                +-- ready     --> return
-                +-- not_ready --> run `login.ts` provider/method selector TUI
-                              --> choice written?
-                                  +-- No  --> print ambient-credential instructions (if provider known) --> abort
-                                  +-- Yes --> run `pi auth login <provider> [--api-key]`
-                                          --> re-verify `check_credentials` --> return or abort
+            `verify_session_api_keys_or_exit(model, session_dir)`
+              +-- active `api_key` pool verified --> return
+              +-> `_check_session_oauth_credentials(executable, model, session_dir)`
+                    +-- healthy profile ready --> return
+                    +-> `run_isolated_or_default_sign_in` (`interactive_sign_in` via `login.ts`)
+                          +-- cancelled / failed --> remove staged dir & raise `SystemExit`
+                          +-> promoted profile ready --> return
         """
         if await cls.verify_session_api_keys_or_exit(model=model, session_dir=session_dir):
             return
-        auth_mode = describe_session_auth("pi", session_dir, default_model=model).mode
-        extra = session_key_launch_overrides("pi", session_dir, entry=None, auth_mode=auth_mode)
-        environment = apply_harness_profile_environment("pi", extra_overrides=extra)
-        ready, provider = await cls.check_credentials(
-            executable, model=model, environment=environment
+        ready, provider = await cls._check_session_oauth_credentials(
+            executable, model=model, session_dir=session_dir
         )
         if ready:
             return
@@ -307,11 +347,9 @@ class PiAgentRuntime(AgentRuntime):
                 )
             ) is not None:
                 return keys_ok
-            auth_mode = describe_session_auth("pi", session_dir, default_model=model).mode
-            maybe_prefer_healthy_pi_oauth_profile(model=model)
-            extra = session_key_launch_overrides("pi", session_dir, entry=None, auth_mode=auth_mode)
-            environment = apply_harness_profile_environment("pi", extra_overrides=extra)
-            ready, _ = await cls.check_credentials(executable, model=model, environment=environment)
+            ready, _ = await cls._check_session_oauth_credentials(
+                executable, model=model, session_dir=session_dir
+            )
             return ready
         except (OSError, SystemExit):
             return False
@@ -358,10 +396,10 @@ class PiAgentRuntime(AgentRuntime):
         else:
             launch_arguments.extend(["--forersi-ipc-port", str(endpoint["port"])])
         launch_arguments.extend(["--forersi-ipc-token-file", endpoint["token_file"]])
-        if self.resolve_member_api_key_entry() is None:
-            maybe_prefer_healthy_pi_oauth_profile(model=self.agent_config.model)
+        member_profile_id = self.resolve_member_oauth_profile_id()
         effective_env = apply_harness_profile_environment(
             "pi",
+            profile_id=member_profile_id,
             extra_overrides=self.launch_environment(),
         )
         if headless:
@@ -370,7 +408,8 @@ class PiAgentRuntime(AgentRuntime):
             # Pi deduplicates extensions by path; reuse the user's installed terminal hook if present.
             hook = (
                 Path(
-                    effective_env.get("PI_CODING_AGENT_DIR") or resolve_profile_config_dir("pi")
+                    effective_env.get("PI_CODING_AGENT_DIR")
+                    or resolve_profile_config_dir("pi", member_profile_id)
                 ).resolve()
                 / "extensions"
                 / "herdr-agent-state.ts"
@@ -419,7 +458,9 @@ class PiAgentRuntime(AgentRuntime):
             headless=True,
         )
         environment = apply_harness_profile_environment(
-            "pi", extra_overrides=self.launch_environment()
+            "pi",
+            profile_id=self.resolve_member_oauth_profile_id(),
+            extra_overrides=self.launch_environment(),
         )
         self.headless_process, self.headless_job = await spawn_headless_tree(
             command,
@@ -582,7 +623,10 @@ class PiAgentRuntime(AgentRuntime):
     def launch_environment(self) -> dict[str, str | None]:
         """Expose `PI_CODING_AGENT_DIR`, session key overrides, context scope, and entry flag."""
         return {
-            **harness_launch_environment_overrides("pi"),
+            **harness_launch_environment_overrides(
+                "pi",
+                profile_id=self.resolve_member_oauth_profile_id(),
+            ),
             **self.member_session_key_overrides(),
             CONTEXT_SCOPE_ROOT_ENV: str(self.context_scope_root),
             "FORERSI_PI_INTERACTIVE_ENTRY": "1" if self.is_entry_pane else "0",
@@ -1207,13 +1251,27 @@ class PiAgentRuntime(AgentRuntime):
             shard_seed="resolve_ephemeral_model",
             default_model=model,
         )
+        effective_profile = (
+            select_ephemeral_session_oauth_profile(
+                "pi",
+                (context_scope_root, Path.cwd()),
+                shard_seed="resolve_ephemeral_model",
+                default_model=model,
+            )[0]
+            if key_entry is None
+            else None
+        )
         key_overrides = session_key_launch_overrides(
             "pi",
             session_dir,
             entry=key_entry,
             auth_mode=auth_mode,
         )
-        environment = apply_harness_profile_environment("pi", extra_overrides=key_overrides)
+        environment = apply_harness_profile_environment(
+            "pi",
+            profile_id=effective_profile,
+            extra_overrides=key_overrides,
+        )
         clean_model = adapt_pi_google_model_provider(model, environment=environment)
         probe_timeout = (
             min(15.0, max(0.1, timeout_seconds)) if timeout_seconds is not None else 15.0
@@ -1307,6 +1365,7 @@ class PiAgentRuntime(AgentRuntime):
         max_cost_usd: float | None = None,
         auto_compact_tokens: int = AgentConfig.AUTO_COMPACT_TOKENS,
         context_scope_root: Path | None = None,
+        profile_id: str | None = None,
     ) -> EphemeralSubagentResult:
         """Execute `pi -p --mode json --no-session --no-approve --no-mcp`."""
         excluded = [
@@ -1353,11 +1412,26 @@ class PiAgentRuntime(AgentRuntime):
             *tool_flags,
         ]
         scope_root = (context_scope_root or cwd).expanduser().resolve()
+        shard_seed = f"{cwd}:{prompt[:256]}"
         auth_mode, key_entry, session_dir = select_ephemeral_session_api_key(
             "pi",
             (context_scope_root, cwd, *extra_directories),
-            shard_seed=f"{cwd}:{prompt[:256]}",
+            shard_seed=shard_seed,
             default_model=model,
+        )
+        effective_profile = (
+            profile_id
+            if profile_id is not None
+            else (
+                select_ephemeral_session_oauth_profile(
+                    "pi",
+                    (context_scope_root, cwd, *extra_directories),
+                    shard_seed=shard_seed,
+                    default_model=model,
+                )[0]
+                if key_entry is None
+                else None
+            )
         )
         key_overrides = session_key_launch_overrides(
             "pi",
@@ -1367,6 +1441,7 @@ class PiAgentRuntime(AgentRuntime):
         )
         environment = apply_harness_profile_environment(
             "pi",
+            profile_id=effective_profile,
             extra_overrides={CONTEXT_SCOPE_ROOT_ENV: str(scope_root), **key_overrides},
         )
         effective_model = adapt_pi_google_model_provider(model, environment=environment)

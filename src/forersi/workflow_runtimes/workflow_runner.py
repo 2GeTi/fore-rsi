@@ -672,6 +672,8 @@ class WorkflowRunner:
         }
         if isinstance(workflow_spec := record.get("workflow_spec"), str) and workflow_spec:
             session["workflow_spec"] = workflow_spec
+        if isinstance(saved_harness := record.get("harness"), str) and saved_harness.strip():
+            session["harness"] = saved_harness.strip()
         if "state" in record:
             recorded_state = WorkflowState(record["state"])
             if is_ssh_mirror:
@@ -948,6 +950,48 @@ class WorkflowRunner:
             else:
                 if not set(requested_kb_slugs).issubset(set(saved_kb_slugs)):
                     conflicts.append("--knowledge")
+        if "--account-profile" in supplied_options:
+            from forersi.agent_runtimes.session_profiles import (
+                describe_session_oauth_pool,
+                validate_cli_account_profile_specs,
+            )
+
+            effective_default_harness = requested.harness or str(
+                record.get("harness") or requested.harness_or_default
+            )
+            try:
+                requested_pools = validate_cli_account_profile_specs(
+                    requested.account_profiles,
+                    default_harness=effective_default_harness,
+                )
+            except ValueError:
+                conflicts.append("--account-profile")
+            else:
+                for harness_name, (req_ids, req_assign) in requested_pools.items():
+                    saved_pool = describe_session_oauth_pool(harness_name, session_root)
+                    saved_ids = [p.profile_id for p in saved_pool.enabled_profiles]
+                    ids_conflict = bool(req_ids) and (
+                        (
+                            req_ids == ["all"]
+                            and (
+                                saved_pool.restrict_profiles
+                                or any(k not in req_assign for k in saved_pool.assignments)
+                            )
+                        )
+                        or (
+                            req_ids != ["all"]
+                            and (not saved_pool.restrict_profiles or req_ids != saved_ids)
+                        )
+                    )
+                    assign_conflict = any(
+                        (k in saved_pool.assignments)
+                        if not v
+                        else (saved_pool.assignments.get(k) != v)
+                        for k, v in req_assign.items()
+                    )
+                    if ids_conflict or assign_conflict:
+                        conflicts.append("--account-profile")
+                        break
         return conflicts
 
     @staticmethod
@@ -1128,6 +1172,9 @@ class WorkflowRunner:
             references=saved_refs,
             skills=overrides.skills if "--skill" in supplied_options else (),
             knowledge=(overrides.knowledge if "--knowledge" in supplied_options else ()),
+            account_profiles=(
+                overrides.account_profiles if "--account-profile" in supplied_options else ()
+            ),
             harness=str(record.get("harness") or AgentConfig.harness),
             entry_model=(
                 overrides.entry_model

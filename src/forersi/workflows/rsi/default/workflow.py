@@ -1172,7 +1172,17 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
                 canonical,
             )
             if inner_dir.is_dir():
+                from forersi.agent_runtimes.session_profiles import (
+                    seed_child_session_oauth_profiles,
+                )
+
                 write_parent_outer_session_pointer(inner_dir, self.session_directory)
+                seed_child_session_oauth_profiles(
+                    self.session_directory,
+                    inner_dir,
+                    fallback_specs=self.config.account_profiles,
+                    default_harness=self.config.harness_or_default,
+                )
                 self.sync_outer_operator_intent_to_inner(inner_dir)
                 self.sync_outer_cadence_to_managed_inner(inner_dir)
 

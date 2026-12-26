@@ -42,6 +42,7 @@ __all__ = [
     "remove_subworkflow_binding",
     "resolve_enclosing_parent_session_dir",
     "resolve_resumable_subworkflow_name",
+    "resolve_root_owning_session_dir",
     "resolve_session_sibling_root",
     "resolve_subworkflow_target",
     "subworkflow_has_recorded_history",
@@ -613,6 +614,27 @@ def resolve_enclosing_parent_session_dir(session_directory: Path) -> Path | None
     ):
         return enclosing
     return None
+
+
+def resolve_root_owning_session_dir(session_directory: Path) -> Path:
+    """Walk enclosing `<parent>/subworkflows/<name>` ancestors to return the root owning session."""
+    resolved = session_directory.expanduser().resolve()
+    candidate = resolved
+    root = resolved
+    while candidate.parent.name == WorkflowConfig.SUBWORKFLOWS_DIR_NAME:
+        enclosing = candidate.parent.parent
+        candidate = enclosing
+        if any(
+            (enclosing / marker).is_dir()
+            for marker in (
+                WorkflowConfig.RUNTIME_DIR_NAME,
+                "explorations",
+                "workspaces",
+                "knowledge",
+            )
+        ):
+            root = enclosing
+    return root
 
 
 def resolve_session_sibling_root(session_directory: Path) -> Path:

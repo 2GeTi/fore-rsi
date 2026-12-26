@@ -16,6 +16,7 @@ from pathlib import Path
 from time import monotonic
 from typing import TYPE_CHECKING, Any
 
+from forersi.agent_runtimes.session_profiles import export_session_account_profile_specs
 from forersi.config import WorkflowConfig
 from forersi.reporting import BASELINE_ID
 from forersi.utils.prompt_renderer import merge_prompts
@@ -1081,6 +1082,12 @@ def build_inner_launch_defaults(workflow: RsiDefaultWorkflow) -> dict[str, objec
     kb_paths = [str(kb.directory) for kb in extra_outer_kbs]
     for kb_path in kb_paths:
         cli_tokens.extend(["--knowledge", kb_path])
+    account_profile_specs = export_session_account_profile_specs(
+        workflow.session_directory,
+        fallback_specs=workflow.config.account_profiles,
+    )
+    for profile_spec in account_profile_specs:
+        cli_tokens.extend(["--account-profile", profile_spec])
     defaults: dict[str, object] = {
         "workflow": workflow_target,
         "output_dir": output_dir,
@@ -1096,6 +1103,8 @@ def build_inner_launch_defaults(workflow: RsiDefaultWorkflow) -> dict[str, objec
         defaults["skills"] = [skill.slug for skill in workflow.session_skills]
     if kb_paths:
         defaults["knowledge"] = [kb.slug for kb in extra_outer_kbs]
+    if account_profile_specs:
+        defaults["account_profiles"] = list(account_profile_specs)
     return defaults
 
 

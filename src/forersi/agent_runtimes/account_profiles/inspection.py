@@ -28,6 +28,8 @@ __all__ = [
     "AGY_FORCE_FILE_TOKEN_ENV",
     "AGY_UNIFIED_TOKEN_FILENAME",
     "AUTH_PROBE_CACHE_FILENAME",
+    "CLAUDE_CLOUD_FLAGS",
+    "CLAUDE_GATEWAY_VARS",
     "CLAUDE_SECRET_ENV_KEYS",
     "HARNESS_DIR_ENV_VAR",
     "ISOLATED_PROFILE_HARNESSES",
@@ -52,6 +54,7 @@ __all__ = [
     "read_json_dict",
     "resolve_harness_cli_installed",
     "resolve_host_home",
+    "state_root_for_home",
 ]
 
 AUTH_PROBE_CACHE_FILENAME = "auth_probe_cache.json"
@@ -178,6 +181,23 @@ def resolve_host_home(home: Path | None = None) -> Path:
     return candidate
 
 
+def state_root_for_home(home: Path | None = None) -> Path:
+    """Return `<user_state_dir>` for the active host home, or `home`'s isolated state directory."""
+    if home is None:
+        return user_state_dir()
+    resolved_home = resolve_host_home(home)
+    host_home = resolve_host_home(None)
+    same_as_host = resolved_home == host_home
+    if not same_as_host:
+        with suppress(OSError):
+            same_as_host = resolved_home.resolve() == host_home.resolve()
+    if same_as_host:
+        return user_state_dir()
+    if os.name == "nt":
+        return resolved_home / "AppData" / "Local" / "forersi"
+    return resolved_home / ".local" / "state" / "forersi"
+
+
 def default_harness_config_dir(harness_key: str, *, home: Path | None = None) -> Path:
     """Return the baseline host configuration directory for `harness_key` without profile overrides."""
     normalized = normalize_budget_harness_key(harness_key)
@@ -188,7 +208,7 @@ def default_harness_config_dir(harness_key: str, *, home: Path | None = None) ->
         env_path = Path(env_value).expanduser()
         with suppress(OSError):
             resolved_env = env_path.resolve()
-            profiles_root = (user_state_dir() / "account_profiles").resolve()
+            profiles_root = (state_root_for_home(home) / "account_profiles").resolve()
             # Launch and credential checks may already have resolved the host home.
             # Only an alternate home confines the caller to paths beneath that home.
             if not resolved_env.is_relative_to(profiles_root) and (
@@ -204,7 +224,7 @@ def find_claude_cli(home: Path | None = None) -> Path | None:
     """Locate the `claude` executable, honoring `$FORERSI_CLAUDE_EXECUTABLE` when configured."""
     if launcher := os.environ.get("FORERSI_CLAUDE_EXECUTABLE", "").strip():
         return resolve_cli_executable(os.path.expanduser(launcher))
-    resolved_home = (home or Path.home()).expanduser()
+    resolved_home = resolve_host_home(home)
     return find_installed_cli(
         "claude", resolved_home / ".local/bin" / ("claude.exe" if os.name == "nt" else "claude")
     )
@@ -223,7 +243,7 @@ def find_pi_cli(home: Path | None = None) -> Path | None:
 def resolve_harness_cli_installed(harness_key: str, *, home: Path | None = None) -> bool:
     """Return whether the native CLI executable for `harness_key` is installed locally."""
     normalized = normalize_budget_harness_key(harness_key)
-    resolved_home = (home or Path.home()).expanduser()
+    resolved_home = resolve_host_home(home)
     if normalized == "antigravity":
         from forersi.agent_runtimes.antigravity.auth_gate import default_agy_installed_path
 
@@ -552,21 +572,20 @@ def _inspect_agy_profile_directory(
         email = _read_agy_cli_dir_log_email(config_dir)
 
     if is_default and not has_oauth:
-        state_dir = (resolved_home / ".local/state/forersi") if explicit_home else user_state_dir()
+        state_dir = state_root_for_home(resolved_home if explicit_home else None)
         agy_stamp = read_json_dict(state_dir / "agy_headless_auth.json")
         probe_cache = read_json_dict(state_dir / AUTH_PROBE_CACHE_FILENAME)
-        norm_cfg = os.path.normcase(str(config_dir.expanduser()))
+        resolved_cfg = config_dir.expanduser()
+        with suppress(OSError):
+            resolved_cfg = resolved_cfg.resolve()
+        norm_cfg = os.path.normcase(str(resolved_cfg))
         default_statuses = {
             entry.get("status")
             for key, entry in agy_stamp.items()
             if isinstance(entry, Mapping)
             and ("::" not in str(key) or str(key).endswith(f"::{norm_cfg}"))
         }
-        has_probe_hit = any(
-            str(key).startswith(("agy:default:", "agy:/", "agy:\\"))
-            or (str(key).startswith("agy:") and "::" not in str(key))
-            for key in probe_cache
-        )
+        has_probe_hit = any(_is_default_agy_probe_cache_key(str(key)) for key in probe_cache)
         if "unauthenticated" not in default_statuses and (
             "ok" in default_statuses or has_probe_hit
         ):
@@ -593,6 +612,18 @@ def _inspect_agy_profile_directory(
         digest,
         quota_seed,
     )
+
+
+def _is_default_agy_probe_cache_key(raw_key: str) -> bool:
+    """Return `True` only for `agy:default:<exe>` or legacy un-namespaced `agy:<exe_path>` keys."""
+    if not raw_key.startswith("agy:"):
+        return False
+    if raw_key.startswith("agy:default:"):
+        return True
+    rest = raw_key.removeprefix("agy:")
+    if rest.startswith(("/", "\\")):
+        return True
+    return len(rest) >= 3 and rest[0].isalpha() and rest[1] == ":" and rest[2] in ("/", "\\")
 
 
 def _read_agy_cli_dir_log_email(config_dir: Path) -> str:

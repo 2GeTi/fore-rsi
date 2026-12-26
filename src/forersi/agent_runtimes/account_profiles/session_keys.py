@@ -17,18 +17,21 @@ from __future__ import annotations
 
 import json
 import os
+import random
 import re
+import threading
 import time
 import zlib
-from collections.abc import Iterable, Mapping, Sequence
-from contextlib import suppress
+from collections import OrderedDict
+from collections.abc import Generator, Iterable, Mapping, Sequence
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
-from typing import Literal
+from typing import BinaryIO, Literal, cast
 
-from forersi.config import WorkflowConfig, user_state_dir
-from forersi.utils.paths import write_private_text
+from forersi.config import WorkflowConfig
+from forersi.utils.paths import try_lock_file_nonblocking, unlock_file, write_private_text
 from forersi.workflow_runtimes.task_state import normalize_budget_harness_key
 
 from .inspection import (
@@ -36,6 +39,7 @@ from .inspection import (
     PI_AMBIENT_KEY_ENV_VARS,
     default_harness_config_dir,
     read_json_dict,
+    state_root_for_home,
 )
 from .provisioning import (
     HARNESS_AMBIENT_API_KEYS,
@@ -51,22 +55,31 @@ __all__ = [
     "SessionApiKeyEntry",
     "SessionAuthMode",
     "SessionAuthSnapshot",
+    "candidate_session_harness_dirs",
     "clear_session_auth_override",
     "configure_session_api_keys",
     "configure_session_oauth_mode",
     "describe_session_auth",
+    "deterministic_member_slot_index",
     "evict_api_key_probe_cache",
     "has_explicit_env_credentials",
     "infer_enclosing_session_dir",
+    "invalidate_cached_private_json",
+    "match_seat_assignment",
     "materialize_session_key_home",
+    "mutate_locked_private_json",
+    "normalize_member_base_seat",
+    "parse_member_seat_and_generation",
     "parse_session_api_keys_input",
     "quarantine_session_api_key",
+    "read_cached_private_json",
     "resolve_owning_pool_session_dir",
     "select_ephemeral_session_api_key",
     "select_member_session_api_key",
     "session_harness_dir",
     "session_key_launch_overrides",
     "session_member_credential_tag",
+    "split_member_reference",
 ]
 
 type SessionAuthMode = Literal["default", "oauth", "api_key"]
@@ -107,7 +120,7 @@ _PI_PROVIDER_ALIASES: dict[str, str] = {
     "openai-codex": "openai",
     "claude": "anthropic",
 }
-_MEMBER_SLOT_SUFFIX_RE = re.compile(r"-(\d+)(?:-\d+)?$")
+_SINGLETON_ENTRY_PREFIXES: frozenset[str] = frozenset({"coordinator", "lead"})
 _WORKGROUP_SLOT_OFFSETS: dict[str, int] = {
     "global": 0,
     "explorers": 0,
@@ -119,7 +132,13 @@ _WORKGROUP_SLOT_OFFSETS: dict[str, int] = {
     "watchdogs": 3,
     "auditors": 3,
 }
-_SESSION_POOL_FILE_CACHE: dict[Path, tuple[int, int, dict[str, object] | list[object] | None]] = {}
+_MAX_PRIVATE_JSON_CACHE_ENTRIES = 256
+_PRIVATE_JSON_LOCK = threading.Lock()
+_PRIVATE_JSON_CACHE: OrderedDict[Path, tuple[int, int, dict[str, object] | list[object] | None]] = (
+    OrderedDict()
+)
+_PRIVATE_JSON_WRITER_LOCKS_GUARD = threading.Lock()
+_PRIVATE_JSON_WRITER_LOCKS: OrderedDict[Path, threading.RLock] = OrderedDict()
 
 
 @dataclass(frozen=True, slots=True)
@@ -220,24 +239,31 @@ def parse_session_api_keys_input(
 
 def configure_session_oauth_mode(harness_key: str, session_directory: Path) -> None:
     """Switch `session_directory` live to OAuth / saved account profile mode on `harness_key`."""
-    target_dir = session_harness_dir(harness_key, session_directory)
+    normalized = normalize_budget_harness_key(harness_key)
+    owning_session = resolve_owning_pool_session_dir(
+        normalized,
+        session_directory,
+        prefer_enclosing_root=True,
+    )
+    target_dir = session_harness_dir(normalized, owning_session)
     target_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     pool_file = target_dir / SESSION_API_KEYS_FILENAME
     write_private_text(
         pool_file,
         json.dumps({"mode": "oauth", "keys": []}, ensure_ascii=False, indent=2) + "\n",
     )
-    _SESSION_POOL_FILE_CACHE.pop(pool_file, None)
+    invalidate_cached_private_json(pool_file)
     (target_dir / SESSION_SINGLE_API_KEY_FILENAME).unlink(missing_ok=True)
 
 
 def clear_session_auth_override(harness_key: str, session_directory: Path) -> None:
-    """Remove session-local `api_keys.json` / `api_key` overrides on `harness_key`."""
-    target_dir = session_harness_dir(harness_key, session_directory)
-    pool_file = target_dir / SESSION_API_KEYS_FILENAME
-    pool_file.unlink(missing_ok=True)
-    _SESSION_POOL_FILE_CACHE.pop(pool_file, None)
-    (target_dir / SESSION_SINGLE_API_KEY_FILENAME).unlink(missing_ok=True)
+    """Remove session-local `api_keys.json` / `api_key` overrides across owning session ancestors."""
+    normalized = normalize_budget_harness_key(harness_key)
+    for target_dir in candidate_session_harness_dirs(normalized, session_directory):
+        pool_file = target_dir / SESSION_API_KEYS_FILENAME
+        pool_file.unlink(missing_ok=True)
+        invalidate_cached_private_json(pool_file)
+        (target_dir / SESSION_SINGLE_API_KEY_FILENAME).unlink(missing_ok=True)
 
 
 def configure_session_api_keys(
@@ -251,6 +277,11 @@ def configure_session_api_keys(
 ) -> tuple[SessionApiKeyEntry, ...]:
     """Persist 1+ slot-pinned API keys (`0o600`) for `(harness_key, session_directory)`."""
     normalized = normalize_budget_harness_key(harness_key)
+    owning_session = resolve_owning_pool_session_dir(
+        normalized,
+        session_directory,
+        prefer_enclosing_root=True,
+    )
     raw_tokens = [
         item.raw_token if isinstance(item, SessionApiKeyEntry) else str(item).strip()
         for item in keys
@@ -259,11 +290,11 @@ def configure_session_api_keys(
         normalized,
         " ".join(token for token in raw_tokens if token),
         default_model=default_model,
-        session_directory=session_directory,
+        session_directory=owning_session,
     )
-    target_dir = session_harness_dir(normalized, session_directory)
+    target_dir = session_harness_dir(normalized, owning_session)
     target_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-    existing_pool = _read_cached_pool_json(target_dir / SESSION_API_KEYS_FILENAME)
+    existing_pool = read_cached_private_json(target_dir / SESSION_API_KEYS_FILENAME)
     preserved_assignments: dict[str, int | str] = {}
     if assignments is not None:
         preserved_assignments = dict(assignments)
@@ -293,7 +324,7 @@ def configure_session_api_keys(
 
     pool_file = target_dir / SESSION_API_KEYS_FILENAME
     write_private_text(pool_file, json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
-    _SESSION_POOL_FILE_CACHE.pop(pool_file, None)
+    invalidate_cached_private_json(pool_file)
     (target_dir / SESSION_SINGLE_API_KEY_FILENAME).unlink(missing_ok=True)
     return parsed
 
@@ -315,11 +346,11 @@ def describe_session_auth(
         else ""
     )
 
-    for harness_dir in _candidate_session_harness_dirs(normalized, session_directory):
+    for harness_dir in candidate_session_harness_dirs(normalized, session_directory):
         pool_file = harness_dir / SESSION_API_KEYS_FILENAME
         if pool_file.is_file():
             _ensure_private_permissions(pool_file)
-            raw_pool = _read_cached_pool_json(pool_file)
+            raw_pool = read_cached_private_json(pool_file)
             if isinstance(raw_pool, list):
                 entries = _parse_stored_key_list(
                     normalized, raw_pool, inferred_pi_provider=inferred_pi_provider
@@ -395,6 +426,112 @@ def describe_session_auth(
     return SessionAuthSnapshot(normalized, "default", (), (), {}, {}, "none")
 
 
+def split_member_reference(raw_name: str | None) -> tuple[str, str]:
+    """Split `<member>`, `<workgroup>/<member>`, or `<subworkflow>/<workgroup>/<member>` into `(workgroup, member)`."""
+    cleaned = (raw_name or "").strip()
+    if not cleaned:
+        return ("", "")
+    if "/" not in cleaned:
+        return ("", cleaned)
+    parts = [part.strip() for part in cleaned.split("/") if part.strip()]
+    if not parts:
+        return ("", "")
+    if len(parts) == 1:
+        return ("", parts[0])
+    return (parts[-2], parts[-1])
+
+
+def parse_member_seat_and_generation(agent_name: str) -> tuple[str, int, int]:
+    """Parse `agent_name` into `(role_prefix, seat_number, generation)` (`explorer-9-2` -> `('explorer', 9, 2)`)."""
+    _, bare_agent = split_member_reference(agent_name)
+    cleaned = bare_agent or agent_name.strip()
+    parts = cleaned.split("-")
+    if len(parts) >= 3 and parts[-2].isdecimal() and parts[-1].isdecimal():
+        prefix = "-".join(parts[:-2])
+        if prefix:
+            return (prefix, int(parts[-2]), int(parts[-1]))
+    if len(parts) >= 2 and parts[-1].isdecimal():
+        prefix = "-".join(parts[:-1])
+        if prefix:
+            return (prefix, int(parts[-1]), 1)
+    return (cleaned, 0, 1)
+
+
+def normalize_member_base_seat(workgroup_name: str, agent_name: str) -> tuple[str, str, str, str]:
+    """Normalize `(workgroup_name, agent_name)` into `(clean_group, clean_agent, base_agent, base_full_seat)`.
+
+    Uses `split_member_reference` and `parse_member_seat_and_generation` in this module as the
+    single authority (re-exported by `usage_store`) so rotated generations (`explorer-1-2` ->
+    `explorer-1`, `coordinator-2` -> `coordinator`) inherit their predecessor's pinned credential
+    and warm cloud KV cache.
+    """
+    ref_group, bare_agent = split_member_reference(agent_name)
+    clean_group = (workgroup_name.strip() or ref_group).lower()
+    clean_agent = (bare_agent or agent_name.strip()).lower()
+    prefix, seat, _ = parse_member_seat_and_generation(clean_agent)
+    if prefix in _SINGLETON_ENTRY_PREFIXES or (clean_group == "global" and "-" not in prefix):
+        base_agent = prefix
+    elif seat > 0:
+        base_agent = f"{prefix}-{seat}"
+    else:
+        base_agent = clean_agent
+    base_full_seat = f"{clean_group}/{base_agent}" if clean_group else base_agent
+    return (clean_group, clean_agent, base_agent, base_full_seat)
+
+
+def deterministic_member_slot_index(clean_group: str, base_agent: str) -> int:
+    """Compute a stable non-negative slot hash index for `(clean_group, base_agent)`."""
+    group_offset = _WORKGROUP_SLOT_OFFSETS.get(clean_group)
+    if group_offset is None:
+        group_offset = zlib.crc32(clean_group.encode())
+    _, seat, _ = parse_member_seat_and_generation(base_agent)
+    if seat > 0 and base_agent not in _SINGLETON_ENTRY_PREFIXES:
+        slot_zero_based = max(0, seat - 1)
+    elif base_agent in _SINGLETON_ENTRY_PREFIXES:
+        slot_zero_based = 0
+    else:
+        slot_zero_based = zlib.crc32(base_agent.encode())
+    return group_offset + slot_zero_based
+
+
+def match_seat_assignment[T](
+    assignments: Mapping[str, T],
+    *,
+    clean_group: str,
+    clean_agent: str,
+    base_agent: str,
+    base_full_seat: str,
+    session_scope: str = "",
+) -> T | None:
+    """Look up the most specific explicit assignment matching a member seat, role, or group."""
+    if not assignments:
+        return None
+    full_exact = f"{clean_group}/{clean_agent}" if clean_group else clean_agent
+    role_prefix = parse_member_seat_and_generation(base_agent)[0]
+    scoped_selectors = (
+        (
+            f"{session_scope}:{full_exact}",
+            f"{session_scope}:{base_full_seat}",
+            f"{session_scope}:{clean_agent}",
+            f"{session_scope}:{base_agent}",
+        )
+        if session_scope
+        else ()
+    )
+    for selector in (
+        *scoped_selectors,
+        full_exact,
+        base_full_seat,
+        clean_agent,
+        base_agent,
+        role_prefix,
+        clean_group,
+    ):
+        if selector and selector in assignments:
+            return assignments[selector]
+    return None
+
+
 def select_member_session_api_key(
     harness_key: str,
     workflow_directory: Path | None,
@@ -412,14 +549,18 @@ def select_member_session_api_key(
     if snapshot.mode != "api_key" or not snapshot.healthy_keys:
         return None
 
-    clean_group = workgroup_name.strip().lower()
-    clean_agent = agent_name.strip().lower()
-    full_name = f"{clean_group}/{clean_agent}" if clean_group else clean_agent
-
-    for selector in (full_name, clean_agent, clean_group):
-        if not selector or selector not in snapshot.assignments:
-            continue
-        target = snapshot.assignments[selector]
+    clean_group, clean_agent, base_agent, base_full_seat = normalize_member_base_seat(
+        workgroup_name,
+        agent_name,
+    )
+    target = match_seat_assignment(
+        snapshot.assignments,
+        clean_group=clean_group,
+        clean_agent=clean_agent,
+        base_agent=base_agent,
+        base_full_seat=base_full_seat,
+    )
+    if target is not None:
         chosen: SessionApiKeyEntry | None = None
         if isinstance(target, int):
             if 0 <= target < len(snapshot.all_keys):
@@ -439,18 +580,7 @@ def select_member_session_api_key(
     if len(snapshot.all_keys) == 1:
         return snapshot.healthy_keys[0]
 
-    group_offset = _WORKGROUP_SLOT_OFFSETS.get(clean_group)
-    if group_offset is None:
-        group_offset = zlib.crc32(clean_group.encode())
-    slot_match = _MEMBER_SLOT_SUFFIX_RE.search(clean_agent)
-    if slot_match is not None:
-        slot_zero_based = max(0, int(slot_match.group(1)) - 1)
-    elif clean_agent in {"coordinator", "lead"}:
-        slot_zero_based = 0
-    else:
-        slot_zero_based = zlib.crc32(clean_agent.encode())
-
-    slot_hash = group_offset + slot_zero_based
+    slot_hash = deterministic_member_slot_index(clean_group, base_agent)
     primary = snapshot.all_keys[slot_hash % len(snapshot.all_keys)]
     if primary.fingerprint not in snapshot.disabled_keys:
         return primary
@@ -540,7 +670,7 @@ def materialize_session_key_home(
     base_root = (
         session_harness_dir(normalized, session_directory)
         if session_directory is not None
-        else (user_state_dir() / "account_profiles" / normalized / "ephemeral-key-slots")
+        else (state_root_for_home() / "account_profiles" / normalized / "ephemeral-key-slots")
     )
     slot_dir = (base_root / "key-slots" / f"slot-{entry.fingerprint}").resolve()
     slot_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -673,33 +803,66 @@ def quarantine_session_api_key(
     return bool(refreshed.healthy_keys)
 
 
-def evict_api_key_probe_cache() -> None:
+def evict_api_key_probe_cache(*, home: Path | None = None) -> None:
     """Clear cached 1-token probe digests so subsequent auth checks query fresh provider status."""
-    cache_file = user_state_dir() / "account_profiles" / API_KEY_PROBE_CACHE_FILENAME
+    cache_file = state_root_for_home(home) / "account_profiles" / API_KEY_PROBE_CACHE_FILENAME
     with suppress(OSError):
         cache_file.unlink(missing_ok=True)
 
 
-def resolve_owning_pool_session_dir(normalized_harness: str, session_directory: Path) -> Path:
-    """Return the session directory (child or enclosing root) that owns `api_keys.json`."""
-    for harness_dir in _candidate_session_harness_dirs(normalized_harness, session_directory):
-        if (harness_dir / SESSION_API_KEYS_FILENAME).is_file() or (
-            harness_dir / SESSION_SINGLE_API_KEY_FILENAME
-        ).is_file():
+def resolve_owning_pool_session_dir(
+    normalized_harness: str,
+    session_directory: Path,
+    *,
+    filenames: Sequence[str] = (SESSION_API_KEYS_FILENAME, SESSION_SINGLE_API_KEY_FILENAME),
+    prefer_enclosing_root: bool = False,
+) -> Path:
+    """Return the session directory (authoritative outer/enclosing root or child) owning `filenames`."""
+    candidates = candidate_session_harness_dirs(normalized_harness, session_directory)
+    search_order = tuple(reversed(candidates)) if prefer_enclosing_root else tuple(candidates)
+    for harness_dir in search_order:
+        if any((harness_dir / name).is_file() for name in filenames):
             return harness_dir.parent.parent.parent
+    if prefer_enclosing_root and candidates:
+        return candidates[-1].parent.parent.parent
     return session_directory.expanduser().resolve()
 
 
-# -------------------------------------------------------------------------
-# Internal key parsing and mtime-cached JSON helpers
-# -------------------------------------------------------------------------
+def _resolve_coupled_outer_session_dir(session_directory: Path) -> Path | None:
+    """Follow `<session>/runtime/parent_outer_session.json` to a live/local outer RSI session."""
+    pointer_path = session_directory / WorkflowConfig.RUNTIME_DIR_NAME / "parent_outer_session.json"
+    if not pointer_path.is_file():
+        return None
+    raw_pointer = read_cached_private_json(pointer_path)
+    if not isinstance(raw_pointer, Mapping):
+        return None
+    resolved_inner = session_directory.resolve()
+    output_root = resolved_inner.parent
+    for key in ("directory", "name"):
+        raw_ref = str(raw_pointer.get(key) or "").strip()
+        if not raw_ref or raw_ref in {".", ".."}:
+            continue
+        normalized_ref = raw_ref.replace("\\", "/").rstrip("/")
+        direct = Path(raw_ref).expanduser()
+        if ("/" in normalized_ref or direct.is_absolute()) and direct.is_dir():
+            resolved_direct = direct.resolve()
+            if resolved_direct != resolved_inner:
+                return resolved_direct
+        leaf = normalized_ref.rsplit("/", 1)[-1].strip()
+        if not leaf or leaf in {".", ".."}:
+            continue
+        for candidate_parent in (output_root, output_root.parent / "coupled_inner" / "outputs"):
+            sibling = candidate_parent / leaf
+            if sibling.is_dir() and (resolved_sib := sibling.resolve()) != resolved_inner:
+                return resolved_sib
+    return None
 
 
-def _candidate_session_harness_dirs(
+def candidate_session_harness_dirs(
     normalized_harness: str,
     workflow_directory: Path | None,
 ) -> list[Path]:
-    """Walk `workflow_directory` and up to 3 enclosing `<root>/subworkflows/<name>` ancestors."""
+    """Walk `workflow_directory`, `<root>/subworkflows/<name>` ancestors, and coupled outer RSI session."""
     candidates: list[Path] = []
     if workflow_directory is None:
         return candidates
@@ -712,7 +875,132 @@ def _candidate_session_harness_dirs(
             if current.parent.name != WorkflowConfig.SUBWORKFLOWS_DIR_NAME:
                 break
             current = current.parent.parent
+        if (outer_dir := _resolve_coupled_outer_session_dir(current)) is not None:
+            outer_target = session_harness_dir(normalized_harness, outer_dir)
+            if outer_target not in candidates:
+                candidates.append(outer_target)
     return candidates
+
+
+def read_cached_private_json(path: Path) -> dict[str, object] | list[object] | None:
+    """Read a `0o600` session JSON file in `<0.05ms` via a bounded `(st_mtime_ns, st_size)` LRU cache."""
+    try:
+        st = path.stat()
+    except OSError:
+        invalidate_cached_private_json(path)
+        return None
+    sig = (st.st_mtime_ns, st.st_size)
+    with _PRIVATE_JSON_LOCK:
+        if (cached := _PRIVATE_JSON_CACHE.get(path)) and cached[:2] == sig:
+            _PRIVATE_JSON_CACHE.move_to_end(path)
+            return cached[2]
+    parsed: dict[str, object] | list[object] | None = None
+    with suppress(OSError, UnicodeError, json.JSONDecodeError):
+        loaded = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(loaded, dict | list):
+            parsed = loaded
+    with _PRIVATE_JSON_LOCK:
+        _PRIVATE_JSON_CACHE[path] = (*sig, parsed)
+        _PRIVATE_JSON_CACHE.move_to_end(path)
+        while len(_PRIVATE_JSON_CACHE) > _MAX_PRIVATE_JSON_CACHE_ENTRIES:
+            _PRIVATE_JSON_CACHE.popitem(last=False)
+    return parsed
+
+
+def invalidate_cached_private_json(path: Path) -> None:
+    """Evict `path` from the shared bounded private-JSON stat cache."""
+    with _PRIVATE_JSON_LOCK:
+        _PRIVATE_JSON_CACHE.pop(path, None)
+
+
+def _writer_lock_for_path(target_file: Path) -> threading.RLock:
+    """Return a bounded per-file thread `RLock` without blocking `_PRIVATE_JSON_LOCK` readers."""
+    key = target_file
+    with suppress(OSError):
+        key = target_file.resolve()
+    with _PRIVATE_JSON_WRITER_LOCKS_GUARD:
+        lock = _PRIVATE_JSON_WRITER_LOCKS.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _PRIVATE_JSON_WRITER_LOCKS[key] = lock
+            while len(_PRIVATE_JSON_WRITER_LOCKS) > _MAX_PRIVATE_JSON_CACHE_ENTRIES:
+                _PRIVATE_JSON_WRITER_LOCKS.popitem(last=False)
+        else:
+            _PRIVATE_JSON_WRITER_LOCKS.move_to_end(key)
+        return lock
+
+
+@contextmanager
+def mutate_locked_private_json(
+    target_file: Path,
+    *,
+    timeout_seconds: float = 2.5,
+) -> Generator[dict[str, object]]:
+    """Atomically read-modify-write `target_file` (`0o600`) under per-file thread + OS file lock.
+
+    Called off the `asyncio` event loop (`asyncio.to_thread` or synchronous CLI startup) by
+    `session_profiles` (`oauth_profiles.json`) and session auth writers. Yields a mutable JSON
+    dictionary copy, persists `0o600` UTF-8 JSON only when modified or absent, and updates
+    `_PRIVATE_JSON_CACHE` under `<1us` `_PRIVATE_JSON_LOCK` without holding `_PRIVATE_JSON_LOCK`
+    across lock spin-waits, disk I/O, or caller computations.
+
+    Locking & rollback flow:
+        acquire per-path thread RLock (bounded by `timeout_seconds`)
+          --> open `.<name>.lock` & spin `try_lock_file_nonblocking` up to monotonic `deadline`
+              +-- [timeout] --> unlock/close handle, release per-path RLock, raise `TimeoutError`
+              +-> read `before` --> yield mutable `payload`
+                    +-- [caller raises] --> skip disk write, unlock OS lock & per-path RLock
+                    +-> [changed / missing] --> `write_private_text` (`0o600`)
+                                            --> brief `_PRIVATE_JSON_LOCK` cache update
+    """
+    target_file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    lock_file = target_file.parent / f".{target_file.name}.lock"
+    bounded_timeout = max(0.05, timeout_seconds)
+    deadline = time.monotonic() + bounded_timeout
+    writer_lock = _writer_lock_for_path(target_file)
+    if not writer_lock.acquire(timeout=bounded_timeout):
+        raise TimeoutError(f"Timed out acquiring in-process writer lock for {target_file}")
+    try:
+        handle = cast(BinaryIO, lock_file.open("a+b"))
+        locked = False
+        try:
+            while not (locked := try_lock_file_nonblocking(handle)):
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(f"Timed out acquiring file lock for {target_file}")
+                time.sleep(random.uniform(0.005, 0.015))
+            before = dict(read_json_dict(target_file))
+            payload = json.loads(json.dumps(before))
+            yield payload
+            if payload != before or not target_file.is_file():
+                write_private_text(
+                    target_file,
+                    json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
+                )
+                with suppress(OSError):
+                    st = target_file.stat()
+                    cached_copy = dict(payload)
+                    with _PRIVATE_JSON_LOCK:
+                        _PRIVATE_JSON_CACHE[target_file] = (
+                            st.st_mtime_ns,
+                            st.st_size,
+                            cached_copy,
+                        )
+                        _PRIVATE_JSON_CACHE.move_to_end(target_file)
+                        while len(_PRIVATE_JSON_CACHE) > _MAX_PRIVATE_JSON_CACHE_ENTRIES:
+                            _PRIVATE_JSON_CACHE.popitem(last=False)
+        finally:
+            try:
+                if locked:
+                    unlock_file(handle)
+            finally:
+                handle.close()
+    finally:
+        writer_lock.release()
+
+
+# -------------------------------------------------------------------------
+# Internal key parsing helpers
+# -------------------------------------------------------------------------
 
 
 def _load_env_key_pool(
@@ -902,25 +1190,6 @@ def _infer_pi_default_provider(
     if mapped_default in _PI_SUPPORTED_PROVIDERS:
         return "moonshot" if mapped_default.startswith("moonshot") else mapped_default
     return ""
-
-
-def _read_cached_pool_json(path: Path) -> dict[str, object] | list[object] | None:
-    """Read `api_keys.json` in `<0.05ms` via `(st_mtime_ns, st_size)` cache."""
-    try:
-        st = path.stat()
-    except OSError:
-        _SESSION_POOL_FILE_CACHE.pop(path, None)
-        return None
-    sig = (st.st_mtime_ns, st.st_size)
-    if (cached := _SESSION_POOL_FILE_CACHE.get(path)) and cached[:2] == sig:
-        return cached[2]
-    parsed: dict[str, object] | list[object] | None = None
-    with suppress(OSError, UnicodeError, json.JSONDecodeError):
-        loaded = json.loads(path.read_text(encoding="utf-8"))
-        if isinstance(loaded, dict | list):
-            parsed = loaded
-    _SESSION_POOL_FILE_CACHE[path] = (*sig, parsed)
-    return parsed
 
 
 def _normalize_assignments_dict(raw_assignments: object) -> dict[str, int | str]:

@@ -67,6 +67,8 @@ class AgentMemberSnapshot:
     tool_calls: int = 0
     compaction_events: int = 0
     rotation_recommended: bool = False
+    account_profile: str | None = None
+    account_label: str | None = None
 
     @property
     def item_id(self) -> str | None:
@@ -454,6 +456,18 @@ def build_agent_team_snapshot(
                     else 0
                 ),
                 rotation_recommended=bool(raw.get("rotation_recommended")),
+                account_profile=(
+                    str(raw["account_profile"]).strip()
+                    if isinstance(raw.get("account_profile"), str)
+                    and str(raw["account_profile"]).strip()
+                    else None
+                ),
+                account_label=(
+                    str(raw["account_label"]).strip()
+                    if isinstance(raw.get("account_label"), str)
+                    and str(raw["account_label"]).strip()
+                    else None
+                ),
             )
         )
 

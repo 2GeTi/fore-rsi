@@ -37,6 +37,7 @@ from forersi.agent_runtimes.ephemeral import (
     terminate_ephemeral_tree,
 )
 from forersi.agent_runtimes.installation import get_or_install_cli
+from forersi.agent_runtimes.session_profiles import select_ephemeral_session_oauth_profile
 
 if TYPE_CHECKING:
     from forersi.agent_runtimes.windows_job import WindowsProcessJob
@@ -377,7 +378,10 @@ class AntigravityAgentRuntime(AgentRuntime):
         profile_overrides = (
             {}
             if adc_auth.lower() == "true"
-            else harness_launch_environment_overrides("antigravity")
+            else harness_launch_environment_overrides(
+                "antigravity",
+                profile_id=self.resolve_member_oauth_profile_id(),
+            )
         )
         return {
             "HERDR_AGENT": self.harness_name,
@@ -577,7 +581,13 @@ class AntigravityAgentRuntime(AgentRuntime):
                 host_gem / "antigravity" / "conversations",
             )
         else:
-            candidate_stores = (resolve_profile_config_dir("antigravity") / "conversations",)
+            candidate_stores = (
+                resolve_profile_config_dir(
+                    "antigravity",
+                    self.resolve_member_oauth_profile_id(),
+                )
+                / "conversations",
+            )
         has_active_db = any(
             (store_dir / f"{saved_id}{suffix}").is_file()
             for store_dir in candidate_stores
@@ -1446,6 +1456,7 @@ class AntigravityAgentRuntime(AgentRuntime):
         read_only: bool = False,
         auto_compact_tokens: int = AgentConfig.AUTO_COMPACT_TOKENS,
         context_scope_root: Path | None = None,
+        profile_id: str | None = None,
     ) -> EphemeralSubagentResult:
         """Execute `agy --print --output-format json` and clean up transient host conversations."""
         model_args = resolve_agy_model_args(model, effort)
@@ -1460,15 +1471,31 @@ class AntigravityAgentRuntime(AgentRuntime):
             auto_compact_tokens=auto_compact_tokens,
         )
         if os.environ.get("AGY_ADC_AUTH", "").strip().lower() != "true":
+            shard_seed = f"{cwd}:{prompt[:256]}"
             auth_mode, key_entry, session_dir = select_ephemeral_session_api_key(
                 "antigravity",
                 (context_scope_root, cwd, *extra_directories),
-                shard_seed=f"{cwd}:{prompt[:256]}",
+                shard_seed=shard_seed,
                 default_model=resolved_model,
+            )
+            effective_profile = (
+                profile_id
+                if profile_id is not None
+                else (
+                    select_ephemeral_session_oauth_profile(
+                        "antigravity",
+                        (context_scope_root, cwd, *extra_directories),
+                        shard_seed=shard_seed,
+                        default_model=resolved_model,
+                    )[0]
+                    if key_entry is None
+                    else None
+                )
             )
             environment = apply_harness_profile_environment(
                 "antigravity",
                 environment,
+                profile_id=effective_profile,
                 extra_overrides=session_key_launch_overrides(
                     "antigravity",
                     session_dir,

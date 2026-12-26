@@ -312,15 +312,29 @@ ForeRSI tracks session spend separately from provider account balances so you ca
 
 In a running or resumable local session, focus `Work progress` and press `b` or `a` to open the Accounts & Budgets panel (completed root sessions and `--ssh` mirrors skip local balance queries):
 
-- Directory-isolated profiles and Desktop import: Clicking add-account under Antigravity, Codex, Claude Code, or Pi runs native CLI login inside an isolated profile directory without overwriting host-wide credentials. Antigravity profiles store file-backed CLI OAuth tokens separately from the Desktop `Antigravity.app` Keychain while sharing SSH config, global skills, and conversation history, so you can keep one account signed in on Desktop while ForeRSI runs or rotates across other saved CLI accounts. Whenever Desktop `Antigravity.app` is signed into an account not yet saved or active in ForeRSI, the Antigravity section offers a one-click import or switch action without opening a browser login flow. Profiles activate once added or selected, and running agents switch between turns while keeping their conversation history.
-- Active and backup quota windows: Displays rolling remaining percentages and reset timestamps (with weekly windows listed first) for both the active account and every saved backup account on Antigravity, Codex, and Claude Code, plus live API balances or configured provider status on Pi.
-- Cached queries: Readings cache locally per profile for 5 minutes with zero background polling while closed; click the refresh button inside the panel to re-query active and backup accounts together.
+- Directory-isolated profiles and Desktop import: Clicking `[+ Account]` under Antigravity, Codex, Claude Code, or Pi runs native CLI login inside an isolated profile directory without overwriting host-wide credentials. Antigravity profiles store file-backed CLI OAuth tokens separately from the Desktop `Antigravity.app` Keychain while sharing SSH config and global skills, so you can keep one account signed in on Desktop while ForeRSI runs other saved CLI accounts. Whenever Desktop `Antigravity.app` is signed into an account not yet saved or active in ForeRSI, the Antigravity row offers a one-click import or switch button without opening a browser. Isolated profiles on Antigravity, Codex, Claude Code, and Pi share local conversation directories across saved CLI accounts, so switching accounts between turns resumes existing local conversations in place. ForeRSI opens a fresh Turn-1 handoff only when a local conversation file is absent after a host or directory migration.
+- Active and backup quota windows: Displays remaining percentages, reset timestamps (with weekly windows listed first), and bound member seats for both the primary account and every saved profile on Antigravity, Codex, and Claude Code, plus live API balances or configured provider status on Pi.
+- On-demand cached queries: Each profile's reading caches locally with a jittered five-minute cooldown and zero background polling, including profiles that return empty windows or await their first turn. Opening the panel displays cached snapshots from disk and refreshes only an expired primary account; click `[↻ Refresh]` to re-check all saved accounts sequentially with random stagger delays.
 
 Every backend row in Accounts & Budgets also includes an `[API Key]` toggle for session-scoped pay-as-you-go key pools (`<session>/runtime/harnesses/<agy|codex|claude|pi>/api_keys.json`, permissions `0600`):
 
 - Explicit authorization only: ForeRSI never falls back automatically from an exhausted OAuth subscription to a paid API key pool. Paid keys take effect only when you enter and apply them for that session (or pass `GEMINI_API_KEYS`, `OPENAI_API_KEYS`, `ANTHROPIC_API_KEYS`, or `PI_API_KEYS` on the command line), and clicking `[Use OAuth]` or `[Use Account]` switches the session back to local subscription or profile credentials on the next turn.
 - Deterministic slot pinning: When you supply multiple comma- or space-separated keys (on `pi`, prefix keys with the provider name when needed, such as `deepseek:sk-...`), each member slot binds deterministically to one key across turns. That keeps per-member prompt caches warm while multiplying per-key request and spend-rate ceilings.
 - 1-token generation check and cap quarantine: Applying keys or starting a session runs a concurrent 1-token generation check against each key rather than a quota-exempt model list check. Keys rejected with `401` (invalid key) or `403` (billing or permission denied) block the update with per-key diagnostics, while keys hitting a `429` monthly spending cap alongside healthy keys are quarantined into `disabled_keys` automatically so active slots use only verified keys.
+
+### Shard seats across multiple subscription accounts
+
+When two or more saved OAuth profiles are enabled for a session, ForeRSI distributes concurrent seats across distinct accounts and records sticky leases in `<session>/runtime/harnesses/<harness>/oauth_profiles.json`. Each base seat (`explorer-1` across `-2` and `-3` context rotations) stays on its leased account throughout an active multi-turn conversation so local transcripts and cloud prompt caches remain intact. When one account hits a `429` quota limit or expired login, only seats on that depleted bucket move to another enabled account while global `active.json` and healthy sibling seats stay untouched.
+
+Toggle `[✓ In pool]` on any saved profile row in Accounts & Budgets to add or remove accounts from the current session pool live, or pass `--account-profile` on launch or `forersi resume` to restrict the pool or pin a seat. Managed inner sessions launched by `rsi-default` inherit the outer session's account pool and seat pins automatically:
+
+```bash
+forersi --session multi-acct --harness agy \
+  --account-profile agy:explorers/explorer-1=alice@example.com \
+  --account-profile codex:default,bob@example.com
+```
+
+When assigning a fresh seat, ForeRSI prefers accounts whose weekly or short quota windows expire sooner so expiring allowances are used before reset. After an account crosses its seven-day reset and starts a new cycle, any active mid-node conversation finishes uninterrupted on that account before the seat yields to an earlier-expiring account at its next fresh conversation start.
 
 ### Run detached, reattach, and use elastic slots
 
@@ -352,7 +366,7 @@ While attached to a workspace, the left sidebar footer provides session lifecycl
 
 | Control or alert button | Action |
 | --- | --- |
-| `[|| Pause]` / `[▶ Resume]` | Pause new agent turns at a clean checkpoint while keeping healthy background experiments alive for seamless pickup on resume |
+| `[|| Pause]` / `[▶ Resume]` | Pause new agent turns at a clean checkpoint while keeping healthy background experiments alive so they continue directly on resume |
 | `[■ Terminate]` | Stop all active and background experiment processes, finalize the session, and write the closing report |
 | `[detach]` | Close the terminal viewer while keeping the workflow running in the background |
 | `[+2h & Resume]`, `[+$80 & Resume]`, `[+500M & Resume]` | Extend a reached runtime, USD, or token budget cap and resume in one click |
@@ -364,7 +378,7 @@ Pausing a session via `[|| Pause]` (or when a budget or API quota limit pauses e
 
 When a session pauses after reaching its active runtime, USD (default `$80`), or token budget cap, reopen `forersi --session nightly-run` and click one of the `+Resume` buttons in the top bar (or press `b` to set custom limits in Accounts & Budgets and resume); alternatively, run `forersi resume --session nightly-run` and ask the Coordinator in chat to raise the budget (note that CLI `--budget` applies only to `forersi check`).
 
-When Antigravity, Codex, Claude Code, or Pi hits a quota allowance or an expired OAuth grant on a saved profile, ForeRSI rotates to the next healthy saved account on that backend before shifting slots to fallback models. If no healthy backup account or fallback model remains, the session pauses in place while keeping each member's original name, conversation history, and active leases intact so resuming after an account switch or quota reset continues directly in the same member slots. Auto-resume defaults to off; when enabled via `--auto-resume-on-quota-reset` or the panel toggle, ForeRSI also recovers active members automatically after unexpected host process kills, while respecting manual pauses and `forersi stop`.
+When Antigravity, Codex, Claude Code, or Pi hits a quota allowance or an expired OAuth grant on a saved profile, ForeRSI shifts only the affected seat onto the next healthy enabled profile in the session pool before shifting slots to fallback models. If no healthy profile or fallback model remains, the session pauses in place while keeping each member's original name, conversation history, and active leases intact so resuming after an account switch or quota reset continues directly in the same member slots. Auto-resume defaults to off; when enabled via `--auto-resume-on-quota-reset` or the panel toggle, ForeRSI resumes after a jittered post-reset grace window and recovers active members automatically after unexpected host process kills, while respecting manual pauses and `forersi stop`.
 
 When launched interactively on a desktop terminal without inline Kitty PNG support, ForeRSI hands off automatically to Ghostty, Kitty, or WezTerm if installed (WezTerm on Windows) for smooth mouse support and inline charts. Export `FORERSI_HOST_TERMINAL=current` to stay in your current terminal.
 

@@ -12,13 +12,14 @@ from __future__ import annotations
 import json
 import math
 import re
+import threading
 import time
+from collections import OrderedDict
 from collections.abc import Mapping
 from contextlib import suppress
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
-from forersi.config import user_state_dir
 from forersi.utils.paths import write_private_text
 from forersi.workflow_runtimes.task_state import normalize_budget_harness_key
 
@@ -27,6 +28,7 @@ from .inspection import (
     default_harness_config_dir,
     inspect_profile_directory,
     resolve_host_home,
+    state_root_for_home,
 )
 
 __all__ = [
@@ -51,6 +53,7 @@ __all__ = [
     "parse_burst_retry_delay_seconds",
     "parse_reset_eta_seconds",
     "profile_exhausted_models",
+    "quota_state_path",
     "record_profile_quota_exhausted",
     "resolve_quota_exhaustion_key",
 ]
@@ -88,7 +91,9 @@ QUOTA_RESET_CLOCK_RE = re.compile(
     flags=re.IGNORECASE,
 )
 UNIT_SECONDS: dict[str, float] = {"d": 86400.0, "h": 3600.0, "m": 60.0, "s": 1.0}
-QUOTA_STATE_CACHE: dict[Path, tuple[int, int, dict[str, object]]] = {}
+_MAX_QUOTA_STATE_CACHE_ENTRIES = 128
+_QUOTA_STATE_CACHE_LOCK = threading.RLock()
+QUOTA_STATE_CACHE: OrderedDict[Path, tuple[int, int, dict[str, object]]] = OrderedDict()
 QUOTA_EXHAUSTED_RE = re.compile(
     r"insufficient_quota"
     r"|exceeded your current quota"
@@ -399,7 +404,7 @@ def record_profile_quota_exhausted(
     bucket[model_key] = entry
     if model is not None and not models_match_quota_key(model, model_key):
         bucket[normalize_quota_model_key(model)] = dict(entry)
-    persist_quota_state(normalized, state)
+    persist_quota_state(normalized, state, home=home)
     return valid_reset
 
 
@@ -412,13 +417,14 @@ def clear_profile_quota_exhaustion(
     only_unknown_reset: bool = False,
     only_expired_reset: bool = False,
     max_exhausted_at: float | None = None,
+    home: Path | None = None,
     now: float | None = None,
 ) -> None:
     """Clear recorded exhaustion on `(harness_key, profile_id)` (all models, `exact_key`, or matching `model`)."""
     normalized = normalize_budget_harness_key(harness_key)
     clean_profile = profile_id.strip() or "default"
     base_now = time.time() if now is None else now
-    state, mutated = load_pruned_quota_state(normalized, now=base_now)
+    state, mutated = load_pruned_quota_state(normalized, now=base_now, home=home)
     if bucket := state.get(clean_profile):
         for key in list(bucket):
             raw_reset = bucket[key].get("resets_at")
@@ -448,7 +454,7 @@ def clear_profile_quota_exhaustion(
             state.pop(clean_profile, None)
             mutated = True
     if mutated:
-        persist_quota_state(normalized, state)
+        persist_quota_state(normalized, state, home=home)
 
 
 def profile_exhausted_models(
@@ -463,7 +469,7 @@ def profile_exhausted_models(
     base_now = time.time() if now is None else now
     state, mutated = load_pruned_quota_state(normalized, now=base_now, home=home)
     if mutated:
-        persist_quota_state(normalized, state)
+        persist_quota_state(normalized, state, home=home)
     bucket = state.get(profile_id.strip() or "default", {})
     return tuple(
         (key, None if raw_reset is None else reset_epoch)
@@ -503,20 +509,31 @@ def is_profile_model_exhausted(
     )
 
 
-def read_raw_quota_file(normalized_harness: str) -> dict[str, object]:
-    """Read `quota_state.json` in `<0.05ms` via `(st_mtime_ns, st_size)` cache."""
-    path = quota_state_path(normalized_harness)
+def read_raw_quota_file(
+    normalized_harness: str,
+    *,
+    home: Path | None = None,
+) -> dict[str, object]:
+    """Read `quota_state.json` in `<0.05ms` via bounded `(st_mtime_ns, st_size)` LRU cache."""
+    path = quota_state_path(normalized_harness, home=home)
     try:
         file_stat = path.stat()
     except OSError:
-        QUOTA_STATE_CACHE.pop(path, None)
+        with _QUOTA_STATE_CACHE_LOCK:
+            QUOTA_STATE_CACHE.pop(path, None)
         return {}
     signature = (file_stat.st_mtime_ns, file_stat.st_size)
-    if (cached := QUOTA_STATE_CACHE.get(path)) and cached[:2] == signature:
-        return cached[2]
+    with _QUOTA_STATE_CACHE_LOCK:
+        if (cached := QUOTA_STATE_CACHE.get(path)) and cached[:2] == signature:
+            QUOTA_STATE_CACHE.move_to_end(path)
+            return cached[2]
     with suppress(OSError, UnicodeError, json.JSONDecodeError):
         if isinstance(parsed := json.loads(path.read_text(encoding="utf-8")), dict):
-            QUOTA_STATE_CACHE[path] = (*signature, parsed)
+            with _QUOTA_STATE_CACHE_LOCK:
+                QUOTA_STATE_CACHE[path] = (*signature, parsed)
+                QUOTA_STATE_CACHE.move_to_end(path)
+                while len(QUOTA_STATE_CACHE) > _MAX_QUOTA_STATE_CACHE_ENTRIES:
+                    QUOTA_STATE_CACHE.popitem(last=False)
             return parsed
     return {}
 
@@ -528,7 +545,7 @@ def load_pruned_quota_state(
     home: Path | None = None,
 ) -> tuple[dict[str, dict[str, dict[str, object]]], bool]:
     """Load `quota_state.json`, dropping entries expired >24h or left by a switched `default` login."""
-    profiles = read_raw_quota_file(normalized_harness).get("profiles")
+    profiles = read_raw_quota_file(normalized_harness, home=home).get("profiles")
     if not isinstance(profiles, Mapping):
         return {}, False
     cleaned: dict[str, dict[str, dict[str, object]]] = {}
@@ -573,10 +590,13 @@ def load_pruned_quota_state(
 def persist_quota_state(
     normalized_harness: str,
     profiles_map: Mapping[str, Mapping[str, Mapping[str, object]]],
+    *,
+    home: Path | None = None,
 ) -> None:
     """Persist `profiles_map` atomically (`0o600`) or unlink `quota_state.json` when empty."""
-    path = quota_state_path(normalized_harness)
-    QUOTA_STATE_CACHE.pop(path, None)
+    path = quota_state_path(normalized_harness, home=home)
+    with _QUOTA_STATE_CACHE_LOCK:
+        QUOTA_STATE_CACHE.pop(path, None)
     with suppress(OSError):
         if not profiles_map:
             path.unlink(missing_ok=True)
@@ -586,7 +606,11 @@ def persist_quota_state(
         }
         write_private_text(path, json.dumps(payload, indent=2, ensure_ascii=False) + "\n")
         file_stat = path.stat()
-        QUOTA_STATE_CACHE[path] = (file_stat.st_mtime_ns, file_stat.st_size, payload)
+        with _QUOTA_STATE_CACHE_LOCK:
+            QUOTA_STATE_CACHE[path] = (file_stat.st_mtime_ns, file_stat.st_size, payload)
+            QUOTA_STATE_CACHE.move_to_end(path)
+            while len(QUOTA_STATE_CACHE) > _MAX_QUOTA_STATE_CACHE_ENTRIES:
+                QUOTA_STATE_CACHE.popitem(last=False)
 
 
 def valid_epoch(value: object, *, after: float = 0.0) -> float | None:
@@ -616,10 +640,10 @@ def normalize_quota_model_key(model: str | None) -> str:
     return cleaned or WILD_MODEL_KEY
 
 
-def quota_state_path(harness_key: str) -> Path:
-    """Return `<user_state_dir>/account_profiles/<harness>/quota_state.json`."""
+def quota_state_path(harness_key: str, *, home: Path | None = None) -> Path:
+    """Return `<state_root>/account_profiles/<harness>/quota_state.json`."""
     return (
-        user_state_dir()
+        state_root_for_home(home)
         / "account_profiles"
         / normalize_budget_harness_key(harness_key)
         / PROFILE_QUOTA_STATE_FILENAME

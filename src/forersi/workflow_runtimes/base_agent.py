@@ -5,6 +5,7 @@
 
 import asyncio
 import inspect
+import random
 import sqlite3
 import time
 from collections.abc import AsyncGenerator, Callable, Generator, Sequence
@@ -21,12 +22,7 @@ from forersi.agent_runtimes import AgentTool, create_agent_runtime
 from forersi.agent_runtimes.account_profiles import (
     ISOLATED_PROFILE_HARNESSES,
     SIGNED_OUT_PROFILE_ID,
-    activate_account_profile,
-    active_account_profile_id,
-    list_account_profiles,
-    models_match_quota_key,
     record_profile_quota_exhausted,
-    select_healthy_backup_profile,
 )
 from forersi.agent_runtimes.base_runtime import (
     PRESERVED_PAUSE_MEMBER_STATES,
@@ -34,6 +30,7 @@ from forersi.agent_runtimes.base_runtime import (
     PromptStartTimeout,
 )
 from forersi.agent_runtimes.saved_transcript import list_saved_member_transcript_files
+from forersi.agent_runtimes.session_profiles import failover_member_oauth_profile
 from forersi.agent_runtimes.tool_mcp import register_agent_tool
 from forersi.agent_runtimes.turn_attribution import (
     init_turn_senders_ledger,
@@ -1311,7 +1308,7 @@ class BaseAgent:
         await self.raise_if_turn_kicked(active_generation)
         dispatched_inbox_for_overflow.clear()
         self.model_verified = True
-        self.agent_scheduler.record_turn_quota_healthy(
+        await self.agent_scheduler.record_turn_quota_healthy(
             self,
             turn_started_at=turn_started_epoch,
             profile_id=turn_profile,
@@ -1961,12 +1958,13 @@ class BaseAgent:
                     await self.set_state(AgentState.READY)
                 raise typed_error from error
 
-            delay = max(
+            raw_delay = max(
                 base_delay,
                 min(self.MAX_TRANSIENT_BACKOFF_SECONDS, base_delay * (2 ** (attempt - 1))),
             )
+            delay = raw_delay * random.uniform(0.80, 1.25)
             logger.warning(
-                "{agent} transient error during {step} (retry {attempt}/{limit}), retrying in {delay:.0f}s: {error}",
+                "{agent} transient error during {step} (retry {attempt}/{limit}), retrying in {delay:.1f}s: {error}",
                 agent=self.get_full_name(),
                 step=step,
                 attempt=attempt,
@@ -2028,37 +2026,21 @@ class BaseAgent:
         current_id = (
             launched[0]
             if launched is not None and launched[0] and launched[0] != SIGNED_OUT_PROFILE_ID
-            else active_account_profile_id(normalized)
+            else self.agent_runtime.resolve_member_oauth_profile_id()
         )
         if current_id == SIGNED_OUT_PROFILE_ID:
             return False
         runtime_model = self.agent_runtime.model_selection()[0]
         target_model = runtime_model or self.agent_runtime.agent_config.model
         now = time.time()
-        live_active = active_account_profile_id(normalized)
-        already_switched = (
-            live_active != current_id
-            and live_active != SIGNED_OUT_PROFILE_ID
-            and any(
-                profile.profile_id == live_active
-                and not any(
-                    models_match_quota_key(target_model, key) for key, _ in profile.exhausted_models
-                )
-                for profile in list_account_profiles(normalized, now=now)
-            )
+        live_resolved = self.agent_runtime.resolve_member_oauth_profile_id()
+        target_profile_id: str | None = (
+            live_resolved
+            if (live_resolved != current_id and live_resolved != SIGNED_OUT_PROFILE_ID)
+            else None
         )
-        target_profile_id: str | None = live_active if already_switched else None
-        if target_profile_id is None:
-            backup = select_healthy_backup_profile(
-                normalized,
-                current_profile_id=current_id,
-                model=target_model,
-                now=now,
-            )
-            if backup is None or not activate_account_profile(normalized, backup.profile_id):
-                return False
-            target_profile_id = backup.profile_id
-        record_profile_quota_exhausted(
+        await asyncio.to_thread(
+            record_profile_quota_exhausted,
             normalized,
             current_id,
             model=None,
@@ -2067,6 +2049,20 @@ class BaseAgent:
             resets_at=None,
             now=now,
         )
+        if target_profile_id is None:
+            backup = await asyncio.to_thread(
+                failover_member_oauth_profile,
+                normalized,
+                self.agent_runtime.workflow_directory,
+                self.workgroup.workgroup_name,
+                self.agent_name,
+                exhausted_profile_id=current_id,
+                model=target_model,
+                now=now,
+            )
+            if backup is None:
+                return False
+            target_profile_id = backup.profile_id
         self.agent_runtime.sync_profile_reload_if_needed()
         try:
             reconnected = await self.agent_runtime.reconnect(initial_state=AgentState.READY.value)

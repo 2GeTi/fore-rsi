@@ -18,6 +18,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from forersi.agent_runtimes import canonical_harness_name
+from forersi.agent_runtimes.session_profiles import seed_child_session_oauth_profiles
 from forersi.agent_runtimes.tool_mcp import register_agent_tool
 from forersi.config import AgentConfig, WorkflowConfig
 from forersi.reporting import BASELINE_ID
@@ -467,6 +468,14 @@ class SupervisorAgent(BaseAgent):
             inner_dir,
             self.workflow.session_directory,
         )
+        with suppress(OSError, ValueError):
+            await asyncio.to_thread(
+                seed_child_session_oauth_profiles,
+                self.workflow.session_directory,
+                inner_dir,
+                fallback_specs=self.workflow.config.account_profiles,
+                default_harness=self.workflow.config.harness_or_default,
+            )
         if self.workflow.session_skills:
             from forersi.workflow_runtimes.skills import (
                 resolve_skill_specs,

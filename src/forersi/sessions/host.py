@@ -131,6 +131,16 @@ async def run_new_workflow(config: Config, terminal: TuiRunner, arguments: Seque
         bound = False
         session_dir = WorkflowRunner.session_directory(config.output_dir, name)
         try:
+            if config.workflow.account_profiles:
+                from forersi.agent_runtimes.session_profiles import (
+                    apply_cli_session_account_profiles,
+                )
+
+                apply_cli_session_account_profiles(
+                    session_dir,
+                    config.workflow.account_profiles,
+                    default_harness=config.workflow.harness_or_default,
+                )
             if needs_runtime:
                 ready, _ = await asyncio.gather(
                     runtime_class.can_open_standby(
@@ -227,6 +237,19 @@ async def resume_existing_workflow(
         observed_state = WorkflowState(str(session.get("state", WorkflowState.UNKNOWN)))
         if observed_state == WorkflowState.UNKNOWN:
             raise ValueError(f"Session {name!r} has no known workflow state.")
+
+        if (
+            not standby
+            and "--account-profile" in supplied_options
+            and config.workflow.account_profiles
+        ):
+            from forersi.agent_runtimes.session_profiles import apply_cli_session_account_profiles
+
+            apply_cli_session_account_profiles(
+                session_dir,
+                config.workflow.account_profiles,
+                default_harness=str(session.get("harness") or config.workflow.harness_or_default),
+            )
 
         # Already running: attach directly without restarting the host or terminal panes.
         if observed_state == WorkflowState.RUNNING:
@@ -829,6 +852,7 @@ def serialize_host_config(config: Config) -> str:
     raw["workflow"]["references"] = list(config.workflow.references)
     raw["workflow"]["skills"] = list(config.workflow.skills)
     raw["workflow"]["knowledge"] = list(config.workflow.knowledge)
+    raw["workflow"]["account_profiles"] = list(config.workflow.account_profiles)
     raw["logging"]["file"] = str(config.logging.file) if config.logging.file is not None else None
     return json.dumps(raw)
 
@@ -853,6 +877,7 @@ def deserialize_host_config(payload: str) -> Config:
             references=tuple(workflow_payload.get("references") or ()),
             skills=tuple(workflow_payload.get("skills") or ()),
             knowledge=tuple(workflow_payload.get("knowledge") or ()),
+            account_profiles=tuple(workflow_payload.get("account_profiles") or ()),
             harness=workflow_payload.get("harness"),
             entry_model=workflow_payload.get("entry_model"),
             entry_effort=workflow_payload.get("entry_effort"),

@@ -107,12 +107,21 @@ The Scope column below shows whether each option applies on initial launch, `res
 | `--reference SESSION [...]` | None | Run / Check | Mount one or more prior session names or directories read-only; accepts space-separated, comma-separated, or repeated flags (see [User Guide](guide.md#continue-or-migrate-sessions)) |
 | `--skill TARGET [...]` | None | Run / Resume / Check | Mount one or more optional Agent Skills by bare name, category subpath, or local directory path (`local/skills/`, `<user_config_dir>/skills/`, or `skills/`; mentioning a skill in `--task` alone does not load it); expands parent category folders, snapshots into `<session>/runtime/skills/` (additive on `resume`), preserves user default CLI skills, and excludes blind `Checker` reviews and read-only `check` walkthroughs |
 | `--knowledge TARGET [...]` | None | Run / Resume / Check | Mount read-only knowledge packages or `<pkg>/<category>` slices by name or directory path across `local/knowledge/`, `knowledge/`, and `<user_config_dir>/knowledge/`. Validates nine-section `index.md` trees, merges matching `local/knowledge/` private companion overlays into `<session>/runtime/knowledge/` (additive on `resume`), and excludes blind `Checker` reviews and `check` walkthroughs (see [Knowledge Guide](../knowledge/README.md)) |
+| `--account-profile SPEC [...]` | All saved profiles | Run / Resume | Select this session's enabled OAuth profile subset or pin `<seat>=<profile>` (`<seat>=all` to unpin) by email label or profile ID (`default`, `acct-*`), with optional `agy:`, `codex:`, `claude:`, or `pi:` prefixes |
 | `--harness {pi,codex,claude,agy}` | `pi` | Run / Check | Default CLI backend for roles without a per-role assignment (`antigravity` accepted as alias) |
 | `--model STR` | Backend default | Run / Resume / Check | Model identifier for the entry role (or read-only walkthrough reviewer on `check`) |
 | `--effort {off,minimal,low,medium,high,xhigh,max}` | Backend default | Run / Resume / Check | Reasoning effort level for the entry role (or read-only walkthrough reviewer on `check`) |
 | `--max-attempts INT` | `3` | Run / Resume | Maximum retry rounds per required tool call, proposal, review, or completion check (at least `1`) |
 | `--elastic-slots` | `False` | Run / Resume | Allow roles to open up to 2x concurrent slots while earlier members await downstream evaluations |
 | `--auto-resume-on-quota-reset` | `False` | Run / Resume | Resume automatically from checkpoint after rolling quota resets and unexpected host process kills |
+
+Each `--account-profile` entry writes `<session>/runtime/harnesses/<harness>/oauth_profiles.json` (`0600`) without modifying global `active.json`. Pass a profile list (`codex:default,acct-99a1b2c3`), `<seat>=<profile>` to pin a seat across `-2` and `-3` rotations while leaving remaining profiles enabled for other seats, `<seat>=all` to clear a seat pin, or `agy:all` on `resume` to re-enable all saved accounts and clear prior pins:
+
+```bash
+forersi --session multi-acct --harness agy \
+  --account-profile agy:explorers/explorer-1=alice@example.com \
+  --account-profile codex:default,acct-99a1b2c3
+```
 
 ## Logging options
 
@@ -147,7 +156,7 @@ Non-session management subcommands write diagnostic logs to standard error. Work
 | --- | --- |
 | `0` | Clean command completion, `--help`, `--version`, or `forersi check` with zero Layer 1 violations and all three pillars `READY` (or `RISK` acknowledged with `--allow-risk`) |
 | `1` | Cancelled login, failed `forersi check` verification (a Layer 1 contract or `shared/*.py` syntax violation, any `BLOCKED` pillar, an unverified source line citation, an incomplete three-pillar gate matrix, a check timeout, a reached `--budget` cap, or a backend/model that cannot enforce `--budget`), or runtime workflow error |
-| `2` | Invalid CLI syntax, rejected flag combination, missing, invalid, or ambiguous `--skill` or `--knowledge` target, or invalid session target |
+| `2` | Invalid CLI syntax, rejected flag combination, missing, invalid, or ambiguous `--skill`, `--knowledge`, or `--account-profile` target, or invalid session target |
 | `3` | `forersi check` completed with zero `BLOCKED` pillars while one or more pillars reported `RISK` without `--allow-risk` |
 | `128 + signal` | Process terminated by OS signal: `129` (`SIGHUP`), `130` (`SIGINT` / `Ctrl+C`), or `143` (`SIGTERM`) |
 

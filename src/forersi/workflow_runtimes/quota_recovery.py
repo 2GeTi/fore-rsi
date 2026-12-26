@@ -25,6 +25,7 @@ import hashlib
 import json
 import math
 import os
+import random
 import re
 import sqlite3
 import subprocess
@@ -40,7 +41,6 @@ import psutil
 from forersi.agent_runtimes.account_profiles import (
     ISOLATED_PROFILE_HARNESSES,
     SIGNED_OUT_PROFILE_ID,
-    activate_account_profile,
     active_account_profile_id,
     active_account_profile_stamp,
     clear_profile_quota_exhaustion,
@@ -49,10 +49,14 @@ from forersi.agent_runtimes.account_profiles import (
     format_compact_eta_seconds,
     infer_harnesses_from_quota_text,
     inspect_local_harness_account,
-    list_account_profiles,
     models_match_quota_key,
     profile_exhausted_models,
-    select_healthy_backup_profile,
+)
+from forersi.agent_runtimes.quota_monitor import is_profile_quota_healthy
+from forersi.agent_runtimes.session_profiles import (
+    describe_session_oauth_pool,
+    has_healthy_session_oauth_profile,
+    list_session_enabled_profiles,
 )
 from forersi.config import AgentConfig, WorkflowConfig
 from forersi.utils.paths import write_private_text
@@ -71,6 +75,7 @@ from forersi.workflow_runtimes.task_state import (
 
 __all__ = [
     "AUTH_STOP_KEYWORDS",
+    "QUOTA_AUTO_RESUME_GRACE_JITTER_SECONDS",
     "QUOTA_AUTO_RESUME_GRACE_SECONDS",
     "ROLLING_QUOTA_KEYWORDS",
     "activate_due_quota_profile",
@@ -83,6 +88,7 @@ __all__ = [
     "is_parent_controlled_sidecar_stop_reason",
     "parse_quota_stop_actor_and_model",
     "quota_auto_resume_due_signature",
+    "quota_auto_resume_grace_seconds",
     "quota_auto_resume_preference",
     "read_saved_paused_at_epoch",
     "set_quota_auto_resume_enabled",
@@ -99,11 +105,28 @@ QUOTA_MEMBER_MODEL_RE = re.compile(
     flags=re.IGNORECASE,
 )
 QUOTA_AUTO_RESUME_GRACE_SECONDS = 15.0
+QUOTA_AUTO_RESUME_GRACE_JITTER_SECONDS: tuple[float, float] = (5.0, 45.0)
 QUOTA_AUTO_RESUME_LOCK_NAME = ".quota-auto-resume.json"
 HOST_GUARDIAN_LOCK_NAME = ".host-guardian.json"
 HOST_CRASH_RECOVERY_RECORD_NAME = ".host-crash-recovery.json"
 HOST_GUARDIAN_POLL_SECONDS = 15.0
+WATCHER_POLL_JITTER_RANGE: tuple[float, float] = (0.80, 1.25)
 MAX_ZERO_PROGRESS_HOST_RECOVERIES = 3
+
+
+def quota_auto_resume_grace_seconds(
+    session_directory: Path | None = None,
+    workflow_signature: tuple[int, int] = (0, 0),
+) -> float:
+    """Return `15.0 + uniform(5.0, 45.0)` seconds, deterministic per `(session_directory, workflow_signature)`."""
+    lo, hi = QUOTA_AUTO_RESUME_GRACE_JITTER_SECONDS
+    if session_directory is None:
+        return QUOTA_AUTO_RESUME_GRACE_SECONDS + random.uniform(lo, hi)
+    seed_blob = f"{session_directory.resolve()}:{workflow_signature[0]}:{workflow_signature[1]}"
+    digest = hashlib.sha256(seed_blob.encode("utf-8")).digest()
+    unit = int.from_bytes(digest[:4], "big") / 0xFFFFFFFF
+    return QUOTA_AUTO_RESUME_GRACE_SECONDS + lo + (hi - lo) * unit
+
 
 ROLLING_QUOTA_KEYWORDS = (
     "quota",
@@ -830,31 +853,47 @@ def is_active_profile_healthy_after_pause(
     harness: str,
     candidate_models: Sequence[str | None],
     *,
+    session_directory: Path | None = None,
     paused_at: float | None = None,
     now: float | None = None,
 ) -> bool:
-    """Return whether `harness` switched onto a healthy active profile after `paused_at`."""
+    """Return whether `harness` gained or switched onto a healthy enabled profile after `paused_at`."""
     if not candidate_models or paused_at is None or paused_at <= 0.0:
         return False
-    active_id, _, stamp_nanoseconds = active_account_profile_stamp(harness)
-    if active_id == SIGNED_OUT_PROFILE_ID or (stamp_nanoseconds / 1_000_000_000.0) <= paused_at:
-        return False
     if harness not in ISOLATED_PROFILE_HARNESSES:
+        _, _, stamp_nanoseconds = active_account_profile_stamp(harness)
+        if (stamp_nanoseconds / 1_000_000_000.0) <= paused_at:
+            return False
         if not inspect_local_harness_account(harness).signed_in:
             return False
         exhausted = profile_exhausted_models(harness, "default", now=now)
-    else:
-        profiles = list_account_profiles(harness, now=now)
-        active_profile = next(
-            (profile for profile in profiles if profile.profile_id == active_id), None
+        return any(
+            not any(models_match_quota_key(target, key) for key, _ in exhausted)
+            for target in candidate_models
         )
-        if active_profile is None:
-            return False
-        exhausted = active_profile.exhausted_models
-    return any(
-        not any(models_match_quota_key(target, key) for key, _ in exhausted)
-        for target in candidate_models
+
+    pool = describe_session_oauth_pool(harness, session_directory, now=now)
+    if not pool.enabled_profiles:
+        return False
+    active_id, _, stamp_nanoseconds = active_account_profile_stamp(harness)
+    active_switched = (
+        active_id != SIGNED_OUT_PROFILE_ID and (stamp_nanoseconds / 1_000_000_000.0) > paused_at
     )
+    pool_updated = pool.pool_configured_at > paused_at
+    for profile in pool.enabled_profiles:
+        profile_added_after_pause = profile.saved_at > paused_at
+        if not (
+            profile_added_after_pause
+            or pool_updated
+            or (active_switched and profile.profile_id == active_id)
+        ):
+            continue
+        if any(
+            is_profile_quota_healthy(harness, profile, model=target, now=now)
+            for target in candidate_models
+        ):
+            return True
+    return False
 
 
 def inspect_paused_session_quota_state(
@@ -900,23 +939,39 @@ def inspect_paused_session_quota_state(
         )
         if not candidate_models:
             continue
-        if (
-            not remote_mirror
-            and harness in ISOLATED_PROFILE_HARNESSES
-            and active_account_profile_id(harness) == SIGNED_OUT_PROFILE_ID
-        ):
-            saw_signed_out = True
-            blocked.append(harness)
-            continue
+        if not remote_mirror and harness in ISOLATED_PROFILE_HARNESSES:
+            enabled_profiles = list_session_enabled_profiles(
+                harness,
+                session_directory,
+                now=now,
+            )
+            if not enabled_profiles and active_account_profile_id(harness) == SIGNED_OUT_PROFILE_ID:
+                saw_signed_out = True
+                blocked.append(harness)
+                continue
+        else:
+            enabled_profiles = ()
         if not remote_mirror and is_active_profile_healthy_after_pause(
-            harness, candidate_models, paused_at=effective_paused_at, now=now
+            harness,
+            candidate_models,
+            session_directory=session_directory,
+            paused_at=effective_paused_at,
+            now=now,
         ):
             saw_healthy_switch = True
             continue
         blocked.append(harness)
         if not remote_mirror and effective_paused_at is not None and effective_paused_at > 0.0:
+            allowed_ids = (
+                [p.profile_id for p in enabled_profiles]
+                if harness in ISOLATED_PROFILE_HARNESSES and enabled_profiles
+                else None
+            )
             found = earliest_profile_quota_reset(
-                harness, candidate_models=candidate_models, max_exhausted_at=effective_paused_at
+                harness,
+                candidate_models=candidate_models,
+                max_exhausted_at=effective_paused_at,
+                profile_ids=allowed_ids,
             )
             if found is not None and (earliest_reset is None or found[1] < earliest_reset):
                 earliest_reset = found[1]
@@ -953,8 +1008,21 @@ def activate_due_quota_profile(session_directory: Path, *, now_epoch: float | No
         )
         if not candidate_models:
             continue
+        enabled_profiles = (
+            list_session_enabled_profiles(harness, session_directory, now=now)
+            if harness in ISOLATED_PROFILE_HARNESSES
+            else ()
+        )
+        allowed_ids = (
+            [p.profile_id for p in enabled_profiles]
+            if harness in ISOLATED_PROFILE_HARNESSES and enabled_profiles
+            else None
+        )
         due = earliest_profile_quota_reset(
-            harness, candidate_models=candidate_models, max_exhausted_at=paused_at
+            harness,
+            candidate_models=candidate_models,
+            max_exhausted_at=paused_at,
+            profile_ids=allowed_ids,
         )
         due_profile_id = due[0] if due is not None and due[1] <= now else None
         if due_profile_id is not None:
@@ -979,48 +1047,28 @@ def activate_due_quota_profile(session_directory: Path, *, now_epoch: float | No
                         now=now,
                     )
             continue
-        current_id = active_account_profile_id(harness)
-        if current_id == SIGNED_OUT_PROFILE_ID:
-            continue
-        current_profile = next(
-            (
-                profile
-                for profile in list_account_profiles(harness, now=now)
-                if profile.profile_id == current_id
-            ),
-            None,
-        )
-        current_healthy = current_profile is not None and any(
-            not any(
-                models_match_quota_key(target_model, key)
-                for key, _ in current_profile.exhausted_models
+        if any(
+            has_healthy_session_oauth_profile(
+                harness,
+                session_directory,
+                model=target_model,
+                now=now,
             )
             for target_model in candidate_models
-        )
-        if current_healthy:
-            if due_profile_id == current_id:
+        ):
+            if due_profile_id is not None:
                 switched = True
             continue
-        if due_profile_id is not None and activate_account_profile(harness, due_profile_id):
-            switched = True
-            continue
-        backup = select_healthy_backup_profile(
-            harness,
-            current_profile_id=current_id,
-            candidate_models=candidate_models,
-            now=now,
-        )
-        if backup is not None and activate_account_profile(harness, backup.profile_id):
-            switched = True
-        elif due_profile_id is None:
-            for target_model in candidate_models:
-                clear_profile_quota_exhaustion(
-                    harness,
-                    current_id,
-                    model=target_model,
-                    only_unknown_reset=True,
-                    now=now,
-                )
+        if due_profile_id is None:
+            for profile in list_session_enabled_profiles(harness, session_directory, now=now):
+                for target_model in candidate_models:
+                    clear_profile_quota_exhaustion(
+                        harness,
+                        profile.profile_id,
+                        model=target_model,
+                        only_unknown_reset=True,
+                        now=now,
+                    )
     return switched
 
 
@@ -1063,12 +1111,14 @@ def quota_reset_remaining_seconds(
         paused_at=paused_at,
         now_epoch=current_epoch,
     )
+    workflow_sig = (record_stat.st_mtime_ns, record_stat.st_size)
     if switched_ready:
-        return 0.0, (record_stat.st_mtime_ns, record_stat.st_size)
+        return 0.0, workflow_sig
     if earliest_profile_reset is None:
         return None
-    remaining_seconds = (earliest_profile_reset + QUOTA_AUTO_RESUME_GRACE_SECONDS) - current_epoch
-    return remaining_seconds, (record_stat.st_mtime_ns, record_stat.st_size)
+    grace_seconds = quota_auto_resume_grace_seconds(session_directory, workflow_sig)
+    remaining_seconds = (earliest_profile_reset + grace_seconds) - current_epoch
+    return remaining_seconds, workflow_sig
 
 
 def is_standby_viewer_live(raw_record: dict[str, object]) -> bool:
@@ -1157,12 +1207,13 @@ def run_host_guardian_loop(
                 expected_pid, expected_created_at
             )
             if live_process is not None:
+                poll_wait = HOST_GUARDIAN_POLL_SECONDS * random.uniform(*WATCHER_POLL_JITTER_RANGE)
                 try:
-                    live_process.wait(timeout=HOST_GUARDIAN_POLL_SECONDS)
+                    live_process.wait(timeout=poll_wait)
                 except (psutil.TimeoutExpired, psutil.NoSuchProcess, psutil.ZombieProcess):
                     pass
                 except (psutil.AccessDenied, psutil.Error, OSError):
-                    time.sleep(HOST_GUARDIAN_POLL_SECONDS)
+                    time.sleep(poll_wait)
                 continue
             time.sleep(2.0)
             if should_recover_unexpected_host_death(
@@ -1250,7 +1301,8 @@ def run_quota_resume_watcher_cli(argv: list[str]) -> int:
             if remaining_seconds <= 0.0:
                 spawn_detached_session_resume(session_name, session_directory.parent)
                 return 0
-            time.sleep(min(15.0, max(0.5, remaining_seconds)))
+            poll_cap = 15.0 * random.uniform(*WATCHER_POLL_JITTER_RANGE)
+            time.sleep(min(poll_cap, max(0.5, remaining_seconds)))
     finally:
         with suppress(OSError, UnicodeError, json.JSONDecodeError):
             if lock_path.is_file():

@@ -403,6 +403,32 @@ def validate_session_launch_state(
         usage_error(
             f"Session {name!r} already exists; use '{resume_hint}' or choose a new session name."
         )
+    if not saved and config.session_action == "resume":
+        usage_error(f"Session {name!r} does not exist.")
+    if config.workflow.account_profiles:
+        import json
+
+        from forersi.agent_runtimes.session_profiles import validate_cli_account_profile_specs
+
+        effective_harness = config.workflow.harness_or_default
+        if saved and config.workflow.harness is None:
+            try:
+                raw_record = json.loads(record.read_text(encoding="utf-8"))
+            except (OSError, ValueError) as error:
+                usage_error(str(error))
+            if isinstance(raw_record, dict) and isinstance(
+                saved_harness := raw_record.get("harness"), str
+            ):
+                cleaned_harness = saved_harness.strip()
+                if cleaned_harness:
+                    effective_harness = cleaned_harness
+        try:
+            validate_cli_account_profile_specs(
+                config.workflow.account_profiles,
+                default_harness=effective_harness,
+            )
+        except ValueError as error:
+            usage_error(str(error))
     if saved and config.session_action is None:
         try:
             conflicts = WorkflowRunner.conflicting_new_session_options(
@@ -420,8 +446,6 @@ def validate_session_launch_state(
                 f"Session {name!r} already exists with different {flags}; "
                 f"omit {flags} to open it or choose a new session name."
             )
-    if not saved and config.session_action == "resume":
-        usage_error(f"Session {name!r} does not exist.")
 
 
 def usage_error(message: str) -> NoReturn:

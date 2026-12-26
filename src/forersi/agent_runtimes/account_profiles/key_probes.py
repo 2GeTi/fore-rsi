@@ -29,7 +29,6 @@ from urllib.parse import urlsplit
 import httpx2
 
 from forersi.agent_runtimes.installation import find_installed_cli
-from forersi.config import user_state_dir
 from forersi.utils.paths import write_private_text
 from forersi.workflow_runtimes.task_state import normalize_budget_harness_key
 
@@ -39,6 +38,7 @@ from .inspection import (
     find_pi_cli,
     profile_config,
     read_json_dict,
+    state_root_for_home,
 )
 from .provisioning import resolve_profile_config_dir
 from .quota_state import (
@@ -208,7 +208,6 @@ async def probe_and_configure_session_api_keys(
     verdicts = await _probe_entries_concurrently(
         normalized,
         entries,
-        session_directory=session_directory,
         default_model=default_model,
         use_cache=False,
     )
@@ -280,7 +279,6 @@ async def probe_session_api_key_pool(
     verdicts = await _probe_entries_concurrently(
         normalized,
         snapshot.all_keys,
-        session_directory=session_directory,
         default_model=default_model,
         use_cache=use_cache,
     )
@@ -351,7 +349,6 @@ async def _probe_entries_concurrently(
     normalized_harness: str,
     entries: Sequence[SessionApiKeyEntry],
     *,
-    session_directory: Path | None,
     default_model: str | None,
     use_cache: bool,
 ) -> tuple[ApiKeyProbeVerdict, ...]:
@@ -378,7 +375,6 @@ async def _probe_entries_concurrently(
             normalized_harness,
             entry.provider,
             default_model=default_model,
-            session_directory=session_directory,
         )
         cache_digest = sha256(f"{entry.provider}:{base_url}:{entry.secret}".encode()).hexdigest()
         if use_cache and isinstance(cached := cache_entries.get(cache_digest), dict):
@@ -411,7 +407,7 @@ async def _probe_entries_concurrently(
     verdicts = tuple(
         await asyncio.gather(*(probe_one(idx, entry) for idx, entry in enumerate(entries, start=1)))
     )
-    _persist_probe_cache_updates(verdicts, normalized_harness, session_directory, default_model)
+    _persist_probe_cache_updates(verdicts, normalized_harness, default_model)
     return verdicts
 
 
@@ -638,10 +634,8 @@ def _resolve_provider_endpoint_and_model(
     provider: str,
     *,
     default_model: str | None,
-    session_directory: Path | None,
 ) -> tuple[str, str]:
     """Resolve `(base_url, lightweight_probe_model)` honoring user gateway overrides."""
-    _ = session_directory
     if provider == "google":
         base = (
             os.environ.get("GEMINI_API_BASE_URL", "").strip()
@@ -832,8 +826,8 @@ def _format_single_verdict_reason(verdict: ApiKeyProbeVerdict, *, is_zh: bool) -
 
 
 def _probe_cache_path() -> Path:
-    """Return `<user_state_dir>/account_profiles/api_key_probes.json` (`0o600`, digest-only)."""
-    return user_state_dir() / "account_profiles" / API_KEY_PROBE_CACHE_FILENAME
+    """Return `<state_root>/account_profiles/api_key_probes.json` (`0o600`, digest-only)."""
+    return state_root_for_home() / "account_profiles" / API_KEY_PROBE_CACHE_FILENAME
 
 
 def _read_probe_cache() -> dict[str, object]:
@@ -852,7 +846,6 @@ def _read_probe_cache() -> dict[str, object]:
 def _persist_probe_cache_updates(
     verdicts: Sequence[ApiKeyProbeVerdict],
     normalized_harness: str,
-    session_directory: Path | None,
     default_model: str | None,
 ) -> None:
     """Update `api_key_probes.json` (`0o600`) with fresh SHA-256 key probe outcomes."""
@@ -866,7 +859,6 @@ def _persist_probe_cache_updates(
             normalized_harness,
             verdict.entry.provider,
             default_model=default_model,
-            session_directory=session_directory,
         )
         digest = sha256(
             f"{verdict.entry.provider}:{base_url}:{verdict.entry.secret}".encode()

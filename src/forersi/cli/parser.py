@@ -34,6 +34,7 @@ def parse_args(args: Sequence[str] | None = None) -> Config:
     )
     arguments = coalesce_repeated_option(arguments, "--skill")
     arguments = coalesce_repeated_option(arguments, "--knowledge")
+    arguments = coalesce_repeated_option(arguments, "--account-profile", join_separator=";")
     if arguments == ["--version"]:
         print(f"forersi {version('forersi')}")
         raise SystemExit(0)
@@ -149,7 +150,12 @@ def try_fast_parse_args(arguments: list[str]) -> Config | None:
     return config
 
 
-def coalesce_repeated_option(arguments: list[str], option_name: str) -> list[str]:
+def coalesce_repeated_option(
+    arguments: list[str],
+    option_name: str,
+    *,
+    join_separator: str = ",",
+) -> list[str]:
     """Merge repeated multi-value `option_name` occurrences so both `--reference a b` and `--reference a --reference b` work."""
     passthrough_cutoff = arguments.index("--") if "--" in arguments else len(arguments)
     if any(token in ("-h", "--help") for token in arguments[:passthrough_cutoff]):
@@ -190,7 +196,7 @@ def coalesce_repeated_option(arguments: list[str], option_name: str) -> list[str
     while cursor < limit:
         if cursor in span_by_start:
             if cursor == first_start:
-                result.append(f"{option_name}={','.join(merged_values)}")
+                result.append(f"{option_name}={join_separator.join(merged_values)}")
             cursor = span_by_start[cursor]
         else:
             result.append(arguments[cursor])

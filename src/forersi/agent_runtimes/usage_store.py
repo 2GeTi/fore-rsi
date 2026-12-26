@@ -25,6 +25,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import BinaryIO
 
+from forersi.agent_runtimes.account_profiles.session_keys import (
+    parse_member_seat_and_generation,
+    split_member_reference,
+)
 from forersi.agent_runtimes.pricing import (
     ModelPricing,
     estimate_call_cost,
@@ -970,37 +974,6 @@ def decode_member_entry(filename: str) -> tuple[str, str, str | None] | None:
     except ValueError:
         return None
     return (workgroup, agent, match[3])
-
-
-def split_member_reference(raw_name: str | None) -> tuple[str, str]:
-    """Split `<member>`, `<workgroup>/<member>`, or `<subworkflow>/<workgroup>/<member>` into `(workgroup, member)`."""
-    cleaned = (raw_name or "").strip()
-    if not cleaned:
-        return ("", "")
-    if "/" not in cleaned:
-        return ("", cleaned)
-    parts = [part.strip() for part in cleaned.split("/") if part.strip()]
-    if not parts:
-        return ("", "")
-    if len(parts) == 1:
-        return ("", parts[0])
-    return (parts[-2], parts[-1])
-
-
-def parse_member_seat_and_generation(agent_name: str) -> tuple[str, int, int]:
-    """Parse `agent_name` into `(role_prefix, seat_number, generation)` (`explorer-9-2` -> `('explorer', 9, 2)`)."""
-    _, bare_agent = split_member_reference(agent_name)
-    cleaned = bare_agent or agent_name.strip()
-    parts = cleaned.split("-")
-    if len(parts) >= 3 and parts[-2].isdecimal() and parts[-1].isdecimal():
-        prefix = "-".join(parts[:-2])
-        if prefix:
-            return (prefix, int(parts[-2]), int(parts[-1]))
-    if len(parts) >= 2 and parts[-1].isdecimal():
-        prefix = "-".join(parts[:-1])
-        if prefix:
-            return (prefix, int(parts[-1]), 1)
-    return (cleaned, 0, 1)
 
 
 def next_seat_member_name(

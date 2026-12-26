@@ -17,7 +17,6 @@ from collections.abc import Mapping
 from contextlib import suppress
 from pathlib import Path
 
-from forersi.config import user_state_dir
 from forersi.utils.paths import (
     is_link_or_junction,
     link_directory,
@@ -49,6 +48,7 @@ from .inspection import (
     read_desktop_agy_oauth_payload,
     read_json_dict,
     resolve_host_home,
+    state_root_for_home,
 )
 
 __all__ = [
@@ -60,6 +60,7 @@ __all__ = [
     "ensure_agy_onboarding_complete",
     "ensure_agy_wrapper_home",
     "harness_launch_environment_overrides",
+    "harness_profiles_root",
     "is_known_local_claude_profile",
     "is_promoted_profile_dir",
     "isolated_profiles_directory",
@@ -92,9 +93,9 @@ _CREDENTIAL_DIGEST_CACHE: dict[
 _ACTIVE_FINGERPRINT_STAMP: dict[tuple[str, str], tuple[str, int]] = {}
 
 
-def isolated_profiles_directory(harness_key: str) -> Path:
-    """Return `<user_state_dir>/account_profiles/<harness>/profiles` holding isolated profile dirs."""
-    return harness_profiles_root(harness_key) / "profiles"
+def isolated_profiles_directory(harness_key: str, *, home: Path | None = None) -> Path:
+    """Return `<state_root>/account_profiles/<harness>/profiles` holding isolated profile dirs."""
+    return harness_profiles_root(harness_key, home=home) / "profiles"
 
 
 def is_promoted_profile_dir(profile_dir: Path) -> bool:
@@ -110,32 +111,42 @@ def is_known_local_claude_profile(profile_path: str | Path, *, home: Path | None
         return False
     if candidate == default_harness_config_dir("claude", home=home).resolve():
         return True
-    profiles_dir = isolated_profiles_directory("claude")
+    profiles_dir = isolated_profiles_directory("claude", home=home)
     with suppress(OSError):
         return profiles_dir.is_dir() and candidate.parent == profiles_dir.resolve()
     return False
 
 
 def active_account_profile_stamp(
-    harness_key: str, *, home: Path | None = None
+    harness_key: str,
+    *,
+    profile_id: str | None = None,
+    home: Path | None = None,
 ) -> tuple[str, int, int]:
     """Return `(profile_id, generation, stamp_ns)` in `<0.1ms` without raw non-auth mtime noise.
 
-    Reads `active.json` via `(st_mtime_ns, st_size)` caching and tracks the active profile's
-    refresh-invariant credential `fingerprint` so routine OAuth `access_token` renewals and
-    unrelated Desktop `Antigravity.app` state writes never trigger false CLI reconnects.
+    When `profile_id` is explicitly pinned by a session seat lease, tracks only that isolated
+    profile's refresh-invariant credential `fingerprint` so sibling seat switches or global
+    `active.json` updates never trigger false CLI reconnects on unaffected seats.
     """
     normalized = normalize_budget_harness_key(harness_key)
     resolved_home = resolve_host_home(home)
-    if home is not None:
-        with suppress(OSError):
-            if resolved_home.resolve() != resolve_host_home(None).resolve():
-                stamp_ns = _observed_profile_fingerprint_ns(
-                    normalized, "default", 0, home=resolved_home
-                )
-                return ("default", 1 if stamp_ns > 0 else 0, stamp_ns)
+    if profile_id is not None and normalized in ISOLATED_PROFILE_HARNESSES:
+        clean_pinned = profile_id.strip() or "default"
+        if clean_pinned == SIGNED_OUT_PROFILE_ID:
+            return (SIGNED_OUT_PROFILE_ID, 1, 0)
+        if clean_pinned == "default" or is_promoted_profile_dir(
+            isolated_profiles_directory(normalized, home=home) / clean_pinned
+        ):
+            stamp_ns = _observed_profile_fingerprint_ns(
+                normalized,
+                clean_pinned,
+                0,
+                home=resolved_home,
+            )
+            return (clean_pinned, 1 if stamp_ns > 0 else 0, stamp_ns)
 
-    marker = harness_profiles_root(normalized) / ACTIVE_MARKER_FILENAME
+    marker = harness_profiles_root(normalized, home=home) / ACTIVE_MARKER_FILENAME
     try:
         file_stat = marker.stat()
     except OSError:
@@ -166,7 +177,7 @@ def active_account_profile_stamp(
         PROFILE_STAMP_CACHE[marker] = (*signature, (raw_id, generation, marker_ns))
 
     if raw_id not in ("default", SIGNED_OUT_PROFILE_ID) and not is_promoted_profile_dir(
-        isolated_profiles_directory(normalized) / raw_id
+        isolated_profiles_directory(normalized, home=home) / raw_id
     ):
         raw_id = "default"
     stamp_ns = _observed_profile_fingerprint_ns(normalized, raw_id, marker_ns, home=resolved_home)
@@ -187,15 +198,20 @@ def resolve_effective_profile_id(normalized: str, profile_id: str | None, home: 
     )
 
 
-def write_active_profile_marker(normalized_harness: str, profile_id: str) -> None:
+def write_active_profile_marker(
+    normalized_harness: str,
+    profile_id: str,
+    *,
+    home: Path | None = None,
+) -> None:
     """Atomically bump `generation` in `active.json` and evict cached auth probes."""
-    marker = harness_profiles_root(normalized_harness) / ACTIVE_MARKER_FILENAME
+    marker = harness_profiles_root(normalized_harness, home=home) / ACTIVE_MARKER_FILENAME
     raw_gen = read_json_dict(marker).get("generation")
     next_gen = int(raw_gen) + 1 if isinstance(raw_gen, int) and not isinstance(raw_gen, bool) else 1
     payload = {"profile_id": profile_id, "generation": next_gen, "updated_at": time.time()}
     write_private_text(marker, json.dumps(payload, separators=(",", ":")) + "\n")
     PROFILE_STAMP_CACHE.pop(marker, None)
-    state_dir = user_state_dir()
+    state_dir = state_root_for_home(home)
     for cache_name in (AUTH_PROBE_CACHE_FILENAME, "agy_headless_auth.json"):
         with suppress(OSError):
             (state_dir / cache_name).unlink(missing_ok=True)
@@ -211,8 +227,8 @@ def resolve_profile_config_dir(
     if normalized in ISOLATED_PROFILE_HARNESSES:
         effective_id = resolve_effective_profile_id(normalized, profile_id, home)
         if effective_id == SIGNED_OUT_PROFILE_ID:
-            return ensure_signed_out_directory(normalized)
-        isolated_dir = isolated_profiles_directory(normalized) / effective_id
+            return ensure_signed_out_directory(normalized, home=home)
+        isolated_dir = isolated_profiles_directory(normalized, home=home) / effective_id
         if effective_id != "default" and is_promoted_profile_dir(isolated_dir):
             resolved_isolated = isolated_dir.resolve()
             sync_isolated_profile_links(normalized, resolved_isolated, default_dir)
@@ -249,7 +265,7 @@ def harness_launch_environment_overrides(
             return {env_var: ambient}
         return {env_var: None} if normalized == "claude" else {env_var: str(default_dir)}
     target_dir = (
-        ensure_signed_out_directory(normalized)
+        ensure_signed_out_directory(normalized, home=resolved_home)
         if effective_id == SIGNED_OUT_PROFILE_ID
         else resolve_profile_config_dir(normalized, effective_id, home=resolved_home)
     )
@@ -290,7 +306,7 @@ def prepare_staged_login_directory(harness_key: str, *, home: Path | None = None
     if normalized not in ISOLATED_PROFILE_HARNESSES:
         raise ValueError(f"Harness {harness_key!r} does not use isolated profile directories.")
     resolved_home = resolve_host_home(home)
-    profiles_dir = isolated_profiles_directory(normalized)
+    profiles_dir = isolated_profiles_directory(normalized, home=resolved_home)
     profiles_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     resolved_profiles = profiles_dir.resolve()
     while (candidate := resolved_profiles / f"acct-{secrets.token_hex(4)}").exists():
@@ -315,7 +331,7 @@ def remove_isolated_profile_storage(
     if normalized == "claude" and profile_dir.is_dir():
         run_claude_isolated_logout(profile_dir, home=home)
     if normalized == "antigravity":
-        _remove_agy_wrapper_home(profile_dir.name)
+        _remove_agy_wrapper_home(profile_dir.name, home=home)
     _unlink_direct_links(profile_dir)
     remove_directory_tree(profile_dir, ignore_errors=True)
 
@@ -400,7 +416,9 @@ def ensure_agy_wrapper_home(
     tokens and GCP project caches per profile.
     """
     real_home = resolve_host_home(home).resolve()
-    wrapper_home = (harness_profiles_root("antigravity") / "homes" / profile_id).resolve()
+    wrapper_home = (
+        harness_profiles_root("antigravity", home=real_home) / "homes" / profile_id
+    ).resolve()
     wrapper_home.mkdir(mode=0o700, parents=True, exist_ok=True)
     is_signed_out = profile_id == SIGNED_OUT_PROFILE_ID
 
@@ -581,14 +599,20 @@ def link_or_copy_shared_file(link_path: Path, source_file: Path) -> None:
             write_private_bytes(link_path, source_bytes)
 
 
-def harness_profiles_root(harness_key: str) -> Path:
-    """Return `<user_state_dir>/account_profiles/<harness>` (`0o700`)."""
-    return user_state_dir() / "account_profiles" / normalize_budget_harness_key(harness_key)
+def harness_profiles_root(harness_key: str, *, home: Path | None = None) -> Path:
+    """Return `<state_root>/account_profiles/<harness>` (`0o700`)."""
+    return (
+        state_root_for_home(home) / "account_profiles" / normalize_budget_harness_key(harness_key)
+    )
 
 
-def ensure_signed_out_directory(normalized_harness: str) -> Path:
+def ensure_signed_out_directory(
+    normalized_harness: str,
+    *,
+    home: Path | None = None,
+) -> Path:
     """Return an empty `.resolve()`d `0o700` directory used only when `active.json` is `'none'`."""
-    empty_dir = harness_profiles_root(normalized_harness) / ".signed-out"
+    empty_dir = harness_profiles_root(normalized_harness, home=home) / ".signed-out"
     empty_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     return empty_dir.resolve()
 
@@ -637,7 +661,7 @@ def _agy_launch_environment_overrides(
         return overrides
 
     target_dir = (
-        ensure_signed_out_directory("antigravity")
+        ensure_signed_out_directory("antigravity", home=host_home)
         if effective_id == SIGNED_OUT_PROFILE_ID
         else resolve_profile_config_dir("antigravity", effective_id, home=host_home)
     )
@@ -681,7 +705,7 @@ def _observed_profile_fingerprint_ns(
     config_dir = (
         default_harness_config_dir(normalized, home=home)
         if is_default
-        else (isolated_profiles_directory(normalized) / profile_id)
+        else (isolated_profiles_directory(normalized, home=home) / profile_id)
     )
     watch_files = _credential_watch_files(normalized, config_dir, is_default=is_default, home=home)
     files_sig_items: list[tuple[str, int, int]] = []
@@ -775,9 +799,9 @@ def _unlink_direct_links(directory: Path) -> None:
                 unlink_link_or_junction(child)
 
 
-def _remove_agy_wrapper_home(profile_id: str) -> None:
+def _remove_agy_wrapper_home(profile_id: str, *, home: Path | None = None) -> None:
     """Remove `homes/<profile_id>` by unlinking host links first without recursive link traversal."""
-    wrapper_home = harness_profiles_root("antigravity") / "homes" / profile_id
+    wrapper_home = harness_profiles_root("antigravity", home=home) / "homes" / profile_id
     if not wrapper_home.exists() and not is_link_or_junction(wrapper_home):
         return
     gem_wrap = wrapper_home / ".gemini"

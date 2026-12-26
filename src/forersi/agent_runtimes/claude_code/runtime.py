@@ -77,6 +77,10 @@ from forersi.agent_runtimes.installation import (
     resolve_cli_executable,
 )
 from forersi.agent_runtimes.pricing import float_field, int_field
+from forersi.agent_runtimes.session_profiles import (
+    probe_session_oauth_pool_login,
+    select_ephemeral_session_oauth_profile,
+)
 from forersi.agent_runtimes.tool_mcp import (
     AgentTool,
     ToolMcpHost,
@@ -194,6 +198,32 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         )
 
     @classmethod
+    async def _has_session_oauth_login(
+        cls,
+        executable: Path,
+        *,
+        model: str | None,
+        session_dir: Path | None,
+    ) -> bool:
+        auth_mode = describe_session_auth("claude", session_dir, default_model=model).mode
+        extra = session_key_launch_overrides("claude", session_dir, entry=None, auth_mode=auth_mode)
+
+        async def _probe_one(profile_id: str | None) -> bool:
+            env = apply_harness_profile_environment(
+                "claude",
+                extra_overrides=extra,
+                profile_id=profile_id,
+            )
+            return await cls.is_authenticated(executable, env)
+
+        return await probe_session_oauth_pool_login(
+            "claude",
+            session_dir,
+            model=model,
+            probe_profile=_probe_one,
+        )
+
+    @classmethod
     async def ensure_authenticated(
         cls,
         executable: Path,
@@ -201,14 +231,10 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         model: str | None = None,
         session_dir: Path | None = None,
     ) -> None:
-        """Check `claude auth status --json` (or 1-token session keys) and guide interactive login."""
+        """Check `claude auth status --json` (or 1-token session keys) across the session pool and guide interactive login."""
         if await cls.verify_session_api_keys_or_exit(model=model, session_dir=session_dir):
             return
-        auth_mode = describe_session_auth("claude", session_dir, default_model=model).mode
-        extra = session_key_launch_overrides("claude", session_dir, entry=None, auth_mode=auth_mode)
-        if await cls.is_authenticated(
-            executable, apply_harness_profile_environment("claude", extra_overrides=extra)
-        ):
+        if await cls._has_session_oauth_login(executable, model=model, session_dir=session_dir):
             return
         if not await run_isolated_or_default_sign_in(
             "claude",
@@ -257,12 +283,9 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                 )
             ) is not None:
                 return keys_ok
-            auth_mode = describe_session_auth("claude", session_dir, default_model=model).mode
-            extra = session_key_launch_overrides(
-                "claude", session_dir, entry=None, auth_mode=auth_mode
+            return await cls._has_session_oauth_login(
+                executable, model=model, session_dir=session_dir
             )
-            environment = apply_harness_profile_environment("claude", extra_overrides=extra)
-            return await cls.is_authenticated(executable, environment)
         except (OSError, SystemExit):
             return False
 
@@ -274,7 +297,10 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         self, *, system_prompt: str | None
     ) -> tuple[list[str], Path, Path]:
         """Bind the member's Claude session/context state and return `(common_options, profile, instructions)`."""
-        profile = resolve_profile_config_dir("claude").resolve()
+        profile = resolve_profile_config_dir(
+            "claude",
+            self.resolve_member_oauth_profile_id(),
+        ).resolve()
         self.profile_environment = {}
         session_arguments, self.conversation_id = prepare_claude_session(
             self.get_agent_file_path(""), profile
@@ -355,7 +381,10 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
 
     def prepare_dormant_identity(self, *, system_prompt: str | None) -> None:
         """Allocate `.session` UUID and `.instructions.md` so `native_session_id` resolves while dormant."""
-        profile = resolve_profile_config_dir("claude").resolve()
+        profile = resolve_profile_config_dir(
+            "claude",
+            self.resolve_member_oauth_profile_id(),
+        ).resolve()
         self.profile_environment = {}
         _, self.conversation_id = prepare_claude_session(self.get_agent_file_path(""), profile)
         if system_prompt is not None:
@@ -418,7 +447,9 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                 self.headless_executable = executable
                 command, profile = self.build_headless_command(executable)
                 environment = apply_harness_profile_environment(
-                    "claude", extra_overrides=self.launch_environment()
+                    "claude",
+                    profile_id=self.resolve_member_oauth_profile_id(),
+                    extra_overrides=self.launch_environment(),
                 )
                 process, job = await spawn_headless_tree(
                     command,
@@ -733,7 +764,10 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                 or self.workflow_turn is not None
                 or self.has_pending_prompt
             )
-            profile_dir = resolve_profile_config_dir("claude")
+            profile_dir = resolve_profile_config_dir(
+                "claude",
+                self.resolve_member_oauth_profile_id(),
+            )
             try:
                 if self.headless_active or self.headless_process is not None:
                     await self.stop_headless_turn()
@@ -790,7 +824,10 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
     def launch_environment(self) -> dict[str, str | None]:
         """Return pane environment variables configuring MCP routing, timeout, and key isolation."""
         environment: dict[str, str | None] = {
-            **harness_launch_environment_overrides("claude"),
+            **harness_launch_environment_overrides(
+                "claude",
+                profile_id=self.resolve_member_oauth_profile_id(),
+            ),
             **self.member_session_key_overrides(),
             "FORERSI_MCP_ADDRESS_FILE": str(self.get_agent_file_path(".mcp-url")),
             "FORERSI_PYTHON": sys.executable,
@@ -985,7 +1022,10 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
 
     def effective_auto_compact_tokens(self) -> int:
         """Return Claude Code's active auto-compaction token budget across aliases and overrides."""
-        profile = resolve_profile_config_dir("claude").resolve()
+        profile = resolve_profile_config_dir(
+            "claude",
+            self.resolve_member_oauth_profile_id(),
+        ).resolve()
         return resolve_claude_effective_compact_tokens(
             profile,
             self.agent_working_directory,
@@ -1289,17 +1329,33 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         read_only: bool = False,
         auto_compact_tokens: int = AgentConfig.AUTO_COMPACT_TOKENS,
         context_scope_root: Path | None = None,
+        profile_id: str | None = None,
     ) -> EphemeralSubagentResult:
         """Execute `claude -p --output-format json --no-session-persistence`."""
-        profile = resolve_profile_config_dir("claude").resolve()
         resolved_cwd = cwd.resolve()
         scope_root = (context_scope_root or resolved_cwd).expanduser().resolve()
+        shard_seed = f"{cwd}:{prompt[:256]}"
         auth_mode, key_entry, session_dir = select_ephemeral_session_api_key(
             "claude",
             (context_scope_root, cwd, *extra_directories),
-            shard_seed=f"{cwd}:{prompt[:256]}",
+            shard_seed=shard_seed,
             default_model=model,
         )
+        effective_profile = (
+            profile_id
+            if profile_id is not None
+            else (
+                select_ephemeral_session_oauth_profile(
+                    "claude",
+                    (context_scope_root, cwd, *extra_directories),
+                    shard_seed=shard_seed,
+                    default_model=model,
+                )[0]
+                if key_entry is None
+                else None
+            )
+        )
+        profile = resolve_profile_config_dir("claude", effective_profile).resolve()
         key_overrides = session_key_launch_overrides(
             "claude",
             session_dir,
@@ -1378,7 +1434,9 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
             cwd=cwd,
             stdin_text=prompt,
             env=apply_harness_profile_environment(
-                "claude", extra_overrides={**context_env, **key_overrides}
+                "claude",
+                profile_id=effective_profile,
+                extra_overrides={**context_env, **key_overrides},
             ),
             timeout_seconds=timeout_seconds,
         )

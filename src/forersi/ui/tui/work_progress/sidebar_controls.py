@@ -40,7 +40,10 @@ from forersi.workflow_runtimes.quota_recovery import (
     spawn_detached_session_resume,
 )
 from forersi.workflow_runtimes.run_state import WorkflowState
-from forersi.workflow_runtimes.subworkflows import resolve_enclosing_parent_session_dir
+from forersi.workflow_runtimes.subworkflows import (
+    resolve_enclosing_parent_session_dir,
+    resolve_root_owning_session_dir,
+)
 from forersi.workflow_runtimes.task_state import TaskBudgets, TaskStop
 from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 
@@ -503,9 +506,7 @@ async def build_budget_settings_modal(
     root_auto_resume: bool = False,
 ) -> BudgetHarnessModal:
     """Construct `BudgetHarnessModal` for `active_target`, loading off-view session state when needed."""
-    resolved_target = active_target.resolve()
-    if (enclosing_parent := resolve_enclosing_parent_session_dir(resolved_target)) is not None:
-        resolved_target = enclosing_parent.resolve()
+    resolved_target = resolve_root_owning_session_dir(active_target)
     if resolved_target == viewed_session_directory.resolve():
         target_usage = viewed_usage_summary
         target_state = viewed_workflow_state

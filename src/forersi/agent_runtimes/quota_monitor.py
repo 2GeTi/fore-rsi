@@ -1,7 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""On-demand account quota for the local budget panel, isolated from session usage."""
+"""Single-owner subscription quota snapshots, polymorphic runway-slack physics, and on-demand probing.
+
+Owns `<user_state_dir>/subscription_quota/<stem>.json` (`0o600`), model-to-window matching
+(`quota_pool_matches_model`), backend-polymorphic `QuotaWindowPolicy` runway slack evaluation
+(`evaluate_profile_runway_slack`), and staggered anti-risk on-demand refreshes (`refresh_account`,
+`ensure_session_pool_quotas_fresh`) across Antigravity, Codex, Claude Code, and Pi.
+"""
 
 from __future__ import annotations
 
@@ -9,14 +15,18 @@ import asyncio
 import json
 import math
 import os
+import random
 import re
-from collections.abc import Callable, Iterator
+import threading
+from collections import OrderedDict
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import suppress
+from dataclasses import dataclass
 from datetime import datetime
 from hashlib import sha256
 from pathlib import Path
 from time import time
-from typing import Any, BinaryIO, Literal, cast
+from typing import Any, BinaryIO, Literal, Protocol, cast
 
 from loguru import logger
 from pydantic import BaseModel, Field
@@ -24,48 +34,85 @@ from pydantic import BaseModel, Field
 from forersi.agent_runtimes.account_profiles import (
     ISOLATED_PROFILE_HARNESSES,
     SIGNED_OUT_PROFILE_ID,
+    SavedAccountProfile,
     account_key,
     apply_harness_profile_environment,
     clear_profile_quota_exhaustion,
     default_harness_config_dir,
     find_claude_cli,
     find_pi_cli,
+    is_offline_verification_sandbox,
     isolated_profiles_directory,
+    models_match_quota_key,
     profile_exhausted_models,
     read_json_dict,
     resolve_profile_config_dir,
+    state_root_for_home,
 )
 from forersi.agent_runtimes.account_profiles.inspection import inspect_profile_directory
+from forersi.agent_runtimes.account_profiles.profiles import pi_profile_model_tier
 from forersi.agent_runtimes.account_profiles.provisioning import (
     is_promoted_profile_dir,
     resolve_effective_profile_id,
 )
-from forersi.agent_runtimes.antigravity.auth_gate import agy_probe_environment
 from forersi.agent_runtimes.ephemeral import run_headless_cli
 from forersi.agent_runtimes.installation import find_installed_cli
 from forersi.agent_runtimes.pi.quota import pi_balance_keys, query_pi_balances
 from forersi.config import WorkflowConfig, user_state_dir
 from forersi.utils.paths import try_lock_file_nonblocking, unlock_file, write_private_text
 from forersi.workflow_runtimes.session_location import owns_native_harness_storage
+from forersi.workflow_runtimes.subworkflows import resolve_root_owning_session_dir
 from forersi.workflow_runtimes.task_state import normalize_budget_harness_key
 
 __all__ = [
     "AccountQuota",
+    "ProfileRunwayAssessment",
     "QuotaReading",
+    "QuotaWindowPolicy",
+    "ensure_session_pool_quotas_fresh",
+    "evaluate_profile_runway_slack",
+    "is_profile_quota_healthy",
     "parse_account_windows",
     "peek_cached_account_quota",
     "query_depleted_profile_reset_at",
     "quota_pool_matches_model",
+    "quota_window_policy_for_harness",
     "refresh_account",
+    "schedule_session_pool_quota_probe",
 ]
 
 CACHE_SECONDS = 300
+CACHE_JITTER_RANGE: tuple[float, float] = (0.85, 1.20)
 DEPLETED_REUSE_SECONDS = 15.0
+DEPLETED_REUSE_JITTER_RANGE: tuple[float, float] = (0.80, 1.30)
 QUERY_TIMEOUT = 25
-GENERIC_POOL_TOKENS: frozenset[str] = frozenset(
+URGENT_SHORT_IGNITION_SLACK_SECONDS = 21_600.0
+_DEPLETED_PERCENT_THRESHOLD = 0.5
+_MAX_SNAPSHOT_CACHE_ENTRIES = 256
+
+_GENERIC_POOL_TOKENS: frozenset[str] = frozenset(
     {"weekly", "5h", "daily", "session", "all", "claude", "code", "codex", "3p", "gemini"}
 )
-GEMINI_FLASH_TIER_TOKENS: frozenset[str] = frozenset({"flash", "lite", "helium", "hydrogen"})
+_GEMINI_FLASH_TIER_TOKENS: frozenset[str] = frozenset({"flash", "lite", "helium", "hydrogen"})
+
+_SNAPSHOT_CACHE_LOCK = threading.RLock()
+_SNAPSHOT_FILE_CACHE: OrderedDict[Path, tuple[int, int, AccountQuota]] = OrderedDict()
+_ON_DEMAND_PROBE_COOLDOWNS: OrderedDict[tuple[str, str], float] = OrderedDict()
+_ON_DEMAND_HARNESS_LOCKS: dict[str, asyncio.Lock] = {}
+_BACKGROUND_PROBE_TASKS: dict[tuple[str, str, tuple[str, ...]], asyncio.Task[None]] = {}
+
+
+class _LeaseResetAnchor(Protocol):
+    """Structural anchor contract satisfied by `SeatProfileLease` without circular imports."""
+
+    @property
+    def profile_id(self) -> str: ...
+
+    @property
+    def anchor_long_reset_at(self) -> int | None: ...
+
+    @property
+    def post_long_reset_turn_at(self) -> float | None: ...
 
 
 class QuotaReading(BaseModel, frozen=True, allow_inf_nan=False):
@@ -79,11 +126,138 @@ class QuotaReading(BaseModel, frozen=True, allow_inf_nan=False):
 
 
 class AccountQuota(BaseModel, frozen=True, allow_inf_nan=False):
-    """The private cache stores only a login digest, time and numeric readings."""
+    """The private cache stores only a login digest, timestamps, and numeric readings."""
 
     account: str
     checked: float
     readings: list[QuotaReading]
+    next_probe_after: float = 0.0
+
+
+@dataclass(frozen=True, slots=True)
+class QuotaWindowPolicy:
+    """Backend-specific subscription window coupling and reset-countdown semantics."""
+
+    harness: str
+    short_to_long_capacity_ratio: float | None
+    lazy_countdown_ignition: bool
+    default_short_window_seconds: float = 18_000.0
+    default_long_window_seconds: float = 604_800.0
+    burn_duration_per_short_window_seconds: float = 2_400.0
+
+
+@dataclass(frozen=True, slots=True)
+class ProfileRunwayAssessment:
+    """Computed quota runway slack and countdown-ignition state for one candidate profile."""
+
+    profile: SavedAccountProfile
+    pi_tier: int
+    has_quota_windows: bool
+    snapshot_checked_at: float | None
+    long_remaining_fraction: float | None
+    short_remaining_fraction: float | None
+    long_resets_at: int | None
+    short_resets_at: int | None
+    crossed_long_reset_at: int | None
+    required_short_resets: int
+    min_runway_seconds: float | None
+    slack_seconds: float | None
+    needs_long_ignition: bool
+    needs_urgent_short_ignition: bool
+    active_seat_count: int
+
+
+# Empirical window parameters:
+# - `short_to_long_capacity_ratio = 0.225` on Antigravity: one full 5h short window consumes ~22.5%
+#   of the 7-day weekly allowance (~4.4 short-window cycles per weekly bucket).
+# - `burn_duration_per_short_window_seconds = 2_400.0` (40 min): sustained active multi-turn burn
+#   required to drain one 5h short window (`3_600.0` = 60 min on monthly/currency Pi pools).
+_BACKEND_WINDOW_POLICIES: dict[str, QuotaWindowPolicy] = {
+    "antigravity": QuotaWindowPolicy(
+        harness="antigravity",
+        short_to_long_capacity_ratio=0.225,
+        lazy_countdown_ignition=True,
+        default_short_window_seconds=18_000.0,
+        default_long_window_seconds=604_800.0,
+        burn_duration_per_short_window_seconds=2_400.0,
+    ),
+    "claude": QuotaWindowPolicy(
+        harness="claude",
+        short_to_long_capacity_ratio=None,
+        lazy_countdown_ignition=False,
+        default_short_window_seconds=18_000.0,
+        default_long_window_seconds=604_800.0,
+        burn_duration_per_short_window_seconds=2_400.0,
+    ),
+    "codex": QuotaWindowPolicy(
+        harness="codex",
+        short_to_long_capacity_ratio=None,
+        lazy_countdown_ignition=False,
+        default_short_window_seconds=18_000.0,
+        default_long_window_seconds=604_800.0,
+        burn_duration_per_short_window_seconds=2_400.0,
+    ),
+    "pi": QuotaWindowPolicy(
+        harness="pi",
+        short_to_long_capacity_ratio=None,
+        lazy_countdown_ignition=False,
+        default_short_window_seconds=18_000.0,
+        default_long_window_seconds=2_592_000.0,
+        burn_duration_per_short_window_seconds=3_600.0,
+    ),
+}
+
+
+def quota_window_policy_for_harness(harness_key: str) -> QuotaWindowPolicy:
+    """Return the polymorphic `QuotaWindowPolicy` governing `harness_key`."""
+    normalized = normalize_budget_harness_key(harness_key)
+    return _BACKEND_WINDOW_POLICIES.get(
+        normalized,
+        QuotaWindowPolicy(
+            harness=normalized,
+            short_to_long_capacity_ratio=None,
+            lazy_countdown_ignition=False,
+        ),
+    )
+
+
+def quota_pool_matches_model(pool: str, model: str | None) -> bool:
+    """Return whether a native quota window `pool` governs `model` without cross-tier false positives."""
+    pool_lower = pool.lower().strip()
+    if pool_lower in ("codex", "claude"):
+        return True
+    pool_tokens = set(re.findall(r"[a-z0-9]+", pool_lower))
+    model_clean = (model or "").lower().removesuffix("[1m]").strip()
+    model_tokens = set(re.findall(r"[a-z0-9]+", model_clean))
+    if not model_tokens:
+        if pool_lower == "3p" or pool_lower.startswith("3p-"):
+            return False
+        if pool_lower == "gemini" or pool_lower.startswith("gemini-"):
+            extra_tiers = pool_tokens - _GENERIC_POOL_TOKENS
+            return not extra_tiers or "pro" in extra_tiers
+        return not bool(pool_tokens - _GENERIC_POOL_TOKENS)
+    if pool_lower == "gemini" or pool_lower.startswith("gemini-"):
+        if "gemini" not in model_tokens:
+            return False
+        extra_tiers = pool_tokens - _GENERIC_POOL_TOKENS
+        if not extra_tiers:
+            return True
+        if "flash" in extra_tiers:
+            return bool(model_tokens & _GEMINI_FLASH_TIER_TOKENS)
+        if "pro" in extra_tiers:
+            return not bool(model_tokens & _GEMINI_FLASH_TIER_TOKENS)
+        return bool(extra_tiers & model_tokens)
+    if pool_lower == "3p" or pool_lower.startswith("3p-"):
+        if "gemini" in model_tokens:
+            return False
+        extra_tiers = pool_tokens - {"3p", "weekly", "5h", "daily", "session", "all"}
+        return not extra_tiers or bool(extra_tiers & model_tokens)
+    extra_tiers = pool_tokens - _GENERIC_POOL_TOKENS
+    if extra_tiers:
+        return bool(extra_tiers & model_tokens)
+    pool_compact = "".join(re.findall(r"[a-z0-9]+", pool_lower))
+    model_compact = "".join(re.findall(r"[a-z0-9]+", model_clean))
+    return bool(pool_compact and (pool_compact in model_compact or model_compact in pool_compact))
 
 
 async def refresh_account(
@@ -95,7 +269,7 @@ async def refresh_account(
     requested: float = 0,
     on_checking: Callable[[], None] | None = None,
 ) -> AccountQuota | None:
-    """Check a signed-in account on demand, sharing results across local budget panels."""
+    """Check a signed-in account on demand, sharing results across local budget panels and schedulers."""
     normalized = normalize_budget_harness_key(harness)
     if not await asyncio.to_thread(local_session, directory, root_session_directory):
         return None
@@ -103,12 +277,12 @@ async def refresh_account(
     if not key:
         return None
     stem = _quota_snapshot_stem(normalized, profile_id)
-    path = user_state_dir() / "subscription_quota" / f"{stem}.json"
+    path = state_root_for_home() / "subscription_quota" / f"{stem}.json"
     if cached := await asyncio.to_thread(read_snapshot, path, key, requested):
         await asyncio.to_thread(
             _reconcile_quota_state_from_readings, normalized, profile_id, cached
         )
-        return cached
+        return _overlay_recorded_exhaustion(normalized, profile_id, cached, now=time())
     if on_checking:
         on_checking()
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -119,14 +293,14 @@ async def refresh_account(
         async with asyncio.timeout(QUERY_TIMEOUT + 10):
             while not (locked := await asyncio.to_thread(try_lock_file_nonblocking, handle)):
                 waited = True
-                await asyncio.sleep(0.1)
+                await asyncio.sleep(random.uniform(0.08, 0.18))
         if waited and key != (await asyncio.to_thread(quota_login, normalized, profile_id))[0]:
             return None
         if cached := await asyncio.to_thread(read_snapshot, path, key, requested):
             await asyncio.to_thread(
                 _reconcile_quota_state_from_readings, normalized, profile_id, cached
             )
-            return cached
+            return _overlay_recorded_exhaustion(normalized, profile_id, cached, now=time())
         try:
             if normalized == "pi":
                 readings = [
@@ -142,12 +316,19 @@ async def refresh_account(
             return None
         now = time()
         valid = [row for row in readings if row.resets_at is None or row.resets_at > now]
-        result = AccountQuota(account=key, checked=now, readings=valid)
+        next_probe_after = now + _compute_jittered_ttl_seconds(key, now)
+        result = AccountQuota(
+            account=key,
+            checked=now,
+            readings=valid,
+            next_probe_after=next_probe_after,
+        )
         await asyncio.to_thread(write_private_text, path, result.model_dump_json())
+        _evict_snapshot_cache(path)
         await asyncio.to_thread(
             _reconcile_quota_state_from_readings, normalized, profile_id, result
         )
-        return result
+        return _overlay_recorded_exhaustion(normalized, profile_id, result, now=now)
     finally:
         await asyncio.shield(asyncio.to_thread(close_account_lock, handle, locked))
 
@@ -156,71 +337,559 @@ def peek_cached_account_quota(
     harness: str,
     *,
     profile_id: str | None = None,
+    home: Path | None = None,
+    now: float | None = None,
 ) -> AccountQuota | None:
-    """Read `<user_state_dir>/subscription_quota/<stem>.json` in `<0.3ms` without subprocesses.
+    """Read `<user_state_dir>/subscription_quota/<stem>.json` in `<0.05ms` without subprocesses.
 
     Returns any on-disk `AccountQuota` matching `(harness, profile_id)`'s current login digest
-    whose windows have not yet passed `resets_at` (even when older than the 5-minute TTL) so the
-    Accounts & Budgets modal renders last-known readings on frame 1 while background workers refresh.
+    whose windows have not yet passed `resets_at`, overlaying any active `quota_state.json`
+    exhaustion records so both the budget modal and runway scheduler observe mid-turn `429` hits.
     """
     normalized = normalize_budget_harness_key(harness)
-    key, _ = quota_login(normalized, profile_id)
-    if not key:
+    base_now = time() if now is None else now
+    snapshot = _read_raw_cached_account_quota(normalized, profile_id=profile_id, home=home)
+    if snapshot is None or not (0.0 < snapshot.checked <= base_now + 5.0):
         return None
-    path = (
-        user_state_dir()
-        / "subscription_quota"
-        / f"{_quota_snapshot_stem(normalized, profile_id)}.json"
+    overlaid = _overlay_recorded_exhaustion(
+        normalized, profile_id, snapshot, home=home, now=base_now
     )
-    with suppress(OSError, ValueError):
-        snapshot = AccountQuota.model_validate_json(path.read_bytes())
-        now = time()
-        if snapshot.account != key or not (0.0 < snapshot.checked <= now + 5.0):
-            return None
-        valid = [row for row in snapshot.readings if row.resets_at is None or row.resets_at > now]
-        if valid:
-            return (
-                snapshot
-                if len(valid) == len(snapshot.readings)
-                else snapshot.model_copy(update={"readings": valid})
-            )
-        if not snapshot.readings and now - snapshot.checked < CACHE_SECONDS:
-            return snapshot
+    valid = [row for row in overlaid.readings if row.resets_at is None or row.resets_at > base_now]
+    if valid:
+        return (
+            overlaid
+            if len(valid) == len(overlaid.readings)
+            else overlaid.model_copy(update={"readings": valid})
+        )
+    if not overlaid.readings and base_now < _effective_next_probe_after(overlaid):
+        return overlaid
     return None
 
 
-def quota_pool_matches_model(pool: str, model: str | None) -> bool:
-    """Return whether a depleted native quota `pool` blocks `model` without cross-tier false positives."""
-    pool_lower = pool.lower()
-    if pool_lower in ("codex", "claude") or not model:
-        return True
-    model_clean = model.lower().removesuffix("[1m]").strip()
-    model_tokens = set(re.findall(r"[a-z0-9]+", model_clean))
-    if not model_tokens:
-        return True
-    pool_tokens = set(re.findall(r"[a-z0-9]+", pool_lower))
-    if pool_lower.startswith("gemini-"):
-        if "gemini" not in model_tokens:
-            return False
-        extra_tiers = pool_tokens - GENERIC_POOL_TOKENS
-        if not extra_tiers:
-            return True
-        if "flash" in extra_tiers:
-            return bool(model_tokens & GEMINI_FLASH_TIER_TOKENS)
-        if "pro" in extra_tiers:
-            return not bool(model_tokens & GEMINI_FLASH_TIER_TOKENS)
-        return bool(extra_tiers & model_tokens)
-    if pool_lower.startswith("3p-"):
-        if "gemini" in model_tokens:
-            return False
-        extra_tiers = pool_tokens - {"3p", "weekly", "5h", "daily", "session", "all"}
-        return not extra_tiers or bool(extra_tiers & model_tokens)
-    extra_tiers = pool_tokens - GENERIC_POOL_TOKENS
-    if extra_tiers:
-        return bool(extra_tiers & model_tokens)
-    pool_compact = "".join(re.findall(r"[a-z0-9]+", pool_lower))
-    model_compact = "".join(re.findall(r"[a-z0-9]+", model_clean))
-    return bool(pool_compact and (pool_compact in model_compact or model_compact in pool_compact))
+def is_profile_quota_healthy(
+    harness_key: str,
+    profile: SavedAccountProfile,
+    *,
+    model: str | None = None,
+    home: Path | None = None,
+    now: float | None = None,
+) -> bool:
+    """Return whether `profile` is compatible with `model` and non-depleted across `quota_state.json` and cached windows."""
+    return (
+        evaluate_profile_runway_slack(
+            harness_key,
+            profile,
+            model=model,
+            home=home,
+            now=now,
+        )
+        is not None
+    )
+
+
+def evaluate_profile_runway_slack(
+    harness_key: str,
+    profile: SavedAccountProfile,
+    *,
+    model: str | None = None,
+    lease: _LeaseResetAnchor | None = None,
+    active_seat_count: int = 0,
+    home: Path | None = None,
+    now: float | None = None,
+) -> ProfileRunwayAssessment | None:
+    """Evaluate `profile`'s compatibility, runway `slack_seconds`, and lazy-countdown ignition state."""
+    normalized = normalize_budget_harness_key(harness_key)
+    base_now = time() if now is None else now
+    if any(models_match_quota_key(model, key) for key, _ in profile.exhausted_models):
+        return None
+    pi_tier = pi_profile_model_tier(profile, model) if normalized == "pi" else 0
+    if pi_tier is None:
+        return None
+
+    policy = quota_window_policy_for_harness(normalized)
+    raw_snapshot = _read_raw_cached_account_quota(
+        normalized,
+        profile_id=profile.profile_id,
+        expected_key=profile.quota_account_key or None,
+        home=home,
+    )
+    checked_at = (
+        raw_snapshot.checked
+        if (raw_snapshot is not None and 0.0 < raw_snapshot.checked <= base_now + 5.0)
+        else None
+    )
+    overlaid = (
+        _overlay_recorded_exhaustion(
+            normalized,
+            profile.profile_id,
+            raw_snapshot,
+            home=home,
+            now=base_now,
+        )
+        if (raw_snapshot is not None and checked_at is not None)
+        else None
+    )
+
+    active_pct_windows: list[QuotaReading] = []
+    expired_long_resets: list[int] = []
+    if overlaid is not None:
+        for row in overlaid.readings:
+            if row.unit != "%":
+                if (
+                    row.remaining <= 0.0
+                    and model is not None
+                    and _currency_pool_matches_key(row.pool, model)
+                ):
+                    return None
+                continue
+            if not quota_pool_matches_model(row.pool, model):
+                continue
+            if row.resets_at is None or row.resets_at > base_now:
+                active_pct_windows.append(row)
+            elif row.minutes is None or row.minutes >= 1440:
+                expired_long_resets.append(row.resets_at)
+
+    if any(w.remaining <= _DEPLETED_PERCENT_THRESHOLD for w in active_pct_windows):
+        return None
+
+    lease_matches = lease is not None and lease.profile_id == profile.profile_id
+    lease_anchor_long = lease.anchor_long_reset_at if lease_matches and lease is not None else None
+    disk_expired_long = max(expired_long_resets) if expired_long_resets else None
+    crossed_long_reset_at: int | None = None
+    for candidate_reset in (lease_anchor_long, disk_expired_long):
+        if (
+            candidate_reset is not None
+            and base_now >= candidate_reset
+            and (crossed_long_reset_at is None or candidate_reset > crossed_long_reset_at)
+        ):
+            crossed_long_reset_at = candidate_reset
+
+    post_reset_turn = lease.post_long_reset_turn_at if lease_matches and lease is not None else None
+    locked_post_reset_turn = bool(
+        crossed_long_reset_at is not None
+        and post_reset_turn is not None
+        and post_reset_turn >= crossed_long_reset_at
+    )
+
+    if not active_pct_windows:
+        needs_long_ign = bool(
+            policy.lazy_countdown_ignition
+            and crossed_long_reset_at is not None
+            and not locked_post_reset_turn
+        )
+        post_ignited_slack: float | None = None
+        synth_long_reset: int | None = None
+        if (
+            policy.lazy_countdown_ignition
+            and locked_post_reset_turn
+            and post_reset_turn is not None
+        ):
+            synth_long_reset = int(post_reset_turn + policy.default_long_window_seconds)
+            post_ignited_slack = max(0.0, float(synth_long_reset) - base_now) - (
+                3.0 * policy.default_short_window_seconds
+                + policy.burn_duration_per_short_window_seconds
+            )
+        return ProfileRunwayAssessment(
+            profile=profile,
+            pi_tier=pi_tier,
+            has_quota_windows=post_ignited_slack is not None,
+            snapshot_checked_at=checked_at,
+            long_remaining_fraction=1.0 if synth_long_reset is not None else None,
+            short_remaining_fraction=None,
+            long_resets_at=synth_long_reset,
+            short_resets_at=None,
+            crossed_long_reset_at=crossed_long_reset_at,
+            required_short_resets=0,
+            min_runway_seconds=None,
+            slack_seconds=post_ignited_slack,
+            needs_long_ignition=needs_long_ign,
+            needs_urgent_short_ignition=False,
+            active_seat_count=active_seat_count,
+        )
+
+    short_candidates, long_candidates = _partition_short_and_long_windows(active_pct_windows)
+    long_rem = (
+        min(max(0.0, min(1.0, w.remaining / 100.0)) for w in long_candidates)
+        if long_candidates
+        else None
+    )
+    short_rem = (
+        min(max(0.0, min(1.0, w.remaining / 100.0)) for w in short_candidates)
+        if short_candidates
+        else None
+    )
+
+    short_specs: list[tuple[QuotaReading, float, int | None, float, bool]] = []
+    for sw in short_candidates:
+        sw_rem = max(0.0, min(1.0, sw.remaining / 100.0))
+        sw_reset = sw.resets_at if (sw.resets_at and sw.resets_at > base_now) else None
+        sw_period = float(sw.minutes * 60) if sw.minutes else policy.default_short_window_seconds
+        sw_unignited = bool(
+            policy.lazy_countdown_ignition
+            and (
+                sw_reset is None
+                or (sw.remaining >= 99.9 and (sw_reset - base_now) >= (sw_period - 5.0))
+            )
+        )
+        short_specs.append((sw, sw_rem, sw_reset, sw_period, sw_unignited))
+
+    short_reset: int | None = None
+    short_period_s = policy.default_short_window_seconds
+    short_unignited = bool(policy.lazy_countdown_ignition and not short_specs)
+    if short_specs:
+        binding_short = min(
+            short_specs,
+            key=lambda item: (
+                (float(item[2]) - base_now)
+                - item[1] * policy.burn_duration_per_short_window_seconds
+                if item[2] is not None
+                else float("inf"),
+                item[1],
+            ),
+        )
+        short_reset = binding_short[2]
+        short_period_s = binding_short[3]
+        short_unignited = any(item[4] for item in short_specs)
+
+    long_reset: int | None = None
+    needs_long_ignition = bool(
+        policy.lazy_countdown_ignition
+        and (
+            (
+                crossed_long_reset_at is not None
+                and not locked_post_reset_turn
+                and all(not (w.resets_at and w.resets_at > base_now) for w in long_candidates)
+            )
+            or any(
+                w.remaining >= 99.5 and not (w.resets_at and w.resets_at > base_now)
+                for w in long_candidates
+            )
+        )
+    )
+
+    k_resets = 0
+    min_runway_s: float | None = None
+    slack_s: float | None = None
+
+    # Evaluate joint concurrent long-window constraints (`min` usable ceiling before each window's
+    # `resets_at`, selecting the minimum/tightest `slack_seconds` so expiring pools are never masked
+    # by a slightly lower-percentage sub-pool that resets days later).
+    long_evals: list[tuple[float | None, int | None, int, float]] = []
+    for lw in long_candidates:
+        lw_reset = lw.resets_at if (lw.resets_at and lw.resets_at > base_now) else None
+        lw_period = float(lw.minutes * 60) if lw.minutes else policy.default_long_window_seconds
+        if (
+            lw_reset is None
+            and crossed_long_reset_at is not None
+            and locked_post_reset_turn
+            and post_reset_turn is not None
+        ):
+            lw_reset = int(post_reset_turn + lw_period)
+            eff_lw_rem = 1.0
+        elif lw_reset is not None:
+            eff_lw_rem = min(
+                max(0.0, min(1.0, u.remaining / 100.0))
+                for u in long_candidates
+                if not (u.resets_at and u.resets_at > base_now) or u.resets_at >= lw_reset
+            )
+        else:
+            eff_lw_rem = (
+                long_rem if long_rem is not None else max(0.0, min(1.0, lw.remaining / 100.0))
+            )
+
+        if policy.short_to_long_capacity_ratio is not None:
+            c_short = policy.short_to_long_capacity_ratio
+            eff_short_rem = short_rem if short_rem is not None else 1.0
+            cur_absorb = min(eff_lw_rem, eff_short_rem * c_short)
+            rem_after_cur = max(0.0, eff_lw_rem - cur_absorb)
+            lw_k = math.ceil(round(rem_after_cur / c_short, 9)) if rem_after_cur > 1e-9 else 0
+            if lw_k == 0:
+                burn_frac = min(1.0, eff_lw_rem / c_short) if c_short > 0 else eff_lw_rem
+                lw_runway = burn_frac * policy.burn_duration_per_short_window_seconds
+            else:
+                blocking_waits = [
+                    sp_period
+                    if (sp_unig or sp_reset is None)
+                    else max(0.0, float(sp_reset) - base_now)
+                    for _, sp_rem, sp_reset, sp_period, sp_unig in short_specs
+                    if sp_rem * c_short < eff_lw_rem - 1e-9
+                ]
+                first_wait_s = (
+                    max(blocking_waits)
+                    if blocking_waits
+                    else (
+                        short_period_s
+                        if (short_unignited or short_reset is None)
+                        else max(0.0, float(short_reset) - base_now)
+                    )
+                )
+                tail_rem = max(0.0, rem_after_cur - (lw_k - 1) * c_short)
+                tail_frac = max(0.05, min(1.0, tail_rem / c_short))
+                lw_runway = (
+                    first_wait_s
+                    + (lw_k - 1) * short_period_s
+                    + tail_frac * policy.burn_duration_per_short_window_seconds
+                )
+            lw_slack = (float(lw_reset) - base_now) - lw_runway if lw_reset is not None else None
+            long_evals.append((lw_slack, lw_reset, lw_k, lw_runway))
+        elif lw_reset is not None:
+            dynamic_full_burn_s = max(
+                short_period_s,
+                min(lw_period * 0.20, 4.0 * short_period_s),
+            )
+            choke_waits = [
+                max(0.0, float(sp_reset) - base_now) * (1.0 - sp_rem)
+                for _, sp_rem, sp_reset, _, _ in short_specs
+                if sp_reset is not None and sp_rem < 0.25 and eff_lw_rem > 0.25
+            ]
+            short_choke_wait_s = max(choke_waits, default=0.0)
+            lw_runway = eff_lw_rem * dynamic_full_burn_s + short_choke_wait_s
+            lw_slack = (float(lw_reset) - base_now) - lw_runway
+            long_evals.append((lw_slack, lw_reset, 0, lw_runway))
+
+    if (
+        not long_candidates
+        and crossed_long_reset_at is not None
+        and locked_post_reset_turn
+        and post_reset_turn is not None
+    ):
+        synth_reset = int(post_reset_turn + policy.default_long_window_seconds)
+        long_rem = 1.0
+        if policy.short_to_long_capacity_ratio is not None:
+            c_short = policy.short_to_long_capacity_ratio
+            eff_short_rem = short_rem if short_rem is not None else 1.0
+            rem_after_cur = max(0.0, 1.0 - min(1.0, eff_short_rem * c_short))
+            lw_k = math.ceil(round(rem_after_cur / c_short, 9)) if rem_after_cur > 1e-9 else 0
+            first_wait_s = (
+                short_period_s
+                if (short_unignited or short_reset is None)
+                else max(0.0, float(short_reset) - base_now)
+            )
+            tail_rem = max(0.0, rem_after_cur - max(0, lw_k - 1) * c_short)
+            tail_frac = max(0.05, min(1.0, tail_rem / c_short)) if lw_k > 0 else 1.0
+            lw_runway = (
+                (
+                    first_wait_s
+                    + (lw_k - 1) * short_period_s
+                    + tail_frac * policy.burn_duration_per_short_window_seconds
+                )
+                if lw_k > 0
+                else policy.burn_duration_per_short_window_seconds
+            )
+        else:
+            dynamic_full_burn_s = max(
+                short_period_s,
+                min(policy.default_long_window_seconds * 0.20, 4.0 * short_period_s),
+            )
+            lw_k = 0
+            lw_runway = dynamic_full_burn_s
+        long_evals.append(
+            ((float(synth_reset) - base_now) - lw_runway, synth_reset, lw_k, lw_runway)
+        )
+
+    with_known_long_slack = [item for item in long_evals if item[0] is not None]
+    if with_known_long_slack:
+        slack_s, long_reset, k_resets, min_runway_s = min(
+            with_known_long_slack,
+            key=lambda item: (cast(float, item[0]), -item[2], item[1] or 0),
+        )
+    elif long_evals:
+        slack_s, long_reset, k_resets, min_runway_s = max(
+            long_evals,
+            key=lambda item: (item[2], item[3]),
+        )
+    elif short_specs:
+        short_evals: list[tuple[float, int, float]] = []
+        for _, _, sw_reset, _, _ in short_specs:
+            if sw_reset is None:
+                continue
+            eff_sw_rem = min(
+                sp_rem
+                for _, sp_rem, sp_reset, _, _ in short_specs
+                if sp_reset is None or sp_reset >= sw_reset
+            )
+            sw_runway = eff_sw_rem * policy.burn_duration_per_short_window_seconds
+            short_evals.append(((float(sw_reset) - base_now) - sw_runway, sw_reset, sw_runway))
+        if short_evals:
+            slack_s, short_reset, min_runway_s = min(
+                short_evals,
+                key=lambda item: (item[0], item[1]),
+            )
+
+    needs_urgent_short_ignition = bool(
+        policy.lazy_countdown_ignition
+        and k_resets >= 1
+        and short_unignited
+        and slack_s is not None
+        and slack_s <= URGENT_SHORT_IGNITION_SLACK_SECONDS
+    )
+
+    return ProfileRunwayAssessment(
+        profile=profile,
+        pi_tier=pi_tier,
+        has_quota_windows=(slack_s is not None or needs_long_ignition),
+        snapshot_checked_at=checked_at,
+        long_remaining_fraction=long_rem,
+        short_remaining_fraction=short_rem,
+        long_resets_at=long_reset,
+        short_resets_at=short_reset,
+        crossed_long_reset_at=crossed_long_reset_at,
+        required_short_resets=k_resets,
+        min_runway_seconds=min_runway_s,
+        slack_seconds=slack_s,
+        needs_long_ignition=needs_long_ignition,
+        needs_urgent_short_ignition=needs_urgent_short_ignition,
+        active_seat_count=active_seat_count,
+    )
+
+
+async def ensure_session_pool_quotas_fresh(
+    session_directory: Path | None,
+    harness_key: str,
+    profiles: Sequence[SavedAccountProfile],
+    *,
+    model: str | None = None,
+    only_profile_ids: Sequence[str] | None = None,
+    min_checked_at: float = 0.0,
+) -> None:
+    """Refresh missing or newly-reset quota snapshots on demand one profile at a time with jitter.
+
+    Called via `schedule_session_pool_quota_probe` from `AgentRuntime` and `AgentScheduler` (or
+    awaited directly by diagnostic probes). Persists `AccountQuota.next_probe_after` in
+    `<user_state_dir>/subscription_quota/<stem>.json` so empty-reading accounts and unignited 100%
+    idle accounts are never re-polled periodically across turns or host restarts.
+
+    Probe decision & anti-risk flow:
+        validate multi-profile local session & non-sandbox environment
+          --> acquire per-harness `asyncio.Lock` (coalesces concurrent member startups)
+          --> for each non-exhausted target `profile`:
+                read raw on-disk `AccountQuota`
+                  +-- `min_checked_at > 0` (post-reset ignition turn completed):
+                  |     +-- `snapshot.checked >= min_checked_at` --> skip
+                  |     +-> probe once after `0.55..1.45s` jitter
+                  +-> `min_checked_at <= 0` (startup / turn check):
+                        +-- `snapshot is None` --> probe once (guarded by in-memory retry cooldown)
+                        +-- `now < snapshot.next_probe_after` --> skip (persisted cooldown)
+                        +-- no recorded window crossed `resets_at <= now` since `checked` --> skip
+                        +-> window crossed `resets_at <= now` --> probe once after jitter
+          [probe error] --> `refresh_account` logs & writes empty `AccountQuota` with persisted
+                            `next_probe_after` so failed/unsupported CLIs do not loop
+    """
+    normalized = normalize_budget_harness_key(harness_key)
+    if (
+        session_directory is None
+        or normalized not in ("antigravity", "codex", "claude")
+        or is_offline_verification_sandbox()
+    ):
+        return
+    if len(profiles) < 2 and not only_profile_ids:
+        return
+    target_filter = set(only_profile_ids) if only_profile_ids is not None else None
+
+    harness_lock = _ON_DEMAND_HARNESS_LOCKS.setdefault(normalized, asyncio.Lock())
+    async with harness_lock:
+        probed_count = 0
+        for profile in profiles:
+            if target_filter is not None and profile.profile_id not in target_filter:
+                continue
+            if any(models_match_quota_key(model, key) for key, _ in profile.exhausted_models):
+                continue
+            now = time()
+            raw_snapshot = await asyncio.to_thread(
+                _read_raw_cached_account_quota,
+                normalized,
+                profile_id=profile.profile_id,
+                expected_key=profile.quota_account_key or None,
+            )
+            if min_checked_at > 0.0:
+                if raw_snapshot is not None and raw_snapshot.checked >= min_checked_at:
+                    continue
+            elif raw_snapshot is not None:
+                if now < _effective_next_probe_after(raw_snapshot):
+                    continue
+                has_crossed_window = any(
+                    row.resets_at is not None and raw_snapshot.checked < row.resets_at <= now
+                    for row in raw_snapshot.readings
+                )
+                if not has_crossed_window:
+                    continue
+
+            cooldown_key = (normalized, profile.profile_id)
+            with _SNAPSHOT_CACHE_LOCK:
+                next_allowed = _ON_DEMAND_PROBE_COOLDOWNS.get(cooldown_key, 0.0)
+            if min_checked_at <= 0.0 and now < next_allowed:
+                continue
+
+            if probed_count > 0 or min_checked_at > 0.0:
+                await asyncio.sleep(random.uniform(0.55, 1.45))
+            with _SNAPSHOT_CACHE_LOCK:
+                _ON_DEMAND_PROBE_COOLDOWNS[cooldown_key] = time() + CACHE_SECONDS * random.uniform(
+                    0.85, 1.25
+                )
+                _ON_DEMAND_PROBE_COOLDOWNS.move_to_end(cooldown_key)
+                while len(_ON_DEMAND_PROBE_COOLDOWNS) > _MAX_SNAPSHOT_CACHE_ENTRIES:
+                    _ON_DEMAND_PROBE_COOLDOWNS.popitem(last=False)
+            await refresh_account(
+                session_directory,
+                normalized,
+                profile_id=profile.profile_id,
+                requested=min_checked_at if min_checked_at > 0.0 else 0.0,
+            )
+            probed_count += 1
+
+
+def schedule_session_pool_quota_probe(
+    session_directory: Path | None,
+    harness_key: str,
+    profiles: Sequence[SavedAccountProfile],
+    *,
+    model: str | None = None,
+    only_profile_ids: Sequence[str] | None = None,
+    min_checked_at: float = 0.0,
+) -> asyncio.Task[None] | None:
+    """Schedule a non-blocking single-flight background quota refresh off the turn critical path."""
+    normalized = normalize_budget_harness_key(harness_key)
+    if (
+        session_directory is None
+        or normalized not in ("antigravity", "codex", "claude")
+        or is_offline_verification_sandbox()
+        or (len(profiles) < 2 and not only_profile_ids)
+    ):
+        return None
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return None
+    filter_tuple = tuple(sorted(set(only_profile_ids))) if only_profile_ids is not None else ()
+    flight_key = (normalized, str(session_directory), filter_tuple)
+    existing = _BACKGROUND_PROBE_TASKS.get(flight_key)
+    if existing is not None and not existing.done() and min_checked_at <= 0.0:
+        return existing
+    profiles_snapshot = tuple(profiles)
+
+    async def _runner() -> None:
+        try:
+            await ensure_session_pool_quotas_fresh(
+                session_directory,
+                normalized,
+                profiles_snapshot,
+                model=model,
+                only_profile_ids=filter_tuple if only_profile_ids is not None else None,
+                min_checked_at=min_checked_at,
+            )
+        except Exception as error:
+            logger.debug(
+                "Background quota probe for {} skipped ({})",
+                normalized,
+                type(error).__name__,
+            )
+        finally:
+            if _BACKGROUND_PROBE_TASKS.get(flight_key) is task:
+                _BACKGROUND_PROBE_TASKS.pop(flight_key, None)
+
+    task = loop.create_task(_runner())
+    _BACKGROUND_PROBE_TASKS[flight_key] = task
+    return task
 
 
 async def query_depleted_profile_reset_at(
@@ -228,8 +897,9 @@ async def query_depleted_profile_reset_at(
 ) -> float | None:
     """Query `quota_monitor` live for `(harness, profile_id)`, coalescing concurrent exhaustion probes."""
     now = time()
+    jittered_reuse = DEPLETED_REUSE_SECONDS * random.uniform(*DEPLETED_REUSE_JITTER_RANGE)
     quota = await refresh_account(
-        directory, harness, profile_id=profile_id, requested=max(0.0, now - DEPLETED_REUSE_SECONDS)
+        directory, harness, profile_id=profile_id, requested=max(0.0, now - jittered_reuse)
     )
     matched = depleted_matching_resets(quota, model=model, now=now)
     if not matched and quota is not None and quota.checked < now:
@@ -334,21 +1004,166 @@ def depleted_matching_resets(
         row.resets_at
         for row in quota.readings
         if row.unit == "%"
-        and row.remaining <= 0.5
+        and row.remaining <= _DEPLETED_PERCENT_THRESHOLD
         and row.resets_at is not None
         and row.resets_at > now
         and quota_pool_matches_model(row.pool, model)
     ]
 
 
-def quota_login(harness: str, profile_id: str | None = None) -> tuple[str, dict[str, str]]:
+def quota_login(
+    harness: str,
+    profile_id: str | None = None,
+    *,
+    home: Path | None = None,
+) -> tuple[str, dict[str, str]]:
     """Only Pi needs API keys. Native CLIs handle their own authentication."""
     if harness != "pi":
-        return account_key(harness, profile_id=profile_id), {}
-    if find_pi_cli(Path.home()) is None:
+        return account_key(harness, profile_id=profile_id, home=home), {}
+    if find_pi_cli(home) is None:
         return "", {}
-    keys = pi_balance_keys(profile_id=profile_id)
+    keys = pi_balance_keys(profile_id=profile_id, home=home)
     return (sha256(json.dumps(keys, sort_keys=True).encode()).hexdigest() if keys else ""), keys
+
+
+def _partition_short_and_long_windows(
+    windows: Sequence[QuotaReading],
+) -> tuple[list[QuotaReading], list[QuotaReading]]:
+    """Partition `windows` dynamically into `(short_candidates, long_candidates)` by duration."""
+    durations = sorted({w.minutes for w in windows if w.minutes is not None})
+    if len(durations) >= 2:
+        if durations[0] < 1440 and durations[-1] >= 1440:
+            short_list = [w for w in windows if w.minutes is not None and w.minutes < 1440]
+            long_list = [w for w in windows if w.minutes is None or w.minutes >= 1440]
+            return (short_list, long_list)
+        max_min = durations[-1]
+        short_list = [w for w in windows if w.minutes is not None and w.minutes < max_min]
+        long_list = [w for w in windows if w.minutes is None or w.minutes == max_min]
+        return (short_list, long_list)
+    if len(durations) == 1:
+        if durations[0] < 1440:
+            return (list(windows), [])
+        return ([], list(windows))
+    return ([], list(windows))
+
+
+def _read_raw_cached_account_quota(
+    normalized: str,
+    *,
+    profile_id: str | None = None,
+    expected_key: str | None = None,
+    home: Path | None = None,
+) -> AccountQuota | None:
+    """Read `<state_root>/subscription_quota/<stem>.json` via bounded stat-keyed LRU cache."""
+    key = (
+        expected_key
+        if expected_key is not None
+        else quota_login(normalized, profile_id, home=home)[0]
+    )
+    if not key:
+        return None
+    state_root = state_root_for_home(home)
+    path = (
+        state_root / "subscription_quota" / f"{_quota_snapshot_stem(normalized, profile_id)}.json"
+    )
+    try:
+        st = path.stat()
+    except OSError:
+        _evict_snapshot_cache(path)
+        return None
+    sig = (st.st_mtime_ns, st.st_size)
+    with _SNAPSHOT_CACHE_LOCK:
+        cached = _SNAPSHOT_FILE_CACHE.get(path)
+        if cached is not None and cached[:2] == sig:
+            _SNAPSHOT_FILE_CACHE.move_to_end(path)
+            snapshot = cached[2]
+            return snapshot if snapshot.account == key else None
+    with suppress(OSError, ValueError):
+        snapshot = AccountQuota.model_validate_json(path.read_bytes())
+        with _SNAPSHOT_CACHE_LOCK:
+            _SNAPSHOT_FILE_CACHE[path] = (*sig, snapshot)
+            _SNAPSHOT_FILE_CACHE.move_to_end(path)
+            while len(_SNAPSHOT_FILE_CACHE) > _MAX_SNAPSHOT_CACHE_ENTRIES:
+                _SNAPSHOT_FILE_CACHE.popitem(last=False)
+        return snapshot if snapshot.account == key else None
+    return None
+
+
+def _evict_snapshot_cache(path: Path) -> None:
+    with _SNAPSHOT_CACHE_LOCK:
+        _SNAPSHOT_FILE_CACHE.pop(path, None)
+
+
+def _overlay_recorded_exhaustion(
+    normalized: str,
+    profile_id: str | None,
+    snapshot: AccountQuota,
+    *,
+    home: Path | None = None,
+    now: float,
+) -> AccountQuota:
+    """Overlay active `quota_state.json` `429` exhaustion timestamps onto cached `QuotaReading`s."""
+    if not snapshot.readings:
+        return snapshot
+    effective_id = resolve_effective_profile_id(normalized, profile_id, home)
+    if effective_id == SIGNED_OUT_PROFILE_ID:
+        return snapshot
+    exhausted = profile_exhausted_models(normalized, effective_id, now=now, home=home)
+    if not exhausted:
+        return snapshot
+
+    updated_readings: list[QuotaReading] = []
+    changed = False
+    for row in snapshot.readings:
+        matching_resets: list[float | None] = []
+        for recorded_key, reset_ts in exhausted:
+            if (
+                row.unit == "%"
+                and (recorded_key == "*" or quota_pool_matches_model(row.pool, recorded_key))
+            ) or (
+                row.unit != "%"
+                and (recorded_key == "*" or _currency_pool_matches_key(row.pool, recorded_key))
+            ):
+                matching_resets.append(reset_ts)
+        if not matching_resets:
+            updated_readings.append(row)
+            continue
+        known_resets = [int(ts) for ts in matching_resets if ts is not None and ts > now]
+        overlaid_reset = (
+            max(
+                [*([row.resets_at] if row.resets_at and row.resets_at > now else []), *known_resets]
+            )
+            if (known_resets or (row.resets_at and row.resets_at > now))
+            else row.resets_at
+        )
+        if row.remaining > 0.0 or overlaid_reset != row.resets_at:
+            updated_readings.append(
+                row.model_copy(update={"remaining": 0.0, "resets_at": overlaid_reset})
+            )
+            changed = True
+        else:
+            updated_readings.append(row)
+    return snapshot.model_copy(update={"readings": updated_readings}) if changed else snapshot
+
+
+def _compute_jittered_ttl_seconds(account: str, checked: float) -> float:
+    """Compute a deterministic jittered cache TTL in `[255s, 360s]` per `(account, checked)`."""
+    digest = sha256(f"{account}:{checked:.3f}".encode()).digest()
+    unit = int.from_bytes(digest[:4], "big") / 0xFFFFFFFF
+    lo, hi = CACHE_JITTER_RANGE
+    return CACHE_SECONDS * (lo + (hi - lo) * unit)
+
+
+def _jittered_cache_ttl(snapshot: AccountQuota) -> float:
+    """Return deterministic jittered TTL seconds for `snapshot`."""
+    return _compute_jittered_ttl_seconds(snapshot.account, snapshot.checked)
+
+
+def _effective_next_probe_after(snapshot: AccountQuota) -> float:
+    """Return the persisted `next_probe_after` deadline (falling back to `checked + ttl`)."""
+    if snapshot.next_probe_after > snapshot.checked:
+        return snapshot.next_probe_after
+    return snapshot.checked + _jittered_cache_ttl(snapshot)
 
 
 def read_snapshot(path: Path, key: str, requested: float) -> AccountQuota | None:
@@ -359,7 +1174,7 @@ def read_snapshot(path: Path, key: str, requested: float) -> AccountQuota | None
         if (
             snapshot.account == key
             and requested <= snapshot.checked <= now
-            and now - snapshot.checked < CACHE_SECONDS
+            and now < _effective_next_probe_after(snapshot)
             and all(row.resets_at is None or row.resets_at > now for row in snapshot.readings)
         ):
             return snapshot
@@ -369,9 +1184,7 @@ def read_snapshot(path: Path, key: str, requested: float) -> AccountQuota | None
 def local_session(directory: Path, root_session_directory: Path | None = None) -> bool:
     """Use the enclosing run's state while keeping both views local to this host."""
     directory = directory.resolve()
-    root = root_session_directory.resolve() if root_session_directory else directory
-    if root == directory and directory.parent.name == WorkflowConfig.SUBWORKFLOWS_DIR_NAME:
-        root = directory.parent.parent
+    root = resolve_root_owning_session_dir(root_session_directory or directory)
     record = read_json_dict(
         root / WorkflowConfig.RUNTIME_DIR_NAME / WorkflowConfig.SESSION_RECORD_NAME
     )
@@ -405,13 +1218,17 @@ async def query_account_windows(
         finally:
             await server.close()
     if harness == "antigravity":
-        from forersi.agent_runtimes.antigravity.auth_gate import default_agy_installed_path
+        from forersi.agent_runtimes.antigravity.auth_gate import (
+            agy_probe_environment,
+            default_agy_installed_path,
+        )
 
         executable = await asyncio.to_thread(
             find_installed_cli, "agy", default_agy_installed_path()
         )
         arguments: tuple[str, ...] = ("usage", "--json")
     elif harness == "claude":
+        agy_probe_environment = None
         if not await asyncio.to_thread(account_key, "claude", profile_id=profile_id):
             return []
         executable = await asyncio.to_thread(find_claude_cli)
@@ -448,7 +1265,7 @@ async def query_account_windows(
             },
             profile_id=profile_id,
         )
-        if harness == "antigravity"
+        if harness == "antigravity" and agy_probe_environment is not None
         else claude_env
     )
     stdout, _, code, timed_out = await run_headless_cli(
@@ -509,7 +1326,7 @@ def _readings_prove_key_recovered(readings: list[QuotaReading], recorded_key: st
         and (recorded_key == "*" or quota_pool_matches_model(row.pool, recorded_key))
     ]
     if pct_matches:
-        return all(row.remaining > 0.5 for row in pct_matches)
+        return all(row.remaining > _DEPLETED_PERCENT_THRESHOLD for row in pct_matches)
     bal_matches = [
         row
         for row in readings

@@ -5,6 +5,7 @@
 
 import asyncio
 import json
+import random
 import subprocess
 import sys
 import time
@@ -25,7 +26,6 @@ from forersi.agent_runtimes.account_profiles import (
     SIGNED_OUT_PROFILE_ID,
     SessionApiKeyEntry,
     SessionAuthMode,
-    activate_account_profile,
     active_account_profile_id,
     active_account_profile_stamp,
     classify_profile_quota_or_auth_fault,
@@ -33,13 +33,9 @@ from forersi.agent_runtimes.account_profiles import (
     extract_quota_reset_timestamp,
     infer_enclosing_session_dir,
     is_burst_rate_limit_fault,
-    list_account_profiles,
-    maybe_prefer_healthy_pi_oauth_profile,
-    models_match_quota_key,
     parse_burst_retry_delay_seconds,
     probe_session_api_key_pool,
     record_profile_quota_exhausted,
-    select_healthy_backup_profile,
     select_member_session_api_key,
     session_key_launch_overrides,
     session_member_credential_tag,
@@ -54,6 +50,13 @@ from forersi.agent_runtimes.ephemeral import (
 )
 from forersi.agent_runtimes.pane_activation import get_pane_activation_manager
 from forersi.agent_runtimes.pricing import resolve_model_pricing
+from forersi.agent_runtimes.quota_monitor import schedule_session_pool_quota_probe
+from forersi.agent_runtimes.session_profiles import (
+    bind_member_session_oauth_lease,
+    list_session_enabled_profiles,
+    resolve_member_session_oauth_profile_id,
+    select_ephemeral_session_oauth_profile,
+)
 from forersi.agent_runtimes.tool_mcp import (
     AgentTool,
     ToolMcpHost,
@@ -185,6 +188,7 @@ class BudgetCapableEphemeralRuntime(Protocol):
         max_cost_usd: float | None = None,
         auto_compact_tokens: int = AgentConfig.AUTO_COMPACT_TOKENS,
         context_scope_root: Path | None = None,
+        profile_id: str | None = None,
     ) -> EphemeralSubagentResult:
         """Execute a headless ephemeral subagent enforcing `max_cost_usd` mid-run."""
         ...
@@ -402,6 +406,7 @@ class AgentRuntime(ABC):
         await self.remove_failed_pane()
         if headless_only or dormant or not self.is_entry_pane:
             try:
+                await self._prepare_member_oauth_lease_and_quotas()
                 await self.tool_mcp_host.publish(
                     self.tool_mcp,
                     address_file=self.get_agent_file_path(".mcp-url"),
@@ -434,6 +439,7 @@ class AgentRuntime(ABC):
 
         try:
             # Step 2: Expose this member's MCP tools on loopback and write its `.mcp-url` file.
+            await self._prepare_member_oauth_lease_and_quotas()
             await self.tool_mcp_host.publish(
                 self.tool_mcp,
                 address_file=self.get_agent_file_path(".mcp-url"),
@@ -545,6 +551,7 @@ class AgentRuntime(ABC):
                     return
                 if self.workspace_id is None:
                     raise RuntimeError("Start the runtime before dispatching a workflow turn.")
+                await self._prepare_member_oauth_lease_and_quotas()
                 if not self.is_entry_pane:
                     await manager.acquire_headless_turn_permit(self)
                     try:
@@ -592,6 +599,7 @@ class AgentRuntime(ABC):
         prior_pane_state = self.current_pane_state
         promoted_entry = self.is_entry_pane and prior_pane_state in STANDBY_ENTRY_PANE_STATES
         try:
+            await self._prepare_member_oauth_lease_and_quotas()
             await self.open_conversation()
             command = self.build_launch_command(
                 executable, system_prompt=self.effective_system_prompt()
@@ -1172,9 +1180,64 @@ class AgentRuntime(ABC):
             auth_mode=self.session_auth_mode(),
         )
 
+    async def _prepare_member_oauth_lease_and_quotas(self) -> None:
+        """Schedule non-blocking quota probes and bind this member seat's OAuth lease off-loop.
+
+        Called by `open_runtime`, `ensure_turn_ready`, and `attach_live_pane_runtime` while holding
+        `self.lifecycle`. Triggers a background single-flight quota probe (`schedule_session_pool_quota_probe`) so CLI usage
+        subprocesses never block turn startup, and persists the seat's `SeatProfileLease` via
+        `asyncio.to_thread(bind_member_session_oauth_lease, ...)` with
+        `allow_idle_ignition = not self.has_saved_conversation()`.
+
+        Preparation flow:
+            verify isolated-profile harness & non-`api_key` session auth
+              --> read `enabled` profiles off-loop (`list_session_enabled_profiles`)
+              --> [if `len(enabled) >= 2`] fire `schedule_session_pool_quota_probe` (non-blocking)
+              --> `asyncio.to_thread(bind_member_session_oauth_lease, ..., allow_idle_ignition=not has_saved_conversation())`
+        """
+        normalized = normalize_budget_harness_key(self.harness_name)
+        if normalized not in ISOLATED_PROFILE_HARNESSES or self.session_auth_mode() == "api_key":
+            return
+        enabled = await asyncio.to_thread(
+            list_session_enabled_profiles,
+            normalized,
+            self.workflow_directory,
+        )
+        if len(enabled) >= 2:
+            schedule_session_pool_quota_probe(
+                self.workflow_directory,
+                normalized,
+                enabled,
+                model=self.agent_config.model,
+            )
+        allow_ignition = not self.has_saved_conversation()
+        await asyncio.to_thread(
+            bind_member_session_oauth_lease,
+            normalized,
+            self.workflow_directory,
+            self.workgroup_name,
+            self.agent_name,
+            default_model=self.agent_config.model,
+            allow_idle_ignition=allow_ignition,
+        )
+
+    def resolve_member_oauth_profile_id(self) -> str:
+        """Resolve this member seat's sticky isolated OAuth `profile_id` in `<0.05ms` read-only."""
+        return resolve_member_session_oauth_profile_id(
+            self.harness_name,
+            self.workflow_directory,
+            self.workgroup_name,
+            self.agent_name,
+            default_model=self.agent_config.model,
+        )
+
     def current_credential_stamp(self) -> tuple[str, int, int, str]:
         """Return `(profile_id, generation, mtime_ns, session_cred_tag)` in `<0.1ms`."""
-        profile_id, generation, stamp_ns = active_account_profile_stamp(self.harness_name)
+        member_profile_id = self.resolve_member_oauth_profile_id()
+        profile_id, generation, stamp_ns = active_account_profile_stamp(
+            self.harness_name,
+            profile_id=member_profile_id,
+        )
         cred_tag = session_member_credential_tag(
             self.harness_name,
             self.workflow_directory,
@@ -1186,6 +1249,14 @@ class AgentRuntime(ABC):
 
     def on_session_credentials_updated(self) -> None:
         """Hook called when dormant member credentials change before the next turn wakes."""
+
+    def has_pending_credential_reload(self) -> bool:
+        """Pure read-only `<0.1ms` check whether this member's active profile or session key changed."""
+        if self.profile_reload_pending:
+            return True
+        if self.launched_profile_stamp is None:
+            return False
+        return self.current_credential_stamp() != self.launched_profile_stamp
 
     def sync_profile_reload_if_needed(self) -> bool:
         """Flag `profile_reload_pending` in `<0.1ms` when active profile or session key changed."""
@@ -2092,26 +2163,8 @@ class AgentRuntime(ABC):
         model: str | None = None,
         session_dir: Path | None = None,
     ) -> bool:
-        """Verify `can_open_standby`, rotating to an authenticated backup profile when eligible."""
-        if await cls.can_open_standby(model=model, session_dir=session_dir):
-            return True
-        harness_key = normalize_budget_harness_key(cls.harness_name)
-        if harness_key not in ISOLATED_PROFILE_HARNESSES:
-            return False
-        current_id = active_account_profile_id(harness_key)
-        if current_id == SIGNED_OUT_PROFILE_ID:
-            return False
-        for candidate in list_account_profiles(harness_key):
-            if candidate.profile_id == current_id or any(
-                models_match_quota_key(model, key) for key, _ in candidate.exhausted_models
-            ):
-                continue
-            if activate_account_profile(
-                harness_key, candidate.profile_id
-            ) and await cls.can_open_standby(model=model, session_dir=session_dir):
-                return True
-        activate_account_profile(harness_key, current_id)
-        return False
+        """Verify `can_open_standby` across the session's enabled OAuth profile pool without mutating global `active.json`."""
+        return await cls.can_open_standby(model=model, session_dir=session_dir)
 
     @classmethod
     async def run_ephemeral_subagent(
@@ -2128,6 +2181,7 @@ class AgentRuntime(ABC):
         read_only: bool = False,
         auto_compact_tokens: int = AgentConfig.AUTO_COMPACT_TOKENS,
         context_scope_root: Path | None = None,
+        profile_id: str | None = None,
     ) -> EphemeralSubagentResult:
         """Execute a one-shot headless non-interactive subagent turn without persisting sessions."""
         _ = (
@@ -2142,6 +2196,7 @@ class AgentRuntime(ABC):
             read_only,
             auto_compact_tokens,
             context_scope_root,
+            profile_id,
         )
         raise NotImplementedError(
             f"{cls.harness_name!r} does not expose a headless ephemeral subagent mode."
@@ -2181,17 +2236,41 @@ class AgentRuntime(ABC):
         inferred_session = infer_enclosing_session_dir(
             (context_scope_root, cwd, *extra_directories)
         )
+        shard_seed = f"{cwd}:{prompt[:256]}"
         prior_usage: EphemeralSubagentResult | None = None
-        if (
-            harness_key == "pi"
-            and describe_session_auth("pi", inferred_session, default_model=model).mode != "api_key"
+        if supports_profiles and (
+            describe_session_auth(harness_key, inferred_session, default_model=model).mode
+            != "api_key"
         ):
-            maybe_prefer_healthy_pi_oauth_profile(model=model)
+            enabled_ephemeral = await asyncio.to_thread(
+                list_session_enabled_profiles,
+                harness_key,
+                inferred_session,
+            )
+            if len(enabled_ephemeral) >= 2:
+                schedule_session_pool_quota_probe(
+                    inferred_session,
+                    harness_key,
+                    enabled_ephemeral,
+                    model=model,
+                )
 
         while True:
-            current_profile = (
-                active_account_profile_id(harness_key) if supports_profiles else "default"
-            )
+            if supports_profiles and (
+                describe_session_auth(harness_key, inferred_session, default_model=model).mode
+                != "api_key"
+            ):
+                current_profile = select_ephemeral_session_oauth_profile(
+                    harness_key,
+                    (context_scope_root, cwd, *extra_directories),
+                    shard_seed=shard_seed,
+                    default_model=model,
+                    exclude_profile_ids=tried_profiles,
+                )[0]
+            else:
+                current_profile = (
+                    active_account_profile_id(harness_key) if supports_profiles else "default"
+                )
             tried_profiles.add(current_profile)
             if timeout_seconds is not None:
                 remaining_timeout = timeout_seconds - (time.monotonic() - started_at)
@@ -2288,6 +2367,7 @@ class AgentRuntime(ABC):
                         max_cost_usd=remaining_budget,
                         auto_compact_tokens=auto_compact_tokens,
                         context_scope_root=context_scope_root,
+                        profile_id=current_profile if supports_profiles else None,
                     )
                 else:
                     attempt_result = await cls.run_ephemeral_subagent(
@@ -2302,6 +2382,7 @@ class AgentRuntime(ABC):
                         read_only=read_only,
                         auto_compact_tokens=auto_compact_tokens,
                         context_scope_root=context_scope_root,
+                        profile_id=current_profile if supports_profiles else None,
                     )
                 return merge_ephemeral_results(prior_usage, attempt_result)
             except ToolError as error:
@@ -2329,16 +2410,17 @@ class AgentRuntime(ABC):
                 detail = str(error)
                 if is_burst_rate_limit_fault(detail) and burst_retries < 4:
                     burst_retries += 1
-                    retry_delay = parse_burst_retry_delay_seconds(detail) or min(
+                    base_retry_delay = parse_burst_retry_delay_seconds(detail) or min(
                         45.0, 10.0 * (2 ** (burst_retries - 1))
                     )
+                    retry_delay = base_retry_delay * random.uniform(0.85, 1.30)
                     if (
                         timeout_seconds is None
                         or (time.monotonic() - started_at) + retry_delay < timeout_seconds
                     ):
                         logger.warning(
                             "Ephemeral {} subagent hit per-minute burst rate limit on profile '{}' "
-                            "(retry {}/4 in {:.0f}s): {}",
+                            "(retry {}/4 in {:.1f}s): {}",
                             harness_name,
                             current_profile,
                             burst_retries,
@@ -2376,7 +2458,8 @@ class AgentRuntime(ABC):
                         if prior_usage is not None and prior_usage.model
                         else (resolved_model or model)
                     )
-                    record_profile_quota_exhausted(
+                    await asyncio.to_thread(
+                        record_profile_quota_exhausted,
                         harness_key,
                         current_profile,
                         model=None if is_auth_fault else model,
@@ -2389,16 +2472,18 @@ class AgentRuntime(ABC):
                         ),
                         now=now,
                     )
-                    backup = select_healthy_backup_profile(
+                    next_profile = select_ephemeral_session_oauth_profile(
                         harness_key,
-                        current_profile_id=current_profile,
-                        model=model,
+                        (context_scope_root, cwd, *extra_directories),
+                        shard_seed=shard_seed,
+                        default_model=model,
+                        exclude_profile_ids=tried_profiles,
                         now=now,
-                    )
+                    )[0]
                     if (
-                        backup is not None
-                        and backup.profile_id not in tried_profiles
-                        and activate_account_profile(harness_key, backup.profile_id)
+                        next_profile
+                        and next_profile != SIGNED_OUT_PROFILE_ID
+                        and next_profile not in tried_profiles
                     ):
                         continue
                 raise

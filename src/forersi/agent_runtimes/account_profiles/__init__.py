@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Directory-isolated multi-account profiles, session API key sharding, and 1-token verification."""
+"""Directory-isolated multi-account profiles, session API-key sharding, and 1-token verification."""
 
 from __future__ import annotations
 
@@ -28,6 +28,7 @@ from .inspection import (
     read_desktop_agy_oauth_payload,
     read_json_dict,
     resolve_host_home,
+    state_root_for_home,
 )
 from .key_probes import (
     ApiKeyProbeError,
@@ -50,8 +51,7 @@ from .profiles import (
     inspect_desktop_agy_account,
     inspect_local_harness_account,
     list_account_profiles,
-    maybe_prefer_healthy_pi_oauth_profile,
-    select_healthy_backup_profile,
+    pi_profile_model_tier,
     sign_out_active_profile,
 )
 from .provisioning import (
@@ -104,22 +104,31 @@ from .session_keys import (
     SessionApiKeyEntry,
     SessionAuthMode,
     SessionAuthSnapshot,
+    candidate_session_harness_dirs,
     clear_session_auth_override,
     configure_session_api_keys,
     configure_session_oauth_mode,
     describe_session_auth,
+    deterministic_member_slot_index,
     evict_api_key_probe_cache,
     has_explicit_env_credentials,
     infer_enclosing_session_dir,
+    invalidate_cached_private_json,
+    match_seat_assignment,
     materialize_session_key_home,
+    mutate_locked_private_json,
+    normalize_member_base_seat,
+    parse_member_seat_and_generation,
     parse_session_api_keys_input,
     quarantine_session_api_key,
+    read_cached_private_json,
     resolve_owning_pool_session_dir,
     select_ephemeral_session_api_key,
     select_member_session_api_key,
     session_harness_dir,
     session_key_launch_overrides,
     session_member_credential_tag,
+    split_member_reference,
 )
 
 __all__ = [
@@ -162,6 +171,7 @@ __all__ = [
     "adapt_pi_google_model_provider",
     "agy_profile_credential_paths",
     "apply_harness_profile_environment",
+    "candidate_session_harness_dirs",
     "classify_profile_quota_or_auth_fault",
     "clear_profile_quota_exhaustion",
     "clear_session_auth_override",
@@ -172,6 +182,7 @@ __all__ = [
     "default_harness_config_dir",
     "delete_account_profile",
     "describe_session_auth",
+    "deterministic_member_slot_index",
     "earliest_profile_quota_reset",
     "ensure_agy_onboarding_complete",
     "ensure_agy_wrapper_home",
@@ -190,25 +201,31 @@ __all__ = [
     "infer_harnesses_from_quota_text",
     "inspect_desktop_agy_account",
     "inspect_local_harness_account",
+    "invalidate_cached_private_json",
     "is_burst_rate_limit_fault",
     "is_known_local_claude_profile",
     "is_offline_verification_sandbox",
     "is_profile_model_exhausted",
     "isolated_profiles_directory",
     "list_account_profiles",
+    "match_seat_assignment",
     "materialize_session_key_home",
-    "maybe_prefer_healthy_pi_oauth_profile",
     "models_match_quota_key",
+    "mutate_locked_private_json",
+    "normalize_member_base_seat",
     "parse_agy_oauth_token_dict",
     "parse_burst_retry_delay_seconds",
+    "parse_member_seat_and_generation",
     "parse_reset_eta_seconds",
     "parse_session_api_keys_input",
+    "pi_profile_model_tier",
     "prepare_staged_login_directory",
     "probe_and_configure_session_api_keys",
     "probe_session_api_key_pool",
     "profile_config",
     "profile_exhausted_models",
     "quarantine_session_api_key",
+    "read_cached_private_json",
     "read_desktop_agy_oauth_payload",
     "read_json_dict",
     "record_profile_quota_exhausted",
@@ -220,11 +237,12 @@ __all__ = [
     "run_claude_isolated_logout",
     "seed_default_agy_file_token",
     "select_ephemeral_session_api_key",
-    "select_healthy_backup_profile",
     "select_member_session_api_key",
     "session_harness_dir",
     "session_key_launch_overrides",
     "session_member_credential_tag",
     "sign_out_active_profile",
+    "split_member_reference",
+    "state_root_for_home",
     "sync_isolated_profile_links",
 ]

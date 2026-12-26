@@ -13,14 +13,26 @@ from contextlib import suppress
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from forersi.agent_runtimes.account_profiles import (
+    ISOLATED_PROFILE_HARNESSES,
+    SIGNED_OUT_PROFILE_ID,
+    describe_session_auth,
+    list_account_profiles,
+    select_member_session_api_key,
+)
 from forersi.agent_runtimes.base_runtime import (
     PAUSED_PANE_STATES,
     PRESERVED_PAUSE_MEMBER_STATES,
     TERMINAL_PANE_STATES,
 )
+from forersi.agent_runtimes.session_profiles import (
+    describe_session_oauth_pool,
+    resolve_member_session_oauth_profile_id,
+)
 from forersi.agent_runtimes.usage_store import parse_member_seat_and_generation
 from forersi.config import AgentConfig
 from forersi.utils.paths import write_private_text
+from forersi.workflow_runtimes.task_state import normalize_budget_harness_key
 from forersi.workflow_runtimes.turn1_briefing import should_rotate_conversation
 
 if TYPE_CHECKING:
@@ -100,6 +112,8 @@ def build_member_state_entry(
     native_session_id: str | None = None,
     transcript_path: str | None = None,
     tool_calls: int = 0,
+    account_profile: str | None = None,
+    account_label: str | None = None,
     compaction_events: int = 0,
     rotation_recommended: bool = False,
     paused_all: bool = False,
@@ -140,6 +154,8 @@ def build_member_state_entry(
         "native_session_id": native_session_id,
         "transcript_path": transcript_path,
         "tool_calls": max(0, int(tool_calls)),
+        "account_profile": account_profile,
+        "account_label": account_label,
         "compaction_events": compaction_events,
         "rotation_recommended": False if inactive_all else rotation_recommended,
     }
@@ -179,6 +195,17 @@ def build_live_member_state_entry(
         if (not inactive_all and tracker is not None and tracker.attempt_active)
         else None
     )
+    launched_pid = (
+        runtime.launched_profile_stamp[0] if runtime.launched_profile_stamp is not None else None
+    )
+    acct_profile, acct_label = _describe_member_bound_account(
+        runtime.harness_name,
+        workflow.session_directory,
+        agent.workgroup.workgroup_name,
+        agent.agent_name,
+        default_model=model,
+        launched_profile_id=launched_pid,
+    )
     return build_member_state_entry(
         workgroup=agent.workgroup.workgroup_name,
         agent_name=agent.agent_name,
@@ -199,6 +226,8 @@ def build_live_member_state_entry(
         native_session_id=runtime.native_session_id(),
         transcript_path=str(files[-1]) if files else None,
         tool_calls=tool_calls,
+        account_profile=acct_profile,
+        account_label=acct_label,
         compaction_events=agent.observed_compaction_events,
         rotation_recommended=rotation_due,
         paused_all=paused_all,
@@ -353,6 +382,13 @@ def build_saved_member_state_entry(
         if (generic_role_cfg is not None and generic_role_cfg.max_subagents is not None)
         else AgentConfig.DEFAULT_MAX_SUBAGENTS
     )
+    acct_profile, acct_label = _describe_member_bound_account(
+        harness_name,
+        workflow.session_directory,
+        workgroup,
+        agent_name,
+        default_model=model_val,
+    )
     return build_member_state_entry(
         workgroup=workgroup,
         agent_name=agent_name,
@@ -370,6 +406,8 @@ def build_saved_member_state_entry(
         max_subagents=max_subagents,
         transcript_path=str(transcript_files[-1]) if transcript_files else None,
         tool_calls=tool_calls,
+        account_profile=acct_profile,
+        account_label=acct_label,
         paused_all=paused_all,
         completed_all=completed_all,
     )
@@ -688,6 +726,12 @@ def publish_workflow_agent_states(
     if not inactive_all:
         if quota_notices := workflow.agent_scheduler.quota_notices_snapshot():
             payload_obj["quota_notices"] = quota_notices
+        oauth_pools_summary = _collect_session_oauth_pools_summary(
+            workflow.session_directory,
+            members,
+        )
+        if oauth_pools_summary:
+            payload_obj["oauth_pools"] = oauth_pools_summary
         with suppress(OSError, sqlite3.Error, ValueError, RuntimeError):
             for key, val in workflow.team_graph_metadata().items():
                 if key != "members" and val:
@@ -773,6 +817,8 @@ def _project_team_member_listing(
             if isinstance(raw_tc := entry.get("tool_calls"), int) and not isinstance(raw_tc, bool)
             else 0
         ),
+        "account_profile": entry.get("account_profile"),
+        "account_label": entry.get("account_label"),
     }
     if include_self:
         projected["is_self"] = is_self
@@ -802,3 +848,93 @@ def _schedule_pane_badge_updates(
     task = loop.create_task(_apply())
     workflow.auth_badge_sync_tasks.add(task)
     task.add_done_callback(workflow.auth_badge_sync_tasks.discard)
+
+
+def _describe_member_bound_account(
+    harness_key: str,
+    workflow_directory: Path | None,
+    workgroup_name: str,
+    agent_name: str,
+    *,
+    default_model: str | None = None,
+    launched_profile_id: str | None = None,
+) -> tuple[str | None, str | None]:
+    """Return non-secret `(account_profile_id, display_label)` for `agent_states.json` and TUI."""
+    normalized = normalize_budget_harness_key(harness_key)
+    auth_snap = describe_session_auth(normalized, workflow_directory, default_model=default_model)
+    if auth_snap.mode == "api_key" and auth_snap.healthy_keys:
+        entry = select_member_session_api_key(
+            normalized,
+            workflow_directory,
+            workgroup_name,
+            agent_name,
+            default_model=default_model,
+        )
+        if entry is not None:
+            return (f"api_key:{entry.fingerprint[:8]}", f"API {entry.masked_tail}")
+        return ("api_key:exhausted", "API key")
+    if normalized not in ISOLATED_PROFILE_HARNESSES:
+        return ("default", None)
+    resolved_id = (
+        launched_profile_id
+        if (launched_profile_id and launched_profile_id != SIGNED_OUT_PROFILE_ID)
+        else resolve_member_session_oauth_profile_id(
+            normalized,
+            workflow_directory,
+            workgroup_name,
+            agent_name,
+            default_model=default_model,
+        )
+    )
+    if not resolved_id or resolved_id == SIGNED_OUT_PROFILE_ID:
+        return (None, None)
+    matched = next(
+        (p for p in list_account_profiles(normalized) if p.profile_id == resolved_id),
+        None,
+    )
+    label = matched.label if (matched is not None and matched.label) else resolved_id
+    return (resolved_id, label)
+
+
+def _collect_session_oauth_pools_summary(
+    session_directory: Path,
+    members: Sequence[Mapping[str, object]],
+) -> dict[str, dict[str, object]]:
+    """Summarize non-secret enabled OAuth profiles and active seat bindings for `agent_states.json`."""
+    summary: dict[str, dict[str, object]] = {}
+    active_harnesses = {
+        normalize_budget_harness_key(raw)
+        for m in members
+        if (raw := str(m.get("harness") or "").strip())
+    }
+    for harness in sorted(ISOLATED_PROFILE_HARNESSES):
+        if harness not in active_harnesses:
+            continue
+        if describe_session_auth(harness, session_directory).mode == "api_key":
+            continue
+        pool = describe_session_oauth_pool(harness, session_directory)
+        if not pool.enabled_profiles:
+            continue
+        seat_bindings: dict[str, str] = {}
+        for m in members:
+            raw_member_harness = str(m.get("harness") or "").strip()
+            if (
+                raw_member_harness
+                and normalize_budget_harness_key(raw_member_harness) == harness
+                and str(m.get("state") or "") not in TERMINAL_PANE_STATES
+                and isinstance(m.get("account_profile"), str)
+                and str(m["account_profile"]).strip()
+            ):
+                wg = str(m.get("workgroup") or "").strip()
+                ag = str(m.get("agent") or "").strip()
+                key = f"{wg}/{ag}" if wg else ag
+                if key:
+                    seat_bindings[key] = str(m["account_profile"]).strip()
+        summary[harness] = {
+            "restrict_profiles": pool.restrict_profiles,
+            "enabled_profiles": [
+                {"profile_id": p.profile_id, "label": p.label} for p in pool.enabled_profiles
+            ],
+            "seat_bindings": seat_bindings,
+        }
+    return summary

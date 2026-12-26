@@ -98,6 +98,11 @@ class WorkflowConfig:
         tuple[str, ...],
         arg(name="knowledge", prefix_name=False, help_behavior_hint=""),
     ] = ()
+    # Optional isolated OAuth account profile ID(s), `[<harness>:]<profile_id>[,...]` subset, or `[<harness>:]<seat>=<profile_id>` bindings enabled for this session.
+    account_profiles: Annotated[
+        tuple[str, ...],
+        arg(name="account-profile", prefix_name=False, help_behavior_hint=""),
+    ] = ()
     # Agent CLI backend: pi, codex, claude, or agy.
     harness: Annotated[str | None, arg(prefix_name=False, help_behavior_hint="(default: pi)")] = (
         None
@@ -158,6 +163,13 @@ class WorkflowConfig:
                 if cleaned and cleaned not in normalized_kbs:
                     normalized_kbs.append(cleaned)
         self.knowledge = tuple(normalized_kbs)
+        normalized_profiles: list[str] = []
+        for entry in self.account_profiles:
+            for part in entry.split(";"):
+                cleaned = part.strip()
+                if cleaned and cleaned not in normalized_profiles:
+                    normalized_profiles.append(cleaned)
+        self.account_profiles = tuple(normalized_profiles)
 
     @property
     def harness_or_default(self) -> str:

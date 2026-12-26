@@ -9,6 +9,8 @@ import asyncio
 import json
 import math
 import os
+from contextlib import suppress
+from pathlib import Path
 from typing import Any, Literal
 
 import httpx2
@@ -17,6 +19,7 @@ from forersi.agent_runtimes.account_profiles import (
     SIGNED_OUT_PROFILE_ID,
     active_account_profile_id,
     profile_config,
+    resolve_host_home,
     resolve_profile_config_dir,
 )
 
@@ -33,14 +36,20 @@ ENDPOINTS = {
 }
 
 
-def pi_balance_keys(*, profile_id: str | None = None) -> dict[str, str]:
+def pi_balance_keys(
+    *,
+    profile_id: str | None = None,
+    home: Path | None = None,
+) -> dict[str, str]:
     """Resolve API keys once per profile, without running commands or guessing a region."""
     effective_id = (
-        active_account_profile_id("pi") if profile_id is None else (profile_id.strip() or "default")
+        active_account_profile_id("pi", home=home)
+        if profile_id is None
+        else (profile_id.strip() or "default")
     )
     if effective_id == SIGNED_OUT_PROFILE_ID:
         return {}
-    path = resolve_profile_config_dir("pi", effective_id) / "auth.json"
+    path = resolve_profile_config_dir("pi", effective_id, home=home) / "auth.json"
     credentials = profile_config(path)
     models = profile_config(path.with_name("models.json"))
     if credentials is None or models is None:
@@ -48,6 +57,14 @@ def pi_balance_keys(*, profile_id: str | None = None) -> dict[str, str]:
     overrides = models.get("providers", {})
     if not isinstance(overrides, dict):
         return {}
+    same_as_host = home is None
+    if not same_as_host and home is not None:
+        target_home = resolve_host_home(home)
+        host_home = resolve_host_home(None)
+        same_as_host = target_home == host_home
+        if not same_as_host:
+            with suppress(OSError):
+                same_as_host = target_home.resolve() == host_home.resolve()
     # The same environment variable serves two regions. Never try both hosts.
     moonshot = credentials.keys() & {"moonshotai", "moonshotai-cn"}
     region = (profile_config(path.with_name("settings.json")) or {}).get("defaultProvider")
@@ -67,7 +84,7 @@ def pi_balance_keys(*, profile_id: str | None = None) -> dict[str, str]:
             if env == "MOONSHOT_API_KEY" and provider != region:
                 continue
             saved = entry.get("env") if entry else None
-            ambient = os.environ.get(env) if effective_id == "default" else None
+            ambient = os.environ.get(env) if (effective_id == "default" and same_as_host) else None
             key = (saved.get(env) if isinstance(saved, dict) else None) or ambient
         if (
             isinstance(key, str)
