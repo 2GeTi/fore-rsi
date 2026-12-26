@@ -20,7 +20,7 @@ from uuid import uuid4
 
 import httpx2
 from starlette.requests import ClientDisconnect, Request
-from starlette.responses import Response
+from starlette.responses import JSONResponse, Response
 
 from forersi.agent_runtimes.account_profiles import (
     PI_AMBIENT_KEY_ENV_VARS,
@@ -62,6 +62,7 @@ from forersi.agent_runtimes.session_profiles import (
     select_ephemeral_session_oauth_profile,
 )
 from forersi.agent_runtimes.tool_mcp import AgentTool, ToolMcpHost
+from forersi.agent_runtimes.tool_output_folding import fold_oversized_text
 from forersi.config import AgentConfig, ReasoningEffort
 from forersi.utils.paths import replace_path, stage_runtime_asset, write_private_text
 from forersi.utils.terminal import terminal_executable
@@ -151,6 +152,7 @@ class PiAgentRuntime(AgentRuntime):
         self.remote_active_tools = 0
         self.last_editor_change_unix_ms: int | None = None
         self.tool_mcp.custom_route("/model", methods=["POST"])(self.on_model_event)
+        self.tool_mcp.custom_route("/fold", methods=["POST"])(self.on_fold_tool_output)
         self.session_directory = self.get_agent_file_path("").resolve()
 
     # -------------------------------------------------------------------------
@@ -962,6 +964,29 @@ class PiAgentRuntime(AgentRuntime):
             auto_compact_tokens=compact,
         )
         return Response(status_code=204)
+
+    async def on_fold_tool_output(self, request: Request) -> Response:
+        """Fold oversized Pi native tool outputs into `<session>/runtime/tool_outputs/`."""
+        try:
+            payload = await request.json()
+        except (ClientDisconnect, ValueError):
+            return Response(status_code=400)
+        if not isinstance(payload, dict):
+            return Response(status_code=400)
+        tool_name = str(payload.get("toolName") or "tool").strip() or "tool"
+        raw_texts = payload.get("texts")
+        if not isinstance(raw_texts, list) or not all(isinstance(t, str) for t in raw_texts):
+            return Response(status_code=400)
+        spill_dir = self.tool_output_spill_directory()
+
+        def fold_batch() -> list[str]:
+            return [
+                fold_oversized_text(text, log_directory=spill_dir, tool_name=tool_name)[0]
+                for text in raw_texts
+            ]
+
+        folded_texts = await asyncio.to_thread(fold_batch)
+        return JSONResponse({"texts": folded_texts})
 
     async def is_healthy(self) -> bool:
         """Return whether the Pi pane (or headless RPC daemon) and its `ipc.ts` `/state` are live."""

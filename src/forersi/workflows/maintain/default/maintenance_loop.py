@@ -27,8 +27,8 @@ from forersi.workflow_runtimes.task_pool_workflow import (
     operator_intent_digest,
 )
 from forersi.workflow_runtimes.turn1_briefing import (
+    check_boundary_rotation_due,
     retire_agent_onto_successor_seat,
-    should_rotate_conversation,
     write_pending_turn1_briefing,
 )
 from forersi.workflow_runtimes.turn_errors import (
@@ -75,6 +75,7 @@ from .tools import (
 from .worktree import (
     compute_candidate_change_ledger,
     discover_git_changed_paths,
+    refresh_maintenance_codebase_hotspots,
     reset_maintenance_worktree_to_base,
     resolve_active_maintainer_worktree,
     resolve_parent_worktree_path,
@@ -136,6 +137,12 @@ async def run_maintenance_subflow(
         if revision is None:
             break
         maintainer = await workflow.ensure_lead_member(workspace_id)
+        if not (workflow.shared_directory / "codebase_hotspots.md").is_file():
+            await asyncio.to_thread(
+                refresh_maintenance_codebase_hotspots,
+                workflow,
+                maintainer,
+            )
         queued = tuple(workflow.checkpoint.pending_wake_reasons)
         if queued:
             wake_reasons = tuple(dict.fromkeys((*wake_reasons, *queued)))
@@ -192,6 +199,7 @@ async def run_maintenance_subflow(
                 workspace_id=workspace_id,
                 maintainer=maintainer,
             )
+            maintainer.note_unit_settled_in_window()
             completed_turn = True
         except AgentKickedTurnError:
             workflow.save_checkpoint()
@@ -551,11 +559,11 @@ async def run_maintainer_graph_cycle(
                             for s in latest_planned
                             if s.slice_id not in workflow.checkpoint.completed_slice_ids
                         ]
-                        rotation_reason = should_rotate_conversation(
-                            compaction_events=maintainer.observed_compaction_events,
-                            latest_prompt_tokens=maintainer.last_observed_prompt_tokens,
-                            auto_compact_tokens=maintainer.agent_runtime.effective_auto_compact_tokens(),
-                            call_count=maintainer.observed_call_count,
+                        if execution.completed_slice_ids:
+                            maintainer.note_unit_settled_in_window()
+                        rotation_reason = check_boundary_rotation_due(
+                            maintainer,
+                            at_node_boundary=True,
                         )
                         if (
                             rotation_reason is not None
@@ -733,6 +741,11 @@ async def execute_maintenance_decision(
             workflow.checkpoint.active_candidate_id = None
         if maintainer is not None and maintainer.active_candidate_id == decision.candidate_id:
             maintainer.active_candidate_id = None
+        await asyncio.to_thread(
+            refresh_maintenance_codebase_hotspots,
+            workflow,
+            maintainer,
+        )
         workflow.notify_knowledge_curation_progress()
         return False, ("candidate_retired_continue",)
 
@@ -806,6 +819,11 @@ async def execute_maintenance_decision(
                         resolved_wt,
                         parent_base=parent_wt,
                         git_base=base_rev,
+                    )
+                    await asyncio.to_thread(
+                        refresh_maintenance_codebase_hotspots,
+                        workflow,
+                        maintainer,
                     )
                 workflow.checkpoint.pending_cycle_state.clear()
                 workflow.checkpoint.completed_slice_ids.clear()
@@ -883,6 +901,11 @@ async def execute_maintenance_decision(
             workflow.checkpoint.active_candidate_id = None
         if maintainer is not None and maintainer.active_candidate_id == decision.candidate_id:
             maintainer.active_candidate_id = None
+        await asyncio.to_thread(
+            refresh_maintenance_codebase_hotspots,
+            workflow,
+            maintainer,
+        )
         workflow.notify_knowledge_curation_progress()
         stop_cond = verdict.confirmed_stop_condition or decision.confirmed_stop_condition
         if stop_cond or decision.finalize_session:

@@ -21,6 +21,7 @@ from forersi.reporting import BASELINE_ID
 from forersi.utils.paths import write_private_text
 from forersi.utils.prompt_renderer import merge_prompts
 from forersi.workflow_runtimes.base_agent import BaseAgent
+from forersi.workflow_runtimes.codebase_hotspots import write_codebase_hotspots
 from forersi.workflow_runtimes.experiment_report import (
     EXPERIMENT_REPORT_FILENAME,
     EXPERIMENT_REPORT_MARKDOWN_FILENAME,
@@ -836,6 +837,11 @@ class ExplorerAgent(BaseAgent):
             eid = self.workflow.exploration_pool.add(
                 baseline_candidate,
                 task_revision_number=rev_num,
+            )
+            await asyncio.to_thread(
+                write_codebase_hotspots,
+                ws_path,
+                self.workflow.shared_directory,
             )
             self.workflow.pin_node_workflow(eid)
             slot.active_item_id = eid

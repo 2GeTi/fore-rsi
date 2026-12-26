@@ -36,14 +36,18 @@ from forersi.workflow_runtimes.knowledge_store import KnowledgeStore
 from forersi.workflow_runtimes.metric_comparisons import FRONTIER_BRIEF_FILENAME
 from forersi.workflow_runtimes.oversight_spend import resolve_effective_session_budget_and_usage
 from forersi.workflow_runtimes.shared_docs import (
+    CODEBASE_HOTSPOTS_FILENAME,
     PER_ITEM_WRAPPER_RE,
+    SHARED_DIR_NAME,
     SharedDocs,
+    extract_target_profile_top_bottleneck,
 )
 from forersi.workflow_runtimes.task_state import (
     CostBudgetRemaining,
     compute_cost_budget_remaining,
     resolve_exploration_cadence_policy,
 )
+from forersi.workflow_runtimes.telemetry_header import extract_dead_end_triples
 from forersi.workflow_runtimes.workspace_provisioning import (
     is_imported_code_snapshot,
     is_populated_checkout_directory,
@@ -233,6 +237,14 @@ def write_frontier_brief(
             outcome=outcome,
             goal_max_chars=profile.goal_max_chars,
             is_zh=is_zh,
+        )
+        lines.extend(
+            render_brief_hot_index_lines(
+                resolved_items,
+                items_by_id=items_by_id,
+                session_directory=directory,
+                is_zh=is_zh,
+            )
         )
         lines.extend(
             render_brief_catalog_lines(
@@ -438,6 +450,64 @@ def render_brief_header_lines(
         lines.append(f"{prefix}{compact_report_cell(outcome, max_chars=180)}")
     lines.append("")
     return lines
+
+
+def render_brief_hot_index_lines(
+    resolved_items: Sequence[ExplorationItem],
+    *,
+    items_by_id: dict[str, ExplorationItem],
+    session_directory: Path,
+    is_zh: bool,
+) -> list[str]:
+    """Render a compact Screen-1 Hot Index above the full frontier catalog and history."""
+    sh_root = session_directory / SHARED_DIR_NAME
+    hot_rows: list[str] = []
+    if top_sink := extract_target_profile_top_bottleneck(sh_root, max_chars=240):
+        hot_rows.append(
+            f"- 头号未闭合瓶颈占比（`shared/target_profile.md`）：{top_sink}"
+            if is_zh
+            else f"- Top unclosed bottleneck share (`shared/target_profile.md`): {top_sink}"
+        )
+    unabsorbed = find_unabsorbed_adoptable_nodes(resolved_items)
+    if unabsorbed.has_any:
+        bits: list[str] = []
+        if unabsorbed.stepping_stones:
+            tags = ", ".join(
+                f"`#{it.exploration_id}` ({it.name})" for it in unabsorbed.stepping_stones[:4]
+            )
+            bits.append(
+                f"垫脚石 `adopted=[]`: {tags}" if is_zh else f"stepping stones `adopted=[]`: {tags}"
+            )
+        if unabsorbed.orthogonal_mature:
+            tags = ", ".join(
+                f"`#{it.exploration_id}` ({it.name})" for it in unabsorbed.orthogonal_mature[:4]
+            )
+            bits.append(f"未合流正交分支: {tags}" if is_zh else f"orthogonal mature: {tags}")
+        if unabsorbed.reusable_retired:
+            tags = ", ".join(
+                f"`#{it.exploration_id}` ({it.name})" for it in unabsorbed.reusable_retired[:4]
+            )
+            bits.append(f"带可复用资产旧节点: {tags}" if is_zh else f"reusable retired: {tags}")
+        if bits:
+            hot_rows.append(
+                f"- 待合流垫脚石与可复用资产（尚未并入主干 `#{unabsorbed.primary_leader_id}`）：{'; '.join(bits)}"
+                if is_zh
+                else f"- Unabsorbed stepping stones & reusable assets (not yet in `#{unabsorbed.primary_leader_id}`): {'; '.join(bits)}"
+            )
+    if (sh_root / CODEBASE_HOTSPOTS_FILENAME).is_file():
+        hot_rows.append(
+            f"- 代码热点符号起止行号地图：`shared/{CODEBASE_HOTSPOTS_FILENAME}`（直接跳读 `Lstart-Lend`，免百行切片盲翻）"
+            if is_zh
+            else f"- Codebase hotspot symbol spans (`Lstart-Lend`): `shared/{CODEBASE_HOTSPOTS_FILENAME}`"
+        )
+    if triples := extract_dead_end_triples(resolved_items, items_by_id, limit=4):
+        hot_rows.append(
+            "- 最近已证伪死路三元组：" if is_zh else "- Recent verified falsified dead-end triples:"
+        )
+        hot_rows.extend(f"  {t}" for t in triples)
+    if not hot_rows:
+        return []
+    return ["## 首屏热索引" if is_zh else "## Screen-1 Hot Index", "", *hot_rows, ""]
 
 
 def render_brief_catalog_lines(

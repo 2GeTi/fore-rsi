@@ -210,4 +210,5 @@ class SidecarKnowledgeSurveyWorkflow(
         self.checkpoint.cached_repos = list(sc.cached_repos)
         self.checkpoint.cached_literature = list(sc.cached_literature)
         self.checkpoint.credibility_and_probe_plan = sc.credibility_and_probe_plan
+        agent.note_unit_settled_in_window()
         self.save_checkpoint()

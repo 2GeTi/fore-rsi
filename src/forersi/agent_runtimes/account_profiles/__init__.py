@@ -38,6 +38,7 @@ from .key_probes import (
     is_offline_verification_sandbox,
     probe_and_configure_session_api_keys,
     probe_session_api_key_pool,
+    resolve_runtime_endpoint_hints,
 )
 from .profiles import (
     DesktopAgyAccountStatus,
@@ -234,6 +235,7 @@ __all__ = [
     "resolve_owning_pool_session_dir",
     "resolve_profile_config_dir",
     "resolve_quota_exhaustion_key",
+    "resolve_runtime_endpoint_hints",
     "run_claude_isolated_logout",
     "seed_default_agy_file_token",
     "select_ephemeral_session_api_key",

@@ -147,6 +147,8 @@ forersi --session multi-acct --harness agy \
 | `DEEPSEEK_API_KEY`、`OPENROUTER_API_KEY`、`MOONSHOT_API_KEY` | 供 Pi 调用模型及在账号与预算面板中查询可用余额的密钥 |
 | `AGY_ADC_AUTH` | 设为 `true` 时使用 Google Cloud ADC（`gcloud auth application-default login`）认证 Antigravity |
 | `CLAUDE_CODE_MAX_CONTEXT_TOKENS`、`CLAUDE_CODE_DISABLE_1M_CONTEXT`、`CLAUDE_CODE_AUTO_COMPACT_WINDOW`、`CLAUDE_AUTOCOMPACT_PCT_OVERRIDE` | 控制 Claude Code 1M 长上下文开关、自定义网关容量上限或自动压缩阈值 |
+| `ANTHROPIC_CACHE_TTL`、`CLAUDE_CODE_CACHE_TTL` | 启用 Anthropic 1 小时扩展提示词缓存档位时设为 `1h`（或 `extended`，同时兼容 Claude Code `settings.json` 的 `env` 字段），使窗口保留决策对齐扩展缓存寿命 |
+| `OPENAI_PROMPT_CACHE_RETENTION`、`CODEX_PROMPT_CACHE_RETENTION` | 启用 OpenAI 24 小时前缀缓存保留策略时设为 `24h`（或 `extended`，同时兼容 Codex `config.toml` 的 `prompt_cache_retention` 字段） |
 | `AGY_CLI_AUTO_COMPACT_OVERRIDE` | 显式覆盖 Antigravity 自动压缩 Token 阈值 |
 | `XDG_CONFIG_HOME`、`XDG_STATE_HOME` | Linux 与 macOS 用户配置和状态根目录（默认 `~/.config` 与 `~/.local/state`） |
 
@@ -171,10 +173,10 @@ forersi --session multi-acct --harness agy \
 ├── explorations/             # 探索节点记录、frontier_brief.md 摘要与 lineage.sqlite3 图谱库
 ├── workspaces/               # 按候选节点隔离的独立 Git 工作目录
 ├── knowledge/                # 本场会话经核验产出的九小节领域与机制知识条目
-├── shared/                   # 任务意图、目标画像、实验运行手册与团队消息空间
+├── shared/                   # 任务意图、codebase_hotspots.md 符号行号表、目标画像、实验运行手册与团队消息空间
 ├── watchdog/                 # 已发布的巡查报告与 published.json 索引
 ├── subworkflows/             # 内嵌挂载的 Sidecar 与子工作流目录（rsi-default 内层任务位于同级 <output-dir>/<inner-session>/）
-└── runtime/                  # 会话状态、任务修订记录、各后端对话日志与断点文件
+└── runtime/                  # 会话状态、交接档案、工作记录、tool_outputs 折叠原日志、各后端对话日志与断点文件
 ```
 
 跨会话共享的用户级配置与状态保存在系统标准路径下。Linux 与 macOS 默认位于 `~/.config/forersi/` 和 `~/.local/state/forersi/`，Windows 默认位于 `%APPDATA%\forersi` 和 `%LOCALAPPDATA%\forersi`：

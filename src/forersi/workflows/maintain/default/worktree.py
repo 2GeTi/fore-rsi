@@ -8,6 +8,7 @@ from __future__ import annotations
 import re
 import subprocess
 from collections.abc import Sequence
+from contextlib import suppress
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -15,6 +16,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 
 from forersi.reporting import BASELINE_ID
 from forersi.utils.process import BACKGROUND_PROCESS_FLAGS
+from forersi.workflow_runtimes.codebase_hotspots import write_codebase_hotspots
 from forersi.workflow_runtimes.exploration_pool import ExplorationItem
 from forersi.workflow_runtimes.hygiene import check_workflow_hygiene, find_stray_build_artifacts
 from forersi.workflow_runtimes.workspace_provisioning import (
@@ -40,9 +42,11 @@ __all__ = [
     "enforce_evolve_worktree_cleanliness",
     "find_pool_item_for_worktree",
     "provision_candidate_git_worktree",
+    "refresh_maintenance_codebase_hotspots",
     "require_maintenance_candidate_item",
     "reset_maintenance_worktree_to_base",
     "resolve_active_maintainer_worktree",
+    "resolve_authoritative_hotspot_root",
     "resolve_git_repository_root",
     "resolve_parent_worktree_path",
     "resolve_worktree_base_revision",
@@ -117,6 +121,73 @@ def resolve_active_maintainer_worktree(maintainer: MaintainerAgent) -> Path:
         if repo.is_dir():
             return repo
     return Path.cwd().resolve()
+
+
+def resolve_authoritative_hotspot_root(
+    workflow: ForersiMaintainWorkflow,
+    maintainer: MaintainerAgent | None = None,
+) -> Path | None:
+    """Resolve the single authoritative source checkout for `shared/codebase_hotspots.md`.
+
+    Priority order across the full candidate lifecycle (creation, promotion, hard-reset, retirement,
+    Watchdog kick/demotion):
+      1. Current active non-retired candidate worktree (when valid on disk).
+      2. Latest `mature` derived (`#1+`) candidate worktree in `ExplorationPool` (when valid on disk).
+      3. Authoritative `checkpoint.repository_root` (or `#0` baseline checkout, else `Path.cwd()`).
+    """
+    active_cid = (
+        (
+            maintainer.current_execution.candidate_id
+            if (maintainer is not None and maintainer.current_execution is not None)
+            else None
+        )
+        or (maintainer.active_candidate_id if maintainer is not None else None)
+        or workflow.checkpoint.active_candidate_id
+        or ""
+    )
+    clean_active = active_cid.strip().lstrip("#")
+    if clean_active and clean_active != BASELINE_ID:
+        with suppress(FileNotFoundError):
+            active_item = workflow.exploration_pool.get(clean_active)
+            if (
+                active_item.status != "retired"
+                and active_item.code_workspace_path
+                and Path(active_item.code_workspace_path).is_dir()
+            ):
+                return Path(active_item.code_workspace_path).resolve()
+
+    for item in reversed(workflow.exploration_pool.list()):
+        if (
+            item.exploration_id != BASELINE_ID
+            and item.status == "mature"
+            and item.code_workspace_path
+            and Path(item.code_workspace_path).is_dir()
+        ):
+            return Path(item.code_workspace_path).resolve()
+
+    if workflow.checkpoint.repository_root:
+        repo = Path(workflow.checkpoint.repository_root).expanduser().resolve()
+        if repo.is_dir():
+            return repo
+
+    with suppress(FileNotFoundError):
+        base_item = workflow.exploration_pool.get(BASELINE_ID)
+        if base_item.code_workspace_path and Path(base_item.code_workspace_path).is_dir():
+            return Path(base_item.code_workspace_path).resolve()
+
+    cwd = Path.cwd().resolve()
+    return cwd if cwd.is_dir() else None
+
+
+def refresh_maintenance_codebase_hotspots(
+    workflow: ForersiMaintainWorkflow,
+    maintainer: MaintainerAgent | None = None,
+) -> Path | None:
+    """Refresh `<session>/shared/codebase_hotspots.md` from `resolve_authoritative_hotspot_root`."""
+    hotspot_root = resolve_authoritative_hotspot_root(workflow, maintainer)
+    if hotspot_root is None:
+        return None
+    return write_codebase_hotspots(hotspot_root, workflow.shared_directory)
 
 
 def resolve_parent_worktree_path(

@@ -201,12 +201,14 @@ super().__init__(
 
 默认情况下，各角色终端在 ForeRSI 状态目录下的独立 `self.agent_working_directory` 中启动，避免外层仓库的 `AGENTS.md` 或 `CLAUDE.md` 混入任务上下文；宿主启动目录仍保留在 `self.working_directory` 中用于相对路径解析与代码副本检出。只有当工作流本身就是为了直接维护启动目录所在仓库并继承其规则时（例如 `forersi-maintain`），才在 `BaseWorkflow` 子类上声明 `binds_launch_repository_cwd = True`。
 
-跨工作组传递长篇评测结果或代码改动时，把内容写进磁盘文件并在下一轮提示词里传文件路径，不要把整段聊天记录塞进另一个角色的上下文。一个工作单元稳定结清后，调用 `await author.rotate_conversation_if_needed()`（池化席位调用 `retire_agent_onto_successor_seat`）在上下文水位到达前干净换班；中途纠偏 `kick_and_respawn` 会物理隔离中毒推理，独立盲审 `Checker` 始终保持零历史白纸状态：
+跨工作组传递长篇评测结果或代码改动时，把内容写进磁盘文件并在下一轮提示词里传文件路径，不要把整段聊天记录塞进另一个角色的上下文。回环 MCP 工具、`delegate_subagent` 与 Pi 原生工具钩子会自动将超过 16 KB 的超长输出折叠为头部、关键诊断行与尾部摘要，并将完整原始输出写入 `<session>/runtime/tool_outputs/`（自动按 128 个文件或 64 MB 上限滚动回收）；Codex、Claude Code 与 Antigravity 则由回环 MCP 折叠配合各自原生 CLI 的终端输出限长。
+
+当工作单元结清或即将进入下游等待时，调用 `await author.rotate_conversation_if_needed()`（池化席位调用 `retire_agent_onto_successor_seat`）。ForeRSI 统一解析 Codex `config.toml`、Claude `settings.json`、Pi `settings.json` 与 `models.json`、Antigravity、隔离账号目录及会话密钥池的真实端点，将各厂商与自建 SGLang 或 vLLM 显存池的缓存保留画像同 `UsageStore` 采集的 `(idle_gap_seconds, cache_read_ratio)` 前缀命中记录结合判断：快速迭代或长缓存后端上的精干热窗口（以及短等待期间零 PTY 的无头 RPC 与 WebSocket 粘性进程）直接保留复用热状态；跨单元累积过重历史噪音的窗口，或预计等待超过有效缓存寿命且重开新窗口更省输入费用的重窗口，则在干净边界归档切换。首轮、正常换班、配额切换、自动压缩与任务更新这些锚点回合会完整送达激活态 `shared/operator_intent.md`、上一棒最终定案问答或结论以及完整多流工作记录，未发生压缩或新指令的普通中间步则只附轻量磁盘路径指针。中途纠偏 `kick_and_respawn` 会物理隔离中毒推理，独立盲审 `Checker` 始终保持零历史白纸状态：
 
 | 切换时机 | `<session>/runtime/` 下的持久化档案 | 自动继承内容 |
 | --- | --- | --- |
-| 同席位自动压缩 | `workflow/heritage/<workgroup>--<seat_base>_live_heritage.md` | 剥离工具输出噪音后的完整压缩前问答或步骤结论，经 `compaction_reanchor_paths()` 注入 |
-| 正常水位换班与配额耗尽切换 | `briefings/<seat>_shift_heritage.md`、`briefings/<seat_base>_lineage_heritage.md`、`registers/<seat>.md` | 上一棒完整可见问答、跨 `-1..-k` 全棒次关键决策与已证伪死路、席位持久工作记录及实时 `shared/` 现场 |
+| 同席位自动压缩 | `workflow/heritage/<workgroup>--<seat_base>_live_heritage.md` | 压缩前最后一次定案问答或步骤结论、跨棒次行号跨度、激活态 `shared/operator_intent.md` 与完整工作记录重锚注入 |
+| 正常边界换班、长等待前换窗与配额耗尽切换 | `briefings/<seat>_shift_heritage.md`、`briefings/<seat_base>_lineage_heritage.md`、`registers/<seat>.md` | 上一棒完整可见问答、跨 `-1..-k` 全棒次关键决策与已证伪死路、完整席位持久工作记录及实时 `shared/` 现场 |
 
 ## 基于 `TaskDefaultWorkflow` 定制领域工作流
 
@@ -252,7 +254,7 @@ class KernelTaskWorkflow(TaskDefaultWorkflow):
             raise WorkflowValidationError("请补充简明的实验结果摘要。")
 ```
 
-放在 `PACKAGE_DIR / "prompts"` 下的模板可通过 `{% extends "task-default/explorer/exploration.j2" %}` 按需覆盖指定模板块。内置现场简报在首屏汇总前沿节点相对 `#0` 的净增删行数、最大修改模块体量、实验周转耗时比、`TaskConstraints` 中的合流与重学动态参数、在途候选相对自身最强父节点的预期净增幅，以及待合流的垫脚石节点。
+放在 `PACKAGE_DIR / "prompts"` 下的模板可通过 `{% extends "task-default/explorer/exploration.j2" %}` 按需覆盖指定模板块。在 `task-default`（`#0` 基线就绪、`--reference` 导入及主干或垫脚石节点晋升 `mature`）与 `forersi-maintain` 候选工作树中，ForeRSI 会按跨语言结构复杂度中立扫描 Python、Rust、Go、Java、Kotlin、Scala、C#、Swift、TypeScript、JavaScript、C/C++/CUDA、Zig、Ruby、Lua 与 SQL 源码，自动生成小于 4 KB 的 `shared/codebase_hotspots.md` 符号起止行号地图供各角色按 `Lstart-Lend` 直接跳读。内置现场简报与首屏热索引汇总前沿节点相对 `#0` 的净增删行数、最大修改模块体量、实验周转耗时比、`TaskConstraints` 中的合流与重学动态参数、在途候选相对自身最强父节点的预期净增幅、待合流的垫脚石节点、头号未闭合瓶颈占比以及已证伪死路三元组。
 
 团队根据具体任务的启动与运行耗时结构自主演进 `shared/` 评测管线。当代理快筛显著短于全量评测时，分支先走 `screen` 多轮精修再零改码直通 `full` 转正；当环境启动占大头或快筛接近全量耗时时，则将前段正确性与退化早停检查合入单遍 `full` 管线，按子阶段实时刷盘 `artifacts/` 并对齐里程碑边跑边审。编译检查与亚秒级静态热加载兼容性预检在多单元硬件租约外完成，多组硬件并发时由 `Experimenter` 先吃满并行组再将富余候选共租到已持有的单元流水线上。
 

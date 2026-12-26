@@ -904,6 +904,7 @@ def commit_reference_adoption(
             source_id=plan.nodes[0].source_id,
             adopted_root=root_adopted,
         )
+    workflow.refresh_codebase_hotspots()
 
     logger.info(
         "Adopted {} node(s) ({}) from reference session '{}'.",

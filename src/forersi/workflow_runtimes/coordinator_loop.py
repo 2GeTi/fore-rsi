@@ -53,7 +53,6 @@ from forersi.workflow_runtimes.oversight_spend import (
 from forersi.workflow_runtimes.state_graph import StateGraph, StepSpec
 from forersi.workflow_runtimes.step_tools import ExpectedToolCalls
 from forersi.workflow_runtimes.telemetry_header import build_global_situation_snapshot
-from forersi.workflow_runtimes.turn1_briefing import should_rotate_conversation
 from forersi.workflow_runtimes.turn_errors import (
     TURN_RUNTIME_EXCEPTIONS,
     AgentKickedTurnError,
@@ -784,13 +783,7 @@ async def _maybe_auto_rotate_idle_coordinator(
 ) -> None:
     """Losslessly rotate `Coordinator` after `>= 3` compactions refill 85% window during 60s operator idle."""
     await workflow.poll_operator_chat_lifecycle()
-    runtime = coordinator.agent_runtime
-    trigger = should_rotate_conversation(
-        compaction_events=coordinator.observed_compaction_events,
-        latest_prompt_tokens=coordinator.last_observed_prompt_tokens,
-        auto_compact_tokens=runtime.effective_auto_compact_tokens(),
-        call_count=coordinator.observed_call_count,
-    )
+    trigger = coordinator.evaluate_window_lifecycle_decision().reason
     if trigger is None:
         return
 

@@ -13,7 +13,11 @@ Let's pick our next exploration direction by verifying premises first and lockin
 {% endif %}{% if synthesis_cadence_summary is defined and synthesis_cadence_summary %}- Search-tree synthesis cadence: {{ synthesis_cadence_summary }}.
 {% endif %}{% if eval_turnaround_summary is defined and eval_turnaround_summary %}- Evaluation turnaround economics: {{ eval_turnaround_summary }}.
 {% endif %}{% if comparison_catalog is defined and comparison_catalog %}- Current scores against `#0` and external baselines/targets: {{ comparison_catalog | human_catalog }}.
-{% endif %}{% if settled_since_primary_advance | default(0) > 0 %}- Recent frontier pace: {{ settled_since_primary_advance }} hardware-evaluated node(s) settled since the last frontier or milestone advance.
+{% endif %}{% if top_bottleneck_summary is defined and top_bottleneck_summary %}- Top unclosed bottleneck share (`{{ target_profile_path }}`): {{ top_bottleneck_summary }}.
+{% endif %}{% if codebase_hotspots_path is defined and codebase_hotspots_path %}- Codebase hotspot symbol spans (`Lstart-Lend`, jump directly to classes, types, and functions instead of 100-line slicing): `{{ codebase_hotspots_path }}`.
+{% endif %}{% if dead_end_triples is defined and dead_end_triples %}- Verified falsified dead-end triples (mechanism | blocking physical premise | measured outcome):
+{% for triple in dead_end_triples %}  {{ triple }}
+{% endfor %}{% endif %}{% if settled_since_primary_advance | default(0) > 0 %}- Recent frontier pace: {{ settled_since_primary_advance }} hardware-evaluated node(s) settled since the last frontier or milestone advance.
 {% endif %}
 {% include "principles/periodic_principles_refresh.j2" %}
 How to choose a worthwhile next move:

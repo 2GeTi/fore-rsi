@@ -1249,6 +1249,10 @@ class KnowledgeWorkflowBase[
     ) -> None:
         """Advance `curation_turn_number` and clear consumed steering notes cleanly."""
         self.checkpoint.curation_turn_number = max(self.checkpoint.curation_turn_number, turn_num)
+        lead_group = self.workgroups.workgroups_by_name.get(self.lead_workgroup_name)
+        if lead_group is not None:
+            for member in lead_group.members_of_role(self.lead_role_cls):
+                member.note_unit_settled_in_window()
         if consumed_feedback and self.checkpoint.pending_feedback:
             cur = self.checkpoint.pending_feedback.strip()
             if cur == consumed_feedback:

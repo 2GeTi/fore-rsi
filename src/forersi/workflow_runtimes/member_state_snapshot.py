@@ -33,7 +33,7 @@ from forersi.agent_runtimes.usage_store import parse_member_seat_and_generation
 from forersi.config import AgentConfig
 from forersi.utils.paths import write_private_text
 from forersi.workflow_runtimes.task_state import normalize_budget_harness_key
-from forersi.workflow_runtimes.turn1_briefing import should_rotate_conversation
+from forersi.workflow_runtimes.turn1_briefing import check_boundary_rotation_due
 
 if TYPE_CHECKING:
     from forersi.workflow_runtimes.base_agent import BaseAgent
@@ -181,13 +181,9 @@ def build_live_member_state_entry(
     )
     state_val = resolve_effective_member_state(workflow, agent)
     rotation_due = (not inactive_all) and (
-        should_rotate_conversation(
-            compaction_events=agent.observed_compaction_events,
-            latest_prompt_tokens=agent.last_observed_prompt_tokens,
-            auto_compact_tokens=runtime.effective_auto_compact_tokens(),
-            call_count=agent.observed_call_count,
-        )
-        is not None
+        agent.evaluate_window_lifecycle_decision().should_recycle
+        if runtime.operator_chat_owned
+        else (check_boundary_rotation_due(agent, at_node_boundary=True) is not None)
     )
     tracker = agent.active_turn_work
     turn_started = (

@@ -23,6 +23,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from forersi.agent_runtimes.antigravity.usage import apply_agy_record, find_agy_transcript
+from forersi.agent_runtimes.cache_lifecycle import evaluate_window_lifecycle
 from forersi.agent_runtimes.claude_code.usage import apply_claude_record
 from forersi.agent_runtimes.codex.usage import apply_codex_record
 from forersi.agent_runtimes.context_window import resolve_auto_compact_tokens
@@ -45,7 +46,6 @@ from forersi.utils.process import BACKGROUND_PROCESS_FLAGS
 from forersi.workflow_runtimes.exploration_pool import collect_workspace_code_footprint
 from forersi.workflow_runtimes.turn1_briefing import (
     TURN1_DISK_VERIFICATION_CONTRACT,
-    should_rotate_conversation,
 )
 from forersi.workflow_runtimes.working_register import match_sensitive_principle_paths
 
@@ -632,12 +632,11 @@ def evaluate_host_transcript_watermark(
                 )
                 replace_path(tmp_cache, cache_file)
 
-    rotation_reason = should_rotate_conversation(
+    rotation_reason = evaluate_window_lifecycle(
         compaction_events=compaction_events,
         latest_prompt_tokens=latest_prompt_tokens,
         auto_compact_tokens=auto_compact_tokens,
-        call_count=call_count,
-    )
+    ).reason
     unread_post_compaction: list[Path] = []
     if compaction_events > 0:
         for std_path in matched_standards:

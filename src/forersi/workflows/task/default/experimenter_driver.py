@@ -324,11 +324,18 @@ class ExperimentLeaseTable:
                             step=str(ExperimenterStep.STUDY_ENVIRONMENT),
                         )
                     self.runbook_ready = self.workflow.runbook_path.is_file()
+                    if self.runbook_ready:
+                        agent.note_unit_settled_in_window()
                     self.workflow.explorers.wake_all()
                     EXPERIMENTER_STATE_GRAPH.validate_transition(
                         state, ExperimenterStep.AWAIT_QUEUE
                     )
                     state = ExperimenterStep.AWAIT_QUEUE
+                    agent = await self._rotate_worker_agent_if_needed(
+                        worker_index,
+                        agent,
+                        at_node_boundary=True,
+                    )
                 except (AgentKickedTurnError, AgentTransientTurnError):
                     await asyncio.sleep(0.5)
                 except AgentQuotaExhaustedError as quota_err:
@@ -542,11 +549,17 @@ class ExperimentLeaseTable:
                             self.workflow.checkpoint.last_infra_frontier_id = target_frontier_id
                             self.workflow.checkpoint.proactive_infra_ready = infra_settled
                             self.workflow.save_checkpoint()
+                            if infra_settled:
+                                agent.note_unit_settled_in_window()
                             EXPERIMENTER_STATE_GRAPH.validate_transition(
                                 ExperimenterStep.STUDY_ENVIRONMENT,
                                 ExperimenterStep.AWAIT_QUEUE,
                             )
-                            agent = await self._rotate_worker_agent_if_needed(worker_index, agent)
+                            agent = await self._rotate_worker_agent_if_needed(
+                                worker_index,
+                                agent,
+                                at_node_boundary=True,
+                            )
                         except (AgentKickedTurnError, AgentTransientTurnError):
                             await asyncio.sleep(0.5)
                         except AgentQuotaExhaustedError as quota_err:
@@ -958,6 +971,8 @@ class ExperimentLeaseTable:
                         self._release_untracked_turn_claims(agent)
                         self._requeue_unreported_runs_for_owner(agent.agent_name)
 
+                if agent.settled_in_turn:
+                    agent.note_unit_settled_in_window()
                 self._requeue_unreported_runs_for_owner(agent.agent_name)
                 fault_guard.reset()
                 still_owned = [
@@ -974,7 +989,28 @@ class ExperimentLeaseTable:
                 state = next_state
                 if still_owned:
                     self.workflow.save_checkpoint()
-                agent = await self._rotate_worker_agent_if_needed(worker_index, agent)
+                expected_wait = 0.0
+                if still_owned and not self.has_claimable_queued_experiment(
+                    worker_index=worker_index
+                ):
+                    now_mono = time.monotonic()
+                    due_deltas = [
+                        (
+                            max(0.0, lease.due_at_monotonic - now_mono)
+                            if lease.due_at_monotonic > 0.0
+                            else max(0.0, float(lease.check_after_seconds))
+                        )
+                        for eid in still_owned
+                        if (lease := self.active_leases.get(eid)) is not None
+                    ]
+                    if due_deltas:
+                        expected_wait = min(due_deltas)
+                agent = await self._rotate_worker_agent_if_needed(
+                    worker_index,
+                    agent,
+                    expected_wait_seconds=expected_wait,
+                    at_node_boundary=(not still_owned),
+                )
             except AgentKickedTurnError:
                 self._requeue_unreported_runs_for_owner(agent.agent_name)
                 await teardown_owner_experiment_leases(
@@ -2930,9 +2966,16 @@ class ExperimentLeaseTable:
         self,
         worker_index: int,
         agent: ExperimenterAgent,
+        *,
+        expected_wait_seconds: float = 0.0,
+        at_node_boundary: bool = False,
     ) -> ExperimenterAgent | None:
-        """Retire a watermark-degraded `ExperimenterAgent` into `RETIRED` and advance its seat (`experimenter-N-2`)."""
-        reason = check_boundary_rotation_due(agent)
+        """Retire a degraded or pre-wait expired `ExperimenterAgent` onto `experimenter-N-2`."""
+        reason = check_boundary_rotation_due(
+            agent,
+            expected_wait_seconds=expected_wait_seconds,
+            at_node_boundary=at_node_boundary,
+        )
         if reason is None:
             return agent
         async with self._worker_lock(worker_index):

@@ -577,6 +577,7 @@ async def test_task_default_full_lifecycle_with_attached_checker_and_watchdog(
             "operator_intent.md",
             "target_profile.md",
             "experiment_runbook.md",
+            "codebase_hotspots.md",
         }
         assert (sess_dir / "report.md").is_file()
         assert (sess_dir / "explorations" / "frontier_brief.md").is_file()

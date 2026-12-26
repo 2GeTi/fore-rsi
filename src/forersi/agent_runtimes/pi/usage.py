@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from contextlib import suppress
+from dataclasses import replace
 from pathlib import Path
 
 from forersi.agent_runtimes.pricing import ModelPricing, int_field
@@ -18,6 +19,7 @@ from forersi.agent_runtimes.usage_store import (
     decode_member_entry,
     infer_role_name,
     lookup_cached_member,
+    parse_usage_timestamp_seconds,
     stat_sig,
     store_cached_member,
     update_incremental_jsonl_ledger,
@@ -122,7 +124,11 @@ def collect_single_pi_member(
                 strict_io=True,
             )
             acc.merge_model_usage(snap.by_model, snap.model_order)
-            if active_resolved is not None and transcript.resolve() == active_resolved:
+            resolved_tp = transcript.resolve()
+            acc.record_root_prompt_trace(
+                replace(snap.prompt_trace, conversation_key=f"pi:{resolved_tp}")
+            )
+            if active_resolved is not None and resolved_tp == active_resolved:
                 active_prompt_trace = snap.prompt_trace
     except OSError:
         return None
@@ -258,4 +264,7 @@ def apply_pi_record(ledger: IncrementalFileLedger, parsed: dict[str, object]) ->
         output_tokens=int_field(usage, "output"),
         provider_cost_usd=raw_cost,
         prompt_tokens=input_tokens + cache_read + cache_write,
+        timestamp_seconds=parse_usage_timestamp_seconds(
+            parsed.get("timestamp") or msg.get("timestamp")
+        ),
     )

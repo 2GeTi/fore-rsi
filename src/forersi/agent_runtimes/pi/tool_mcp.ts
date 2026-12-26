@@ -6,11 +6,13 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { resolveEffectiveAutoCompactTokens } from "./context_window.ts";
 
 const LOOPBACK_MCP_TIMEOUT_SECONDS = 86_400;
+const MAX_INLINE_TOOL_OUTPUT_BYTES = 16_384;
 
 /** Register the workflow's member endpoint before Pi discovers direct tools for its first prompt. */
 export default function registerToolMcp(pi: ExtensionAPI): void {
   const flag = "forersi-mcp-file";
   let modelUrl: URL | undefined;
+  let foldUrl: URL | undefined;
   let reportedSelection: string | undefined;
   let pendingReport = Promise.resolve();
   const reportSelection = (_event: unknown, context: ExtensionContext) => {
@@ -45,6 +47,7 @@ export default function registerToolMcp(pi: ExtensionAPI): void {
   pi.registerFlag(flag, { type: "string", description: "File containing this member's ForeRSI tool endpoint" });
   pi.on("session_start", async (event, context) => {
     modelUrl = undefined;
+    foldUrl = undefined;
     reportedSelection = undefined;
     const addressFile = pi.getFlag(flag);
     if (typeof addressFile !== "string") return;
@@ -70,7 +73,52 @@ export default function registerToolMcp(pi: ExtensionAPI): void {
     });
     if (context.mode === "tui" || context.mode === "rpc") {
       modelUrl = new URL("model", url);
+      foldUrl = new URL("fold", url);
       await reportSelection(event, context);
+    }
+  });
+  pi.on("tool_result", async (event) => {
+    const url = foldUrl;
+    if (!url || event.structuredContent !== undefined) return undefined;
+    const largeIndices: number[] = [];
+    const textsToFold: string[] = [];
+    for (let idx = 0; idx < event.content.length; idx++) {
+      const part = event.content[idx];
+      if (
+        part &&
+        part.type === "text" &&
+        typeof part.text === "string" &&
+        Buffer.byteLength(part.text, "utf8") > MAX_INLINE_TOOL_OUTPUT_BYTES
+      ) {
+        largeIndices.push(idx);
+        textsToFold.push(part.text);
+      }
+    }
+    if (textsToFold.length === 0) return undefined;
+    try {
+      const response = await fetch(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ toolName: event.toolName, texts: textsToFold }),
+        signal: AbortSignal.timeout(3000),
+      });
+      if (!response.ok) return undefined;
+      const payload = (await response.json()) as { texts?: unknown };
+      if (!Array.isArray(payload.texts) || payload.texts.length !== largeIndices.length) {
+        return undefined;
+      }
+      const updated = [...event.content];
+      for (let i = 0; i < largeIndices.length; i++) {
+        const targetIdx = largeIndices[i]!;
+        const foldedText = payload.texts[i];
+        const existing = updated[targetIdx];
+        if (existing && existing.type === "text" && typeof foldedText === "string") {
+          updated[targetIdx] = { ...existing, text: foldedText };
+        }
+      }
+      return { content: updated };
+    } catch {
+      return undefined;
     }
   });
   pi.on("model_select", reportSelection);

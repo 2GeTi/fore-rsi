@@ -24,7 +24,7 @@ Depending on the task goal, `forersi-maintain` supports isolated worktree evolut
 ## Inputs and outputs
 
 - Inputs: Maintenance or review goal from `--task` or Coordinator chat, target repository root, optional `--reference` sessions, and an explicit remote-PR authorization flag that defaults to off.
-- Candidate worktrees and slice plans: Isolated Git worktrees under `workspaces/` tracked in `explorations/lineage.sqlite3`, paired with per-cycle slice plans saved under the workflow runtime directory.
+- Candidate worktrees and slice plans: Isolated Git worktrees under `workspaces/` tracked in `explorations/lineage.sqlite3`, paired with `shared/codebase_hotspots.md` (`< 4 KB` cross-language `Lstart-Lend` symbol map refreshed from the active candidate worktree, latest `mature` candidate, or base repository across creation, promotion, and retirement) and per-cycle slice plans saved under the workflow runtime directory.
 - Blind review and verification outputs: Maintainer audit reports and Watchdog oversight reviews tracked separately under `watchdog/`, two-pass Checker blind verdicts persisted on `ExplorationPool` records, pre-closeout verification by the resident Coordinator, clean-boundary slice relay briefings, and `report.md`.
 
 ## Operating boundaries

@@ -5,6 +5,7 @@
 
 import asyncio
 import json
+import os
 import random
 import subprocess
 import sys
@@ -31,14 +32,23 @@ from forersi.agent_runtimes.account_profiles import (
     classify_profile_quota_or_auth_fault,
     describe_session_auth,
     extract_quota_reset_timestamp,
+    harness_launch_environment_overrides,
     infer_enclosing_session_dir,
     is_burst_rate_limit_fault,
     parse_burst_retry_delay_seconds,
     probe_session_api_key_pool,
     record_profile_quota_exhausted,
+    resolve_profile_config_dir,
     select_member_session_api_key,
     session_key_launch_overrides,
     session_member_credential_tag,
+)
+from forersi.agent_runtimes.cache_lifecycle import (
+    CacheGapSample,
+    EndpointCacheSamplePool,
+    VendorCacheProfile,
+    calibrate_effective_cache_horizon,
+    resolve_vendor_cache_profile,
 )
 from forersi.agent_runtimes.context_window import resolve_auto_compact_tokens
 from forersi.agent_runtimes.ephemeral import (
@@ -81,6 +91,8 @@ type MessageDeliveryMode = Literal["queue", "steer"]
 AGENT_STATE_METADATA_KEY = "forersi_state"
 AGENT_TOOL_CALLS_METADATA_KEY = "forersi_tool_calls"
 LOOPBACK_MCP_TIMEOUT_SECONDS = 86_400
+_MIN_HEADLESS_DAEMON_KEEPALIVE_SECONDS = 15.0
+_MAX_HEADLESS_DAEMON_KEEPALIVE_SECONDS = 1_800.0
 PAUSED_PANE_STATES: frozenset[str] = frozenset({"paused", "quota_exhausted"})
 TERMINAL_PANE_STATES: frozenset[str] = frozenset({"retired", "failed"})
 PRESERVED_PAUSE_MEMBER_STATES: frozenset[str] = frozenset(
@@ -304,6 +316,12 @@ class AgentRuntime(ABC):
         self.config_restart_pending = False
         self.profile_reload_pending = False
         self.pending_missing_session_briefing_reason: str | None = None
+        self._cache_sample_pool: EndpointCacheSamplePool = EndpointCacheSamplePool()
+        self._headless_keepalive_task: asyncio.Task[None] | None = None
+
+    def bind_cache_sample_pool(self, pool: EndpointCacheSamplePool) -> None:
+        """Bind this runtime to the shared session-wide `EndpointCacheSamplePool`."""
+        self._cache_sample_pool = pool
 
     def consume_missing_session_briefing_reason(self) -> str | None:
         """Pop and return any proactive missing-conversation rotation reason queued for Turn 1."""
@@ -533,22 +551,56 @@ class AgentRuntime(ABC):
             self in manager.headless_permit_holders and not manager.headless_turn_semaphore.locked()
         )
 
+    def _cancel_headless_keepalive_timer(self) -> None:
+        """Cancel any pending idle-reap timer for a warm 0-PTY headless daemon."""
+        task, self._headless_keepalive_task = self._headless_keepalive_task, None
+        if task is not None and not task.done() and task is not asyncio.current_task():
+            task.cancel()
+
+    async def _reap_expired_headless_daemon(self, delay_seconds: float) -> None:
+        """Stop an idle 0-PTY headless daemon once its warm-cache keepalive window elapses."""
+        try:
+            await asyncio.sleep(max(1.0, delay_seconds))
+        except asyncio.CancelledError:
+            return
+        if self.closed or self.turn_in_progress or self.dormant or not self.headless_active:
+            return
+        async with self.lifecycle, self.message_lock:
+            if (
+                self.closed
+                or self.turn_in_progress
+                or self.dormant
+                or not self.headless_active
+                or self.current_pane_state not in HIBERNATABLE_PANE_STATES
+            ):
+                return
+            await self.suspend_to_dormant_pane()
+
     async def ensure_turn_ready(self) -> None:
         """Wake a dormant member and hold a headless or PTY permit before dispatching a prompt."""
         manager = get_pane_activation_manager(self.terminal_session_name)
         async with self.lifecycle:
             if self.closed:
                 raise RuntimeError("This runtime was closed and cannot execute a turn.")
+            self._cancel_headless_keepalive_timer()
             self.turn_in_progress = True
             try:
                 if not self.dormant:
                     if self.headless_active:
-                        if not self.is_entry_pane:
-                            await manager.acquire_headless_turn_permit(self)
+                        if (
+                            self.config_restart_pending
+                            or self.profile_reload_pending
+                            or not self.has_live_headless_process()
+                        ):
+                            await self.suspend_to_dormant_pane()
+                        else:
+                            if not self.is_entry_pane:
+                                await manager.acquire_headless_turn_permit(self)
+                            return
+                    else:
+                        if not self.is_entry_pane and self.has_live_pane_process():
+                            await manager.acquire_turn_permit(self)
                         return
-                    if not self.is_entry_pane and self.has_live_pane_process():
-                        await manager.acquire_turn_permit(self)
-                    return
                 if self.workspace_id is None:
                     raise RuntimeError("Start the runtime before dispatching a workflow turn.")
                 await self._prepare_member_oauth_lease_and_quotas()
@@ -694,7 +746,7 @@ class AgentRuntime(ABC):
             await self.attach_live_pane_runtime()
 
     async def suspend_if_idle(self) -> None:
-        """Stop any idle background turn runner and render `self.pane_id` as a zero-PTY transcript view."""
+        """Release turn permits and either retain warm 0-PTY sticky daemons or hibernate to dormant."""
         if (
             self.closed
             or not self.workspace_id
@@ -715,10 +767,40 @@ class AgentRuntime(ABC):
                 or self.current_pane_state not in HIBERNATABLE_PANE_STATES
             ):
                 return
+            manager = get_pane_activation_manager(self.terminal_session_name)
+            if (
+                self.headless_active
+                and self.has_live_headless_process()
+                and self.current_pane_state in ("waiting", "sleeping")
+                and not self.config_restart_pending
+                and not self.profile_reload_pending
+            ):
+                manager.release_turn_permit(self)
+                if not manager.headless_turn_semaphore.locked():
+                    if self.workspace_id:
+                        pane = await self.mount_dormant_pane(
+                            self.workspace_id,
+                            initial_state=self.current_pane_state,
+                        )
+                        self.pane_id, self.terminal_id = pane["pane_id"], pane["terminal_id"]
+                        manager.register(self)
+                    self._cancel_headless_keepalive_timer()
+                    keepalive_s = max(
+                        _MIN_HEADLESS_DAEMON_KEEPALIVE_SECONDS,
+                        min(
+                            _MAX_HEADLESS_DAEMON_KEEPALIVE_SECONDS,
+                            self._calibrated_cache_horizon_seconds(),
+                        ),
+                    )
+                    self._headless_keepalive_task = asyncio.create_task(
+                        self._reap_expired_headless_daemon(keepalive_s)
+                    )
+                    return
             await self.suspend_to_dormant_pane()
 
     async def suspend_to_dormant_pane(self) -> None:
         """Suspend this member in place to zero-PTY dormant mode while holding `lifecycle`."""
+        self._cancel_headless_keepalive_timer()
         manager = get_pane_activation_manager(self.terminal_session_name)
         try:
             if self.workspace_id:
@@ -753,6 +835,7 @@ class AgentRuntime(ABC):
 
     async def prepare_for_conversation_reset(self) -> None:
         """Stop any active headless runner or live PTY before rotating member session files."""
+        self._cancel_headless_keepalive_timer()
         if self.headless_active:
             try:
                 await self.stop_agent_runtime(fast=True)
@@ -821,6 +904,7 @@ class AgentRuntime(ABC):
 
     async def finalize_kicked_pane_and_permits(self) -> None:
         """Release turn permits, clear buffered prompts/steers, and refresh the dormant pane view."""
+        self._cancel_headless_keepalive_timer()
         manager = get_pane_activation_manager(self.terminal_session_name)
         try:
             self.queue.clear()
@@ -1560,6 +1644,100 @@ class AgentRuntime(ABC):
             target=self.agent_config.auto_compact_tokens,
         )
 
+    def active_model_identifier(self) -> str | None:
+        """Return the currently active model slug reported by the runtime or configured on launch."""
+        return (
+            self.live_model_selection[0]
+            if self.live_model_selection and self.live_model_selection[0]
+            else None
+        ) or self.agent_config.model
+
+    def _effective_profile_config_dir(self) -> Path | None:
+        """Return the active isolated profile or Codex home directory for this runtime slot."""
+        codex_server = getattr(self, "app_server", None)
+        codex_home = getattr(codex_server, "codex_home", None) or getattr(
+            self, "last_codex_home", None
+        )
+        if isinstance(codex_home, Path):
+            return codex_home
+        with suppress(OSError, ValueError):
+            norm_key = normalize_budget_harness_key(self.harness_name)
+            return resolve_profile_config_dir(norm_key, self.resolve_member_oauth_profile_id())
+        return None
+
+    def vendor_cache_profile(self) -> VendorCacheProfile:
+        """Resolve the polymorphic KV/prefix-cache retention profile for this runtime's backend."""
+        norm_key = normalize_budget_harness_key(self.harness_name)
+        member_profile_id = self.resolve_member_oauth_profile_id()
+        merged_env: dict[str, str] = dict(os.environ)
+        for source_map in (
+            harness_launch_environment_overrides(norm_key, profile_id=member_profile_id),
+            self.member_session_key_overrides(),
+        ):
+            for k, v in source_map.items():
+                if isinstance(k, str):
+                    if isinstance(v, str):
+                        merged_env[k] = v
+                    elif v is None:
+                        merged_env.pop(k, None)
+        with suppress(RuntimeError, OSError):
+            for k, v in self.launch_environment().items():
+                if isinstance(k, str) and isinstance(v, str):
+                    merged_env[k] = v
+        return resolve_vendor_cache_profile(
+            self.harness_name,
+            self.active_model_identifier(),
+            session_directory=self.workflow_directory,
+            profile_dir=self._effective_profile_config_dir(),
+            member_key_entry=self.resolve_member_api_key_entry(),
+            env=merged_env,
+        )
+
+    def record_cache_gap_samples(
+        self,
+        conversation_key: str,
+        samples: Sequence[CacheGapSample],
+        *,
+        model_override: str | None = None,
+    ) -> None:
+        """Record `(idle_gap_seconds, cache_read_ratio)` observations into the shared endpoint pool."""
+        if not samples:
+            return
+        profile = self.vendor_cache_profile()
+        eff_model = (model_override or "").strip() or self.active_model_identifier()
+        self._cache_sample_pool.record_samples(
+            harness=self.harness_name,
+            vendor_family=profile.vendor_family,
+            model=eff_model,
+            conversation_key=conversation_key,
+            samples=samples,
+        )
+
+    def cache_gap_samples(self) -> tuple[CacheGapSample, ...]:
+        """Return empirical `(idle_gap_seconds, cache_read_ratio)` samples shared on this endpoint."""
+        profile = self.vendor_cache_profile()
+        return self._cache_sample_pool.get_samples(
+            harness=self.harness_name,
+            vendor_family=profile.vendor_family,
+            model=self.active_model_identifier(),
+        )
+
+    def _calibrated_cache_horizon_seconds(self) -> float:
+        """Return the empirically calibrated KV-cache retention horizon (`seconds`) on this backend."""
+        profile = self.vendor_cache_profile()
+        return calibrate_effective_cache_horizon(
+            profile,
+            self._cache_sample_pool.get_samples(
+                harness=self.harness_name,
+                vendor_family=profile.vendor_family,
+                model=self.active_model_identifier(),
+            ),
+        ).effective_horizon_seconds
+
+    def tool_output_spill_directory(self) -> Path:
+        """Return `<session>/runtime/tool_outputs` storing unfiltered oversized tool/command logs."""
+        return self.workflow_directory.resolve() / WorkflowConfig.RUNTIME_DIR_NAME / "tool_outputs"
+
     def record_model_selection(self, model: object, effort: object = None) -> None:
         """Publish a changed native selection without modifying the scheduler's allocation."""
         if not isinstance(model, str):
@@ -2101,6 +2279,7 @@ class AgentRuntime(ABC):
         preserve_retired_pane: bool = False,
     ) -> None:
         """Stop the native CLI, remove or convert its pane to dormant `retired`, and unpublish MCP."""
+        self._cancel_headless_keepalive_timer()
         get_pane_activation_manager(self.terminal_session_name).unregister(self)
         target = self.terminal_id
         try:

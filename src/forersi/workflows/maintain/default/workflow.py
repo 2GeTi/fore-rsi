@@ -44,7 +44,11 @@ from .checkpoint import (
 )
 from .maintenance_loop import run_maintenance_subflow
 from .tools import CheckerAgent, CoordinatorAgent, MaintainerAgent, ScopeAndDesignPlan
-from .worktree import resolve_parent_worktree_path, resolve_worktree_base_revision
+from .worktree import (
+    refresh_maintenance_codebase_hotspots,
+    resolve_parent_worktree_path,
+    resolve_worktree_base_revision,
+)
 
 __all__ = [
     "CHECKERS_WORKGROUP_NAME",
@@ -612,6 +616,8 @@ class ForersiMaintainWorkflow(
         )
         if invalidated or demoted or updated_quotas:
             await asyncio.to_thread(self.save_checkpoint)
+            if demoted:
+                await asyncio.to_thread(refresh_maintenance_codebase_hotspots, self)
             if demoted or updated_quotas:
                 self.notify_knowledge_curation_progress()
             if updated_quotas:
@@ -820,6 +826,11 @@ class ForersiMaintainWorkflow(
                         or cand.verified_workspace_fingerprint,
                         branch_stop_reason=f"Retired on Watchdog `{sender}` reset: {reason}",
                         analysis_summary=f"Watchdog `{sender}` reset poisoned attempt: {reason}",
+                    )
+                    await asyncio.to_thread(
+                        refresh_maintenance_codebase_hotspots,
+                        self,
+                        member,
                     )
                     self.notify_knowledge_curation_progress()
         self.save_checkpoint()

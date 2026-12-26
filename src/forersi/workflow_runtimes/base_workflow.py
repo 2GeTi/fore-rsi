@@ -9,6 +9,7 @@ import asyncio
 import hashlib
 import inspect
 import json
+import os
 import sqlite3
 import time
 from abc import ABC, abstractmethod
@@ -22,7 +23,17 @@ from typing import TYPE_CHECKING, ClassVar, Literal, TypeVar
 from loguru import logger
 
 from forersi.agent_runtimes import canonical_harness_name
+from forersi.agent_runtimes.account_profiles import (
+    ISOLATED_PROFILE_HARNESSES,
+    resolve_profile_config_dir,
+    select_member_session_api_key,
+)
 from forersi.agent_runtimes.base_runtime import AgentRuntime
+from forersi.agent_runtimes.cache_lifecycle import (
+    EndpointCacheSamplePool,
+    resolve_vendor_cache_profile,
+)
+from forersi.agent_runtimes.session_profiles import resolve_member_session_oauth_profile_id
 from forersi.agent_runtimes.usage import (
     MemberUsage,
     SessionUsageSummary,
@@ -338,6 +349,8 @@ class BaseWorkflow(ABC):
         self.member_usage_watermarks: dict[str, TokenUsage] = {}
         self.cached_member_usages: dict[tuple[str, str, str], MemberUsage] = {}
         self.cached_usage_summary: SessionUsageSummary | None = None
+        self._endpoint_cache_sample_pool: EndpointCacheSamplePool = EndpointCacheSamplePool()
+        self._endpoint_cache_samples_hydrated: bool = False
         self.pending_usage_summary: SessionUsageSummary | None = None
         self.pending_usage_handle: asyncio.TimerHandle | None = None
         self.last_usage_written_at: float = 0.0
@@ -878,6 +891,101 @@ class BaseWorkflow(ABC):
             )
         )
 
+    @property
+    def endpoint_cache_sample_pool(self) -> EndpointCacheSamplePool:
+        """Return the root workflow's single-owner `EndpointCacheSamplePool` across team & sidecars."""
+        return self.team_root_workflow()._endpoint_cache_sample_pool
+
+    def ensure_endpoint_cache_samples_hydrated(self) -> None:
+        """Hydrate session-wide `CacheGapSample` observations once from saved/retired member transcripts."""
+        root = self.team_root_workflow()
+        if root._endpoint_cache_samples_hydrated:
+            return
+        root._endpoint_cache_samples_hydrated = True
+        if root.storage_abandoned:
+            return
+        for wf in root.iter_team_workflows():
+            harnesses_dir = wf.runtime_directory / WorkflowConfig.HARNESSES_DIR_NAME
+            if harnesses_dir.is_dir():
+                with suppress(OSError, ValueError):
+                    wf.collect_usage()
+
+    def _ingest_member_cache_samples(self, members: Sequence[MemberUsage]) -> None:
+        """Merge historical & active root-conversation `CacheGapSample` traces into `endpoint_cache_sample_pool`."""
+        if not members or self.storage_abandoned:
+            return
+        pool = self.endpoint_cache_sample_pool
+        base_env: dict[str, str] = dict(os.environ)
+        task_store = getattr(self, "task", None)
+        cur_rev = getattr(task_store, "current_task", None) if task_store is not None else None
+        if cur_rev is not None:
+            for k, v in cur_rev.task_submission.environment_variables.items():
+                if isinstance(k, str) and isinstance(v, str):
+                    base_env[k] = v
+        live_profiles_by_pair: dict[tuple[str, str], str] = {}
+        for wg in self.workgroups.values():
+            for live_agent in wg.agents.values():
+                with suppress(OSError, ValueError, RuntimeError):
+                    live_profiles_by_pair[(wg.workgroup_name, live_agent.agent_name)] = (
+                        live_agent.agent_runtime.vendor_cache_profile().vendor_family
+                    )
+
+        for member in members:
+            if member.harness.startswith("ephemeral:"):
+                continue
+            traces = member.root_prompt_traces or (
+                (member.active_prompt_trace,) if member.active_prompt_trace is not None else ()
+            )
+            if not traces:
+                continue
+            fallback_model = member.models[-1] if member.models else None
+            live_vendor = live_profiles_by_pair.get((member.workgroup, member.agent))
+            seat_profile_dir: Path | None = None
+            seat_key_entry = None
+            if live_vendor is None:
+                with suppress(OSError, ValueError):
+                    norm_h = canonical_harness_name(member.harness)
+                    norm_key = "antigravity" if norm_h == "agy" else norm_h
+                    seat_key_entry = select_member_session_api_key(
+                        norm_key,
+                        self.session_directory,
+                        member.workgroup,
+                        member.agent,
+                        default_model=fallback_model,
+                    )
+                    if seat_key_entry is None and norm_key in ISOLATED_PROFILE_HARNESSES:
+                        seat_pid = resolve_member_session_oauth_profile_id(
+                            norm_key,
+                            self.session_directory,
+                            member.workgroup,
+                            member.agent,
+                            default_model=fallback_model,
+                        )
+                        seat_profile_dir = resolve_profile_config_dir(norm_key, seat_pid)
+            for trace in traces:
+                if not trace.cache_gap_samples:
+                    continue
+                trace_model = trace.root_model or fallback_model
+                vendor_family = (
+                    live_vendor
+                    if live_vendor is not None
+                    else resolve_vendor_cache_profile(
+                        member.harness,
+                        trace_model,
+                        session_directory=self.session_directory,
+                        profile_dir=seat_profile_dir,
+                        member_key_entry=seat_key_entry,
+                        env=base_env,
+                    ).vendor_family
+                )
+                pool.record_samples(
+                    harness=member.harness,
+                    vendor_family=vendor_family,
+                    model=trace_model,
+                    conversation_key=trace.conversation_key,
+                    samples=trace.cache_gap_samples,
+                )
+
     def team_root_workflow(self) -> BaseWorkflow:
         """Return the enclosing root workflow owning shared team messaging across attached sidecars."""
         root: BaseWorkflow = self
@@ -1326,6 +1434,7 @@ class BaseWorkflow(ABC):
             self.by_node_usage = dict(summary.by_node)
             self.member_usage_watermarks = dict(summary.member_watermarks)
         self.cached_usage_summary = summary
+        self._ingest_member_cache_samples(summary.members)
         return summary
 
     def ensure_node_usage_loaded(self) -> None:
@@ -1574,9 +1683,16 @@ class BaseWorkflow(ABC):
 
             self.cached_member_usages[member_key] = matched
             self.seed_runtime_model_from_usage(agent, matched.active_prompt_trace)
+            trace = matched.active_prompt_trace
+            for root_trace in matched.root_prompt_traces or ((trace,) if trace is not None else ()):
+                if root_trace is not None and root_trace.cache_gap_samples:
+                    agent.agent_runtime.record_cache_gap_samples(
+                        root_trace.conversation_key,
+                        root_trace.cache_gap_samples,
+                        model_override=root_trace.root_model,
+                    )
             observe_prompt = getattr(agent, "observe_turn_prompt_tokens", None)
             if callable(observe_prompt):
-                trace = matched.active_prompt_trace
                 if trace is not None and (
                     trace.latest_prompt_tokens > 0
                     or trace.compaction_events > 0
@@ -1694,6 +1810,7 @@ class BaseWorkflow(ABC):
         """Seed `agent`'s active conversation prompt metrics and model verification from disk on resume."""
         if self.storage_abandoned:
             return
+        self.ensure_endpoint_cache_samples_hydrated()
         with suppress(OSError, ValueError):
             matched = collect_single_member_usage(
                 self.session_directory,
@@ -1704,6 +1821,16 @@ class BaseWorkflow(ABC):
             )
             trace = matched.active_prompt_trace if matched is not None else None
             self.seed_runtime_model_from_usage(agent, trace)
+            if matched is not None:
+                for root_trace in matched.root_prompt_traces or (
+                    (trace,) if trace is not None else ()
+                ):
+                    if root_trace is not None and root_trace.cache_gap_samples:
+                        agent.agent_runtime.record_cache_gap_samples(
+                            root_trace.conversation_key,
+                            root_trace.cache_gap_samples,
+                            model_override=root_trace.root_model,
+                        )
             if (
                 matched is not None
                 and matched.usage.total_tokens > 0

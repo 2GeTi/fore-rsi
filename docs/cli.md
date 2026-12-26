@@ -147,6 +147,8 @@ Non-session management subcommands write diagnostic logs to standard error. Work
 | `DEEPSEEK_API_KEY`, `OPENROUTER_API_KEY`, `MOONSHOT_API_KEY` | Pi provider keys and live balance endpoints queried in Accounts & Budgets |
 | `AGY_ADC_AUTH` | Set `true` to authenticate Antigravity with Google Cloud ADC (`gcloud auth application-default login`) |
 | `CLAUDE_CODE_MAX_CONTEXT_TOKENS`, `CLAUDE_CODE_DISABLE_1M_CONTEXT`, `CLAUDE_CODE_AUTO_COMPACT_WINDOW`, `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE` | Control Claude Code 1M context upgrades, custom gateway limits, and auto-compaction thresholds |
+| `ANTHROPIC_CACHE_TTL`, `CLAUDE_CODE_CACHE_TTL` | Set `1h` (or `extended`) when using Anthropic's 1-hour prompt-cache retention tier (also read from Claude Code `settings.json` `env`) so window lifecycle decisions match the extended horizon |
+| `OPENAI_PROMPT_CACHE_RETENTION`, `CODEX_PROMPT_CACHE_RETENTION` | Set `24h` (or `extended`) when using OpenAI's 24-hour prefix-cache retention policy (also read from Codex `config.toml` `prompt_cache_retention`) |
 | `AGY_CLI_AUTO_COMPACT_OVERRIDE` | Explicitly override Antigravity auto-compaction token limit |
 | `XDG_CONFIG_HOME`, `XDG_STATE_HOME` | Base configuration and state directories on Linux and macOS (`~/.config` and `~/.local/state` by default) |
 
@@ -171,10 +173,10 @@ Each local session stores its deliverables and runtime checkpoints under `<outpu
 ├── explorations/             # Node records, frontier_brief.md summary, and lineage.sqlite3 database
 ├── workspaces/               # Isolated Git checkouts per candidate branch
 ├── knowledge/                # Verified 9-section domain and mechanism articles synthesized in this session
-├── shared/                   # Operator intent, target profile, experiment runbook, and team inbox
+├── shared/                   # Operator intent, codebase_hotspots.md symbol spans, target profile, runbook, and inbox
 ├── watchdog/                 # Published Watchdog review reports and published.json index
 ├── subworkflows/             # Attached sidecars and child subworkflows (rsi-default inner runs live at <output-dir>/<inner-session>/)
-└── runtime/                  # Session state, task revisions, backend transcripts, logs, and checkpoints
+└── runtime/                  # Session state, heritage archives, registers, tool_outputs logs, transcripts, and checkpoints
 ```
 
 Shared user-level files outside individual sessions live in standard OS directories (`~/.config/forersi/` and `~/.local/state/forersi/` on Linux and macOS; `%APPDATA%\forersi` and `%LOCALAPPDATA%\forersi` on Windows):

@@ -16,8 +16,10 @@ import json
 import os
 import re
 import socket
+import threading
 import time
 import tomllib
+from collections import OrderedDict
 from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
@@ -36,7 +38,6 @@ from .inspection import (
     default_harness_config_dir,
     find_claude_cli,
     find_pi_cli,
-    profile_config,
     read_json_dict,
     state_root_for_home,
 )
@@ -64,6 +65,7 @@ __all__ = [
     "is_offline_verification_sandbox",
     "probe_and_configure_session_api_keys",
     "probe_session_api_key_pool",
+    "resolve_runtime_endpoint_hints",
 ]
 
 type ProbeVerdictStatus = Literal[
@@ -208,6 +210,7 @@ async def probe_and_configure_session_api_keys(
     verdicts = await _probe_entries_concurrently(
         normalized,
         entries,
+        session_directory=session_directory,
         default_model=default_model,
         use_cache=False,
     )
@@ -279,6 +282,7 @@ async def probe_session_api_key_pool(
     verdicts = await _probe_entries_concurrently(
         normalized,
         snapshot.all_keys,
+        session_directory=session_directory,
         default_model=default_model,
         use_cache=use_cache,
     )
@@ -349,6 +353,7 @@ async def _probe_entries_concurrently(
     normalized_harness: str,
     entries: Sequence[SessionApiKeyEntry],
     *,
+    session_directory: Path | None,
     default_model: str | None,
     use_cache: bool,
 ) -> tuple[ApiKeyProbeVerdict, ...]:
@@ -375,6 +380,7 @@ async def _probe_entries_concurrently(
             normalized_harness,
             entry.provider,
             default_model=default_model,
+            session_directory=session_directory,
         )
         cache_digest = sha256(f"{entry.provider}:{base_url}:{entry.secret}".encode()).hexdigest()
         if use_cache and isinstance(cached := cache_entries.get(cache_digest), dict):
@@ -407,7 +413,7 @@ async def _probe_entries_concurrently(
     verdicts = tuple(
         await asyncio.gather(*(probe_one(idx, entry) for idx, entry in enumerate(entries, start=1)))
     )
-    _persist_probe_cache_updates(verdicts, normalized_harness, default_model)
+    _persist_probe_cache_updates(verdicts, normalized_harness, session_directory, default_model)
     return verdicts
 
 
@@ -629,30 +635,372 @@ async def _discover_gateway_probe_model(
     return None
 
 
+_ENDPOINT_CONFIG_CACHE_LOCK = threading.Lock()
+_CODEX_TOML_CACHE: OrderedDict[
+    Path, tuple[tuple[int, int], tuple[str | None, str | None, str | None]]
+] = OrderedDict()
+_CLAUDE_SETTINGS_CACHE: OrderedDict[Path, tuple[tuple[int, int], tuple[str | None, str | None]]] = (
+    OrderedDict()
+)
+_PI_CONFIG_CACHE: OrderedDict[
+    Path,
+    tuple[tuple[int, int], dict[str, tuple[str, frozenset[str]]]],
+] = OrderedDict()
+
+
+def _read_cached_codex_toml_hints(
+    config_toml: Path,
+) -> tuple[str | None, str | None, str | None]:
+    """Return `(provider_name, base_url, cache_retention)` from Codex `config.toml`."""
+    try:
+        resolved = config_toml.resolve()
+        st = resolved.stat()
+    except OSError:
+        return None, None, None
+    sig = (st.st_mtime_ns, st.st_size)
+    with _ENDPOINT_CONFIG_CACHE_LOCK:
+        cached = _CODEX_TOML_CACHE.get(resolved)
+        if cached is not None and cached[0] == sig:
+            _CODEX_TOML_CACHE.move_to_end(resolved)
+            return cached[1]
+
+    prov_name: str | None = None
+    base_url: str | None = None
+    retention: str | None = None
+    with suppress(OSError, UnicodeError, tomllib.TOMLDecodeError):
+        parsed = tomllib.loads(resolved.read_text(encoding="utf-8"))
+        raw_top_url = str(parsed.get("openai_base_url") or parsed.get("base_url") or "").strip()
+        if raw_top_url:
+            base_url = raw_top_url
+        raw_ret = str(parsed.get("prompt_cache_retention") or "").strip()
+        if raw_ret:
+            retention = raw_ret.lower()
+        raw_prov = str(parsed.get("model_provider") or "").strip()
+        if raw_prov:
+            prov_name = raw_prov.lower()
+            provs = parsed.get("model_providers")
+            if isinstance(provs, Mapping):
+                prov_cfg = provs.get(raw_prov) or provs.get(prov_name)
+                if isinstance(prov_cfg, Mapping):
+                    prov_url = str(
+                        prov_cfg.get("base_url") or prov_cfg.get("baseUrl") or ""
+                    ).strip()
+                    if prov_url:
+                        base_url = prov_url
+                    if not retention:
+                        prov_ret = str(prov_cfg.get("prompt_cache_retention") or "").strip()
+                        if prov_ret:
+                            retention = prov_ret.lower()
+
+    result = (prov_name, base_url, retention)
+    with _ENDPOINT_CONFIG_CACHE_LOCK:
+        _CODEX_TOML_CACHE[resolved] = (sig, result)
+        _CODEX_TOML_CACHE.move_to_end(resolved)
+        while len(_CODEX_TOML_CACHE) > 64:
+            _CODEX_TOML_CACHE.popitem(last=False)
+    return result
+
+
+def _read_cached_claude_settings_hints(
+    settings_json: Path,
+) -> tuple[str | None, str | None]:
+    """Return `(base_url, cache_ttl)` from Claude Code `settings.json`."""
+    try:
+        resolved = settings_json.resolve()
+        st = resolved.stat()
+    except OSError:
+        return None, None
+    sig = (st.st_mtime_ns, st.st_size)
+    with _ENDPOINT_CONFIG_CACHE_LOCK:
+        cached = _CLAUDE_SETTINGS_CACHE.get(resolved)
+        if cached is not None and cached[0] == sig:
+            _CLAUDE_SETTINGS_CACHE.move_to_end(resolved)
+            return cached[1]
+
+    base_url: str | None = None
+    cache_ttl: str | None = None
+    with suppress(OSError, UnicodeDecodeError, json.JSONDecodeError):
+        parsed = json.loads(resolved.read_text(encoding="utf-8"))
+        if isinstance(parsed, Mapping):
+            raw_env = parsed.get("env")
+            cfg_env = raw_env if isinstance(raw_env, Mapping) else {}
+            raw_url = str(
+                cfg_env.get("ANTHROPIC_BASE_URL")
+                or parsed.get("apiBaseUrl")
+                or parsed.get("baseUrl")
+                or ""
+            ).strip()
+            if raw_url:
+                base_url = raw_url
+            raw_ttl = str(
+                cfg_env.get("ANTHROPIC_CACHE_TTL")
+                or cfg_env.get("CLAUDE_CODE_CACHE_TTL")
+                or cfg_env.get("FORERSI_ANTHROPIC_CACHE_TTL")
+                or ""
+            ).strip()
+            if raw_ttl:
+                cache_ttl = raw_ttl.lower()
+
+    result = (base_url, cache_ttl)
+    with _ENDPOINT_CONFIG_CACHE_LOCK:
+        _CLAUDE_SETTINGS_CACHE[resolved] = (sig, result)
+        _CLAUDE_SETTINGS_CACHE.move_to_end(resolved)
+        while len(_CLAUDE_SETTINGS_CACHE) > 64:
+            _CLAUDE_SETTINGS_CACHE.popitem(last=False)
+    return result
+
+
+def _read_cached_pi_models_catalog(
+    models_json: Path,
+) -> dict[str, tuple[str, frozenset[str]]]:
+    """Return `{provider_lower: (base_url, frozenset(declared_model_ids_lower))}` from Pi `models.json`."""
+    try:
+        resolved = models_json.resolve()
+        st = resolved.stat()
+    except OSError:
+        return {}
+    sig = (st.st_mtime_ns, st.st_size)
+    with _ENDPOINT_CONFIG_CACHE_LOCK:
+        cached = _PI_CONFIG_CACHE.get(resolved)
+        if cached is not None and cached[0] == sig:
+            _PI_CONFIG_CACHE.move_to_end(resolved)
+            return dict(cached[1])
+
+    catalog: dict[str, tuple[str, frozenset[str]]] = {}
+    with suppress(OSError, UnicodeDecodeError, json.JSONDecodeError):
+        payload = json.loads(resolved.read_text(encoding="utf-8"))
+        providers = payload.get("providers") if isinstance(payload, Mapping) else None
+        if isinstance(providers, Mapping):
+            for prov_name, prov_cfg in providers.items():
+                if not (isinstance(prov_name, str) and isinstance(prov_cfg, Mapping)):
+                    continue
+                raw_url = str(prov_cfg.get("baseUrl") or prov_cfg.get("base_url") or "").strip()
+                declared_ids: set[str] = set()
+                raw_models = prov_cfg.get("models")
+                if isinstance(raw_models, list):
+                    for item in raw_models:
+                        if isinstance(item, Mapping) and (
+                            mid := str(item.get("id") or "").strip().lower()
+                        ):
+                            declared_ids.add(mid)
+                if raw_url or declared_ids:
+                    catalog[prov_name.strip().lower()] = (raw_url, frozenset(declared_ids))
+
+    with _ENDPOINT_CONFIG_CACHE_LOCK:
+        _PI_CONFIG_CACHE[resolved] = (sig, catalog)
+        _PI_CONFIG_CACHE.move_to_end(resolved)
+        while len(_PI_CONFIG_CACHE) > 64:
+            _PI_CONFIG_CACHE.popitem(last=False)
+    return dict(catalog)
+
+
+def resolve_runtime_endpoint_hints(
+    harness: str,
+    model: str | None = None,
+    *,
+    session_directory: Path | None = None,
+    profile_dir: Path | None = None,
+    member_key_entry: SessionApiKeyEntry | None = None,
+    home: Path | None = None,
+    env: Mapping[str, str] | None = None,
+) -> tuple[str | None, str | None, str | None]:
+    """Resolve `(provider_name, base_url, cache_tier_hint)` across all four CLI harnesses.
+
+    Unifies endpoint discovery across session API key pools, isolated account profile directories,
+    environment variables, Codex `config.toml`, Claude `settings.json`, and Pi `settings.json` +
+    `models.json` without leaking unrelated custom Pi providers when `model` is unset.
+    """
+    environ = os.environ if env is None else env
+    clean_harness = harness.strip().lower()
+    norm_harness = normalize_budget_harness_key(
+        "antigravity"
+        if clean_harness in ("agy", "antigravity")
+        else ("claude" if clean_harness in ("claude", "claude_code") else clean_harness)
+    )
+    clean_model = (model or "").strip()
+    explicit_provider: str | None = None
+    bare_model = clean_model.lower()
+    if "/" in clean_model:
+        raw_prov, raw_rest = clean_model.split("/", 1)
+        if raw_prov.strip():
+            explicit_provider = raw_prov.strip().lower()
+            bare_model = raw_rest.strip().lower()
+
+    key_provider: str | None = None
+    effective_entry = member_key_entry
+    if effective_entry is None and session_directory is not None:
+        with suppress(OSError, ValueError):
+            snap = describe_session_auth(
+                norm_harness,
+                session_directory,
+                default_model=clean_model or None,
+            )
+            if snap.mode == "api_key" and snap.healthy_keys:
+                providers = {
+                    entry.provider.strip().lower() for entry in snap.healthy_keys if entry.provider
+                }
+                if len(providers) == 1:
+                    key_provider = next(iter(providers))
+    elif effective_entry is not None and effective_entry.provider:
+        key_provider = effective_entry.provider.strip().lower()
+
+    if norm_harness == "antigravity":
+        base_url = (
+            environ.get("GEMINI_API_BASE_URL", "").strip()
+            or environ.get("GOOGLE_GEMINI_BASE_URL", "").strip()
+            or None
+        )
+        return (explicit_provider or key_provider or "antigravity"), base_url, None
+
+    if norm_harness == "claude":
+        candidate_dirs: list[Path] = []
+        if env_dir := environ.get("CLAUDE_CONFIG_DIR", "").strip():
+            candidate_dirs.append(Path(env_dir).expanduser())
+        if profile_dir is not None:
+            candidate_dirs.append(profile_dir)
+        with suppress(OSError):
+            candidate_dirs.append(resolve_profile_config_dir("claude", home=home))
+            candidate_dirs.append(default_harness_config_dir("claude", home=home))
+        cfg_url: str | None = None
+        cfg_ttl: str | None = None
+        for cand_dir in candidate_dirs:
+            settings_file = cand_dir / "settings.json"
+            if settings_file.is_file():
+                cfg_url, cfg_ttl = _read_cached_claude_settings_hints(settings_file)
+                break
+        base_url = environ.get("ANTHROPIC_BASE_URL", "").strip() or cfg_url or None
+        ttl_hint = (
+            environ.get("ANTHROPIC_CACHE_TTL")
+            or environ.get("CLAUDE_CODE_CACHE_TTL")
+            or environ.get("FORERSI_ANTHROPIC_CACHE_TTL")
+            or cfg_ttl
+            or ""
+        ).strip().lower() or None
+        return (explicit_provider or key_provider or "anthropic"), base_url, ttl_hint
+
+    if norm_harness == "codex":
+        codex_dirs: list[Path] = []
+        if env_codex := environ.get("CODEX_HOME", "").strip():
+            codex_dirs.append(Path(env_codex).expanduser())
+        if profile_dir is not None:
+            codex_dirs.append(profile_dir)
+        with suppress(OSError):
+            codex_dirs.append(resolve_profile_config_dir("codex", home=home))
+            codex_dirs.append(default_harness_config_dir("codex", home=home))
+        toml_prov: str | None = None
+        toml_url: str | None = None
+        toml_ret: str | None = None
+        for cand_dir in codex_dirs:
+            cfg_toml = cand_dir / "config.toml"
+            if cfg_toml.is_file():
+                toml_prov, toml_url, toml_ret = _read_cached_codex_toml_hints(cfg_toml)
+                break
+        base_url = environ.get("OPENAI_BASE_URL", "").strip() or toml_url or None
+        ret_hint = (
+            environ.get("OPENAI_PROMPT_CACHE_RETENTION")
+            or environ.get("CODEX_PROMPT_CACHE_RETENTION")
+            or toml_ret
+            or ""
+        ).strip().lower() or None
+        return (explicit_provider or toml_prov or key_provider or "openai"), base_url, ret_hint
+
+    # Pi (`norm_harness == "pi"`): consult `settings.json` (`defaultProvider` / `defaultModel`)
+    # and `models.json` from the active isolated profile or `PI_CODING_AGENT_DIR`.
+    pi_dirs: list[Path] = []
+    if env_pi := environ.get("PI_CODING_AGENT_DIR", "").strip():
+        pi_dirs.append(Path(env_pi).expanduser())
+    if profile_dir is not None:
+        pi_dirs.append(profile_dir)
+    with suppress(OSError):
+        pi_dirs.append(resolve_profile_config_dir("pi", home=home))
+        pi_dirs.append(default_harness_config_dir("pi", home=home))
+
+    default_pi_prov: str | None = None
+    default_pi_model = ""
+    for cand_dir in pi_dirs:
+        settings_path = cand_dir / "settings.json"
+        if settings_path.is_file():
+            settings_dict = read_json_dict(settings_path)
+            raw_def_prov = str(settings_dict.get("defaultProvider") or "").strip().lower()
+            raw_def_model = str(settings_dict.get("defaultModel") or "").strip().lower()
+            if raw_def_prov:
+                default_pi_prov = raw_def_prov
+            if raw_def_model:
+                default_pi_model = raw_def_model
+            break
+
+    pi_catalog: dict[str, tuple[str, frozenset[str]]] = {}
+    for cand_dir in pi_dirs:
+        models_path = cand_dir / "models.json"
+        if models_path.is_file():
+            pi_catalog = _read_cached_pi_models_catalog(models_path)
+            break
+
+    resolved_prov = explicit_provider or key_provider
+    if not resolved_prov and not bare_model:
+        if default_pi_prov:
+            resolved_prov = default_pi_prov
+        elif "/" in default_pi_model:
+            resolved_prov = default_pi_model.split("/", 1)[0].strip() or None
+        if not bare_model and default_pi_model:
+            bare_model = default_pi_model.rsplit("/", 1)[-1]
+
+    prov_lookup = "moonshotai" if resolved_prov == "moonshot" else resolved_prov
+    if prov_lookup == "moonshotai" and default_pi_prov == "moonshotai-cn":
+        prov_lookup = "moonshotai-cn"
+
+    base_url: str | None = None
+    if prov_lookup and prov_lookup in pi_catalog:
+        base_url = pi_catalog[prov_lookup][0] or None
+    elif not prov_lookup and bare_model:
+        matching_provs = [
+            (p_name, p_url)
+            for p_name, (p_url, model_ids) in pi_catalog.items()
+            if bare_model in model_ids
+        ]
+        if len(matching_provs) == 1:
+            resolved_prov, matched_url = matching_provs[0]
+            prov_lookup = resolved_prov
+            base_url = matched_url or None
+
+    if not base_url and prov_lookup:
+        env_key = f"{prov_lookup.upper().replace('-', '_')}_BASE_URL"
+        base_url = environ.get(env_key, "").strip() or None
+    if not base_url:
+        if prov_lookup in ("anthropic",):
+            base_url = environ.get("ANTHROPIC_BASE_URL", "").strip() or None
+        elif prov_lookup in ("google", "google-gemini-cli", "google-antigravity"):
+            base_url = environ.get("GEMINI_API_BASE_URL", "").strip() or None
+        elif prov_lookup in ("openai", "openai-codex"):
+            base_url = environ.get("OPENAI_BASE_URL", "").strip() or None
+
+    return prov_lookup, base_url, None
+
+
 def _resolve_provider_endpoint_and_model(
     normalized_harness: str,
     provider: str,
     *,
     default_model: str | None,
+    session_directory: Path | None,
 ) -> tuple[str, str]:
     """Resolve `(base_url, lightweight_probe_model)` honoring user gateway overrides."""
     if provider == "google":
-        base = (
-            os.environ.get("GEMINI_API_BASE_URL", "").strip()
-            or "https://generativelanguage.googleapis.com"
+        _, hinted_base, _ = resolve_runtime_endpoint_hints(
+            "antigravity",
+            default_model,
+            session_directory=session_directory,
         )
+        base = hinted_base or "https://generativelanguage.googleapis.com"
         return base, "gemini-flash-lite-latest"
 
-    if provider == "anthropic":
-        claude_dir = default_harness_config_dir("claude")
-        settings = profile_config(claude_dir / "settings.json") or {}
-        raw_cfg_env = settings.get("env")
-        cfg_env = raw_cfg_env if isinstance(raw_cfg_env, Mapping) else {}
-        base = (
-            os.environ.get("ANTHROPIC_BASE_URL", "").strip()
-            or str(cfg_env.get("ANTHROPIC_BASE_URL") or "").strip()
-            or "https://api.anthropic.com"
+    if provider == "anthropic" and normalized_harness == "claude":
+        _, hinted_base, _ = resolve_runtime_endpoint_hints(
+            "claude",
+            default_model,
+            session_directory=session_directory,
         )
+        base = hinted_base or "https://api.anthropic.com"
         clean_cfg = (default_model or "").strip().removesuffix("[1m]").strip()
         is_custom_base = "api.anthropic.com" not in base.lower()
         model = (
@@ -663,34 +1011,47 @@ def _resolve_provider_endpoint_and_model(
         return base, model
 
     if provider == "openai" and normalized_harness == "codex":
-        base = os.environ.get("OPENAI_BASE_URL", "").strip()
-        if not base:
-            cfg_toml = default_harness_config_dir("codex") / "config.toml"
-            if cfg_toml.is_file():
-                with suppress(OSError, UnicodeError, tomllib.TOMLDecodeError):
-                    parsed = tomllib.loads(cfg_toml.read_text(encoding="utf-8"))
-                    prov_name = str(parsed.get("model_provider") or "").strip()
-                    provs = parsed.get("model_providers")
-                    if prov_name and isinstance(provs, Mapping):
-                        prov_cfg = provs.get(prov_name)
-                        if isinstance(prov_cfg, Mapping):
-                            base = str(prov_cfg.get("base_url") or "").strip()
-        effective_base = base or "https://api.openai.com/v1"
+        _, hinted_base, _ = resolve_runtime_endpoint_hints(
+            "codex",
+            default_model,
+            session_directory=session_directory,
+        )
+        effective_base = hinted_base or "https://api.openai.com/v1"
         is_custom = "api.openai.com" not in effective_base.lower()
         clean_m = (default_model or "").strip()
         return effective_base, (clean_m if (is_custom and clean_m) else "gpt-4o-mini")
 
-    pi_models = profile_config(resolve_profile_config_dir("pi") / "models.json") or {}
-    pi_provs = pi_models.get("providers") if isinstance(pi_models.get("providers"), Mapping) else {}
-    prov_lookup = "moonshotai" if provider == "moonshot" else provider
-    if prov_lookup == "moonshotai":
-        pi_settings = read_json_dict(resolve_profile_config_dir("pi") / "settings.json")
-        if str(pi_settings.get("defaultProvider") or "").strip() == "moonshotai-cn":
-            prov_lookup = "moonshotai-cn"
-    custom_prov = pi_provs.get(prov_lookup) if isinstance(pi_provs, Mapping) else None
-    custom_base = (
-        str(custom_prov.get("baseUrl") or "").strip() if isinstance(custom_prov, Mapping) else ""
+    if provider == "anthropic":
+        _, claude_base, _ = resolve_runtime_endpoint_hints(
+            "claude",
+            default_model,
+            session_directory=session_directory,
+        )
+        _, pi_base, _ = resolve_runtime_endpoint_hints(
+            "pi",
+            f"anthropic/{default_model}"
+            if default_model and "/" not in default_model
+            else default_model,
+            session_directory=session_directory,
+        )
+        base = pi_base or claude_base or "https://api.anthropic.com"
+        clean_cfg = (default_model or "").strip().removesuffix("[1m]").strip()
+        is_custom_base = "api.anthropic.com" not in base.lower()
+        model = (
+            clean_cfg
+            if (is_custom_base and clean_cfg.startswith("claude-"))
+            else "claude-haiku-4-5"
+        )
+        return base, model
+
+    prov_hint, custom_base, _ = resolve_runtime_endpoint_hints(
+        "pi",
+        f"{provider}/{default_model}"
+        if (default_model and "/" not in default_model)
+        else (default_model or f"{provider}/"),
+        session_directory=session_directory,
     )
+    prov_lookup = prov_hint or ("moonshotai" if provider == "moonshot" else provider)
     env_base = os.environ.get(f"{provider.upper()}_BASE_URL", "").strip()
 
     defaults: dict[str, tuple[str, str]] = {
@@ -706,7 +1067,7 @@ def _resolve_provider_endpoint_and_model(
     fallback_base, fallback_model = defaults.get(
         prov_lookup, ("https://api.openai.com/v1", "gpt-4o-mini")
     )
-    chosen_base = env_base or custom_base or fallback_base
+    chosen_base = env_base or (custom_base or "") or fallback_base
     raw_slug = (default_model or "").strip()
     if "/" in raw_slug and provider != "openrouter":
         raw_slug = raw_slug.split("/", 1)[1].strip()
@@ -846,6 +1207,7 @@ def _read_probe_cache() -> dict[str, object]:
 def _persist_probe_cache_updates(
     verdicts: Sequence[ApiKeyProbeVerdict],
     normalized_harness: str,
+    session_directory: Path | None,
     default_model: str | None,
 ) -> None:
     """Update `api_key_probes.json` (`0o600`) with fresh SHA-256 key probe outcomes."""
@@ -859,6 +1221,7 @@ def _persist_probe_cache_updates(
             normalized_harness,
             verdict.entry.provider,
             default_model=default_model,
+            session_directory=session_directory,
         )
         digest = sha256(
             f"{verdict.entry.provider}:{base_url}:{verdict.entry.secret}".encode()

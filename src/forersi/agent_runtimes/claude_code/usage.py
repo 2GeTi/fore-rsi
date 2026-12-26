@@ -22,6 +22,7 @@ from forersi.agent_runtimes.usage_store import (
     decode_member_entry,
     infer_role_name,
     lookup_cached_member,
+    parse_usage_timestamp_seconds,
     read_binding_text_strict,
     stat_sig,
     store_cached_member,
@@ -233,6 +234,9 @@ def collect_single_claude_member(
                 strict_io=True,
             )
             acc.merge_model_usage(snap.by_model, snap.model_order)
+            acc.record_root_prompt_trace(
+                replace(snap.prompt_trace, conversation_key=f"claude:{tpath.stem}")
+            )
             if active_filename and tpath.name == active_filename:
                 active_prompt_trace = replace(
                     snap.prompt_trace,
@@ -335,4 +339,7 @@ def apply_claude_record(ledger: IncrementalFileLedger, parsed: dict[str, object]
         provider_cost_usd=raw_cost,
         prompt_tokens=0 if is_sidechain else (input_tokens + cache_read + cache_write),
         track_root_model=not is_sidechain,
+        timestamp_seconds=(
+            None if is_sidechain else parse_usage_timestamp_seconds(parsed.get("timestamp"))
+        ),
     )

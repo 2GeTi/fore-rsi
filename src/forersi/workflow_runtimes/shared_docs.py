@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
@@ -19,6 +20,7 @@ from typing import Literal
 from forersi.utils.paths import write_private_text
 
 __all__ = [
+    "CODEBASE_HOTSPOTS_FILENAME",
     "CODE_EXTENSIONS",
     "EPHEMERAL_SHARED_DIRS",
     "MESSAGES_DIR_NAME",
@@ -32,6 +34,8 @@ __all__ = [
     "SharedDocs",
     "SharedVisibilityScope",
     "count_cached_corpus_entries",
+    "extract_target_profile_top_bottleneck",
+    "format_byte_size",
     "list_cached_corpus_entries",
     "normalize_team_message_newlines",
     "probe_network_reachability",
@@ -45,6 +49,7 @@ _REACHABILITY_TTL_SECONDS = 120.0
 _CACHED_REACHABILITY: tuple[float, NetworkReachability] | None = None
 
 SHARED_DIR_NAME = "shared"
+CODEBASE_HOTSPOTS_FILENAME = "codebase_hotspots.md"
 MESSAGES_DIR_NAME = "messages"
 WORKGROUPS_SHARED_DIR_NAME = "workgroups"
 MAX_SHARED_PREVIEW_BYTES = 512 * 1024
@@ -506,6 +511,80 @@ def format_byte_size(num_bytes: int) -> str:
     if num_bytes < 1024:
         return f"{num_bytes} B"
     return f"{num_bytes / 1024:.1f} KB"
+
+
+_BOTTLENECK_SIGNAL_RE = re.compile(
+    r"(?:\b\d+(?:\.\d+)?\s*%|\bbottleneck\b|\bdominant\b|\bsink\b|\bshare\b|\bheadroom\b|瓶颈|占比|耗时)",
+    flags=re.IGNORECASE,
+)
+
+
+def extract_target_profile_top_bottleneck(
+    shared_directory: Path,
+    *,
+    max_chars: int = 280,
+) -> str:
+    """Extract the highest-signal unclosed bottleneck share summary from `shared/findings.json` or `target_profile.md`."""
+    findings_path = shared_directory / "findings.json"
+    if findings_path.is_file():
+        with suppress(OSError, UnicodeDecodeError, json.JSONDecodeError):
+            parsed = json.loads(findings_path.read_text(encoding="utf-8"))
+            if isinstance(parsed, dict):
+                for key in ("top_bottleneck", "dominant_bottleneck", "primary_sink", "summary"):
+                    raw_val = parsed.get(key)
+                    if isinstance(raw_val, str) and raw_val.strip():
+                        cleaned = " ".join(raw_val.split())
+                        return cleaned[:max_chars]
+
+    profile_path = shared_directory / "target_profile.md"
+    if not profile_path.is_file():
+        return ""
+    raw_text = ""
+    with suppress(OSError, UnicodeDecodeError):
+        raw_text = profile_path.read_text(encoding="utf-8", errors="replace")
+    if not raw_text.strip():
+        return ""
+
+    scored_lines: list[tuple[int, int, str]] = []
+    in_fence = False
+    for idx, raw_line in enumerate(raw_text.splitlines()):
+        stripped = raw_line.strip()
+        if stripped.startswith("```"):
+            in_fence = not in_fence
+            continue
+        if (
+            in_fence
+            or not stripped
+            or stripped.startswith(("#", "---", "<!--", "| ---", "|---"))
+            or DOC_AUDIENCE_BOILERPLATE_RE.search(stripped)
+        ):
+            continue
+        cleaned = clean_shared_preview_line(stripped)
+        if len(cleaned) < 12:
+            continue
+        score = 0
+        if re.search(r"\b\d+(?:\.\d+)?\s*%", cleaned):
+            score += 4
+        if _BOTTLENECK_SIGNAL_RE.search(cleaned):
+            score += 3
+        if stripped.startswith(("-", "*", "1.")):
+            score += 1
+        if score > 0:
+            scored_lines.append((-score, idx, cleaned))
+
+    if scored_lines:
+        scored_lines.sort()
+        chosen = [entry[2] for entry in scored_lines[:2]]
+        joined = "; ".join(chosen)
+        return (joined[: max_chars - 3].rstrip() + "...") if len(joined) > max_chars else joined
+
+    for raw_line in raw_text.splitlines():
+        cleaned = clean_shared_preview_line(raw_line)
+        if len(cleaned) >= 16 and not raw_line.lstrip().startswith("#"):
+            return (
+                (cleaned[: max_chars - 3].rstrip() + "...") if len(cleaned) > max_chars else cleaned
+            )
+    return ""
 
 
 def probe_network_reachability(

@@ -1453,8 +1453,10 @@ class LeadCheckerPoolWorkflow[
         force_relay: bool = False,
         relay_reason: str = "",
         relay_briefing: Turn1Briefing | None = None,
+        expected_wait_seconds: float = 0.0,
+        at_node_boundary: bool = True,
     ) -> bool:
-        """Rotate `agent` at a settled cycle boundary or clean active-worktree slice relay."""
+        """Rotate `agent` at a settled cycle boundary, pre-wait sleep, or active-worktree slice relay."""
         if (
             agent is None
             or self.shutting_down
@@ -1480,7 +1482,11 @@ class LeadCheckerPoolWorkflow[
                         return False
         effective_reason = relay_reason
         if not force_relay:
-            detected_reason = check_boundary_rotation_due(agent)
+            detected_reason = check_boundary_rotation_due(
+                agent,
+                expected_wait_seconds=expected_wait_seconds,
+                at_node_boundary=at_node_boundary,
+            )
             if detected_reason is None:
                 return False
             effective_reason = effective_reason or detected_reason

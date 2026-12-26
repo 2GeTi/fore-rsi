@@ -39,7 +39,7 @@ from forersi.workflow_runtimes.task_pool_workflow import (
     resume_pool_workflow,
     stop_pool_workflow,
 )
-from forersi.workflow_runtimes.turn1_briefing import should_rotate_conversation
+from forersi.workflow_runtimes.turn1_briefing import check_boundary_rotation_due
 from forersi.workflow_runtimes.types import RequiredText
 from forersi.workflow_runtimes.watchdog_reports import WatchdogReports
 from forersi.workflow_runtimes.workgroup import Workgroup
@@ -52,6 +52,7 @@ from .worktree import (
     discover_git_changed_paths,
     enforce_evolve_worktree_cleanliness,
     provision_candidate_git_worktree,
+    refresh_maintenance_codebase_hotspots,
     require_maintenance_candidate_item,
     resolve_git_repository_root,
     resolve_parent_worktree_path,
@@ -609,6 +610,11 @@ async def create_maintenance_candidate(
     workflow.checkpoint.active_candidate_id = created_id
     maintainer.sync_turn_active_work_bindings()
     workflow.save_checkpoint()
+    await asyncio.to_thread(
+        refresh_maintenance_codebase_hotspots,
+        workflow,
+        maintainer,
+    )
     record_path = (
         workflow.exploration_pool.item_directory(created_id, cand_item.name)
         / cand_item.exploration_record_path
@@ -802,15 +808,7 @@ def validate_slice_execution(
     has_verified_probe = any(
         not NOOP_REPRO_COMMAND_RE.search(cmd) and cmd in commands for cmd in probes
     )
-    rotation_due = (
-        should_rotate_conversation(
-            compaction_events=maintainer.observed_compaction_events,
-            latest_prompt_tokens=maintainer.last_observed_prompt_tokens,
-            auto_compact_tokens=maintainer.agent_runtime.effective_auto_compact_tokens(),
-            call_count=maintainer.observed_call_count,
-        )
-        is not None
-    )
+    rotation_due = check_boundary_rotation_due(maintainer, at_node_boundary=True) is not None
 
     if report.action == "next_slice":
         if planned_ids and not remaining_slices:

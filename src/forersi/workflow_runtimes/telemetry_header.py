@@ -68,9 +68,11 @@ from forersi.workflow_runtimes.metric_comparisons import (
 )
 from forersi.workflow_runtimes.session_location import read_session_workflow_record
 from forersi.workflow_runtimes.shared_docs import (
+    CODEBASE_HOTSPOTS_FILENAME,
     NETWORK_REACHABILITY_ENV_VAR,
     SHARED_DIR_NAME,
     count_cached_corpus_entries,
+    extract_target_profile_top_bottleneck,
     list_cached_corpus_entries,
 )
 from forersi.workflow_runtimes.skills import load_snapshotted_session_skills, session_skills_root
@@ -88,8 +90,10 @@ __all__ = [
     "WORKFLOW_TELEMETRY_SUMMARY_FILENAME",
     "build_checker_telemetry_header",
     "build_global_situation_snapshot",
+    "build_screen1_hot_index",
     "build_zero_prose_telemetry_header",
     "collect_session_telemetry_metrics",
+    "extract_dead_end_triples",
     "resolve_cache_subdirs",
     "summarize_evaluation_turnaround_telemetry",
     "summarize_full_evaluation_durations",
@@ -101,6 +105,7 @@ _STANDARD_SHARED_DOC_NAMES = frozenset(
         "operator_intent.md",
         "target_profile.md",
         "experiment_runbook.md",
+        CODEBASE_HOTSPOTS_FILENAME,
         "reference_landmarks.json",
         "upstream_graduation.md",
         "latest_rsi_review.md",
@@ -427,6 +432,8 @@ def build_zero_prose_telemetry_header(
             if (sh_root / "experiment_runbook.md").is_file()
             else ""
         )
+        if (sh_root / CODEBASE_HOTSPOTS_FILENAME).is_file():
+            opt_docs += f", {_format_shared_doc(sh_root / CODEBASE_HOTSPOTS_FILENAME, f'shared/{CODEBASE_HOTSPOTS_FILENAME}')}"
         lm_src = (
             "from task requirements + `shared/reference_landmarks.json`"
             if (sh_root / REFERENCE_LANDMARKS_FILENAME).is_file()
@@ -702,6 +709,165 @@ def build_global_situation_snapshot(
     if retired:
         lines.extend(["\nRecently falsified or retired branches:", *retired[-4:]])
     return "\n".join(lines)
+
+
+def extract_dead_end_triples(
+    items: Sequence[ExplorationItem],
+    items_by_id: Mapping[str, ExplorationItem],
+    *,
+    limit: int = 5,
+) -> list[str]:
+    """Extract compact `(mechanism/route | blocking physical premise | measured outcome/#ID)` triples."""
+    triples: list[str] = []
+    seen_keys: set[tuple[str, str]] = set()
+    for item in reversed(items):
+        eid = item.exploration_id or ""
+        if not eid or eid == BASELINE_ID or item.status != "retired" or item.reused_from:
+            continue
+        key = (eid, " ".join(item.name.split()).lower())
+        if key in seen_keys:
+            continue
+        seen_keys.add(key)
+        mech = item.mechanism_family.strip() or " ".join(item.name.split())
+        raw_premise = " ".join(
+            (
+                item.branch_stop_reason
+                or item.analysis_summary
+                or item.experiment_summary
+                or "retired"
+            ).split()
+        )
+        premise = (raw_premise[:137].rstrip() + "...") if len(raw_premise) > 140 else raw_premise
+        measured_bits: list[str] = []
+        for m in item.measurements[:2]:
+            if m.value is None:
+                continue
+            usuf = f" {m.unit}" if m.unit else ""
+            p_sum = mc.resolve_parent_metric_anchors(
+                item,
+                mc.comparison_key(m),
+                items_by_id,
+                same_run_controls=m.parents,
+            )
+            if (sp := p_sum.strongest_parent) is not None:
+                delta_str = mc.format_landmark_number(m.value - sp.value, signed=True)
+                measured_bits.append(
+                    f"{m.condition}/{m.metric}={mc.format_landmark_number(m.value)}{usuf} ({delta_str} vs #{sp.resolved_id})"
+                )
+            else:
+                measured_bits.append(
+                    f"{m.condition}/{m.metric}={mc.format_landmark_number(m.value)}{usuf}"
+                )
+        outcome = (
+            "; ".join(measured_bits)
+            if measured_bits
+            else (
+                "local probe disproof (`has_experiment=False`)"
+                if pool_mod.is_zero_hardware_local_retirement(item)
+                else "retired without valid gain"
+            )
+        )
+        triples.append(f"- `#{eid}` (`{mech[:72]}`) | Premise: {premise} | Outcome: {outcome}")
+        if len(triples) >= limit:
+            break
+    triples.reverse()
+    return triples
+
+
+def build_screen1_hot_index(
+    session_directory: Path,
+    *,
+    max_bytes: int = 3_400,
+    include_spend: bool = False,
+) -> str:
+    """Build a `<= 3.4 KB` Screen-1 Hot Index pairing frontier gaps, stepping stones, bottlenecks, dead-end triples, and cold disk pointers."""
+    ctx = _load_session_telemetry_context(session_directory)
+    sh_root = ctx.session_dir / SHARED_DIR_NAME
+    lines: list[str] = []
+
+    if include_spend:
+        lines.append(
+            f"- Runtime & budget: {_format_budget_and_spend_summary(ctx, own_first=False)}"
+        )
+
+    if ctx.uses_eval_pool:
+        frontier = summarize_frontier_ledger(
+            ctx.items,
+            landmarks=ctx.landmarks,
+            session_directory=ctx.session_dir,
+            latest_revision=ctx.latest_revision,
+        )
+        for frow in frontier.rows[:4]:
+            if not frow.startswith("  - "):
+                lines.append(frow)
+        if (
+            promo_clause := _format_recent_promotions_clause(ctx, frontier)
+        ) and promo_clause != "none yet":
+            lines.append(f"- Latest mature net gains vs own strongest parent: {promo_clause}.")
+        if unabs_line := _build_unabsorbed_adoptable_nodes_line(ctx):
+            lines.append(unabs_line)
+
+    top_sink = extract_target_profile_top_bottleneck(sh_root, max_chars=240)
+    wf_name, _ = spend_mod.resolve_session_workflow_and_external_refs(
+        ctx.session_dir,
+        checkpoint_data=ctx.checkpoint_data,
+    )
+    stagnant_n = pool_mod.compute_settled_since_primary_advance(
+        ctx.items,
+        landmarks=ctx.landmarks,
+        workflow_name=wf_name,
+    )
+    if top_sink:
+        stag_clause = (
+            f" ({stagnant_n} settled node(s) since last primary advance)" if stagnant_n > 0 else ""
+        )
+        lines.append(
+            f"- Top unclosed bottleneck share (`target_profile.md`){stag_clause}: {top_sink}"
+        )
+    elif stagnant_n > 0:
+        lines.append(
+            f"- Frontier momentum: {stagnant_n} settled node(s) since last primary advance."
+        )
+
+    if triples := extract_dead_end_triples(ctx.items, ctx.items_by_id, limit=5):
+        lines.append(
+            "- Verified falsified dead-end triples (mechanism | blocking premise | outcome):"
+        )
+        lines.extend(f"  {t}" for t in triples)
+
+    pointer_specs = (
+        (sh_root / "operator_intent.md", "shared/operator_intent.md"),
+        (sh_root / CODEBASE_HOTSPOTS_FILENAME, f"shared/{CODEBASE_HOTSPOTS_FILENAME}"),
+        (sh_root / "target_profile.md", "shared/target_profile.md"),
+        (sh_root / "experiment_runbook.md", "shared/experiment_runbook.md"),
+        (
+            ctx.session_dir / pool_mod.EXPLORATIONS_DIR_NAME / mc.FRONTIER_BRIEF_FILENAME,
+            f"{pool_mod.EXPLORATIONS_DIR_NAME}/{mc.FRONTIER_BRIEF_FILENAME}",
+        ),
+        (ctx.session_dir / "knowledge" / "index.md", "knowledge/index.md"),
+    )
+    disk_ptrs = [
+        f"`{full_p}` ({_format_shared_doc(full_p, rel_lbl).split('(', 1)[-1]}"
+        for full_p, rel_lbl in pointer_specs
+        if full_p.is_file() and "(" in _format_shared_doc(full_p, rel_lbl)
+    ]
+    if disk_ptrs:
+        lines.append(
+            "- Lossless cold disk archives (open targeted sections on demand): "
+            + ", ".join(disk_ptrs)
+        )
+
+    if max_bytes <= 0:
+        return "\n".join(lines)
+    kept: list[str] = []
+    used = 0
+    for ln in lines:
+        cost = len(ln.encode("utf-8")) + (1 if kept else 0)
+        if used + cost > max_bytes:
+            break
+        kept.append(ln)
+        used += cost
+    return "\n".join(kept)
 
 
 def collect_session_telemetry_metrics(
