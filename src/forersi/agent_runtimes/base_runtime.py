@@ -78,17 +78,59 @@ AGENT_STATE_METADATA_KEY = "forersi_state"
 LOOPBACK_MCP_TIMEOUT_SECONDS = 86_400
 PAUSED_PANE_STATES: frozenset[str] = frozenset({"paused", "quota_exhausted"})
 TERMINAL_PANE_STATES: frozenset[str] = frozenset({"retired", "failed"})
+PRESERVED_PAUSE_MEMBER_STATES: frozenset[str] = frozenset(
+    {*TERMINAL_PANE_STATES, "quota_exhausted", "auth_required"}
+)
+STANDBY_ENTRY_PANE_STATES: frozenset[str] = frozenset(
+    {*PAUSED_PANE_STATES, *PRESERVED_PAUSE_MEMBER_STATES}
+)
 HIBERNATABLE_PANE_STATES: frozenset[str] = frozenset(
     {"waiting", "sleeping", *PAUSED_PANE_STATES, *TERMINAL_PANE_STATES}
 )
 QUIESCENT_PANE_STATES: frozenset[str] = frozenset({"ready", *HIBERNATABLE_PANE_STATES})
+COMPLETED_WORKFLOW_TOKENS: frozenset[str] = frozenset({"completed", "stopped_condition"})
+RESUMABLE_PAUSED_WORKFLOW_TOKENS: frozenset[str] = frozenset(
+    {
+        "paused",
+        "paused_quota",
+        "paused_quota_ready",
+        "paused_auth",
+        "paused_fault",
+        "stopped",
+        "stopped_budget",
+        "stopped_deadline",
+        "interrupted",
+        "failed",
+    }
+)
+
+
+def resolve_inactive_member_state(
+    raw_state: str,
+    *,
+    completed: bool,
+    fallback: str = "paused",
+) -> str:
+    """Resolve an inactive session's member state (`retired` when completed, keeping faults/quota/auth)."""
+    if raw_state == "failed":
+        return "failed"
+    if completed:
+        return "retired"
+    if raw_state in PRESERVED_PAUSE_MEMBER_STATES:
+        return raw_state
+    return fallback
+
 
 __all__ = [
     "AGENT_STATE_METADATA_KEY",
+    "COMPLETED_WORKFLOW_TOKENS",
     "HIBERNATABLE_PANE_STATES",
     "LOOPBACK_MCP_TIMEOUT_SECONDS",
     "PAUSED_PANE_STATES",
+    "PRESERVED_PAUSE_MEMBER_STATES",
     "QUIESCENT_PANE_STATES",
+    "RESUMABLE_PAUSED_WORKFLOW_TOKENS",
+    "STANDBY_ENTRY_PANE_STATES",
     "TERMINAL_PANE_STATES",
     "AgentRuntime",
     "InboxMessage",
@@ -96,6 +138,7 @@ __all__ = [
     "PromptStartTimeout",
     "member_pane_key",
     "parse_member_pane_key",
+    "resolve_inactive_member_state",
 ]
 
 
@@ -542,7 +585,7 @@ class AgentRuntime(ABC):
             await self.release_headless_for_pane_attach()
         executable = await self.ensure_installed()
         prior_pane_state = self.current_pane_state
-        promoted_entry = self.is_entry_pane and prior_pane_state in PAUSED_PANE_STATES
+        promoted_entry = self.is_entry_pane and prior_pane_state in STANDBY_ENTRY_PANE_STATES
         try:
             await self.open_conversation()
             command = self.build_launch_command(
@@ -615,7 +658,7 @@ class AgentRuntime(ABC):
 
     async def activate_for_viewer(self) -> None:
         """Wake the entry Coordinator CLI on focus, or refresh a background member's transcript pane."""
-        if self.closed or self.workspace_id is None:
+        if self.closed or not self.workspace_id:
             return
         if self.has_live_pane_process():
             if self.is_entry_pane:
@@ -728,7 +771,7 @@ class AgentRuntime(ABC):
                 and self.is_entry_pane
                 and self.has_live_pane_process()
                 and not self.closed
-                and self.current_pane_state not in PAUSED_PANE_STATES
+                and self.current_pane_state not in STANDBY_ENTRY_PANE_STATES
             )
             async with self.message_lock:
                 await self.prepare_for_conversation_reset()

@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from collections.abc import Mapping
 from contextlib import suppress
@@ -114,6 +115,7 @@ class SidecarWatchdogWorkflow(
         self.parent_prompts_dirs: tuple[Path, ...] = ()
         self.synced_parent_revision: int = -1
         self.synced_parent_prompts: tuple[Path, ...] = ()
+        self.attached_close_event = asyncio.Event()
         self.target_monitor = SessionMonitor(resolve_session_sibling_root(self.session_directory))
         self.alerted_zero_probe_keys: set[tuple[str, str]] = set()
         self.cached_target_reset_origins: tuple[Path, frozenset[str]] | None = None

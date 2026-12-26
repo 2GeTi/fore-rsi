@@ -142,6 +142,38 @@ impl ClientShellState {
             outcome.repaint = true;
             return true;
         }
+        if super::contains(self.hits.fore_rsi_alert_detail, point) {
+            if matches!(self.overlay, Some(ClientShellOverlay::ContextMenu(_))) {
+                self.overlay = None;
+            }
+            if let Some((pane_id, root_dir)) = self
+                .snapshot
+                .as_deref()
+                .and_then(super::render::sidebar_fore_rsi::budget_button_target)
+                .map(|(pid, rdir)| (pid.to_owned(), rdir.into_owned()))
+            {
+                if super::render::sidebar_fore_rsi::request_fore_rsi_open_alert_detail(&root_dir)
+                    .is_err()
+                {
+                    self.set_endpoint_error(
+                        if super::render::sidebar_fore_rsi::ui_language_is_chinese() {
+                            "无法打开异常与暂停详情"
+                        } else {
+                            "Cannot open pause & fault details"
+                        },
+                    );
+                } else {
+                    self.push_endpoint_method(
+                        crate::api::types::Method::PaneFocus(crate::api::types::PaneTarget {
+                            pane_id,
+                        }),
+                        outcome,
+                    );
+                }
+            }
+            outcome.repaint = true;
+            return true;
+        }
         if super::contains(self.hits.sidebar_budget, point)
             || super::contains(self.hits.fore_rsi_alert_budget, point)
         {

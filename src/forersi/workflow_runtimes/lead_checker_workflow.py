@@ -70,7 +70,6 @@ from forersi.workflow_runtimes.turn_errors import (
     AgentStepSubmissionError,
     AgentTransientTurnError,
     AgentTurnError,
-    first_recoverable_fault,
     is_closed_runtime_turn_race,
     is_conversation_local_turn_fault,
 )
@@ -160,10 +159,6 @@ class LeadCheckerPoolWorkflow[
         self.closeout_verdict_event = asyncio.Event()
         self._last_closeout_verdict: tuple[bool, str] | None = None
         self._preferred_role_settings: dict[str, tuple[ModelSettings, AllocationProfileTuple]] = {}
-
-    def has_owned_exploration_pool(self) -> bool:
-        """Return `True` when this workflow owns its local session `ExplorationPool` and reports."""
-        return self.owns_exploration_pool and getattr(self, "attached_parent", None) is None
 
     def release_unowned_empty_exploration_pool(self) -> None:
         """Avoid leaving an empty local `lineage.sqlite3` inside sidecars that do not own a pool."""
@@ -594,45 +589,6 @@ class LeadCheckerPoolWorkflow[
             ]
         return meta
 
-    async def run(self, workspace_id: str) -> WorkflowState:
-        """Run `BaseWorkflow.run`, pausing resumably on recoverable turn faults, and write `report.md`."""
-        paused_by_fault = False
-        outcome = WorkflowState.STOPPED
-        try:
-            try:
-                outcome = await super().run(workspace_id)
-            except* AgentTurnError as faults:
-                recoverable = first_recoverable_fault(faults)
-                if recoverable is None:
-                    raise
-                paused_by_fault = True
-                if not self.stop_reason:
-                    self.stop_reason = str(recoverable)
-                self.report_outcome = self.stop_reason
-                self.save_checkpoint()
-                outcome = WorkflowState.STOPPED
-            return outcome
-        finally:
-            if paused_by_fault:
-                self.publish_agent_states(paused_all=True)
-            if not self.standby and not self.storage_abandoned:
-                if self.task.current_task is not None and self.has_owned_exploration_pool():
-                    outcome_text = (
-                        self.report_outcome
-                        or (self.task.recorded_stop.reason if self.task.recorded_stop else None)
-                        or self.stop_reason
-                    )
-                    await self.publish_task_report(outcome=outcome_text)
-                else:
-                    self.flush_usage(
-                        active_seconds=self.task.elapsed_seconds,
-                        items=(
-                            self.exploration_pool.list()
-                            if self.has_owned_exploration_pool()
-                            else ()
-                        ),
-                    )
-
     async def run_workflow(self, workspace_id: str) -> Literal[WorkflowState.STOPPED] | None:
         """Coordinate startup intake, standby/resume recovery, and `run_lead_subflow`."""
         if not self.has_owned_exploration_pool():
@@ -772,18 +728,33 @@ class LeadCheckerPoolWorkflow[
             await asyncio.gather(lead_task, stop_task, return_exceptions=True)
             await self.after_lead_subflow()
 
-        if self.task.recorded_stop is not None or self.operator_pause_reason is not None:
+        task_stop = self.task.recorded_stop
+        if (
+            self.operator_pause_reason is not None
+            or self.stop_requested.is_set()
+            or (task_stop is not None and not task_stop.is_natural_completion)
+        ):
             self.report_outcome = (
-                self.task.recorded_stop.reason
-                if self.task.recorded_stop is not None
-                else self.operator_pause_reason
+                task_stop.reason
+                if task_stop is not None
+                else (self.operator_pause_reason or self.report_outcome)
             )
-            if self.task.recorded_stop is not None and not self.task.recorded_stop.is_budget_limit:
-                self.retire_active_candidates(self.task.recorded_stop.reason)
+            if task_stop is not None and not task_stop.is_budget_limit:
+                self.retire_active_candidates(task_stop.reason)
+                self.workgroups.clear_pending_inboxes()
             self.save_checkpoint()
             return WorkflowState.STOPPED
 
-        self.retire_active_candidates(self.session_concluded_reason)
+        concluded_reason = (
+            task_stop.reason if task_stop is not None else self.session_concluded_reason
+        )
+        if task_stop is not None:
+            self.report_outcome = (
+                f"{task_stop.reason}\n\n{task_stop.evidence}"
+                if task_stop.evidence
+                else task_stop.reason
+            )
+        self.retire_active_candidates(concluded_reason)
         self.workgroups.clear_pending_inboxes()
         self.save_checkpoint()
         return None
@@ -1346,6 +1317,22 @@ class LeadCheckerPoolWorkflow[
             self.task.wait_for_stop(),
             self.stop_requested.wait(),
         )
+
+    def is_concluding_as_completed(
+        self,
+        active_exception: BaseException | None = None,
+    ) -> bool:
+        """Return whether `LeadCheckerPoolWorkflow.run_workflow` is concluding naturally (`None`)."""
+        if (
+            self.pausing_on_shutdown
+            or active_exception is not None
+            or self.operator_pause_reason is not None
+            or bool(self.stop_reason)
+            or self.stop_requested.is_set()
+        ):
+            return False
+        task_stop = self.task.recorded_stop
+        return task_stop is None or task_stop.is_natural_completion
 
     def after_operator_stop(self, *, finish_task: bool) -> None:
         """Signal `operator_interrupt` immediately after an operator pause or stop request."""

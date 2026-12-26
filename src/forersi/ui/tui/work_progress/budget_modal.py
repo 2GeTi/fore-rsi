@@ -435,7 +435,7 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
             min-height: 1;
             border: none !important;
             tint: transparent;
-            background: $surface !important;
+            background: $background !important;
             color: $text-disabled !important;
             text-style: dim !important;
         }

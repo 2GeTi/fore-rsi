@@ -229,6 +229,7 @@ pub(in crate::client::shell) fn render_fore_rsi_global_alert_bar(
     use ratatui::style::Color;
     use ratatui::widgets::{Clear, Widget as _};
 
+    hits.fore_rsi_alert_detail = Rect::default();
     hits.fore_rsi_alert_resume = Rect::default();
     hits.fore_rsi_alert_budget = Rect::default();
     let explicit_kind = super::controls::active_alert_kind_token(snapshot);
@@ -250,115 +251,117 @@ pub(in crate::client::shell) fn render_fore_rsi_global_alert_bar(
         && (super::controls::is_alert_resuming(root_dir.as_ref(), explicit_kind)
             || is_session_resuming(root_dir.as_ref()));
 
-    let (glyph, pill_bg, pill_fg, primary_bg, secondary_bg, secondary_fg) =
-        match (kind, light_theme) {
-            (GlobalAlertKind::QuotaReady, true) => (
-                "●",
-                Color::Rgb(236, 253, 245),
-                Color::Rgb(6, 95, 70),
-                Color::Rgb(5, 150, 105),
-                Color::Rgb(209, 250, 229),
-                Color::Rgb(6, 95, 70),
-            ),
-            (GlobalAlertKind::QuotaReady, false) => (
-                "●",
-                Color::Rgb(16, 48, 38),
-                Color::Rgb(110, 231, 183),
-                Color::Rgb(5, 150, 105),
-                Color::Rgb(22, 68, 54),
-                Color::Rgb(167, 243, 208),
-            ),
-            (GlobalAlertKind::Fault, true) => (
-                "!",
-                Color::Rgb(255, 241, 242),
-                Color::Rgb(159, 18, 57),
-                Color::Rgb(225, 29, 72),
-                Color::Rgb(255, 228, 230),
-                Color::Rgb(136, 19, 55),
-            ),
-            (GlobalAlertKind::Fault, false) => (
-                "!",
-                Color::Rgb(62, 20, 32),
-                Color::Rgb(253, 164, 175),
-                Color::Rgb(225, 29, 72),
-                Color::Rgb(88, 28, 45),
-                Color::Rgb(254, 205, 211),
-            ),
-            (GlobalAlertKind::Budget | GlobalAlertKind::Deadline, true) => (
-                "■",
-                Color::Rgb(255, 251, 235),
-                Color::Rgb(146, 64, 14),
-                Color::Rgb(37, 99, 235),
-                Color::Rgb(254, 243, 199),
-                Color::Rgb(120, 53, 15),
-            ),
-            (GlobalAlertKind::Budget | GlobalAlertKind::Deadline, false) => (
-                "■",
-                Color::Rgb(56, 38, 14),
-                Color::Rgb(252, 211, 77),
-                Color::Rgb(37, 99, 235),
-                Color::Rgb(78, 53, 18),
-                Color::Rgb(253, 230, 138),
-            ),
-            (_, true) => (
-                "!",
-                Color::Rgb(255, 251, 235),
-                Color::Rgb(146, 64, 14),
-                Color::Rgb(37, 99, 235),
-                Color::Rgb(254, 243, 199),
-                Color::Rgb(120, 53, 15),
-            ),
-            (_, false) => (
-                "!",
-                Color::Rgb(56, 38, 14),
-                Color::Rgb(252, 211, 77),
-                Color::Rgb(37, 99, 235),
-                Color::Rgb(78, 53, 18),
-                Color::Rgb(253, 230, 138),
-            ),
-        };
+    let (glyph, pill_bg, pill_fg, primary_bg) = match (kind, light_theme) {
+        (GlobalAlertKind::QuotaReady, true) => (
+            "●",
+            Color::Rgb(236, 253, 245),
+            Color::Rgb(6, 95, 70),
+            Color::Rgb(5, 150, 105),
+        ),
+        (GlobalAlertKind::QuotaReady, false) => (
+            "●",
+            Color::Rgb(16, 48, 38),
+            Color::Rgb(110, 231, 183),
+            Color::Rgb(5, 150, 105),
+        ),
+        (GlobalAlertKind::Fault, true) => (
+            "!",
+            Color::Rgb(255, 241, 242),
+            Color::Rgb(159, 18, 57),
+            Color::Rgb(225, 29, 72),
+        ),
+        (GlobalAlertKind::Fault, false) => (
+            "!",
+            Color::Rgb(62, 20, 32),
+            Color::Rgb(253, 164, 175),
+            Color::Rgb(225, 29, 72),
+        ),
+        (_, true) => (
+            if matches!(kind, GlobalAlertKind::Budget | GlobalAlertKind::Deadline) {
+                "■"
+            } else {
+                "!"
+            },
+            Color::Rgb(255, 251, 235),
+            Color::Rgb(146, 64, 14),
+            Color::Rgb(37, 99, 235),
+        ),
+        (_, false) => (
+            if matches!(kind, GlobalAlertKind::Budget | GlobalAlertKind::Deadline) {
+                "■"
+            } else {
+                "!"
+            },
+            Color::Rgb(56, 38, 14),
+            Color::Rgb(252, 211, 77),
+            Color::Rgb(37, 99, 235),
+        ),
+    };
 
+    let compact_alert = pane_surface.width < 64;
     let can_show_primary = config.mouse_capture
         && kind != GlobalAlertKind::Auth
         && (from_explicit || resumable_session_dir(snapshot).is_some());
     let primary_label = if !can_show_primary {
         None
     } else if resuming {
-        Some(if is_zh {
-            "[↻ 恢复中…]"
-        } else {
-            "[↻ Resuming…]"
+        Some(match (compact_alert, is_zh) {
+            (true, true) => "[↻ 恢复…]",
+            (true, false) => "[↻ Run…]",
+            (false, true) => "[↻ 恢复中…]",
+            (false, false) => "[↻ Resuming…]",
         })
     } else {
-        Some(match (kind, is_zh) {
-            (GlobalAlertKind::Deadline, true) => "[+2h 并恢复]",
-            (GlobalAlertKind::Deadline, false) => "[+2h & Resume]",
-            (GlobalAlertKind::Budget, true) => "[+预算并恢复]",
-            (GlobalAlertKind::Budget, false) => "[+Budget & Resume]",
-            (_, true) => "[▶ 恢复运行]",
-            (_, false) => "[▶ Resume]",
+        Some(match (kind, compact_alert, is_zh) {
+            (GlobalAlertKind::Deadline, true, _) => "[+2h]",
+            (GlobalAlertKind::Deadline, false, true) => "[+2h 并恢复]",
+            (GlobalAlertKind::Deadline, false, false) => "[+2h & Resume]",
+            (GlobalAlertKind::Budget, true, true) => "[+预算]",
+            (GlobalAlertKind::Budget, true, false) => "[+Budget]",
+            (GlobalAlertKind::Budget, false, true) => "[+预算并恢复]",
+            (GlobalAlertKind::Budget, false, false) => "[+Budget & Resume]",
+            (_, true, true) => "[▶ 恢复]",
+            (_, true, false) => "[▶ Run]",
+            (_, false, true) => "[▶ 恢复运行]",
+            (_, false, false) => "[▶ Resume]",
         })
     };
-    let secondary_label = if config.mouse_capture && budget_button_target(snapshot).is_some() {
-        Some(match (kind, is_zh) {
-            (GlobalAlertKind::Auth, true) => "[去登录]",
-            (GlobalAlertKind::Auth, false) => "[Sign in]",
-            (_, true) => "[账号与预算]",
-            (_, false) => "[Accounts]",
+    let mut secondary_label = if config.mouse_capture && budget_button_target(snapshot).is_some() {
+        Some(match (kind, compact_alert, is_zh) {
+            (GlobalAlertKind::Auth, _, true) => "[去登录]",
+            (GlobalAlertKind::Auth, _, false) => "[Sign in]",
+            (_, true, true) => "[账号]",
+            (_, true, false) => "[Acct]",
+            (_, false, true) => "[账号与预算]",
+            (_, false, false) => "[Accounts]",
         })
     } else {
         None
     };
 
+    let max_pill_w = pane_surface.width.saturating_sub(1).min(88);
+    let prefix = format!(" {glyph} ");
+    let prefix_w = display_width(&prefix);
     let primary_w = primary_label.map_or(0, display_width);
+    if kind != GlobalAlertKind::Auth && secondary_label.is_some() {
+        let cand_sec_w = secondary_label.map_or(0, display_width);
+        let cand_btns_w = primary_w
+            .saturating_add(u16::from(primary_w > 0) * 2)
+            .saturating_add(cand_sec_w)
+            .saturating_add(1);
+        let rem = max_pill_w
+            .saturating_sub(prefix_w)
+            .saturating_sub(cand_btns_w)
+            .saturating_sub(1);
+        if rem < 16 {
+            secondary_label = None;
+        }
+    }
     let secondary_w = secondary_label.map_or(0, display_width);
     let buttons_w = primary_w
         .saturating_add(u16::from(primary_w > 0) * 2)
         .saturating_add(secondary_w)
         .saturating_add(u16::from(secondary_w > 0));
-    let max_pill_w = pane_surface.width.saturating_sub(1).min(88);
-    let prefix = format!(" {glyph} ");
-    let prefix_w = display_width(&prefix);
     let avail_headline_w = max_pill_w
         .saturating_sub(prefix_w)
         .saturating_sub(buttons_w)
@@ -366,7 +369,15 @@ pub(in crate::client::shell) fn render_fore_rsi_global_alert_bar(
     if avail_headline_w < 6 {
         return Rect::default();
     }
-    let headline_w = display_width(headline.as_ref()).min(avail_headline_w);
+    let truncated_headline = if display_width(headline.as_ref()) > avail_headline_w {
+        Cow::Owned(crate::ui::truncate_end(
+            headline.as_ref(),
+            usize::from(avail_headline_w),
+        ))
+    } else {
+        headline
+    };
+    let headline_w = display_width(truncated_headline.as_ref()).min(avail_headline_w);
     let total_w = prefix_w
         .saturating_add(headline_w)
         .saturating_add(buttons_w)
@@ -397,9 +408,12 @@ pub(in crate::client::shell) fn render_fore_rsi_global_alert_bar(
         after_prefix,
         rect.y,
         headline_limit.saturating_sub(after_prefix),
-        headline.as_ref(),
+        truncated_headline.as_ref(),
         base_style,
     );
+    if config.mouse_capture && headline_limit > rect.x && budget_button_target(snapshot).is_some() {
+        hits.fore_rsi_alert_detail = Rect::new(rect.x, rect.y, headline_limit - rect.x, 1);
+    }
 
     let mut cursor_x = headline_limit;
     if let Some(p_lbl) = primary_label {
@@ -438,8 +452,8 @@ pub(in crate::client::shell) fn render_fore_rsi_global_alert_bar(
                     .add_modifier(Modifier::BOLD)
             } else {
                 Style::default()
-                    .fg(secondary_fg)
-                    .bg(secondary_bg)
+                    .fg(pill_fg)
+                    .bg(pill_bg)
                     .add_modifier(Modifier::BOLD)
             };
             buffer.set_style(btn_rect, s_style);
@@ -477,7 +491,7 @@ fn resolve_global_alert(
             Some("paused_auth") => (GlobalAlertKind::Auth, false),
             Some("stopped_budget") => (GlobalAlertKind::Budget, false),
             Some("stopped_deadline") => (GlobalAlertKind::Deadline, false),
-            Some("paused_fault") => (GlobalAlertKind::Fault, false),
+            Some("paused_fault" | "failed" | "interrupted") => (GlobalAlertKind::Fault, false),
             _ => return None,
         },
     };

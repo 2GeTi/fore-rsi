@@ -5,9 +5,11 @@
 
 from __future__ import annotations
 
+import json
 import sqlite3
 import threading
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, cast
@@ -17,6 +19,7 @@ from forersi.agent_runtimes.usage import (
     collect_session_usage,
     read_fast_initial_session_usage,
 )
+from forersi.agent_runtimes.usage_store import split_member_reference
 from forersi.config import UiLanguage, WorkflowConfig
 from forersi.reporting import (
     ComparisonKey,
@@ -26,6 +29,7 @@ from forersi.reporting import (
     comparison_baseline,
     group_measurements,
 )
+from forersi.sessions.manager import resolve_session_storage
 from forersi.workflow_runtimes.exploration_pool import (
     ExplorationItem,
     ExplorationPool,
@@ -38,7 +42,10 @@ from forersi.workflow_runtimes.knowledge_base import (
     KnowledgeEntry,
     discover_persisted_session_knowledge_roots,
 )
-from forersi.workflow_runtimes.quota_recovery import read_saved_paused_at_epoch
+from forersi.workflow_runtimes.quota_recovery import (
+    effective_quota_auto_resume_enabled,
+    quota_auto_resume_due_signature,
+)
 from forersi.workflow_runtimes.run_state import WorkflowState
 from forersi.workflow_runtimes.shared_docs import SharedDocEntry, SharedDocs
 from forersi.workflow_runtimes.subworkflows import discover_session_subworkflows
@@ -53,8 +60,13 @@ from forersi.workflow_runtimes.task_state import (
 from forersi.workflow_runtimes.watchdog_reports import WatchdogReports
 from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 
-from .i18n import PauseDiagnostic, summarize_pause_reason
+from .i18n import PauseDiagnostic, clean_model_label
 from .node_timing import PhaseTimingPollCache, SessionPhaseTimingContext
+from .pause_recovery import (
+    PauseAlertResolution,
+    diagnose_session_pause,
+    resolve_pause_alert_targets,
+)
 from .resource_status import (
     InnerExperimentPulse,
     ResourceTelemetrySnapshot,
@@ -116,8 +128,17 @@ class SessionViewSnapshot:
     root_task_stop: TaskStop | None
     root_workflow_signature: tuple[int, int] | None
     root_stopping_mode: Literal["pause", "finish"] | None
+    ssh_disconnect_error: str | None
+    root_ssh_disconnect_error: str | None
     resource_telemetry: ResourceTelemetrySnapshot
     inner_experiment_pulse: InnerExperimentPulse | None
+    reference_models: dict[str, str]
+    viewed_auto_resume: bool
+    root_auto_resume: bool
+    pause_diagnostic: PauseDiagnostic | None
+    root_pause_diagnostic: PauseDiagnostic | None
+    pause_alerts: PauseAlertResolution
+    due_child_auto_resumes: tuple[tuple[str, Path, tuple[int, int]], ...]
     archive_stamp_sig: tuple[int, int] | None
     ui_package_mtime_ns: int
 
@@ -145,6 +166,11 @@ class SessionViewSnapshot:
             self.node_inner_sessions,
             self.resource_telemetry,
             self.inner_experiment_pulse,
+            self.ssh_disconnect_error,
+            self.reference_models,
+            self.viewed_auto_resume,
+            self.root_auto_resume,
+            self.pause_alerts,
         )
 
 
@@ -212,6 +238,7 @@ class SessionPollCache:
         self.usage_poll_tick = 0
         self.live_usage_synced = False
         self.usage_summary = SessionUsageSummary()
+        self.reference_models: dict[str, str] = {}
 
     def rebind(self, target_dir: Path) -> None:
         """Close the previous SQLite change generator and re-point stores to `target_dir`."""
@@ -233,6 +260,7 @@ class SessionPollCache:
         self,
         *,
         is_root_view: bool,
+        language: UiLanguage,
         entry_archive_path: Path | None,
     ) -> SessionViewSnapshot:
         """Read incremental session updates on a worker thread and return an immutable snapshot."""
@@ -254,6 +282,16 @@ class SessionPollCache:
                 for key, observations in groups.items()
                 if (baseline := comparison_baseline(observations, baseline_index)) is not None
             }
+            for item in self.items:
+                if (
+                    item.reused_from
+                    and not item.explorer_model
+                    and item.reused_from not in self.reference_models
+                ):
+                    self.reference_models[item.reused_from] = _resolve_reference_creator_model(
+                        self.session_directory,
+                        item.reused_from,
+                    )
 
         raw_ckpt = read_json_file_dict(self.checkpoint_path)
         resolved_watchdog_dir = resolve_watchdog_reports_directory(
@@ -363,6 +401,83 @@ class SessionPollCache:
             root_workflow_state=root_workflow_state,
             root_session_directory=self.root_session_directory,
         )
+        ssh_disconnect_error = read_ssh_disconnect_marker(self.session_directory)
+        root_ssh_disconnect_error = (
+            ssh_disconnect_error
+            if is_root_view
+            else read_ssh_disconnect_marker(self.root_session_directory)
+        )
+        root_auto_resume = effective_quota_auto_resume_enabled(self.root_session_directory)
+        viewed_auto_resume = (
+            root_auto_resume
+            if is_root_view
+            else effective_quota_auto_resume_enabled(
+                self.session_directory,
+                fallback_enabled=root_auto_resume
+                and any(
+                    child.managed and child.directory.resolve() == self.session_directory
+                    for child in root_inner_sessions
+                ),
+            )
+        )
+        pause_diagnostic = diagnose_session_pause(
+            self.session_directory,
+            state_value=workflow_state.value if workflow_state is not None else None,
+            stop_reason=stop_reason,
+            task_stop=task_stop,
+            workflow_signature=workflow_signature,
+            language=language,
+            auto_resume_enabled=viewed_auto_resume,
+            ssh_disconnect_error=ssh_disconnect_error,
+        )
+        root_pause_diagnostic = (
+            pause_diagnostic
+            if is_root_view
+            else diagnose_session_pause(
+                self.root_session_directory,
+                state_value=root_workflow_state.value if root_workflow_state is not None else None,
+                stop_reason=root_stop_reason,
+                task_stop=root_task_stop,
+                workflow_signature=root_workflow_signature,
+                language=language,
+                auto_resume_enabled=root_auto_resume,
+                ssh_disconnect_error=root_ssh_disconnect_error,
+            )
+        )
+        viewed_live = (
+            task_stop is None
+            and ssh_disconnect_error is None
+            and workflow_state in (None, WorkflowState.RUNNING)
+        )
+        root_live = (
+            root_workflow_state in (None, WorkflowState.RUNNING)
+            and root_task_stop is None
+            and root_ssh_disconnect_error is None
+        )
+        pause_alerts = resolve_pause_alert_targets(
+            viewed_directory=self.session_directory,
+            root_directory=self.root_session_directory,
+            is_root_view=is_root_view,
+            viewed_live=viewed_live,
+            root_live=root_live,
+            viewed_diagnostic=pause_diagnostic,
+            root_diagnostic=root_pause_diagnostic,
+            inner_sessions=root_inner_sessions,
+            language=language,
+            viewed_auto_resume=viewed_auto_resume,
+            root_auto_resume=root_auto_resume,
+            viewed_budgets=task_budgets,
+            viewed_usage=usage,
+        )
+        due_child_auto_resumes = _collect_due_child_auto_resumes(
+            self.root_session_directory,
+            root_inner_sessions=root_inner_sessions,
+            root_task_stop=root_task_stop,
+            root_workflow_state=root_workflow_state,
+            root_diag=root_pause_diagnostic,
+            root_stopping_mode=root_stopping_mode,
+            root_auto_resume=root_auto_resume,
+        )
 
         archive_stamp_sig = (
             file_stat_signature(progress_runtime_stamp_path(entry_archive_path))
@@ -404,8 +519,17 @@ class SessionPollCache:
             root_task_stop=root_task_stop,
             root_workflow_signature=root_workflow_signature,
             root_stopping_mode=root_stopping_mode,
+            ssh_disconnect_error=ssh_disconnect_error,
+            root_ssh_disconnect_error=root_ssh_disconnect_error,
             resource_telemetry=resource_telemetry,
             inner_experiment_pulse=inner_experiment_pulse,
+            reference_models=dict(self.reference_models),
+            viewed_auto_resume=viewed_auto_resume,
+            root_auto_resume=root_auto_resume,
+            pause_diagnostic=pause_diagnostic,
+            root_pause_diagnostic=root_pause_diagnostic,
+            pause_alerts=pause_alerts,
+            due_child_auto_resumes=due_child_auto_resumes,
             archive_stamp_sig=archive_stamp_sig,
             ui_package_mtime_ns=self.cached_ui_package_mtime_ns,
         )
@@ -540,15 +664,18 @@ def load_off_view_budget_context(
         WorkflowState(raw_state) if raw_state in {s.value for s in WorkflowState} else None
     )
     task_stop = Task(target_dir, auto_start_clock=False).recorded_stop
-    pause_diag = summarize_pause_reason(
+    workflow_sig = file_stat_signature(
+        WorkflowRunner.runtime_directory(target_dir) / WorkflowConfig.SESSION_RECORD_NAME
+    )
+    pause_diag = diagnose_session_pause(
+        target_dir,
         state_value=workflow_state.value if workflow_state is not None else None,
         stop_reason=cast("str | None", workflow_record.get("stop_reason")),
-        task_stop_cause=task_stop.cause if task_stop is not None else None,
-        task_stop_reason=task_stop.reason if task_stop is not None else None,
+        task_stop=task_stop,
+        workflow_signature=workflow_sig,
         language=language,
-        paused_at_epoch=read_saved_paused_at_epoch(target_dir),
         auto_resume_enabled=auto_resume_enabled,
-        session_directory=target_dir,
+        ssh_disconnect_error=read_ssh_disconnect_marker(target_dir),
     )
     return OffViewBudgetContext(
         usage_summary=usage_summary,
@@ -627,6 +754,140 @@ def resolve_watchdog_reports_directory(
         if (parent_session / "watchdog" / "published.json").is_file():
             return parent_session
     return resolved
+
+
+def read_ssh_disconnect_marker(session_directory: Path) -> str | None:
+    """Read `<session>/runtime/.client-ssh-error` when a local `--ssh` mirror stream dropped."""
+    marker = WorkflowRunner.runtime_directory(session_directory) / ".client-ssh-error"
+    if not marker.is_file():
+        return None
+    try:
+        content = marker.read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return None
+    return content or None
+
+
+def _collect_due_child_auto_resumes(
+    root_session_directory: Path,
+    *,
+    root_inner_sessions: Sequence[InnerSessionSummary],
+    root_task_stop: TaskStop | None,
+    root_workflow_state: WorkflowState | None,
+    root_diag: PauseDiagnostic | None,
+    root_stopping_mode: Literal["pause", "finish"] | None,
+    root_auto_resume: bool,
+) -> tuple[tuple[str, Path, tuple[int, int]], ...]:
+    """Identify `(child_name, parent_dir, due_sig)` managed child sessions due for quota auto-resume."""
+    root_allows_child_auto_resume = root_task_stop is None and (
+        root_workflow_state == WorkflowState.RUNNING
+        or (
+            root_workflow_state == WorkflowState.STOPPED
+            and root_diag is not None
+            and root_diag.kind == "quota"
+        )
+    )
+    if not (root_stopping_mode is None and root_inner_sessions and root_allows_child_auto_resume):
+        return ()
+    subwf_root = (root_session_directory / WorkflowConfig.SUBWORKFLOWS_DIR_NAME).resolve()
+    due_entries: list[tuple[str, Path, tuple[int, int]]] = []
+    for child in root_inner_sessions:
+        if not child.actionable or child.live or child.state != WorkflowState.STOPPED.value:
+            continue
+        child_dir = child.directory.resolve()
+        if child_dir.parent == subwf_root:
+            continue
+        due_sig = quota_auto_resume_due_signature(
+            child_dir,
+            fallback_enabled=root_auto_resume and child.managed,
+        )
+        if due_sig is not None:
+            due_entries.append((child.name, child_dir.parent, due_sig))
+    return tuple(due_entries)
+
+
+def _resolve_reference_creator_model(session_dir: Path, reused_from: str) -> str:
+    """Resolve a `--reference` node's original creator model off-thread from sibling SQLite/JSON."""
+    output_root = session_dir.parent
+    current_reference = reused_from
+    visited: set[str] = set()
+    for _ in range(4):
+        if current_reference in visited:
+            break
+        visited.add(current_reference)
+        reference_session, separator, reference_id = current_reference.rpartition(" #")
+        if not separator or not reference_session.strip() or not reference_id.strip():
+            break
+        reference_name = reference_session.strip()
+        reference_dir = output_root / reference_name
+        if not reference_dir.is_dir():
+            with suppress(OSError):
+                reference_dir = (
+                    resolve_session_storage(reference_name, output_root) / reference_name
+                )
+        if not reference_dir.is_dir():
+            break
+        source_item: ExplorationItem | None = None
+        with suppress(OSError, sqlite3.Error, ValueError):
+            source_item = ExplorationPool(reference_dir, read_only=True).get(reference_id.strip())
+        if source_item is None:
+            break
+        if source_item.explorer_model:
+            return clean_model_label(source_item.explorer_model)
+        if source_item.reused_from:
+            current_reference = source_item.reused_from
+            continue
+        if source_item.explorer_name:
+            return _read_saved_agent_model(
+                reference_dir,
+                source_item.workgroup_name,
+                source_item.explorer_name,
+            )
+        break
+    return ""
+
+
+def _read_saved_agent_model(
+    session_dir: Path,
+    workgroup_name: str | None,
+    agent_name: str,
+) -> str:
+    """Read `(workgroup_name, agent_name)`'s primary model off-thread from saved JSON snapshots."""
+    wg_hint, bare_agent = split_member_reference(agent_name)
+    agent_candidates = {bare_agent, agent_name.strip()} - {""}
+    effective_wg = workgroup_name or wg_hint or None
+    with suppress(OSError, ValueError):
+        states = json.loads((session_dir / "runtime" / "agent_states.json").read_text("utf-8"))
+        for entry in states.get("members", ()):
+            if (
+                isinstance(entry, dict)
+                and entry.get("agent") in agent_candidates
+                and (not effective_wg or entry.get("workgroup") == effective_wg)
+                and (raw := str(entry.get("model") or "").strip())
+            ):
+                return clean_model_label(raw)
+    with suppress(OSError, ValueError):
+        usage = json.loads((session_dir / "runtime" / "usage.json").read_text("utf-8"))
+        for entry in usage.get("members", ()):
+            if (
+                isinstance(entry, dict)
+                and entry.get("agent") in agent_candidates
+                and (not effective_wg or entry.get("workgroup") == effective_wg)
+            ):
+                by_model = entry.get("by_model")
+                if isinstance(by_model, dict) and by_model:
+                    best = max(
+                        by_model.items(),
+                        key=lambda kv: (
+                            int(kv[1].get("total_tokens", 0)) if isinstance(kv[1], dict) else 0
+                        ),
+                    )[0]
+                    if best:
+                        return clean_model_label(str(best))
+                models = entry.get("models")
+                if isinstance(models, list) and models and models[0]:
+                    return clean_model_label(str(models[0]))
+    return ""
 
 
 def extract_goal_from_report_markdown(markdown_text: str) -> str:

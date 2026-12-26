@@ -485,7 +485,7 @@ class AgentScheduler:
                         self.on_capacity_change()
                     await agent.agent_runtime.start(
                         workspace_id,
-                        initial_state=agent.state.value,
+                        initial_state=workflow.effective_sidebar_state(agent),
                         is_entry=is_entry_agent,
                         focus_pane=focus_pane,
                         dormant=dormant,

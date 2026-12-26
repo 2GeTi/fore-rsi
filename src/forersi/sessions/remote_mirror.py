@@ -80,6 +80,7 @@ LOCAL_VIEWER_TRANSIENT_RUNTIME_FILES: frozenset[str] = frozenset(
         ".client-kitty",
         ".client-light",
         ".client-ssh",
+        ".client-ssh-error",
         ".charts-overlay.json",
         ".host-location.json",
     }
@@ -130,9 +131,14 @@ class RemoteSessionMirror:
         self.pane_sync_task: asyncio.Task[None] | None = None
         self.pane_focus_task: asyncio.Task[None] | None = None
         self.pane_sync_pending = False
+        self._closing = False
+        self._ssh_error_marker = (
+            self.mirror_directory / WorkflowConfig.RUNTIME_DIR_NAME / ".client-ssh-error"
+        )
 
     async def start(self, *, resume_remote: bool = False) -> bool:
         """Connect over SSH, apply the initial session snapshot locally, and return whether live."""
+        self._closing = False
         self.mirror_directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         payload = {
             "mode": "resume_and_stream" if resume_remote else "stream",
@@ -165,9 +171,9 @@ class RemoteSessionMirror:
                 break
             except (RuntimeError, TimeoutError, ValueError) as error:
                 last_error = error
-                await self.close()
+                await self._reset_failed_handshake()
             except BaseException:
-                await self.close()
+                await self._reset_failed_handshake()
                 raise
         if first_frame is None:
             raise last_error or RuntimeError(f"SSH connection to {self.ssh_target} failed.")
@@ -195,8 +201,9 @@ class RemoteSessionMirror:
                 if current_frame.get("type") != "delta":
                     raise RuntimeError(f"Unexpected remote sync handshake from {self.ssh_target}.")
         except BaseException:
-            await self.close()
+            await self._reset_failed_handshake()
             raise
+        self._ssh_error_marker.unlink(missing_ok=True)
         return self.remote_session_is_live()
 
     def remote_session_is_live(self) -> bool:
@@ -691,39 +698,109 @@ class RemoteSessionMirror:
                 )
 
     async def run_sync_loop(self) -> None:
-        """Pump incoming SSH delta frames and local control requests until the viewer closes."""
+        """Pump incoming SSH delta frames and local controls, surfacing and retrying unexpected drops."""
         if self.process is None:
             return
         self.schedule_member_pane_sync()
-        reader_task: asyncio.Task[dict[str, object]] | None = None
-        try:
-            while self.process.returncode is None:
-                if reader_task is None:
-                    reader_task = asyncio.create_task(
-                        read_next_protocol_frame(self.process, ssh_target=self.ssh_target)
-                    )
-                done, _ = await asyncio.wait({reader_task}, timeout=0.25)
-                await self.forward_local_controls()
-                if reader_task in done:
-                    frame = reader_task.result()
-                    reader_task = None
-                    if frame.get("type") == "delta":
-                        changed = await asyncio.to_thread(
-                            self.apply_delta_frame,
-                            frame,
-                            initial=bool(frame.get("initial", False)),
+        backoff_seconds = 1.5
+        while not self._closing:
+            reader_task: asyncio.Task[dict[str, object]] | None = None
+            try:
+                while self.process is not None and self.process.returncode is None:
+                    if reader_task is None:
+                        reader_task = asyncio.create_task(
+                            read_next_protocol_frame(self.process, ssh_target=self.ssh_target)
                         )
-                        if changed:
-                            await self.refresh_member_panes(changed)
-        except (EOFError, RuntimeError, OSError, ValueError) as error:
-            logger.debug("Remote SSH sync stream closed ({}): {}", self.ssh_target, error)
-        finally:
-            if reader_task is not None:
-                if not reader_task.done():
-                    reader_task.cancel()
-                with suppress(asyncio.CancelledError, Exception):
-                    await reader_task
-            await self.cancel_member_pane_sync()
+                    done, _ = await asyncio.wait({reader_task}, timeout=0.25)
+                    await self.forward_local_controls()
+                    if reader_task in done:
+                        frame = reader_task.result()
+                        reader_task = None
+                        backoff_seconds = 1.5
+                        if frame.get("type") == "delta":
+                            changed = await asyncio.to_thread(
+                                self.apply_delta_frame,
+                                frame,
+                                initial=bool(frame.get("initial", False)),
+                            )
+                            if changed:
+                                await self.refresh_member_panes(changed)
+                if self._closing:
+                    break
+                exit_code = self.process.returncode if self.process is not None else None
+                raise EOFError(
+                    f"SSH stream to {self.ssh_target} closed unexpectedly"
+                    + (f" (exit status {exit_code})" if exit_code is not None else "")
+                )
+            except (EOFError, RuntimeError, OSError, ValueError) as error:
+                if self._closing:
+                    break
+                logger.debug("Remote SSH sync stream closed ({}): {}", self.ssh_target, error)
+                self._record_ssh_disconnect_notice(str(error))
+            finally:
+                if reader_task is not None:
+                    if not reader_task.done():
+                        reader_task.cancel()
+                    with suppress(asyncio.CancelledError, Exception):
+                        await reader_task
+                await self.cancel_member_pane_sync()
+
+            await self._reset_failed_handshake()
+            resume_marker = WorkflowRunner.resume_request_path(self.mirror_directory)
+            waited = 0.0
+            while not self._closing and waited < backoff_seconds:
+                if resume_marker.is_file():
+                    resume_marker.unlink(missing_ok=True)
+                    break
+                await asyncio.sleep(0.25)
+                waited += 0.25
+            if self._closing:
+                break
+            try:
+                await self.start(resume_remote=False)
+                self.schedule_member_pane_sync()
+                backoff_seconds = 1.5
+            except (EOFError, RuntimeError, OSError, ValueError) as reconnect_err:
+                if self._closing:
+                    break
+                self._record_ssh_disconnect_notice(str(reconnect_err))
+                backoff_seconds = min(15.0, backoff_seconds * 1.8)
+
+    def _record_ssh_disconnect_notice(self, error_text: str) -> None:
+        """Persist a local transient `.client-ssh-error` marker without mutating mirrored `workflow.json`."""
+        payload = json.dumps(
+            {
+                "ssh_target": self.ssh_target,
+                "remote_session": self.remote_session_name,
+                "error": error_text.strip() or f"Lost SSH stream to {self.ssh_target}.",
+            },
+            ensure_ascii=False,
+        )
+        with suppress(OSError):
+            self._ssh_error_marker.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            write_private_bytes(self._ssh_error_marker, (payload + "\n").encode("utf-8"))
+
+    async def _reset_failed_handshake(self) -> None:
+        """Clear pending batch buffers and terminate an active SSH process without marking `_closing`."""
+        self.pending_initial_paths = None
+        self.pending_batch_updates.clear()
+        self.pending_batch_appends.clear()
+        self.pending_batch_removed.clear()
+        self.batch_in_progress = False
+        await self.cancel_member_pane_sync()
+        if self.process is None:
+            return
+        active_process, self.process = self.process, None
+        if active_process.returncode is None:
+            with suppress(OSError, RuntimeError):
+                if active_process.stdin is not None:
+                    active_process.stdin.write(b'{"cmd":"quit"}\n')
+                    await active_process.stdin.drain()
+                    active_process.stdin.close()
+            try:
+                await asyncio.wait_for(active_process.wait(), timeout=1.0)
+            except TimeoutError:
+                await terminate_subprocess_cleanly(active_process)
 
     async def cancel_member_pane_sync(self) -> None:
         """Cancel any in-flight background member pane hydration or focus listener tasks cleanly."""
@@ -739,26 +816,9 @@ class RemoteSessionMirror:
 
     async def close(self) -> None:
         """Close the persistent SSH stdio connection without stopping the remote workflow."""
-        self.pending_initial_paths = None
-        self.pending_batch_updates.clear()
-        self.pending_batch_appends.clear()
-        self.pending_batch_removed.clear()
-        self.batch_in_progress = False
-        await self.cancel_member_pane_sync()
-        if self.process is None:
-            return
-        active_process = self.process
-        self.process = None
-        if active_process.returncode is None:
-            with suppress(OSError, RuntimeError):
-                if active_process.stdin is not None:
-                    active_process.stdin.write(b'{"cmd":"quit"}\n')
-                    await active_process.stdin.drain()
-                    active_process.stdin.close()
-            try:
-                await asyncio.wait_for(active_process.wait(), timeout=1.0)
-            except TimeoutError:
-                await terminate_subprocess_cleanly(active_process)
+        self._closing = True
+        self._ssh_error_marker.unlink(missing_ok=True)
+        await self._reset_failed_handshake()
 
 
 def prune_stale_remote_mirrors(

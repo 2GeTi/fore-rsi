@@ -11,7 +11,6 @@ import subprocess
 from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from pathlib import Path
-from typing import Literal
 
 from loguru import logger
 from rich.style import Style
@@ -37,11 +36,10 @@ from forersi.workflow_runtimes.base_workflow import BaseWorkflow
 from forersi.workflow_runtimes.exploration_pool import SessionProgress, format_seconds
 from forersi.workflow_runtimes.quota_recovery import (
     effective_quota_auto_resume_enabled,
-    quota_auto_resume_due_signature,
     spawn_detached_session_resume,
 )
 from forersi.workflow_runtimes.run_state import WorkflowState
-from forersi.workflow_runtimes.task_state import TaskBudgets, TaskStop
+from forersi.workflow_runtimes.task_state import TaskBudgets
 from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 
 from .agent_team_graph import (
@@ -50,7 +48,7 @@ from .agent_team_graph import (
     CoordinatorRefreshModal,
 )
 from .budget_modal import BudgetHarnessModal
-from .detail_widgets import format_action_button
+from .detail_widgets import display_cell_len, format_action_button
 from .i18n import (
     COLOR_AMBER,
     COLOR_BLUE,
@@ -88,7 +86,6 @@ __all__ = [
     "resolve_inner_target_directory",
     "resume_child_session",
     "resume_root_session",
-    "spawn_due_child_auto_resumes",
     "terminate_root_session",
     "write_coordinator_rotate_request",
 ]
@@ -291,63 +288,24 @@ async def publish_sidebar_resume_metadata(
 
 
 # -------------------------------------------------------------------------
-# Root and child session resume, quota auto-resume, and stop execution
+# Root and child session resume and stop execution
 # -------------------------------------------------------------------------
-
-
-def spawn_due_child_auto_resumes(
-    root_session_directory: Path,
-    *,
-    root_inner_sessions: Sequence[InnerSessionSummary],
-    root_task_stop: TaskStop | None,
-    root_workflow_state: WorkflowState | None,
-    root_diag: PauseDiagnostic | None,
-    stopping_mode: Literal["pause", "finish"] | None,
-    auto_resumed_sigs: set[tuple[str, tuple[int, int]]],
-) -> None:
-    """Spawn detached resumes for quota-reset-ready managed child sessions when allowed."""
-    root_allows_child_auto_resume = root_task_stop is None and (
-        root_workflow_state == WorkflowState.RUNNING
-        or (
-            root_workflow_state == WorkflowState.STOPPED
-            and root_diag is not None
-            and root_diag.kind == "quota"
-        )
-    )
-    if not (
-        stopping_mode is None
-        and inside_forersi_pane()
-        and root_inner_sessions
-        and root_allows_child_auto_resume
-    ):
-        return
-    subwf_root = (root_session_directory / WorkflowConfig.SUBWORKFLOWS_DIR_NAME).resolve()
-    root_auto_resume = effective_quota_auto_resume_enabled(root_session_directory)
-    for child in root_inner_sessions:
-        if not child.actionable or child.live or child.state != WorkflowState.STOPPED.value:
-            continue
-        child_dir = child.directory.resolve()
-        if child_dir.parent == subwf_root:
-            continue
-        due_sig = quota_auto_resume_due_signature(
-            child_dir,
-            fallback_enabled=root_auto_resume and child.managed,
-        )
-        if due_sig is not None and (child.name, due_sig) not in auto_resumed_sigs:
-            auto_resumed_sigs.add((child.name, due_sig))
-            spawn_detached_session_resume(child.name, child_dir.parent)
 
 
 async def resume_child_session(target_directory: Path) -> bool:
     """Resume a non-root inner session via `resume.request` (SSH/standby) or detached subprocess."""
     resolved_target = target_directory.resolve()
-    child_record = WorkflowRunner.read_workflow_session(resolved_target)
+    child_record = await asyncio.to_thread(WorkflowRunner.read_workflow_session, resolved_target)
     if child_record is not None and child_record.get("state") == WorkflowState.RUNNING.value:
         return False
     if child_record is not None and (
         child_record.get("remote_ssh_target") or child_record.get("standby_live")
     ):
-        write_private_text(WorkflowRunner.resume_request_path(resolved_target), "resume\n")
+        await asyncio.to_thread(
+            write_private_text,
+            WorkflowRunner.resume_request_path(resolved_target),
+            "resume\n",
+        )
     else:
         await asyncio.to_thread(
             spawn_detached_session_resume,
@@ -362,8 +320,11 @@ async def resume_root_session(
     *,
     root_standby_live: bool,
 ) -> float:
-    """Resume the root session via standby `resume.request` or `start_interactive_host`; return refresh delay."""
-    if root_standby_live:
+    """Resume the root session via standby/SSH `resume.request` or `start_interactive_host`; return refresh delay."""
+    existing_record = WorkflowRunner.read_workflow_session(root_session_directory)
+    if root_standby_live or (
+        existing_record is not None and bool(existing_record.get("remote_ssh_target"))
+    ):
         write_private_text(WorkflowRunner.resume_request_path(root_session_directory), "resume\n")
         return 0.3
 
@@ -382,7 +343,9 @@ async def resume_root_session(
         current = WorkflowRunner.read_workflow_session(root_session_directory)
         if current is not None and current.get("state") == WorkflowState.RUNNING.value:
             return 0.1
-        if current is not None and current.get("standby_live"):
+        if current is not None and (
+            current.get("standby_live") or current.get("remote_ssh_target")
+        ):
             write_private_text(
                 WorkflowRunner.resume_request_path(root_session_directory), "resume\n"
             )
@@ -403,8 +366,13 @@ async def terminate_root_session(
     root_workflow_state: WorkflowState | None,
     root_standby_live: bool,
 ) -> None:
-    """Signal a live root host to finish, or finalize a paused session stop directly on disk."""
-    if root_workflow_state == WorkflowState.RUNNING or root_standby_live:
+    """Signal a live/SSH root host to finish, or finalize a paused session stop directly on disk."""
+    existing_record = WorkflowRunner.read_workflow_session(root_session_directory)
+    if (
+        root_workflow_state == WorkflowState.RUNNING
+        or root_standby_live
+        or (existing_record is not None and bool(existing_record.get("remote_ssh_target")))
+    ):
         write_private_text(WorkflowRunner.stop_request_path(root_session_directory), "finish\n")
         return
     wf_cls = WorkflowRunner.resolve_saved_workflow_class(root_session_directory)
@@ -423,6 +391,7 @@ async def build_budget_settings_modal(
     viewed_pause_diag: PauseDiagnostic | None,
     viewed_live_progress: bool,
     team_snapshot: AgentTeamSnapshot,
+    root_auto_resume: bool = False,
 ) -> BudgetHarnessModal:
     """Construct `BudgetHarnessModal` for `active_target`, loading off-view session state when needed."""
     resolved_target = active_target.resolve()
@@ -432,15 +401,17 @@ async def build_budget_settings_modal(
         target_diag = viewed_pause_diag
         target_notices = team_snapshot.quota_notices if viewed_live_progress else ()
     else:
+        target_auto_resume = await asyncio.to_thread(
+            effective_session_auto_resume,
+            root_session_directory,
+            root_inner_sessions,
+            resolved_target,
+        )
         off_view = await asyncio.to_thread(
             load_off_view_budget_context,
             resolved_target,
             language=language,
-            auto_resume_enabled=effective_session_auto_resume(
-                root_session_directory,
-                root_inner_sessions,
-                resolved_target,
-            ),
+            auto_resume_enabled=target_auto_resume,
         )
         target_usage = off_view.usage_summary
         target_state = off_view.workflow_state
@@ -454,8 +425,7 @@ async def build_budget_settings_modal(
         session_directory=resolved_target,
         root_session_directory=root_session_directory,
         child_session_directories=[s.directory for s in root_inner_sessions],
-        fallback_auto_resume=is_managed_target
-        and effective_quota_auto_resume_enabled(root_session_directory),
+        fallback_auto_resume=is_managed_target and root_auto_resume,
         output_dir=root_session_directory.parent,
         language=language,
         usage_summary=target_usage,
@@ -503,55 +473,55 @@ def render_pause_action_bar(
     pause_bar: Horizontal,
     *,
     target: PauseAlertTarget | None,
-    viewed_directory: Path,
-    viewed_budgets: TaskBudgets,
-    viewed_usage: SessionUsageSummary,
     language: UiLanguage,
 ) -> bool:
-    """Update `#pause-bar` message and 1-click recovery buttons for `target`."""
+    """Update `#pause-bar` message and 1-click recovery buttons, stacking to 2 rows when narrow."""
     if target is None:
         pause_bar.display = False
         return False
 
-    spec = build_pause_bar_spec(
-        target,
-        viewed_directory=viewed_directory,
-        viewed_budgets=viewed_budgets,
-        viewed_usage=viewed_usage,
-        language=language,
-    )
+    diag = target.diagnostic
+    spec = build_pause_bar_spec(target, language=language)
+    click_meta = {"@click": "app.open_pause_details"} if spec.details_label is not None else None
     message = Text(no_wrap=True)
-    message.append(f"{spec.glyph} {spec.headline}", style=f"bold {spec.accent_color}")
+    message.append(
+        f"{diag.glyph} {spec.headline}",
+        style=Style(color=diag.accent_color, bold=True, meta=click_meta),
+    )
     if spec.detail:
-        message.append(spec.detail, style="dim")
+        message.append(spec.detail, style=Style(dim=True, meta=click_meta))
     pause_bar.query_one("#pause-bar-text", Static).update(message)
 
-    primary_button = pause_bar.query_one("#pause-btn-primary", Button)
-    next_primary_label = f"[{spec.primary_label}]"
-    if str(primary_button.label) != next_primary_label:
-        primary_button.label = Text(next_primary_label)
-        primary_button.refresh(layout=True)
+    avail_cols = max(0, (pause_bar.app.size.width or 120) - 4)
+    buttons_width = 0
+    button_specs = (
+        ("#pause-btn-details", spec.details_label),
+        ("#pause-btn-primary", spec.primary_label),
+        ("#pause-btn-autoresume", spec.autoresume_label),
+        ("#pause-btn-settings", spec.settings_label),
+    )
+    for selector, raw_label in button_specs:
+        btn = pause_bar.query_one(selector, Button)
+        if raw_label is not None:
+            bracketed = f"[{raw_label}]"
+            if str(btn.label) != bracketed:
+                btn.label = Text(bracketed)
+                btn.refresh(layout=True)
+            btn.display = True
+            buttons_width += display_cell_len(bracketed) + 3
+        else:
+            btn.display = False
 
-    autoresume_button = pause_bar.query_one("#pause-btn-autoresume", Button)
-    if spec.autoresume_label is not None:
-        next_auto_label = f"[{spec.autoresume_label}]"
-        if str(autoresume_button.label) != next_auto_label:
-            autoresume_button.label = Text(next_auto_label)
-            autoresume_button.refresh(layout=True)
-        autoresume_button.display = True
-    else:
-        autoresume_button.display = False
+    if (
+        avail_cols > 0
+        and avail_cols < buttons_width
+        and spec.autoresume_label is not None
+        and spec.settings_label is not None
+    ):
+        pause_bar.query_one("#pause-btn-autoresume", Button).display = False
+        buttons_width -= display_cell_len(f"[{spec.autoresume_label}]") + 3
 
-    settings_button = pause_bar.query_one("#pause-btn-settings", Button)
-    if spec.settings_label is not None:
-        next_settings_label = f"[{spec.settings_label}]"
-        if str(settings_button.label) != next_settings_label:
-            settings_button.label = Text(next_settings_label)
-            settings_button.refresh(layout=True)
-        settings_button.display = True
-    else:
-        settings_button.display = False
-
+    pause_bar.set_class(avail_cols > 0 and (avail_cols - buttons_width) < 28, "-stacked")
     pause_bar.display = True
     pause_bar.refresh(layout=True)
     return True

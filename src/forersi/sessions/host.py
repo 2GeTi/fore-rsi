@@ -285,6 +285,7 @@ async def resume_existing_workflow(
                 from forersi.agent_runtimes.saved_transcript import (
                     discover_saved_members,
                     mount_saved_member_panes,
+                    resolve_external_session_member_roster,
                 )
 
                 if not server_ready:
@@ -292,16 +293,18 @@ async def resume_existing_workflow(
                     await terminal.start_server(saved=True)
                 bind_session_storage(name, config.output_dir)
                 workspace_id = await terminal.prepare()
-                paused = (
-                    discover_saved_members(session_dir)
-                    if observed_state != WorkflowState.COMPLETED
-                    else set()
+                saved_pairs = discover_saved_members(session_dir)
+                roster = resolve_external_session_member_roster(
+                    session_dir,
+                    workflow_state=observed_state.value,
+                    session_live=False,
+                    saved_pairs=saved_pairs,
                 )
                 await mount_saved_member_panes(
                     name,
                     session_dir,
                     workspace_id,
-                    paused_members=paused,
+                    member_states={(wg, ag): st for wg, ag, st, _, _ in roster},
                 )
                 return False
         else:

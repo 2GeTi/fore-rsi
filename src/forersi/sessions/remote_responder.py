@@ -65,6 +65,7 @@ REMOTE_PROTOCOL_PREFIX = "FORERSI_SYNC:"
 INNER_MIRROR_PREFIX = "@inner/"
 REMOTE_HOST_RESOURCES_RELATIVE_PATH = "runtime/remote_host_resources.json"
 HOST_RESOURCES_POLL_INTERVAL_SECONDS = 5.0
+WORKFLOW_LOG_TAIL_BYTE_CAP = 131_072
 APPEND_STREAM_CHUNK_BYTES = 524_288
 MAX_SYNCED_FILE_BYTES = 2_097_152
 MAX_DELTA_FRAME_ENCODED_BYTES = 1_048_576
@@ -118,7 +119,6 @@ EXCLUDED_FILE_NAMES: frozenset[str] = frozenset(
         ".workflow-switch",
         "remote_host_resources.json",
         "transcript_full.jsonl",
-        "workflow.log",
     }
 )
 EXCLUDED_SUFFIXES: tuple[str, ...] = (
@@ -473,6 +473,7 @@ def collect_session_delta(
     rollout_files, history_payloads = collect_codex_virtual_entries(
         scan_targets, codex_rollout_cache
     )
+    rollout_files.update(collect_external_agy_and_claude_entries(scan_targets))
 
     for root_dir, virtual_prefix in scan_targets:
         for walk_root, directory_names, file_names in os.walk(root_dir):
@@ -1007,6 +1008,159 @@ def collect_codex_virtual_entries(
     return rollout_entries, history_entries
 
 
+def collect_external_agy_and_claude_entries(
+    scan_targets: Sequence[tuple[Path, str]],
+) -> dict[str, Path]:
+    """Stream external unmirrored or newer `agy` and `claude` member JSONLs on live/faulted runs."""
+    workflow_roots: list[tuple[Path, str]] = []
+    for base_root, virtual_prefix in scan_targets:
+        workflow_roots.append((base_root, virtual_prefix))
+        subworkflows_directory = base_root / "subworkflows"
+        if subworkflows_directory.is_dir():
+            with suppress(OSError):
+                for child_directory in sorted(subworkflows_directory.iterdir()):
+                    if child_directory.is_dir():
+                        workflow_roots.append(
+                            (
+                                child_directory,
+                                f"{virtual_prefix}subworkflows/{child_directory.name}/",
+                            )
+                        )
+
+    agy_brain_roots: list[Path] = []
+    for gemini_store in ("antigravity-cli", "antigravity"):
+        cand_brain = Path.home() / ".gemini" / gemini_store / "brain"
+        if cand_brain.is_dir():
+            agy_brain_roots.append(cand_brain)
+    agy_profiles_root = (
+        remote_user_state_directory() / "account_profiles" / "antigravity" / "profiles"
+    )
+    if agy_profiles_root.is_dir():
+        with suppress(OSError):
+            for prof_dir in sorted(agy_profiles_root.iterdir()):
+                for sub_brain in (
+                    prof_dir / "brain",
+                    prof_dir / ".gemini" / "antigravity-cli" / "brain",
+                    prof_dir / ".gemini" / "antigravity" / "brain",
+                ):
+                    if sub_brain.is_dir() and sub_brain not in agy_brain_roots:
+                        agy_brain_roots.append(sub_brain)
+
+    external_entries: dict[str, Path] = {}
+    for workflow_root, root_prefix in workflow_roots:
+        if is_remote_relocated_session_directory(
+            workflow_root,
+            read_json_dictionary(workflow_root / "runtime" / "workflow.json") or {},
+        ):
+            continue
+
+        agy_dir = workflow_root / "runtime" / "harnesses" / "agy"
+        if agy_dir.is_dir() and agy_brain_roots:
+            agy_pairs: list[tuple[str, str]] = []
+            seen_agy_pairs: set[tuple[str, str]] = set()
+            for pattern in ("member-*.history-ids", "member-*.id"):
+                files: list[Path] = []
+                with suppress(OSError):
+                    files = sorted(agy_dir.glob(pattern))
+                for meta_file in files:
+                    stem = meta_file.name.split(".", 1)[0]
+                    if not stem.startswith("member-"):
+                        continue
+                    with suppress(OSError):
+                        for raw_line in meta_file.read_text(
+                            encoding="utf-8", errors="replace"
+                        ).splitlines():
+                            conv_id = raw_line.strip()
+                            if (
+                                conv_id
+                                and "/" not in conv_id
+                                and "\\" not in conv_id
+                                and (stem, conv_id) not in seen_agy_pairs
+                            ):
+                                seen_agy_pairs.add((stem, conv_id))
+                                agy_pairs.append((stem, conv_id))
+            for stem, conv_id in agy_pairs:
+                owned_transcript = (
+                    agy_dir
+                    / "conversations"
+                    / stem
+                    / conv_id
+                    / ".system_generated"
+                    / "logs"
+                    / "transcript.jsonl"
+                )
+                best_path: Path | None = None
+                best_key = (-1, -1)
+                if owned_transcript.is_file():
+                    with suppress(OSError):
+                        st = owned_transcript.stat()
+                        best_key = (st.st_size, st.st_mtime_ns)
+                for brain_root in agy_brain_roots:
+                    ext_transcript = (
+                        brain_root / conv_id / ".system_generated" / "logs" / "transcript.jsonl"
+                    )
+                    if not ext_transcript.is_file():
+                        continue
+                    with suppress(OSError):
+                        if owned_transcript.is_file() and os.path.samefile(
+                            ext_transcript, owned_transcript
+                        ):
+                            continue
+                        ext_st = ext_transcript.stat()
+                        cand_key = (ext_st.st_size, ext_st.st_mtime_ns)
+                        if cand_key > best_key:
+                            best_key = cand_key
+                            best_path = ext_transcript
+                if best_path is not None:
+                    virtual_posix = (
+                        f"{root_prefix}runtime/harnesses/agy/conversations/{stem}/{conv_id}"
+                        "/.system_generated/logs/transcript.jsonl"
+                    )
+                    external_entries[virtual_posix] = best_path
+
+        claude_dir = workflow_root / "runtime" / "harnesses" / "claude"
+        if claude_dir.is_dir():
+            session_files: list[Path] = []
+            with suppress(OSError):
+                session_files = sorted(claude_dir.glob("member-*.session"))
+            for session_file in session_files:
+                stem = session_file.name.split(".", 1)[0]
+                if not stem.startswith("member-"):
+                    continue
+                parsed = read_json_dictionary(session_file)
+                conv_id = str(parsed.get("id") or "").strip()
+                raw_link = str(parsed.get("transcript_link") or "").strip()
+                if (
+                    not conv_id
+                    or "/" in conv_id
+                    or "\\" in conv_id
+                    or not raw_link
+                    or remote_is_foreign_os_path(raw_link)
+                ):
+                    continue
+                link_path = Path(raw_link).expanduser()
+                if not link_path.is_file():
+                    continue
+                owned_claude = claude_dir / "projects" / "agents" / stem / f"{conv_id}.jsonl"
+                use_external = not owned_claude.is_file()
+                if not use_external:
+                    with suppress(OSError):
+                        if not os.path.samefile(link_path, owned_claude):
+                            ext_st = link_path.stat()
+                            own_st = owned_claude.stat()
+                            use_external = (ext_st.st_size, ext_st.st_mtime_ns) > (
+                                own_st.st_size,
+                                own_st.st_mtime_ns,
+                            )
+                if use_external:
+                    virtual_posix = (
+                        f"{root_prefix}runtime/harnesses/claude/projects/agents/{stem}"
+                        f"/{conv_id}.jsonl"
+                    )
+                    external_entries[virtual_posix] = link_path
+    return external_entries
+
+
 def read_remote_codex_index() -> tuple[
     dict[tuple[str, str], Path],
     dict[str, set[str]],
@@ -1179,6 +1333,16 @@ def read_syncable_file_bytes(
             return (json.dumps(reconciled_record, indent=2, ensure_ascii=False) + "\n").encode(
                 "utf-8"
             )
+        if (
+            len(relative_parts) >= 2
+            and tuple(relative_parts[-2:]) == ("runtime", "workflow.log")
+            and file_size > WORKFLOW_LOG_TAIL_BYTE_CAP
+        ):
+            with full_path.open("rb") as handle:
+                handle.seek(max(0, file_size - WORKFLOW_LOG_TAIL_BYTE_CAP))
+                tail_chunk = handle.read()
+            newline_offset = tail_chunk.find(b"\n")
+            return tail_chunk[newline_offset + 1 :] if newline_offset != -1 else tail_chunk
         if file_size <= MAX_SYNCED_FILE_BYTES:
             return full_path.read_bytes()
     except (OSError, sqlite3.Error, UnicodeError, ValueError):
@@ -1210,7 +1374,11 @@ def should_sync_relative_path(relative_parts: Sequence[str]) -> bool:
         return False
     return not (
         file_name in EXCLUDED_FILE_NAMES
-        or (file_name.startswith("workflow.") and file_name.endswith(".log"))
+        or (
+            file_name.startswith("workflow.")
+            and file_name.endswith(".log")
+            and file_name != "workflow.log"
+        )
         or file_name.startswith(".")
         or file_name.endswith(EXCLUDED_SUFFIXES)
     )

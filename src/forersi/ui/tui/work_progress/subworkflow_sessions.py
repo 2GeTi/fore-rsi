@@ -37,6 +37,7 @@ from forersi.workflow_runtimes.subworkflows import (
     SubworkflowBinding,
     discover_session_subworkflows,
 )
+from forersi.workflow_runtimes.task_state import read_task_stop
 from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 
 __all__ = [
@@ -417,14 +418,29 @@ def summarize_inner_sessions(
     return tuple(summaries)
 
 
+def _inner_session_completed(entry: InnerSessionSummary) -> bool:
+    """Return `True` when an offline inner session finished (`completed` or terminal stop condition)."""
+    if entry.live:
+        return False
+    norm_state = entry.state.strip().lower()
+    if norm_state in ("completed", "stopped_condition"):
+        return True
+    if norm_state == "stopped" and entry.directory.is_dir():
+        with suppress(OSError, ValueError):
+            stop = read_task_stop(entry.directory)
+            if stop is not None and stop.is_natural_completion:
+                return True
+    return False
+
+
 def format_inner_session_catalog_token(summaries: Sequence[InnerSessionSummary]) -> str:
-    """Serialize `summaries` as `<name>|<#node>|<live>;...` for the left terminal sidebar."""
+    """Serialize `summaries` as `<name>|<#node>|<0:paused,1:live,2:completed>;...` for the sidebar."""
     parts: list[str] = []
     for entry in summaries:
         clean_name = entry.name.replace("|", "-").replace(";", "-")
         badge = f"#{entry.primary_node_id}" if entry.primary_node_id is not None else ""
-        live_flag = "1" if entry.live else "0"
-        parts.append(f"{clean_name}|{badge}|{live_flag}")
+        status_flag = "1" if entry.live else ("2" if _inner_session_completed(entry) else "0")
+        parts.append(f"{clean_name}|{badge}|{status_flag}")
     return ";".join(parts)
 
 

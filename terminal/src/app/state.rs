@@ -66,6 +66,19 @@ pub struct Palette {
 }
 
 impl Palette {
+    /// Calm steel-slate accent for in-office paused seats (`55% subtext0 + 45% blue` on RGB themes).
+    pub fn paused_slate(&self) -> Color {
+        match (self.subtext0, self.blue) {
+            (Color::Rgb(sr, sg, sb), Color::Rgb(br, bg, bb)) => {
+                let blend = |s: u8, b: u8| -> u8 {
+                    ((u16::from(s) * 55 + u16::from(b) * 45 + 50) / 100) as u8
+                };
+                Color::Rgb(blend(sr, br), blend(sg, bg), blend(sb, bb))
+            }
+            _ => self.subtext0,
+        }
+    }
+
     /// Catppuccin Mocha — the default.
     pub fn catppuccin() -> Self {
         Self {

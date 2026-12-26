@@ -280,13 +280,13 @@ class Workgroup:
                     await agent.set_state(agent.idle_state)
         return self.has_active_members()
 
-    async def close_members(self) -> None:
-        """Close all active members concurrently and retain their transcript paths."""
+    async def close_members(self, *, retire: bool = True) -> None:
+        """Close all active members concurrently, recording retired history only when `retire=True`."""
         members = tuple(self.agents.values())
         if not members:
             return
         results = await asyncio.gather(
-            *(self.discard_member(agent) for agent in members),
+            *(self.discard_member(agent, record_retired=retire) for agent in members),
             return_exceptions=True,
         )
         for result in results:
@@ -298,8 +298,9 @@ class Workgroup:
         agent: BaseAgent,
         *,
         forget_saved_name: bool = False,
+        record_retired: bool = True,
     ) -> None:
-        """Close `agent`, archive its conversation transcript paths, and remove it from `self.agents`."""
+        """Close `agent`, optionally archive its retired transcript paths, and remove it from `self.agents`."""
         if forget_saved_name:
             if self.saved_agent_names.get(agent.role_name) == agent.agent_name:
                 self.saved_agent_names.pop(agent.role_name, None)
@@ -311,11 +312,12 @@ class Workgroup:
         finally:
             if unread := agent.take_inbox():
                 self.stash_saved_inbox(agent.agent_name, unread, prepend=True)
-            key = agent.get_full_name()
-            current_files = agent.agent_runtime.conversation_files() or prior_files
-            self.retired_records[key] = tuple(
-                dict.fromkeys((*self.retired_records.get(key, ()), *current_files))
-            )
+            if record_retired:
+                key = agent.get_full_name()
+                current_files = agent.agent_runtime.conversation_files() or prior_files
+                self.retired_records[key] = tuple(
+                    dict.fromkeys((*self.retired_records.get(key, ()), *current_files))
+                )
             self.agents.pop(agent.agent_name, None)
 
     async def discard_failed_members(self) -> list[BaseAgent]:

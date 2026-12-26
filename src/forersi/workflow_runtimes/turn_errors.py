@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import re
 import sqlite3
 import subprocess
@@ -80,6 +81,7 @@ __all__ = [
     "archive_and_reset_git_workspace",
     "classify_turn_error",
     "extract_quota_errors",
+    "extract_turn_faults",
     "first_recoverable_fault",
     "is_closed_runtime_turn_race",
     "is_conversation_local_turn_fault",
@@ -495,6 +497,23 @@ def extract_quota_errors(error: BaseException) -> list[AgentQuotaExhaustedError]
         collected: list[AgentQuotaExhaustedError] = []
         for child in error.exceptions:
             nested = extract_quota_errors(child)
+            if not nested:
+                return []
+            collected.extend(nested)
+        return collected
+    return []
+
+
+def extract_turn_faults(error: BaseException) -> list[AgentTurnError]:
+    """Return non-cancelled `AgentTurnError` leaves when `error` holds no other unhandled bugs."""
+    if isinstance(error, AgentTurnError):
+        return [error]
+    if isinstance(error, BaseExceptionGroup):
+        collected: list[AgentTurnError] = []
+        for child in error.exceptions:
+            if isinstance(child, asyncio.CancelledError):
+                continue
+            nested = extract_turn_faults(child)
             if not nested:
                 return []
             collected.extend(nested)

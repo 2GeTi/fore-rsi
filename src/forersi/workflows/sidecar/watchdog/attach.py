@@ -186,9 +186,9 @@ async def run_attached_watchdog_sidecar(parent: TaskPoolWorkflow) -> None:
                 return_when=asyncio.FIRST_COMPLETED,
             )
             if stop_watcher in done and not run_task.done():
-                if mounted:
-                    mounted[0].request_operator_stop("Parent session stopping")
-                await run_task
+                parent_completed = parent.is_concluding_as_completed()
+                _signal_mounted_watchdog_stop(mounted, completed=parent_completed)
+                await (asyncio.shield(run_task) if parent_completed else run_task)
             elif run_task in done:
                 try:
                     await run_task
@@ -222,16 +222,40 @@ async def run_attached_watchdog_sidecar(parent: TaskPoolWorkflow) -> None:
                         parent.stop_requested.wait(),
                         parent.task.wait_for_stop(),
                     )
+        except asyncio.CancelledError:
+            parent_completed = parent.is_concluding_as_completed()
+            if not run_task.done():
+                _signal_mounted_watchdog_stop(mounted, completed=parent_completed)
+                if parent_completed:
+                    with suppress(TimeoutError, asyncio.CancelledError, OSError, RuntimeError):
+                        await asyncio.wait_for(asyncio.shield(run_task), timeout=10.0)
+            raise
         finally:
             if callable(mark_running):
                 mark_running(running=False)
             if not stop_watcher.done():
                 stop_watcher.cancel()
             if not run_task.done():
-                if mounted:
-                    mounted[0].request_operator_stop("Parent session stopping")
+                _signal_mounted_watchdog_stop(
+                    mounted, completed=parent.is_concluding_as_completed()
+                )
                 run_task.cancel()
                 await asyncio.gather(run_task, return_exceptions=True)
+
+
+def _signal_mounted_watchdog_stop(
+    mounted: Sequence[SidecarWatchdogWorkflow],
+    *,
+    completed: bool,
+) -> None:
+    """Wake an attached `SidecarWatchdogWorkflow` into natural completion or operator pause."""
+    if not mounted:
+        return
+    mounted[0].attached_close_event.set()
+    if completed:
+        mounted[0].notify_operator_interrupt()
+    else:
+        mounted[0].request_operator_stop("Parent session stopping")
 
 
 def build_watchdog_sidecar_submission(

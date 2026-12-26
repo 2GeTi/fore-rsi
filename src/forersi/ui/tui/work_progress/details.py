@@ -352,8 +352,12 @@ class ProgressDetails(Vertical):
         charts_view = getattr(self.app, "charts_view", None)
         active_chart_kind = getattr(charts_view, "chart_kind", "milestones")
         active_y_mode = getattr(charts_view, "y_mode", "raw")
-        pdiag = self.app.current_pause_diagnostic()
-        pause_sig = (pdiag.short_masthead, pdiag.quota_reset_due) if pdiag is not None else None
+        pause_target = self.app.resolve_pause_alerts().active_bar_target
+        pause_sig = (
+            pause_target.diagnostic
+            if pause_target is not None
+            else self.app.current_pause_diagnostic()
+        )
 
         # Mode 1a: Leftmost session-wide `Overview` (concise goal, highlights, metrics, branches).
         if self.tab == "overview-tab":
