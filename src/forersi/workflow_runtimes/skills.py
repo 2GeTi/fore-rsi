@@ -35,7 +35,16 @@ from importlib.metadata import PackageNotFoundError, distribution
 from pathlib import Path
 
 from forersi.config import WorkflowConfig, user_config_dir
-from forersi.utils.paths import remove_directory_tree, write_private_text
+from forersi.utils.paths import (
+    is_link_or_junction,
+    link_directory,
+    link_or_copy_shared_file,
+    merge_and_link_shared_subdir,
+    read_unique_lines,
+    remove_directory_tree,
+    unlink_link_or_junction,
+    write_private_text,
+)
 from forersi.workflow_runtimes.session_location import resolve_enclosing_git_root
 
 __all__ = [
@@ -592,56 +601,102 @@ def stage_merged_codex_home(
     merged_home = (temp_root / "codex_home").resolve()
     merged_home.mkdir(mode=0o700, parents=True, exist_ok=True)
     source_home = real_codex_home.expanduser().resolve()
-
-    # A resumed member may still mirror a different profile, including credentials
-    # absent from the new home. Retire only same-name links, never local files.
-    linked_home = source_home
-    with os.scandir(merged_home) as entries:
-        for member in entries:
-            if not member.is_symlink():
-                continue
-            target = Path(os.readlink(member.path))
-            if (
-                not target.is_absolute()
-                or target.name != member.name
-                or target.parent == linked_home
-            ):
-                continue
-            # Windows readlink can return an extended path for the same directory.
-            with suppress(FileNotFoundError):
-                if target.parent.samefile(source_home):
-                    linked_home = target.parent
-                    continue
-            Path(member.path).unlink()
-
+    manifest_path = merged_home / ".forersi-mirrored"
+    reserved_names = frozenset({"skills", "sessions", "archived_sessions", ".forersi-mirrored"})
+    source_entries: dict[str, Path] = {}
     if source_home.is_dir():
         with suppress(OSError):
             for entry in source_home.iterdir():
                 if (
-                    entry.name == "skills"
+                    entry.name in reserved_names
                     or entry.name.startswith("..")
                     or entry.name.endswith(".lock")
                 ):
                     continue
-                _symlink_or_copy_entry(entry, merged_home / entry.name)
+                source_entries[entry.name] = entry
+
+    prior_mirrored = set(read_unique_lines(manifest_path)) | {
+        "auth.json",
+        "config.toml",
+        "AGENTS.md",
+        "hooks.json",
+        "herdr-agent-state.sh",
+    }
+    with os.scandir(merged_home) as entries:
+        for member in entries:
+            if member.name in reserved_names or member.name in source_entries:
+                continue
+            member_path = Path(member.path)
+            if is_link_or_junction(member_path):
+                unlink_link_or_junction(member_path)
+            elif member.name in prior_mirrored:
+                with suppress(OSError):
+                    if member_path.is_dir():
+                        remove_directory_tree(member_path, ignore_errors=True)
+                    else:
+                        member_path.unlink(missing_ok=True)
+
+    for shared_session_subdir in ("sessions", "archived_sessions"):
+        source_sessions = source_home / shared_session_subdir
+        with suppress(OSError):
+            source_sessions.mkdir(mode=0o700, parents=True, exist_ok=True)
+            merge_and_link_shared_subdir(
+                merged_home / shared_session_subdir,
+                source_sessions.resolve(),
+            )
+
+    for entry_name, entry in source_entries.items():
+        with suppress(OSError):
+            _link_or_copy_codex_entry(entry, merged_home / entry_name)
+    with suppress(OSError):
+        if source_entries:
+            expected_manifest = "\n".join(sorted(source_entries)) + "\n"
+            if (
+                not manifest_path.is_file()
+                or manifest_path.is_symlink()
+                or manifest_path.read_text(encoding="utf-8", errors="replace") != expected_manifest
+            ):
+                write_private_text(manifest_path, expected_manifest)
+        else:
+            manifest_path.unlink(missing_ok=True)
 
     merged_skills = merged_home / "skills"
-    if merged_skills.exists() or merged_skills.is_symlink():
-        if merged_skills.is_symlink() or merged_skills.is_file():
-            merged_skills.unlink(missing_ok=True)
-        else:
-            remove_directory_tree(merged_skills, ignore_errors=True)
+    if is_link_or_junction(merged_skills):
+        unlink_link_or_junction(merged_skills)
+    elif merged_skills.is_file():
+        merged_skills.unlink(missing_ok=True)
     merged_skills.mkdir(mode=0o700, parents=True, exist_ok=True)
+
+    desired_skills: dict[str, Path] = {}
     if not isolate_skills:
         source_skills = source_home / "skills"
         if source_skills.is_dir():
             with suppress(OSError):
-                for entry in source_skills.iterdir():
-                    _symlink_or_copy_entry(entry, merged_skills / entry.name)
+                for entry in sorted(source_skills.iterdir(), key=lambda p: p.name):
+                    desired_skills[entry.name] = entry
 
     used_slugs = _assign_unique_skill_slugs(resolved_dirs) if resolved_dirs else ()
     for skill_dir, slug in zip(resolved_dirs, used_slugs, strict=True):
-        _symlink_or_copy_entry(skill_dir, merged_skills / slug)
+        desired_skills[slug] = skill_dir
+
+    for slug, skill_source in desired_skills.items():
+        dest = merged_skills / slug
+        with suppress(OSError):
+            if skill_source.is_dir() and not is_link_or_junction(dest) and dest.is_dir():
+                remove_directory_tree(dest, ignore_errors=True)
+            _link_or_copy_codex_entry(skill_source, dest)
+
+    with suppress(OSError), os.scandir(merged_skills) as existing_skills:
+        for member in existing_skills:
+            if member.name in desired_skills:
+                continue
+            member_path = Path(member.path)
+            if is_link_or_junction(member_path):
+                unlink_link_or_junction(member_path)
+            elif member_path.is_dir():
+                remove_directory_tree(member_path, ignore_errors=True)
+            else:
+                member_path.unlink(missing_ok=True)
 
     return merged_home
 
@@ -1061,18 +1116,14 @@ def _link_or_copy_skill_directory(source_dir: Path, target_dir: Path) -> None:
             shutil.copy2(source_file, destination)
 
 
-def _symlink_or_copy_entry(source: Path, destination: Path) -> None:
-    """Symlink `source` at `destination`, falling back to copying on platforms without symlink rights."""
-    if destination.is_symlink() or destination.exists():
-        return
-    try:
-        os.symlink(source, destination, target_is_directory=source.is_dir())
-    except OSError:
-        with suppress(OSError):
-            if source.is_dir():
-                shutil.copytree(source, destination, dirs_exist_ok=True)
-            elif source.is_file():
-                shutil.copy2(source, destination)
+def _link_or_copy_codex_entry(source: Path, destination: Path) -> None:
+    """Bind directory `source` via symlink/junction or file `source` via symlink/byte-checked copy."""
+    if source.is_dir():
+        if not is_link_or_junction(destination) and destination.is_file():
+            destination.unlink(missing_ok=True)
+        link_directory(destination, source, replace_stale=True)
+    elif source.is_file() or source.is_symlink():
+        link_or_copy_shared_file(destination, source)
 
 
 def _write_claude_plugin_manifest(plugin_root: Path, *, plugin_name: str) -> None:

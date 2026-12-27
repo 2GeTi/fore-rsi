@@ -19,7 +19,14 @@ from forersi.agent_runtimes.usage_store import (
     encode_member_stem,
     mirror_transcript_file,
 )
-from forersi.utils.paths import append_unique_lines, read_unique_lines, write_private_text
+from forersi.utils.paths import (
+    append_unique_lines,
+    is_link_or_junction,
+    link_directory,
+    read_unique_lines,
+    unlink_link_or_junction,
+    write_private_text,
+)
 from forersi.workflow_runtimes.session_location import owns_native_harness_storage
 
 __all__ = [
@@ -96,6 +103,20 @@ def prepare_claude_session(member: Path, profile: Path) -> tuple[list[str], str]
             binding["native_profile"] = str(resolved_profile)
             binding["transcript_link"] = str(new_native)
             write_private_text(record, json.dumps(binding))
+            old_subagent_dir = old_link.parent / conversation
+            owned_subagent_dir = directory / conversation
+            new_subagent_dir = new_native.parent / conversation
+            with suppress(OSError):
+                if old_subagent_dir.is_dir() and not is_link_or_junction(old_subagent_dir):
+                    if not owned_subagent_dir.exists():
+                        shutil.move(str(old_subagent_dir), str(owned_subagent_dir))
+                    else:
+                        shutil.copytree(old_subagent_dir, owned_subagent_dir, dirs_exist_ok=True)
+                        shutil.rmtree(old_subagent_dir, ignore_errors=True)
+                    link_directory(old_subagent_dir, owned_subagent_dir, replace_stale=True)
+                if owned_subagent_dir.is_dir() and not new_subagent_dir.exists():
+                    new_subagent_dir.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                    link_directory(new_subagent_dir, owned_subagent_dir, replace_stale=True)
         else:
             binding["native_profile"] = str(resolved_profile)
             write_private_text(record, json.dumps(binding))
@@ -317,7 +338,9 @@ def remove_claude_workflow_storage(workflow_directory: Path, claude_directory: P
                 valid_uuid = ""
             if valid_uuid and owned_link:
                 subagent_root = link_path.parent / valid_uuid
-                if subagent_root.is_dir() and not subagent_root.is_symlink():
+                if is_link_or_junction(subagent_root):
+                    unlink_link_or_junction(subagent_root)
+                elif subagent_root.is_dir():
                     shutil.rmtree(subagent_root, ignore_errors=True)
 
 

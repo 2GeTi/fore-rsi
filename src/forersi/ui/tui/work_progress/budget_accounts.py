@@ -12,6 +12,7 @@ import random
 import subprocess
 import sys
 import tempfile
+import time
 from collections import Counter
 from collections.abc import Sequence
 from contextlib import suppress
@@ -49,7 +50,9 @@ from forersi.agent_runtimes.account_profiles import (
 from forersi.agent_runtimes.authentication import run_isolated_or_default_sign_in
 from forersi.agent_runtimes.quota_monitor import (
     AccountQuota,
+    currency_pool_matches_model,
     peek_cached_account_quota,
+    quota_pool_matches_model,
     refresh_account,
 )
 from forersi.agent_runtimes.session_profiles import (
@@ -775,7 +778,7 @@ class SavedProfileRow(Vertical):
         *,
         peer_labels: Sequence[str],
     ) -> Text:
-        """Render active vs pinned `@account` handle and any deferred conversation-boundary notice."""
+        """Render active vs pinned `@account` handle and any deferred boundary-switch notice."""
         max_chip = 18 if self.narrow else 26
         active_chip = (
             format_compact_account_handle(
@@ -810,12 +813,43 @@ class SavedProfileRow(Vertical):
         assigned_prof = (
             self._find_profile(seat.assigned_profile_id) if seat.assigned_profile_id else None
         )
+        now = time.time()
         pinned_cooling = bool(
-            (assigned_prof is not None and bool(assigned_prof.exhausted_models))
+            (
+                assigned_prof is not None
+                and any(
+                    models_match_quota_key(seat.model, key) and (reset_at is None or reset_at > now)
+                    for key, reset_at in assigned_prof.exhausted_models
+                )
+            )
             or (
                 assigned_quota is not None
                 and any(
-                    (r.unit == "%" and r.remaining <= 0.5) or (r.unit != "%" and r.remaining <= 0.0)
+                    (r.resets_at is None or r.resets_at > now)
+                    and (
+                        (
+                            r.unit == "%"
+                            and r.remaining <= 0.5
+                            and quota_pool_matches_model(
+                                r.pool,
+                                seat.model,
+                                harness=self.harness,
+                            )
+                        )
+                        or (
+                            r.unit != "%"
+                            and r.remaining <= 0.0
+                            and currency_pool_matches_model(
+                                r.pool,
+                                seat.model,
+                                profile_dir=(
+                                    assigned_prof.config_directory
+                                    if assigned_prof is not None
+                                    else None
+                                ),
+                            )
+                        )
+                    )
                     for r in assigned_quota.readings
                 )
             )
@@ -1250,9 +1284,9 @@ async def execute_seat_account_assignment(
     acct_lbl = matched.label if matched is not None else target_profile_id
     if deferred:
         notice = (
-            f"已为 {seat_title} 设定 {acct_lbl}（当前在途对话完成后于下一新对话边界生效）"
+            f"已为 {seat_title} 设定 {acct_lbl}（当前在途节点或回合完成后原地切换生效）"
             if is_zh
-            else f"Pinned {seat_title} to {acct_lbl} (applies at next conversation boundary)"
+            else f"Pinned {seat_title} to {acct_lbl} (applies in place at next clean boundary)"
         )
     else:
         notice = (

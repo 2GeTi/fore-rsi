@@ -2416,11 +2416,13 @@ class BaseWorkflow(ABC):
         on_pause: Callable[[], None] | None = None,
         before_replace: Callable[[], Awaitable[None] | None] | None = None,
     ) -> bool:
-        """Single-owner quota-exhaustion decision: replace onto healthy backup (`True`) or pause in place (`False`).
+        """Single-owner quota-exhaustion decision: switch/replace onto healthy quota (`True`) or pause (`False`).
 
         Resolution flow:
             report_quota_exhausted(agent) (+ optional parent scheduler sync)
-                --> has_healthy_quota(required_roles, required_family=required_family)?
+                +-- same `(harness, model)` still healthy in place (account failover succeeded)
+                |     --> reload runtime credentials in place, keep original `agent_name`, return `True`
+                +-- has_healthy_quota(required_roles, required_family=required_family)?
                     +-- False --> run `on_pause()`, keep `agent` & saved member name in place,
                     |             save checkpoint, publish states, return `False`
                     +-- True  --> run `before_replace()`, `discard_member(..., forget_saved_name=True)`,
@@ -2431,6 +2433,25 @@ class BaseWorkflow(ABC):
             await self.agent_scheduler.report_quota_exhausted(reported_agent, reason=str(error))
         if sync_target_scheduler is not None:
             await sync_target_scheduler.sync_exhaustion_from(self.agent_scheduler)
+        if reported_agent is not None:
+            rep_harness = canonical_harness_name(reported_agent.agent_runtime.harness_name)
+            rep_model = reported_agent.agent_runtime.agent_config.model
+            same_model_healthy = not self.agent_scheduler.is_pair_exhausted(rep_harness, rep_model)
+            live_member_reusable = agent is None or (
+                not agent.agent_runtime.closed
+                and not self.agent_scheduler.is_agent_over_quota(agent)
+            )
+            if same_model_healthy and live_member_reusable:
+                if agent is not None:
+                    agent.agent_runtime.profile_reload_pending = True
+                    with suppress(OSError, RuntimeError, ValueError, CalledProcessError):
+                        await agent.agent_runtime.try_reload_mid_turn_credentials()
+                    self.set_harness_auth_required(agent.agent_runtime.harness_name, False)
+                    if agent.state == AgentState.QUOTA_EXHAUSTED:
+                        await agent.set_state(agent.idle_state)
+                self.save_checkpoint()
+                self.publish_agent_states()
+                return True
         if not self.agent_scheduler.has_healthy_quota(
             required_roles,
             required_family=required_family,
@@ -2801,7 +2822,7 @@ class BaseWorkflow(ABC):
         )
 
     async def _reconcile_idle_entry_or_coordinator_account(self, agent: BaseAgent) -> bool:
-        """Switch or refresh an idle `Coordinator` account with input courtesy and 4D heritage."""
+        """Switch or refresh an idle `Coordinator` account in place while preserving conversation ID."""
         runtime = agent.agent_runtime
         if (
             runtime.closed
@@ -2810,7 +2831,7 @@ class BaseWorkflow(ABC):
             or runtime.turn_active
             or runtime.is_operator_turn_busy()
             or bool(getattr(agent, "operator_rotation_in_flight", False))
-            or bool(getattr(agent, "_account_switch_rotation_in_flight", False))
+            or bool(getattr(agent, "_entry_handoff_in_flight", False))
         ):
             return False
 
@@ -2823,17 +2844,10 @@ class BaseWorkflow(ABC):
                 return False
             return await agent.dispatch_pending_entry_handoff_if_needed()
 
-        needs_acct_switch = agent.needs_boundary_seat_account_switch()
-        if needs_acct_switch:
+        if agent.needs_boundary_seat_account_switch():
             if await self._is_operator_typing_active(agent):
                 return False
-            if runtime.has_saved_conversation():
-                return await agent.execute_account_switch_rotation()
-            switched = await agent.apply_pending_seat_account_switch()
-            if runtime.sync_profile_reload_if_needed():
-                await agent.refresh_tools_if_needed()
-                return True
-            return switched
+            return await agent.apply_pending_seat_account_switch()
 
         if runtime.sync_profile_reload_if_needed():
             if await self._is_operator_typing_active(agent):

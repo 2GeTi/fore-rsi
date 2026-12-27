@@ -368,14 +368,7 @@ class ExperimentLeaseTable:
                     state = ExperimenterStep.CHECK_EXPERIMENTS
                     continue
                 if agent is not None and agent.needs_boundary_seat_account_switch():
-                    if agent.agent_runtime.has_saved_conversation():
-                        agent = await self._rotate_worker_agent_if_needed(
-                            worker_index,
-                            agent,
-                            at_node_boundary=True,
-                        )
-                    if agent is not None:
-                        await agent.apply_pending_seat_account_switch()
+                    await agent.apply_pending_seat_account_switch()
                 if worker_index > 0 and (
                     not self.runbook_ready
                     or self.deterministic.fault_reason is not None

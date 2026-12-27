@@ -27,7 +27,12 @@ from forersi.sessions.manager import (
     open_session_index,
     session_index_path,
 )
-from forersi.utils.paths import append_unique_lines, read_unique_lines, write_private_text
+from forersi.utils.paths import (
+    append_unique_lines,
+    is_link_or_junction,
+    read_unique_lines,
+    write_private_text,
+)
 from forersi.workflow_runtimes.session_location import owns_native_harness_storage
 
 __all__ = [
@@ -299,13 +304,25 @@ async def remove_codex_workflow_storage(
     in_session_thread_ids: list[str] = []
     external_records: list[tuple[str, str, str | None, str]] = []
     for row in records:
+        codex_home_raw, sqlite_home_raw, _, thread_id = row
         is_in_session_home = False
         with suppress(OSError):
+            codex_home_path = Path(codex_home_raw).expanduser()
+            resolved_codex_home = codex_home_path.resolve()
+            sqlite_inside = not sqlite_home_raw or Path(
+                sqlite_home_raw
+            ).expanduser().resolve().is_relative_to(resolved_workflow)
+            sessions_dir = codex_home_path / "sessions"
+            sessions_inside = not (
+                sessions_dir.exists() or is_link_or_junction(sessions_dir)
+            ) or sessions_dir.resolve().is_relative_to(resolved_workflow)
             is_in_session_home = (
-                Path(row[0]).expanduser().resolve().is_relative_to(resolved_workflow)
+                resolved_codex_home.is_relative_to(resolved_workflow)
+                and sqlite_inside
+                and sessions_inside
             )
         if is_in_session_home:
-            in_session_thread_ids.append(row[3])
+            in_session_thread_ids.append(thread_id)
         else:
             external_records.append(row)
 

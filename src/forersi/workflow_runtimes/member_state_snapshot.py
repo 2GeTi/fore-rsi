@@ -1028,7 +1028,11 @@ def _collect_session_oauth_pools_summary(
         pool = describe_session_oauth_pool(harness, session_directory)
         if not pool.enabled_profiles:
             continue
-        health = summarize_session_oauth_pool_health(harness, session_directory)
+        health = summarize_session_oauth_pool_health(
+            harness,
+            session_directory,
+            live_members=members,
+        )
         enabled_by_fp = {
             p.fingerprint: p.profile_id for p in pool.enabled_profiles if p.fingerprint
         }

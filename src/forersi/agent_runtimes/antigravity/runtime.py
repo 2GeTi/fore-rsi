@@ -574,8 +574,8 @@ class AntigravityAgentRuntime(AgentRuntime):
         except (OSError, ValueError):
             return
         adc_enabled = os.environ.get("AGY_ADC_AUTH", "").strip().lower() == "true"
+        host_gem = resolve_host_home() / ".gemini"
         if adc_enabled:
-            host_gem = resolve_host_home() / ".gemini"
             candidate_stores = (
                 host_gem / "antigravity-cli" / "conversations",
                 host_gem / "antigravity" / "conversations",
@@ -587,6 +587,7 @@ class AntigravityAgentRuntime(AgentRuntime):
                     self.resolve_member_oauth_profile_id(),
                 )
                 / "conversations",
+                host_gem / "antigravity-cli" / "conversations",
             )
         has_active_db = any(
             (store_dir / f"{saved_id}{suffix}").is_file()
@@ -596,14 +597,16 @@ class AntigravityAgentRuntime(AgentRuntime):
         if has_active_db:
             return
         owned_conv_dir = agy_member_conversations_dir(self.id_file) / saved_id
-        legacy_conv_dir = resolve_host_home() / ".gemini" / "antigravity" / "conversations"
-        had_prior_agy_conversation = owned_conv_dir.is_dir() or any(
+        legacy_conv_dir = host_gem / "antigravity" / "conversations"
+        had_materialized_transcript = (
+            owned_conv_dir / ".system_generated" / "logs" / "transcript.jsonl"
+        ).is_file() or any(
             (legacy_conv_dir / f"{saved_id}{suffix}").is_file() for suffix in (".db", ".pb")
         )
-        if not had_prior_agy_conversation:
+        if not owned_conv_dir.is_dir() and not had_materialized_transcript:
             return
-        if self.archive_active_id_file(saved_id):
-            self.pending_missing_session_briefing_reason = "account_profile_conversation_rotation"
+        if self.archive_active_id_file(saved_id) and had_materialized_transcript:
+            self.pending_missing_session_briefing_reason = "missing_local_session_store"
 
     async def open_headless_turn(self) -> bool:
         """Prepare PTY-less `agy --print --output-format stream-json` execution for background turns."""

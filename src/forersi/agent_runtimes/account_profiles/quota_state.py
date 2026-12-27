@@ -25,6 +25,8 @@ from forersi.workflow_runtimes.task_state import normalize_budget_harness_key
 
 from .inspection import (
     ISOLATED_PROFILE_HARNESSES,
+    agy_profile_credential_paths,
+    claude_account_file_for_dir,
     default_harness_config_dir,
     inspect_profile_directory,
     resolve_host_home,
@@ -32,7 +34,11 @@ from .inspection import (
 )
 
 __all__ = [
+    "AGY_3P_POOL_KEY",
+    "AGY_GEMINI_FLASH_POOL_KEY",
+    "AGY_GEMINI_PRO_POOL_KEY",
     "BURST_RATE_LIMIT_RE",
+    "GEMINI_FLASH_TIER_TOKENS",
     "GENERIC_QUOTA_EXCEEDED_RE",
     "GOOGLE_AI_ULTRA_MODELS",
     "GOOGLE_AI_ULTRA_POOL_KEY",
@@ -60,6 +66,10 @@ __all__ = [
 
 PROFILE_QUOTA_STATE_FILENAME = "quota_state.json"
 WILD_MODEL_KEY = "*"
+AGY_GEMINI_PRO_POOL_KEY = "antigravity-gemini-pro/*"
+AGY_GEMINI_FLASH_POOL_KEY = "antigravity-gemini-flash/*"
+AGY_3P_POOL_KEY = "antigravity-3p/*"
+GEMINI_FLASH_TIER_TOKENS: frozenset[str] = frozenset({"flash", "lite", "helium", "hydrogen"})
 GOOGLE_AI_ULTRA_POOL_KEY = "google-ai-ultra/*"
 GOOGLE_AI_ULTRA_MODELS: frozenset[str] = frozenset(
     {
@@ -269,22 +279,65 @@ def extract_quota_reset_hint(reason: str, *, now: float | None = None) -> str | 
     return format_compact_eta_seconds(epoch - base_now) if epoch and epoch > base_now else None
 
 
+def _is_agy_3p_model_key(model_key: str) -> bool:
+    """Return whether `model_key` belongs to Antigravity's third-party Claude (`3p-*`) pool."""
+    return (
+        model_key == AGY_3P_POOL_KEY
+        or "claude" in model_key
+        or model_key.startswith(("3p/", "3p-", "3p_", "anthropic/"))
+    )
+
+
+def _is_agy_gemini_flash_model_key(model_key: str) -> bool:
+    """Return whether `model_key` belongs to Antigravity's Gemini Flash/Lite/Helium/Hydrogen tier."""
+    tokens = set(re.findall(r"[a-z0-9]+", model_key))
+    return bool(tokens & GEMINI_FLASH_TIER_TOKENS)
+
+
 def resolve_quota_exhaustion_key(
     harness_key: str,
     model: str | None,
     *,
     runtime_model: str | None = None,
     reason: str = "",
+    auth_expired: bool = False,
 ) -> str:
     """Resolve the persisted per-profile exhaustion key from configured/live model and error text.
 
-    On Pi, all models served by `google-ai-ultra` share one per-account monthly allowance pool,
-    whether configured as `google-ai-ultra/<model>`, a bare slug (`gemini-4-carbon`), or omitted
-    (`model=None`) using the profile's default model.
+    Separates independent model-family quota pools on multi-family subscriptions (`antigravity`
+    Gemini Pro `gemini-pro-*` vs Gemini Flash `gemini-flash-*` vs third-party Claude `3p-*`, and
+    `pi` `google-ai-ultra/*` vs other providers) so hitting one bucket cools only that account's
+    matching bucket without cross-blocking sibling buckets. Maps `auth_expired=True` unconditionally
+    to `WILD_MODEL_KEY` (`'*'`) so expired OAuth grants rotate all seats sharing that account.
     """
+    if auth_expired:
+        return WILD_MODEL_KEY
     normalized = normalize_budget_harness_key(harness_key)
     configured_key = normalize_quota_model_key(model)
     live_key = normalize_quota_model_key(runtime_model) if runtime_model else ""
+    effective_key = (
+        live_key
+        if (configured_key == WILD_MODEL_KEY and live_key and live_key != WILD_MODEL_KEY)
+        else configured_key
+    )
+    if normalized == "antigravity":
+        if effective_key == WILD_MODEL_KEY:
+            lowered_reason = reason.lower()
+            reason_tokens = set(re.findall(r"[a-z0-9]+", lowered_reason))
+            if "claude" in lowered_reason or "anthropic" in lowered_reason or "3p" in reason_tokens:
+                return AGY_3P_POOL_KEY
+            if reason_tokens & GEMINI_FLASH_TIER_TOKENS:
+                return AGY_GEMINI_FLASH_POOL_KEY
+            return AGY_GEMINI_PRO_POOL_KEY
+        if _is_agy_3p_model_key(effective_key):
+            return AGY_3P_POOL_KEY
+        if "gemini" in effective_key or "gemma" in effective_key:
+            return (
+                AGY_GEMINI_FLASH_POOL_KEY
+                if _is_agy_gemini_flash_model_key(effective_key)
+                else AGY_GEMINI_PRO_POOL_KEY
+            )
+        return effective_key
     if normalized == "pi":
         if live_key.startswith("google/"):
             return live_key
@@ -297,9 +350,7 @@ def resolve_quota_exhaustion_key(
             or "google-ai-ultra" in lowered_reason
         ):
             return GOOGLE_AI_ULTRA_POOL_KEY
-        if configured_key == WILD_MODEL_KEY and live_key and live_key != WILD_MODEL_KEY:
-            return live_key
-    return configured_key
+    return effective_key
 
 
 def _strip_google_provider_slug(normalized_key: str) -> str | None:
@@ -315,11 +366,10 @@ def models_match_quota_key(configured_model: str | None, recorded_key: str) -> b
     """Return whether `recorded_key` blocks `configured_model` across wildcard, provider, and bare slugs."""
     recorded_normalized = normalize_quota_model_key(recorded_key)
     configured_normalized = normalize_quota_model_key(configured_model)
-    if recorded_normalized == WILD_MODEL_KEY or configured_normalized in (
-        WILD_MODEL_KEY,
-        recorded_normalized,
-    ):
+    if recorded_normalized == WILD_MODEL_KEY or configured_normalized == recorded_normalized:
         return True
+    if configured_normalized == WILD_MODEL_KEY:
+        return recorded_normalized not in (AGY_3P_POOL_KEY, AGY_GEMINI_FLASH_POOL_KEY)
     if provider_pool_matches_model(recorded_normalized, configured_normalized) or (
         provider_pool_matches_model(configured_normalized, recorded_normalized)
     ):
@@ -354,6 +404,45 @@ def _current_default_profile_identity(
     return ""
 
 
+def _profile_credential_mtime_ns(
+    normalized_harness: str,
+    profile_id: str,
+    *,
+    home: Path | None = None,
+) -> int:
+    """Return the latest `st_mtime_ns` across `profile_id`'s primary credential file(s), or `0`."""
+    resolved_home = resolve_host_home(home)
+    is_default = profile_id == "default"
+    config_dir = (
+        default_harness_config_dir(normalized_harness, home=resolved_home)
+        if is_default
+        else (
+            state_root_for_home(home)
+            / "account_profiles"
+            / normalized_harness
+            / "profiles"
+            / profile_id
+        )
+    )
+    if normalized_harness == "antigravity":
+        candidates = agy_profile_credential_paths(config_dir, is_default=is_default)
+    elif normalized_harness == "claude":
+        candidates = (
+            claude_account_file_for_dir(
+                resolved_home,
+                profile_dir=config_dir,
+                is_default=is_default,
+            ),
+        )
+    else:
+        candidates = (config_dir / "auth.json",)
+    latest = 0
+    for candidate in candidates:
+        with suppress(OSError):
+            latest = max(latest, candidate.stat().st_mtime_ns)
+    return latest
+
+
 def record_profile_quota_exhausted(
     harness_key: str,
     profile_id: str,
@@ -362,6 +451,7 @@ def record_profile_quota_exhausted(
     reason: str,
     resets_at: float | None,
     runtime_model: str | None = None,
+    auth_expired: bool = False,
     identity: str | None = None,
     home: Path | None = None,
     now: float | None = None,
@@ -391,6 +481,7 @@ def record_profile_quota_exhausted(
         model,
         runtime_model=runtime_model,
         reason=reason,
+        auth_expired=auth_expired,
     )
     prior_reset = (bucket.get(model_key) or {}).get("resets_at")
     valid_reset = valid_epoch(resets_at, after=base_now) or valid_epoch(prior_reset, after=base_now)
@@ -399,10 +490,17 @@ def record_profile_quota_exhausted(
         "resets_at": valid_reset,
         "reason": reason.strip()[:500],
     }
+    if auth_expired:
+        entry["auth_expired"] = True
+        entry["cred_mtime_ns"] = _profile_credential_mtime_ns(
+            normalized,
+            clean_profile,
+            home=home,
+        )
     if resolved_identity:
         entry["identity"] = resolved_identity
     bucket[model_key] = entry
-    if model is not None and not models_match_quota_key(model, model_key):
+    if not auth_expired and model is not None and not models_match_quota_key(model, model_key):
         bucket[normalize_quota_model_key(model)] = dict(entry)
     persist_quota_state(normalized, state, home=home)
     return valid_reset
@@ -416,6 +514,7 @@ def clear_profile_quota_exhaustion(
     exact_key: str | None = None,
     only_unknown_reset: bool = False,
     only_expired_reset: bool = False,
+    preserve_auth_expired: bool = False,
     max_exhausted_at: float | None = None,
     home: Path | None = None,
     now: float | None = None,
@@ -430,7 +529,8 @@ def clear_profile_quota_exhaustion(
             raw_reset = bucket[key].get("resets_at")
             exhausted_epoch = valid_epoch(bucket[key].get("exhausted_at"))
             if (
-                (exact_key is not None and key != exact_key)
+                (preserve_auth_expired and bucket[key].get("auth_expired") is True)
+                or (exact_key is not None and key != exact_key)
                 or (model is not None and not models_match_quota_key(model, key))
                 or (only_unknown_reset and raw_reset is not None)
                 or (
@@ -461,6 +561,7 @@ def profile_exhausted_models(
     harness_key: str,
     profile_id: str,
     *,
+    include_auth_expired: bool = True,
     now: float | None = None,
     home: Path | None = None,
 ) -> tuple[tuple[str, float | None], ...]:
@@ -474,8 +575,11 @@ def profile_exhausted_models(
     return tuple(
         (key, None if raw_reset is None else reset_epoch)
         for key in sorted(bucket)
-        if (raw_reset := bucket[key].get("resets_at")) is None
-        or (reset_epoch := valid_epoch(raw_reset, after=base_now)) is not None
+        if (include_auth_expired or bucket[key].get("auth_expired") is not True)
+        and (
+            (raw_reset := bucket[key].get("resets_at")) is None
+            or (reset_epoch := valid_epoch(raw_reset, after=base_now)) is not None
+        )
     )
 
 
@@ -570,6 +674,15 @@ def load_pruned_quota_state(
                 if exhausted_epoch is None or exhausted_epoch + 86400.0 <= now:
                     mutated = True
                     continue
+            if (
+                entry.get("auth_expired") is True
+                and isinstance(recorded_mtime := entry.get("cred_mtime_ns"), int)
+                and not isinstance(recorded_mtime, bool)
+                and _profile_credential_mtime_ns(normalized_harness, profile_id, home=home)
+                > recorded_mtime
+            ):
+                mutated = True
+                continue
             if profile_id == "default":
                 recorded_identity = str(entry.get("identity") or "").strip().lower()
                 if recorded_identity:
@@ -626,6 +739,24 @@ def provider_pool_matches_model(pool_key: str, model_key: str) -> bool:
     """Return whether a `<provider>/*` pool key matches `model_key` (qualified or bare plan slug)."""
     if not pool_key.endswith("/*"):
         return False
+    if pool_key in (AGY_GEMINI_PRO_POOL_KEY, "antigravity-gemini/*"):
+        return (
+            (
+                "gemini" in model_key
+                or "gemma" in model_key
+                or model_key.startswith(("google/", "google-ai-ultra/"))
+            )
+            and not _is_agy_gemini_flash_model_key(model_key)
+            and not _is_agy_3p_model_key(model_key)
+        )
+    if pool_key == AGY_GEMINI_FLASH_POOL_KEY:
+        return (
+            "gemini" in model_key
+            or "gemma" in model_key
+            or model_key.startswith(("google/", "google-ai-ultra/"))
+        ) and _is_agy_gemini_flash_model_key(model_key)
+    if pool_key == AGY_3P_POOL_KEY:
+        return _is_agy_3p_model_key(model_key)
     if model_key.startswith(pool_key[:-1]):
         return True
     if "/" not in model_key and (shared_models := PROVIDER_SHARED_POOL_MODELS.get(pool_key)):

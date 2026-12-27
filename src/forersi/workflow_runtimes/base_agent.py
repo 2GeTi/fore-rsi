@@ -18,10 +18,11 @@ from typing import TYPE_CHECKING, Any, ClassVar, Literal, overload
 from loguru import logger
 from pydantic import BaseModel
 
-from forersi.agent_runtimes import AgentTool, create_agent_runtime
+from forersi.agent_runtimes import AgentTool, canonical_harness_name, create_agent_runtime
 from forersi.agent_runtimes.account_profiles import (
     ISOLATED_PROFILE_HARNESSES,
     SIGNED_OUT_PROFILE_ID,
+    clear_profile_quota_exhaustion,
     record_profile_quota_exhausted,
 )
 from forersi.agent_runtimes.base_runtime import (
@@ -38,7 +39,6 @@ from forersi.agent_runtimes.session_profiles import (
     bind_member_session_oauth_lease,
     failover_member_oauth_profile,
     has_pending_seat_assignment_switch,
-    resolve_member_session_oauth_profile_id,
 )
 from forersi.agent_runtimes.tool_mcp import register_agent_tool
 from forersi.agent_runtimes.tool_output_folding import fold_oversized_mcp_result
@@ -311,7 +311,7 @@ class BaseAgent:
             workflow.set_harness_auth_required(self.agent_runtime.harness_name, required)
         )
         self.on_entry_activated: Callable[[], None] | None = None
-        self._account_switch_rotation_in_flight = False
+        self._entry_handoff_in_flight = False
         self.agent_runtime.on_entry_pane_activated = self.promote_paused_entry_state
         self.agent_runtime.ephemeral_subagent_count = lambda: self.active_ephemeral_subagents
         if not workflow.storage_abandoned:
@@ -323,31 +323,6 @@ class BaseAgent:
                     else None
                 ),
             )
-            if self.agent_runtime.has_saved_conversation():
-                self._latch_initial_saved_conversation_account()
-
-    def _latch_initial_saved_conversation_account(self) -> None:
-        """Record which OAuth profile owned an already-persisted conversation before resume."""
-        import json
-
-        prior_pid: str | None = None
-        states_path = self.base_workflow.runtime_directory / "agent_states.json"
-        if states_path.is_file():
-            with suppress(OSError, UnicodeError, json.JSONDecodeError):
-                loaded = json.loads(states_path.read_text(encoding="utf-8"))
-                raw_members = loaded.get("members") if isinstance(loaded, dict) else None
-                if isinstance(raw_members, list):
-                    for entry in raw_members:
-                        if (
-                            isinstance(entry, dict)
-                            and entry.get("workgroup") == self.workgroup.workgroup_name
-                            and entry.get("agent") == self.agent_name
-                            and isinstance(entry.get("account_profile"), str)
-                            and not entry["account_profile"].startswith("api_key:")
-                        ):
-                            prior_pid = entry["account_profile"].strip() or None
-                            break
-        self.agent_runtime.latch_conversation_oauth_profile(prior_pid)
 
     # ------------------------------------------------------------------
     # Read-only role queries, state properties, and inbox snapshots
@@ -1068,14 +1043,12 @@ class BaseAgent:
                 else self.get_full_name()
             )
             rotated_expired_auth = False
-            if SESSION_AUTH_EXPIRED_RE.search(detail):
+            if SESSION_AUTH_EXPIRED_RE.search(detail) or INVALID_API_KEY_RE.search(detail):
                 rotated_expired_auth = await self.try_rotate_expired_auth_profile(detail)
                 if not rotated_expired_auth:
                     self.base_workflow.set_harness_auth_required(
                         self.agent_runtime.harness_name, True
                     )
-            elif INVALID_API_KEY_RE.search(detail):
-                self.base_workflow.set_harness_auth_required(self.agent_runtime.harness_name, True)
             post_submit_quota_error: AgentQuotaExhaustedError | None = None
             if not rotated_expired_auth:
                 typed_error, _ = classify_turn_error(
@@ -1086,7 +1059,9 @@ class BaseAgent:
                     harness=self.agent_runtime.harness_name,
                 )
                 if isinstance(typed_error, AgentQuotaExhaustedError):
-                    if await self.agent_runtime.try_reload_mid_turn_credentials():
+                    if await self.agent_runtime.try_reload_mid_turn_credentials() or (
+                        await self.try_switch_quota_exhausted_account_in_place(str(typed_error))
+                    ):
                         self.base_workflow.set_harness_auth_required(
                             self.agent_runtime.harness_name, False
                         )
@@ -1243,8 +1218,11 @@ class BaseAgent:
             calls.outcome = "interrupted"
         if sent_this_attempt and self.agent_runtime.last_prompt_accepted:
             prompt_accepted = True
+        has_saved_after = self.agent_runtime.has_saved_conversation()
+        if not prompt_accepted or not has_saved_after:
+            self.restore_overflow_inbox(dispatched_inbox_for_overflow)
         dispatched_inbox_for_overflow.clear()
-        if not self.agent_runtime.has_saved_conversation():
+        if not has_saved_after:
             prompt_accepted = False
             active_prompt = initial_prompt
             settled_prompt_after_turn = initial_prompt
@@ -1384,16 +1362,20 @@ class BaseAgent:
                             continue
                         if sent_this_attempt and self.agent_runtime.last_prompt_accepted:
                             prompt_accepted = True
+                        has_saved_after = self.agent_runtime.has_saved_conversation()
+                        if not prompt_accepted or not has_saved_after:
+                            self.restore_overflow_inbox(dispatched_inbox_for_overflow)
                         dispatched_inbox_for_overflow.clear()
                         sent_this_attempt = False
-                        if not self.agent_runtime.has_saved_conversation():
+                        if not has_saved_after:
                             prompt_accepted = False
                             active_prompt = prompt
                         elif prompt_accepted:
                             active_prompt = (
-                                "Your previous turn was interrupted by a transient API or connection error. "
-                                "Inspect any processes or files already modified so nothing is duplicated, "
-                                "then continue from your existing context and finish the current step."
+                                "Your previous turn was interrupted mid-flight by a transient API "
+                                "fault or seamless account failover. Inspect any processes or files "
+                                "already modified so nothing is duplicated, then continue from your "
+                                "existing context and finish the current step."
                             )
         finally:
             self.finalize_foreground_turn(step, active_generation)
@@ -1465,7 +1447,9 @@ class BaseAgent:
             if self.post_submission_quota_error is not None:
                 pending_quota_error = self.post_submission_quota_error
                 self.post_submission_quota_error = None
-                if not await self.agent_runtime.try_reload_mid_turn_credentials():
+                if not await self.agent_runtime.try_reload_mid_turn_credentials() and not (
+                    await self.try_switch_quota_exhausted_account_in_place(str(pending_quota_error))
+                ):
                     await self.set_state(AgentState.QUOTA_EXHAUSTED)
                     raise pending_quota_error
                 self.base_workflow.set_harness_auth_required(self.agent_runtime.harness_name, False)
@@ -2056,7 +2040,9 @@ class BaseAgent:
             if isinstance(typed_error, AgentContextOverflowError):
                 raise typed_error from error
             if isinstance(typed_error, AgentQuotaExhaustedError):
-                if await self.agent_runtime.try_reload_mid_turn_credentials():
+                if await self.agent_runtime.try_reload_mid_turn_credentials() or (
+                    await self.try_switch_quota_exhausted_account_in_place(str(typed_error))
+                ):
                     self.base_workflow.set_harness_auth_required(
                         self.agent_runtime.harness_name, False
                     )
@@ -2065,7 +2051,7 @@ class BaseAgent:
                     if self.state != AgentState.RUNNING:
                         self.state = AgentState.READY
                     logger.info(
-                        "Detected mid-turn credential update on {}; retrying {} in place without pausing.",
+                        "Switched credentials in place on {}; continuing {} on the same conversation without retiring.",
                         self.agent_runtime.harness_name,
                         self.get_full_name(),
                     )
@@ -2133,17 +2119,61 @@ class BaseAgent:
             self.state = AgentState.READY
             return attempt, False
 
+    async def try_switch_quota_exhausted_account_in_place(self, reason: str) -> bool:
+        """Cool the exhausted account bucket and switch `self` in place onto another healthy pool account.
+
+        Preserves `self.agent_name` and the native `conversation_id` / `session_id` / `thread_id`
+        100% intact across all four CLI backends so same-model multi-account pools never retire
+        seats onto `-2/-3` generations or discard multi-turn conversation context.
+        """
+        if (
+            self.base_workflow.shutting_down
+            or self.agent_runtime.closed
+            or self.state in (AgentState.RETIRED, AgentState.FAILED)
+        ):
+            return False
+        target_profile_id = await self.agent_scheduler.try_failover_member_account_in_place(
+            self,
+            reason=reason,
+        )
+        attached_parent = getattr(self.base_workflow, "attached_parent", None)
+        if attached_parent is not None:
+            await attached_parent.agent_scheduler.sync_exhaustion_from(self.agent_scheduler)
+        if target_profile_id is None:
+            return False
+        self.agent_runtime.profile_reload_pending = True
+        try:
+            reloaded = await self.agent_runtime.try_reload_mid_turn_credentials()
+        except TURN_RUNTIME_EXCEPTIONS:
+            return False
+        if not reloaded:
+            return False
+        self.base_workflow.set_harness_auth_required(self.agent_runtime.harness_name, False)
+        self.base_workflow.publish_agent_states()
+        return True
+
     async def try_rotate_expired_auth_profile(self, detail: str) -> bool:
         """Fail over onto a healthy saved account profile when an isolated profile's login expires.
 
         Handles 7-day OAuth grant expirations (such as Pi `google-ai-ultra` reporting
         `Your Google AI Ultra plan sign-in is no longer valid. Run /login to sign in again.`)
         without wasting 75 seconds retrying the expired directory when healthy backup profiles
-        exist in the pool. Only records the expired profile in `quota_state.json` when a backup
-        profile takes over; re-authenticating the expired profile clears that marker automatically.
+        exist in the pool. Records whole-account `"*"` expiration in `quota_state.json` (migrating
+        all sibling seats sharing that account across every model family) strictly when a healthy
+        backup profile takes over; re-authenticating the expired profile clears that marker
+        automatically.
         """
+        if (
+            self.base_workflow.shutting_down
+            or self.agent_runtime.closed
+            or self.state in (AgentState.RETIRED, AgentState.FAILED)
+        ):
+            return False
         normalized = normalize_budget_harness_key(self.agent_runtime.harness_name)
-        if normalized not in ISOLATED_PROFILE_HARNESSES:
+        if (
+            normalized not in ISOLATED_PROFILE_HARNESSES
+            or self.agent_runtime.session_auth_mode() == "api_key"
+        ):
             return False
         launched = self.agent_runtime.launched_profile_stamp
         current_id = (
@@ -2155,48 +2185,62 @@ class BaseAgent:
             return False
         runtime_model = self.agent_runtime.model_selection()[0]
         target_model = runtime_model or self.agent_runtime.agent_config.model
-        now = time.time()
-        live_resolved = self.agent_runtime.resolve_member_oauth_profile_id()
-        target_profile_id: str | None = (
-            live_resolved
-            if (live_resolved != current_id and live_resolved != SIGNED_OUT_PROFILE_ID)
-            else None
+        session_dir = (
+            self.agent_scheduler.session_directory or self.agent_runtime.workflow_directory
         )
+        now = time.time()
         await asyncio.to_thread(
             record_profile_quota_exhausted,
             normalized,
             current_id,
             model=None,
-            runtime_model=runtime_model,
+            runtime_model=None,
             reason=detail,
             resets_at=None,
+            auth_expired=True,
             now=now,
         )
-        if target_profile_id is None:
-            backup = await asyncio.to_thread(
-                failover_member_oauth_profile,
+        backup = await asyncio.to_thread(
+            failover_member_oauth_profile,
+            normalized,
+            session_dir,
+            self.workgroup.workgroup_name,
+            self.agent_name,
+            exhausted_profile_id=current_id,
+            model=target_model,
+            now=now,
+        )
+        if backup is None:
+            await asyncio.to_thread(
+                clear_profile_quota_exhaustion,
                 normalized,
-                self.agent_runtime.workflow_directory,
-                self.workgroup.workgroup_name,
-                self.agent_name,
-                exhausted_profile_id=current_id,
-                model=target_model,
+                current_id,
+                exact_key="*",
+                max_exhausted_at=now,
                 now=now,
             )
-            if backup is None:
-                return False
-            target_profile_id = backup.profile_id
-        self.agent_runtime.sync_profile_reload_if_needed()
+            return False
+        target_profile_id = backup.profile_id
+
+        for member in (
+            *self.agent_scheduler.active_agents,
+            *self.agent_scheduler.dormant_agents,
+        ):
+            if canonical_harness_name(member.agent_runtime.harness_name) == normalized:
+                member.agent_runtime.sync_profile_reload_if_needed()
+        self.agent_runtime.profile_reload_pending = True
         try:
-            reconnected = await self.agent_runtime.reconnect(initial_state=AgentState.READY.value)
+            reloaded = await self.agent_runtime.try_reload_mid_turn_credentials()
         except TURN_RUNTIME_EXCEPTIONS:
             return False
-        if not reconnected:
+        if not reloaded:
             return False
         self.base_workflow.set_harness_auth_required(self.agent_runtime.harness_name, False)
         if not self.agent_runtime.has_saved_conversation():
             self.clear_prompt_observation_state()
-        self.state = AgentState.READY
+        if self.state != AgentState.RUNNING:
+            self.state = AgentState.READY
+        self.base_workflow.publish_agent_states()
         logger.info(
             "Rotated {} account from {} to {} after session sign-in expired on {}",
             normalized,
@@ -2879,8 +2923,6 @@ class BaseAgent:
 
     async def refresh_tools_if_needed(self) -> bool:
         """Reconnect the live CLI in place when MCP tools, runtime config, or account profile changed."""
-        if self.agent_runtime.needs_cross_account_conversation_rotation():
-            return False
         self.agent_runtime.sync_profile_reload_if_needed()
         profile_reload_pending = self.agent_runtime.profile_reload_pending
         config_restart_pending = self.agent_runtime.config_restart_pending
@@ -2935,7 +2977,7 @@ class BaseAgent:
         return False
 
     def needs_boundary_seat_account_switch(self) -> bool:
-        """Return `True` when this seat's target OAuth profile differs from its active lease or saved conversation."""
+        """Return `True` when a deferred explicit UI/CLI seat assignment awaits a clean boundary."""
         runtime = self.agent_runtime
         if (
             runtime.closed
@@ -2947,38 +2989,21 @@ class BaseAgent:
         if normalized not in ISOLATED_PROFILE_HARNESSES or runtime.session_auth_mode() == "api_key":
             return False
         model = runtime.model_selection()[0] or runtime.agent_config.model
-        if has_pending_seat_assignment_switch(
+        return has_pending_seat_assignment_switch(
             normalized,
             runtime.workflow_directory,
             self.workgroup.workgroup_name,
             self.agent_name,
             default_model=model,
-        ):
-            return True
-        if not runtime.has_saved_conversation():
-            return False
-        conv_pid = runtime.conversation_oauth_profile_id
-        if not conv_pid or conv_pid == SIGNED_OUT_PROFILE_ID:
-            return False
-        desired_pid = resolve_member_session_oauth_profile_id(
-            normalized,
-            runtime.workflow_directory,
-            self.workgroup.workgroup_name,
-            self.agent_name,
-            default_model=model,
-        )
-        return bool(
-            desired_pid and desired_pid != SIGNED_OUT_PROFILE_ID and desired_pid != conv_pid
         )
 
     async def apply_pending_seat_account_switch(self) -> bool:
-        """Apply any deferred user seat-account assignment once this member has no saved conversation."""
+        """Apply any deferred seat-account assignment in place while preserving conversation ID."""
         runtime = self.agent_runtime
         if (
             runtime.closed
             or self.base_workflow.shutting_down
             or self.state in (AgentState.RETIRED, AgentState.FAILED)
-            or runtime.has_saved_conversation()
         ):
             return False
         model = runtime.model_selection()[0] or runtime.agent_config.model
@@ -2991,7 +3016,7 @@ class BaseAgent:
         )
         if not pending_pin and not runtime.has_pending_credential_reload():
             return False
-        bound_pid = await asyncio.to_thread(
+        await asyncio.to_thread(
             bind_member_session_oauth_lease,
             runtime.harness_name,
             runtime.workflow_directory,
@@ -3000,14 +3025,15 @@ class BaseAgent:
             default_model=model,
             allow_idle_ignition=True,
         )
-        runtime.latch_conversation_oauth_profile(bound_pid)
         changed = runtime.sync_profile_reload_if_needed() or pending_pin
+        if runtime.profile_reload_pending:
+            await self.refresh_tools_if_needed()
         if changed:
             self.base_workflow.publish_agent_states()
         return changed
 
-    def build_account_switch_handoff_briefing(self) -> Turn1Briefing:
-        """Build a Class-1 four-dimensional `Turn1Briefing` for a cross-account Coordinator switch."""
+    def build_store_recovery_handoff_briefing(self) -> Turn1Briefing:
+        """Build a Class-1 four-dimensional `Turn1Briefing` when a relocated store lacks its `.db`."""
         verified: list[VerifiedFact] = []
         intent_file = self.base_workflow.shared_directory / "operator_intent.md"
         if intent_file.is_file():
@@ -3020,7 +3046,7 @@ class BaseAgent:
         return Turn1Briefing(
             kind="boundary",
             clarified_stage_goal=(
-                "Seamless Coordinator continuation on the newly bound OAuth account. Use the "
+                "Seamless Coordinator continuation after missing local store recovery. Use the "
                 "verbatim chronological user prompts, recent visible dialogue window, and live "
                 "session ledgers below as your authoritative state anchor."
             ),
@@ -3031,7 +3057,7 @@ class BaseAgent:
             verified_code_and_env_facts=tuple(verified),
             invariants_and_acceptance=(
                 TURN1_DISK_VERIFICATION_CONTRACT,
-                "Post one short natural sentence confirming the switched account window is ready.",
+                "Post one short natural sentence confirming the recovered window is ready.",
             ),
         )
 
@@ -3039,7 +3065,7 @@ class BaseAgent:
         """Anchor a freshly rebound live entry pane with its armed four-dimensional `Turn1Briefing`."""
         runtime = self.agent_runtime
         if (
-            self._account_switch_rotation_in_flight
+            self._entry_handoff_in_flight
             or runtime.closed
             or self.base_workflow.shutting_down
             or self.state in (AgentState.RETIRED, AgentState.FAILED)
@@ -3054,67 +3080,25 @@ class BaseAgent:
                 reason=missing_reason,
                 role=self.role_name,
                 planned=True,
-                briefing=self.build_account_switch_handoff_briefing(),
+                briefing=self.build_store_recovery_handoff_briefing(),
             )
         if not has_pending_turn1_briefing(self):
             return False
-        self._account_switch_rotation_in_flight = True
+        self._entry_handoff_in_flight = True
         try:
             await self.run_unstructured_turn(
-                "Your Coordinator seat switched to a new account in a fresh conversation window to "
-                "protect prompt caches and preserve context. Read the Dimension-1 immediate shift "
-                "heritage file (and Dimension-2 cumulative seat lineage file when multi-shift) "
-                "listed at the top of your Turn-1 briefing in full via `read_file`, verify "
-                "`shared/operator_intent.md` and any Coordinator register on disk, and post one "
-                "short natural sentence letting the user know the new account window is ready.",
+                "Your Coordinator seat opened a fresh conversation window after local session "
+                "store recovery. Read the Dimension-1 immediate shift heritage file (and "
+                "Dimension-2 cumulative seat lineage file when multi-shift) listed at the top of "
+                "your Turn-1 briefing in full via `read_file`, verify `shared/operator_intent.md` "
+                "and any Coordinator register on disk, and post one short natural sentence "
+                "letting the user know the window is ready.",
                 step="coordinator_handoff",
             )
             self.base_workflow.publish_agent_states()
             return True
         finally:
-            self._account_switch_rotation_in_flight = False
-
-    async def execute_account_switch_rotation(
-        self,
-        *,
-        dispatch_anchor_turn: bool | None = None,
-    ) -> bool:
-        """Archive an old-account Coordinator conversation, bind the new account, and arm 4D heritage."""
-        runtime = self.agent_runtime
-        if (
-            self._account_switch_rotation_in_flight
-            or runtime.closed
-            or self.base_workflow.shutting_down
-            or self.state in (AgentState.RETIRED, AgentState.FAILED)
-        ):
-            return False
-        self._account_switch_rotation_in_flight = True
-        had_live_pane = not runtime.dormant and runtime.has_live_pane_process()
-        try:
-            with suppress(OSError, ValueError, sqlite3.Error):
-                self.base_workflow.record_member_turn_usage(self)
-            briefing = self.build_account_switch_handoff_briefing()
-            reset_ok = await self.reset_conversation(allow_operator_chat_reset=True)
-            if not reset_ok and runtime.has_saved_conversation():
-                return False
-            write_pending_turn1_briefing(
-                self.base_workflow.workflow_runtime_directory,
-                self.get_full_name(),
-                kind="boundary",
-                reason="seat_account_switch",
-                role=self.role_name,
-                planned=True,
-                briefing=briefing,
-            )
-        finally:
-            self._account_switch_rotation_in_flight = False
-
-        should_dispatch = had_live_pane if dispatch_anchor_turn is None else dispatch_anchor_turn
-        if should_dispatch:
-            await self.dispatch_pending_entry_handoff_if_needed()
-        else:
-            self.base_workflow.publish_agent_states()
-        return True
+            self._entry_handoff_in_flight = False
 
     async def close(self, *, retire: bool = True) -> None:
         """Retire, yield, or pause the agent, close its native runtime, and release its scheduler slot."""

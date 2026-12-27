@@ -1009,22 +1009,7 @@ class LeadCheckerPoolWorkflow[
         )
         self.set_saved_lead_agent_name(lead.agent_name)
         if lead.needs_boundary_seat_account_switch():
-            if not lead.agent_runtime.has_saved_conversation():
-                await lead.apply_pending_seat_account_switch()
-            elif await self.rotate_lead_if_needed(
-                lead,
-                allow_active_worktree_relay=(self.workflow_name == "sidecar-watchdog"),
-                at_node_boundary=True,
-            ):
-                lead = await self.ensure_role_member(
-                    workspace_id,
-                    workgroup_name=self.lead_workgroup_name,
-                    role_cls=self.lead_role_cls,
-                    peer_workgroup_name=self.checker_workgroup_name,
-                    peer_cls=self.checker_role_cls,
-                    saved_name=self.saved_lead_agent_name,
-                )
-                self.set_saved_lead_agent_name(lead.agent_name)
+            await lead.apply_pending_seat_account_switch()
         return cast("LeadT", lead)
 
     async def ensure_checker_member(self, workspace_id: str) -> CheckerT:

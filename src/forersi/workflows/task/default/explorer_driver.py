@@ -437,15 +437,6 @@ class ExplorerPoolDriver:
                     and slot.active_item_id is None
                     and agent.needs_boundary_seat_account_switch()
                 ):
-                    if (
-                        agent.agent_runtime.has_saved_conversation()
-                        and await self._rotate_slot_agent_if_needed(
-                            slot,
-                            agent,
-                            at_node_boundary=True,
-                        )
-                    ):
-                        agent = await self.ensure_slot_agent(slot, workspace_id)
                     await agent.apply_pending_seat_account_switch()
             except AgentQuotaExhaustedError as quota_err:
                 startup_agent = (

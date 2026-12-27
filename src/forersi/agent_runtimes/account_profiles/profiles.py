@@ -577,6 +577,12 @@ def import_desktop_agy_account(
                 write_private_bytes(target_dir / AGY_FILE_TOKEN_FILENAME, unified_bytes)
             except OSError:
                 return None
+        clear_profile_quota_exhaustion(
+            "antigravity",
+            matched.profile_id,
+            exact_key="*",
+            home=home,
+        )
         if activate and not activate_account_profile("antigravity", matched.profile_id, home=home):
             return None
         refreshed = list_account_profiles("antigravity", home=home)

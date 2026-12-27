@@ -9,7 +9,6 @@ import json
 import os
 import re
 import secrets
-import shutil
 import subprocess
 import time
 import tomllib
@@ -20,8 +19,9 @@ from pathlib import Path
 from forersi.utils.paths import (
     is_link_or_junction,
     link_directory,
+    link_or_copy_shared_file,
+    merge_and_link_shared_subdir,
     remove_directory_tree,
-    replace_path,
     unlink_link_or_junction,
     write_private_bytes,
     write_private_text,
@@ -227,12 +227,20 @@ def resolve_profile_config_dir(
     if normalized in ISOLATED_PROFILE_HARNESSES:
         effective_id = resolve_effective_profile_id(normalized, profile_id, home)
         if effective_id == SIGNED_OUT_PROFILE_ID:
-            return ensure_signed_out_directory(normalized, home=home)
+            return _ensure_signed_out_directory(normalized, home=home)
         isolated_dir = isolated_profiles_directory(normalized, home=home) / effective_id
         if effective_id != "default" and is_promoted_profile_dir(isolated_dir):
             resolved_isolated = isolated_dir.resolve()
             sync_isolated_profile_links(normalized, resolved_isolated, default_dir)
             return resolved_isolated
+    if normalized == "antigravity":
+        for conv_subdir in ("conversations", "brain"):
+            with suppress(OSError):
+                (default_dir / conv_subdir).mkdir(mode=0o700, parents=True, exist_ok=True)
+    elif normalized == "codex":
+        for session_subdir in ("sessions", "archived_sessions"):
+            with suppress(OSError):
+                (default_dir / session_subdir).mkdir(mode=0o700, parents=True, exist_ok=True)
     return default_dir
 
 
@@ -265,7 +273,7 @@ def harness_launch_environment_overrides(
             return {env_var: ambient}
         return {env_var: None} if normalized == "claude" else {env_var: str(default_dir)}
     target_dir = (
-        ensure_signed_out_directory(normalized, home=resolved_home)
+        _ensure_signed_out_directory(normalized, home=resolved_home)
         if effective_id == SIGNED_OUT_PROFILE_ID
         else resolve_profile_config_dir(normalized, effective_id, home=resolved_home)
     )
@@ -390,11 +398,9 @@ def ensure_agy_onboarding_complete(profile_dir: Path) -> None:
     `onboarding.json` untouched.
     """
     onboarding_path = profile_dir / "cache" / "onboarding.json"
-    if onboarding_path.is_file():
+    if onboarding_path.is_file() and not onboarding_path.is_symlink():
         return
     with suppress(OSError):
-        if onboarding_path.is_symlink():
-            onboarding_path.unlink(missing_ok=True)
         write_private_text(
             onboarding_path,
             json.dumps({"onboardingComplete": True}, indent=2) + "\n",
@@ -465,6 +471,9 @@ def ensure_agy_wrapper_home(
                         link_or_copy_shared_file(target, entry)
 
     profile_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if not is_signed_out:
+        default_dir = default_harness_config_dir("antigravity", home=real_home)
+        sync_isolated_profile_links("antigravity", profile_dir, default_dir)
     with suppress(OSError):
         link_directory(gem_wrap / "antigravity-cli", profile_dir.resolve(), replace_stale=True)
     return wrapper_home
@@ -481,30 +490,32 @@ def sync_isolated_profile_links(harness_key: str, profile_dir: Path, default_dir
     if harness_key == "antigravity":
         for conv_subdir in ("conversations", "brain"):
             with suppress(OSError):
-                _merge_and_link_shared_subdir(
+                merge_and_link_shared_subdir(
                     profile_dir / conv_subdir,
                     default_dir / conv_subdir,
                 )
         shared_dirs = ("builtin", "plugin_bin", "plugin_cli_shims", "plugin_data")
-        sync_sanitized_agy_settings(profile_dir / "settings.json", default_dir / "settings.json")
+        _sync_sanitized_agy_settings(profile_dir / "settings.json", default_dir / "settings.json")
         ensure_agy_onboarding_complete(profile_dir)
     elif harness_key == "codex":
         for session_subdir in ("sessions", "archived_sessions"):
             with suppress(OSError):
-                _merge_and_link_shared_subdir(
+                merge_and_link_shared_subdir(
                     profile_dir / session_subdir,
                     default_dir / session_subdir,
                 )
         shared_dirs = ("skills", "rules", "memories", "memories_v2", "plugins", "packages")
         shared_files = ("AGENTS.md", "hooks.json", "herdr-agent-state.sh")
-        sync_codex_config_toml(profile_dir / "config.toml", default_dir / "config.toml")
+        _sync_codex_config_toml(profile_dir / "config.toml", default_dir / "config.toml")
     elif harness_key == "pi":
         shared_dirs = ("bin", "skills", "extensions", "prompts")
         shared_files = ("settings.json", "models.json", "models-store.json", "trust.json")
     elif harness_key == "claude":
         shared_dirs = ("skills", "hooks", "plugins", "agents", "commands")
         shared_files = ("CLAUDE.md",)
-        sync_sanitized_claude_settings(profile_dir / "settings.json", default_dir / "settings.json")
+        _sync_sanitized_claude_settings(
+            profile_dir / "settings.json", default_dir / "settings.json"
+        )
     for name in shared_dirs:
         if (default_dir / name).is_dir():
             with suppress(OSError):
@@ -515,7 +526,7 @@ def sync_isolated_profile_links(harness_key: str, profile_dir: Path, default_dir
                 link_or_copy_shared_file(profile_dir / name, default_dir / name)
 
 
-def sync_sanitized_agy_settings(target_path: Path, source_path: Path) -> None:
+def _sync_sanitized_agy_settings(target_path: Path, source_path: Path) -> None:
     """Mirror non-API-key Antigravity `settings.json` keys so isolated OAuth profiles stay active."""
     if not (parsed := read_json_dict(source_path)):
         with suppress(OSError):
@@ -528,13 +539,15 @@ def sync_sanitized_agy_settings(target_path: Path, source_path: Path) -> None:
     }
     formatted = json.dumps(sanitized, indent=2, ensure_ascii=False) + "\n"
     with suppress(OSError):
-        if target_path.is_symlink():
-            target_path.unlink(missing_ok=True)
-        if not target_path.is_file() or target_path.read_text(encoding="utf-8") != formatted:
+        if (
+            not target_path.is_file()
+            or target_path.is_symlink()
+            or target_path.read_text(encoding="utf-8") != formatted
+        ):
             write_private_text(target_path, formatted)
 
 
-def sync_codex_config_toml(target_path: Path, source_path: Path) -> None:
+def _sync_codex_config_toml(target_path: Path, source_path: Path) -> None:
     """Link `config.toml`, or keep a fresh file-store override when `source_path` uses `keyring`/`auto`."""
     if not source_path.is_file():
         with suppress(OSError):
@@ -543,21 +556,23 @@ def sync_codex_config_toml(target_path: Path, source_path: Path) -> None:
     with suppress(OSError, UnicodeError, tomllib.TOMLDecodeError):
         raw_toml = source_path.read_text(encoding="utf-8")
         if tomllib.loads(raw_toml).get("cli_auth_credentials_store") in ("keyring", "auto"):
-            if target_path.is_symlink():
-                target_path.unlink(missing_ok=True)
             rewritten = re.sub(
                 r'(?m)^(\s*cli_auth_credentials_store\s*=\s*)["\'](?:keyring|auto)["\']',
                 r'\1"file"',
                 raw_toml,
             )
-            if not target_path.is_file() or target_path.read_text(encoding="utf-8") != rewritten:
+            if (
+                not target_path.is_file()
+                or target_path.is_symlink()
+                or target_path.read_text(encoding="utf-8") != rewritten
+            ):
                 write_private_text(target_path, rewritten)
             return
     with suppress(OSError):
         link_or_copy_shared_file(target_path, source_path)
 
 
-def sync_sanitized_claude_settings(target_path: Path, source_path: Path) -> None:
+def _sync_sanitized_claude_settings(target_path: Path, source_path: Path) -> None:
     """Mirror non-secret Claude `settings.json` keys so isolated OAuth profiles are not shadowed."""
     if not (parsed := read_json_dict(source_path)):
         with suppress(OSError):
@@ -574,30 +589,12 @@ def sync_sanitized_claude_settings(target_path: Path, source_path: Path) -> None
             sanitized.pop("env", None)
     formatted = json.dumps(sanitized, indent=2, ensure_ascii=False) + "\n"
     with suppress(OSError):
-        if target_path.is_symlink():
-            target_path.unlink(missing_ok=True)
-        if not target_path.is_file() or target_path.read_text(encoding="utf-8") != formatted:
+        if (
+            not target_path.is_file()
+            or target_path.is_symlink()
+            or target_path.read_text(encoding="utf-8") != formatted
+        ):
             write_private_text(target_path, formatted)
-
-
-def link_or_copy_shared_file(link_path: Path, source_file: Path) -> None:
-    """Symlink `link_path -> source_file` (replacing stale copies), falling back to a refreshed copy on Windows `1314`."""
-    resolved_source = source_file.resolve()
-    if link_path.is_symlink():
-        with suppress(OSError):
-            if link_path.resolve() == resolved_source:
-                return
-        link_path.unlink(missing_ok=True)
-    try:
-        if link_path.is_file():
-            link_path.unlink()
-        link_path.symlink_to(resolved_source)
-    except OSError as error:
-        if os.name != "nt" or getattr(error, "winerror", None) != 1314:
-            raise
-        source_bytes = resolved_source.read_bytes()
-        if not link_path.is_file() or link_path.read_bytes() != source_bytes:
-            write_private_bytes(link_path, source_bytes)
 
 
 def harness_profiles_root(harness_key: str, *, home: Path | None = None) -> Path:
@@ -607,7 +604,7 @@ def harness_profiles_root(harness_key: str, *, home: Path | None = None) -> Path
     )
 
 
-def ensure_signed_out_directory(
+def _ensure_signed_out_directory(
     normalized_harness: str,
     *,
     home: Path | None = None,
@@ -662,7 +659,7 @@ def _agy_launch_environment_overrides(
         return overrides
 
     target_dir = (
-        ensure_signed_out_directory("antigravity", home=host_home)
+        _ensure_signed_out_directory("antigravity", home=host_home)
         if effective_id == SIGNED_OUT_PROFILE_ID
         else resolve_profile_config_dir("antigravity", effective_id, home=host_home)
     )
@@ -740,51 +737,6 @@ def _observed_profile_fingerprint_ns(
     changed_ns = max(marker_ns, latest_file_ns, time.time_ns())
     _ACTIVE_FINGERPRINT_STAMP[cache_key] = (fingerprint, changed_ns)
     return changed_ns
-
-
-def _merge_directory_contents(source_dir: Path, target_dir: Path) -> None:
-    """Non-destructively merge entries from `source_dir` into `target_dir` before linking."""
-    target_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-    for child in list(source_dir.iterdir()):
-        dest = target_dir / child.name
-        if is_link_or_junction(child):
-            if not dest.exists() and not is_link_or_junction(dest):
-                with suppress(OSError):
-                    link_directory(dest, child.resolve())
-            unlink_link_or_junction(child)
-        elif child.is_dir():
-            if not dest.exists() and not is_link_or_junction(dest):
-                shutil.move(str(child), str(dest))
-            else:
-                if dest.is_dir():
-                    _merge_directory_contents(child, dest)
-                remove_directory_tree(child, ignore_errors=True)
-        else:
-            if not dest.exists() and not is_link_or_junction(dest):
-                shutil.move(str(child), str(dest))
-            else:
-                with suppress(OSError):
-                    if dest.is_file() and child.stat().st_size > dest.stat().st_size:
-                        replace_path(child, dest)
-                    else:
-                        child.unlink(missing_ok=True)
-
-
-def _merge_and_link_shared_subdir(profile_subdir: Path, canonical_dir: Path) -> None:
-    """Rescue any real `profile_subdir` contents into `canonical_dir` and bind a shared link."""
-    canonical_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-    resolved_canonical = canonical_dir.resolve()
-    if is_link_or_junction(profile_subdir):
-        with suppress(OSError):
-            if profile_subdir.resolve() == resolved_canonical:
-                return
-        unlink_link_or_junction(profile_subdir)
-    elif profile_subdir.is_dir():
-        _merge_directory_contents(profile_subdir, resolved_canonical)
-        remove_directory_tree(profile_subdir, ignore_errors=True)
-    elif profile_subdir.exists():
-        profile_subdir.unlink(missing_ok=True)
-    link_directory(profile_subdir, resolved_canonical, replace_stale=True)
 
 
 def _unlink_direct_links(directory: Path) -> None:

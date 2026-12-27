@@ -517,13 +517,6 @@ def check_boundary_rotation_due(
     )
     if agent.role_name == "Checker" or any(blocked) or agent.state.value in ("retired", "failed"):
         return None
-    if (
-        at_node_boundary
-        and not agent.active_usage_node_ids()
-        and rt.has_saved_conversation()
-        and agent.needs_boundary_seat_account_switch()
-    ):
-        return "seat_account_switch"
     decision = agent.evaluate_window_lifecycle_decision(
         expected_wait_seconds=expected_wait_seconds,
         at_node_boundary=at_node_boundary,

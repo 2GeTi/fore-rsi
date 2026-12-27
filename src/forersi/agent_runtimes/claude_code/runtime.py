@@ -487,7 +487,11 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                     if had_subs and self.on_model_selection_changed is not None:
                         self.on_model_selection_changed()
                     await asyncio.to_thread(self.sync_headless_transcript, profile)
-                    if self.headless_preempt_requested and self.conversation_id is not None:
+                    if (
+                        self.headless_preempt_requested
+                        or result_error is not None
+                        or (process.returncode or 0) != 0
+                    ) and self.conversation_id is not None:
                         owned_path = (
                             session_directory(self.get_agent_file_path(""))
                             / f"{self.conversation_id}.jsonl"

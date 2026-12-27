@@ -180,9 +180,9 @@ _UNRECOGNIZED_MODEL_TOKEN_RE = re.compile(
 )
 _AGENT_LABEL_MODEL_RE = re.compile(r"\(([^()\s]+)\)\s*$")
 TRANSIENT_CONTINUATION_PROMPT = (
-    "Your previous turn was interrupted by a transient API or connection error. "
-    "Inspect any processes, files, or tool state already created in this turn so nothing is duplicated, "
-    "then complete the required tool submission for the instructions above."
+    "Your previous turn was interrupted mid-flight by a transient API fault or seamless account "
+    "failover. Inspect any processes, files, or tool state already created in this turn so "
+    "nothing is duplicated, then complete the required tool submission for the instructions above."
 )
 
 
