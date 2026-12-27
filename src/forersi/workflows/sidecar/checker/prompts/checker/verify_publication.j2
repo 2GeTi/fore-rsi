@@ -20,8 +20,9 @@ Shared reference-frame files on disk (open before author prose):
 
 ### Candidate `#{{ cand.exploration_id }}`: `{{ cand.name }}`
 - Review scope: {{ cand.review_scope }}; requested `adopted_conditions`: {{ cand.requested_adopted_conditions }}
-- Isolated verification checkout: `{{ cand.checkout_path }}`
-{% if cand.parent_coordinates %}- Parent & baseline coordinates: {{ cand.parent_coordinates | join("; ") }}
+{% if cand.is_isolated_checkout %}- Isolated verification checkout: `{{ cand.checkout_path }}`
+{% else %}- Live source checkout (read-only; write any probe tempfiles under `/tmp` only): `{{ cand.checkout_path }}`
+{% endif %}{% if cand.parent_coordinates %}- Parent & baseline coordinates: {{ cand.parent_coordinates | join("; ") }}
 {% endif %}{% if cand.changed_files_summary %}- Changed files ({{ cand.changed_files_summary }}):
 {% if cand.changed_file_coordinates %}{% for row in cand.changed_file_coordinates %}  - {{ row }}
 {% endfor %}{% endif %}{% endif %}- Raw `artifacts/`: `{{ cand.artifacts_dir }}` ({{ cand.artifacts_inventory }})

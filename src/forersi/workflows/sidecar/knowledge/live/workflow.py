@@ -8,11 +8,13 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import ClassVar
+
+from loguru import logger
 
 from forersi.agent_runtimes.saved_transcript import (
     discover_saved_members,
@@ -86,6 +88,9 @@ class ProactiveScoutPlan:
         return bool(self.trigger_signatures)
 
 
+_MAX_UNAPPROVED_CURATION_ATTEMPTS = 2
+
+
 class SidecarKnowledgeLiveWorkflow(
     KnowledgeWorkflowBase[SidecarKnowledgeLiveCheckpoint, KnowledgeAgent]
 ):
@@ -127,6 +132,13 @@ class SidecarKnowledgeLiveWorkflow(
         self.active_workspace_id = ""
         self.attached_ready = asyncio.Event()
         self.attached_close_event = asyncio.Event()
+        self.on_operator_interrupt: Callable[[], None] | None = None
+
+    def notify_operator_interrupt(self) -> None:
+        """Wake standalone polling or forward attached steering interrupts to `AttachedKnowledgeLiveSidecar`."""
+        super().notify_operator_interrupt()
+        if self.on_operator_interrupt is not None:
+            self.on_operator_interrupt()
 
     def enqueue_scout_focus(self, focus: str) -> bool:
         """Persist an explicit blind-spot scouting focus if not already pending or completed."""
@@ -156,11 +168,13 @@ class SidecarKnowledgeLiveWorkflow(
         target_dir = self.resolve_target_session_dir()
         db_file = target_dir / EXPLORATIONS_DIR_NAME / EXPLORATION_DB_FILENAME
         last_unapproved_batch: tuple[str, ...] = ()
+        saw_target_stopped = False
         while (
             not self.shutting_down
             and not self.stop_requested.is_set()
             and not self.task.should_stop
         ):
+            self.operator_interrupt.clear()
             rec = WorkflowRunner.read_workflow_session(target_dir)
             target_live = isinstance(rec, dict) and rec.get("state") == WorkflowState.RUNNING.value
             items: list[ExplorationItem] = []
@@ -169,6 +183,14 @@ class SidecarKnowledgeLiveWorkflow(
                     lambda: ExplorationPool(target_dir, read_only=True).list()
                 )
             settled_ids = collect_settled_empirical_node_ids(items)
+            if (
+                items
+                and not settled_ids
+                and not target_live
+                and self.checkpoint.curation_turn_number == 0
+                and not self.checkpoint.processed_node_ids
+            ):
+                settled_ids = collect_settled_empirical_node_ids(items, include_reused=True)
             unprocessed = [
                 nid for nid in settled_ids if nid not in set(self.checkpoint.processed_node_ids)
             ]
@@ -176,6 +198,10 @@ class SidecarKnowledgeLiveWorkflow(
                 target_dir if target_dir.is_dir() else self.session_directory
             )
             interval = cadence.knowledge_curation_interval
+            has_steering = bool(
+                (self.checkpoint.pending_feedback or "").strip()
+                or "team_message_received" in self.checkpoint.pending_wake_reasons
+            )
             net_state = await asyncio.to_thread(probe_network_reachability)
             scout_plan = await asyncio.to_thread(
                 evaluate_proactive_scout_plan,
@@ -195,7 +221,8 @@ class SidecarKnowledgeLiveWorkflow(
                 and unprocessed_key != last_unapproved_batch
                 and (len(unprocessed) >= interval or not target_live)
             )
-            if batch_due or scout_plan.should_scout:
+            if batch_due or scout_plan.should_scout or has_steering:
+                saw_target_stopped = False
                 outcome = await self.curate_live_turn(
                     workspace_id,
                     batch_node_ids=(
@@ -209,12 +236,23 @@ class SidecarKnowledgeLiveWorkflow(
                     scout_plan=scout_plan,
                 )
                 last_unapproved_batch = () if outcome.approved else unprocessed_key
-                if not target_live:
-                    return
-                continue
+                if outcome.approved or scout_plan.should_scout or not target_live:
+                    continue
             if not target_live:
-                return
-            await asyncio.sleep(2.0)
+                if saw_target_stopped:
+                    return
+                saw_target_stopped = True
+                continue
+            saw_target_stopped = False
+            with suppress(TimeoutError):
+                await asyncio.wait_for(
+                    self.wait_for_first_signal(
+                        self.operator_interrupt.wait(),
+                        self.stop_requested.wait(),
+                        self.task.wait_for_stop(),
+                    ),
+                    timeout=2.0,
+                )
 
     async def curate_live_turn(
         self,
@@ -277,6 +315,10 @@ class SidecarKnowledgeLiveWorkflow(
             register_lines.append(
                 "- Requested blind-spot focus: " + " | ".join(active_scout.explicit_focuses)
             )
+        if not register_lines:
+            register_lines.append(
+                "- Newly settled empirical batch: none (operator-steered curation pass)"
+            )
         register_lines.extend(
             (
                 f"- Previously processed empirical nodes: `{len(self.checkpoint.processed_node_ids)}`",
@@ -305,33 +347,44 @@ class SidecarKnowledgeLiveWorkflow(
             evidence_paths=tuple(merged_evidence),
             register_lines=tuple(register_lines),
         )
-        ckpt_dirty = False
-        if outcome.approved:
+        async with self._steering_lock:
+            self.checkpoint.pending_wake_reasons.clear()
             seen_nodes = set(self.checkpoint.processed_node_ids)
-            for nid in clean_batch:
-                if nid not in seen_nodes:
-                    self.checkpoint.processed_node_ids.append(nid)
-                    seen_nodes.add(nid)
-                    ckpt_dirty = True
+            if outcome.approved:
+                for nid in clean_batch:
+                    self.checkpoint.failed_node_attempts.pop(nid, None)
+                    if nid not in seen_nodes:
+                        self.checkpoint.processed_node_ids.append(nid)
+                        seen_nodes.add(nid)
+            else:
+                for nid in clean_batch:
+                    attempts = self.checkpoint.failed_node_attempts.get(nid, 0) + 1
+                    if attempts >= _MAX_UNAPPROVED_CURATION_ATTEMPTS:
+                        self.checkpoint.failed_node_attempts.pop(nid, None)
+                        if nid not in seen_nodes:
+                            self.checkpoint.processed_node_ids.append(nid)
+                            seen_nodes.add(nid)
+                        logger.warning(
+                            "Advancing live knowledge watermark past #{} after {} unapproved curation attempts.",
+                            nid,
+                            attempts,
+                        )
+                    else:
+                        self.checkpoint.failed_node_attempts[nid] = attempts
 
-        seen_sigs = set(self.checkpoint.scouted_trigger_signatures)
-        for sig in active_scout.trigger_signatures:
-            if sig not in seen_sigs:
-                self.checkpoint.scouted_trigger_signatures.append(sig)
-                seen_sigs.add(sig)
-                ckpt_dirty = True
+            seen_sigs = set(self.checkpoint.scouted_trigger_signatures)
+            for sig in active_scout.trigger_signatures:
+                if sig not in seen_sigs:
+                    self.checkpoint.scouted_trigger_signatures.append(sig)
+                    seen_sigs.add(sig)
 
-        if active_scout.explicit_focuses:
-            consumed = set(active_scout.explicit_focuses)
-            remaining_focuses = [
-                foc
-                for foc in self.checkpoint.pending_scout_focuses
-                if normalize_scout_focus(foc) not in consumed
-            ]
-            if remaining_focuses != self.checkpoint.pending_scout_focuses:
-                self.checkpoint.pending_scout_focuses = remaining_focuses
-                ckpt_dirty = True
-        if ckpt_dirty:
+            if active_scout.explicit_focuses:
+                consumed = set(active_scout.explicit_focuses)
+                self.checkpoint.pending_scout_focuses = [
+                    foc
+                    for foc in self.checkpoint.pending_scout_focuses
+                    if normalize_scout_focus(foc) not in consumed
+                ]
             self.save_checkpoint()
         await self.rotate_lead_if_needed(agent)
         return outcome

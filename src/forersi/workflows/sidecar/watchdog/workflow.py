@@ -28,7 +28,10 @@ from forersi.workflow_runtimes.knowledge import (
     load_snapshotted_session_knowledge,
     session_knowledge_snapshots_root,
 )
-from forersi.workflow_runtimes.knowledge_store import KnowledgeStore
+from forersi.workflow_runtimes.knowledge_store import (
+    KnowledgeStore,
+    list_knowledge_companion_files,
+)
 from forersi.workflow_runtimes.lead_checker_workflow import LeadCheckerPoolWorkflow
 from forersi.workflow_runtimes.metric_comparisons import FRONTIER_BRIEF_FILENAME
 from forersi.workflow_runtimes.pool_handoff import (
@@ -400,6 +403,28 @@ class SidecarWatchdogWorkflow(
         inner_dir = self.resolve_managed_inner_session_dir(target_root)
         skills_dir, target_skills = self.target_session_skills(target_root, inner_dir=inner_dir)
         kbs_dir, target_kbs = self.target_session_knowledge(target_root, inner_dir=inner_dir)
+        target_kb_entries: list[dict[str, Any]] = []
+        for kb in target_kbs:
+            comp_files = list_knowledge_companion_files(kb.directory)
+            kb_root_resolved = kb.directory.resolve()
+            rel_comp_files = tuple(
+                (
+                    comp_file.resolve().relative_to(kb_root_resolved).as_posix()
+                    if comp_file.resolve().is_relative_to(kb_root_resolved)
+                    else comp_file.resolve().as_posix()
+                )
+                for comp_file in comp_files[:12]
+            )
+            target_kb_entries.append(
+                {
+                    "slug": kb.slug,
+                    "directory": kb.directory,
+                    "index_path": kb.index_path,
+                    "description": kb.description,
+                    "companion_files": rel_comp_files,
+                    "companion_total": len(comp_files),
+                }
+            )
         intent_path = operator_intent_file_path(target_root)
         local_intent = operator_intent_file_path(self.session_directory)
         local_intent_path = (
@@ -474,6 +499,7 @@ class SidecarWatchdogWorkflow(
             "target_session_skills": target_skills,
             "target_session_skills_directory": skills_dir,
             "target_session_knowledge": target_kbs,
+            "target_session_knowledge_entries": tuple(target_kb_entries),
             "target_session_knowledge_directory": kbs_dir,
             "exploration_policy": policy,
             "max_inflight_syntheses": policy.max_inflight_syntheses,
@@ -617,14 +643,6 @@ class SidecarWatchdogWorkflow(
         if self.attached_parent is not None and isinstance(agent, AuditorAgent):
             return resolve_attached_watchdog_extra_tools(self.attached_parent, agent)
         return super().extra_role_tools(agent)
-
-    def notify_team_message_received(self, *, direct: bool, urgent: bool) -> None:
-        """Wake attached `Watchdog` immediately when teammates send a direct or urgent message."""
-        if not (direct or urgent):
-            return
-        if "team_message_received" not in self.checkpoint.pending_wake_reasons:
-            self.checkpoint.pending_wake_reasons.append("team_message_received")
-        self.notify_operator_interrupt()
 
     async def sync_from_attached_parent(self) -> None:
         """Synchronize `TaskRevision`, `Watchdog` allocations, exhaustion, extra tools, and overlay prompts."""

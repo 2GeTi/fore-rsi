@@ -13,7 +13,8 @@ from contextlib import suppress
 from pathlib import Path
 from typing import ClassVar, Literal
 
-from forersi.agent_runtimes import canonical_harness_name
+from forersi.agent_runtimes import canonical_harness_name, find_saved_member_harnesses
+from forersi.agent_runtimes.usage_store import resolve_canonical_member_target
 from forersi.config import WorkflowConfig
 from forersi.reporting import BASELINE_ID
 from forersi.utils.paths import prune_covered_directories
@@ -25,7 +26,13 @@ from forersi.workflow_runtimes.task import (
     check_team_backends_ready,
     find_unpriced_budget_models,
 )
-from forersi.workflow_runtimes.turn1_briefing import KickDirective, Turn1Briefing, VerifiedFact
+from forersi.workflow_runtimes.turn1_briefing import (
+    KickDirective,
+    Turn1Briefing,
+    VerifiedFact,
+    write_pending_turn1_briefing,
+)
+from forersi.workflow_runtimes.turn_errors import snapshot_git_workspace_patch
 from forersi.workflow_runtimes.watchdog_reports import WatchdogReports
 from forersi.workflow_runtimes.workspace_patches import archive_retired_workspace
 from forersi.workflow_runtimes.workspace_provisioning import (
@@ -430,29 +437,34 @@ class ForersiMaintainWorkflow(
     ) -> list[str]:
         """Deliver `Watchdog` guidance via queued `inbox` or urgent `preempt_and_steer`."""
         delivered: list[str] = []
-        woke_sleeping_maintainer = False
-        group = self.workgroups.workgroups_by_name.get(self.lead_workgroup_name)
-        if group is None:
-            return delivered
+        queued_for_next_turn = False
+        group = self.workgroups.ensure(self.lead_workgroup_name)
+        live_members = tuple(
+            m
+            for m in group.members_of_role(MaintainerAgent)
+            if not m.agent_runtime.closed
+            and m.state not in (AgentState.RETIRED, AgentState.FAILED)
+            and m.role_name in self.watchdog_preemptable_role_names
+        )
+        members_by_full = {m.get_full_name(): m for m in live_members}
+        saved_names = self.saved_workgroup_member_names(self.lead_workgroup_name)
+        saved_by_full = {
+            f"{self.lead_workgroup_name}/{short_name}": short_name
+            for short_name in saved_names
+            if f"{self.lead_workgroup_name}/{short_name}" not in members_by_full
+        }
         root_wf = self.team_root_workflow()
         for raw_target, text in steers.items():
             target = raw_target.strip().strip("\"'`").strip()
-            member = next(
-                (
-                    m
-                    for m in group.members_of_role(MaintainerAgent)
-                    if m.role_name in self.watchdog_preemptable_role_names
-                    and target in (m.get_full_name(), m.agent_name)
-                ),
-                None,
-            )
+            matched_full = resolve_canonical_member_target(target, tuple(members_by_full))
+            member = members_by_full.get(matched_full) if matched_full is not None else None
             if member is not None:
                 full_name = member.get_full_name()
                 if preempt:
                     steered_in_turn = await member.preempt_and_steer(text, sender=sender)
                     delivered.append(full_name)
                     if not steered_in_turn:
-                        woke_sleeping_maintainer = True
+                        queued_for_next_turn = True
                 else:
                     root_wf.shared_docs.append_message(
                         sender=sender,
@@ -468,10 +480,30 @@ class ForersiMaintainWorkflow(
                         recipient=full_name,
                     ):
                         delivered.append(full_name)
-                        if member.state != AgentState.RUNNING:
-                            woke_sleeping_maintainer = True
-        if woke_sleeping_maintainer:
-            self.operator_interrupt.set()
+                        queued_for_next_turn = True
+                continue
+
+            if not preempt and saved_by_full:
+                resolved_saved = resolve_canonical_member_target(target, tuple(saved_by_full))
+                if resolved_saved is not None:
+                    saved_short = saved_by_full[resolved_saved]
+                    root_wf.shared_docs.append_message(
+                        sender=sender,
+                        scope="member",
+                        audience=resolved_saved,
+                        message=text,
+                    )
+                    group.stash_saved_inbox(
+                        saved_short,
+                        [{"sender": sender, "message": text, "recipient": resolved_saved}],
+                    )
+                    delivered.append(resolved_saved)
+                    queued_for_next_turn = True
+        if queued_for_next_turn:
+            if "watchdog_queued_steer" not in self.checkpoint.pending_wake_reasons:
+                self.checkpoint.pending_wake_reasons.append("watchdog_queued_steer")
+            self.save_checkpoint()
+            self.notify_operator_interrupt()
         return delivered
 
     async def execute_watchdog_kick(
@@ -487,25 +519,36 @@ class ForersiMaintainWorkflow(
         """Execute `<1s` `kick_and_respawn` on `Maintainer` when `Watchdog` flags Priority-0 drift."""
         _ = requires_restudy
         target = target_member.strip().strip("\"'`").strip()
-        group = self.workgroups.workgroups_by_name.get(self.lead_workgroup_name)
-        if group is None:
-            return False
-        member = next(
-            (
-                m
-                for m in group.members_of_role(MaintainerAgent)
-                if m.role_name in self.watchdog_preemptable_role_names
-                and target in (m.get_full_name(), m.agent_name)
-            ),
-            None,
+        group = self.workgroups.ensure(self.lead_workgroup_name)
+        live_members = tuple(
+            m
+            for m in group.members_of_role(MaintainerAgent)
+            if not m.agent_runtime.closed
+            and m.state not in (AgentState.RETIRED, AgentState.FAILED)
+            and m.role_name in self.watchdog_preemptable_role_names
         )
+        members_by_full = {m.get_full_name(): m for m in live_members}
+        matched_full = resolve_canonical_member_target(target, tuple(members_by_full))
+        member = members_by_full.get(matched_full) if matched_full is not None else None
+        saved_short: str | None = None
         if member is None:
-            return False
+            saved_names = self.saved_workgroup_member_names(self.lead_workgroup_name)
+            saved_by_full = {
+                f"{self.lead_workgroup_name}/{short_name}": short_name for short_name in saved_names
+            }
+            resolved_saved = resolve_canonical_member_target(target, tuple(saved_by_full))
+            if resolved_saved is None:
+                return False
+            saved_short = saved_by_full[resolved_saved]
 
         cid = (
             (
-                (member.current_execution.candidate_id if member.current_execution else None)
-                or member.active_candidate_id
+                (
+                    member.current_execution.candidate_id
+                    if (member is not None and member.current_execution)
+                    else None
+                )
+                or (member.active_candidate_id if member is not None else None)
                 or self.checkpoint.active_candidate_id
                 or ""
             )
@@ -568,6 +611,50 @@ class ForersiMaintainWorkflow(
                             )
                         }
                     )
+
+        if member is None:
+            assert saved_short is not None
+            prior_full = f"{self.lead_workgroup_name}/{saved_short}"
+            if preserve_node:
+                if snapshot_ws and archive_patch:
+                    await asyncio.to_thread(
+                        snapshot_git_workspace_patch,
+                        Path(snapshot_ws),
+                        Path(archive_patch),
+                        base_checkout=Path(base_ws) if base_ws else None,
+                        base_git_commit=base_commit,
+                    )
+                self.checkpoint.pending_cycle_state.clear()
+                if cid and cid != BASELINE_ID:
+                    with suppress(FileNotFoundError):
+                        if self.exploration_pool.get(cid).status == "pending_confirmation":
+                            self.exploration_pool.update(cid, status="exploring")
+            else:
+                await self._retire_kicked_candidate(None, reason=reason, sender=sender)
+            next_short = saved_short
+            if find_saved_member_harnesses(
+                self.session_directory,
+                self.lead_workgroup_name,
+                saved_short,
+            ):
+                next_short = group.allocate_successor_member_name(saved_short)
+                if moved_inbox := group.saved_inboxes.pop(saved_short, None):
+                    group.stash_saved_inbox(next_short, moved_inbox, prepend=True)
+            self.set_saved_lead_agent_name(next_short)
+            group.saved_agent_names[MaintainerAgent.role_name] = next_short
+            write_pending_turn1_briefing(
+                self.workflow_runtime_directory,
+                f"{self.lead_workgroup_name}/{next_short}",
+                kind=briefing.kind,
+                reason=reason,
+                role=MaintainerAgent.role_name,
+                slot_reserved=True,
+                briefing=briefing,
+                ledger_member=prior_full,
+            )
+            self.save_checkpoint()
+            self.operator_interrupt.set()
+            return True
 
         kicked = await member.kick_and_respawn(
             KickDirective(
@@ -773,17 +860,22 @@ class ForersiMaintainWorkflow(
 
     async def _retire_kicked_candidate(
         self,
-        member: MaintainerAgent,
+        member: MaintainerAgent | None,
         *,
         reason: str,
         sender: str,
     ) -> None:
         """Archive and retire a poisoned candidate worktree on `kick_disposition='reset_and_retire'`."""
-        cid = (member.active_candidate_id or self.checkpoint.active_candidate_id or "").strip()
+        cid = (
+            (member.active_candidate_id if member is not None else None)
+            or self.checkpoint.active_candidate_id
+            or ""
+        ).strip()
         self.checkpoint.pending_cycle_state.clear()
         self.checkpoint.completed_slice_ids.clear()
         self.checkpoint.active_candidate_id = None
-        member.active_candidate_id = None
+        if member is not None:
+            member.active_candidate_id = None
         if cid and cid != BASELINE_ID:
             with suppress(FileNotFoundError):
                 cand = self.exploration_pool.get(cid)

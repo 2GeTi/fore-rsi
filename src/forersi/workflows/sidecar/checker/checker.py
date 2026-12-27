@@ -25,6 +25,7 @@ from forersi.workflow_runtimes.knowledge_store import (
     IGNORED_KNOWLEDGE_ASSET_NAMES,
     LOCAL_OVERLAY_SNAPSHOT_PREFIX,
     KnowledgeTurnDiff,
+    cleanup_knowledge_bytecode_artifacts,
 )
 from forersi.workflow_runtimes.lead_checker_workflow import (
     steer_lead_member_tool,
@@ -249,16 +250,27 @@ class CoordinatorAgent(BaseCoordinatorAgent):
         self,
         task_submission: TaskSubmissionInput = None,
         submission_file: SubmissionFileInput = None,
+        target_session: str | None = None,
         *,
         workflow: SidecarCheckerWorkflow,
-    ) -> dict[str, int]:
-        """Submit or update the standalone blind-verification task."""
-        return await submit_lead_checker_task(
+    ) -> dict[str, object]:
+        """Submit or update the standalone blind-verification task and validate `target_session`."""
+        resolved_target = workflow.validate_standalone_target_session(
+            explicit_target=target_session,
+            task_submission=task_submission,
+            submission_file=submission_file,
+        )
+        if resolved_target is not None:
+            workflow.checkpoint.target_session = str(resolved_target)
+        result = await submit_lead_checker_task(
             task_submission,
             submission_file,
             workflow=workflow,
             role_guidance="Allocate `Checker` quota >= 1.",
         )
+        if resolved_target is not None:
+            return {**result, "target_session": str(resolved_target)}
+        return dict(result)
 
     async def steer_checker(
         self,
@@ -423,7 +435,12 @@ class CheckerAgent(BaseAgent):
                 empty="none (stepping-stone / infrastructure / external-floor parity candidate)",
                 code=True,
             )
-            claim_file = write_candidate_author_claim_file(claims_dir, spec=spec, item=item)
+            claim_file = write_candidate_author_claim_file(
+                claims_dir,
+                spec=spec,
+                item=item,
+                agent_name=self.agent_name,
+            )
             diff_coords = collect_candidate_diff_coordinates(pool, item, checkout)
             artifacts_inventory = summarize_artifacts_inventory(artifacts_dir)
             candidate_entries.append(
@@ -433,6 +450,7 @@ class CheckerAgent(BaseAgent):
                     "review_scope": mode_txt,
                     "requested_adopted_conditions": req_conds,
                     "checkout_path": checkout,
+                    "is_isolated_checkout": spec.verification_workspace is not None,
                     "parent_coordinates": diff_coords["parent_coordinates"],
                     "changed_files_summary": diff_coords["changed_files_summary"],
                     "changed_file_coordinates": diff_coords["changed_file_coordinates"],
@@ -526,7 +544,10 @@ class CheckerAgent(BaseAgent):
                         agent=self,
                         step=self.publication_tools.step,
                     )
-                await self.workflow.commit_consumed_steering_feedback(steering_feedback)
+                await self.workflow.commit_consumed_steering_feedback(
+                    steering_feedback,
+                    checker=self,
+                )
                 return request.verdict
             finally:
                 self.temporary_bound_node_ids = prior_bound
@@ -547,6 +568,22 @@ class CheckerAgent(BaseAgent):
             request = _ReferenceReviewRequest()
             self._active_reference_request = request
             try:
+                claims_dir = self.workflow.workflow_runtime_directory / "author_claims"
+                claims_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+                safe_agent = (
+                    "".join(ch if ch.isalnum() or ch in "-_." else "-" for ch in self.agent_name)
+                    or "checker"
+                )
+                claim_file = (claims_dir / f"reference-adoption-{safe_agent}.md").resolve()
+                write_private_text(
+                    claim_file,
+                    (
+                        "# Untrusted `--reference` Frontier Adoption Plan to Falsify\n\n"
+                        "Inspect the primary `--reference` checkouts, raw `artifacts/`, and task "
+                        "constraints on disk first before reading this proposed adoption summary.\n\n"
+                        f"{plan_summary.strip() or '(none supplied)'}\n"
+                    ),
+                )
                 intent_path = operator_intent_file_path(target_dir)
                 standards = ", ".join(
                     f"`{p}`" for p in resolve_principle_paths(("eval", "code_review", "oversight"))
@@ -562,7 +599,7 @@ class CheckerAgent(BaseAgent):
                         "steering_feedback": steering_feedback,
                         "standards_text": standards,
                         "reference_frame_items": collect_shared_reference_frame_paths(target_dir),
-                        "plan_summary": plan_summary,
+                        "claim_file_path": claim_file,
                         "tool": "submit_reference_check",
                     },
                 )
@@ -580,7 +617,10 @@ class CheckerAgent(BaseAgent):
                         agent=self,
                         step=self.reference_tools.step,
                     )
-                await self.workflow.commit_consumed_steering_feedback(steering_feedback)
+                await self.workflow.commit_consumed_steering_feedback(
+                    steering_feedback,
+                    checker=self,
+                )
                 return request.decision
             finally:
                 if self._active_reference_request is request:
@@ -602,7 +642,11 @@ class CheckerAgent(BaseAgent):
             try:
                 claims_dir = self.workflow.workflow_runtime_directory / "author_claims"
                 claims_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-                claim_file = (claims_dir / f"knowledge-{spec.mode}-claim.md").resolve()
+                safe_agent = (
+                    "".join(ch if ch.isalnum() or ch in "-_." else "-" for ch in self.agent_name)
+                    or "checker"
+                )
+                claim_file = (claims_dir / f"knowledge-{spec.mode}-{safe_agent}-claim.md").resolve()
                 write_private_text(
                     claim_file,
                     (
@@ -612,7 +656,7 @@ class CheckerAgent(BaseAgent):
                         f"{spec.author_summary.strip() or '(none supplied)'}\n"
                     ),
                 )
-                diff_file = (claims_dir / f"knowledge-{spec.mode}-turn.diff").resolve()
+                diff_file = (claims_dir / f"knowledge-{spec.mode}-{safe_agent}-turn.diff").resolve()
                 write_private_text(diff_file, (spec.turn_diff.unified_diff or "").rstrip() + "\n")
                 standards = ", ".join(
                     f"`{p}`"
@@ -670,11 +714,23 @@ class CheckerAgent(BaseAgent):
                         agent=self,
                         step=self.knowledge_tools.step,
                     )
-                await self.workflow.commit_consumed_steering_feedback(steering_feedback)
+                await self.workflow.commit_consumed_steering_feedback(
+                    steering_feedback,
+                    checker=self,
+                )
                 return request.verdict
             finally:
                 if self._active_knowledge_request is request:
                     self._active_knowledge_request = None
+                await asyncio.to_thread(
+                    cleanup_knowledge_bytecode_artifacts,
+                    spec.target_knowledge_dir,
+                )
+                if spec.overlay_knowledge_dir is not None and spec.overlay_knowledge_dir.is_dir():
+                    await asyncio.to_thread(
+                        cleanup_knowledge_bytecode_artifacts,
+                        spec.overlay_knowledge_dir,
+                    )
 
     def refresh_system_prompt(self, *, exploration_id: str | None = None) -> None:
         """Render `common/system.j2` + `checker/system.j2` across active overlay/parent prompt roots."""
@@ -833,10 +889,14 @@ def write_candidate_author_claim_file(
     *,
     spec: PublicationCandidateSpec,
     item: ExplorationItem,
+    agent_name: str = "checker",
 ) -> Path:
     """Persist untrusted author claim headline and post-run causal notes to disk outside Turn 1."""
+    safe_agent = (
+        "".join(ch if ch.isalnum() or ch in "-_." else "-" for ch in agent_name) or "checker"
+    )
     safe_id = "".join(ch if ch.isalnum() or ch in "-_." else "-" for ch in spec.exploration_id)
-    claim_path = (claims_dir / f"candidate-{safe_id or 'item'}.md").resolve()
+    claim_path = (claims_dir / f"candidate-{safe_agent}-{safe_id or 'item'}.md").resolve()
     sections = [
         f"# Untrusted Author Submission to Falsify: Candidate `#{spec.exploration_id}` (`{item.name}`)",
         "",

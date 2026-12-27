@@ -587,7 +587,7 @@ def _render_bound_template(
         elif var_name in shape.attr_map:
             context[var_name] = shape.attr_map[var_name]
         elif var_name in shape.numeric_vars or var_name.endswith(
-            ("_number", "_count", "_index", "_rounds", "_streak")
+            ("_number", "_count", "_index", "_rounds", "_streak", "_total")
         ):
             context[var_name] = 1
         elif var_name in shape.list_vars or var_name.endswith(_LIST_ATTR_SUFFIXES):
@@ -868,7 +868,9 @@ def _record_getattr_shape(
             cur_map[part] = _ProbedAttrDict(".".join(chain[: depth + 1]))
         cur_map = cur_map[part]
     leaf = chain[-1]
-    if leaf in {"cost", "budget", "line", "revision", "number"}:
+    if leaf in {"cost", "budget", "line", "revision", "number"} or leaf.endswith(
+        ("_number", "_count", "_index", "_rounds", "_streak", "_total")
+    ):
         leaf_def: Any = 1
     elif chain in sliced_chains or leaf.endswith(_LIST_ATTR_SUFFIXES):
         leaf_def = [f"<{'_'.join(chain)}_item>"]
@@ -913,8 +915,16 @@ def _build_loop_placeholder(var_name: str, attr_paths: set[str]) -> list[Any]:
             if not isinstance(entry.get(top_k), dict):
                 entry[top_k] = _ProbedAttrDict(top_k)
             entry[top_k][sub_k] = f"<{top_k}.{sub_k}>"
+        elif ap in {"cost", "budget", "line", "revision", "number"} or ap.endswith(
+            ("_number", "_count", "_index", "_rounds", "_streak", "_total")
+        ):
+            entry.setdefault(ap, 1)
+        elif ap == "target_modules":
+            entry.setdefault(ap, ["module.py"])
+        elif ap.endswith(_LIST_ATTR_SUFFIXES):
+            entry.setdefault(ap, [f"<{ap}_item>"])
         else:
-            entry.setdefault(ap, ["module.py"] if ap == "target_modules" else f"<{ap}>")
+            entry.setdefault(ap, f"<{ap}>")
     return [entry] if attr_paths else [f"<{var_name}_item>"]
 
 

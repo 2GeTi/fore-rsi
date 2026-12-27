@@ -36,6 +36,7 @@ from forersi.workflow_runtimes.exploration_pool import (
     ExplorationPool,
     collect_workspace_code_footprint,
 )
+from forersi.workflow_runtimes.knowledge_store import list_knowledge_companion_files
 from forersi.workflow_runtimes.shared_docs import (
     CODEBASE_HOTSPOTS_FILENAME,
     SHARED_DIR_NAME,
@@ -895,6 +896,7 @@ def collect_pool_register_state(
 def build_and_persist_working_register(
     session_directory: Path,
     *,
+    target_session_directory: Path | None = None,
     active_step: str | None = None,
     active_member: str | None = None,
     compaction_events: int = 0,
@@ -911,11 +913,15 @@ def build_and_persist_working_register(
     """Overwrite `<session>/runtime/registers/<seat>.md` in place with live non-compressed truths."""
     resolved = session_directory.expanduser().resolve()
     target_session = (
-        resolved.parents[1]
-        if not (resolved / SHARED_DIR_NAME).is_dir()
-        and resolved.parent.name == "subworkflows"
-        and (resolved.parents[1] / SHARED_DIR_NAME).is_dir()
-        else resolved
+        target_session_directory.expanduser().resolve()
+        if target_session_directory is not None
+        else (
+            resolved.parents[1]
+            if not (resolved / SHARED_DIR_NAME).is_dir()
+            and resolved.parent.name == "subworkflows"
+            and (resolved.parents[1] / SHARED_DIR_NAME).is_dir()
+            else resolved
+        )
     )
     shared_dir = target_session / SHARED_DIR_NAME
     if items is not None:
@@ -927,7 +933,15 @@ def build_and_persist_working_register(
                 resolved_items = ExplorationPool(target_session, read_only=True).list()
 
     goal, constraint_lines = read_task_goal_and_constraints(target_session)
-    intent_ptr = build_operator_intent_pointer_lines(target_session)
+    if not goal and target_session != resolved:
+        goal, local_constraints = read_task_goal_and_constraints(resolved)
+        if not constraint_lines:
+            constraint_lines = local_constraints
+    intent_ptr = [
+        *(build_operator_intent_pointer_lines(resolved) if target_session != resolved else ()),
+        *build_operator_intent_pointer_lines(target_session),
+    ]
+    intent_ptr = list(dict.fromkeys(intent_ptr))
     dead_ends, footprint_lines, resolved_ws = collect_pool_register_state(
         target_session, resolved_items, active_workspace_override=active_workspace
     )
@@ -983,6 +997,51 @@ def build_and_persist_working_register(
     if agent_notes:
         lines.extend(["\n## Agent / Maintainer Live Scratch Register", agent_notes])
 
+    knowledge_anchor_lines: list[str] = []
+    kb_roots: list[tuple[str, Path]] = []
+    seen_kb_roots: set[Path] = set()
+
+    def _register_kb_root(label: str, path: Path) -> None:
+        resolved_kb = path.resolve()
+        if resolved_kb not in seen_kb_roots:
+            seen_kb_roots.add(resolved_kb)
+            kb_roots.append((label, resolved_kb))
+
+    scan_sessions: tuple[tuple[str, Path], ...] = (
+        (("", target_session), ("local:", resolved))
+        if resolved != target_session
+        else (("", target_session),)
+    )
+    for prefix, sess_root in scan_sessions:
+        session_kb_index = sess_root / "knowledge" / "index.md"
+        if session_kb_index.is_file():
+            _register_kb_root(f"{prefix}session" if prefix else "session", session_kb_index.parent)
+        runtime_kb_root = sess_root / WorkflowConfig.RUNTIME_DIR_NAME / "knowledge"
+        if runtime_kb_root.is_dir():
+            with suppress(OSError):
+                for pkg_dir in sorted(runtime_kb_root.iterdir()):
+                    pkg_index = pkg_dir / "index.md"
+                    if not pkg_dir.is_symlink() and pkg_dir.is_dir() and pkg_index.is_file():
+                        _register_kb_root(pkg_dir.name, pkg_dir)
+    for kb_label, kb_root in kb_roots:
+        comp_files = list_knowledge_companion_files(kb_root)
+        if comp_files:
+            rel_companions = [
+                f"`{(comp_file.resolve().relative_to(kb_root).as_posix() if comp_file.resolve().is_relative_to(kb_root) else comp_file.resolve().as_posix())}`"
+                for comp_file in comp_files[:24]
+            ]
+            more_suffix = f" (+{len(comp_files) - 24} more)" if len(comp_files) > 24 else ""
+            comp_clause = (
+                "companion `<category>/<slug>/*` scripts & `<15s` probes under root: "
+                + ", ".join(rel_companions)
+                + more_suffix
+            )
+        else:
+            comp_clause = "inspect `<category>/<slug>.md` cards and any sibling `<category>/<slug>/*.py` companion scripts/probes"
+        knowledge_anchor_lines.append(
+            f"- Knowledge `{kb_label}` (`{kb_root / 'index.md'}`): {comp_clause}"
+        )
+
     lines.extend(
         [
             "\n## Verified Fast Probes, Code Footprint & Primary Research Anchors",
@@ -991,6 +1050,7 @@ def build_and_persist_working_register(
                 for c in extract_live_probe_commands(shared_dir)
             ),
             *footprint_lines,
+            *knowledge_anchor_lines,
             f"- Primary cache inventory: literature=`{lit_dir}` ({papers_n} unpacked) | repos=`{repos_dir}` ({repos_n} cloned)",
         ]
     )
@@ -1054,6 +1114,7 @@ def format_working_register_reminder(
 def _build_compact_working_register_pointer(
     session_directory: Path,
     *,
+    target_session_directory: Path | None = None,
     active_step: str | None,
     active_member: str | None,
     compaction_events: int,
@@ -1062,11 +1123,15 @@ def _build_compact_working_register_pointer(
     """Build a compact disk-pointer tail for uncompacted ordinary intermediate steps."""
     resolved = session_directory.expanduser().resolve()
     target_session = (
-        resolved.parents[1]
-        if not (resolved / SHARED_DIR_NAME).is_dir()
-        and resolved.parent.name == "subworkflows"
-        and (resolved.parents[1] / SHARED_DIR_NAME).is_dir()
-        else resolved
+        target_session_directory.expanduser().resolve()
+        if target_session_directory is not None
+        else (
+            resolved.parents[1]
+            if not (resolved / SHARED_DIR_NAME).is_dir()
+            and resolved.parent.name == "subworkflows"
+            and (resolved.parents[1] / SHARED_DIR_NAME).is_dir()
+            else resolved
+        )
     )
     reg_file = working_register_path(resolved, active_member)
     focus_bits = [
@@ -1076,10 +1141,22 @@ def _build_compact_working_register_pointer(
         f"compactions={compaction_events}",
         f"register=`{reg_file}`",
     ]
+    intent_lines = list(
+        dict.fromkeys(
+            (
+                *build_operator_intent_pointer_lines(resolved),
+                *(
+                    build_operator_intent_pointer_lines(target_session)
+                    if target_session != resolved
+                    else ()
+                ),
+            )
+        )
+    )
     lines = [
         WORKING_REGISTER_HEADING,
         "- Live focus: " + " | ".join(focus_bits),
-        *build_operator_intent_pointer_lines(target_session),
+        *intent_lines,
     ]
     hotspots_candidate = target_session / SHARED_DIR_NAME / CODEBASE_HOTSPOTS_FILENAME
     if hotspots_candidate.is_file():
@@ -1116,6 +1193,7 @@ def append_working_register_reminder(
     prompt: str,
     session_directory: Path,
     *,
+    target_session_directory: Path | None = None,
     active_step: str | None = None,
     active_member: str | None = None,
     compaction_events: int = 0,
@@ -1145,6 +1223,7 @@ def append_working_register_reminder(
 
     register_md, reanchor_paths = build_and_persist_working_register(
         session_directory,
+        target_session_directory=target_session_directory,
         active_step=active_step,
         active_member=active_member,
         compaction_events=compaction_events,
@@ -1163,6 +1242,7 @@ def append_working_register_reminder(
     else:
         tail_body = _build_compact_working_register_pointer(
             session_directory,
+            target_session_directory=target_session_directory,
             active_step=active_step,
             active_member=active_member,
             compaction_events=compaction_events,

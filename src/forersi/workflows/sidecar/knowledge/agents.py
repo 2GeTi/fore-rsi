@@ -13,6 +13,7 @@ from contextlib import suppress
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any, ClassVar
 
+from jinja2 import TemplateError
 from loguru import logger
 from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -34,6 +35,7 @@ from forersi.workflow_runtimes.knowledge_store import (
     INDEX_FILENAME,
     KNOWLEDGE_DIR_NAME,
     KnowledgeTurnDiff,
+    cleanup_knowledge_bytecode_artifacts,
     diff_knowledge_snapshots,
     initialize_empty_knowledge_tree,
     is_companion_overlay_only_dir,
@@ -483,6 +485,9 @@ class KnowledgeAgent(BaseAgent):
         )
         if not target_dir.is_dir():
             await asyncio.to_thread(initialize_empty_knowledge_tree, target_dir)
+        await asyncio.to_thread(cleanup_knowledge_bytecode_artifacts, target_dir)
+        if paired_overlay is not None and paired_overlay.is_dir():
+            await asyncio.to_thread(cleanup_knowledge_bytecode_artifacts, paired_overlay)
         try:
             changed_rels: tuple[str, ...] | None = None
             if self.active_before_files is not None:
@@ -624,6 +629,7 @@ class KnowledgeWorkflowBase[
         self.parent_checker_sidecar: AttachedCheckerSidecar | None = None
         self.parent_prompts_dirs: tuple[Path, ...] = ()
         self._owned_checker_sidecar: AttachedCheckerSidecar | None = None
+        self._steering_lock = asyncio.Lock()
         self._cached_target_shared_docs: tuple[Path, SharedDocs] | None = None
         super().__init__(config, session_directory, cache_directory=cache_directory)
         self.bind_reference_sessions(())
@@ -682,7 +688,9 @@ class KnowledgeWorkflowBase[
             return self.attached_parent.session_directory.resolve()
         enclosing = resolve_enclosing_parent_session_dir(self.session_directory)
         sibling_root = enclosing.parent if enclosing is not None else self.session_directory.parent
-        persisted_refs = read_persisted_session_references(self.session_directory)
+        persisted_refs = read_persisted_session_references(self.session_directory) or tuple(
+            r.strip() for r in self.config.references if r and r.strip()
+        )
         if self.reference_sessions:
             _, _, resolved = resolve_monitored_session_target(
                 sibling_root, str(self.reference_sessions[0].directory)
@@ -705,11 +713,9 @@ class KnowledgeWorkflowBase[
         """Return all bound `--reference` session directories (or `resolve_target_session_dir()`)."""
         if self.attached_parent is not None:
             return (self.attached_parent.session_directory.resolve(),)
+        enclosing = resolve_enclosing_parent_session_dir(self.session_directory)
+        sibling_root = enclosing.parent if enclosing is not None else self.session_directory.parent
         if self.reference_sessions:
-            enclosing = resolve_enclosing_parent_session_dir(self.session_directory)
-            sibling_root = (
-                enclosing.parent if enclosing is not None else self.session_directory.parent
-            )
             dirs: list[Path] = []
             for ref in self.reference_sessions:
                 _, _, resolved = resolve_monitored_session_target(sibling_root, str(ref.directory))
@@ -717,6 +723,17 @@ class KnowledgeWorkflowBase[
                     dirs.append(resolved)
             if dirs:
                 return tuple(dirs)
+        fallback_refs = read_persisted_session_references(self.session_directory) or tuple(
+            r.strip() for r in self.config.references if r and r.strip()
+        )
+        if fallback_refs:
+            ref_dirs: list[Path] = []
+            for raw_ref in fallback_refs:
+                _, _, resolved = resolve_monitored_session_target(sibling_root, raw_ref)
+                if resolved.is_dir() and resolved not in ref_dirs:
+                    ref_dirs.append(resolved)
+            if ref_dirs:
+                return tuple(ref_dirs)
         target = self.resolve_target_session_dir()
         return (target,) if target.is_dir() else ()
 
@@ -873,14 +890,34 @@ class KnowledgeWorkflowBase[
 
     def extra_prompt_context(self) -> dict[str, Any]:
         """Expose target knowledge path, paired local overlay path, reference sessions, and principle guides to `.j2` prompts."""
+        parent = self.attached_parent
+        inherited: dict[str, Any] = {}
+        if parent is not None:
+            hook = getattr(parent, "active_prompt_context", None)
+            raw = hook() if callable(hook) else parent.extra_prompt_context()
+            if isinstance(raw, Mapping):
+                inherited.update(raw)
+        local_session = self.session_directory.expanduser().resolve()
         target_session = self.resolve_target_session_dir()
         target_kb = self.resolve_target_knowledge_dir()
         paired_overlay_dir = self.resolve_paired_overlay_dir(target_kb)
+        local_intent_candidate = operator_intent_file_path(local_session)
+        local_operator_intent_path = (
+            local_intent_candidate
+            if (target_session != local_session and local_intent_candidate.is_file())
+            else None
+        )
         standards = [
             str(p)
             for p in resolve_principle_paths(("ui_copy", "code_style", "eval", "code_review"))
         ]
+        reanchor_paths = [
+            *([str(local_operator_intent_path)] if local_operator_intent_path is not None else []),
+            str(operator_intent_file_path(target_session)),
+            *standards,
+        ]
         return {
+            **inherited,
             "session_directory": self.session_directory,
             "workspaces_directory": self.workspaces_directory,
             "target_session_directory": target_session,
@@ -889,11 +926,17 @@ class KnowledgeWorkflowBase[
             "paired_overlay_dir": paired_overlay_dir,
             "shared_directory": (target_session / "shared").resolve(),
             "shared_docs": self.target_shared_docs(),
+            "target_profile_path": (target_session / "shared" / "target_profile.md").resolve(),
+            "runbook_path": (target_session / "shared" / "experiment_runbook.md").resolve(),
+            "frontier_brief_path": (
+                target_session / "explorations" / "frontier_brief.md"
+            ).resolve(),
             "operator_intent_path": operator_intent_file_path(target_session),
+            "local_operator_intent_path": local_operator_intent_path,
             "article_template_path": knowledge_template_path(language="en"),
             "article_zh_template_path": knowledge_template_path(language="zh"),
             "principle_paths": standards,
-            "principle_reanchor_paths": standards,
+            "principle_reanchor_paths": reanchor_paths,
         }
 
     def render_role_prompt(
@@ -903,8 +946,10 @@ class KnowledgeWorkflowBase[
         *,
         exploration_id: str | None = None,
     ) -> str:
-        """Render `template` across optional parent overlay roots and own `prompts_dirs`."""
-        if self.parent_prompts_dirs and template.startswith(("common/", "knowledge/")):
+        """Render `template` across optional parent overlay roots and own `prompts_dirs` with `<1ms` fault rollback."""
+        if (self.attached_parent is not None or self.parent_prompts_dirs) and template.startswith(
+            ("common/", "knowledge/")
+        ):
             merged: dict[str, Any] = {
                 "session_directory": self.session_directory,
                 "workspaces_directory": self.workspaces_directory,
@@ -919,9 +964,40 @@ class KnowledgeWorkflowBase[
             }
             if context:
                 merged.update(context)
-            search_dirs = tuple(dict.fromkeys((*self.parent_prompts_dirs, *self.prompts_dirs)))
-            with suppress(Exception):
+            parent = self.attached_parent
+            target_overlay = None
+            effective_parent_dirs = self.parent_prompts_dirs
+            if parent is not None:
+                overlay_hook = getattr(parent, "overlay_for_node", None)
+                if callable(overlay_hook):
+                    target_overlay = overlay_hook(exploration_id)
+                    if target_overlay is not None and getattr(target_overlay, "prompts_dirs", None):
+                        effective_parent_dirs = tuple(
+                            Path(p).resolve() for p in target_overlay.prompts_dirs
+                        )
+                    elif not effective_parent_dirs:
+                        effective_parent_dirs = tuple(
+                            Path(p).resolve() for p in parent.prompts_dirs
+                        )
+            search_dirs = tuple(dict.fromkeys((*effective_parent_dirs, *self.prompts_dirs)))
+            try:
                 return render_prompt_from_dirs(template, search_dirs, merged)
+            except (TemplateError, TypeError, ValueError) as error:
+                if parent is not None and target_overlay is not None:
+                    rollback_hook = getattr(parent, "rollback_overlay", None)
+                    if callable(rollback_hook):
+                        rollback_hook(
+                            target_overlay,
+                            f"{self.workflow_name}.render_role_prompt({template})",
+                            error,
+                        )
+                logger.warning(
+                    "Falling back to built-in {} template {}: {}",
+                    self.workflow_name,
+                    template,
+                    error,
+                )
+                return render_prompt_from_dirs(template, self.prompts_dirs, merged)
         return super().render_role_prompt(template, context, exploration_id=exploration_id)
 
     async def deliver_lead_steering(
@@ -931,7 +1007,11 @@ class KnowledgeWorkflowBase[
         interpreted_intent: str | None = None,
         expanded_checks: list[str] | None = None,
     ) -> None:
-        """Persist `steer_knowledge` intent and queue or preempt-steer `knowledge-1`."""
+        """Persist `steer_knowledge` intent, steer an active `knowledge-1` turn in place, or queue once."""
+        from forersi.workflow_runtimes.base_agent import AgentState
+        from forersi.workflow_runtimes.step_tools import format_direct_speaker_note
+        from forersi.workflow_runtimes.turn_errors import TURN_RUNTIME_EXCEPTIONS
+
         cleaned = note.strip()
         parts = [cleaned]
         if interpreted_intent and interpreted_intent.strip():
@@ -940,23 +1020,53 @@ class KnowledgeWorkflowBase[
             checks = [c.strip() for c in expanded_checks if c and c.strip()]
             if checks:
                 parts.append("Make sure we cover: " + "; ".join(checks))
-        self.checkpoint.steering_revision += 1
-        await asyncio.to_thread(
-            record_operator_intent,
-            self.session_directory,
-            source="User note (`Coordinator`)",
-            note=cleaned,
-            interpreted_intent=interpreted_intent,
-            expanded_checks=expanded_checks,
-        )
-        existing = (self.checkpoint.pending_feedback or "").strip()
-        merged_msg = "\n".join(parts)
-        self.checkpoint.pending_feedback = (
-            f"{existing}\n\n{merged_msg}".strip() if existing else merged_msg
-        )
-        if "operator_steering" not in self.checkpoint.pending_wake_reasons:
-            self.checkpoint.pending_wake_reasons.append("operator_steering")
-        self.save_checkpoint()
+        merged_msg = "\n".join(part for part in parts if part).strip()
+        steered_in_place = False
+        lead_group = self.workgroups.workgroups_by_name.get(self.lead_workgroup_name)
+        leads = lead_group.members_of_role(self.lead_role_cls) if lead_group is not None else []
+        if merged_msg and leads:
+            lead = leads[0]
+            if lead.state == AgentState.RUNNING:
+                sender_label = BaseAgent.sender_label(self.coordinator)
+                steered_msg = format_direct_speaker_note(
+                    sender_label,
+                    merged_msg,
+                    multi_speaker=False,
+                )
+                try:
+                    async with asyncio.timeout(5.0):
+                        if await lead.send_message(
+                            steered_msg,
+                            mode="steer",
+                            sender=self.coordinator,
+                        ):
+                            steered_in_place = True
+                except (TimeoutError, *TURN_RUNTIME_EXCEPTIONS) as error:
+                    logger.warning(
+                        "Could not steer {} in place; buffering for next turn: {}",
+                        lead.get_full_name(),
+                        error,
+                    )
+        async with self._steering_lock:
+            self.checkpoint.steering_revision += 1
+            await asyncio.to_thread(
+                record_operator_intent,
+                self.session_directory,
+                source="User note (`Coordinator`)",
+                note=cleaned,
+                interpreted_intent=interpreted_intent,
+                expanded_checks=expanded_checks,
+            )
+            if merged_msg and not steered_in_place:
+                existing = (self.checkpoint.pending_feedback or "").strip()
+                existing_blocks = {blk.strip() for blk in existing.split("\n\n") if blk.strip()}
+                if merged_msg not in existing_blocks:
+                    self.checkpoint.pending_feedback = (
+                        f"{existing}\n\n{merged_msg}".strip() if existing else merged_msg
+                    )
+            if "operator_steering" not in self.checkpoint.pending_wake_reasons:
+                self.checkpoint.pending_wake_reasons.append("operator_steering")
+            self.save_checkpoint()
         self.notify_operator_interrupt()
 
     async def execute_knowledge_turn_with_review(
@@ -1005,16 +1115,9 @@ class KnowledgeWorkflowBase[
         register_reanchor_due = agent.reanchor_due
         compacted_now = agent.compaction_reanchor_due
         feedback = (self.checkpoint.pending_feedback or "").strip() or None
-        if feedback:
-            agent.add_to_inbox(
-                feedback,
-                sender="coordinator",
-                coalesce_key="operator_steering",
-            )
-        standards = [
-            str(p)
-            for p in resolve_principle_paths(("ui_copy", "code_style", "eval", "code_review"))
-        ]
+        extra_ctx = self.extra_prompt_context()
+        standards = list(extra_ctx["principle_paths"])
+        reanchor_paths = list(extra_ctx["principle_reanchor_paths"])
         merged_ctx = {
             **prompt_context,
             "target_knowledge_dir": target_dir,
@@ -1024,7 +1127,7 @@ class KnowledgeWorkflowBase[
             "steering_feedback": feedback,
             "compaction_reanchor_due": compacted_now,
             "principle_paths": standards,
-            "principle_reanchor_paths": standards,
+            "principle_reanchor_paths": reanchor_paths,
             "tool": "submit_knowledge_turn",
         }
         rendered_body = self.render_role_prompt(template_name, merged_ctx)
@@ -1051,6 +1154,7 @@ class KnowledgeWorkflowBase[
             append_working_register_reminder,
             merge_prompts([user_hdr, rendered_body]),
             self.session_directory,
+            target_session_directory=self.resolve_target_session_dir(),
             active_step=active_gate.step,
             active_member=agent.get_full_name(),
             compaction_events=agent.observed_compaction_events,
@@ -1090,7 +1194,7 @@ class KnowledgeWorkflowBase[
 
             if not turn_diff.has_changes:
                 committed_cleanly = True
-                self._consume_feedback_and_bump_turn(feedback, turn_num)
+                await self._consume_feedback_and_bump_turn(feedback, turn_num)
                 return KnowledgeTurnOutcome(
                     submission=submission,
                     turn_diff=turn_diff,
@@ -1114,7 +1218,7 @@ class KnowledgeWorkflowBase[
             if verdict.approved:
                 committed_cleanly = True
                 self._refresh_mounted_knowledge_stores()
-                self._consume_feedback_and_bump_turn(feedback, turn_num)
+                await self._consume_feedback_and_bump_turn(feedback, turn_num)
                 return KnowledgeTurnOutcome(
                     submission=submission,
                     turn_diff=turn_diff,
@@ -1161,7 +1265,7 @@ class KnowledgeWorkflowBase[
                 turn_diff = diff_knowledge_snapshots(before_files, rework_after)
                 if not turn_diff.has_changes:
                     committed_cleanly = True
-                    self._consume_feedback_and_bump_turn(feedback, turn_num)
+                    await self._consume_feedback_and_bump_turn(feedback, turn_num)
                     return KnowledgeTurnOutcome(
                         submission=submission,
                         turn_diff=turn_diff,
@@ -1183,7 +1287,7 @@ class KnowledgeWorkflowBase[
                 if verdict.approved:
                     committed_cleanly = True
                     self._refresh_mounted_knowledge_stores()
-                    self._consume_feedback_and_bump_turn(feedback, turn_num)
+                    await self._consume_feedback_and_bump_turn(feedback, turn_num)
                     return KnowledgeTurnOutcome(
                         submission=submission,
                         turn_diff=turn_diff,
@@ -1203,7 +1307,7 @@ class KnowledgeWorkflowBase[
                 target_dir,
                 verdict.reason,
             )
-            self._consume_feedback_and_bump_turn(feedback, turn_num)
+            await self._consume_feedback_and_bump_turn(feedback, turn_num)
             return KnowledgeTurnOutcome(
                 submission=submission,
                 turn_diff=turn_diff,
@@ -1222,6 +1326,14 @@ class KnowledgeWorkflowBase[
                         before_files,
                         overlay_root=paired_overlay_dir,
                     )
+            with suppress(OSError):
+                await asyncio.to_thread(cleanup_knowledge_bytecode_artifacts, target_dir)
+            if paired_overlay_dir is not None and paired_overlay_dir.is_dir():
+                with suppress(OSError):
+                    await asyncio.to_thread(
+                        cleanup_knowledge_bytecode_artifacts,
+                        paired_overlay_dir,
+                    )
             if created_local_root and paired_local_root is not None:
                 for empty_cand in (paired_local_root / KNOWLEDGE_DIR_NAME, paired_local_root):
                     with suppress(OSError):
@@ -1233,34 +1345,55 @@ class KnowledgeWorkflowBase[
                             await asyncio.to_thread(empty_cand.rmdir)
 
     def _refresh_mounted_knowledge_stores(self) -> None:
-        """Refresh session `KnowledgeStore` views and trigger parent `frontier_brief.md` republish."""
+        """Refresh session `KnowledgeStore` views and trigger `report.md` / `frontier_brief.md` republish."""
         self.refresh_session_knowledge()
         self.on_session_knowledge_refreshed()
         if self.attached_parent is not None:
             self.attached_parent.refresh_session_knowledge()
+            self.attached_parent.on_session_knowledge_refreshed()
             if callable(
                 refresh_hook := getattr(self.attached_parent, "request_report_refresh", None)
             ):
                 refresh_hook()
 
-    def _consume_feedback_and_bump_turn(
+    def consume_pending_feedback_blocks(self, consumed_feedback: str | None) -> bool:
+        """Subtract `consumed_feedback` paragraph blocks in place without clobbering mid-turn steers."""
+        if not consumed_feedback or not self.checkpoint.pending_feedback:
+            return False
+        consumed_blocks = {blk.strip() for blk in consumed_feedback.split("\n\n") if blk.strip()}
+        if not consumed_blocks:
+            return False
+        current = self.checkpoint.pending_feedback.strip()
+        if not current:
+            return False
+        remaining = [
+            blk.strip()
+            for blk in current.split("\n\n")
+            if blk.strip() and blk.strip() not in consumed_blocks
+        ]
+        next_feedback = "\n\n".join(remaining) or None
+        if next_feedback == self.checkpoint.pending_feedback:
+            return False
+        self.checkpoint.pending_feedback = next_feedback
+        return True
+
+    async def _consume_feedback_and_bump_turn(
         self,
         consumed_feedback: str | None,
         turn_num: int,
     ) -> None:
-        """Advance `curation_turn_number` and clear consumed steering notes cleanly."""
-        self.checkpoint.curation_turn_number = max(self.checkpoint.curation_turn_number, turn_num)
-        lead_group = self.workgroups.workgroups_by_name.get(self.lead_workgroup_name)
-        if lead_group is not None:
-            for member in lead_group.members_of_role(self.lead_role_cls):
-                member.note_unit_settled_in_window()
-        if consumed_feedback and self.checkpoint.pending_feedback:
-            cur = self.checkpoint.pending_feedback.strip()
-            if cur == consumed_feedback:
-                self.checkpoint.pending_feedback = None
-            elif cur.startswith(consumed_feedback):
-                self.checkpoint.pending_feedback = cur[len(consumed_feedback) :].strip() or None
-        self.save_checkpoint()
+        """Advance `curation_turn_number`, note settled window progress, and clear consumed steering blocks under `_steering_lock`."""
+        async with self._steering_lock:
+            self.checkpoint.curation_turn_number = max(
+                self.checkpoint.curation_turn_number,
+                turn_num,
+            )
+            lead_group = self.workgroups.workgroups_by_name.get(self.lead_workgroup_name)
+            if lead_group is not None:
+                for member in lead_group.members_of_role(self.lead_role_cls):
+                    member.note_unit_settled_in_window()
+            self.consume_pending_feedback_blocks(consumed_feedback)
+            self.save_checkpoint()
 
 
 def _extract_knowledge_task_submission(

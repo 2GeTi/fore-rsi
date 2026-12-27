@@ -813,6 +813,12 @@ class LeadCheckerPoolWorkflow[
 
     def preferred_peer_family(self, peer_group_name: str, peer_cls: type[BaseAgent]) -> str | None:
         """Return the model family of `peer_cls` so `Lead` and `Checker` diversify across vendors."""
+        if (
+            peer_cls is self.lead_role_cls
+            and peer_cls is self.checker_role_cls
+            and peer_group_name == self.lead_workgroup_name == self.checker_workgroup_name
+        ):
+            return None
         peer_group = self.workgroups.workgroups_by_name.get(peer_group_name)
         if peer_group is not None:
             members = peer_group.members_of_role(peer_cls)
@@ -863,11 +869,7 @@ class LeadCheckerPoolWorkflow[
             and self.agent_scheduler.has_healthy_role_quota(role_cls)
         ):
             await group.close_members()
-        peer_family = (
-            None
-            if role_cls is peer_cls and workgroup_name == peer_workgroup_name
-            else self.preferred_peer_family(peer_workgroup_name, peer_cls)
-        )
+        peer_family = self.preferred_peer_family(peer_workgroup_name, peer_cls)
         existing = [
             m
             for m in group.members_of_role(role_cls)
@@ -1122,6 +1124,8 @@ class LeadCheckerPoolWorkflow[
         invoke: Callable[[CheckerT], Awaitable[VerdictT]],
         *,
         explicit_checker: CheckerT | None = None,
+        acquire_checker: Callable[[], Awaitable[CheckerT]] | None = None,
+        release_checker: Callable[[CheckerT], Awaitable[None]] | None = None,
         retry_delay_seconds: float = 30.0,
     ) -> tuple[CheckerT, VerdictT]:
         """Execute `invoke(checker)` with transient backoff, 1-shot fresh blank-slate respawn, and quota failover."""
@@ -1129,7 +1133,15 @@ class LeadCheckerPoolWorkflow[
         local_respawns = 0
         lead_label = self.lead_role_cls.role_name
         while True:
-            active_checker = explicit_checker or await self.ensure_checker_member(workspace_id)
+            active_checker = (
+                explicit_checker
+                if explicit_checker is not None
+                else (
+                    await acquire_checker()
+                    if acquire_checker is not None
+                    else await self.ensure_checker_member(workspace_id)
+                )
+            )
             try:
                 verdict = await invoke(active_checker)
                 return active_checker, verdict
@@ -1194,6 +1206,9 @@ class LeadCheckerPoolWorkflow[
                         await active_checker.workgroup.discard_member(active_checker)
                     continue
                 raise
+            finally:
+                if explicit_checker is None and release_checker is not None:
+                    await release_checker(active_checker)
 
     async def _retire_faulted_checker_member(
         self,
@@ -1275,14 +1290,16 @@ class LeadCheckerPoolWorkflow[
         return f"{self.lead_role_cls.role_name.lower()}-1"
 
     def _effective_unspawned_lead_name(self) -> str | None:
-        """Return the checkpointed or attached-sidecar unspawned lead member name when active."""
+        """Return the checkpointed or active 0-token unspawned lead member name."""
         if not self._has_active_role_quota(self.lead_role_cls):
             return None
         if saved := self.saved_lead_agent_name:
             if self._is_retired_member_name(self.lead_workgroup_name, saved):
                 return None
             return saved
-        if self.enclosing_parent_workflow is not None:
+        if self.enclosing_parent_workflow is not None or (
+            self.task.current_task is not None and not self.standby
+        ):
             return self._default_unspawned_lead_name()
         return None
 
@@ -1325,6 +1342,18 @@ class LeadCheckerPoolWorkflow[
         ):
             names.append(cast("str", self.checkpoint.checker_name))
         return tuple(dict.fromkeys(name for name in names if name))
+
+    def logical_workgroup_names(self) -> tuple[str, ...]:
+        """Include `lead_workgroup_name` and `checker_workgroup_name` even before Turn-1 spawn."""
+        return tuple(
+            dict.fromkeys(
+                (
+                    *super().logical_workgroup_names(),
+                    self.lead_workgroup_name,
+                    self.checker_workgroup_name,
+                )
+            )
+        )
 
     def uninstantiated_member_state_entries(
         self,
@@ -1557,6 +1586,42 @@ class LeadCheckerPoolWorkflow[
     def notify_operator_interrupt(self) -> None:
         """Wake the lead loop immediately after operator steering or task revision updates."""
         self.operator_interrupt.set()
+
+    def has_pending_lead_wakeup(self, lead_member: BaseAgent | None = None) -> bool:
+        """Return whether persisted wake reasons, steering feedback, or unread lead mail await a turn."""
+        if self.checkpoint.pending_wake_reasons or self.checkpoint.pending_feedback:
+            return True
+        if lead_member is not None and lead_member.inbox:
+            return True
+        lead_group = self.workgroups.workgroups_by_name.get(self.lead_workgroup_name)
+        if lead_group is None:
+            return False
+        if lead_group.saved_inboxes:
+            return True
+        return any(bool(m.inbox) for m in lead_group.members_of_role(self.lead_role_cls))
+
+    def notify_team_message_received(
+        self,
+        *,
+        direct: bool,
+        urgent: bool,
+        target: str | None = None,
+    ) -> None:
+        """Persist `"team_message_received"` and wake the lead loop when unread mail is queued."""
+        _ = target
+        if not (direct or urgent) or self.lead_role_cls.role_name == "Checker":
+            return
+        lead_group = self.workgroups.workgroups_by_name.get(self.lead_workgroup_name)
+        leads = lead_group.members_of_role(self.lead_role_cls) if lead_group is not None else []
+        has_queued_mail = bool(lead_group is not None and lead_group.saved_inboxes) or any(
+            bool(member.inbox) for member in leads
+        )
+        if not has_queued_mail and leads and all(m.state == AgentState.RUNNING for m in leads):
+            return
+        if "team_message_received" not in self.checkpoint.pending_wake_reasons:
+            self.checkpoint.pending_wake_reasons.append("team_message_received")
+            self.save_checkpoint()
+        self.notify_operator_interrupt()
 
     async def wake_lead_member(
         self,

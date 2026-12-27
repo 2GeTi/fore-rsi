@@ -61,6 +61,7 @@ __all__ = [
     "KnowledgeEntry",
     "KnowledgeStore",
     "KnowledgeTurnDiff",
+    "cleanup_knowledge_bytecode_artifacts",
     "copy_knowledge_tree",
     "diff_knowledge_snapshots",
     "discover_effective_session_knowledge_roots",
@@ -69,6 +70,8 @@ __all__ = [
     "initialize_empty_knowledge_tree",
     "is_companion_overlay_only_dir",
     "knowledge_template_path",
+    "list_knowledge_companion_directories",
+    "list_knowledge_companion_files",
     "locate_public_knowledge_anchor",
     "mirror_knowledge_tree",
     "parse_knowledge_markdown",
@@ -1306,13 +1309,105 @@ def copy_knowledge_tree(source_dir: Path, destination_dir: Path) -> Path:
     dst.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
 
     def ignore_names(_directory: str, names: list[str]) -> set[str]:
-        return {n for n in names if n in IGNORED_KNOWLEDGE_ASSET_NAMES or n.endswith(".pyc")}
+        return {
+            n for n in names if n in IGNORED_KNOWLEDGE_ASSET_NAMES or n.endswith((".pyc", ".pyo"))
+        }
 
     shutil.copytree(src, dst, symlinks=False, ignore=ignore_names)
     index_file = dst / INDEX_FILENAME
     if not index_file.is_file():
         rebuild_knowledge_index(dst)
     return dst
+
+
+def cleanup_knowledge_bytecode_artifacts(root: Path) -> int:
+    """Remove Python `__pycache__` directories and `.pyc`/`.pyo` files under `root` without following symlinks."""
+    expanded = root.expanduser()
+    try:
+        if expanded.is_symlink() or not expanded.is_dir():
+            return 0
+        resolved_root = expanded.resolve(strict=True)
+    except OSError:
+        return 0
+    removed = 0
+    for candidate in reversed(_iter_tree_paths(resolved_root)):
+        if candidate == resolved_root or candidate.is_symlink():
+            continue
+        with suppress(OSError):
+            if candidate.is_file() and candidate.name.endswith((".pyc", ".pyo")):
+                candidate.unlink(missing_ok=True)
+                removed += 1
+            elif candidate.is_dir() and candidate.name == "__pycache__":
+                remove_directory_tree(candidate, ignore_errors=True)
+                removed += 1
+    return removed
+
+
+def list_knowledge_companion_directories(
+    root: Path,
+    *,
+    category: str | None = None,
+) -> tuple[Path, ...]:
+    """Return existing non-empty `<category>/<slug>/` companion code/probe directories under `root`."""
+    clean_category = (category or "").strip().strip("/")
+    entries = _read_indexed_entries(root, source="builtin")
+    companion_dirs: list[Path] = []
+    for entry in entries:
+        if clean_category and entry.category != clean_category:
+            continue
+        if entry.companion_assets:
+            companion_dirs.append(entry.assets_directory)
+    return tuple(companion_dirs)
+
+
+def list_knowledge_companion_files(
+    root: Path,
+    *,
+    category: str | None = None,
+) -> tuple[Path, ...]:
+    """Return `<category>/<slug>/*` companion scripts/probes interleaved across categories under `root`.
+
+    Prioritizes runnable `.py` mechanism scripts across all cards and categories first, followed by
+    runnable `*probe*.py` falsification scripts, then other companion code files, and finally
+    `.md` coordinate maps (`code_refs.md`) so earlier cards' `code_refs.md` files never crowd
+    subsequent cards' `.py` scripts out of bounded Turn-1 or prompt windows.
+    """
+    clean_category = (category or "").strip().strip("/")
+    entries = _read_indexed_entries(root, source="builtin")
+    tiers_by_category: tuple[dict[str, list[Path]], ...] = ({}, {}, {}, {})
+    for entry in entries:
+        if clean_category and entry.category != clean_category:
+            continue
+        if not entry.companion_assets:
+            continue
+        ordered_assets = sorted(
+            (asset.path for asset in entry.companion_assets),
+            key=lambda p: p.name,
+        )
+        for path in ordered_assets:
+            suffix_low = path.suffix.lower()
+            if suffix_low == ".py":
+                tier_idx = 1 if "probe" in path.stem.lower() else 0
+            elif suffix_low == ".md":
+                tier_idx = 3
+            else:
+                tier_idx = 2
+            tiers_by_category[tier_idx].setdefault(entry.category, []).append(path)
+
+    interleaved: list[Path] = []
+    for by_category in tiers_by_category:
+        buckets = [items for _, items in sorted(by_category.items())]
+        idx = 0
+        while True:
+            added_in_round = False
+            for bucket in buckets:
+                if idx < len(bucket):
+                    interleaved.append(bucket[idx])
+                    added_in_round = True
+            if not added_in_round:
+                break
+            idx += 1
+    return tuple(interleaved)
 
 
 def mirror_knowledge_tree(source_dir: Path, target_dir: Path) -> Path:
@@ -1394,9 +1489,7 @@ def resolve_session_knowledge_directory(
         "sidecar-knowledge"
     )
     parent_kb = (
-        (resolved.parent.parent / KNOWLEDGE_DIR_NAME).resolve()
-        if shares_parent_kb
-        else None
+        (resolved.parent.parent / KNOWLEDGE_DIR_NAME).resolve() if shares_parent_kb else None
     )
     ckpt = raw_checkpoint
     if ckpt is None:
@@ -2250,7 +2343,9 @@ def _humanize_category_slug(category: str) -> str:
 
 
 def _is_ignored_asset_parts(parts: Sequence[str]) -> bool:
-    return any(part in IGNORED_KNOWLEDGE_ASSET_NAMES or part.endswith(".pyc") for part in parts)
+    return any(
+        part in IGNORED_KNOWLEDGE_ASSET_NAMES or part.endswith((".pyc", ".pyo")) for part in parts
+    )
 
 
 def _compact_char_count(text: str) -> int:

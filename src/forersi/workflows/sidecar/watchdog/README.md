@@ -30,7 +30,7 @@ When attached in-process, `sidecar-watchdog` inherits the parent's `Watchdog` ro
 | Action or policy surface | Mechanism on `submit_watchdog_audit` | Effect on the target session |
 | --- | --- | --- |
 | Healthy check-in | `observe` with empty `summary` | Updates heartbeat watermarks, step snoozes, and `normal` quiet `wake_policy` without writing status files to `watchdog/` |
-| Course correction | `queue_steer` or `preempt_steer` | Delivers step-boundary guidance or interrupts an active turn in under 1.5 s when immediate waste is imminent |
+| Course correction | `queue_steer` or `preempt_steer` | Queues step-boundary guidance into any live or 0-token waiting seat's inbox (resolving rotated seat generations automatically), or interrupts an active running turn in under 1.5 s when immediate waste is imminent |
 | Clean context reset | `kick_respawn` | Terminates a drifted turn, archives spend, and relaunches a clean Turn-1 briefing (`preserve_node` or `reset_and_retire`) |
 | Pool and cadence repair | `repair_pool` and cadence fields | Invalidates flawed measurements, demotes bug-inflated `mature` nodes, adjusts role quotas, tunes synthesis, restudy, knowledge, and `watchdog_reflection_interval` cadences, flushes `sidecar-knowledge-live` (`flush_knowledge_curation`), or requests non-blocking blind-spot scouting (`knowledge_scout_focus`) |
 | Upstream escalation | `intent_ambiguity_notice` or `upstream_graduation_note` | Alerts `Coordinator` on charter ambiguities or records recurring workflow bottlenecks to `shared/upstream_graduation.md` |

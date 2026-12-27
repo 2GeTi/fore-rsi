@@ -5,7 +5,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from contextlib import suppress
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
@@ -14,12 +14,14 @@ from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from forersi.agent_runtimes.tool_mcp import register_agent_tool
+from forersi.agent_runtimes.usage_store import resolve_canonical_member_target
 from forersi.config import AgentConfig, WorkflowConfig
 from forersi.utils.prompt_renderer import merge_prompts
 from forersi.workflow_runtimes import task_state
 from forersi.workflow_runtimes.base_agent import AgentState, BaseAgent
 from forersi.workflow_runtimes.inflight_pulse import read_agent_state_rows
 from forersi.workflow_runtimes.lead_checker_workflow import (
+    LeadCheckerPoolWorkflow,
     steer_lead_member_tool,
     submit_lead_checker_task,
 )
@@ -303,6 +305,10 @@ class AuditorAgent(BaseAgent):
                     {
                         "role_name": self.role_name,
                         "standalone_readonly_mode": self.workflow.attached_parent is None,
+                        "mounted_skills": self.mounted_skills(),
+                        **self.seat_prompt_knowledge_context(
+                            self.workflow.target_knowledge_store()
+                        ),
                     },
                 ),
             ]
@@ -472,26 +478,71 @@ class AuditorAgent(BaseAgent):
                 )
 
         if decision.steers or decision.queued_steers or decision.kick_target_member is not None:
-            alias_map, valid_members = resolve_steerable_target_members(self.workflow)
-            allowed = ", ".join(f"`{name}`" for name in valid_members) or "(none active)"
+            queue_alias_map, queue_members = resolve_steerable_target_members(
+                self.workflow,
+                require_active_turn=False,
+            )
+            preempt_alias_map, preempt_members = resolve_steerable_target_members(
+                self.workflow,
+                require_active_turn=True,
+            )
+            allowed_queue = ", ".join(f"`{name}`" for name in queue_members) or "(none active)"
+            allowed_preempt = (
+                ", ".join(f"`{name}`" for name in preempt_members)
+                or "(none running an active turn)"
+            )
 
-            def resolve_member(field_label: str, raw_key: str) -> str:
-                if (canonical := alias_map.get(raw_key)) is None:
+            def resolve_queued_member(field_label: str, raw_key: str) -> str:
+                canonical = queue_alias_map.get(raw_key) or resolve_canonical_member_target(
+                    raw_key,
+                    queue_members,
+                )
+                if canonical is None:
                     raise ToolError(
-                        f"`{field_label}` target `{raw_key}` is not a preemptable active member of "
-                        f"the monitored session. Valid preemptable members: {allowed}."
+                        f"`{field_label}` target `{raw_key}` is not an active logical seat of "
+                        f"the monitored session. Valid steerable seats: {allowed_queue}."
                     )
                 return canonical
 
+            def resolve_preempt_member(field_label: str, raw_key: str) -> str:
+                canonical = preempt_alias_map.get(raw_key) or resolve_canonical_member_target(
+                    raw_key,
+                    preempt_members,
+                )
+                if canonical is not None:
+                    return canonical
+                resting_seat = queue_alias_map.get(raw_key) or resolve_canonical_member_target(
+                    raw_key,
+                    queue_members,
+                )
+                if resting_seat is not None:
+                    raise ToolError(
+                        f"`{field_label}` target `{raw_key}` (`{resting_seat}`) is currently "
+                        "waiting or sleeping at 0 tokens with no active turn to preempt; use "
+                        "`action='queue_steer'` or `queued_steers` to deliver guidance to its "
+                        f"persistent inbox for the next wakeup. Currently running preemptable "
+                        f"members: {allowed_preempt}."
+                    )
+                raise ToolError(
+                    f"`{field_label}` target `{raw_key}` is not a preemptable active member of "
+                    f"the monitored session. Currently running preemptable members: "
+                    f"{allowed_preempt} (all steerable seats: {allowed_queue})."
+                )
+
+            resolve_steers = (
+                resolve_preempt_member
+                if decision.action == "preempt_steer"
+                else resolve_queued_member
+            )
             decision = decision.model_copy(
                 update={
-                    "steers": {resolve_member("steers", k): v for k, v in decision.steers.items()},
+                    "steers": {resolve_steers("steers", k): v for k, v in decision.steers.items()},
                     "queued_steers": {
-                        resolve_member("queued_steers", k): v
+                        resolve_queued_member("queued_steers", k): v
                         for k, v in decision.queued_steers.items()
                     },
                     "kick_target_member": (
-                        resolve_member("kick_target_member", decision.kick_target_member)
+                        resolve_queued_member("kick_target_member", decision.kick_target_member)
                         if decision.kick_target_member is not None
                         else None
                     ),
@@ -507,6 +558,30 @@ class AuditorAgent(BaseAgent):
                 raise ToolError(
                     "`action='kick_respawn'` requires a concise `summary` stating the primary-evidence reason."
                 )
+            parent = self.workflow.attached_parent
+            match_slot_fn = (
+                getattr(parent, "_match_watchdog_explorer_slot", None)
+                if parent is not None
+                else None
+            )
+            if callable(match_slot_fn):
+                matched_slot = match_slot_fn(decision.kick_target_member)
+                if matched_slot is not None:
+                    slot_step = str(getattr(matched_slot, "state", ""))
+                    slot_item_id = getattr(matched_slot, "active_item_id", None)
+                    if slot_step == "blind_check":
+                        raise ToolError(
+                            f"`kick_target_member` `{decision.kick_target_member}` is currently "
+                            "awaiting `BLIND_CHECK` verification; use `action='queue_steer'` (or "
+                            "`action='repair_pool'` if settled measurements are invalid) instead "
+                            "of kicking mid-blind-check."
+                        )
+                    if slot_step == "await_experiment" and slot_item_id == "0":
+                        raise ToolError(
+                            f"`kick_target_member` `{decision.kick_target_member}` is waiting at "
+                            "0 tokens on `#0` baseline measurement (`AWAIT_EXPERIMENT`); use "
+                            "`action='queue_steer'` to queue step-boundary guidance instead."
+                        )
         elif decision.action == "queue_steer" and not (decision.steers or decision.queued_steers):
             raise ToolError(
                 "`action='queue_steer'` requires at least one entry in `steers` or `queued_steers`."
@@ -535,14 +610,23 @@ class AuditorAgent(BaseAgent):
             or decision.wake_policy.unsnooze_members
         ):
             all_aliases = resolve_known_target_member_aliases(self.workflow)
+            known_canonical = sorted(set(all_aliases.values()))
+
+            def resolve_policy_member(raw_member: str) -> str:
+                return (
+                    all_aliases.get(raw_member)
+                    or resolve_canonical_member_target(raw_member, known_canonical)
+                    or raw_member
+                )
+
             norm_focus = list(
                 dict.fromkeys(
-                    all_aliases.get(m, m) for m in decision.wake_policy.focus_members if m
+                    resolve_policy_member(m) for m in decision.wake_policy.focus_members if m
                 )
             )
             norm_unsnooze = list(
                 dict.fromkeys(
-                    all_aliases.get(m, m) for m in decision.wake_policy.unsnooze_members if m
+                    resolve_policy_member(m) for m in decision.wake_policy.unsnooze_members if m
                 )
             )
             excluded = set(norm_focus) | set(norm_unsnooze)
@@ -550,7 +634,7 @@ class AuditorAgent(BaseAgent):
                 dict.fromkeys(
                     resolved
                     for m in decision.wake_policy.snooze_members_until_step_change
-                    if m and (resolved := all_aliases.get(m, m)) not in excluded
+                    if m and (resolved := resolve_policy_member(m)) not in excluded
                 )
             )
             decision = decision.model_copy(
@@ -607,10 +691,29 @@ def resolve_preemptable_target_roles(
     )
 
 
+def _is_agent_actively_running_turn(member: BaseAgent) -> bool:
+    """Return `True` when `member` is executing or dispatching an active workflow turn."""
+    return (
+        member.state in (AgentState.RUNNING, AgentState.QUEUED)
+        or member.is_starting
+        or member.agent_runtime.turn_active
+        or member.foreground_turn_lock.locked()
+    )
+
+
 def resolve_steerable_target_members(
     workflow: SidecarWatchdogWorkflow,
+    *,
+    require_active_turn: bool = False,
 ) -> tuple[dict[str, str], list[str]]:
-    """Return `(alias_to_canonical_member, sorted_canonical_members)` for preemptable active members."""
+    """Return `(alias_to_canonical_member, sorted_canonical_members)` for steerable target seats.
+
+    When `require_active_turn=True` (`action="preempt_steer"`), restricts results to live
+    instantiated members running or dispatching an active turn. When `require_active_turn=False`
+    (`queued_steers`, `action="queue_steer"`, and `kick_respawn`), includes 0-token waiting and
+    uninstantiated `Explorer`, `Experimenter`, and `LeadCheckerPoolWorkflow` logical seats whose
+    queued notices persist in `Workgroup.saved_inboxes` for their next wakeup.
+    """
     alias_map: dict[str, str] = {}
     canonical_names: list[str] = []
     parent = workflow.attached_parent
@@ -624,34 +727,66 @@ def resolve_steerable_target_members(
         alias_map.setdefault(short_name, full_name)
 
     if parent is not None:
-        for member in (
-            *tuple(parent.agent_scheduler.active_agents),
-            *tuple(parent.agent_scheduler.dormant_agents),
-        ):
+        workgroup_members = tuple(
+            member for wg in tuple(parent.workgroups.values()) for member in wg.agents.values()
+        )
+        candidate_agents = tuple(
+            dict.fromkeys(
+                (
+                    *tuple(parent.agent_scheduler.active_agents),
+                    *workgroup_members,
+                )
+                if require_active_turn
+                else (
+                    *tuple(parent.agent_scheduler.active_agents),
+                    *tuple(parent.agent_scheduler.dormant_agents),
+                    *workgroup_members,
+                )
+            )
+        )
+        for member in candidate_agents:
             if (
                 not member.agent_runtime.closed
                 and member.state not in (AgentState.RETIRED, AgentState.FAILED)
                 and member.role_name in preemptable_roles
+                and (not require_active_turn or _is_agent_actively_running_turn(member))
             ):
                 register_member(member.get_full_name(), member.agent_name)
-        raw_slots = getattr(getattr(parent, "explorers", None), "slots", None)
-        if "Explorer" in preemptable_roles and isinstance(raw_slots, Sequence):
-            for slot in raw_slots:
-                if (
-                    getattr(slot, "agent", None) is None
-                    and getattr(slot, "active_item_id", None) is not None
-                ):
-                    slot_idx = int(getattr(slot, "slot_index", 0))
-                    short_name = str(
-                        getattr(slot, "saved_agent_name", None) or f"explorer-{slot_idx + 1}"
-                    )
-                    register_member(f"explorers/{short_name}", short_name)
+
+        if not require_active_turn:
+            explorers_driver = getattr(parent, "explorers", None)
+            exp_slot_names_fn = getattr(explorers_driver, "active_slot_agent_names", None)
+            if "Explorer" in preemptable_roles and callable(exp_slot_names_fn):
+                for short_name in exp_slot_names_fn():
+                    clean_short = str(short_name or "").strip()
+                    if clean_short:
+                        register_member(f"explorers/{clean_short}", clean_short)
+
+            experiments_table = getattr(parent, "experiments", None)
+            slot_names_fn = getattr(experiments_table, "active_slot_agent_names", None)
+            if "Experimenter" in preemptable_roles and callable(slot_names_fn):
+                for short_name in slot_names_fn():
+                    clean_short = str(short_name or "").strip()
+                    if clean_short:
+                        register_member(f"experimenters/{clean_short}", clean_short)
+
+            if isinstance(parent, LeadCheckerPoolWorkflow):
+                lead_role = getattr(getattr(parent, "lead_role_cls", None), "role_name", "")
+                lead_wg = getattr(parent, "lead_workgroup_name", "")
+                if lead_role in preemptable_roles and isinstance(lead_wg, str) and lead_wg:
+                    for saved_lead in parent.saved_workgroup_member_names(lead_wg):
+                        register_member(f"{lead_wg}/{saved_lead}", saved_lead)
     elif target_dir is not None and target_dir.is_dir():
         for row in read_agent_state_rows(target_dir):
             role = str(row.get("role") or "").strip()
             state = str(row.get("state") or "").strip().lower()
             full_name = str(row.get("member") or "").strip()
-            if full_name and role in preemptable_roles and state not in ("retired", "failed"):
+            if not full_name or role not in preemptable_roles:
+                continue
+            if require_active_turn:
+                if state in ("running", "queued", "starting"):
+                    register_member(full_name, full_name.rsplit("/", 1)[-1])
+            elif state not in ("retired", "failed"):
                 register_member(full_name, full_name.rsplit("/", 1)[-1])
 
     canonical_names.sort()
@@ -660,7 +795,7 @@ def resolve_steerable_target_members(
 
 def resolve_known_target_member_aliases(workflow: SidecarWatchdogWorkflow) -> dict[str, str]:
     """Map full and short member names across the monitored target session to `<workgroup>/<agent>`."""
-    aliases, _ = resolve_steerable_target_members(workflow)
+    aliases, _ = resolve_steerable_target_members(workflow, require_active_turn=False)
     target_dir = workflow.resolve_target_session_dir()
     if target_dir is not None and target_dir.is_dir():
         for row in read_agent_state_rows(target_dir):

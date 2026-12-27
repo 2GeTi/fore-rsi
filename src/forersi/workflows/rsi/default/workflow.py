@@ -16,6 +16,7 @@ from pathlib import Path
 from time import monotonic
 from typing import ClassVar, Literal, cast
 
+from forersi.agent_runtimes import find_saved_member_harnesses
 from forersi.agent_runtimes.usage import (
     SessionUsageSummary,
     TokenUsage,
@@ -23,6 +24,7 @@ from forersi.agent_runtimes.usage import (
     normalize_harness_usage_map,
     read_saved_session_usage,
 )
+from forersi.agent_runtimes.usage_store import resolve_canonical_member_target
 from forersi.config import WorkflowConfig
 from forersi.reporting import BASELINE_ID
 from forersi.sessions.manager import stop_session
@@ -79,7 +81,11 @@ from forersi.workflow_runtimes.task_state import (
     read_task_stop,
     resolve_exploration_cadence_policy,
 )
-from forersi.workflow_runtimes.turn1_briefing import KickDirective, Turn1Briefing
+from forersi.workflow_runtimes.turn1_briefing import (
+    KickDirective,
+    Turn1Briefing,
+    write_pending_turn1_briefing,
+)
 from forersi.workflow_runtimes.turn_errors import first_recoverable_fault
 from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 from forersi.workflows.sidecar.knowledge.dossier import collect_settled_empirical_node_ids
@@ -1557,29 +1563,34 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
     ) -> list[str]:
         """Deliver outer `Watchdog` guidance via queued `inbox` or urgent `preempt_and_steer`."""
         delivered: list[str] = []
-        woke_sleeping_supervisor = False
-        group = self.workgroups.workgroups_by_name.get(self.lead_workgroup_name)
-        if group is None:
-            return delivered
+        queued_for_next_turn = False
+        group = self.workgroups.ensure(self.lead_workgroup_name)
+        live_members = tuple(
+            m
+            for m in group.members_of_role(SupervisorAgent)
+            if not m.agent_runtime.closed
+            and m.state not in (AgentState.RETIRED, AgentState.FAILED)
+            and m.role_name in self.watchdog_preemptable_role_names
+        )
+        members_by_full = {m.get_full_name(): m for m in live_members}
+        saved_names = self.saved_workgroup_member_names(self.lead_workgroup_name)
+        saved_by_full = {
+            f"{self.lead_workgroup_name}/{short_name}": short_name
+            for short_name in saved_names
+            if f"{self.lead_workgroup_name}/{short_name}" not in members_by_full
+        }
         root_wf = self.team_root_workflow()
         for raw_target, text in steers.items():
             target = raw_target.strip().strip("\"'`").strip()
-            member = next(
-                (
-                    m
-                    for m in group.members_of_role(SupervisorAgent)
-                    if m.role_name in self.watchdog_preemptable_role_names
-                    and target in (m.get_full_name(), m.agent_name)
-                ),
-                None,
-            )
+            matched_full = resolve_canonical_member_target(target, tuple(members_by_full))
+            member = members_by_full.get(matched_full) if matched_full is not None else None
             if member is not None:
                 full_name = member.get_full_name()
                 if preempt:
                     steered_in_turn = await member.preempt_and_steer(text, sender=sender)
                     delivered.append(full_name)
                     if not steered_in_turn:
-                        woke_sleeping_supervisor = True
+                        queued_for_next_turn = True
                 else:
                     root_wf.shared_docs.append_message(
                         sender=sender,
@@ -1595,10 +1606,30 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
                         recipient=full_name,
                     ):
                         delivered.append(full_name)
-                        if member.state != AgentState.RUNNING:
-                            woke_sleeping_supervisor = True
-        if woke_sleeping_supervisor:
-            self.operator_interrupt.set()
+                        queued_for_next_turn = True
+                continue
+
+            if not preempt and saved_by_full:
+                resolved_saved = resolve_canonical_member_target(target, tuple(saved_by_full))
+                if resolved_saved is not None:
+                    saved_short = saved_by_full[resolved_saved]
+                    root_wf.shared_docs.append_message(
+                        sender=sender,
+                        scope="member",
+                        audience=resolved_saved,
+                        message=text,
+                    )
+                    group.stash_saved_inbox(
+                        saved_short,
+                        [{"sender": sender, "message": text, "recipient": resolved_saved}],
+                    )
+                    delivered.append(resolved_saved)
+                    queued_for_next_turn = True
+        if queued_for_next_turn:
+            if "watchdog_queued_steer" not in self.checkpoint.pending_wake_reasons:
+                self.checkpoint.pending_wake_reasons.append("watchdog_queued_steer")
+            self.save_checkpoint()
+            self.notify_operator_interrupt()
         return delivered
 
     async def execute_watchdog_kick(
@@ -1614,20 +1645,56 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
         """Execute `<1s` `kick_and_respawn` on `Supervisor` and reset the outer loop to `DIAGNOSE_INNER`."""
         _ = requires_restudy, preserve_node
         target = target_member.strip().strip("\"'`").strip()
-        group = self.workgroups.workgroups_by_name.get(self.lead_workgroup_name)
-        if group is None:
-            return False
-        member = next(
-            (
-                m
-                for m in group.members_of_role(SupervisorAgent)
-                if m.role_name in self.watchdog_preemptable_role_names
-                and target in (m.get_full_name(), m.agent_name)
-            ),
-            None,
+        group = self.workgroups.ensure(self.lead_workgroup_name)
+        live_members = tuple(
+            m
+            for m in group.members_of_role(SupervisorAgent)
+            if not m.agent_runtime.closed
+            and m.state not in (AgentState.RETIRED, AgentState.FAILED)
+            and m.role_name in self.watchdog_preemptable_role_names
         )
+        members_by_full = {m.get_full_name(): m for m in live_members}
+        matched_full = resolve_canonical_member_target(target, tuple(members_by_full))
+        member = members_by_full.get(matched_full) if matched_full is not None else None
         if member is None:
-            return False
+            saved_names = self.saved_workgroup_member_names(self.lead_workgroup_name)
+            saved_by_full = {
+                f"{self.lead_workgroup_name}/{short_name}": short_name for short_name in saved_names
+            }
+            resolved_saved = resolve_canonical_member_target(target, tuple(saved_by_full))
+            if resolved_saved is None:
+                return False
+            saved_short = saved_by_full[resolved_saved]
+            prior_full = f"{self.lead_workgroup_name}/{saved_short}"
+            next_short = saved_short
+            if find_saved_member_harnesses(
+                self.session_directory,
+                self.lead_workgroup_name,
+                saved_short,
+            ):
+                next_short = group.allocate_successor_member_name(saved_short)
+                if moved_inbox := group.saved_inboxes.pop(saved_short, None):
+                    group.stash_saved_inbox(next_short, moved_inbox, prepend=True)
+            self.set_saved_lead_agent_name(next_short)
+            group.saved_agent_names[SupervisorAgent.role_name] = next_short
+            write_pending_turn1_briefing(
+                self.workflow_runtime_directory,
+                f"{self.lead_workgroup_name}/{next_short}",
+                kind=briefing.kind,
+                reason=reason,
+                role=SupervisorAgent.role_name,
+                slot_reserved=True,
+                briefing=briefing,
+                ledger_member=prior_full,
+            )
+            self.checkpoint.pending_feedback = (
+                f"Outer Watchdog (`{sender}`) triggered an anti-corruption reset: {reason}"
+            )
+            if "watchdog_kick_respawn" not in self.checkpoint.pending_wake_reasons:
+                self.checkpoint.pending_wake_reasons.append("watchdog_kick_respawn")
+            self.save_checkpoint()
+            self.operator_interrupt.set()
+            return True
         kicked = await member.kick_and_respawn(
             KickDirective(
                 reason=reason,

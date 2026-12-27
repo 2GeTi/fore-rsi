@@ -448,18 +448,26 @@ class SupervisorAgent(BaseAgent):
             register_agent_tool(self.submit_supervision_turn),
         ]
         super().__init__(agent_name, workgroup, agent_config, workflow=workflow, tools=tools)
-        self.system_prompt = merge_prompts(
+        self.refresh_system_prompt()
+
+    def refresh_system_prompt(self) -> None:
+        """Render `common/system.j2` + `supervisor/system.j2` with mounted seat knowledge and skills."""
+        prompt = merge_prompts(
             [
-                workflow.render_role_prompt("common/system.j2", {"role_name": self.role_name}),
-                workflow.render_role_prompt(
+                self.workflow.render_role_prompt("common/system.j2", {"role_name": self.role_name}),
+                self.workflow.render_role_prompt(
                     "supervisor/system.j2",
                     {
                         "role_name": self.role_name,
+                        "member_specialty": self.specialty,
                         "principle_paths": supervisor_principle_file_paths(),
+                        "mounted_skills": self.mounted_skills(),
+                        **self.seat_prompt_knowledge_context(self.workflow.knowledge_store),
                     },
                 ),
             ]
         )
+        self.update_system_prompt(prompt)
 
     def active_usage_node_ids(self) -> tuple[str, ...]:
         """Expose the active candidate workflow ID for `agent_states.json` and per-node usage."""

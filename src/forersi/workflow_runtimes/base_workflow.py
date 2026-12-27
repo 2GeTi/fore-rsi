@@ -46,7 +46,7 @@ from forersi.agent_runtimes.usage import (
     read_saved_session_usage,
     save_session_usage,
 )
-from forersi.agent_runtimes.usage_store import stat_sig
+from forersi.agent_runtimes.usage_store import resolve_canonical_member_target, stat_sig
 from forersi.config import AgentConfig, ReasoningEffort, WorkflowConfig
 from forersi.utils.paths import (
     prune_covered_directories,
@@ -891,6 +891,15 @@ class BaseWorkflow(ABC):
             )
         )
 
+    def logical_workgroup_names(self) -> tuple[str, ...]:
+        """Return registered and uninstantiated logical workgroup names owned by this workflow."""
+        names: list[str] = list(self.workgroups.workgroups_by_name)
+        for entry in self.uninstantiated_member_state_entries():
+            wg = str(entry.get("workgroup") or "").strip()
+            if wg and wg not in names:
+                names.append(wg)
+        return tuple(names)
+
     @property
     def endpoint_cache_sample_pool(self) -> EndpointCacheSamplePool:
         """Return the root workflow's single-owner `EndpointCacheSamplePool` across team & sidecars."""
@@ -1014,9 +1023,15 @@ class BaseWorkflow(ABC):
                 queue.append(child)
         return tuple(ordered)
 
-    def notify_team_message_received(self, *, direct: bool, urgent: bool) -> None:
-        """Optional hook waking an event-driven attached subworkflow when addressed by teammates."""
-        _ = direct, urgent
+    def notify_team_message_received(
+        self,
+        *,
+        direct: bool,
+        urgent: bool,
+        target: str | None = None,
+    ) -> None:
+        """Optional hook waking resting or 0-token workflow seats when addressed by teammates."""
+        _ = direct, urgent, target
 
     def extra_role_tools(self, agent: BaseAgent) -> Sequence[AgentTool]:
         """Return additional workflow-bound MCP tools registered on `agent` alongside its core tools."""
@@ -2048,23 +2063,27 @@ class BaseWorkflow(ABC):
         def iter_searchable_groups() -> list[tuple[BaseWorkflow, Workgroup]]:
             pairs: list[tuple[BaseWorkflow, Workgroup]] = []
             for owner_wf in team_workflows:
+                seen_wgs: set[str] = set()
                 for candidate_group in tuple(owner_wf.workgroups.values()):
-                    if (
-                        owner_wf is not root_wf
-                        and candidate_group.workgroup_name == owner_wf.config.GLOBAL_WORKGROUP_NAME
-                    ):
+                    wg_name = candidate_group.workgroup_name
+                    seen_wgs.add(wg_name)
+                    if owner_wf is not root_wf and wg_name == owner_wf.config.GLOBAL_WORKGROUP_NAME:
                         continue
                     pairs.append((owner_wf, candidate_group))
-                if owner_wf is not root_wf:
-                    lead_wg = getattr(owner_wf, "lead_workgroup_name", None)
+                for cand_wg in owner_wf.logical_workgroup_names():
                     if (
-                        isinstance(lead_wg, str)
-                        and lead_wg
-                        and lead_wg != "checkers"
-                        and lead_wg not in owner_wf.workgroups.workgroups_by_name
-                        and owner_wf.saved_workgroup_member_names(lead_wg)
+                        not cand_wg
+                        or cand_wg in seen_wgs
+                        or cand_wg == "checkers"
+                        or (
+                            owner_wf is not root_wf
+                            and cand_wg == owner_wf.config.GLOBAL_WORKGROUP_NAME
+                        )
                     ):
-                        pairs.append((owner_wf, owner_wf.workgroups.ensure(lead_wg)))
+                        continue
+                    if owner_wf.saved_workgroup_member_names(cand_wg):
+                        seen_wgs.add(cand_wg)
+                        pairs.append((owner_wf, owner_wf.workgroups.ensure(cand_wg)))
             return pairs
 
         if scope == "global":
@@ -2099,10 +2118,15 @@ class BaseWorkflow(ABC):
             )
             if matched_pair is None:
                 lowered = raw_workgroup.lower()
+                lowered_stem = lowered.rstrip("s")
                 matched_workgroups = [
                     (owner_wf, candidate_group)
                     for owner_wf, candidate_group in searchable_groups
                     if candidate_group.workgroup_name.lower() == lowered
+                    or (
+                        bool(lowered_stem)
+                        and candidate_group.workgroup_name.lower().rstrip("s") == lowered_stem
+                    )
                     or any(
                         a.role_name.lower() == lowered
                         for a in tuple(candidate_group.agents.values())
@@ -2194,6 +2218,28 @@ class BaseWorkflow(ABC):
                 if len(saved_matches) == 1:
                     saved_target = saved_matches[0]
 
+        if target_pair is None and saved_target is None:
+            live_roster: dict[str, tuple[BaseWorkflow, BaseAgent]] = {}
+            saved_roster: dict[str, tuple[BaseWorkflow, Workgroup, str]] = {}
+            for owner_wf, candidate_group in searchable_groups:
+                for member in tuple(candidate_group.agents.values()):
+                    live_roster[member.get_full_name()] = (owner_wf, member)
+                for saved_name in owner_wf.saved_workgroup_member_names(
+                    candidate_group.workgroup_name
+                ):
+                    full_saved = f"{candidate_group.workgroup_name}/{saved_name}"
+                    if full_saved not in live_roster:
+                        saved_roster[full_saved] = (owner_wf, candidate_group, saved_name)
+            resolved_seat = resolve_canonical_member_target(
+                raw_member,
+                (*live_roster, *saved_roster),
+            )
+            if resolved_seat is not None:
+                if resolved_seat in live_roster:
+                    target_pair = live_roster[resolved_seat]
+                elif resolved_seat in saved_roster:
+                    saved_target = saved_roster[resolved_seat]
+
         if target_pair is not None:
             target_wf, target_agent = target_pair
             if target_agent is sender:
@@ -2218,11 +2264,11 @@ class BaseWorkflow(ABC):
                 recipient=resolved_audience,
             ):
                 delivered_to.append(resolved_audience)
-                if target_wf is not self:
-                    target_wf.notify_team_message_received(
-                        direct=True,
-                        urgent=effective_urgent,
-                    )
+                target_wf.notify_team_message_received(
+                    direct=True,
+                    urgent=effective_urgent,
+                    target=resolved_audience,
+                )
             return {
                 "scope": scope,
                 "audience": resolved_audience,
@@ -2237,6 +2283,7 @@ class BaseWorkflow(ABC):
             resolved_audience = f"{saved_workgroup.workgroup_name}/{saved_name}"
             if resolved_audience == sender_id:
                 raise ValueError("Cannot send a direct message to yourself.")
+            effective_urgent_saved = bool(urgent) and is_orchestration_or_oversight(sender)
             channel_path = root_wf.shared_docs.append_message(
                 sender=sender_id,
                 scope="member",
@@ -2249,8 +2296,11 @@ class BaseWorkflow(ABC):
             )
             saved_wf.save_checkpoint()
             delivered_to.append(resolved_audience)
-            if saved_wf is not self:
-                saved_wf.notify_team_message_received(direct=True, urgent=urgent)
+            saved_wf.notify_team_message_received(
+                direct=True,
+                urgent=effective_urgent_saved,
+                target=resolved_audience,
+            )
             return {
                 "scope": scope,
                 "audience": resolved_audience,

@@ -18,3 +18,4 @@ class SidecarKnowledgeLiveCheckpoint(KnowledgeCheckpointBase):
     processed_node_ids: list[str] = Field(default_factory=list)
     scouted_trigger_signatures: list[str] = Field(default_factory=list)
     pending_scout_focuses: list[str] = Field(default_factory=list)
+    failed_node_attempts: dict[str, int] = Field(default_factory=dict)

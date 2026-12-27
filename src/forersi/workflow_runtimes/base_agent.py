@@ -48,6 +48,7 @@ from forersi.workflow_runtimes.seat_heritage import (
     refresh_seat_live_heritage,
 )
 from forersi.workflow_runtimes.step_tools import (
+    MAX_PROGRESS_CONTINUATION_GRANTS,
     ExpectedToolCalls,
     InboxMessage,
     StepModelT,
@@ -221,6 +222,7 @@ class BaseAgent:
         self.observed_compaction_events: int = 0
         self.last_reanchored_compaction_events: int = 0
         self.observed_call_count: int = 0
+        self.dispatched_step_turns: int = 0
         self.observed_conversation_key: str = ""
         self.completed_units_in_window: int = 0
         self._turns_settled_in_window: int = 0
@@ -470,13 +472,24 @@ class BaseAgent:
 
     def seat_prompt_knowledge_context(self, base_store: "KnowledgeStore") -> dict[str, Any]:
         """Build per-seat `knowledge_store`, `mounted_knowledge`, and `mounted_knowledge_slices` variables."""
+        from forersi.workflow_runtimes.knowledge_store import list_knowledge_companion_files
+
         slices = self.mounted_knowledge_slices()
         mounted_kbs = self.mounted_knowledge()
         scoped_store = self.seat_knowledge_store(base_store)
-        out: dict[str, Any] = {
-            "knowledge_store": scoped_store,
-            "mounted_knowledge": mounted_kbs,
-            "mounted_knowledge_slices": tuple(
+        slice_entries: list[dict[str, Any]] = []
+        for kb, sub, focus_dir in slices:
+            comp_files = list_knowledge_companion_files(kb.directory, category=sub)
+            kb_root_resolved = kb.directory.resolve()
+            rel_comp_files = tuple(
+                (
+                    comp_file.resolve().relative_to(kb_root_resolved).as_posix()
+                    if comp_file.resolve().is_relative_to(kb_root_resolved)
+                    else comp_file.resolve().as_posix()
+                )
+                for comp_file in comp_files[:12]
+            )
+            slice_entries.append(
                 {
                     "slug": kb.slug,
                     "name": kb.name,
@@ -485,9 +498,14 @@ class BaseAgent:
                     "directory": kb.directory,
                     "focus_directory": focus_dir,
                     "index_path": kb.index_path,
+                    "companion_files": rel_comp_files,
+                    "companion_total": len(comp_files),
                 }
-                for kb, sub, focus_dir in slices
-            ),
+            )
+        out: dict[str, Any] = {
+            "knowledge_store": scoped_store,
+            "mounted_knowledge": mounted_kbs,
+            "mounted_knowledge_slices": tuple(slice_entries),
         }
         requested = (
             self.agent_runtime.agent_config.knowledge
@@ -849,6 +867,7 @@ class BaseAgent:
                 turn_started_epoch = time.time()
                 turn_profile: str | None = None
                 while status == "not_submitted":
+                    await self.raise_if_turn_kicked(active_generation)
                     attempt_started = time.monotonic()
                     had_saved_conversation = self.agent_runtime.has_saved_conversation()
                     try:
@@ -903,12 +922,18 @@ class BaseAgent:
                             effective_limit=effective_limit,
                             dispatched_inbox_for_overflow=dispatched_inbox_for_overflow,
                         )
+                        await self.raise_if_turn_kicked(active_generation, cause=error)
                         if already_completed:
                             return True
                         continue
 
                     transient_failures = 0
                     sent_this_attempt = False
+                    with suppress(OSError, ValueError, sqlite3.Error):
+                        self.base_workflow.record_member_turn_usage(
+                            self,
+                            node_ids=self.active_usage_node_ids() or self.temporary_bound_node_ids,
+                        )
                     status = self.tool_submission_status(max_attempts=effective_limit)
                     self.log_step_attempt(
                         expected,
@@ -935,13 +960,16 @@ class BaseAgent:
                             step=expected.step,
                         )
                     ):
+                        await self.raise_if_turn_kicked(active_generation)
                         local_self_heals += 1
-                        effective_limit = 1
+                        effective_limit = limit
                         self.step_tool_calls = None
                         status = "not_submitted"
                         prompt_accepted = False
                         active_prompt = prompt
                         settled_prompt_after_turn = prompt
+                    await self.raise_if_turn_kicked(active_generation)
+                await self.raise_if_turn_kicked(active_generation)
                 return status == "submitted"
         finally:
             self.finalize_foreground_turn(expected.step, active_generation, expected=expected)
@@ -978,12 +1006,12 @@ class BaseAgent:
             self.model_verified = True
             self._turns_settled_in_window += 1
             self._commit_delivered_operator_intent()
-            if self.last_dispatched_handoff:
+            if self.pending_kick is None and self.last_dispatched_handoff:
                 clear_pending_turn1_briefing(
                     self.base_workflow.workflow_runtime_directory,
                     self.get_full_name(),
                 )
-                self.last_dispatched_handoff = False
+            self.last_dispatched_handoff = False
             detail = str(error).strip() or type(error).__name__
             label = (
                 f"{self.get_full_name()} ({self.agent_runtime.agent_config.model})"
@@ -1137,7 +1165,7 @@ class BaseAgent:
                         overflow_recoveries,
                         missing_session_recoveries,
                         local_self_heals + 1,
-                        1,
+                        effective_limit,
                         False,
                         False,
                         initial_prompt,
@@ -1225,6 +1253,7 @@ class BaseAgent:
                 turn_started_epoch = time.time()
                 turn_profile: str | None = None
                 while True:
+                    await self.raise_if_turn_kicked(active_generation)
                     had_saved_conversation = self.agent_runtime.has_saved_conversation()
                     try:
                         (
@@ -1257,6 +1286,7 @@ class BaseAgent:
                             ),
                             step=step,
                         ):
+                            await self.raise_if_turn_kicked(active_generation, cause=error)
                             missing_session_recoveries += 1
                             transient_failures = 0
                             sent_this_attempt = False
@@ -1265,6 +1295,7 @@ class BaseAgent:
                             dispatched_inbox_for_overflow.clear()
                             active_prompt = prompt
                             continue
+                        await self.raise_if_turn_kicked(active_generation, cause=error)
                         is_wall_clock_timeout = isinstance(error, _TurnWallClockTimeoutError)
                         if is_wall_clock_timeout:
                             self.restore_overflow_inbox(dispatched_inbox_for_overflow)
@@ -1281,6 +1312,7 @@ class BaseAgent:
                                 step=step,
                             )
                         except AgentContextOverflowError as overflow_error:
+                            await self.raise_if_turn_kicked(active_generation, cause=overflow_error)
                             sent_this_attempt = False
                             self.restore_overflow_inbox(dispatched_inbox_for_overflow)
                             if await self.try_recover_context_overflow(
@@ -1288,12 +1320,17 @@ class BaseAgent:
                                 recoveries=overflow_recoveries,
                                 step=step,
                             ):
+                                await self.raise_if_turn_kicked(
+                                    active_generation, cause=overflow_error
+                                )
                                 overflow_recoveries += 1
                                 transient_failures = 0
                                 prompt_accepted = False
                                 active_prompt = prompt
                                 continue
+                            await self.raise_if_turn_kicked(active_generation, cause=overflow_error)
                             raise
+                        await self.raise_if_turn_kicked(active_generation, cause=error)
                         if sent_this_attempt and resume:
                             continue
                         if sent_this_attempt and self.agent_runtime.last_prompt_accepted:
@@ -1353,6 +1390,7 @@ class BaseAgent:
             turn_started_at=turn_started_epoch,
             profile_id=turn_profile,
         )
+        await self.raise_if_turn_kicked(active_generation)
         self.base_workflow.set_harness_auth_required(self.agent_runtime.harness_name, False)
         return sent_this_attempt, turn_started_epoch, turn_profile
 
@@ -1405,6 +1443,8 @@ class BaseAgent:
             self.agent_runtime.reset_step_completion()
         if expected_tool_calls is not None:
             attempt_number = 1
+            idle_attempts = 1
+            continuation_grants = 0
             preserved_tools: set[str] = set()
             if (
                 previous_step_tool_calls is not None
@@ -1412,15 +1452,24 @@ class BaseAgent:
             ):
                 if previous_step_tool_calls.outcome == "not_submitted":
                     attempt_number = previous_step_tool_calls.attempt_number + 1
+                    idle_attempts = previous_step_tool_calls.idle_attempts + 1
+                    continuation_grants = previous_step_tool_calls.continuation_grants
                     preserved_tools = set(previous_step_tool_calls.successful_tools)
                 elif previous_step_tool_calls.outcome == "interrupted":
                     attempt_number = previous_step_tool_calls.attempt_number
+                    idle_attempts = previous_step_tool_calls.idle_attempts
+                    continuation_grants = previous_step_tool_calls.continuation_grants
                     preserved_tools = set(previous_step_tool_calls.successful_tools)
             self.step_tool_calls = StepToolCalls(
                 expected_tool_calls,
                 attempt_number,
                 completion_check=completion_check,
                 successful_tools=preserved_tools,
+                idle_attempts=idle_attempts,
+                continuation_grants=continuation_grants,
+                attempt_baseline_calls=self.observed_call_count,
+                attempt_baseline_conversation=self.observed_conversation_key,
+                attempt_baseline_tools=len(preserved_tools),
             )
         elif (
             mode == "queue"
@@ -2117,7 +2166,8 @@ class BaseAgent:
     ) -> bool:
         """Archive a degraded worker conversation once in place and retry `step` on a fresh Turn 1."""
         if (
-            recoveries >= 1
+            self.pending_kick is not None
+            or recoveries >= 1
             or self.role_name == "Checker"
             or self.agent_runtime.operator_chat_owned
             or self.base_workflow.shutting_down
@@ -2135,6 +2185,8 @@ class BaseAgent:
             reset_ok = await self.reset_conversation()
         with suppress(OSError, ValueError, sqlite3.Error):
             self.base_workflow.record_member_turn_usage(self, node_ids=bound_nodes)
+        if self.pending_kick is not None:
+            return False
         if not reset_ok and self.agent_runtime.has_saved_conversation():
             await self.set_state(AgentState.FAILED)
             return False
@@ -2149,6 +2201,8 @@ class BaseAgent:
         )
         if self.state == AgentState.RUNNING:
             await self.set_state(AgentState.READY)
+        if self.pending_kick is not None:
+            return False
         logger.warning(
             "{agent} hit conversation-local step fault during {step} ({reason}); archived spend and retrying once in a fresh Turn-1 conversation.",
             agent=self.get_full_name(),
@@ -2167,7 +2221,8 @@ class BaseAgent:
     ) -> bool:
         """Archive a missing/cross-profile native session once, arm `Turn1Briefing`, and continue."""
         if (
-            recoveries >= 1
+            self.pending_kick is not None
+            or recoveries >= 1
             or not had_saved_conversation
             or not is_missing_native_session_error(error)
             or self.base_workflow.shutting_down
@@ -2182,6 +2237,8 @@ class BaseAgent:
             reset_ok = await self.reset_conversation(allow_operator_chat_reset=True)
         with suppress(OSError, ValueError, sqlite3.Error):
             self.base_workflow.record_member_turn_usage(self, node_ids=bound_nodes)
+        if self.pending_kick is not None:
+            return False
         if not reset_ok and self.agent_runtime.has_saved_conversation():
             return False
         self.clear_prompt_observation_state()
@@ -2214,7 +2271,8 @@ class BaseAgent:
     ) -> bool:
         """Rotate to a fresh conversation on context overflow up to `CONTEXT_OVERFLOW_RECOVERY_LIMIT`."""
         can_rotate = (
-            recoveries < self.CONTEXT_OVERFLOW_RECOVERY_LIMIT
+            self.pending_kick is None
+            and recoveries < self.CONTEXT_OVERFLOW_RECOVERY_LIMIT
             and not self.base_workflow.shutting_down
             and (not self.agent_runtime.operator_chat_owned or self.active_step_name is not None)
             and self.state not in (AgentState.RETIRED, AgentState.FAILED)
@@ -2223,6 +2281,8 @@ class BaseAgent:
             reset_ok = False
             with suppress(*TURN_RUNTIME_EXCEPTIONS):
                 reset_ok = await self.reset_conversation(allow_operator_chat_reset=True)
+            if self.pending_kick is not None:
+                return False
             if reset_ok:
                 write_pending_turn1_briefing(
                     self.base_workflow.workflow_runtime_directory,
@@ -2684,10 +2744,11 @@ class BaseAgent:
         reset = await self.agent_runtime.reset_conversation()
         self.collect_undelivered_messages()
         if reset:
-            clear_pending_turn1_briefing(
-                self.base_workflow.workflow_runtime_directory,
-                self.get_full_name(),
-            )
+            if self.pending_kick is None:
+                clear_pending_turn1_briefing(
+                    self.base_workflow.workflow_runtime_directory,
+                    self.get_full_name(),
+                )
             self.clear_prompt_observation_state()
             self.agent_runtime.live_model_selection = None
             self.base_workflow.publish_agent_states()
@@ -2746,6 +2807,7 @@ class BaseAgent:
         self.observed_compaction_events = 0
         self.last_reanchored_compaction_events = 0
         self.observed_call_count = 0
+        self.dispatched_step_turns = 0
         self.observed_conversation_key = ""
         self.completed_units_in_window = 0
         self._turns_settled_in_window = 0
@@ -2930,7 +2992,7 @@ class BaseAgent:
                 self._commit_delivered_operator_intent()
             self.last_dispatched_operator_intent_digest = ""
             self.last_dispatched_operator_intent_blocks = ()
-            if accepted and self.last_dispatched_handoff:
+            if accepted and self.last_dispatched_handoff and self.pending_kick is None:
                 clear_pending_turn1_briefing(
                     self.base_workflow.workflow_runtime_directory,
                     self.get_full_name(),
@@ -2950,7 +3012,14 @@ class BaseAgent:
         return pending
 
     def tool_submission_status(self, *, max_attempts: int) -> ToolSubmissionStatus:
-        """Evaluate and latch the tool-submission outcome after a native turn settles."""
+        """Evaluate and latch the tool-submission outcome after a native turn settles.
+
+        Resets `calls.idle_attempts` (up to `MAX_PROGRESS_CONTINUATION_GRANTS`) whenever an
+        attempt executed real multi-call native tool work without MCP tool errors before settling
+        on plain-language analysis, so a background-task wakeup summary receives a normal
+        `build_step_retry_prompt` continuation nudge while consecutive zero-tool loops still hit
+        `exceed_limit_try` deterministically.
+        """
         calls = self.step_tool_calls
         if calls is None:
             raise RuntimeError("The settled step did not declare its expected tool calls.")
@@ -2959,10 +3028,33 @@ class BaseAgent:
                 calls.completion_check is not None and calls.completion_check()
             ):
                 calls.outcome = "submitted"
-            elif calls.attempt_number >= max_attempts:
-                calls.outcome = "exceed_limit_try"
             else:
-                calls.outcome = "not_submitted"
+                same_or_fresh_conv = (
+                    not calls.attempt_baseline_conversation
+                    or not self.observed_conversation_key
+                    or self.observed_conversation_key == calls.attempt_baseline_conversation
+                )
+                baseline_calls = calls.attempt_baseline_calls if same_or_fresh_conv else 0
+                call_delta = max(0, self.observed_call_count - baseline_calls)
+                made_tool_progress = (
+                    max_attempts >= 2
+                    and not calls.tool_errors
+                    and (
+                        call_delta >= 2
+                        or len(calls.successful_tools) > calls.attempt_baseline_tools
+                    )
+                )
+                if (
+                    made_tool_progress
+                    and calls.continuation_grants < MAX_PROGRESS_CONTINUATION_GRANTS
+                ):
+                    calls.continuation_grants += 1
+                    calls.idle_attempts = 0
+                    calls.outcome = "not_submitted"
+                elif calls.idle_attempts >= max_attempts:
+                    calls.outcome = "exceed_limit_try"
+                else:
+                    calls.outcome = "not_submitted"
         return calls.outcome
 
     def _build_interactive_compaction_reanchor_payload(self) -> str:
@@ -3102,13 +3194,14 @@ class BaseAgent:
         submitted = ", ".join(sorted(calls.successful_tools)) or "none"
         errors = "; ".join(f"{name}: {msg}" for name, msg in calls.tool_errors) or "none"
         logger.warning(
-            "{agent} step {step} {status} (attempt {attempt}/{limit}, expected={expected}, "
+            "{agent} step {step} {status} (attempt {attempt}, idle {idle}/{limit}, expected={expected}, "
             "submitted={submitted}, attempt_elapsed={attempt_elapsed:.1f}s, total_elapsed={total_elapsed:.1f}s, "
             "tool_errors={errors})",
             agent=self.get_full_name(),
             step=expected.step,
             status=status,
             attempt=calls.attempt_number,
+            idle=calls.idle_attempts,
             limit=limit,
             expected=", ".join(sorted(expected.tools)),
             submitted=submitted,

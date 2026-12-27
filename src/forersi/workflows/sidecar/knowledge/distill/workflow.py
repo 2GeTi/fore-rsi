@@ -74,7 +74,7 @@ class SidecarKnowledgeDistillWorkflow(
             (rdir / "knowledge").resolve() for rdir in ref_dirs if (rdir / "knowledge").is_dir()
         ]
         agent = await self.ensure_lead_member(workspace_id)
-        await self.execute_knowledge_turn_with_review(
+        outcome = await self.execute_knowledge_turn_with_review(
             agent,
             template_name="knowledge/distill_reference.j2",
             prompt_context={
@@ -89,5 +89,7 @@ class SidecarKnowledgeDistillWorkflow(
                 f"- Dossier on disk: `{dossier_path}`",
             ),
         )
-        self.checkpoint.distilled_session_dirs = [str(d) for d in ref_dirs]
-        self.save_checkpoint()
+        if outcome.approved:
+            async with self._steering_lock:
+                self.checkpoint.distilled_session_dirs = [str(d) for d in ref_dirs]
+                self.save_checkpoint()

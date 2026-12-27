@@ -1643,6 +1643,36 @@ class AgentScheduler:
             for settings, limit in tuple(self.quotas.get(role, {}).items())
         )
 
+    def can_borrow_zero_quota_checker_donor(
+        self,
+        role: type[BaseAgent],
+        settings: ModelSettings,
+        *,
+        occupied: Counter[Slot],
+        excluded_family: str | None = None,
+        include_existing_occupancy: bool = False,
+    ) -> bool:
+        """Return whether a `limit == 0` `Checker` donor belongs to an unallocated cross-family model."""
+        if role.role_name != "Checker" or self.is_pair_exhausted(settings[0], settings[1]):
+            return False
+        if not self.has_healthy_role_quota(role):
+            return False
+        slot_family = infer_model_family(settings[0], settings[1])
+        if excluded_family is not None and slot_family == excluded_family:
+            return False
+        role_cap = self.max_role_slots(role)
+        role_occupied = sum(count for (r, _), count in occupied.items() if r is role)
+        if role_cap is not None and (
+            role_occupied > role_cap if include_existing_occupancy else role_occupied >= role_cap
+        ):
+            return False
+        return not any(
+            not self.is_pair_exhausted(s[0], s[1])
+            and (lim == "unlimited" or int(lim) > 0)
+            and infer_model_family(s[0], s[1]) == slot_family
+            for s, lim in tuple(self.quotas.get(role, {}).items())
+        )
+
     def has_free_cross_family_slot(
         self,
         role: type[BaseAgent],
@@ -1656,14 +1686,18 @@ class AgentScheduler:
         role_occupied = sum(count for (r, _), count in occupied.items() if r is role)
         if role_cap is not None and role_occupied >= role_cap:
             return False
-        allow_zero_donor = role.role_name == "Checker"
         for settings, limit in tuple(self.quotas.get(role, {}).items()):
             if self.is_pair_exhausted(settings[0], settings[1]):
                 continue
             if infer_model_family(settings[0], settings[1]) == excluded_family:
                 continue
             if limit == 0:
-                if allow_zero_donor:
+                if self.can_borrow_zero_quota_checker_donor(
+                    role,
+                    settings,
+                    occupied=occupied,
+                    excluded_family=excluded_family,
+                ):
                     return True
                 continue
             slot_cap = self.max_role_slots(role, limit, settings=settings)
@@ -1679,20 +1713,11 @@ class AgentScheduler:
         occupied: Counter[Slot],
     ) -> bool:
         """Return whether an active `limit == 0` `Checker` seat fits cleanly inside `max_role_slots(role)`."""
-        if role.role_name != "Checker" or self.is_pair_exhausted(settings[0], settings[1]):
-            return False
-        if not self.has_healthy_role_quota(role):
-            return False
-        role_cap = self.max_role_slots(role)
-        role_occupied = sum(count for (r, _), count in occupied.items() if r is role)
-        if role_cap is not None and role_occupied > role_cap:
-            return False
-        slot_family = infer_model_family(settings[0], settings[1])
-        return not any(
-            not self.is_pair_exhausted(s[0], s[1])
-            and (lim == "unlimited" or int(lim) > 0)
-            and infer_model_family(s[0], s[1]) == slot_family
-            for s, lim in tuple(self.quotas.get(role, {}).items())
+        return self.can_borrow_zero_quota_checker_donor(
+            role,
+            settings,
+            occupied=occupied,
+            include_existing_occupancy=True,
         )
 
     def is_role_elastic(self, role: type[BaseAgent]) -> bool:
@@ -1900,10 +1925,13 @@ class AgentScheduler:
                 slot_cap = self.max_role_slots(request.role, limit, settings=settings)
                 can_borrow_cross_family = (
                     limit == 0
-                    and request.role.role_name == "Checker"
                     and request.preferred_exclude_family is not None
-                    and slot_family != request.preferred_exclude_family
-                    and (role_cap is None or role_occupied < role_cap)
+                    and self.can_borrow_zero_quota_checker_donor(
+                        request.role,
+                        settings,
+                        occupied=occupied,
+                        excluded_family=request.preferred_exclude_family,
+                    )
                 )
                 if not request.allow_over_quota:
                     if role_cap is not None and role_occupied >= role_cap:

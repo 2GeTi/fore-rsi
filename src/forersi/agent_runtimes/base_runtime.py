@@ -2119,6 +2119,11 @@ class AgentRuntime(ABC):
         }
         if self.inner_session_name:
             pane_metadata["forersi_inner_session"] = self.inner_session_name
+        pane_environment: dict[str, str | None] = {
+            "PYTHONDONTWRITEBYTECODE": os.environ.get("PYTHONDONTWRITEBYTECODE", "1"),
+            CONTEXT_SCOPE_ROOT_ENV: str(self.context_scope_root),
+            **self.launch_environment(),
+        }
         pane = await ensure_terminal_pane(
             self.terminal_session_name,
             key=self.pane_key,
@@ -2127,10 +2132,7 @@ class AgentRuntime(ABC):
             command=command,
             label=self.pane_label,
             tokens=pane_metadata,
-            environment={
-                CONTEXT_SCOPE_ROOT_ENV: str(self.context_scope_root),
-                **self.launch_environment(),
-            },
+            environment=pane_environment,
         )
         if pane.get("created"):
             self.failed_pane_id = pane["terminal_id"]

@@ -9,7 +9,7 @@ Operator steering update:
 {{ steering_feedback }}
 
 {% endif -%}
-Phase 2 (`AUTHOR_KNOWLEDGE`): run `<15s` probes and author or revise 9-section knowledge cards in place inside `{{ target_knowledge_dir }}` (index: `{{ target_index_path }}`; guides: {{ principle_paths | human_list(code=true) }}).
+Phase 2 (`AUTHOR_KNOWLEDGE`): run `<15s` probes and author or revise 9-section knowledge cards in place inside `{{ target_knowledge_dir }}` (index: `{{ target_index_path }}`; task requirements: `{{ operator_intent_path }}`{% if local_operator_intent_path is defined and local_operator_intent_path %}; standalone survey intent: `{{ local_operator_intent_path }}`{% endif %}; guides: {{ principle_paths | human_list(code=true) }}).
 
 - Screened topics: {{ screened_topics | human_list(code=true) }}
 - Cloned repositories (`{{ repos_cache_dir }}`): {{ cached_repos | human_list(empty="none", code=true) }}

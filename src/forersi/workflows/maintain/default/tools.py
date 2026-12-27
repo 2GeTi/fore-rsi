@@ -433,12 +433,25 @@ class MaintainerAgent(BaseAgent):
         self.current_execution: SliceExecutionReport | None = None
         tools = [register_agent_tool(create_maintenance_candidate, maintainer=self)]
         super().__init__(agent_name, workgroup, agent_config, workflow=workflow, tools=tools)
-        self.system_prompt = merge_prompts(
+        self.refresh_system_prompt()
+
+    def refresh_system_prompt(self) -> None:
+        """Render `common/system.j2` + `maintainer/system.j2` with mounted seat knowledge and skills."""
+        prompt = merge_prompts(
             [
-                workflow.render_role_prompt("common/system.j2", {"role_name": self.role_name}),
-                workflow.render_role_prompt("maintainer/system.j2", {"role_name": self.role_name}),
+                self.workflow.render_role_prompt("common/system.j2", {"role_name": self.role_name}),
+                self.workflow.render_role_prompt(
+                    "maintainer/system.j2",
+                    {
+                        "role_name": self.role_name,
+                        "member_specialty": self.specialty,
+                        "mounted_skills": self.mounted_skills(),
+                        **self.seat_prompt_knowledge_context(self.workflow.knowledge_store),
+                    },
+                ),
             ]
         )
+        self.update_system_prompt(prompt)
 
     def active_usage_node_ids(self) -> tuple[str, ...]:
         """Attribute maintainer token spend to the active worktree candidate."""

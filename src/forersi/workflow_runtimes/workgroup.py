@@ -129,6 +129,74 @@ class Workgroup:
             messages_directory=self.messages_directory,
         )
 
+    def has_saved_inbox_for(
+        self,
+        agent_name: str,
+        *,
+        role_prefix: str | None = None,
+        extra_reserved_names: Sequence[str] = (),
+    ) -> bool:
+        """Return whether `saved_inboxes` holds at least one eligible unread notice for `agent_name`."""
+        if (saved := self.saved_inboxes.get(agent_name)) and any(
+            self._should_keep_saved_notice(agent_name, m) for m in saved
+        ):
+            return True
+        if not role_prefix or not self.saved_inboxes:
+            return False
+        if not (agent_name == role_prefix or agent_name.startswith(f"{role_prefix}-")):
+            return False
+        reserved_names = {
+            *self.agents.keys(),
+            *self.saved_member_names,
+            *self.saved_agent_names.values(),
+            *extra_reserved_names,
+        }
+        reserved_seats = {
+            (prefix, seat_num)
+            for name in reserved_names
+            for prefix, seat_num, _ in (parse_member_seat_and_generation(name),)
+            if prefix and seat_num >= 1
+        }
+        _, target_seat, _ = parse_member_seat_and_generation(agent_name)
+        matching_candidates: list[tuple[bool, str]] = []
+        for candidate_name in tuple(self.saved_inboxes):
+            if candidate_name == agent_name or candidate_name in reserved_names:
+                continue
+            cand_prefix, cand_seat, _ = parse_member_seat_and_generation(candidate_name)
+            if cand_prefix != role_prefix:
+                continue
+            cross_seat = cand_seat >= 1 and target_seat >= 1 and cand_seat != target_seat
+            if cross_seat and (cand_prefix, cand_seat) in reserved_seats:
+                continue
+            matching_candidates.append((cross_seat, candidate_name))
+        matching_candidates.sort(key=lambda pair: pair[0])
+
+        for cross_seat, candidate_name in matching_candidates:
+            orphaned = self.saved_inboxes.get(candidate_name)
+            if not orphaned:
+                continue
+            if not cross_seat:
+                if any(self._should_keep_saved_notice(agent_name, item) for item in orphaned):
+                    return True
+                continue
+            for item in orphaned:
+                has_coalesce = bool(str(item.get("coalesce_key") or "").strip())
+                raw_recipient = str(item.get("recipient") or "").strip()
+                if raw_recipient and not has_coalesce:
+                    rec_wg, sep, rec_member = raw_recipient.partition("/")
+                    if not _seat_matches_member_identity(
+                        workgroup_name=self.workgroup_name,
+                        agent_name=agent_name,
+                        candidate_workgroup=rec_wg.strip() if sep else None,
+                        candidate_member=rec_member.strip() if sep else raw_recipient,
+                    ):
+                        continue
+                if has_coalesce or is_direct_oversight_sender(
+                    str(item.get("sender") or "workflow")
+                ):
+                    return True
+        return False
+
     def pop_saved_inbox(
         self,
         agent_name: str,
@@ -149,7 +217,14 @@ class Workgroup:
             *self.saved_agent_names.values(),
             *extra_reserved_names,
         }
+        reserved_seats = {
+            (prefix, seat_num)
+            for name in reserved_names
+            for prefix, seat_num, _ in (parse_member_seat_and_generation(name),)
+            if prefix and seat_num >= 1
+        }
         _, target_seat, _ = parse_member_seat_and_generation(agent_name)
+        matching_candidates: list[tuple[bool, str]] = []
         for candidate_name in tuple(self.saved_inboxes):
             if candidate_name in reserved_names:
                 continue
@@ -157,21 +232,52 @@ class Workgroup:
             if cand_prefix != role_prefix:
                 continue
             cross_seat = cand_seat >= 1 and target_seat >= 1 and cand_seat != target_seat
-            orphaned = self.saved_inboxes.pop(candidate_name, None)
-            if not orphaned:
+            if cross_seat and (cand_prefix, cand_seat) in reserved_seats:
                 continue
-            eligible = [
-                item
-                for item in orphaned
-                if (
-                    (
-                        bool(str(item.get("coalesce_key") or "").strip())
-                        or is_direct_oversight_sender(str(item.get("sender") or "workflow"))
-                    )
-                    if cross_seat
-                    else self._should_keep_saved_notice(agent_name, item)
-                )
-            ]
+            matching_candidates.append((cross_seat, candidate_name))
+        matching_candidates.sort(key=lambda pair: pair[0])
+
+        for cross_seat, candidate_name in matching_candidates:
+            orphaned = self.saved_inboxes.get(candidate_name)
+            if not orphaned:
+                self.saved_inboxes.pop(candidate_name, None)
+                continue
+            if not cross_seat:
+                self.saved_inboxes.pop(candidate_name, None)
+                eligible = [
+                    item for item in orphaned if self._should_keep_saved_notice(agent_name, item)
+                ]
+                if eligible:
+                    return eligible
+                continue
+
+            cand_retired = f"{self.workgroup_name}/{candidate_name}" in self.retired_records
+            eligible = []
+            retained: list[InboxMessage] = []
+            for item in orphaned:
+                has_coalesce = bool(str(item.get("coalesce_key") or "").strip())
+                raw_recipient = str(item.get("recipient") or "").strip()
+                if raw_recipient and not has_coalesce:
+                    rec_wg, sep, rec_member = raw_recipient.partition("/")
+                    if not _seat_matches_member_identity(
+                        workgroup_name=self.workgroup_name,
+                        agent_name=agent_name,
+                        candidate_workgroup=rec_wg.strip() if sep else None,
+                        candidate_member=rec_member.strip() if sep else raw_recipient,
+                    ):
+                        if not cand_retired:
+                            retained.append(item)
+                        continue
+                if has_coalesce or is_direct_oversight_sender(
+                    str(item.get("sender") or "workflow")
+                ):
+                    eligible.append(item)
+                elif not cand_retired:
+                    retained.append(item)
+            if retained:
+                self.saved_inboxes[candidate_name] = retained
+            else:
+                self.saved_inboxes.pop(candidate_name, None)
             if eligible:
                 return eligible
         return []

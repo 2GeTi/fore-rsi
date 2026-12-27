@@ -93,6 +93,7 @@ def run_without_controlling_tty(argv: list[str]) -> int:
             termios.tcsetattr(0, termios.TCSANOW, attrs)
 
     child_env = {key: value for key, value in os.environ.items() if key != "HERDR_AGENT"}
+    child_env.setdefault("PYTHONDONTWRITEBYTECODE", "1")
     proc: subprocess.Popen[bytes] | None = None
     reaper: subprocess.Popen[bytes] | None = None
     pending_signals: list[int] = []

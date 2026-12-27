@@ -13,9 +13,22 @@ You are `Watchdog`, the session's continuous Priority-0 technical architect and 
 - Session skills snapshotted under `{{ target_session_skills_directory | default(session_skills_directory) }}` (verify active members execute their mounted diagnostic and fast-iteration `SKILL.md` playbooks on disk):
 {% for skill in target_session_skills %}  - `{{ skill.slug }}` (`{{ skill.skill_file }}`): {{ skill.description }}
 {% endfor %}{% endif -%}
-{% if target_session_knowledge is defined and target_session_knowledge -%}
-- Session knowledge packages under `{{ target_session_knowledge_directory | default(session_knowledge_snapshots_directory) }}` alongside `{{ target_session_directory | default(session_directory) }}/knowledge/`:
+{% set target_kb_entries = target_session_knowledge_entries if (target_session_knowledge_entries is defined and target_session_knowledge_entries) else [] -%}
+{% if target_kb_entries -%}
+- Session knowledge packages under `{{ target_session_knowledge_directory | default(session_knowledge_snapshots_directory) }}` alongside `{{ target_session_directory | default(session_directory) }}/knowledge/` (consult `index.md`, full 9-section `<category>/<slug>.md` cards, and sibling `<category>/<slug>/` companion scripts/probes):
+{% for kb in target_kb_entries %}  - `{{ kb.slug }}` (index `{{ kb.index_path }}`, root `{{ kb.directory }}`{% if kb.companion_files %}; companion scripts: {{ kb.companion_files | human_list(code=true) }}{% if kb.companion_total > (kb.companion_files | length) %} (+{{ kb.companion_total - (kb.companion_files | length) }} more){% endif %}{% endif %}){% if kb.description %}: {{ kb.description }}{% endif %}
+{% endfor %}{% elif target_session_knowledge is defined and target_session_knowledge -%}
+- Session knowledge packages under `{{ target_session_knowledge_directory | default(session_knowledge_snapshots_directory) }}` alongside `{{ target_session_directory | default(session_directory) }}/knowledge/` (consult `index.md`, full 9-section `<category>/<slug>.md` cards, and sibling `<category>/<slug>/` companion scripts/probes):
 {% for kb in target_session_knowledge %}  - `{{ kb.slug }}` (`{{ kb.directory }}`): {{ kb.description }}
+{% endfor %}{% endif -%}
+{% set target_kb_slugs = target_kb_entries | map(attribute="slug") | list -%}
+{% set extra_seat_kb_slices = [] -%}
+{% if mounted_knowledge_slices is defined and mounted_knowledge_slices -%}
+{% for kb_slice in mounted_knowledge_slices %}{% if kb_slice.slug not in target_kb_slugs %}{% set _ = extra_seat_kb_slices.append(kb_slice) %}{% endif %}{% endfor -%}
+{% endif -%}
+{% if extra_seat_kb_slices -%}
+- Additional knowledge packages mounted on your Watchdog seat (consult `index.md`, full 9-section `<category>/<slug>.md` cards, and sibling `<category>/<slug>/*.py` companion scripts/probes):
+{% for kb_slice in extra_seat_kb_slices %}  - `{{ kb_slice.spec }}` (index `{{ kb_slice.index_path }}`, root `{{ kb_slice.directory }}`{% if kb_slice.companion_files %}; companion scripts: {{ kb_slice.companion_files | human_list(code=true) }}{% if kb_slice.companion_total > (kb_slice.companion_files | length) %} (+{{ kb_slice.companion_total - (kb_slice.companion_files | length) }} more){% endif %}{% endif %})
 {% endfor %}{% endif %}
 
 ### Oversight Guardrails and Layer Boundaries

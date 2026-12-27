@@ -75,6 +75,7 @@ __all__ = [
     "parse_usage_timestamp_seconds",
     "read_binding_text_strict",
     "read_checkpoint_retired_records",
+    "resolve_canonical_member_target",
     "sort_usage_map",
     "split_member_reference",
     "stat_sig",
@@ -1138,6 +1139,106 @@ def decode_member_entry(filename: str) -> tuple[str, str, str | None] | None:
     except ValueError:
         return None
     return (workgroup, agent, match[3])
+
+
+def _parse_seat_with_explicit_generation(agent_name: str) -> tuple[str, int, int, bool]:
+    """Parse `agent_name` into `(role_prefix, seat_number, generation, has_explicit_generation)`."""
+    _, bare_agent = split_member_reference(agent_name)
+    cleaned = bare_agent or agent_name.strip()
+    parts = cleaned.split("-")
+    if len(parts) >= 3 and parts[-2].isdecimal() and parts[-1].isdecimal():
+        prefix = "-".join(parts[:-2])
+        if prefix:
+            return (prefix, int(parts[-2]), int(parts[-1]), True)
+    if len(parts) >= 2 and parts[-1].isdecimal():
+        prefix = "-".join(parts[:-1])
+        if prefix:
+            return (prefix, int(parts[-1]), 1, False)
+    return (cleaned, 0, 1, False)
+
+
+def resolve_canonical_member_target(
+    raw_target: str | None,
+    canonical_members: Sequence[str],
+) -> str | None:
+    """Resolve `raw_target` onto a live `<workgroup>/<member>` across seat rotations and `_`/`-` variants.
+
+    Accepts qualified (`explorers/explorer-1-4`) or unambiguous short (`experimenter_1_5`,
+    `explorer-1`) references, normalizes underscores to hyphens, and maps predecessor generations
+    (`gen <= current_gen`) or base seat identifiers (`<role>-<seat>`) onto the active successor
+    holding that logical seat.
+    """
+    cleaned = (raw_target or "").strip()
+    while len(cleaned) >= 2 and cleaned[0] in "'\"`" and cleaned[-1] == cleaned[0]:
+        cleaned = cleaned[1:-1].strip()
+    cleaned = cleaned.lstrip("@").strip("'\"` \t\r\n")
+    if not cleaned or not canonical_members:
+        return None
+
+    wg_raw, short_raw = split_member_reference(cleaned)
+    if not short_raw:
+        return None
+    wg_norm = wg_raw.lower().replace("_", "-")
+    short_norm = short_raw.lower().replace("_", "-")
+
+    parsed_candidates: list[tuple[str, str, str, str, int, int]] = []
+    for full_name in canonical_members:
+        cand_wg, cand_short = split_member_reference(full_name)
+        if not cand_short:
+            continue
+        cand_wg_norm = cand_wg.lower().replace("_", "-")
+        cand_short_norm = cand_short.lower().replace("_", "-")
+        cand_prefix, cand_seat, cand_gen = parse_member_seat_and_generation(cand_short_norm)
+        parsed_candidates.append(
+            (full_name, cand_wg_norm, cand_short_norm, cand_prefix, cand_seat, cand_gen)
+        )
+
+    def _wg_matches(cand_wg_norm: str) -> bool:
+        if not wg_norm:
+            return True
+        if cand_wg_norm == wg_norm:
+            return True
+        return bool(cand_wg_norm and cand_wg_norm.rstrip("s") == wg_norm.rstrip("s"))
+
+    exact_matches = [
+        full_name
+        for full_name, cand_wg_norm, cand_short_norm, _, _, _ in parsed_candidates
+        if cand_short_norm == short_norm and _wg_matches(cand_wg_norm)
+    ]
+    if len(exact_matches) == 1:
+        return exact_matches[0]
+    if len(exact_matches) > 1:
+        if wg_norm:
+            strict_wg = [
+                full_name
+                for full_name, cand_wg_norm, cand_short_norm, _, _, _ in parsed_candidates
+                if cand_short_norm == short_norm and cand_wg_norm == wg_norm
+            ]
+            if len(strict_wg) == 1:
+                return strict_wg[0]
+        return None
+
+    req_prefix, req_seat, req_gen, req_has_gen = _parse_seat_with_explicit_generation(short_norm)
+    if req_seat >= 1:
+        seat_matches = [
+            full_name
+            for full_name, cand_wg_norm, _, cand_prefix, cand_seat, cand_gen in parsed_candidates
+            if _wg_matches(cand_wg_norm)
+            and cand_prefix == req_prefix
+            and cand_seat == req_seat
+            and (not req_has_gen or req_gen <= cand_gen)
+        ]
+        if len(seat_matches) == 1:
+            return seat_matches[0]
+    elif not req_has_gen and req_prefix:
+        role_matches = [
+            full_name
+            for full_name, cand_wg_norm, _, cand_prefix, _, _ in parsed_candidates
+            if _wg_matches(cand_wg_norm) and cand_prefix == req_prefix
+        ]
+        if len(role_matches) == 1:
+            return role_matches[0]
+    return None
 
 
 def next_seat_member_name(

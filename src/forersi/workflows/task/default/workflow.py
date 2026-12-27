@@ -33,8 +33,9 @@ from jinja2 import TemplateError
 from loguru import logger
 from mcp.server.mcpserver.exceptions import ToolError
 
-from forersi.agent_runtimes import canonical_harness_name
+from forersi.agent_runtimes import canonical_harness_name, find_saved_member_harnesses
 from forersi.agent_runtimes.tool_mcp import AgentTool
+from forersi.agent_runtimes.usage_store import resolve_canonical_member_target
 from forersi.config import AgentConfig, WorkflowConfig
 from forersi.reporting import (
     BASELINE_ID,
@@ -110,7 +111,6 @@ from forersi.workflow_runtimes.turn1_briefing import (
     write_pending_turn1_briefing,
 )
 from forersi.workflow_runtimes.turn_errors import (
-    AgentKickedTurnError,
     archive_and_reset_git_workspace,
     snapshot_git_workspace_patch,
 )
@@ -1033,13 +1033,23 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         specs: list[tuple[str, str, str, str, str | None, tuple[str, ...]]] = []
         seen: set[tuple[str, str]] = set()
         if self.explorers.slots:
+            desired_exp_slots = (
+                self.explorers.desired_active_slots() if self.task.current_task is not None else 0
+            )
             for slot in tuple(self.explorers.slots):
                 if slot.agent is not None:
                     if slot.agent.state in (AgentState.RETIRED, AgentState.FAILED):
                         continue
                     explorer_name = slot.agent.agent_name
                 else:
-                    if not slot.saved_agent_name and slot.active_item_id is None:
+                    is_active_logical = (
+                        bool(slot.saved_agent_name)
+                        or slot.active_item_id is not None
+                        or slot.slot_index < desired_exp_slots
+                        or self.explorers.primary_study_owner_slot == slot.slot_index
+                        or self.explorers.baseline_claim_owner_slot == slot.slot_index
+                    )
+                    if not is_active_logical:
                         continue
                     explorer_name = slot.saved_agent_name or f"explorer-{slot.slot_index + 1}"
                 pair = (EXPLORERS_WORKGROUP_NAME, explorer_name)
@@ -1061,10 +1071,17 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                     )
                 )
         else:
-            for saved in self.checkpoint.explorer_pool_slots:
-                if (saved.dormant and saved.item_id is None) or not saved.explorer_name:
+            desired_exp_slots = (
+                self.explorers.desired_active_slots() if self.task.current_task is not None else 0
+            )
+            saved_slots = list(self.checkpoint.explorer_pool_slots)
+            for idx, saved in enumerate(saved_slots):
+                if saved.dormant and saved.item_id is None and idx >= desired_exp_slots:
                     continue
-                pair = (EXPLORERS_WORKGROUP_NAME, saved.explorer_name)
+                explorer_name = saved.explorer_name or f"explorer-{idx + 1}"
+                if not explorer_name:
+                    continue
+                pair = (EXPLORERS_WORKGROUP_NAME, explorer_name)
                 if pair in seen:
                     continue
                 seen.add(pair)
@@ -1076,16 +1093,32 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                 specs.append(
                     (
                         EXPLORERS_WORKGROUP_NAME,
-                        saved.explorer_name,
+                        explorer_name,
                         ExplorerAgent.role_name,
                         live_state,
                         saved.step_state if is_waiting else None,
                         item_ids,
                     )
                 )
+            for idx in range(len(saved_slots), desired_exp_slots):
+                explorer_name = f"explorer-{idx + 1}"
+                pair = (EXPLORERS_WORKGROUP_NAME, explorer_name)
+                if pair in seen:
+                    continue
+                seen.add(pair)
+                specs.append(
+                    (
+                        EXPLORERS_WORKGROUP_NAME,
+                        explorer_name,
+                        ExplorerAgent.role_name,
+                        "sleeping",
+                        None,
+                        (),
+                    )
+                )
 
         if self.has_team_experimenter() or bool(self.experiments.active_leases):
-            exp_names = self.experiments.snapshot_agent_names() or list(
+            exp_names = self.experiments.active_slot_agent_names() or list(
                 self.checkpoint.experimenter_pool_agents
             )
             desired_exp = max(1, self.authorized_experimenter_slots())
@@ -1193,7 +1226,10 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         """Return saved slot/worker member names awaiting lazy instantiation in `workgroup_name`."""
         names: list[str] = list(super().saved_workgroup_member_names(workgroup_name))
         if workgroup_name == EXPLORERS_WORKGROUP_NAME:
-            if self.explorers.slots:
+            active_explorer_names = self.explorers.active_slot_agent_names()
+            if active_explorer_names:
+                names.extend(active_explorer_names)
+            elif self.explorers.slots:
                 names.extend(
                     slot.saved_agent_name for slot in self.explorers.slots if slot.saved_agent_name
                 )
@@ -1203,12 +1239,24 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                     for slot in self.checkpoint.explorer_pool_slots
                     if slot.explorer_name
                 )
-        elif workgroup_name == EXPERIMENTERS_WORKGROUP_NAME and self.has_team_experimenter():
-            if self.experiments.saved_agent_names:
+        elif workgroup_name == EXPERIMENTERS_WORKGROUP_NAME and (
+            self.has_team_experimenter() or bool(self.experiments.active_leases)
+        ):
+            active_exp_names = self.experiments.active_slot_agent_names()
+            if active_exp_names:
+                names.extend(active_exp_names)
+            elif self.experiments.saved_agent_names:
                 names.extend(self.experiments.saved_agent_names)
             else:
                 names.extend(self.checkpoint.experimenter_pool_agents)
         return tuple(dict.fromkeys(name for name in names if name))
+
+    def logical_workgroup_names(self) -> tuple[str, ...]:
+        """Include `explorers` and `experimenters` pools even before their first member spawns."""
+        extra = [EXPLORERS_WORKGROUP_NAME]
+        if self.has_team_experimenter() or bool(self.experiments.active_leases):
+            extra.append(EXPERIMENTERS_WORKGROUP_NAME)
+        return tuple(dict.fromkeys((*super().logical_workgroup_names(), *extra)))
 
     def team_graph_metadata(self) -> dict[str, object]:
         """Publish live topology, slot scaling, and hardware queues for `Work progress -> Agent team`."""
@@ -1940,6 +1988,27 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         self.watchdog_accountability_queue.clear()
         return matched
 
+    def notify_team_message_received(
+        self,
+        *,
+        direct: bool,
+        urgent: bool,
+        target: str | None = None,
+    ) -> None:
+        """Wake resting or 0-token `Explorer` / `Experimenter` seats when addressed by a direct message."""
+        _ = urgent
+        if not direct:
+            return
+        wg_part, sep, _ = (target or "").partition("/")
+        clean_wg = wg_part.strip() if sep else ""
+        if clean_wg == EXPLORERS_WORKGROUP_NAME:
+            self.explorers.wake_all(reconsider_parked=False)
+        elif clean_wg == EXPERIMENTERS_WORKGROUP_NAME:
+            self.experiments.notify_queue()
+        else:
+            self.explorers.wake_all(reconsider_parked=False)
+            self.experiments.notify_queue()
+
     async def execute_watchdog_steers(
         self,
         steers: Mapping[str, str],
@@ -1951,22 +2020,29 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         delivered: list[str] = []
         woke_explorer = False
         woke_experimenter = False
-        members = (
-            *tuple(self.agent_scheduler.active_agents),
-            *tuple(self.agent_scheduler.dormant_agents),
+        workgroup_members = tuple(
+            member for wg in tuple(self.workgroups.values()) for member in wg.agents.values()
         )
+        eligible_members = tuple(
+            m
+            for m in dict.fromkeys(
+                (
+                    *tuple(self.agent_scheduler.active_agents),
+                    *tuple(self.agent_scheduler.dormant_agents),
+                    *workgroup_members,
+                )
+            )
+            if not m.agent_runtime.closed
+            and m.state not in (AgentState.RETIRED, AgentState.FAILED)
+            and m.role_name in self.watchdog_preemptable_role_names
+        )
+        members_by_full = {m.get_full_name(): m for m in eligible_members}
+        live_canonical = tuple(members_by_full)
         root_wf = self.team_root_workflow()
         for raw_target, text in steers.items():
             target = raw_target.strip().strip("\"'`").strip()
-            member = next(
-                (
-                    m
-                    for m in members
-                    if target in (m.get_full_name(), m.agent_name)
-                    and m.role_name in self.watchdog_preemptable_role_names
-                ),
-                None,
-            )
+            matched_full = resolve_canonical_member_target(target, live_canonical)
+            member = members_by_full.get(matched_full) if matched_full is not None else None
             if member is not None:
                 full_name = member.get_full_name()
                 if preempt:
@@ -1996,6 +2072,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             slot = self._match_watchdog_explorer_slot(target)
             if slot is not None:
                 saved_short = slot.saved_agent_name or f"explorer-{slot.slot_index + 1}"
+                slot.saved_agent_name = saved_short
                 full_name = f"{EXPLORERS_WORKGROUP_NAME}/{saved_short}"
                 root_wf.shared_docs.append_message(
                     sender=sender,
@@ -2011,30 +2088,64 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                 self.save_checkpoint()
                 delivered.append(full_name)
                 woke_explorer = True
+                continue
+
+            experimenter_short = self._match_watchdog_experimenter_seat(target)
+            if experimenter_short is not None:
+                slot_names_now = self.experiments.active_slot_agent_names()
+                if experimenter_short in slot_names_now:
+                    self.experiments._set_worker_saved_agent_name(
+                        slot_names_now.index(experimenter_short),
+                        experimenter_short,
+                    )
+                full_name = f"{EXPERIMENTERS_WORKGROUP_NAME}/{experimenter_short}"
+                root_wf.shared_docs.append_message(
+                    sender=sender,
+                    scope="member",
+                    audience=full_name,
+                    message=text,
+                )
+                exp_group = self.workgroups.ensure(EXPERIMENTERS_WORKGROUP_NAME)
+                exp_group.stash_saved_inbox(
+                    experimenter_short,
+                    [{"sender": sender, "message": text, "recipient": full_name}],
+                )
+                self.save_checkpoint()
+                delivered.append(full_name)
+                woke_experimenter = True
         if woke_explorer:
-            self.explorers.wake_all()
+            self.explorers.wake_all(reconsider_parked=False)
         if woke_experimenter:
-            self.experiments.mark_proactive_infra_dirty()
+            self.experiments.notify_queue()
         return delivered
 
     def _match_watchdog_explorer_slot(self, target: str) -> ExplorerSlot | None:
-        """Resolve an `ExplorerSlot` by live agent, saved agent name, slot alias, or `#<item_id>`."""
+        """Resolve an `ExplorerSlot` by live/saved seat, predecessor generation, slot alias, or `#<item_id>`."""
         if ExplorerAgent.role_name not in self.watchdog_preemptable_role_names:
             return None
         clean = target.strip().strip("\"'`").strip()
         if not clean:
             return None
         item_token = clean.lstrip("#") if clean.startswith("#") else ""
-        for slot in tuple(self.explorers.slots):
+        slots = tuple(self.explorers.slots)
+        slot_by_canonical: dict[str, ExplorerSlot] = {}
+        for slot in slots:
             if slot.agent is not None and clean in (
                 slot.agent.get_full_name(),
                 slot.agent.agent_name,
             ):
                 return slot
-            default_short = slot.saved_agent_name or f"explorer-{slot.slot_index + 1}"
+            default_short = (
+                slot.agent.agent_name
+                if slot.agent is not None
+                and slot.agent.state not in (AgentState.RETIRED, AgentState.FAILED)
+                else (slot.saved_agent_name or f"explorer-{slot.slot_index + 1}")
+            )
+            full_key = f"{EXPLORERS_WORKGROUP_NAME}/{default_short}"
+            slot_by_canonical[full_key] = slot
             aliases = {
                 default_short,
-                f"{EXPLORERS_WORKGROUP_NAME}/{default_short}",
+                full_key,
                 f"slot-{slot.slot_index}",
                 f"{EXPLORERS_WORKGROUP_NAME}/slot-{slot.slot_index}",
                 f"explorer-{slot.slot_index + 1}",
@@ -2044,7 +2155,24 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                 return slot
             if item_token and slot.active_item_id == item_token:
                 return slot
-        return None
+        resolved_full = resolve_canonical_member_target(clean, tuple(slot_by_canonical))
+        return slot_by_canonical.get(resolved_full) if resolved_full is not None else None
+
+    def _match_watchdog_experimenter_seat(self, target: str) -> str | None:
+        """Resolve a 0-token waiting `Experimenter` seat name across predecessor generations and `_`/`-`."""
+        if ExperimenterAgent.role_name not in self.watchdog_preemptable_role_names:
+            return None
+        clean = target.strip().strip("\"'`").strip()
+        if not clean:
+            return None
+        slot_names = self.experiments.active_slot_agent_names()
+        if not slot_names:
+            return None
+        canonical_by_full = {
+            f"{EXPERIMENTERS_WORKGROUP_NAME}/{short_name}": short_name for short_name in slot_names
+        }
+        resolved_full = resolve_canonical_member_target(clean, tuple(canonical_by_full))
+        return canonical_by_full.get(resolved_full) if resolved_full is not None else None
 
     def _resolve_item_patch_base(self, item: ExplorationItem) -> tuple[str | None, str | None]:
         """Resolve `(base_workspace_path, base_git_commit)` from `item`'s clean parent node or root checkout."""
@@ -2162,14 +2290,14 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                 if slot.active_item_id == BASELINE_ID
                 else (preserve_node and slot.active_item_id is not None)
             )
+            active_eid = slot.active_item_id
             reset_ws: str | None = None
             snapshot_ws: str | None = None
             archive_patch: str | None = None
             base_ws: str | None = None
             base_commit: str | None = None
 
-            if slot.active_item_id:
-                active_eid = slot.active_item_id
+            if active_eid:
                 with suppress(FileNotFoundError):
                     item = self.exploration_pool.get(active_eid)
                     base_ws, base_commit = await asyncio.to_thread(
@@ -2191,11 +2319,14 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                         else:
                             reset_ws = item.code_workspace_path
 
+            if slot.state == ExplorerStep.BLIND_CHECK:
+                return False
+
             if effective_preserve:
                 slot.kick_preserve_node = True
                 slot.kick_reset_target = (
                     slot.state
-                    if slot.active_item_id == BASELINE_ID
+                    if active_eid == BASELINE_ID
                     else (
                         ExplorerStep.CONCLUDE_EXPLORATION
                         if slot.state == ExplorerStep.CONCLUDE_EXPLORATION
@@ -2228,16 +2359,18 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                     reset_target = ExplorerStep.SELECT_DIRECTION
                 slot.kick_reset_target = reset_target
 
-            if slot.active_item_id and slot.active_item_id != BASELINE_ID:
+            if active_eid and active_eid != BASELINE_ID:
                 await teardown_kicked_explorer_slot_lease(
                     self.experiments,
-                    active_item_id=slot.active_item_id,
+                    active_item_id=active_eid,
                     explorer_member_name=slot_member_name,
                     kick_reason=reason,
                     preserve_node=effective_preserve,
+                    notify_waiters=False,
                 )
 
-            if slot.agent is not None:
+            live_agent = slot.agent
+            if live_agent is not None:
                 directive = KickDirective(
                     reason=reason,
                     sender=sender,
@@ -2249,27 +2382,23 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                     base_git_commit=base_commit,
                 )
                 was_mid_turn = (
-                    slot.agent.foreground_turn_lock.locked() or slot.agent.agent_runtime.turn_active
+                    live_agent.foreground_turn_lock.locked() or live_agent.agent_runtime.turn_active
                 )
-                kicked = await slot.agent.kick_and_respawn(directive)
-                if kicked and not was_mid_turn and slot.state != ExplorerStep.AWAIT_EXPERIMENT:
-                    self.explorers.apply_in_flight_kick_reset(
-                        slot,
-                        AgentKickedTurnError(directive, agent=slot.agent),
-                    )
-                    if slot.state == ExplorerStep.STUDY_PRIMARY:
-                        if self.explorers.primary_study_owner_slot in (None, slot.slot_index):
-                            self.explorers.primary_study_owner_slot = slot.slot_index
-                    elif self.explorers.primary_study_owner_slot == slot.slot_index:
-                        self.explorers.primary_study_owner_slot = None
-                    if slot.state in (ExplorerStep.PREPARE_BASELINE, ExplorerStep.ADOPT_REFERENCE):
-                        if self.explorers.baseline_claim_owner_slot in (None, slot.slot_index):
-                            self.explorers.baseline_claim_owner_slot = slot.slot_index
-                    elif self.explorers.baseline_claim_owner_slot == slot.slot_index:
-                        self.explorers.baseline_claim_owner_slot = None
-                    self.save_checkpoint()
-                self.explorers.wake_all()
-                return kicked
+                kicked = await live_agent.kick_and_respawn(directive)
+                if kicked or slot.agent is not None:
+                    if kicked and not was_mid_turn:
+                        self.explorers.apply_resting_kick_transition(
+                            slot,
+                            effective_preserve=effective_preserve,
+                            kick_reason=reason,
+                        )
+                        self.save_checkpoint()
+                    if active_eid and (ev := self.experiments.item_events.get(active_eid)):
+                        ev.set()
+                    self.explorers.wake_all(reconsider_parked=False)
+                    return kicked
+                slot_short_name = slot.saved_agent_name or live_agent.agent_name
+                slot_member_name = f"{EXPLORERS_WORKGROUP_NAME}/{slot_short_name}"
 
             base_checkout = Path(base_ws) if base_ws else None
             if reset_ws:
@@ -2289,80 +2418,116 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                     base_git_commit=base_commit,
                 )
 
-            if (
-                not effective_preserve
-                and slot.active_item_id
-                and slot.active_item_id != BASELINE_ID
+            exp_group = self.workgroups.ensure(EXPLORERS_WORKGROUP_NAME)
+            next_short = slot_short_name
+            if active_eid is not None or find_saved_member_harnesses(
+                self.session_directory,
+                EXPLORERS_WORKGROUP_NAME,
+                slot_short_name,
             ):
-                eid = slot.active_item_id
-                with suppress(FileNotFoundError):
-                    item = self.exploration_pool.get(eid)
-                    if item.status in ("exploring", "pending_confirmation"):
-                        self.exploration_pool.update(
-                            eid,
-                            status="retired",
-                            branch_stop_reason=f"Watchdog circuit-breaker respawn: {reason}",
-                        )
-                        self.notify_knowledge_curation_progress()
-                slot.active_item_id = None
-                slot.pending_conclusion = None
-                slot.prose_fix_used = False
-                slot.feedback = None
-            elif effective_preserve and slot.active_item_id:
-                with suppress(FileNotFoundError):
-                    item = self.exploration_pool.get(slot.active_item_id)
-                    if item.status == "pending_confirmation":
-                        self.exploration_pool.update(slot.active_item_id, status="exploring")
-
-            next_target = slot.kick_reset_target or self.explorers.default_reset_origin()
-            slot.kick_reset_target = None
-            slot.kick_preserve_node = False
-            if slot.state != ExplorerStep.AWAIT_EXPERIMENT:
-                slot.state = next_target
+                next_short = exp_group.allocate_successor_member_name(slot_short_name)
+                if moved_inbox := exp_group.saved_inboxes.pop(slot_short_name, None):
+                    exp_group.stash_saved_inbox(next_short, moved_inbox, prepend=True)
+            slot.saved_agent_name = next_short
+            target_member_full = f"{EXPLORERS_WORKGROUP_NAME}/{next_short}"
             write_pending_turn1_briefing(
                 self.workflow_runtime_directory,
-                slot_member_name,
+                target_member_full,
                 kind=briefing.kind,
                 reason=reason,
                 role=ExplorerAgent.role_name,
                 slot_reserved=True,
                 briefing=briefing,
+                ledger_member=slot_member_name,
+            )
+            self.explorers.apply_resting_kick_transition(
+                slot,
+                effective_preserve=effective_preserve,
+                kick_reason=reason,
             )
             self.save_checkpoint()
-            self.explorers.wake_all()
+            if active_eid and (ev := self.experiments.item_events.get(active_eid)):
+                ev.set()
+            self.explorers.wake_all(reconsider_parked=False)
             return True
 
-        exp_member = next(
-            (
-                m
-                for m in (
+        workgroup_exp_members = tuple(
+            member for wg in tuple(self.workgroups.values()) for member in wg.agents.values()
+        )
+        live_exp_members = tuple(
+            m
+            for m in dict.fromkeys(
+                (
                     *tuple(self.agent_scheduler.active_agents),
                     *tuple(self.agent_scheduler.dormant_agents),
+                    *workgroup_exp_members,
                 )
-                if m.role_name == ExperimenterAgent.role_name
-                and m.role_name in self.watchdog_preemptable_role_names
-                and target in (m.get_full_name(), m.agent_name)
-            ),
-            None,
+            )
+            if not m.agent_runtime.closed
+            and m.state not in (AgentState.RETIRED, AgentState.FAILED)
+            and m.role_name == ExperimenterAgent.role_name
+            and m.role_name in self.watchdog_preemptable_role_names
         )
-        if exp_member is None:
+        exp_by_full = {m.get_full_name(): m for m in live_exp_members}
+        matched_exp_full = resolve_canonical_member_target(target, tuple(exp_by_full))
+        exp_member = exp_by_full.get(matched_exp_full) if matched_exp_full is not None else None
+        if exp_member is not None:
+            await teardown_owner_experiment_leases(
+                self.experiments,
+                exp_member.agent_name,
+                reason=f"Watchdog kick on {exp_member.get_full_name()}: {reason}",
+                requeue=True,
+            )
+            kicked = await exp_member.kick_and_respawn(
+                KickDirective(
+                    reason=reason,
+                    sender=sender,
+                    briefing=briefing,
+                )
+            )
+            self.experiments.notify_queue()
+            return kicked
+
+        experimenter_short = self._match_watchdog_experimenter_seat(target)
+        if experimenter_short is None:
             return False
 
+        prior_exp_full = f"{EXPERIMENTERS_WORKGROUP_NAME}/{experimenter_short}"
         await teardown_owner_experiment_leases(
             self.experiments,
-            exp_member.agent_name,
-            reason=f"Watchdog kick on {exp_member.get_full_name()}: {reason}",
+            experimenter_short,
+            reason=f"Watchdog kick on {prior_exp_full}: {reason}",
             requeue=True,
         )
-        kicked = await exp_member.kick_and_respawn(
-            KickDirective(
-                reason=reason,
-                sender=sender,
-                briefing=briefing,
-            )
+        exp_group = self.workgroups.ensure(EXPERIMENTERS_WORKGROUP_NAME)
+        slot_names_now = self.experiments.active_slot_agent_names()
+        worker_idx = (
+            slot_names_now.index(experimenter_short) if experimenter_short in slot_names_now else 0
         )
+        next_exp_short = experimenter_short
+        if find_saved_member_harnesses(
+            self.session_directory,
+            EXPERIMENTERS_WORKGROUP_NAME,
+            experimenter_short,
+        ):
+            next_exp_short = exp_group.allocate_successor_member_name(experimenter_short)
+            if moved_inbox := exp_group.saved_inboxes.pop(experimenter_short, None):
+                exp_group.stash_saved_inbox(next_exp_short, moved_inbox, prepend=True)
+        self.experiments._set_worker_saved_agent_name(worker_idx, next_exp_short)
+        write_pending_turn1_briefing(
+            self.workflow_runtime_directory,
+            f"{EXPERIMENTERS_WORKGROUP_NAME}/{next_exp_short}",
+            kind=briefing.kind,
+            reason=reason,
+            role=ExperimenterAgent.role_name,
+            slot_reserved=True,
+            briefing=briefing,
+            ledger_member=prior_exp_full,
+        )
+        self.save_checkpoint()
+        self.experiments.mark_proactive_infra_dirty()
         self.experiments.notify_queue()
-        return kicked
+        return True
 
     async def execute_watchdog_pool_repair(
         self,

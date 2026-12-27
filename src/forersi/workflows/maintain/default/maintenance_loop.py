@@ -314,11 +314,12 @@ async def run_maintenance_subflow(
         if next_reasons:
             wake_reasons = next_reasons
             continue
-        await workflow.wait_for_first_signal(
-            workflow.operator_interrupt.wait(),
-            workflow.stop_requested.wait(),
-            workflow.task.wait_for_stop(),
-        )
+        if not workflow.has_pending_lead_wakeup(maintainer):
+            await workflow.wait_for_first_signal(
+                workflow.operator_interrupt.wait(),
+                workflow.stop_requested.wait(),
+                workflow.task.wait_for_stop(),
+            )
         wake_reasons = tuple(workflow.checkpoint.pending_wake_reasons) or ("operator_steering",)
         workflow.checkpoint.pending_wake_reasons.clear()
 
@@ -331,6 +332,7 @@ async def run_maintainer_graph_cycle(
     feedback: str | None = None,
 ) -> tuple[MaintenanceTurnDecision, SliceExecutionReport | None]:
     """Drive `SCOPE_AND_DESIGN` -> `IMPLEMENT_SLICE_AND_VERIFY` (or relay) -> `SETTLE_TURN`."""
+    maintainer.refresh_system_prompt()
     workflow = maintainer.workflow
     repo_root = Path(workflow.checkpoint.repository_root or str(Path.cwd())).resolve()
     intent_path, grad_paths, principle_paths = build_maintain_shared_context(workflow, repo_root)

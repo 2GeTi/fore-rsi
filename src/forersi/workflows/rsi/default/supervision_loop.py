@@ -270,7 +270,7 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
         assert rev is not None
 
         if state == RsiStep.SLEEP_MONITOR_INNER:
-            if workflow.checkpoint.pending_wake_reasons:
+            if workflow.has_pending_lead_wakeup():
                 workflow.operator_interrupt.clear()
                 wake_reasons = _drain_pending_outer_wake_reasons(
                     workflow,
@@ -406,6 +406,7 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
             workflow.save_checkpoint()
 
         supervisor = await workflow.ensure_lead_member(workspace_id)
+        supervisor.refresh_system_prompt()
         inner_dir = resolve_active_inner_dir(workflow)
         pulses = (
             await workflow.inner_monitor.sample_inflight_pulses_async(

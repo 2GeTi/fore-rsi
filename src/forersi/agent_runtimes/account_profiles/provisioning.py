@@ -297,6 +297,7 @@ def apply_harness_profile_environment(
             environment.pop(key, None)
         else:
             environment[key] = value
+    environment.setdefault("PYTHONDONTWRITEBYTECODE", "1")
     return environment
 
 

@@ -37,6 +37,10 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 from forersi.agent_runtimes.usage_store import COMPACTION_DROP_RATIO, COMPACTION_PEAK_FLOOR_TOKENS
 from forersi.utils.paths import replace_path, write_private_text
+from forersi.workflow_runtimes.knowledge_store import (
+    list_knowledge_companion_directories,
+    list_knowledge_companion_files,
+)
 from forersi.workflows.principles import read_core_principles_text
 
 if TYPE_CHECKING:
@@ -820,8 +824,72 @@ def reject_inline_code_fence(value: str, *, field_label: str) -> str:
     return cleaned
 
 
+def _interleave_companion_dirs(
+    root: Path, companion_dirs: Sequence[Path], *, limit: int = 24
+) -> tuple[list[str], int]:
+    """Return relative `<category>/<slug>/` labels interleaved across categories so no category starves."""
+    by_category: dict[str, list[str]] = {}
+    resolved_root = root.expanduser().resolve()
+    for comp_dir in companion_dirs:
+        try:
+            rel = comp_dir.resolve().relative_to(resolved_root).as_posix().strip("/") + "/"
+        except ValueError:
+            rel = comp_dir.as_posix().rstrip("/") + "/"
+        cat_key = rel.split("/", 1)[0]
+        by_category.setdefault(cat_key, []).append(rel)
+    interleaved: list[str] = []
+    buckets = [items for _, items in sorted(by_category.items())]
+    idx = 0
+    while len(interleaved) < limit:
+        added_in_round = False
+        for bucket in buckets:
+            if idx < len(bucket):
+                interleaved.append(bucket[idx])
+                added_in_round = True
+                if len(interleaved) >= limit:
+                    break
+        if not added_in_round:
+            break
+        idx += 1
+    total = sum(len(b) for b in buckets)
+    return interleaved, max(0, total - len(interleaved))
+
+
+def _format_companion_dir_hint(
+    root: Path,
+    companion_dirs: Sequence[Path],
+    *,
+    companion_files: Sequence[Path] = (),
+    limit: int = 24,
+) -> str:
+    """Format concrete `<category>/<slug>/*.py` companion scripts/probes relative to `root`."""
+    resolved_root = root.expanduser().resolve()
+    if companion_files:
+        rel_files: list[str] = []
+        for comp_file in companion_files:
+            try:
+                rel = comp_file.resolve().relative_to(resolved_root).as_posix()
+            except ValueError:
+                rel = comp_file.as_posix()
+            if rel not in rel_files:
+                rel_files.append(rel)
+        shown_files = rel_files[:limit]
+        omitted_files = max(0, len(rel_files) - len(shown_files))
+        shown_text = ", ".join(f"`{rel}`" for rel in shown_files)
+        extra_text = f" (+{omitted_files} more)" if omitted_files > 0 else ""
+        return f"companion `<category>/<slug>/*` scripts & `<15s` probes under root: {shown_text}{extra_text}"
+    if not companion_dirs:
+        return (
+            "sibling `<category>/<slug>/*.py` companion scripts/probes alongside cards when present"
+        )
+    shown_rels, omitted = _interleave_companion_dirs(root, companion_dirs, limit=limit)
+    shown = ", ".join(f"`{rel}`" for rel in shown_rels)
+    extra = f" (+{omitted} more)" if omitted > 0 else ""
+    return f"companion `<category>/<slug>/` scripts/probes under root: {shown}{extra}"
+
+
 def extract_probe_and_cache_anchors(agent: BaseAgent) -> tuple[str, ...]:
-    """Extract existing fast probe commands and shared cache anchors from `shared/` docs."""
+    """Extract existing fast probe commands, mounted knowledge maps, and cache anchors from `shared/`."""
     from forersi.workflow_runtimes.working_register import extract_live_probe_commands
 
     base = agent.base_workflow
@@ -835,11 +903,16 @@ def extract_probe_and_cache_anchors(agent: BaseAgent) -> tuple[str, ...]:
         if lit is not None or repos is not None:
             anchors.append(f"- Cache anchors: literature=`{lit}`, repos=`{repos}`")
     if mounted_slices := agent.mounted_knowledge_slices():
-        kb_items = ", ".join(
-            f"`{kb.slug}/{sub}` (`{focus_dir}`)" if sub else f"`{kb.slug}` (`{focus_dir}`)"
-            for kb, sub, focus_dir in mounted_slices
-        )
-        anchors.append(f"- Mounted seat knowledge: {kb_items}")
+        kb_parts: list[str] = []
+        for kb, sub, focus_dir in mounted_slices:
+            companion_dirs = list_knowledge_companion_directories(kb.directory, category=sub)
+            companion_files = list_knowledge_companion_files(kb.directory, category=sub)
+            label = f"`{kb.slug}/{sub}`" if sub else f"`{kb.slug}`"
+            kb_parts.append(
+                f"{label} (index=`{kb.index_path}`, root=`{kb.directory}`, cards=`{focus_dir}`, "
+                f"{_format_companion_dir_hint(kb.directory, companion_dirs, companion_files=companion_files)})"
+            )
+        anchors.append("- Mounted seat knowledge: " + "; ".join(kb_parts))
     if probe_cmds := extract_live_probe_commands(shared_dir):
         anchors.append("- Verified probe commands: " + ", ".join(probe_cmds[:6]))
     return tuple(anchors)
@@ -931,10 +1004,16 @@ def build_default_boundary_briefing(
                 )
             )
         if (session_kb := session_dir / "knowledge" / "index.md").is_file():
+            session_companions = list_knowledge_companion_directories(session_kb.parent)
+            session_comp_files = list_knowledge_companion_files(session_kb.parent)
             facts.append(
                 VerifiedFact(
                     source=str(session_kb.resolve()),
-                    fact="Session empirical knowledge index (`<session>/knowledge/index.md`).",
+                    fact=(
+                        "Session empirical knowledge (`<session>/knowledge/index.md` + "
+                        "`<category>/<slug>.md` cards; "
+                        f"{_format_companion_dir_hint(session_kb.parent, session_companions, companion_files=session_comp_files)})."
+                    ),
                 )
             )
     pool = getattr(base, "exploration_pool", None)
@@ -1083,9 +1162,27 @@ def build_agent_turn1_briefing(
             )
             if (cand := (target_session_dir / rel_doc).resolve()).is_file()
         ]
+        companion_file_anchors: list[Path] = []
+        if (session_kb_dir := (target_session_dir / "knowledge").resolve()).is_dir():
+            for comp_file in list_knowledge_companion_files(session_kb_dir):
+                resolved_file = comp_file.resolve()
+                if resolved_file not in companion_file_anchors:
+                    companion_file_anchors.append(resolved_file)
+        for kb, sub, _ in agent.mounted_knowledge_slices():
+            kb_idx_token = f"`{kb.index_path.resolve()}`"
+            if kb.index_path.is_file() and kb_idx_token not in ecosystem_files:
+                ecosystem_files.append(kb_idx_token)
+            for comp_file in list_knowledge_companion_files(kb.directory, category=sub)[:24]:
+                resolved_file = comp_file.resolve()
+                if resolved_file not in companion_file_anchors:
+                    companion_file_anchors.append(resolved_file)
+        for comp_file in companion_file_anchors[:24]:
+            file_token = f"`{comp_file}`"
+            if file_token not in ecosystem_files:
+                ecosystem_files.append(file_token)
         if ecosystem_files:
             handoff_anchor_lines.append(
-                "- Dimension 4 (Lossless Session Ecosystem Archives on Disk, inspect targeted sections on demand): "
+                "- Dimension 4 (Lossless Session Ecosystem Archives & Companion `<category>/<slug>/*.py` Scripts on Disk, inspect targeted sections on demand): "
                 + ", ".join(ecosystem_files)
             )
         if handoff_anchor_lines:
@@ -1106,7 +1203,21 @@ def build_agent_turn1_briefing(
         and kind == "kick"
         and (probe_anchors := extract_probe_and_cache_anchors(agent))
     ):
-        sections.append(("Shared Probe & Cache Anchors", probe_anchors))
+        existing_fact_prefixes = {
+            entry.fact.split(":", 1)[0].strip()
+            for entry in (
+                effective_briefing.verified_code_and_env_facts
+                if effective_briefing is not None
+                else ()
+            )
+        }
+        missing_anchors = tuple(
+            anchor
+            for anchor in probe_anchors
+            if anchor.lstrip("- ").split(":", 1)[0].strip() not in existing_fact_prefixes
+        )
+        if missing_anchors:
+            sections.append(("Shared Probe & Cache Anchors", missing_anchors))
 
     if kind in ("boundary", "overflow") and target_session_dir.is_dir():
         hot_index_text = ""

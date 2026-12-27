@@ -56,7 +56,7 @@ __all__ = [
 ]
 
 ATTACHED_KNOWLEDGE_LIVE_SIDECAR_NAME = "sidecar-knowledge-live"
-CLOSEOUT_KNOWLEDGE_FLUSH_TIMEOUT_SECONDS = 180.0
+CLOSEOUT_KNOWLEDGE_FLUSH_TIMEOUT_SECONDS = 600.0
 
 
 class AttachedKnowledgeLiveSidecar:
@@ -256,7 +256,14 @@ class AttachedKnowledgeLiveSidecar:
                     and bool(self.subworkflow.checkpoint.pending_scout_focuses)
                 )
             )
-            has_explicit_request = explicit_flush or has_pending_scouts
+            pending_sub_steering = bool(
+                self.subworkflow is not None
+                and (
+                    (self.subworkflow.checkpoint.pending_feedback or "").strip()
+                    or "team_message_received" in self.subworkflow.checkpoint.pending_wake_reasons
+                )
+            )
+            has_explicit_request = explicit_flush or has_pending_scouts or pending_sub_steering
             if interval <= 0 and not has_explicit_request:
                 if self.subworkflow is not None or self.runner_task is not None:
                     if revision is not None:
@@ -291,8 +298,10 @@ class AttachedKnowledgeLiveSidecar:
                 self._pending_scout_focuses.clear()
                 for focus in queued_now:
                     sub_wf.enqueue_scout_focus(focus)
-            allow_zero_interval = explicit_flush or (
-                allow_proactive_scouting and bool(sub_wf.checkpoint.pending_scout_focuses)
+            allow_zero_interval = (
+                explicit_flush
+                or pending_sub_steering
+                or (allow_proactive_scouting and bool(sub_wf.checkpoint.pending_scout_focuses))
             )
             try:
                 await self.sync_with_parent(
@@ -305,6 +314,10 @@ class AttachedKnowledgeLiveSidecar:
                 settled_ids = collect_settled_empirical_node_ids(items)
                 done_set = set(sub_wf.checkpoint.processed_node_ids)
                 unprocessed = [nid for nid in settled_ids if nid not in done_set]
+                has_steering = bool(
+                    (sub_wf.checkpoint.pending_feedback or "").strip()
+                    or "team_message_received" in sub_wf.checkpoint.pending_wake_reasons
+                )
 
                 if allow_proactive_scouting:
                     parent_ckpt = getattr(self.parent, "checkpoint", None)
@@ -327,20 +340,23 @@ class AttachedKnowledgeLiveSidecar:
                 batch_due = bool(unprocessed) and (
                     explicit_flush or (interval > 0 and len(unprocessed) >= interval)
                 )
-                if not batch_due and not scout_plan.should_scout:
+                if not batch_due and not scout_plan.should_scout and not has_steering:
                     return False
 
                 batch_for_turn = (
                     unprocessed
-                    if (batch_due or (scout_plan.should_scout and bool(unprocessed)))
+                    if (
+                        batch_due
+                        or ((scout_plan.should_scout or has_steering) and bool(unprocessed))
+                    )
                     else ()
                 )
-                await sub_wf.curate_live_turn(
+                outcome = await sub_wf.curate_live_turn(
                     sub_wf.active_workspace_id,
                     batch_node_ids=batch_for_turn,
                     scout_plan=scout_plan,
                 )
-                return True
+                return outcome.approved
             finally:
                 latest_interval = resolve_exploration_cadence_policy(
                     self.parent.session_directory
@@ -539,6 +555,7 @@ class AttachedKnowledgeLiveSidecar:
                 sub_base.cached_standby_targets = self.parent.cached_standby_targets
                 sub_base.parent_prompts_dirs = prompts_dirs
                 sub_base.on_session_knowledge_refreshed()
+                sub_base.on_operator_interrupt = self.notify_progress
                 self.subworkflow = sub_base
 
             existing_record = (

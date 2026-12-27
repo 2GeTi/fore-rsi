@@ -126,6 +126,7 @@ async def teardown_experiment_lease(
     bounce_reason: str | None = None,
     preserve_shared_siblings: bool = True,
     owner_confirmed_released: bool = False,
+    notify_waiters: bool = True,
 ) -> tuple[bool, str]:
     """Reap local process tree, execute registered `cleanup_command`, and reconcile hardware units."""
     workflow = table.workflow
@@ -190,7 +191,7 @@ async def teardown_experiment_lease(
             if cur_item.experiment_duration_seconds is None:
                 retire_updates["estimated_seconds"] = None
             workflow.exploration_pool.update(eid, retire_updates)
-        if ev := table.item_events.get(eid):
+        if notify_waiters and (ev := table.item_events.get(eid)):
             ev.set()
     elif bounce_reason is not None:
         table.queued_modes.pop(eid, None)
@@ -202,7 +203,7 @@ async def teardown_experiment_lease(
                 experiment_summary=bounce_reason,
                 estimated_seconds=None,
             )
-        if ev := table.item_events.get(eid):
+        if notify_waiters and (ev := table.item_events.get(eid)):
             ev.set()
 
     if lease is None or (local_dead and cmd_ok):
@@ -413,6 +414,7 @@ async def teardown_kicked_explorer_slot_lease(
     explorer_member_name: str,
     kick_reason: str,
     preserve_node: bool = False,
+    notify_waiters: bool = True,
 ) -> None:
     """Tear down any queued or running experiment lease held by an `ExplorerSlot` being kicked."""
     if not active_item_id or active_item_id == BASELINE_ID:
@@ -434,6 +436,7 @@ async def teardown_kicked_explorer_slot_lease(
                         f"Interrupted for clean Turn-1 continuation ({explorer_member_name}): "
                         f"{kick_reason}"
                     ),
+                    notify_waiters=notify_waiters,
                 )
             else:
                 await teardown_experiment_lease(
@@ -441,6 +444,7 @@ async def teardown_kicked_explorer_slot_lease(
                     active_item_id,
                     reason=f"Watchdog kick on {explorer_member_name}: {kick_reason}",
                     retire_reason=f"Watchdog circuit-breaker respawn: {kick_reason}",
+                    notify_waiters=notify_waiters,
                 )
 
 
@@ -604,6 +608,7 @@ async def run_lease_cleanup_command(
     env = {
         **os.environ,
         "PYTHONUTF8": "1",
+        "PYTHONDONTWRITEBYTECODE": os.environ.get("PYTHONDONTWRITEBYTECODE", "1"),
         "FRSI_SESSION_DIR": session_dir_str,
         "FRSI_EXPLORATION_ID": eid,
     }

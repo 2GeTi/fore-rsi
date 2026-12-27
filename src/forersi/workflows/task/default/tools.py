@@ -415,6 +415,11 @@ class ExplorerAgent(BaseAgent):
         )
         self.update_system_prompt(prompt)
 
+    def on_inbox_message(self, *, sender: BaseAgent | None) -> None:
+        """Wake `ExplorerPoolDriver` when a direct peer or oversight notice arrives."""
+        _ = sender
+        self.workflow.explorers.wake_all(reconsider_parked=False)
+
     async def complete_primary_study(
         self,
         study_mode: TargetProfileStudyMode = "cold_start",
@@ -1700,9 +1705,9 @@ class ExperimenterAgent(BaseAgent):
         return tuple(lines)
 
     def on_inbox_message(self, *, sender: BaseAgent | None) -> None:
-        """Wake `ExperimentLeaseTable` and re-arm idle infra iteration when an inbox or steer notice arrives."""
+        """Wake `ExperimentLeaseTable` immediately when an inbox or steer notice arrives."""
         _ = sender
-        self.workflow.experiments.mark_proactive_infra_dirty()
+        self.workflow.experiments.notify_queue()
 
     # ------------------------------------------------------------------
     # Prompt refresh and MCP tool mutations

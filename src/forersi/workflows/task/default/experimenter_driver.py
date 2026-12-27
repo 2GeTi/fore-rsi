@@ -374,6 +374,8 @@ class ExperimentLeaseTable:
                 continue
 
             if state == ExperimenterStep.AWAIT_QUEUE:
+                if not self.runbook_ready and self.workflow.runbook_path.is_file():
+                    self.runbook_ready = True
                 if worker_index > 0 and not self.runbook_ready:
                     await asyncio.sleep(0.2)
                     continue
@@ -422,6 +424,30 @@ class ExperimentLeaseTable:
                         await self._retire_worker_agent_if_over_quota(worker_index, agent)
                         agent = None
                         has_inbox = False
+                if (
+                    not has_claimable
+                    and not has_inbox
+                    and agent is None
+                    and worker_index < desired_workers
+                    and self.runbook_ready
+                    and not self.workflow.has_pending_closeout_request()
+                    and self._worker_has_saved_inbox(worker_index)
+                ):
+                    try:
+                        agent = await self.ensure_worker_agent(
+                            worker_index,
+                            workspace_id,
+                            agent,
+                        )
+                        has_inbox = bool(agent.inbox)
+                    except AgentQuotaExhaustedError as quota_err:
+                        live_ag = self._live_worker_agents.get(worker_index)
+                        agent = await self.handle_experimenter_quota_failover(
+                            live_ag,
+                            quota_err,
+                        )
+                        has_inbox = False
+                        continue
                 if not has_claimable and not has_inbox:
                     proactive_frontier = (
                         self.resolve_proactive_infra_frontier_item()
@@ -1336,6 +1362,81 @@ class ExperimentLeaseTable:
         names = [m.agent_name for m in group.members_of_role(ExperimenterAgent)]
         return names or list(self.saved_agent_names)
 
+    def _expected_worker_seat_name(self, worker_index: int) -> str:
+        """Resolve the deterministic logical seat name (`experimenter-1`, `experimenter-1-2`, ...) for `worker_index`."""
+        live = self._live_worker_agents.get(worker_index)
+        if (
+            live is not None
+            and not live.agent_runtime.closed
+            and live.state not in (AgentState.RETIRED, AgentState.FAILED)
+        ):
+            return live.agent_name
+        if worker_index < len(self.saved_agent_names) and self.saved_agent_names[worker_index]:
+            return self.saved_agent_names[worker_index]
+        ckpt_names = self.workflow.checkpoint.experimenter_pool_agents
+        if worker_index < len(ckpt_names) and ckpt_names[worker_index]:
+            return ckpt_names[worker_index]
+        return f"experimenter-{worker_index + 1}"
+
+    def _worker_has_saved_inbox(self, worker_index: int) -> bool:
+        """Return whether `EXPERIMENTERS_WORKGROUP_NAME.saved_inboxes` holds unread mail for `worker_index`."""
+        group = self.workflow.workgroups.workgroups_by_name.get(EXPERIMENTERS_WORKGROUP_NAME)
+        if group is None or not group.saved_inboxes:
+            return False
+        expected_name = self._expected_worker_seat_name(worker_index)
+        return group.has_saved_inbox_for(
+            expected_name,
+            role_prefix="experimenter",
+            extra_reserved_names=self.workflow.saved_workgroup_member_names(
+                EXPERIMENTERS_WORKGROUP_NAME
+            ),
+        )
+
+    def active_slot_agent_names(self) -> list[str]:
+        """Return logical `Experimenter` seat names across live workers and 0-token waiting slots."""
+        has_experimenter = self.workflow.has_team_experimenter()
+        if not has_experimenter and not self.active_leases:
+            return []
+        max_exp = self.workflow.authorized_experimenter_slots() if has_experimenter else 0
+        desired_workers = min(max_exp, max(1, len(self.resource_units))) if max_exp > 0 else 0
+        ckpt_names = list(self.workflow.checkpoint.experimenter_pool_agents)
+        slot_bound = max(
+            desired_workers,
+            len(self.saved_agent_names),
+            len(ckpt_names),
+            (max(self._live_worker_agents) + 1) if self._live_worker_agents else 0,
+            1 if self.active_leases else 0,
+        )
+        names: list[str] = []
+        for idx in range(slot_bound):
+            live = self._live_worker_agents.get(idx)
+            if (
+                live is not None
+                and not live.agent_runtime.closed
+                and live.state not in (AgentState.RETIRED, AgentState.FAILED)
+            ):
+                chosen = live.agent_name
+            elif idx < len(self.saved_agent_names) and self.saved_agent_names[idx]:
+                chosen = self.saved_agent_names[idx]
+            elif idx < len(ckpt_names) and ckpt_names[idx]:
+                chosen = ckpt_names[idx]
+            elif idx < desired_workers or (idx == 0 and self.active_leases):
+                chosen = f"experimenter-{idx + 1}"
+            else:
+                continue
+            if chosen and chosen not in names:
+                names.append(chosen)
+        group = self.workflow.workgroups.workgroups_by_name.get(EXPERIMENTERS_WORKGROUP_NAME)
+        if group is not None:
+            for member in group.members_of_role(ExperimenterAgent):
+                if (
+                    not member.agent_runtime.closed
+                    and member.state not in (AgentState.RETIRED, AgentState.FAILED)
+                    and member.agent_name not in names
+                ):
+                    names.append(member.agent_name)
+        return names
+
     def _prepare_idle_infra_snapshot(
         self,
         frontier_item: ExplorationItem,
@@ -1887,6 +1988,7 @@ class ExperimentLeaseTable:
             "eval_turnaround_summary",
             summarize_evaluation_turnaround_telemetry(pool_items_now),
         )
+        agent.dispatched_step_turns += 1
         user_hdr = self.workflow.render_role_prompt(
             "common/user.j2",
             {
@@ -3033,14 +3135,7 @@ class ExperimentLeaseTable:
                     return active
             elif active is not None and self._live_worker_agents.get(worker_index) is active:
                 self._live_worker_agents.pop(worker_index, None)
-            saved_name = (
-                self.saved_agent_names[worker_index]
-                if (
-                    worker_index < len(self.saved_agent_names)
-                    and self.saved_agent_names[worker_index]
-                )
-                else None
-            )
+            saved_name = self._expected_worker_seat_name(worker_index)
             max_exp = self.workflow.authorized_experimenter_slots()
             desired_workers = min(max_exp, max(1, len(self.resource_units))) if max_exp > 0 else 1
             has_pending_wait = bool(

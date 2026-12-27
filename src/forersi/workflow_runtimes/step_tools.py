@@ -22,6 +22,7 @@ if TYPE_CHECKING:
     from forersi.workflow_runtimes.base_agent import BaseAgent
 
 __all__ = [
+    "MAX_PROGRESS_CONTINUATION_GRANTS",
     "ExpectedToolCalls",
     "InboxMessage",
     "StepCallOutcome",
@@ -66,9 +67,12 @@ type ToolSubmissionStatus = Literal["submitted", "not_submitted", "exceed_limit_
 type StepCallOutcome = ToolSubmissionStatus | Literal["interrupted"]
 
 
+MAX_PROGRESS_CONTINUATION_GRANTS = 6
+
+
 @dataclass
 class StepToolCalls:
-    """Track accepted tool calls and `ToolError` rejections during one attempt of a workflow step."""
+    """Track accepted tool calls, idle streaks, and `ToolError` rejections across a workflow step."""
 
     expected: ExpectedToolCalls
     attempt_number: int
@@ -76,6 +80,11 @@ class StepToolCalls:
     successful_tools: set[str] = field(default_factory=set)
     outcome: StepCallOutcome | None = None
     tool_errors: list[tuple[str, str]] = field(default_factory=list)
+    idle_attempts: int = 1
+    continuation_grants: int = 0
+    attempt_baseline_calls: int = 0
+    attempt_baseline_conversation: str = ""
+    attempt_baseline_tools: int = 0
 
     def has_expected_tool_calls(self) -> bool:
         """Return whether `successful_tools` satisfies `expected`."""

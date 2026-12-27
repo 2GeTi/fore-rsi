@@ -197,6 +197,11 @@ class ExplorerPoolDriver:
             has_available_direction = bool(slot.suggested_direction) or bool(
                 self.workflow.checkpoint.requested_directions
             )
+            has_unread_mail = bool(
+                slot.agent is not None and slot.agent.inbox
+            ) or self._slot_has_saved_inbox(slot)
+            if slot.no_viable_direction_parked and has_unread_mail:
+                slot.no_viable_direction_parked = False
             parked = (
                 slot.no_viable_direction_parked
                 and slot.state == ExplorerStep.SELECT_DIRECTION
@@ -248,6 +253,10 @@ class ExplorerPoolDriver:
                 or (
                     slot.active_item_id is None
                     and slot.slot_index >= desired
+                    and not (
+                        has_unread_mail
+                        and slot.slot_index < self.workflow.authorized_explorer_slots()
+                    )
                     and self.primary_study_owner_slot != slot.slot_index
                     and self.baseline_claim_owner_slot != slot.slot_index
                 )
@@ -348,10 +357,19 @@ class ExplorerPoolDriver:
                 self.workflow.publish_agent_states()
                 if slot.agent is None:
                     await sync_workflow_sidebar_panes(self.workflow)
-                await self.workflow.experiments.wait_until_measured(slot.active_item_id)
+                watched_item_id = slot.active_item_id
+                assert watched_item_id is not None
+                await self.workflow.experiments.wait_until_measured(watched_item_id)
                 if self.workflow.should_stop_execution():
                     return
-                item = self.workflow.exploration_pool.get(slot.active_item_id)
+                if (
+                    slot.state != ExplorerStep.AWAIT_EXPERIMENT
+                    or slot.active_item_id != watched_item_id
+                ):
+                    if slot.agent is not None:
+                        await self._rotate_slot_agent_if_needed(slot, slot.agent)
+                    continue
+                item = self.workflow.exploration_pool.get(watched_item_id)
                 if item.status == "retired":
                     slot.active_item_id = None
                     slot.kick_preserve_node = False
@@ -752,6 +770,53 @@ class ExplorerPoolDriver:
                 elastic_waiting += min(wait_cnt, bucket_headroom)
         return min(total_headroom, elastic_waiting)
 
+    def active_slot_agent_names(self) -> list[str]:
+        """Return logical `Explorer` seat names across live workers and 0-token waiting/sleeping slots."""
+        desired = self.desired_active_slots() if self.workflow.task.current_task is not None else 0
+        names: list[str] = []
+        if self.slots:
+            for slot in tuple(self.slots):
+                is_active_logical = (
+                    bool(slot.saved_agent_name)
+                    or slot.active_item_id is not None
+                    or slot.slot_index < desired
+                    or self.primary_study_owner_slot == slot.slot_index
+                    or self.baseline_claim_owner_slot == slot.slot_index
+                )
+                if (
+                    slot.agent is not None
+                    and not slot.agent.agent_runtime.closed
+                    and slot.agent.state not in (AgentState.RETIRED, AgentState.FAILED)
+                ):
+                    chosen = slot.agent.agent_name
+                elif is_active_logical:
+                    chosen = slot.saved_agent_name or f"explorer-{slot.slot_index + 1}"
+                else:
+                    continue
+                if chosen and chosen not in names:
+                    names.append(chosen)
+        else:
+            saved_slots = list(self.workflow.checkpoint.explorer_pool_slots)
+            for idx, saved in enumerate(saved_slots):
+                if not saved.dormant or saved.item_id is not None or idx < desired:
+                    chosen = saved.explorer_name or f"explorer-{idx + 1}"
+                    if chosen and chosen not in names:
+                        names.append(chosen)
+            for idx in range(len(saved_slots), desired):
+                chosen = f"explorer-{idx + 1}"
+                if chosen not in names:
+                    names.append(chosen)
+        group = self.workflow.workgroups.workgroups_by_name.get(EXPLORERS_WORKGROUP_NAME)
+        if group is not None:
+            for member in group.members_of_role(ExplorerAgent):
+                if (
+                    not member.agent_runtime.closed
+                    and member.state not in (AgentState.RETIRED, AgentState.FAILED)
+                    and member.agent_name not in names
+                ):
+                    names.append(member.agent_name)
+        return names
+
     def snapshot_slot_checkpoints(self) -> list[ExplorerSlotCheckpoint]:
         """Serialize `ExplorerSlot` states for `checkpoint.json`."""
         out: list[ExplorerSlotCheckpoint] = []
@@ -814,6 +879,7 @@ class ExplorerPoolDriver:
             *resolve_principle_paths(("eval", "oversight", "code_style")),
         ]
         hotspots_candidate = self.workflow.shared_directory / CODEBASE_HOTSPOTS_FILENAME
+        agent.dispatched_step_turns += 1
         ctx: dict[str, Any] = {
             "feedback": slot.feedback,
             "member_specialty": agent.specialty,
@@ -2370,12 +2436,21 @@ class ExplorerPoolDriver:
                 )
             else:
                 slot.active_item_id = None
-                target = self._resolve_unbound_kick_target(slot, slot.kick_reset_target)
+                target = self._resolve_unbound_kick_target(
+                    slot,
+                    slot.kick_reset_target,
+                    claim_study_owner=True,
+                )
         else:
-            target = self._resolve_unbound_kick_target(slot, slot.kick_reset_target)
+            target = self._resolve_unbound_kick_target(
+                slot,
+                slot.kick_reset_target,
+                claim_study_owner=True,
+            )
 
         slot.kick_reset_target = None
         slot.kick_preserve_node = False
+        slot.no_viable_direction_parked = False
         if target == ExplorerStep.STUDY_PRIMARY:
             slot.study_mode = "self_requested"
         EXPLORER_STATE_GRAPH.validate_transition(
@@ -2392,6 +2467,113 @@ class ExplorerPoolDriver:
             slot.pending_conclusion = None
             slot.prose_fix_used = False
             slot.feedback = None
+
+    def apply_resting_kick_transition(
+        self,
+        slot: ExplorerSlot,
+        *,
+        effective_preserve: bool,
+        kick_reason: str,
+    ) -> None:
+        """Transition a resting or 0-token `ExplorerSlot` (including `AWAIT_EXPERIMENT`) after a kick reset."""
+        prior_state = slot.state
+        active_eid = slot.active_item_id
+        preserve_in_place = False
+
+        if effective_preserve and active_eid == BASELINE_ID:
+            preserve_in_place = prior_state in (
+                ExplorerStep.IMPLEMENT_AND_PROBE,
+                ExplorerStep.CONCLUDE_EXPLORATION,
+            )
+            target = prior_state if preserve_in_place else self.default_reset_origin()
+        elif effective_preserve and active_eid:
+            item: ExplorationItem | None = None
+            with suppress(FileNotFoundError):
+                item = self.workflow.exploration_pool.get(active_eid)
+                if item.status == "pending_confirmation":
+                    self.workflow.exploration_pool.update(active_eid, status="exploring")
+                    item = self.workflow.exploration_pool.get(active_eid)
+            if prior_state == ExplorerStep.AWAIT_EXPERIMENT:
+                if item is not None and item.experiment_result:
+                    target = ExplorerStep.CONCLUDE_EXPLORATION
+                else:
+                    if item is not None and item.experiment_summary:
+                        slot.feedback = item.experiment_summary
+                    target = ExplorerStep.IMPLEMENT_AND_PROBE
+            elif prior_state == ExplorerStep.CONCLUDE_EXPLORATION:
+                preserve_in_place = True
+                target = ExplorerStep.CONCLUDE_EXPLORATION
+            else:
+                preserve_in_place = prior_state == ExplorerStep.IMPLEMENT_AND_PROBE
+                target = ExplorerStep.IMPLEMENT_AND_PROBE
+        else:
+            if active_eid and active_eid != BASELINE_ID:
+                with suppress(FileNotFoundError):
+                    cur_item = self.workflow.exploration_pool.get(active_eid)
+                    if cur_item.status in ACTIVE_EXPLORATION_STATUSES:
+                        self.workflow.exploration_pool.update(
+                            active_eid,
+                            status="retired",
+                            branch_stop_reason=f"Watchdog circuit-breaker respawn: {kick_reason}",
+                        )
+                        self.workflow.notify_knowledge_curation_progress()
+            slot.active_item_id = None
+            if self._return_direction(slot):
+                self.wake_all(reconsider_parked=False)
+            slot.pending_conclusion = None
+            slot.prose_fix_used = False
+            slot.feedback = None
+            target = self._resolve_unbound_kick_target(
+                slot,
+                slot.kick_reset_target,
+                claim_study_owner=True,
+            )
+
+        slot.kick_reset_target = None
+        slot.kick_preserve_node = False
+        slot.no_viable_direction_parked = False
+        if target == ExplorerStep.STUDY_PRIMARY:
+            if self.primary_study_owner_slot in (None, slot.slot_index):
+                self.primary_study_owner_slot = slot.slot_index
+            slot.study_mode = slot.study_mode or "self_requested"
+        elif self.primary_study_owner_slot == slot.slot_index:
+            self.primary_study_owner_slot = None
+        if target in (ExplorerStep.PREPARE_BASELINE, ExplorerStep.ADOPT_REFERENCE):
+            if self.baseline_claim_owner_slot in (None, slot.slot_index):
+                self.baseline_claim_owner_slot = slot.slot_index
+        elif self.baseline_claim_owner_slot == slot.slot_index:
+            self.baseline_claim_owner_slot = None
+
+        use_kick_reset = target in EXPLORER_STATE_GRAPH.reset_origins or preserve_in_place
+        if not use_kick_reset and target == prior_state:
+            slot.state = target
+            return
+        EXPLORER_STATE_GRAPH.validate_transition(
+            prior_state,
+            target,
+            trigger="kick_and_respawn",
+            is_kick_reset=use_kick_reset,
+            preserve_in_place=preserve_in_place,
+        )
+        slot.state = target
+
+    def _slot_has_saved_inbox(self, slot: ExplorerSlot) -> bool:
+        """Return whether `EXPLORERS_WORKGROUP_NAME.saved_inboxes` holds unread mail for `slot`."""
+        group = self.workflow.workgroups.workgroups_by_name.get(EXPLORERS_WORKGROUP_NAME)
+        if group is None or not group.saved_inboxes:
+            return False
+        expected_name = (
+            slot.agent.agent_name
+            if slot.agent is not None
+            else (slot.saved_agent_name or f"explorer-{slot.slot_index + 1}")
+        )
+        return group.has_saved_inbox_for(
+            expected_name,
+            role_prefix="explorer",
+            extra_reserved_names=self.workflow.saved_workgroup_member_names(
+                EXPLORERS_WORKGROUP_NAME
+            ),
+        )
 
     def _locked_slot_model_family(self, slot: ExplorerSlot) -> str | None:
         """Return the locked model family for `slot` while `slot.active_item_id` is unsettled.
@@ -3043,7 +3225,7 @@ class ExplorerPoolDriver:
                 workspace_id=workspace_id,
                 is_entry_agent=False,
                 initial_state=initial_state,
-                saved_agent_name=slot.saved_agent_name,
+                saved_agent_name=slot.saved_agent_name or f"explorer-{slot.slot_index + 1}",
                 preferred_settings=pref_settings,
                 preferred_profile=pref_profile,
                 required_family=locked_family,

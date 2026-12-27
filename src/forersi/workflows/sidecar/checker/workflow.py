@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import re
 import subprocess
 from collections.abc import Mapping, Sequence
@@ -15,14 +16,20 @@ from typing import TYPE_CHECKING, Any, ClassVar
 
 from jinja2 import TemplateError
 from loguru import logger
+from mcp.server.mcpserver.exceptions import ToolError
+from pydantic import ValidationError
 
+from forersi.agent_runtimes import canonical_harness_name
 from forersi.config import WorkflowConfig
 from forersi.reporting import BASELINE_ID
 from forersi.utils.paths import prune_covered_directories
 from forersi.utils.prompt_renderer import render_prompt_from_dirs
+from forersi.workflow_runtimes.agent_scheduler import AgentQuotaExhaustedError, infer_model_family
 from forersi.workflow_runtimes.base_agent import AgentState, BaseAgent
 from forersi.workflow_runtimes.exploration_pool import (
     ACTIVE_EXPLORATION_STATUSES,
+    EXPLORATION_DB_FILENAME,
+    EXPLORATIONS_DIR_NAME,
     ExplorationItem,
     ExplorationPool,
 )
@@ -37,9 +44,13 @@ from forersi.workflow_runtimes.subworkflows import (
     resolve_enclosing_parent_session_dir,
 )
 from forersi.workflow_runtimes.task_pool_workflow import (
+    SubmissionFileInput,
+    TaskSubmissionInput,
     operator_intent_file_path,
     record_operator_intent,
+    stop_pool_workflow,
 )
+from forersi.workflow_runtimes.task_state import read_latest_task_revision
 from forersi.workflow_runtimes.watchdog_reports import WatchdogReports
 from forersi.workflow_runtimes.workspace_provisioning import remove_provisioned_workspace
 
@@ -69,7 +80,9 @@ __all__ = [
 ]
 
 _EXPLICIT_CANDIDATE_ID_RE = re.compile(r"(?<![A-Za-z0-9_/&])#([A-Za-z0-9][A-Za-z0-9._-]*)")
+_PATH_TOKEN_RE = re.compile(r"(?:~|/|\.\.?/)[A-Za-z0-9._/@:-]+|[A-Za-z0-9][A-Za-z0-9._-]{2,}")
 _STANDALONE_VERIFICATION_BATCH_SIZE = 4
+_MAX_STANDALONE_PARALLEL_CHECKERS = 4
 
 
 class SidecarCheckerWorkflow(
@@ -107,6 +120,10 @@ class SidecarCheckerWorkflow(
         self.attached_ready = asyncio.Event()
         self.attached_close_event = asyncio.Event()
         self._steering_lock = asyncio.Lock()
+        self._standalone_pool_condition = asyncio.Condition()
+        self._standalone_busy_checkers: set[CheckerAgent] = set()
+        self._standalone_spawning_checkers: int = 0
+        self._preempted_in_turn: dict[str, list[str]] = {}
         self._cached_target_shared_docs: tuple[Path, SharedDocs] | None = None
 
     async def run_lead_subflow(self, workspace_id: str) -> None:
@@ -122,8 +139,13 @@ class SidecarCheckerWorkflow(
             return
 
         target_dir = self.resolve_target_session_dir()
-        db_path = target_dir / "explorations" / "lineage.sqlite3"
-        if not db_path.is_file():
+        db_path = target_dir / EXPLORATIONS_DIR_NAME / EXPLORATION_DB_FILENAME
+        if target_dir == self.session_directory.resolve() or not db_path.is_file():
+            await self._pause_on_missing_standalone_target(
+                f"Standalone `sidecar-checker` target `{target_dir}` has no "
+                f"`{EXPLORATIONS_DIR_NAME}/{EXPLORATION_DB_FILENAME}`. Supply `--reference <session>` "
+                "or pass `target_session` via `submit_task`, then resume."
+            )
             return
         pool_items = await asyncio.to_thread(
             lambda td: ExplorationPool(td, read_only=True).list(),
@@ -132,64 +154,125 @@ class SidecarCheckerWorkflow(
         directive_texts = await self._collect_standalone_directive_texts(target_dir)
         candidates = _select_standalone_verification_candidates(pool_items, directive_texts)
         if not candidates:
+            await self._pause_on_missing_standalone_target(
+                f"Standalone `sidecar-checker` target `{target_dir}` contains zero verifiable "
+                "`ExplorationPool` candidates."
+            )
             return
 
         reports = WatchdogReports(self.session_directory)
         published_count = len(await asyncio.to_thread(reports.published_names))
         base_review_number = max(self.checkpoint.verification_number + 1, published_count + 1)
 
-        all_verdicts: list[PublicationVerdict] = []
-        last_checker: CheckerAgent | None = None
-        for batch_start in range(0, len(candidates), _STANDALONE_VERIFICATION_BATCH_SIZE):
-            if self.shutting_down or self.task.should_stop:
-                return
-            batch_items = candidates[
-                batch_start : batch_start + _STANDALONE_VERIFICATION_BATCH_SIZE
-            ]
-            provisioned_dirs: list[Path] = []
-            specs: list[PublicationCandidateSpec] = []
-            try:
-                for offset, item in enumerate(batch_items, start=1):
-                    assert item.exploration_id is not None
-                    seq_idx = batch_start + offset
-                    verify_ws = (
-                        await asyncio.to_thread(
-                            provision_verification_workspace,
-                            self.workspaces_directory,
-                            Path(item.code_workspace_path),
-                            sequence_number=base_review_number * 100 + seq_idx,
-                            exploration_id=item.exploration_id,
-                        )
-                        if item.code_workspace_path and Path(item.code_workspace_path).is_dir()
-                        else None
-                    )
-                    if verify_ws is not None:
-                        provisioned_dirs.append(verify_ws)
-                    specs.append(
-                        PublicationCandidateSpec(
-                            exploration_id=item.exploration_id,
-                            is_baseline=(item.exploration_id == BASELINE_ID),
-                            publish=True,
-                            is_finish=False,
-                            requested_adopted_conditions=tuple(item.adopted_conditions),
-                            author_claim_headline=item.description,
-                            verification_workspace=verify_ws,
-                        )
-                    )
-                checker, result = await self.run_resilient_checker_turn(
-                    workspace_id,
-                    lambda c, batch_specs=specs: c.verify_publication_batch(batch_specs),
-                )
-                last_checker = checker
-                all_verdicts.extend(result.verdicts)
-            finally:
-                for verify_dir in provisioned_dirs:
-                    with suppress(OSError, subprocess.SubprocessError):
-                        await asyncio.to_thread(remove_provisioned_workspace, verify_dir)
+        settled_by_id: dict[str, PublicationVerdict] = {}
+        async with self._steering_lock:
+            for cid, raw_verdict in list(self.checkpoint.pending_batch_verdicts.items()):
+                with suppress(ValidationError, TypeError, ValueError):
+                    settled_by_id[cid] = PublicationVerdict.model_validate(raw_verdict)
+        pending_candidates = [
+            item
+            for item in candidates
+            if item.exploration_id and item.exploration_id not in settled_by_id
+        ]
+        batches: list[tuple[int, list[ExplorationItem]]] = [
+            (
+                batch_start,
+                pending_candidates[batch_start : batch_start + _STANDALONE_VERIFICATION_BATCH_SIZE],
+            )
+            for batch_start in range(
+                0,
+                len(pending_candidates),
+                _STANDALONE_VERIFICATION_BATCH_SIZE,
+            )
+        ]
 
-        if not all_verdicts or last_checker is None:
+        last_checker_holder: list[CheckerAgent] = []
+        if batches:
+            raw_cap = self.agent_scheduler.max_concurrent_role(CheckerAgent)
+            cap_int = (
+                _MAX_STANDALONE_PARALLEL_CHECKERS
+                if raw_cap == "unlimited"
+                else max(1, min(_MAX_STANDALONE_PARALLEL_CHECKERS, int(raw_cap)))
+            )
+            worker_count = min(len(batches), cap_int)
+            batch_queue: asyncio.Queue[tuple[int, list[ExplorationItem]]] = asyncio.Queue()
+            for entry in batches:
+                batch_queue.put_nowait(entry)
+
+            async def _run_batch_worker() -> None:
+                while not self.shutting_down and not self.task.should_stop:
+                    try:
+                        batch_start, batch_items = batch_queue.get_nowait()
+                    except asyncio.QueueEmpty:
+                        return
+                    provisioned_dirs: list[Path] = []
+                    specs: list[PublicationCandidateSpec] = []
+                    try:
+                        for offset, item in enumerate(batch_items, start=1):
+                            assert item.exploration_id is not None
+                            seq_idx = batch_start + offset
+                            verify_ws = (
+                                await asyncio.to_thread(
+                                    provision_verification_workspace,
+                                    self.workspaces_directory,
+                                    Path(item.code_workspace_path),
+                                    sequence_number=base_review_number * 100 + seq_idx,
+                                    exploration_id=item.exploration_id,
+                                )
+                                if item.code_workspace_path
+                                and Path(item.code_workspace_path).is_dir()
+                                else None
+                            )
+                            if verify_ws is not None:
+                                provisioned_dirs.append(verify_ws)
+                            specs.append(
+                                PublicationCandidateSpec(
+                                    exploration_id=item.exploration_id,
+                                    is_baseline=(item.exploration_id == BASELINE_ID),
+                                    publish=True,
+                                    is_finish=False,
+                                    requested_adopted_conditions=tuple(item.adopted_conditions),
+                                    author_claim_headline=item.description,
+                                    verification_workspace=verify_ws,
+                                )
+                            )
+                        checker, result = await self.run_resilient_checker_turn(
+                            workspace_id,
+                            lambda c, batch_specs=specs: c.verify_publication_batch(batch_specs),
+                            acquire_checker=lambda: self._acquire_standalone_checker(workspace_id),
+                            release_checker=self._release_standalone_checker,
+                        )
+                        async with self._steering_lock:
+                            last_checker_holder.append(checker)
+                            for verdict in result.verdicts:
+                                settled_by_id[verdict.exploration_item_id] = verdict
+                                self.checkpoint.pending_batch_verdicts[
+                                    verdict.exploration_item_id
+                                ] = verdict.model_dump(mode="json")
+                            snapshot = self.snapshot_checkpoint_for_save()
+                            if snapshot is not None:
+                                await asyncio.to_thread(self.flush_checkpoint_snapshot, snapshot)
+                    finally:
+                        for verify_dir in provisioned_dirs:
+                            with suppress(OSError, subprocess.SubprocessError):
+                                await asyncio.to_thread(remove_provisioned_workspace, verify_dir)
+
+            await asyncio.gather(*(_run_batch_worker() for _ in range(worker_count)))
+
+        if self.shutting_down or self.task.should_stop:
             return
-        checker_name = last_checker.agent_name
+        all_verdicts = [
+            settled_by_id[item.exploration_id]
+            for item in candidates
+            if item.exploration_id and item.exploration_id in settled_by_id
+        ]
+        if not all_verdicts:
+            return
+        checker_name = (
+            last_checker_holder[-1].agent_name
+            if last_checker_holder
+            else (self.checkpoint.checker_name or "checker-1")
+        )
 
         def _publish_standalone_report() -> int:
             review_num = reports.next_available_review_number(checker_name, base_review_number)
@@ -214,6 +297,7 @@ class SidecarCheckerWorkflow(
                 self.checkpoint.verification_number,
                 published_review_number,
             )
+            self.checkpoint.pending_batch_verdicts.clear()
             snapshot = self.snapshot_checkpoint_for_save()
             if snapshot is not None:
                 await asyncio.to_thread(self.flush_checkpoint_snapshot, snapshot)
@@ -301,17 +385,289 @@ class SidecarCheckerWorkflow(
             "frontier_brief_path": (target_root / "explorations" / "frontier_brief.md").resolve(),
         }
 
+    def preferred_peer_family(
+        self,
+        peer_group_name: str,
+        peer_cls: type[BaseAgent],
+    ) -> str | None:
+        """Infer the `--reference` target session's primary author model family in standalone mode."""
+        if self.attached_parent is not None:
+            return super().preferred_peer_family(peer_group_name, peer_cls)
+        target_dir = self.resolve_target_session_dir()
+        if target_dir == self.session_directory.resolve() or not target_dir.is_dir():
+            return None
+        target_rev = read_latest_task_revision(target_dir)
+        if isinstance(target_rev, Mapping):
+            sub_map = target_rev.get("task_submission")
+            team_map = sub_map.get("agent_team") if isinstance(sub_map, Mapping) else None
+            roles_map = team_map.get("roles") if isinstance(team_map, Mapping) else None
+            if isinstance(roles_map, Mapping):
+                for author_role in ("Explorer", "Supervisor", "Maintainer", "Knowledge"):
+                    raw_allocs = roles_map.get(author_role)
+                    if not isinstance(raw_allocs, Sequence) or isinstance(raw_allocs, str | bytes):
+                        continue
+                    for alloc in raw_allocs:
+                        if not isinstance(alloc, Mapping):
+                            continue
+                        raw_quota = alloc.get("quota", 1)
+                        if raw_quota == 0:
+                            continue
+                        raw_model = str(alloc.get("model") or "").strip()
+                        raw_harness = str(
+                            alloc.get("harness") or self.config.harness_or_default
+                        ).strip()
+                        if raw_model:
+                            return infer_model_family(
+                                canonical_harness_name(raw_harness),
+                                raw_model,
+                            )
+        usage_file = target_dir / WorkflowConfig.RUNTIME_DIR_NAME / "usage.json"
+        if usage_file.is_file():
+            with suppress(OSError, UnicodeError, json.JSONDecodeError):
+                payload = json.loads(usage_file.read_text(encoding="utf-8"))
+                members = payload.get("members") if isinstance(payload, dict) else None
+                if isinstance(members, dict):
+                    for key, rec in members.items():
+                        if not isinstance(rec, dict) or str(key).startswith(
+                            ("checkers/", "watchdogs/", "global/")
+                        ):
+                            continue
+                        raw_model = str(rec.get("model") or "").strip()
+                        raw_harness = str(
+                            rec.get("harness") or self.config.harness_or_default
+                        ).strip()
+                        if raw_model:
+                            return infer_model_family(
+                                canonical_harness_name(raw_harness),
+                                raw_model,
+                            )
+        return None
+
+    def validate_standalone_target_session(
+        self,
+        *,
+        explicit_target: str | None = None,
+        task_submission: TaskSubmissionInput = None,
+        submission_file: SubmissionFileInput = None,
+    ) -> Path | None:
+        """Resolve and validate standalone `target_session` at `submit_task` time."""
+        if self.attached_parent is not None:
+            return None
+        enclosing = resolve_enclosing_parent_session_dir(self.session_directory)
+        sibling_root = enclosing.parent if enclosing is not None else self.session_directory.parent
+        extra_texts: list[str] = []
+        if explicit_target and explicit_target.strip():
+            _, _, candidate = resolve_monitored_session_target(
+                sibling_root,
+                explicit_target.strip(),
+            )
+            db_file = candidate / EXPLORATIONS_DIR_NAME / EXPLORATION_DB_FILENAME
+            if candidate == self.session_directory.resolve() or not db_file.is_file():
+                raise ToolError(
+                    f"`target_session` `{explicit_target}` resolved to `{candidate}`, which has no "
+                    f"`{EXPLORATIONS_DIR_NAME}/{EXPLORATION_DB_FILENAME}`."
+                )
+            self.checkpoint.target_session = str(candidate)
+            return candidate
+        if task_submission is not None:
+            raw_goal = (
+                task_submission.get("goal")
+                if isinstance(task_submission, Mapping)
+                else getattr(task_submission, "goal", None)
+            )
+            if isinstance(raw_goal, str) and raw_goal.strip():
+                extra_texts.append(raw_goal)
+            raw_comments = (
+                task_submission.get("task_comments")
+                if isinstance(task_submission, Mapping)
+                else getattr(task_submission, "task_comments", None)
+            )
+            if isinstance(raw_comments, Sequence) and not isinstance(raw_comments, str):
+                extra_texts.extend(str(c) for c in raw_comments if c)
+        if submission_file:
+            raw_file = Path(submission_file.strip()).expanduser()
+            file_path = (
+                raw_file.resolve()
+                if raw_file.is_absolute()
+                else (self.session_directory.resolve() / raw_file).resolve()
+            )
+            if file_path.is_file():
+                with suppress(OSError, UnicodeError, json.JSONDecodeError):
+                    parsed = json.loads(file_path.read_text(encoding="utf-8"))
+                    if isinstance(parsed, Mapping):
+                        if isinstance(parsed.get("goal"), str):
+                            extra_texts.append(parsed["goal"])
+                        comments = parsed.get("task_comments")
+                        if isinstance(comments, Sequence) and not isinstance(comments, str):
+                            extra_texts.extend(str(c) for c in comments if c)
+        resolved = self.resolve_target_session_dir(extra_texts=extra_texts)
+        db_file = resolved / EXPLORATIONS_DIR_NAME / EXPLORATION_DB_FILENAME
+        if resolved == self.session_directory.resolve() or not db_file.is_file():
+            raise ToolError(
+                "Standalone `sidecar-checker` requires a valid target session containing "
+                f"`{EXPLORATIONS_DIR_NAME}/{EXPLORATION_DB_FILENAME}`. Pass "
+                "`target_session='<session-name-or-path>'` to `submit_task` (or ask the user "
+                "which session directory to verify before submitting)."
+            )
+        self.checkpoint.target_session = str(resolved)
+        return resolved
+
+    async def _pause_on_missing_standalone_target(self, reason: str) -> None:
+        """Pause resumably and notify `Coordinator` instead of silently concluding 0 Checker turns."""
+        logger.warning("{}", reason)
+        if self.coordinator is not None and not self.coordinator.agent_runtime.closed:
+            with suppress(Exception):
+                await self.coordinator.send_message(reason, mode="queue")
+        stop_pool_workflow(self, reason, finish_task=False)
+
+    async def _acquire_standalone_checker(self, workspace_id: str) -> CheckerAgent:
+        """Lease an idle cross-family `CheckerAgent` seat up to standalone `Checker` quota."""
+        group = self.workgroups.ensure(self.checker_workgroup_name)
+        author_family = self.preferred_peer_family(self.lead_workgroup_name, self.lead_role_cls)
+        while True:
+            await group.reactivate_members(self)
+            async with self._standalone_pool_condition:
+                idle = [
+                    m
+                    for m in group.members_of_role(CheckerAgent)
+                    if m not in self._standalone_busy_checkers
+                    and not m.is_starting
+                    and not m.agent_runtime.closed
+                    and m.state.is_dispatchable_idle
+                ]
+                chosen = (
+                    next(
+                        (
+                            m
+                            for m in idle
+                            if infer_model_family(
+                                canonical_harness_name(m.agent_runtime.agent_config.harness),
+                                m.agent_runtime.agent_config.model,
+                            )
+                            != author_family
+                        ),
+                        None,
+                    )
+                    if author_family is not None
+                    else (idle[0] if idle else None)
+                )
+                if chosen is not None:
+                    self._standalone_busy_checkers.add(chosen)
+                    return chosen
+                if (
+                    author_family is not None
+                    and idle
+                    and not self.agent_scheduler.has_free_cross_family_slot(
+                        CheckerAgent,
+                        author_family,
+                    )
+                ):
+                    fallback = idle[0]
+                    self._standalone_busy_checkers.add(fallback)
+                    return fallback
+                raw_cap = self.agent_scheduler.max_concurrent_role(CheckerAgent)
+                cap_int = (
+                    _MAX_STANDALONE_PARALLEL_CHECKERS
+                    if raw_cap == "unlimited"
+                    else max(1, min(_MAX_STANDALONE_PARALLEL_CHECKERS, int(raw_cap)))
+                )
+                live_count = (
+                    sum(
+                        1
+                        for m in group.members_of_role(CheckerAgent)
+                        if not m.agent_runtime.closed and not m.state.is_terminal
+                    )
+                    + self._standalone_spawning_checkers
+                )
+                if live_count >= cap_int:
+                    if idle:
+                        fallback = idle[0]
+                        self._standalone_busy_checkers.add(fallback)
+                        return fallback
+                    await self._standalone_pool_condition.wait()
+                    continue
+                self._standalone_spawning_checkers += 1
+
+            constructed_holder: list[CheckerAgent] = []
+            unconstructed_claimed = False
+
+            def _claim_constructed(
+                member: CheckerAgent,
+                holder: list[CheckerAgent] = constructed_holder,
+            ) -> None:
+                nonlocal unconstructed_claimed
+                holder.append(member)
+                self._standalone_busy_checkers.add(member)
+                if not unconstructed_claimed:
+                    unconstructed_claimed = True
+                    self._standalone_spawning_checkers = max(
+                        0,
+                        self._standalone_spawning_checkers - 1,
+                    )
+
+            spawned: CheckerAgent | None = None
+            try:
+                while spawned is None:
+                    try:
+                        spawned = await self.agent_scheduler.create_agent(
+                            agent_class=CheckerAgent,
+                            workgroup=group,
+                            workflow=self,
+                            workspace_id=workspace_id,
+                            is_entry_agent=False,
+                            preferred_exclude_family=author_family,
+                            on_constructed=_claim_constructed,
+                        )
+                    except AgentQuotaExhaustedError as quota_error:
+                        async with self._standalone_pool_condition:
+                            for stale_member in constructed_holder:
+                                self._standalone_busy_checkers.discard(stale_member)
+                            constructed_holder.clear()
+                        if await self.failover_exhausted_agent(
+                            quota_error,
+                            required_roles=(CheckerAgent,),
+                        ):
+                            continue
+                        raise
+            except BaseException:
+                async with self._standalone_pool_condition:
+                    for stale_member in constructed_holder:
+                        self._standalone_busy_checkers.discard(stale_member)
+                    self._standalone_pool_condition.notify_all()
+                raise
+            finally:
+                async with self._standalone_pool_condition:
+                    if not unconstructed_claimed:
+                        self._standalone_spawning_checkers = max(
+                            0,
+                            self._standalone_spawning_checkers - 1,
+                        )
+                    if spawned is not None:
+                        self._standalone_busy_checkers.add(spawned)
+                        self.checkpoint.checker_name = spawned.agent_name
+                    self._standalone_pool_condition.notify_all()
+            if spawned is not None:
+                return spawned
+
+    async def _release_standalone_checker(self, checker: CheckerAgent) -> None:
+        """Release a leased standalone `CheckerAgent` seat back to `_standalone_pool_condition`."""
+        async with self._standalone_pool_condition:
+            self._standalone_busy_checkers.discard(checker)
+            self._standalone_pool_condition.notify_all()
+
     # ------------------------------------------------------------------
     # Target-session binding and `<1ms` fault-rollback prompt rendering
     # ------------------------------------------------------------------
 
-    def resolve_target_session_dir(self) -> Path:
-        """Resolve attached parent, `--reference` target, enclosing parent, or `session_directory`."""
+    def resolve_target_session_dir(self, *, extra_texts: Sequence[str] = ()) -> Path:
+        """Resolve attached parent, `--reference` target, directive session path, or `session_directory`."""
         if self.attached_parent is not None:
             return self.attached_parent.session_directory.resolve()
         enclosing = resolve_enclosing_parent_session_dir(self.session_directory)
         sibling_root = enclosing.parent if enclosing is not None else self.session_directory.parent
-        persisted_refs = read_persisted_session_references(self.session_directory)
+        persisted_refs = read_persisted_session_references(self.session_directory) or tuple(
+            r.strip() for r in self.config.references if r and r.strip()
+        )
         if self.reference_sessions:
             _, _, resolved = resolve_monitored_session_target(
                 sibling_root, str(self.reference_sessions[0].directory)
@@ -331,7 +687,27 @@ class SidecarCheckerWorkflow(
             _, _, resolved = resolve_monitored_session_target(sibling_root, persisted_refs[0])
             self.checkpoint.target_session = str(resolved)
             return resolved
-        return self.session_directory.resolve()
+        search_texts = list(extra_texts)
+        if self.task.current_task is not None:
+            sub = self.task.current_task.task_submission
+            if sub.goal:
+                search_texts.append(sub.goal)
+            if sub.task_comments:
+                search_texts.extend(sub.task_comments)
+        own_resolved = self.session_directory.resolve()
+        for text in search_texts:
+            for token in _PATH_TOKEN_RE.findall(text or ""):
+                cleaned_tok = token.strip("`'\".,;:()[]{}")
+                if not cleaned_tok:
+                    continue
+                _, _, cand = resolve_monitored_session_target(sibling_root, cleaned_tok)
+                if (
+                    cand != own_resolved
+                    and (cand / EXPLORATIONS_DIR_NAME / EXPLORATION_DB_FILENAME).is_file()
+                ):
+                    self.checkpoint.target_session = str(cand)
+                    return cand
+        return own_resolved
 
     def render_role_prompt(
         self,
@@ -419,15 +795,16 @@ class SidecarCheckerWorkflow(
                 checkers = (
                     checker_group.members_of_role(CheckerAgent) if checker_group is not None else []
                 )
-                preempted_in_place = False
                 if steer:
                     for member in checkers:
                         if member.state == AgentState.RUNNING and await member.preempt_and_steer(
                             cleaned_msg,
                             sender=self.coordinator,
                         ):
-                            preempted_in_place = True
-                if not preempted_in_place and cleaned_msg:
+                            self._preempted_in_turn.setdefault(member.agent_name, []).append(
+                                cleaned_msg
+                            )
+                if cleaned_msg and cleaned_msg not in self.checkpoint.operator_directives:
                     existing = (self.checkpoint.pending_feedback or "").strip()
                     existing_blocks = {blk.strip() for blk in existing.split("\n\n") if blk.strip()}
                     if cleaned_msg not in existing_blocks:
@@ -448,7 +825,7 @@ class SidecarCheckerWorkflow(
         interpreted_intent: str | None = None,
         expanded_checks: list[str] | None = None,
     ) -> None:
-        """Persist `steer_checker` intent under `_steering_lock` and wake or steer `Checker` slots."""
+        """Persist durable `steer_checker` directives across zero-history blind resets and wake active slots."""
         cleaned = note.strip()
         message_parts = [cleaned]
         if interpreted_intent and interpreted_intent.strip():
@@ -457,9 +834,13 @@ class SidecarCheckerWorkflow(
             clean_checks = [check.strip() for check in expanded_checks if check and check.strip()]
             if clean_checks:
                 message_parts.append("Make sure we cover: " + "; ".join(clean_checks))
+        merged_directive = "\n".join(part for part in message_parts if part).strip()
         async with self._steering_lock:
             self.checkpoint.steering_revision += 1
             self.checkpoint.pending_cycle_state.clear()
+            self.checkpoint.pending_batch_verdicts.clear()
+            if merged_directive and merged_directive not in self.checkpoint.operator_directives:
+                self.checkpoint.operator_directives.append(merged_directive)
             await asyncio.to_thread(
                 record_operator_intent,
                 self.session_directory,
@@ -470,9 +851,22 @@ class SidecarCheckerWorkflow(
             )
         await self.wake_lead_member(
             "operator_steering",
-            "\n".join(message_parts),
+            merged_directive,
             steer=True,
         )
+
+    async def persist_checker_seat_rotation(
+        self,
+        prior_name: str,
+        next_name: str,
+    ) -> None:
+        """Advance `checkpoint.checker_name` and flush `checkpoint.json` under `_steering_lock`."""
+        async with self._steering_lock:
+            if self.checkpoint.checker_name in (None, prior_name):
+                self.checkpoint.checker_name = next_name
+            snapshot = self.snapshot_checkpoint_for_save()
+            if snapshot is not None:
+                await asyncio.to_thread(self.flush_checkpoint_snapshot, snapshot)
 
     async def record_active_checker_name(
         self,
@@ -498,10 +892,14 @@ class SidecarCheckerWorkflow(
     ) -> tuple[Path | None, str | None]:
         """Stage `checker.inbox` into `checkpoint.pending_feedback` on the event loop under `_steering_lock`."""
         async with self._steering_lock:
+            self._preempted_in_turn.pop(checker.agent_name, None)
+            durable_directives = [
+                d.strip() for d in self.checkpoint.operator_directives if d and d.strip()
+            ]
             feedback_parts: list[str] = []
             if self.checkpoint.pending_feedback:
                 cleaned_pending = self.checkpoint.pending_feedback.strip()
-                if cleaned_pending:
+                if cleaned_pending and cleaned_pending not in durable_directives:
                     feedback_parts.append(cleaned_pending)
             drained_inbox = False
             checker_group = self.workgroups.workgroups_by_name.get(self.checker_workgroup_name)
@@ -515,21 +913,23 @@ class SidecarCheckerWorkflow(
             for member in inbox_owners:
                 for entry in member.pending_inbox():
                     msg = str(entry.get("message") or "").strip()
-                    if msg and msg not in feedback_parts:
+                    if msg and msg not in feedback_parts and msg not in durable_directives:
                         feedback_parts.append(msg)
                     drained_inbox = True
                 if member.inbox:
                     member.inbox.clear()
                     drained_inbox = True
-            merged_feedback = "\n\n".join(feedback_parts) if feedback_parts else None
+            transient_feedback = "\n\n".join(feedback_parts) if feedback_parts else None
             needs_save = drained_inbox
-            if merged_feedback and self.checkpoint.pending_feedback != merged_feedback:
-                self.checkpoint.pending_feedback = merged_feedback
+            if self.checkpoint.pending_feedback != transient_feedback:
+                self.checkpoint.pending_feedback = transient_feedback
                 needs_save = True
             if needs_save:
                 snapshot = self.snapshot_checkpoint_for_save()
                 if snapshot is not None:
                     await asyncio.to_thread(self.flush_checkpoint_snapshot, snapshot)
+            combined_parts = [*durable_directives, *feedback_parts]
+            merged_feedback = "\n\n".join(combined_parts) if combined_parts else None
 
         local_intent = operator_intent_file_path(self.session_directory)
         has_local_intent = (
@@ -538,14 +938,24 @@ class SidecarCheckerWorkflow(
         )
         return (local_intent if has_local_intent else None), merged_feedback
 
-    async def commit_consumed_steering_feedback(self, consumed_feedback: str | None) -> None:
-        """Clear `consumed_feedback` blocks under `_steering_lock` without clobbering newer steers."""
-        if not consumed_feedback:
-            return
-        consumed_blocks = {part.strip() for part in consumed_feedback.split("\n\n") if part.strip()}
-        if not consumed_blocks:
-            return
+    async def commit_consumed_steering_feedback(
+        self,
+        consumed_feedback: str | None,
+        *,
+        checker: CheckerAgent | None = None,
+    ) -> None:
+        """Clear `consumed_feedback` and completed mid-turn preempted blocks under `_steering_lock`."""
         async with self._steering_lock:
+            consumed_blocks = {
+                part.strip() for part in (consumed_feedback or "").split("\n\n") if part.strip()
+            }
+            if checker is not None:
+                for mid_msg in self._preempted_in_turn.pop(checker.agent_name, ()):
+                    for part in mid_msg.split("\n\n"):
+                        if part.strip():
+                            consumed_blocks.add(part.strip())
+            if not consumed_blocks:
+                return
             current = (self.checkpoint.pending_feedback or "").strip()
             if not current:
                 return
@@ -573,6 +983,8 @@ class SidecarCheckerWorkflow(
             if sub.task_comments:
                 texts.extend(sub.task_comments)
         async with self._steering_lock:
+            if self.checkpoint.operator_directives:
+                texts.extend(self.checkpoint.operator_directives)
             if self.checkpoint.pending_feedback:
                 texts.append(self.checkpoint.pending_feedback)
         if self.session_directory.resolve() != target_dir.resolve():

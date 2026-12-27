@@ -114,7 +114,7 @@ class AttachedCheckerSidecar:
         rubber-stamp drift:
 
             ensure_started() + sync_with_parent()
-                --> provision isolated verification checkout(s) for #1+
+                --> provision isolated verification checkout(s) for #0..#N
                 --> execute_with_failover(acquire cross-family Checker -> verify_publication_batch)
                 --> record_review_duration() --> remove verification checkout(s) in finally
         """
@@ -127,19 +127,18 @@ class AttachedCheckerSidecar:
         try:
             for spec in specs:
                 verify_ws: Path | None = None
-                if not spec.is_baseline and spec.exploration_id != BASELINE_ID:
-                    item = pool.get(spec.exploration_id)
-                    if item.code_workspace_path and Path(item.code_workspace_path).is_dir():
-                        self.verification_seq += 1
-                        verify_ws = await asyncio.to_thread(
-                            provision_verification_workspace,
-                            sub_wf.workspaces_directory,
-                            Path(item.code_workspace_path),
-                            sequence_number=self.verification_seq,
-                            exploration_id=spec.exploration_id,
-                        )
-                        if verify_ws is not None:
-                            provisioned_dirs.append(verify_ws)
+                item = pool.get(spec.exploration_id)
+                if item.code_workspace_path and Path(item.code_workspace_path).is_dir():
+                    self.verification_seq += 1
+                    verify_ws = await asyncio.to_thread(
+                        provision_verification_workspace,
+                        sub_wf.workspaces_directory,
+                        Path(item.code_workspace_path),
+                        sequence_number=self.verification_seq,
+                        exploration_id=spec.exploration_id,
+                    )
+                    if verify_ws is not None:
+                        provisioned_dirs.append(verify_ws)
                 enriched_specs.append(replace(spec, verification_workspace=verify_ws))
 
             t0 = monotonic()
@@ -627,10 +626,9 @@ class AttachedCheckerSidecar:
         next_name = checker_group.allocate_successor_member_name(prior_name)
         if next_name not in checker_group.saved_member_names:
             checker_group.saved_member_names.append(next_name)
-        if sub_wf.checkpoint.checker_name == prior_name:
-            sub_wf.checkpoint.checker_name = next_name
         if prior_name in checker_group.agents:
             await checker_group.discard_member(checker, forget_saved_name=True)
+        await sub_wf.persist_checker_seat_rotation(prior_name, next_name)
 
     async def execute_with_failover[T](
         self,
@@ -684,17 +682,18 @@ class AttachedCheckerSidecar:
                 await asyncio.sleep(2.0)
             except AgentQuotaExhaustedError as quota_err:
                 before_replace: Callable[[], None] | None = None
+                rotated_pair: list[tuple[str, str]] = []
                 if checker is not None:
 
                     def assign_checker_successor(
                         prior_name: str = checker.agent_name,
                         checker_group: Workgroup = checker.workgroup,
+                        sink: list[tuple[str, str]] = rotated_pair,
                     ) -> None:
                         next_name = checker_group.allocate_successor_member_name(prior_name)
                         if next_name not in checker_group.saved_member_names:
                             checker_group.saved_member_names.append(next_name)
-                        if sub_wf.checkpoint.checker_name == prior_name:
-                            sub_wf.checkpoint.checker_name = next_name
+                        sink.append((prior_name, next_name))
 
                     before_replace = assign_checker_successor
 
@@ -706,6 +705,9 @@ class AttachedCheckerSidecar:
                     before_replace=before_replace,
                 ):
                     raise
+                if rotated_pair:
+                    prior_n, next_n = rotated_pair[-1]
+                    await sub_wf.persist_checker_seat_rotation(prior_n, next_n)
             except RuntimeError as rt_err:
                 workflow_stopping = (
                     self.closing or sub_wf.shutting_down or sub_wf.stop_requested.is_set()
