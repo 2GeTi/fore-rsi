@@ -36,7 +36,6 @@ from forersi.reporting.chart_layout import (
 from forersi.workflow_runtimes.exploration_pool import format_minute_duration
 
 from .charts_view import CHART_Y_MODE_OPTIONS
-from .dag_layout import STATUS_GLYPHS
 from .detail_widgets import (
     PROSE_MAX_WIDTH,
     TABLE_MAX_WIDTH,
@@ -68,10 +67,12 @@ from .i18n import (
     gain_tier_styles,
     localize_system_summary,
     localize_workgroup_name,
+    provisional_step_label,
     resolve_node_display_color,
 )
 from .pause_recovery import render_overview_pause_card
 from .resource_status import InnerExperimentPulse
+from .team_snapshot import effective_member_state
 
 if TYPE_CHECKING:
     from forersi.workflow_runtimes.exploration_pool import ExplorationItem
@@ -636,11 +637,13 @@ def render_inner_experiment_pulse(
         for feed in pulse.active_feed[:5]:
             line = Text(no_wrap=True)
             if feed.status == "experimenting":
-                glyph, st_lbl, st_color = "●", app.tr("Running"), COLOR_SKY
-            elif feed.status == "pending_confirmation" or feed.has_valid_measurements:
-                glyph, st_lbl, st_color = "◌", app.tr("Awaiting review"), COLOR_GREEN
+                glyph, st_lbl, st_color = "●", app.tr("Experimenting"), COLOR_SKY
+            elif feed.status == "pending_confirmation":
+                glyph, st_lbl, st_color = "◌", app.tr("Queued for review"), COLOR_SKY
+            elif feed.has_valid_measurements:
+                glyph, st_lbl, st_color = "◌", app.tr("Awaiting conclusion"), COLOR_SKY
             elif feed.status == "queued_for_experiment":
-                glyph, st_lbl, st_color = "◷", app.tr("Queued"), COLOR_AMBER
+                glyph, st_lbl, st_color = "◷", app.tr("Queued for experiment"), COLOR_AMBER
             else:
                 glyph, st_lbl, st_color = "●", app.tr("Exploring"), "dim"
             line.append(
@@ -905,18 +908,18 @@ def render_overview_measurements(
                 else None
             )
 
+    table_budget = max(24, avail_width - 2)
+    is_narrow_table = avail_width < 52 or table_budget < 48
     metric_col_cap = 18 if avail_width < 52 else (28 if avail_width < 96 else 36)
-    metric_col_width = min(
-        metric_col_cap, max(14 if avail_width < 52 else 18, skel.max_metric_cells)
-    )
+    metric_col_floor = 12 if is_narrow_table else 18
+    metric_col_width = min(metric_col_cap, max(metric_col_floor, skel.max_metric_cells))
 
     baseline_label_cells = max(
         display_cell_len(f"#{BASELINE_ID}"),
         display_cell_len(app.tr("Baseline")),
     )
     max_baseline_val_cells = baseline_label_cells
-    max_cand_val_cells = 14
-    table_budget = max(24, avail_width - 2)
+    max_cand_val_cells = 10 if is_narrow_table else 14
     dash_cell = Text("—", style="dim", no_wrap=True)
 
     conditions: list[_BenchmarkCondition] = []
@@ -951,19 +954,35 @@ def render_overview_measurements(
             )
         )
 
-    baseline_col_width = min(20, max(10, baseline_label_cells, max_baseline_val_cells))
-    cand_col_min_width = min(22, max(14, max_cand_val_cells))
+    baseline_col_width = min(
+        max(8, table_budget - metric_col_floor - 2) if is_narrow_table else 20,
+        20,
+        max(8 if is_narrow_table else 10, baseline_label_cells, max_baseline_val_cells),
+    )
+    if is_narrow_table:
+        metric_col_width = min(
+            metric_col_width,
+            max(metric_col_floor, table_budget - baseline_col_width - 2),
+        )
+    cand_col_min_width = min(22, max(10 if is_narrow_table else 14, max_cand_val_cells))
     cand_col_slot = cand_col_min_width + 2  # +2 for inter-column gap
 
-    node_col_cap = 18 if avail_width < 52 else 36
-    node_col_floor = 12 if avail_width < 52 else 16
+    node_col_cap = min(18, max(10, table_budget - 14)) if is_narrow_table else 36
+    node_col_floor = 10 if is_narrow_table else 16
     node_col_width = min(node_col_cap, max(node_col_floor, skel.node_label_cells))
     inline_node_labels = skel.inline_node_labels
     stacked_metric_labels = skel.stacked_metric_labels
     items_by_id = skel.items_by_id
     metric_header_cells = skel.metric_header_cells
     metric_value_col_width = min(
-        22, max(12, max_cand_val_cells, max_baseline_val_cells, metric_header_cells)
+        max(10, table_budget - node_col_width - 2) if is_narrow_table else 22,
+        22,
+        max(
+            10 if is_narrow_table else 12,
+            max_cand_val_cells,
+            max_baseline_val_cells,
+            metric_header_cells,
+        ),
     )
     max_metric_cols = max(1, (table_budget - node_col_width - 2) // (metric_value_col_width + 2))
 
@@ -1586,7 +1605,7 @@ def _format_overview_node_label(
     """Format a clickable `#ID` plus compact name, stacked for column headers or inline for rows."""
     app = details.app
     eid = item.exploration_id or ""
-    status = app.display_status(item)
+    status = app.node_visual(item).status
     muted = eid == BASELINE_ID or status in ("retired", "rejected")
     node_color = resolve_node_display_color(
         item,
@@ -1611,48 +1630,66 @@ def _format_overview_node_label(
     return label
 
 
-def active_prenode_activities(details: ProgressDetails) -> list[tuple[str, str]]:
-    """Return `(actor_label, activity_text)` for live members working before registering a `#ID` node."""
+def active_prenode_activities(
+    details: ProgressDetails,
+) -> list[tuple[str, str, tuple[str, str] | None]]:
+    """Return `(actor_label, activity_text, provisional_target)` for active or blocked pre-node seats."""
     app = details.app
-    if not app.show_live_progress:
+    if app.is_completed_session:
         return []
-    rows: list[tuple[str, str]] = []
-    for member in app.team_snapshot.members:
-        if member.state != "running" or not member.step:
+    live = app.show_live_progress
+    pnodes = app.provisional_nodes
+    provisional_keys = {(p.workgroup, p.agent) for p in pnodes}
+    members_by_key = {(m.workgroup, m.agent): m for m in app.team_snapshot.members}
+    rows: list[tuple[str, str, tuple[str, str] | None]] = []
+
+    for pnode in pnodes:
+        eff_state = effective_member_state(pnode.state, live=live, completed=False)
+        if not live and eff_state not in ("quota_exhausted", "auth_required"):
             continue
-        if member.step in (
-            "study_framework",
-            "study_primary",
-            "study_environment",
-            "prepare_baseline",
-            "check_reference_adoption",
-            "adopt_reference",
-            "select_direction",
-            "resume_guidance",
-        ):
-            wg_label = localize_workgroup_name(member.workgroup, app.language, role=member.role)
-            actor = f"{wg_label} ({member.agent})"
-            activity = app.team_graph.describe_member_activity(member, "running")
-            rows.append((actor, activity))
+        wg_label = localize_workgroup_name(pnode.workgroup, app.language, role=pnode.role)
+        actor = f"{wg_label} ({pnode.agent})"
+        matched_member = members_by_key.get((pnode.workgroup, pnode.agent))
+        activity = (
+            app.team_graph.describe_member_activity(matched_member, eff_state)
+            if matched_member is not None
+            else provisional_step_label(pnode.step, app.language)
+        )
+        rows.append((actor, activity, (pnode.workgroup, pnode.agent)))
+
+    if live:
+        for member in app.team_snapshot.members:
+            if (
+                (member.workgroup, member.agent) in provisional_keys
+                or member.state != "running"
+                or not member.step
+                or member.item_ids
+            ):
+                continue
+            if member.step in ("study_environment", "check_reference_adoption", "resume_guidance"):
+                wg_label = localize_workgroup_name(member.workgroup, app.language, role=member.role)
+                actor = f"{wg_label} ({member.agent})"
+                activity = app.team_graph.describe_member_activity(member, "running")
+                rows.append((actor, activity, None))
     return rows
 
 
 def render_overview_explorations(
     details: ProgressDetails,
     items: list[ExplorationItem],
-    prenode_rows: Sequence[tuple[str, str]] = (),
+    prenode_rows: Sequence[tuple[str, str, tuple[str, str] | None]] = (),
 ) -> list[RenderableType]:
     """Render all exploration branches ordered by status priority and distinguished by color."""
     app = details.app
     status_counts: dict[str, int] = defaultdict(int)
     for item in items:
-        status_counts[app.display_status(item)] += 1
+        status_counts[app.node_visual(item).status] += 1
 
     subtitle_parts = [app.tr("{count} nodes").format(count=len(items))]
     for status_key in OVERVIEW_STATUS_ORDER:
         count = status_counts.get(status_key, 0)
         if count:
-            subtitle_parts.append(f"{count} {app.exploration_status_label(status_key)}")
+            subtitle_parts.append(f"{count} {app.status_bucket_label(status_key)}")
     exp_heading, exp_expanded = details.collapsible_section_heading(
         app.tr("Explorations"),
         section_key="overview:explorations",
@@ -1667,13 +1704,16 @@ def render_overview_explorations(
         key=lambda it: (
             0
             if it.exploration_id == BASELINE_ID
-            else OVERVIEW_STATUS_PRIORITY.get(app.display_status(it), 99),
+            else OVERVIEW_STATUS_PRIORITY.get(app.node_visual(it).status, 99),
         ),
     )
     primary_items: list[ExplorationItem] = []
     unadopted_items: list[ExplorationItem] = []
     for it in ordered_items:
-        if it.exploration_id != BASELINE_ID and app.display_status(it) in ("retired", "rejected"):
+        if it.exploration_id != BASELINE_ID and app.node_visual(it).status in (
+            "retired",
+            "rejected",
+        ):
             unadopted_items.append(it)
         else:
             primary_items.append(it)
@@ -1693,10 +1733,18 @@ def render_overview_explorations(
             append_overview_branch_rows(details, blocks, unadopted_items)
     elif ordered_items:
         append_overview_branch_rows(details, blocks, ordered_items)
-    for actor, activity in prenode_rows:
+    for actor, activity, prov_target in prenode_rows:
         row = ProseText("  ")
-        row.append("◌ ", style=COLOR_BLUE)
-        row.append(actor, style=f"bold {COLOR_BLUE}")
+        row.append("∷ " if prov_target is not None else "◌ ", style=COLOR_BLUE)
+        click_meta = (
+            {"@click": f"app.jump_to_provisional({prov_target[0]!r}, {prov_target[1]!r})"}
+            if prov_target is not None
+            else None
+        )
+        row.append(
+            actor,
+            style=Style(color=COLOR_BLUE, bold=True, meta=click_meta),
+        )
         row.append(f"   {activity}", style="dim")
         blocks.append(MaxWidthBlock(row, max_width=PROSE_MAX_WIDTH))
 
@@ -1710,17 +1758,13 @@ def append_overview_branch_rows(
 ) -> None:
     """Append formatted exploration rows onto `blocks` with smart vertical rhythm."""
     app = details.app
-    items_by_id = app.items_by_id or {
-        it.exploration_id: it for it in app.items if it.exploration_id is not None
-    }
     prev_had_body = False
     for idx, item in enumerate(branch_items):
         eid = item.exploration_id or ""
-        status = app.display_status(item)
-        color = resolve_node_display_color(
-            item, status, baselines=app.baselines, items_by_id=items_by_id
-        )
-        glyph = STATUS_GLYPHS.get(status, "◦")
+        vis = app.node_visual(item)
+        status = vis.status
+        color = vis.color
+        glyph = vis.glyph
         muted = status in ("retired", "rejected")
         target_tab = (
             "experiment"
@@ -1786,11 +1830,12 @@ def append_overview_branch_rows(
                 )
             )
 
-        timings = app.resolve_item_phase_timings(item, status=status)
+        subphase = vis.subphase
+        timings = app.resolve_item_phase_timings(item, status=status, subphase=subphase)
         # Single-channel status rule: leading glyph (`✓` mature, `●` active, `○` retired) and
         # session-wide `#pause-bar` already encode primary status & pause state; append text only
-        # when a specific sub-phase (`queued`, `running`, `awaiting review`, or `blocked`)
-        # adds genuinely new information.
+        # when a specific sub-phase (`queued_for_experiment`, `experimenting`, `reviewing`,
+        # `queued_for_review`, `awaiting_conclusion`, `awaiting_quota`, or `blocked`) adds truth.
         phase_qualifier = ""
         if status == "experimenting":
             if timings.estimated_experiment_seconds and not has_body:
@@ -1799,6 +1844,8 @@ def append_overview_branch_rows(
                 )
             else:
                 phase_qualifier = app.status_phase_label(status)
+        elif subphase is not None:
+            phase_qualifier = vis.label
         elif status in ("queued_for_experiment", "pending_confirmation", "blocked"):
             phase_qualifier = app.status_phase_label(status)
         if phase_qualifier:

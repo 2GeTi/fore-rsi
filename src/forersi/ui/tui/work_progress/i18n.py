@@ -64,6 +64,7 @@ __all__ = [
     "STATUS_STYLES",
     "DisplayStatus",
     "GainTier",
+    "LiveItemSubphase",
     "PauseDiagnostic",
     "classify_measurement_gain",
     "clean_model_label",
@@ -72,6 +73,7 @@ __all__ = [
     "compact_metric_unit",
     "compact_model_badge",
     "compact_node_owner_badge",
+    "compact_provisional_owner_badge",
     "display_harness_badge",
     "format_compact_account_handle",
     "format_model_effort_badge",
@@ -82,6 +84,7 @@ __all__ = [
     "localize_system_summary",
     "localize_workgroup_name",
     "measurement_parent_gains",
+    "provisional_step_label",
     "resolve_member_account_label",
     "resolve_node_agent_role",
     "resolve_node_display_color",
@@ -92,6 +95,17 @@ __all__ = [
 ]
 
 type DisplayStatus = ExplorationItemStatus | Literal["blocked"]
+type LiveItemSubphase = Literal[
+    "reviewing",
+    "queued_for_review",
+    "awaiting_conclusion",
+    "awaiting_closeout",
+    "monitoring_inner",
+    "awaiting_instruction",
+    "awaiting_quota",
+    "awaiting_auth",
+    "awaiting_slot",
+]
 type GainTier = Literal["parent", "baseline_only", "parent_only", "regressed", "neutral"]
 type PauseKind = Literal[
     "quota",
@@ -161,11 +175,11 @@ ACTIVE_STATUSES: frozenset[DisplayStatus] = frozenset(
 )
 
 STATUS_STYLES: dict[DisplayStatus, tuple[str, str]] = {
-    "pending_confirmation": ("Pending confirmation", COLOR_SKY),
+    "pending_confirmation": ("Queued for review", COLOR_SKY),
     "approved": ("Approved", COLOR_GREEN),
     "rejected": ("Rejected", "default"),
     "exploring": ("Exploring", COLOR_BLUE),
-    "queued_for_experiment": ("Queued", COLOR_AMBER),
+    "queued_for_experiment": ("Queued for experiment", COLOR_AMBER),
     "experimenting": ("Experimenting", COLOR_SKY),
     "blocked": ("Blocked", COLOR_LAVENDER),
     "retired": ("Not adopted", "default"),
@@ -550,21 +564,57 @@ def compact_node_owner_badge(
     include_account: bool = False,
 ) -> str:
     """Format a workflow-neutral `author [@account] model` badge (`explorer-1 @shiwe…0311 carbon`)."""
-    if max_cells <= 0:
-        return ""
-    author = resolve_node_author_name(item)
-    raw_model = resolve_node_role_model(app, item, "explorer")
-    model_tag = compact_model_badge(raw_model, max_cells=min(16, max(6, max_cells)))
-    acct_chip = ""
+    raw_acct = ""
+    peers: Sequence[str] = ()
     if include_account and is_multi_account_session(app):
         raw_acct = resolve_node_role_account(app, item, "explorer")
         if raw_acct:
             peers = collect_session_account_peer_labels(app)
-            acct_chip = format_compact_account_handle(
-                raw_acct,
-                max_cells=min(15, max(8, max_cells // 2)),
-                peer_labels=peers,
-            )
+    return _format_owner_model_badge(
+        resolve_node_author_name(item),
+        resolve_node_role_model(app, item, "explorer"),
+        max_cells=max_cells,
+        raw_account=raw_acct,
+        peer_labels=peers,
+    )
+
+
+def compact_provisional_owner_badge(
+    agent_name: str,
+    raw_model: str | None,
+    *,
+    max_cells: int = 28,
+) -> str:
+    """Format a space-separated `<seat>  <model>` badge (`explorer-7  carbon`) without middle dots."""
+    _, bare_agent = split_member_reference(agent_name)
+    return _format_owner_model_badge(
+        (bare_agent or agent_name).strip(),
+        raw_model,
+        max_cells=max_cells,
+    )
+
+
+def _format_owner_model_badge(
+    author: str,
+    raw_model: str | None,
+    *,
+    max_cells: int = 28,
+    raw_account: str = "",
+    peer_labels: Sequence[str] = (),
+) -> str:
+    """Format a cell-width-bounded `<author> [@account] <model>` badge using semantic role stem aliases."""
+    if max_cells <= 0:
+        return ""
+    model_tag = compact_model_badge(raw_model, max_cells=min(16, max(6, max_cells)))
+    acct_chip = (
+        format_compact_account_handle(
+            raw_account,
+            max_cells=min(15, max(8, max_cells // 2)),
+            peer_labels=peer_labels,
+        )
+        if raw_account
+        else ""
+    )
     author_with_acct = f"{author} {acct_chip}".strip() if acct_chip else author
     if author_with_acct and model_tag:
         for sep in ("  ", " "):
@@ -580,11 +630,11 @@ def compact_node_owner_badge(
                     return cand
         if acct_chip and author and max_cells >= 16:
             tight_acct = format_compact_account_handle(
-                resolve_node_role_account(app, item, "explorer"),
+                raw_account,
                 max_cells=max(
                     8, min(11, max_cells - cell_len(semantic_base) - cell_len(model_tag) - 2)
                 ),
-                peer_labels=collect_session_account_peer_labels(app),
+                peer_labels=peer_labels,
             )
             if tight_acct:
                 cand_tight = f"{semantic_base} {tight_acct} {model_tag}"
@@ -877,6 +927,80 @@ def resolve_node_role_account(
     return resolve_member_account_label(app, default_wg, raw_agent)
 
 
+def provisional_step_label(
+    step: str,
+    language: UiLanguage,
+    *,
+    mini: bool = False,
+) -> str:
+    """Return a concise localized stage label for a pre-node provisional direction/study card."""
+    cleaned = step.strip().lower()
+    if mini:
+        if language == "zh":
+            mini_zh = {
+                "select_direction": "选方向",
+                "study_primary": "调研学习",
+                "study_framework": "调研学习",
+                "study_environment": "调研学习",
+                "survey_and_screen": "调研学习",
+                "prepare_baseline": "准备基线",
+                "bootstrap_baseline": "准备基线",
+                "adopt_reference": "评估引用",
+                "check_reference_adoption": "评估引用",
+                "scope_and_design": "摸底设计",
+                "implement_slice_and_verify": "代码实现",
+                "implement_and_probe": "代码实现",
+                "settle_turn": "结项收口",
+                "diagnose_inner": "诊断内层",
+                "evolve_or_observe": "演进流程",
+            }
+            if label := mini_zh.get(cleaned):
+                return label
+        else:
+            mini_en = {
+                "select_direction": "Selecting",
+                "study_primary": "Studying",
+                "study_framework": "Studying",
+                "study_environment": "Studying",
+                "survey_and_screen": "Studying",
+                "prepare_baseline": "Baseline",
+                "bootstrap_baseline": "Baseline",
+                "adopt_reference": "References",
+                "check_reference_adoption": "References",
+                "scope_and_design": "Scoping",
+                "implement_slice_and_verify": "Implementing",
+                "implement_and_probe": "Implementing",
+                "settle_turn": "Settling",
+                "diagnose_inner": "Diagnosing",
+                "evolve_or_observe": "Evolving",
+            }
+            if label := mini_en.get(cleaned):
+                return label
+    key_map = {
+        "select_direction": "Selecting direction",
+        "study_primary": "Studying sources",
+        "study_framework": "Studying sources",
+        "study_environment": "Studying sources",
+        "survey_and_screen": "Studying sources",
+        "prepare_baseline": "Preparing baseline",
+        "bootstrap_baseline": "Preparing baseline",
+        "adopt_reference": "Checking references",
+        "check_reference_adoption": "Checking references",
+        "scope_and_design": "Scoping design",
+        "implement_slice_and_verify": "Implementing",
+        "implement_and_probe": "Implementing",
+        "settle_turn": "Settling turn",
+        "diagnose_inner": "Diagnosing run",
+        "evolve_or_observe": "Evolving workflow",
+    }
+    if canonical := key_map.get(cleaned):
+        return translate(canonical, language)
+    words = [w for w in cleaned.replace("-", "_").split("_") if w]
+    if not words:
+        return translate("Selecting direction", language)
+    return " ".join(words).capitalize()
+
+
 def resolve_node_role_model(
     app: Any,
     item: ExplorationItem | None,
@@ -922,7 +1046,9 @@ def resolve_node_role_model(
         fallback_model = ""
         for member in team_snapshot.members:
             prior_set = getattr(member, "prior_agents", ())
-            if (member.agent in agent_candidates or any(p in agent_candidates for p in prior_set)) and member.model:
+            if (
+                member.agent in agent_candidates or any(p in agent_candidates for p in prior_set)
+            ) and member.model:
                 if not expected_workgroup or member.workgroup == expected_workgroup:
                     return clean_model_label(member.model)
                 if not fallback_model:
@@ -970,7 +1096,9 @@ def resolve_node_agent_role(
         fallback_match = ""
         for member in team_snapshot.members:
             prior_set = getattr(member, "prior_agents", ())
-            if (member.agent in agent_candidates or any(p in agent_candidates for p in prior_set)) and member.role:
+            if (
+                member.agent in agent_candidates or any(p in agent_candidates for p in prior_set)
+            ) and member.role:
                 role_val = infer_role_name(member.role, {}) if "/" in member.role else member.role
                 if not effective_wg or member.workgroup == effective_wg:
                     return role_val
@@ -1213,7 +1341,23 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Review pool": "审查池",
     "Experiment pool": "实验池",
     "Exploration pool": "探索池",
-    "To conclude": "待结项",
+    "To conclude": "已测待结项",
+    "Queued for experiment": "排队等实验",
+    "Queued for review": "待盲审",
+    "Awaiting conclusion": "已测待结项",
+    "Awaiting closeout": "待结项确认",
+    "Awaiting instruction": "待新指令",
+    "Awaiting quota": "等配额恢复",
+    "Awaiting slot": "等调度槽位",
+    "{item} queued for experiment": "{item} 排队等实验",
+    "{item} queued for review": "{item} 待盲审",
+    "{item} awaiting conclusion": "{item} 已测待结项",
+    "{item} awaiting instruction": "{item} 待新指令",
+    "{item} awaiting slot": "{item} 等调度槽位",
+    "Awaiting experiment queue": "待命等实验队列",
+    "Awaiting review queue": "待命等盲审任务",
+    "Awaiting curation batch": "待命等知识整理",
+    "Oversight standby": "巡检静默待命",
     "Pending explorers (×{count})": "待启动探索者（×{count}）",
     "Starts once baseline #0 is registered": "基线 #0 登记通过后启动",
     "Parsing task…": "解析任务需求…",
@@ -1236,9 +1380,13 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Auditing workflow…": "终审候选工作流…",
     "Cross-branch review…": "跨分支巡检与总结…",
     "Curating knowledge…": "整理本场知识…",
+    "Reviewing knowledge cards…": "盲审知识卡片…",
     "Distilling reference knowledge…": "提炼历史会话知识…",
     "Surveying primary sources…": "深调多源文献与源码…",
     "Authoring knowledge cards…": "撰写与修订知识卡片…",
+    "Scoping design…": "摸底架构与设计方案…",
+    "Diagnosing inner run…": "诊断内层会话…",
+    "Evolving workflow…": "演进候选工作流…",
     "Supervising {item}…": "监督 {item}…",
     "Supervising inner run…": "监督内层运行…",
     "Running…": "运行中…",
@@ -1247,15 +1395,16 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Queued {item}": "{item} 排队中",
     "Awaiting {item} eval": "等待 {item} 实验",
     "Awaiting {item} review": "等待 {item} 盲审",
+    "Waiting on {item} experiment": "等待 {item} 实验结果",
+    "Waiting on {item} review": "等待 {item} 盲审结果",
+    "Waiting on {item} closeout": "等待 {item} 结项确认",
     "Monitoring {item}": "监控 {item} 实验",
-    "Monitoring inner run": "监控内层会话",
+    "Monitoring {item} inner run": "观察 {item} 内层运行",
+    "Monitoring inner run": "观察内层运行",
     "Ready": "就绪",
     "Queued": "排队中",
     "Sign in required": "需登录",
     "Sign in required ({harnesses})": "需登录（{harnesses}）",
-    "Quota exhausted": "额度耗尽",
-    "quota exhausted": "额度耗尽",
-    "Waiting": "等待中",
     "Idle": "休眠",
     "Retired": "已退役",
     "retired": "已退役",
@@ -1325,7 +1474,6 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Reused {source}": "复用 {source}",
     "Resuming workflow…": "正在恢复工作流…",
     "Terminating task…": "正在终止任务…",
-    "Pending confirmation": "待确认",
     "Reviewing reference adoption…": "审核历史引用迁移…",
     "Approved": "已批准",
     "Rejected": "已拒绝",
@@ -1375,7 +1523,6 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Best valid": "当前最优",
     "Change": "提升",
     "awaiting review": "待复核",
-    "Awaiting review": "已测待审",
     "Slots {busy}/{online} ({total})": "槽位 {busy}/{online}（共 {total}）",
     "Slots {busy}/{online}": "槽位 {busy}/{online}",
     "Inner experiments ({name})": "内层实验 ({name})",
@@ -1401,6 +1548,21 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Associated member": "关联成员",
     "Workflow log": "运行日志",
     "Recent workflow.log error excerpt": "workflow.log 尾部异常摘录",
+    "New node": "新节点",
+    "Selecting direction": "选方向中",
+    "Studying sources": "调研学习中",
+    "Preparing baseline": "准备基线中",
+    "Checking references": "评估历史引用中",
+    "Scoping design": "摸底设计中",
+    "Implementing": "代码实现中",
+    "Settling turn": "结项收口中",
+    "Diagnosing run": "诊断内层会话中",
+    "Evolving workflow": "演进工作流中",
+    "Current stage": "当前阶段",
+    "Elapsed": "已运行",
+    "Stage status": "阶段说明",
+    "Seat focus": "席位分工",
+    "Open {member} terminal →": "进入 {member} 终端 →",
     "Copied full diagnostic details": "已复制完整诊断信息",
 }
 

@@ -1266,8 +1266,27 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             for it in items
             if it.exploration_id and it.status == "queued_for_experiment"
         ]
+        running_explorer_item_ids = {
+            slot.active_item_id
+            for slot in self.explorers.slots
+            if slot.active_item_id
+            and slot.agent is not None
+            and slot.agent.state == AgentState.RUNNING
+        }
         pending_conclusions = [
             it.exploration_id
+            for it in items
+            if it.exploration_id
+            and it.status == "exploring"
+            and (
+                bool(it.experiment_result)
+                or bool(it.measurements)
+                or it.measured_at_seconds is not None
+            )
+            and it.exploration_id not in running_explorer_item_ids
+        ]
+        pending_reviews = [
+            f"#{it.exploration_id}"
             for it in items
             if it.exploration_id and it.status == "pending_confirmation"
         ]
@@ -1353,7 +1372,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             for eid, sec in tuple(self.experiments.node_queued_seconds.items())
             if sec > 0.0
         }
-        return {
+        meta: dict[str, object] = {
             "explorer_slots": [active_explorers, max_auth],
             "pending_explorer_slots": max(0, desired - len(self.explorers.slots)),
             "queued_experiment_ids": queued_ids,
@@ -1365,8 +1384,12 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             "experiment_resource_units": len(self.experiments.resource_units),
             "free_experiment_units": len(self.experiments.free_units()),
             "last_hardware_busy_epoch": last_busy,
+            "authored_workgroups": [EXPLORERS_WORKGROUP_NAME],
             "control_pools": ["watchdogs", "checkers", "knowledge"],
         }
+        if pending_reviews:
+            meta["pool_queues"] = {"checkers": pending_reviews}
+        return meta
 
     def pace_telemetry(self) -> dict[str, object] | None:
         """Return O(1) session budgets, runtime, hardware unit leases, and spend telemetry."""

@@ -17,6 +17,7 @@ from rich.style import Style
 from rich.table import Table
 from rich.text import Text
 
+from forersi.agent_runtimes.saved_transcript import normalize_model_and_effort
 from forersi.agent_runtimes.usage import format_token_count, format_usd
 from forersi.agent_runtimes.usage_store import split_member_reference
 from forersi.reporting import (
@@ -35,7 +36,7 @@ from forersi.workflow_runtimes.exploration_pool import (
     parse_exploration_record,
 )
 
-from .dag_layout import STATUS_GLYPHS
+from .dag_layout import ProvisionalNode
 from .detail_widgets import (
     PROSE_MAX_WIDTH,
     TABLE_MAX_WIDTH,
@@ -67,14 +68,15 @@ from .i18n import (
     is_multi_account_session,
     localize_system_summary,
     localize_workgroup_name,
+    resolve_member_account_label,
     resolve_node_agent_role,
-    resolve_node_display_color,
     resolve_node_role_account,
     resolve_node_role_model,
 )
 from .node_timing import ActiveNodePhase, NodePhaseTimings
 from .overview_tab import build_measurement_color_legend, format_subworkflow_progress_text
 from .subworkflow_sessions import NodeInnerSession
+from .team_snapshot import resolve_provisional_visual
 
 if TYPE_CHECKING:
     from forersi.workflow_runtimes.exploration_pool import ExplorationItem
@@ -85,6 +87,7 @@ __all__ = [
     "clean_inline_record_markdown",
     "render_experiments_view",
     "render_proposal_view",
+    "render_provisional_proposal_view",
 ]
 
 LONG_EXPERIMENT_RESULT_CHARS = 480
@@ -142,7 +145,7 @@ def render_proposal_view(details: ProgressDetails, item: ExplorationItem) -> Ren
             label_style=f"bold {COLOR_AMBER}",
             value_style="",
         )
-    if blocker := app.item_blocker(item):
+    if blocker := app.node_visual(item).blocker:
         append_meta_line(
             meta_callout,
             app.tr("Blocked"),
@@ -242,6 +245,198 @@ def render_proposal_view(details: ProgressDetails, item: ExplorationItem) -> Ren
         disclosures.append(render_collapsible_commands(details, item.experiment_commands))
     append_disclosure_groups(parts, disclosures)
     return Group(*parts)
+
+
+def render_provisional_proposal_view(
+    details: ProgressDetails,
+    node: ProvisionalNode,
+    *,
+    elapsed_seconds: int,
+    has_elapsed: bool,
+) -> RenderableType:
+    """Render the `Proposal` tab for a pre-node `ProvisionalNode` before a formal `#ID` exists."""
+    app = details.app
+    vis = resolve_provisional_visual(
+        node,
+        live=app.show_live_progress,
+        completed=app.is_completed_session,
+        language=app.language,
+    )
+    working = vis.working
+    glyph = vis.glyph
+    status_label = vis.detail_label
+    status_style = f"bold {vis.color}" if (working or vis.color == COLOR_AMBER) else vis.color
+
+    header = ProseText()
+    header.append(app.tr("New node"), style=f"bold {COLOR_BLUE}")
+    header.append(f"   {glyph} {status_label}", style=status_style)
+    action_button = format_action_button(
+        app.tr("Open {member} terminal →").format(member=node.agent),
+        action=f"app.activate_team_member({node.workgroup!r}, {node.agent!r})",
+    )
+    raw_pane_width = max(24, (details.size.width or app.size.width or TABLE_MAX_WIDTH) - 5)
+    if header.cell_len + 3 + action_button.cell_len > min(TABLE_MAX_WIDTH, raw_pane_width):
+        header.append("\n")
+    else:
+        header.append("   ")
+    header.append_text(action_button)
+
+    owner_role = resolve_node_agent_role(app, node.agent, node.workgroup, node.role or "Explorer")
+    model_id, effort_id = normalize_model_and_effort(node.model, node.effort)
+    prov_acct = (
+        format_compact_account_handle(
+            resolve_member_account_label(app, node.workgroup, node.agent),
+            max_cells=18,
+            peer_labels=collect_session_account_peer_labels(app),
+        )
+        if is_multi_account_session(app)
+        else ""
+    )
+    attribution_segments: list[str] = [
+        format_role_owner(app.tr(owner_role), node.agent, "", account_badge=prov_acct)
+    ]
+    if model_id:
+        model_display = f"{model_id} ({effort_id})" if effort_id else model_id
+        attribution_segments.append(f"{app.tr('Model')} {model_display}")
+    if node.workgroup:
+        wg_label = localize_workgroup_name(node.workgroup, app.language, role=owner_role)
+        if wg_label:
+            attribution_segments.append(f"{app.tr('Team')} {wg_label}")
+
+    member_usage = next(
+        (
+            m
+            for m in app.usage_summary.members
+            if m.agent == node.agent and (not node.workgroup or m.workgroup == node.workgroup)
+        ),
+        None,
+    )
+    if member_usage is not None and (
+        member_usage.usage.total_tokens > 0 or member_usage.usage.cost_usd > 0.0
+    ):
+        u = member_usage.usage
+        spend_bits: list[str] = []
+        if u.has_cost:
+            spend_bits.append(format_usd(u.cost_usd, partial=u.unpriced_tokens > 0))
+        spend_bits.append(app.tr("{turns} calls").format(turns=f"{u.turns:,}"))
+        spend_bits.append(app.tr("{tokens} tok").format(tokens=format_token_count(u.total_tokens)))
+        attribution_segments.append(f"{app.tr('Cost')} {'  '.join(spend_bits)}")
+
+    timing_line = ProseText()
+    timing_line.append(f"{app.tr('Current stage')}  ", style="dim")
+    timing_line.append(status_label, style=status_style if working else "")
+    if has_elapsed:
+        timing_line.append("   ")
+        timing_line.append(f"{app.tr('Elapsed')} ", style="dim")
+        timing_line.append(
+            format_minute_duration(elapsed_seconds),
+            style="bold" if working else "",
+        )
+    if working and node.active_subagents > 0:
+        sub_txt = (
+            app.tr("sub {active}/{limit}").format(
+                active=node.active_subagents,
+                limit=node.max_subagents,
+            )
+            if node.max_subagents is not None and node.max_subagents > 0
+            else app.tr("sub {active}").format(active=node.active_subagents)
+        )
+        timing_line.append("   ")
+        timing_line.append(sub_txt, style=COLOR_SKY)
+
+    parts: list[RenderableType] = [
+        MaxWidthBlock(header, max_width=TABLE_MAX_WIDTH),
+        MaxWidthBlock(
+            ProseText("   ".join(attribution_segments), style="dim"), max_width=TABLE_MAX_WIDTH
+        ),
+        MaxWidthBlock(timing_line, max_width=TABLE_MAX_WIDTH),
+        Text(""),
+    ]
+
+    stage_heading, stage_expanded = details.collapsible_section_heading(
+        app.tr("Stage status"),
+        section_key="node:provisional_stage",
+    )
+    parts.append(stage_heading)
+    if stage_expanded:
+        parts.append(
+            MaxWidthBlock(
+                ProseText(_describe_provisional_stage(node.step, is_zh=app.language == "zh")),
+                max_width=PROSE_MAX_WIDTH,
+                indent="  ",
+            )
+        )
+
+    if node.specialty and node.specialty.strip():
+        parts.append(Text(""))
+        focus_heading, focus_expanded = details.collapsible_section_heading(
+            app.tr("Seat focus"),
+            section_key="node:provisional_focus",
+        )
+        parts.append(focus_heading)
+        if focus_expanded:
+            parts.append(
+                MaxWidthBlock(
+                    ProseText(clean_inline_latex(" ".join(node.specialty.split()))),
+                    max_width=PROSE_MAX_WIDTH,
+                    indent="  ",
+                )
+            )
+    return Group(*parts)
+
+
+def _describe_provisional_stage(step: str, *, is_zh: bool) -> str:
+    """Return a plain-language explanation of what an authoring seat is doing in `step`."""
+    cleaned = step.strip().lower()
+    if cleaned in ("study_primary", "study_framework", "study_environment", "survey_and_screen"):
+        if is_zh:
+            return (
+                "该席位正在通读目标代码库、剖析产物与外部一手文献源码，梳理关键瓶颈与验证边界。"
+                "调研完成后将进入方向立项并登记正式 #ID 节点。双击上方卡片或按回车可直接打开该席位的实时终端对话。"
+            )
+        return (
+            "This seat is studying the target codebase, profiling outputs, and primary external "
+            "sources to map key bottlenecks before registering a formal #ID node. Double-click "
+            "the card or press Enter to open its live terminal conversation."
+        )
+    if cleaned in (
+        "prepare_baseline",
+        "bootstrap_baseline",
+        "adopt_reference",
+        "check_reference_adoption",
+    ):
+        if is_zh:
+            return (
+                "该席位正在核验初始工作区与评测命令，准备登记 #0 基线节点。"
+                "基线提交落盘后，此暂定卡片会自动切换为 #0 节点。双击上方卡片或按回车可直接打开该席位的实时终端对话。"
+            )
+        return (
+            "This seat is verifying the initial checkout and evaluation commands to register "
+            "baseline #0. Once submitted, this provisional card switches automatically to #0. "
+            "Double-click the card or press Enter to open its live terminal conversation."
+        )
+    if cleaned in ("scope_and_design", "diagnose_inner", "evolve_or_observe"):
+        if is_zh:
+            return (
+                "该席位正在结合运行证据与上游状态规划下一轮候选方案，尚未创建正式 #ID 节点。"
+                "提交候选方案后，此暂定卡片会自动切换为对应 #ID 节点。双击上方卡片或按回车可直接打开该席位的实时终端对话。"
+            )
+        return (
+            "This seat is analyzing runtime evidence and scoping the next candidate plan before "
+            "registering a formal #ID node. Double-click the card or press Enter to open its "
+            "live terminal conversation."
+        )
+    if is_zh:
+        return (
+            "该席位正在对比当前成熟前沿分支与尚未闭合的主瓶颈，确定下一轮探索假设、父节点起点与预期指标目标。"
+            "提交立项后，此暂定卡片会自动切换为正式 #ID 节点。双击上方卡片或按回车可直接打开该席位的实时终端对话。"
+        )
+    return (
+        "This seat is comparing mature frontier branches and open bottlenecks to choose its next "
+        "hypothesis, parent anchor, and target metrics. Once registered, this provisional card "
+        "switches automatically to the new #ID node. Double-click the card or press Enter to "
+        "open its live terminal conversation."
+    )
 
 
 def render_proposal_expected_targets(
@@ -555,8 +750,9 @@ def render_experiments_view(details: ProgressDetails, item: ExplorationItem) -> 
     """Format node banner, calm outcome summary, metric table, and progressive disclosures."""
     app = details.app
     parts: list[RenderableType] = [*render_node_header_block(details, item), Text("")]
-    status = app.display_status(item)
-    inactive = app.inactive_exploration_label(status, item)
+    vis = app.node_visual(item)
+    status = vis.status
+    inactive = bool(vis.inactive_label)
 
     # Section 1: Collapsible normal-weight outcome summary symmetric with `Conclusion`.
     if item.experiment_summary:
@@ -578,7 +774,7 @@ def render_experiments_view(details: ProgressDetails, item: ExplorationItem) -> 
     elif status == "experimenting" and not inactive:
         parts.append(Text(app.tr("Experiment running…"), style=f"bold {COLOR_SKY}"))
     elif status == "queued_for_experiment" and not inactive:
-        parts.append(Text(app.tr("Queued"), style=f"bold {COLOR_AMBER}"))
+        parts.append(Text(app.tr("Queued for experiment"), style=f"bold {COLOR_AMBER}"))
     elif not item.measurements and not item.experiment_result:
         parts.append(Text(app.tr("No experiment result yet"), style="dim"))
 
@@ -643,22 +839,11 @@ def render_node_header_block(
 ) -> list[RenderableType]:
     """Build the node banner plus crisp 2-line attribution/spend and per-phase timing header."""
     app = details.app
-    status = app.display_status(item)
-    subphase = app.live_exploring_subphase(item) if status == "exploring" else None
-    items_by_id = app.effective_items_by_id or {
-        it.exploration_id: it for it in app.items if it.exploration_id is not None
-    }
-    if subphase == "blind_check":
-        color = COLOR_SKY
-        glyph = STATUS_GLYPHS.get("experimenting", "●")
-    elif subphase == "waiting":
-        color = COLOR_AMBER
-        glyph = STATUS_GLYPHS.get("queued_for_experiment", "◦")
-    else:
-        color = resolve_node_display_color(
-            item, status, baselines=app.effective_baselines, items_by_id=items_by_id
-        )
-        glyph = STATUS_GLYPHS.get(status, "◦")
+    vis = app.node_visual(item)
+    status = vis.status
+    subphase = vis.subphase
+    color = vis.color
+    glyph = vis.glyph
     status_style = (
         "dim" if status in ("retired", "rejected") else (color if color != "default" else "")
     )
@@ -667,7 +852,10 @@ def render_node_header_block(
     header.append(f"#{item.exploration_id}", style=f"bold {COLOR_BLUE}")
     if item.name:
         header.append(f"  {item.name}", style="bold")
-    header.append(f"   {glyph} {app.exploration_status_label(status, item)}", style=status_style)
+    header.append(
+        f"   {glyph} {vis.label}",
+        style=status_style,
+    )
 
     # Status Line 1: Attribution, lineage, token/USD spend, and workspace path (zero parenthesis walls).
     attribution_segments: list[str] = []

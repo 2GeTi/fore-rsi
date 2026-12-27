@@ -15,6 +15,7 @@ from pathlib import Path
 from rich.cells import cell_len
 from rich.text import Text
 
+from forersi.agent_runtimes.usage_store import parse_member_seat_and_generation
 from forersi.config import UiLanguage
 from forersi.reporting import (
     BASELINE_ID,
@@ -60,6 +61,7 @@ __all__ = [
     "WATCHDOG_GUTTER_WIDTH",
     "CardMetricRow",
     "GraphNode",
+    "ProvisionalNode",
     "RenderedCard",
     "abbreviate_metric_name",
     "bake_node_card",
@@ -81,8 +83,32 @@ __all__ = [
     "wrap_card_title",
 ]
 
+
+@dataclass(frozen=True, slots=True)
+class ProvisionalNode:
+    """Read-only view projection of an authoring seat working in a pre-node direction/study step."""
+
+    workgroup: str
+    agent: str
+    role: str
+    step: str
+    state: str = "running"
+    turn_started_at_seconds: float | None = None
+    model: str | None = None
+    effort: str | None = None
+    specialty: str | None = None
+    active_subagents: int = 0
+    max_subagents: int | None = None
+    prior_agents: tuple[str, ...] = ()
+
+
 type GraphNode = (
-    ExplorationItem | Path | KnowledgeCardNode | CheckerVerdictNode | WatchdogAuditNode
+    ExplorationItem
+    | ProvisionalNode
+    | Path
+    | KnowledgeCardNode
+    | CheckerVerdictNode
+    | WatchdogAuditNode
 )
 
 BOX_WIDTH = 38
@@ -343,11 +369,7 @@ def layout_parent_dag(
             heights[key] = 1
         else:
             in_deg = len(incoming_adj.get(key, ()))
-            row_count = (
-                body_row_counts.get(str(key), 0)
-                if body_row_counts is not None
-                else 1
-            )
+            row_count = body_row_counts.get(str(key), 0) if body_row_counts is not None else 1
             base_chrome_rows = 2 if card_height <= 3 else 4
             min_card_h = max(card_height, base_chrome_rows + (row_count or 0))
             in_deg_h = (
@@ -544,11 +566,18 @@ def merge_branch_rows(target_y: int, target_height: int, count: int) -> list[int
 
 
 def _graph_node_identity(node: GraphNode | None) -> str | None:
-    """Return a canonical identity string across `ExplorationItem`, `Path`, and sidecar graph nodes."""
+    """Return a canonical identity string across `ExplorationItem`, `ProvisionalNode`, `Path`, and sidecar nodes."""
     if node is None:
         return None
     if isinstance(node, ExplorationItem):
         return f"item:{node.exploration_id}" if node.exploration_id is not None else None
+    if isinstance(node, ProvisionalNode):
+        root_agent = node.prior_agents[0] if node.prior_agents else node.agent
+        prefix, seat, _ = parse_member_seat_and_generation(root_agent)
+        clean_prefix = prefix.strip().lower()
+        if seat > 0:
+            return f"prov:{node.workgroup}/{clean_prefix}:{seat}"
+        return f"prov:{node.workgroup}/{clean_prefix}"
     if isinstance(node, (KnowledgeCardNode, CheckerVerdictNode)):
         return node.node_key
     if isinstance(node, WatchdogAuditNode):
@@ -912,10 +941,7 @@ def _pack_title_unit_spans(
         if e0 - s0 >= 2 and cell_width(_join_title_units(units[s1:e1])) < 4:
             cand_line1 = _join_title_units(units[s0 : e0 - 1])
             cand_line2 = _join_title_units(units[e0 - 1 : e1])
-            if (
-                cell_width(cand_line2) <= inner_width
-                and cell_width(cand_line1) >= inner_width - 4
-            ):
+            if cell_width(cand_line2) <= inner_width and cell_width(cand_line1) >= inner_width - 4:
                 spans = [(s0, e0 - 1), (e0 - 1, e1)]
     return spans
 
@@ -1439,10 +1465,15 @@ def bake_node_card(card: RenderedCard) -> BakedCometBox:
         )
 
     prefix_cells = (cell_width(card.id_prefix) + 1) if card.id_prefix else 0
-    resolved_titles = card.title_lines or wrap_card_title(
-        card.title,
-        max(8, card.width - 4 - prefix_cells),
-    )
+    if card.title_lines:
+        resolved_titles: Sequence[str] = card.title_lines
+    elif card.title.strip():
+        resolved_titles = wrap_card_title(
+            card.title,
+            max(8, card.width - 4 - prefix_cells),
+        )
+    else:
+        resolved_titles = ()
     title_rows = [
         format_title_row(card, line_text, show_prefix=(idx == 0))
         for idx, line_text in enumerate(resolved_titles)
@@ -1514,14 +1545,7 @@ def format_status_row(card: RenderedCard, spinner: str | None) -> Text:
     else:
         status_style = card.color
 
-    left = Text(f"{glyph} {card.status_label}", style=status_style, no_wrap=True)
-    if card.status_total_label:
-        total_style = (
-            "dim" if (card.muted and not card.selected) else ("bold" if card.selected else "")
-        )
-        left.append("  ")
-        left.append(card.status_total_label, style=total_style)
-
+    status_head = Text(f"{glyph} {card.status_label}", style=status_style, no_wrap=True)
     tag_style = (
         "dim"
         if (card.muted and not card.selected)
@@ -1532,14 +1556,40 @@ def format_status_row(card: RenderedCard, spinner: str | None) -> Text:
         )
     )
     right = Text(card.lineage_tag, style=tag_style, no_wrap=True) if card.lineage_tag else Text()
+    inner_width = max(8, card.width - 4)
+    min_gap = 2 if card.width <= 36 else 3
+    if right.plain:
+        max_right = max(4, inner_width - min_gap - 8)
+        if right.cell_len > max_right:
+            right.truncate(max_right, overflow="ellipsis")
+        max_left = max(8, inner_width - right.cell_len - min_gap)
+    else:
+        max_left = inner_width
+
+    if card.status_total_label:
+        total_style = (
+            "dim" if (card.muted and not card.selected) else ("bold" if card.selected else "")
+        )
+        total_text = Text(card.status_total_label, style=total_style, no_wrap=True)
+        total_cells = total_text.cell_len
+        if status_head.cell_len + 2 + total_cells <= max_left:
+            left = Text.assemble(status_head, "  ", total_text)
+        elif status_head.cell_len + 1 + total_cells <= max_left:
+            left = Text.assemble(status_head, " ", total_text)
+        elif total_cells + 4 <= max_left:
+            status_head.truncate(max_left - 1 - total_cells, overflow="ellipsis")
+            left = Text.assemble(status_head, " ", total_text)
+        else:
+            left = Text.assemble(status_head, " ", total_text)
+            left.truncate(max_left, overflow="ellipsis")
+    else:
+        left = status_head
+        if left.cell_len > max_left:
+            left.truncate(max_left, overflow="ellipsis")
+
     if not right.plain:
         return padded_card_line(left, card.width)
 
-    inner_width = card.width - 4
-    min_gap = 2 if card.width <= 36 else 3
-    max_left = max(8, inner_width - right.cell_len - min_gap)
-    if left.cell_len > max_left:
-        left.truncate(max_left, overflow="ellipsis")
     gap = max(min_gap, inner_width - left.cell_len - right.cell_len)
     combined = Text.assemble(left, " " * gap, right)
     return padded_card_line(combined, card.width)

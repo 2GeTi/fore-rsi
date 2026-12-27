@@ -544,7 +544,14 @@ class ExplorerPoolDriver:
                     trigger=str(slot.state),
                 )
                 was_study = slot.state == ExplorerStep.STUDY_PRIMARY
+                was_adopt_ref = slot.state == ExplorerStep.ADOPT_REFERENCE
                 slot.state = next_state
+                if (
+                    slot.active_item_id is not None
+                    or slot.no_viable_direction_parked
+                    or (was_adopt_ref and self.workflow.has_baseline_item())
+                ):
+                    slot.mark_prenode_settled(self.workflow.task.elapsed_seconds)
                 if next_state in (ExplorerStep.PREPARE_BASELINE, ExplorerStep.ADOPT_REFERENCE):
                     self.baseline_claim_owner_slot = slot.slot_index
                 if (
@@ -580,6 +587,7 @@ class ExplorerPoolDriver:
             except AgentKickedTurnError as kick:
                 fault_guard.reset()
                 self.apply_in_flight_kick_reset(slot, kick)
+                slot.mark_prenode_settled(self.workflow.task.elapsed_seconds)
                 if slot.state == ExplorerStep.STUDY_PRIMARY:
                     if self.primary_study_owner_slot in (None, slot.slot_index):
                         self.primary_study_owner_slot = slot.slot_index
@@ -859,6 +867,10 @@ class ExplorerPoolDriver:
                     ),
                     prose_fix_used=slot.prose_fix_used,
                     dormant=not is_spawned,
+                    no_viable_direction_parked=(
+                        slot.no_viable_direction_parked and slot.active_item_id is None
+                    ),
+                    prenode_settled_at_elapsed=slot.prenode_settled_at_elapsed,
                 )
             )
         return out
@@ -1424,6 +1436,7 @@ class ExplorerPoolDriver:
                     active_item_id=item_id,
                     suggested_direction=saved.suggested_direction if item_id is None else None,
                     prose_fix_used=saved.prose_fix_used,
+                    prenode_settled_at_elapsed=saved.prenode_settled_at_elapsed,
                 )
             )
 
@@ -1896,6 +1909,7 @@ class ExplorerPoolDriver:
             slot.pending_conclusion = None
             slot.prose_fix_used = False
             slot.feedback = None
+            slot.mark_prenode_settled(self.workflow.task.elapsed_seconds)
             agent.note_unit_settled_in_window()
             needs_fallback_calibration = (
                 is_base
@@ -1987,6 +2001,7 @@ class ExplorerPoolDriver:
         slot.pending_conclusion = None
         slot.prose_fix_used = False
         slot.feedback = None
+        slot.mark_prenode_settled(self.workflow.task.elapsed_seconds)
         next_step = (
             ExplorerStep.STUDY_PRIMARY
             if self.should_route_slot_to_impasse_study(slot)
@@ -2059,6 +2074,7 @@ class ExplorerPoolDriver:
             slot.pending_conclusion = None
             slot.prose_fix_used = False
             slot.feedback = None
+            slot.mark_prenode_settled(self.workflow.task.elapsed_seconds)
             agent.note_unit_settled_in_window()
             slot.state = self.default_reset_origin()
             self.workflow.request_watchdog_review(
@@ -2082,6 +2098,7 @@ class ExplorerPoolDriver:
         ):
             self._return_direction(slot)
             slot.no_viable_direction_parked = True
+            slot.mark_prenode_settled(self.workflow.task.elapsed_seconds)
             self.workflow.request_watchdog_review(
                 f"explorer_slot_parked_on_fault(slot={slot.slot_index})", urgent=True
             )
@@ -2138,6 +2155,7 @@ class ExplorerPoolDriver:
         slot.pending_conclusion = None
         slot.prose_fix_used = False
         slot.feedback = None
+        slot.mark_prenode_settled(self.workflow.task.elapsed_seconds)
         if slot.agent is not None:
             slot.agent.note_unit_settled_in_window()
         needs_fallback_calibration = (
@@ -2194,6 +2212,7 @@ class ExplorerPoolDriver:
         slot.pending_conclusion = None
         slot.prose_fix_used = False
         slot.feedback = None
+        slot.mark_prenode_settled(self.workflow.task.elapsed_seconds)
         if slot.agent is not None:
             slot.agent.note_unit_settled_in_window()
         self.wake_all()
@@ -2547,6 +2566,7 @@ class ExplorerPoolDriver:
         slot.kick_reset_target = None
         slot.kick_preserve_node = False
         slot.no_viable_direction_parked = False
+        slot.mark_prenode_settled(self.workflow.task.elapsed_seconds)
         if target == ExplorerStep.STUDY_PRIMARY:
             if self.primary_study_owner_slot in (None, slot.slot_index):
                 self.primary_study_owner_slot = slot.slot_index
@@ -2953,6 +2973,7 @@ class ExplorerPoolDriver:
         slot.feedback = None
         slot.kick_reset_target = None
         slot.kick_preserve_node = False
+        slot.mark_prenode_settled(self.workflow.task.elapsed_seconds)
         slot.state = self.default_reset_origin()
         self.workflow.save_checkpoint()
         self.workflow.publish_agent_states()

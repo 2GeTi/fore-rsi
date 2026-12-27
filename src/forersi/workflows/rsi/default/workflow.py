@@ -481,8 +481,12 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
 
     @classmethod
     def extra_paused_checkpoint_reset(cls) -> dict[str, object]:
-        """Clear `observing_candidate_id` when finalized offline."""
-        return {"observing_candidate_id": None}
+        """Clear `observing_candidate_id`, `current_stage`, and `blind_check_candidate_id` when finalized offline."""
+        return {
+            "observing_candidate_id": None,
+            "current_stage": None,
+            "blind_check_candidate_id": None,
+        }
 
     def recover_interrupted_confirmation_status(self, item: ExplorationItem) -> str:
         """Restore `observing_candidate_id` back to `'experimenting'`, else `'exploring'`."""
@@ -1692,6 +1696,7 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
             )
             if "watchdog_kick_respawn" not in self.checkpoint.pending_wake_reasons:
                 self.checkpoint.pending_wake_reasons.append("watchdog_kick_respawn")
+            self.mark_prenode_cycle_settled()
             self.save_checkpoint()
             self.operator_interrupt.set()
             return True
@@ -1708,6 +1713,7 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
             )
             if "watchdog_kick_respawn" not in self.checkpoint.pending_wake_reasons:
                 self.checkpoint.pending_wake_reasons.append("watchdog_kick_respawn")
+            self.mark_prenode_cycle_settled()
             self.save_checkpoint()
             self.operator_interrupt.set()
         return kicked

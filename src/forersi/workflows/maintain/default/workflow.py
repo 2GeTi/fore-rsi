@@ -153,8 +153,8 @@ class ForersiMaintainWorkflow(
 
     @classmethod
     def extra_paused_checkpoint_reset(cls) -> dict[str, object]:
-        """Clear `active_candidate_id` when a paused maintenance session is finalized offline."""
-        return {"active_candidate_id": None}
+        """Clear `active_candidate_id` and `blind_check_candidate_id` when finalized offline."""
+        return {"active_candidate_id": None, "blind_check_candidate_id": None}
 
     def effective_team_roles(
         self,
@@ -316,8 +316,9 @@ class ForersiMaintainWorkflow(
     # ------------------------------------------------------------------
 
     def extra_retire_cleanup(self) -> None:
-        """Clear `active_candidate_id` when retiring unfinished maintenance worktree candidates."""
+        """Clear `active_candidate_id` and `blind_check_candidate_id` when retiring candidates."""
         self.checkpoint.active_candidate_id = None
+        self.checkpoint.blind_check_candidate_id = None
 
     def sync_watchdog_override_on_revision(
         self,
@@ -652,6 +653,7 @@ class ForersiMaintainWorkflow(
                 briefing=briefing,
                 ledger_member=prior_full,
             )
+            self.mark_prenode_cycle_settled()
             self.save_checkpoint()
             self.operator_interrupt.set()
             return True
@@ -668,6 +670,7 @@ class ForersiMaintainWorkflow(
             )
         )
         if kicked:
+            self.mark_prenode_cycle_settled()
             if preserve_node:
                 self.checkpoint.pending_cycle_state.clear()
                 if cid and cid != BASELINE_ID:
@@ -677,6 +680,7 @@ class ForersiMaintainWorkflow(
                 self.save_checkpoint()
             else:
                 await self._retire_kicked_candidate(member, reason=reason, sender=sender)
+                self.save_checkpoint()
             self.operator_interrupt.set()
         return kicked
 

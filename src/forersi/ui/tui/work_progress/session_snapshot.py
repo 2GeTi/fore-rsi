@@ -110,7 +110,12 @@ from .subworkflow_sessions import (
     resolve_node_inner_sessions,
     summarize_inner_sessions,
 )
-from .team_snapshot import AgentTeamSnapshot, build_agent_team_snapshot
+from .team_snapshot import (
+    AgentTeamSnapshot,
+    NodeStatusProjection,
+    build_agent_team_snapshot,
+    build_node_status_projection,
+)
 from .work_progress_runtime import installed_ui_package_mtime_ns, progress_runtime_stamp_path
 
 __all__ = [
@@ -145,6 +150,7 @@ class SessionViewSnapshot:
     knowledge_entries: tuple[KnowledgeEntry, ...]
     shared_entries: tuple[SharedDocEntry, ...]
     team_snapshot: AgentTeamSnapshot
+    node_projection: NodeStatusProjection
     phase_timing_context: SessionPhaseTimingContext
     node_inner_sessions: dict[str, tuple[NodeInnerSession, ...]]
     root_inner_sessions: tuple[InnerSessionSummary, ...]
@@ -191,6 +197,7 @@ class SessionViewSnapshot:
             self.knowledge_entries,
             self.shared_entries,
             self.team_snapshot,
+            self.node_projection,
             self.phase_timing_context.lease_status_signature(),
             self.node_inner_sessions,
             self.resource_telemetry,
@@ -425,6 +432,7 @@ class SessionPollCache:
             else {}
         )
         effective_record_paths.update(self.item_record_paths)
+        discovered_subs = discover_session_subworkflows(self.session_directory)
         team_snapshot = self.read_team_snapshot(
             report_paths,
             raw_ckpt=raw_ckpt,
@@ -432,8 +440,6 @@ class SessionPollCache:
             language=language,
             sidecar_projection=sidecar_projection,
         )
-
-        discovered_subs = discover_session_subworkflows(self.session_directory)
         node_inner_sessions = resolve_node_inner_sessions(
             self.session_directory,
             self.items,
@@ -559,6 +565,21 @@ class SessionPollCache:
             and ssh_disconnect_error is None
             and workflow_state in (None, WorkflowState.RUNNING)
         )
+        viewed_completed = workflow_state == WorkflowState.COMPLETED or (
+            task_stop is not None and task_stop.is_natural_completion
+        )
+        viewed_terminal_stopped = task_stop is not None and not task_stop.is_budget_limit
+        node_projection = build_node_status_projection(
+            self.items,
+            team_snapshot=team_snapshot,
+            phase_timing_context=phase_timing_context,
+            session_progress=self.session_progress,
+            baselines=self.baselines,
+            live=viewed_live,
+            completed=viewed_completed,
+            terminal_stopped=viewed_terminal_stopped,
+            language=language,
+        )
         root_live = (
             root_workflow_state in (None, WorkflowState.RUNNING)
             and root_task_stop is None
@@ -620,6 +641,7 @@ class SessionPollCache:
             knowledge_entries=knowledge_entries,
             shared_entries=shared_entries,
             team_snapshot=team_snapshot,
+            node_projection=node_projection,
             phase_timing_context=phase_timing_context,
             node_inner_sessions=node_inner_sessions,
             root_inner_sessions=root_inner_sessions,

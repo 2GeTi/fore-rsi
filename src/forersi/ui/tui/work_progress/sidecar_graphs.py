@@ -115,9 +115,7 @@ _MARKDOWN_REL_MD_LINK_RE = re.compile(
     r"\[[^\[\]\n]+\]\(((?:\.\./|\./)?[a-z0-9][a-z0-9-]*/[a-z0-9][a-z0-9-]*\.md|"
     r"(?:\.\./)?[a-z0-9][a-z0-9-]*\.md)\)"
 )
-_INLINE_REL_MD_RE = re.compile(
-    r"`((?:\.\./|\./)?[a-z0-9][a-z0-9-]*/[a-z0-9][a-z0-9-]*\.md)`"
-)
+_INLINE_REL_MD_RE = re.compile(r"`((?:\.\./|\./)?[a-z0-9][a-z0-9-]*/[a-z0-9][a-z0-9-]*\.md)`")
 _NODE_ID_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_/.-])#(\d{1,4})(?![A-Za-z0-9_.-])")
 _SEAT_TOKEN_RE = re.compile(
     r"(?:[a-z][a-z0-9_-]*/)?((?:explorer|experimenter|checker|watchdog|knowledge|coordinator|supervisor|maintainer)"
@@ -383,7 +381,9 @@ def read_companion_sidecar_bundle(
             continue
         family, _ = classified
         sub_name = sub_dir.name
-        states = read_json_file_dict(sub_dir / WorkflowConfig.RUNTIME_DIR_NAME / "agent_states.json")
+        states = read_json_file_dict(
+            sub_dir / WorkflowConfig.RUNTIME_DIR_NAME / "agent_states.json"
+        )
         if isinstance(states, Mapping) and isinstance(mem_list := states.get("members"), list):
             for raw_m in mem_list:
                 if not isinstance(raw_m, Mapping):
@@ -412,7 +412,9 @@ def read_companion_sidecar_bundle(
             pub_list = _read_published_report_names(session_directory)
             latest_rev = int(ckpt.get("review_number") or 0) if isinstance(ckpt, Mapping) else 0
             if pub_list:
-                last_num = extract_watchdog_review_number(Path(pub_list[-1]), fallback=len(pub_list))
+                last_num = extract_watchdog_review_number(
+                    Path(pub_list[-1]), fallback=len(pub_list)
+                )
                 latest_rev = max(latest_rev, last_num)
             interval = _resolve_watchdog_reflection_interval(session_directory, sub_dir, ckpt)
             deliveries["watchdogs"] = len(pub_list)
@@ -450,9 +452,7 @@ def read_companion_sidecar_bundle(
                     else f"{done_n}/{settled_candidates} archived"
                 )
             elif card_count > 0:
-                notes["knowledge"] = (
-                    f"已成卡 {card_count} 篇" if is_zh else f"{card_count} cards"
-                )
+                notes["knowledge"] = f"已成卡 {card_count} 篇" if is_zh else f"{card_count} cards"
         elif family == "checker":
             durations = _read_checker_durations(sub_dir)
             for chk_ag, count in durations[1].items():
@@ -475,7 +475,9 @@ class SidecarGraphPollCache:
 
     def __init__(self) -> None:
         """Initialize file-signature caches for sidecar articles, pools, and review/Watchdog `.md`s."""
-        self._kb_card_cache: dict[Path, tuple[tuple[int, int], tuple[str, ...], tuple[str, ...]]] = {}
+        self._kb_card_cache: dict[
+            Path, tuple[tuple[int, int], tuple[str, ...], tuple[str, ...]]
+        ] = {}
         self._wd_node_cache: dict[
             tuple[Path, bool, bool | None, int, UiLanguage],
             tuple[tuple[int, int], WatchdogAuditNode],
@@ -672,7 +674,8 @@ class SidecarGraphPollCache:
 
         processed_ids = (
             [str(x) for x in raw_ckpt.get("processed_node_ids", ()) if x is not None]
-            if isinstance(raw_ckpt, Mapping) and isinstance(raw_ckpt.get("processed_node_ids"), list)
+            if isinstance(raw_ckpt, Mapping)
+            and isinstance(raw_ckpt.get("processed_node_ids"), list)
             else []
         )
         settled_nodes = [
@@ -767,15 +770,15 @@ class SidecarGraphPollCache:
             )
             cache_lit = max(disk_lit, ckpt_lit)
             cache_repos = max(disk_repos, ckpt_repos)
-            src_title = (
-                "多源文献与开源仓库缓存" if is_zh else "Primary literature & source cache"
-            )
+            src_title = "多源文献与开源仓库缓存" if is_zh else "Primary literature & source cache"
             src_header_left = translate("Survey sources", language)
             src_header_right = (
                 (
                     f"{topics_n} 主题"
                     if topics_n > 0
-                    else (f"{cache_lit + cache_repos} 份源" if (cache_lit + cache_repos) > 0 else "")
+                    else (
+                        f"{cache_lit + cache_repos} 份源" if (cache_lit + cache_repos) > 0 else ""
+                    )
                 )
                 if is_zh
                 else (
@@ -802,9 +805,7 @@ class SidecarGraphPollCache:
         categories_count = len({n.entry.category for n in card_nodes})
         kb_dir = resolve_session_knowledge_directory(session_directory, raw_ckpt)
         out_title = (
-            f"{kb_dir.parent.name}/knowledge"
-            if kb_dir.name == KNOWLEDGE_DIR_NAME
-            else kb_dir.name
+            f"{kb_dir.parent.name}/knowledge" if kb_dir.name == KNOWLEDGE_DIR_NAME else kb_dir.name
         )
         out_header_right = (
             f"第 {curation_turn} 轮"
@@ -914,9 +915,11 @@ class SidecarGraphPollCache:
         unmatched_reports: list[tuple[Path, str, int, str]] = []
         if not is_attached:
             for idx, r_path in enumerate(report_paths):
-                chk_ag, rev_num, parsed_verdicts, report_title = self._parse_standalone_checker_report(
-                    r_path,
-                    fallback_number=idx + 1,
+                chk_ag, rev_num, parsed_verdicts, report_title = (
+                    self._parse_standalone_checker_report(
+                        r_path,
+                        fallback_number=idx + 1,
+                    )
                 )
                 if parsed_verdicts:
                     for sv in parsed_verdicts:
@@ -1125,7 +1128,9 @@ class SidecarGraphPollCache:
                 ),
                 status_glyph="●" if pending_ids else ("✓" if total_settled > 0 else "◌"),
                 status_text=queue_status,
-                color=COLOR_SKY if pending_ids else (COLOR_GREEN if total_settled > 0 else COLOR_BLUE),
+                color=COLOR_SKY
+                if pending_ids
+                else (COLOR_GREEN if total_settled > 0 else COLOR_BLUE),
                 working=bool(pending_ids),
                 item_ids=tuple(pending_ids),
                 click_action=target_click_action,
@@ -1202,7 +1207,11 @@ class SidecarGraphPollCache:
         is_zh = language == "zh"
         wd_owner_dir = (
             target_dir
-            if (target_dir and (target_dir / "watchdog").is_dir() and not (session_directory / "watchdog" / "published.json").is_file())
+            if (
+                target_dir
+                and (target_dir / "watchdog").is_dir()
+                and not (session_directory / "watchdog" / "published.json").is_file()
+            )
             else session_directory
         )
         interventions_set = set(_read_intervention_report_names(wd_owner_dir))
@@ -1212,7 +1221,9 @@ class SidecarGraphPollCache:
             raw_ckpt,
         )
         history_reflections: dict[int, bool] = {}
-        if isinstance(raw_ckpt, Mapping) and isinstance(hist := raw_ckpt.get("checkin_history"), list):
+        if isinstance(raw_ckpt, Mapping) and isinstance(
+            hist := raw_ckpt.get("checkin_history"), list
+        ):
             for entry in hist:
                 if isinstance(entry, Mapping) and isinstance(entry.get("review_number"), int):
                     history_reflections[int(entry["review_number"])] = bool(
@@ -1302,9 +1313,7 @@ class SidecarGraphPollCache:
             and isinstance(raw_snoozed := raw_ckpt.get("snoozed_member_steps"), Mapping)
             else 0
         )
-        next_refl = (
-            ((latest_num // refl_interval) + 1) * refl_interval if refl_interval > 0 else 0
-        )
+        next_refl = ((latest_num // refl_interval) + 1) * refl_interval if refl_interval > 0 else 0
         interv_count = sum(1 for n in audit_nodes if n.is_intervention)
 
         pulse_title = target_name or translate("Monitored target session", language)
@@ -1320,9 +1329,7 @@ class SidecarGraphPollCache:
                 if queued_ids
                 else ""
             )
-            queue_status = (
-                f"实验中 {run_tag}{q_tag}" if is_zh else f"Running {run_tag}{q_tag}"
-            )
+            queue_status = f"实验中 {run_tag}{q_tag}" if is_zh else f"Running {run_tag}{q_tag}"
             queue_color = COLOR_SKY
         elif queued_ids:
             q_list = ", ".join(f"#{qid}" for qid in queued_ids[:3])
@@ -1749,9 +1756,10 @@ def _resolve_sidecar_target_session_dir(
     resolved = session_directory.resolve()
     if (enclosing := resolve_enclosing_parent_session_dir(resolved)) is not None:
         return enclosing.resolve()
-    if resolved != root_session_directory.resolve() and (
-        root_session_directory / "explorations" / "lineage.sqlite3"
-    ).is_file():
+    if (
+        resolved != root_session_directory.resolve()
+        and (root_session_directory / "explorations" / "lineage.sqlite3").is_file()
+    ):
         return root_session_directory.resolve()
     ref_dirs = _resolve_sidecar_reference_dirs(resolved, raw_ckpt)
     return ref_dirs[0] if ref_dirs else None

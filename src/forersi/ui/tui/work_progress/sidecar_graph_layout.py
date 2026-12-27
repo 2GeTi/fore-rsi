@@ -184,7 +184,9 @@ def _render_knowledge_sidecar_graph(
             count_tag = (
                 f"{len(cat_nodes)} 篇"
                 if lang == "zh"
-                else (f"{len(cat_nodes)} card" if len(cat_nodes) == 1 else f"{len(cat_nodes)} cards")
+                else (
+                    f"{len(cat_nodes)} card" if len(cat_nodes) == 1 else f"{len(cat_nodes)} cards"
+                )
             )
             banner = _build_swimlane_header(cat_label, count_tag, width=col_w)
             graph.node_boxes[cx, cy] = (col_w, banner)
@@ -308,9 +310,7 @@ def _build_knowledge_card(
         )
 
     title_lines = wrap_card_title(node.entry.title, inner_w, max_lines=2)
-    lineage_tag = (
-        graph.app.tr("{count} linked").format(count=link_count) if link_count > 0 else ""
-    )
+    lineage_tag = graph.app.tr("{count} linked").format(count=link_count) if link_count > 0 else ""
     if node.curation_turn > 0:
         full_status = graph.app.tr("Turn {turn} verified").format(turn=node.curation_turn)
         short_status = graph.app.tr("Verified T{turn}").format(turn=node.curation_turn)
@@ -379,9 +379,7 @@ def _allocate_interval_lane(
         return len(lanes) - 1
     best_idx = min(
         range(len(lanes)),
-        key=lambda i: sum(
-            1 for e_lo, e_hi in lanes[i] if not (hi < e_lo or lo > e_hi)
-        ),
+        key=lambda i: sum(1 for e_lo, e_hi in lanes[i] if not (hi < e_lo or lo > e_hi)),
     )
     lanes[best_idx].append((lo, hi))
     return best_idx
@@ -842,7 +840,9 @@ def _render_checker_sidecar_graph(
         h = heights[key]
         cw = column_widths[depths[key]]
         graph.node_regions[Region(x, y, cw, h)] = node
-        hdr_left_probe = f"#{node.exploration_id}" if node.exploration_id else graph.app.tr("Knowledge")
+        hdr_left_probe = (
+            f"#{node.exploration_id}" if node.exploration_id else graph.app.tr("Knowledge")
+        )
         color, glyph, status_lbl, dur_lbl, hdr_left, hdr_right, hdr_r_style, muted, working = (
             _checker_node_visual_spec(
                 graph,
@@ -1182,7 +1182,9 @@ def _render_watchdog_sidecar_graph(
         usable_w = max(box_w, (view_w or 148) - wd_x0 - CANVAS_PAD_X - 3)
         wd_cols = max(2, min(4, (usable_w + gutter_w) // wd_step))
 
-    prepared: list[tuple[WatchdogAuditNode, tuple[str, ...], str, str, str, str, str, str, str]] = []
+    prepared: list[
+        tuple[WatchdogAuditNode, tuple[str, ...], str, str, str, str, str, str, str]
+    ] = []
     for node in nodes:
         color, glyph, status_lbl, hdr_right, hdr_r_style, target_tag = _watchdog_node_visual_spec(
             graph,
@@ -1275,7 +1277,9 @@ def _render_watchdog_sidecar_graph(
                 arrow_x = x - 2
                 graph.edge_arrows.add((arrow_x, wire_y))
                 graph.record_cell_lineages(arrow_x, wire_y, pair)
-                graph.draw_routed_edge((prev_end, wire_y), (arrow_x - 1, wire_y), prev_end + 2, pair)
+                graph.draw_routed_edge(
+                    (prev_end, wire_y), (arrow_x - 1, wire_y), prev_end + 2, pair
+                )
             else:
                 gap_y = prev_row_bottom
                 turn_right_x = prev_row_right_x + 1
@@ -1341,11 +1345,7 @@ def _watchdog_node_visual_spec(
         glyph = "★"
         refl_lbl = graph.app.tr("Strategic reflection")
         full_refl = f"{refl_lbl}  {action_lbl}"
-        short_refl = (
-            f"Reflection  {action_lbl}"
-            if graph.app.language == "en"
-            else full_refl
-        )
+        short_refl = f"Reflection  {action_lbl}" if graph.app.language == "en" else full_refl
         status_lbl = (
             refl_lbl
             if (is_mini or box_width < 32)

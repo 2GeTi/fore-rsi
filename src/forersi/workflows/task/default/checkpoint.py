@@ -70,6 +70,8 @@ class ExplorerSlotCheckpoint(BaseModel):
     suggested_direction: str | None = None
     prose_fix_used: bool = False
     dormant: bool = False
+    no_viable_direction_parked: bool = False
+    prenode_settled_at_elapsed: float = 0.0
 
 
 class InterruptedRunCheckpoint(BaseModel):

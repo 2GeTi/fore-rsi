@@ -124,6 +124,7 @@ class LeadCheckerCheckpoint(BaseModel):
     pending_closeout_due: bool = False
     coordinator_decision_log: list[str] = Field(default_factory=list)
     coordinator_open_watchpoints: list[str] = Field(default_factory=list)
+    prenode_settled_at_elapsed: float = 0.0
 
 
 class LeadCheckerPoolWorkflow[
@@ -215,6 +216,13 @@ class LeadCheckerPoolWorkflow[
         self.coordinator_decision_log = list(self.checkpoint.coordinator_decision_log)
         self.coordinator_open_watchpoints = list(self.checkpoint.coordinator_open_watchpoints)
 
+    def mark_prenode_cycle_settled(self) -> None:
+        """Advance the deterministic watermark marking completion of an unbound pre-node cycle."""
+        self.checkpoint.prenode_settled_at_elapsed = max(
+            float(self.checkpoint.prenode_settled_at_elapsed),
+            round(float(self.task.elapsed_seconds), 3),
+        )
+
     def has_pending_closeout_request(self) -> bool:
         """Return `True` when a Lead/Checker closeout is persisted and awaiting `VERIFY_CLOSEOUT`."""
         return bool(self.checkpoint.pending_closeout_due and self.task.recorded_stop is None)
@@ -299,6 +307,7 @@ class LeadCheckerPoolWorkflow[
 
         self._last_closeout_verdict = (approved, feedback_text)
         self.save_checkpoint()
+        self.publish_agent_states()
         self.closeout_verdict_event.set()
         return {"approved": approved, "summary": summary}
 
@@ -334,6 +343,7 @@ class LeadCheckerPoolWorkflow[
             self.checkpoint.pending_closeout_evidence = evidence
             self.checkpoint.pending_closeout_due = True
             self.save_checkpoint()
+        self.publish_agent_states()
         self.emit_coordinator_event(
             kind="closeout_request",
             source=self.workflow_name,
@@ -603,6 +613,8 @@ class LeadCheckerPoolWorkflow[
             )
         )
         meta: dict[str, object] = {}
+        if self.has_owned_exploration_pool():
+            meta["authored_workgroups"] = [self.lead_workgroup_name]
         if pending_ids:
             meta["pool_queues"] = {self.checker_workgroup_name: pending_ids}
         if (

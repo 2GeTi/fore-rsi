@@ -27,6 +27,7 @@ from forersi.workflow_runtimes.knowledge_store import HTML_COMMENT_RE
 from forersi.workflow_runtimes.types import BASELINE_ID
 
 from .cost_tab import render_cost_view
+from .dag_layout import ProvisionalNode
 from .detail_widgets import (
     PROSE_MAX_WIDTH,
     TABLE_MAX_WIDTH,
@@ -53,7 +54,9 @@ from .node_tabs import (
     clean_inline_record_markdown,
     render_experiments_view,
     render_proposal_view,
+    render_provisional_proposal_view,
 )
+from .node_timing import provisional_timing_signature
 from .overview_tab import OVERVIEW_NOTE_CELLS, active_prenode_activities, render_overview_view
 from .sidecar_graphs import (
     CheckerVerdictNode,
@@ -287,7 +290,9 @@ class ProgressDetails(Vertical):
         """Update visible tabs and active tab selection to match `self.app.selected`."""
         selected = self.app.selected
         is_watchdog = self.app.selected_watchdog_report is not None
+        is_provisional = isinstance(selected, ProvisionalNode)
         has_item = self.app.selected_exploration_item is not None
+        has_proposal = has_item or is_provisional
         is_knowledge_node = isinstance(selected, KnowledgeCardNode) or (
             isinstance(selected, CheckerVerdictNode) and selected.verdict == "knowledge_verified"
         )
@@ -298,7 +303,7 @@ class ProgressDetails(Vertical):
         self.query_one("#cost-tab", Tab).display = True
         self.query_one("#shared-tab", Tab).display = has_shared
         self.query_one("#knowledge-tab", Tab).display = has_knowledge
-        self.query_one("#proposal-tab", Tab).display = has_item
+        self.query_one("#proposal-tab", Tab).display = has_proposal
         self.query_one("#experiment", Tab).display = has_item
         self.query_one("#watchdog-tab", Tab).display = is_watchdog
 
@@ -313,6 +318,9 @@ class ProgressDetails(Vertical):
                 self.pinned_session_tab = False
                 if self.tab not in ("proposal-tab", "experiment", "watchdog-tab"):
                     self.tab = "watchdog-tab"
+            elif is_provisional:
+                self.pinned_session_tab = False
+                self.tab = "proposal-tab"
             elif has_item:
                 self.pinned_session_tab = False
                 self.tab = self.node_tab
@@ -325,9 +333,9 @@ class ProgressDetails(Vertical):
             or (self.tab == "knowledge-tab" and has_knowledge)
         ):
             pass
-        elif (not is_watchdog and not has_item) or (
+        elif (not is_watchdog and not has_proposal) or (
             self.pinned_session_tab
-            and (bool(self.app.task_goal) or self.app.has_task_report or not has_item)
+            and (bool(self.app.task_goal) or self.app.has_task_report or not has_proposal)
         ):
             if (
                 self.tab not in ("overview-tab", "cost-tab")
@@ -340,6 +348,8 @@ class ProgressDetails(Vertical):
                 self.tab = "watchdog-tab"
         elif is_watchdog:
             self.tab = "watchdog-tab"
+        elif is_provisional:
+            self.tab = "proposal-tab"
         else:
             self.tab = self.node_tab
 
@@ -605,15 +615,57 @@ class ProgressDetails(Vertical):
             self.update_pane_if_changed(pane_id, body_id, sig, Group(header, Text(""), review_body))
             return
 
+        # Mode 2b: Provisional pre-node authoring seat selected from `ExplorationGraph`.
+        if isinstance(selected, ProvisionalNode):
+            elapsed_s, has_elapsed = self.app.resolve_provisional_timing(selected)
+            member_usage = next(
+                (
+                    m
+                    for m in self.app.usage_summary.members
+                    if m.agent == selected.agent
+                    and (not selected.workgroup or m.workgroup == selected.workgroup)
+                ),
+                None,
+            )
+            sig = (
+                session_scope,
+                lang,
+                self.available_content_width(),
+                selected,
+                self.app.show_live_progress,
+                self.app.is_completed_session,
+                provisional_timing_signature(elapsed_s, has_elapsed=has_elapsed),
+                member_usage.usage if member_usage is not None else None,
+                section_sig,
+            )
+            if self.pane_signatures.get(pane_id) != sig:
+                self.update_pane_if_changed(
+                    pane_id,
+                    body_id,
+                    sig,
+                    render_provisional_proposal_view(
+                        self,
+                        selected,
+                        elapsed_seconds=elapsed_s,
+                        has_elapsed=has_elapsed,
+                    ),
+                )
+            return
+
         # Mode 3: Exploration node (`Proposal` or `Experiments` tab).
         item = self.app.selected_exploration_item
         if item is None:
             self.update_pane_if_changed(pane_id, body_id, (session_scope, lang, None), Text(""))
             return
 
-        status_label = self.app.exploration_status_label(self.app.display_status(item), item)
-        blocker = self.app.item_blocker(item)
-        timings_sig = self.app.resolve_item_phase_timings(item).display_signature()
+        vis = self.app.node_visual(item)
+        status_label = vis.label
+        blocker = vis.blocker
+        timings_sig = self.app.resolve_item_phase_timings(
+            item,
+            status=vis.status,
+            subphase=vis.subphase,
+        ).display_signature()
         avail_width = self.available_content_width()
         eff_baselines = self.app.effective_baselines
         eff_items_by_id = self.app.effective_items_by_id
@@ -622,9 +674,7 @@ class ProgressDetails(Vertical):
             for key, base in sorted(eff_baselines.items())
         )
         parent_id_set = set(item.parent_exploration_ids) | {BASELINE_ID}
-        parent_items_sig = tuple(
-            it for eid, it in eff_items_by_id.items() if eid in parent_id_set
-        )
+        parent_items_sig = tuple(it for eid, it in eff_items_by_id.items() if eid in parent_id_set)
         node_usage_sig = (
             self.app.usage_summary.by_node.get(item.exploration_id)
             if item.exploration_id is not None

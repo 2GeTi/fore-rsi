@@ -60,6 +60,8 @@ class RsiCheckpoint(LeadCheckerCheckpoint):
 
     supervisor_name: str | None = None
     supervisor_review_number: int = 0
+    current_stage: str | None = None
+    blind_check_candidate_id: str | None = None
     cold_start_baseline: bool = False
     active_inner_session: str | None = None
     managed_inner_sessions: list[str] = Field(default_factory=list)

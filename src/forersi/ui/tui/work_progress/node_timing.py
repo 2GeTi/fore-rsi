@@ -23,6 +23,7 @@ live sessions and historical `lineage.sqlite3` databases:
 
 from __future__ import annotations
 
+import time
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
@@ -31,6 +32,10 @@ from typing import Literal
 
 from rich.text import Text
 
+from forersi.agent_runtimes.usage_store import (
+    parse_member_seat_and_generation,
+    split_member_reference,
+)
 from forersi.config import UiLanguage, WorkflowConfig
 from forersi.workflow_runtimes.activity_log import (
     ACTIVITY_LOG_FILENAME,
@@ -41,6 +46,7 @@ from forersi.workflow_runtimes.exploration_pool import (
     format_minute_duration,
     merge_closed_active_work_interval,
 )
+from forersi.workflow_runtimes.run_state import WorkflowState
 from forersi.workflow_runtimes.subworkflows import discover_session_subworkflows
 from forersi.workflow_runtimes.task import (
     ActiveClockWindow,
@@ -65,8 +71,8 @@ _ACTIVE_PHASE_STYLES: dict[ActiveNodePhase, str] = {
 }
 
 __all__ = [
-    "ActiveLeaseTiming",
     "ActiveNodePhase",
+    "LiveActiveClock",
     "NodePhaseTimings",
     "PhaseTimingPollCache",
     "SessionPhaseTimingContext",
@@ -76,13 +82,15 @@ __all__ = [
     "is_active_lease_standby",
     "is_co_lease_standby_node",
     "minute_display_bucket",
+    "provisional_timing_signature",
     "reserved_card_status_template",
     "resolve_node_phase_timings",
+    "resolve_provisional_elapsed_seconds",
 ]
 
 
 @dataclass(frozen=True, slots=True)
-class ActiveLeaseTiming:
+class _ActiveLeaseTiming:
     """Hardware lease facts distinguishing active execution from co-leased batch standby."""
 
     owner: str = ""
@@ -172,7 +180,11 @@ class SessionPhaseTimingContext:
         default_factory=dict
     )
     recorded_queued_by_node: Mapping[str, float] = field(default_factory=dict)
-    active_leases_by_node: Mapping[str, ActiveLeaseTiming] = field(default_factory=dict)
+    active_leases_by_node: Mapping[str, _ActiveLeaseTiming] = field(default_factory=dict)
+    closed_prenode_by_seat: Mapping[tuple[str, str, int], tuple[tuple[float, float], ...]] = field(
+        default_factory=dict
+    )
+    prenode_settled_by_seat: Mapping[tuple[str, str, int], float] = field(default_factory=dict)
 
     def lease_status_signature(
         self,
@@ -201,6 +213,73 @@ class SessionPhaseTimingContext:
         )
 
 
+@dataclass(slots=True)
+class LiveActiveClock:
+    """Monotonic 1-second active session clock interpolator freezing cleanly when paused."""
+
+    _anchor_base: float | None = None
+    _anchor_mono: float = 0.0
+    _high_water: float | None = None
+    last_tick_second: int = -1
+
+    def reset_live_watermark(self) -> None:
+        """Clear live interpolation high-water mark once a session pauses or finishes."""
+        self._high_water = None
+        self.last_tick_second = -1
+
+    def resolve(
+        self,
+        *,
+        show_live_progress: bool,
+        workflow_state: WorkflowState | None,
+        context: SessionPhaseTimingContext,
+        fallback_active_seconds: float | None,
+        has_running_member_turns: bool,
+        now_epoch: float | None = None,
+    ) -> float | None:
+        """Return monotonic active seconds while running, or static saved elapsed when paused."""
+        if not show_live_progress:
+            return (
+                context.saved_elapsed
+                if context.saved_elapsed is not None
+                else fallback_active_seconds
+            )
+        current_epoch = time.time() if now_epoch is None else now_epoch
+        candidate: float | None = None
+        if workflow_state == WorkflowState.RUNNING and context.elapsed_anchor is not None:
+            saved_elapsed, wall_end = context.elapsed_anchor
+            candidate = saved_elapsed + max(0.0, current_epoch - wall_end)
+        else:
+            raw_base = (
+                context.saved_elapsed
+                if context.saved_elapsed is not None
+                else fallback_active_seconds
+            )
+            if raw_base is not None:
+                base_active = float(raw_base)
+                now_mono = time.monotonic()
+                if self._anchor_base != base_active:
+                    self._anchor_base = base_active
+                    self._anchor_mono = now_mono
+                has_live_work = bool(
+                    context.live_turn_starts_by_node
+                    or context.active_leases_by_node
+                    or context.queued_starts_by_node
+                    or has_running_member_turns
+                )
+                candidate = (
+                    base_active + max(0.0, now_mono - self._anchor_mono)
+                    if has_live_work
+                    else base_active
+                )
+        if candidate is None:
+            return None
+        if self._high_water is not None and candidate < self._high_water:
+            return self._high_water
+        self._high_water = candidate
+        return candidate
+
+
 class PhaseTimingPollCache:
     """Incremental mtime-guarded builder for `SessionPhaseTimingContext` inside `SessionPollCache`."""
 
@@ -222,6 +301,7 @@ class PhaseTimingPollCache:
         self._closed_measuring: dict[str, tuple[tuple[float, float], ...]] = {}
         self._closed_review: dict[str, tuple[tuple[float, float], ...]] = {}
         self._multi_review: dict[str, float] = {}
+        self._closed_prenode: dict[tuple[str, str, int], tuple[tuple[float, float], ...]] = {}
         self._combined_sig: object = None
         self._cached_context = SessionPhaseTimingContext()
 
@@ -252,6 +332,16 @@ class PhaseTimingPollCache:
         if combined == self._combined_sig:
             return self._cached_context
 
+        saved_elapsed: float | None = None
+        active_windows: tuple[ActiveClockWindow, ...] = ()
+        elapsed_anchor: tuple[float, float] | None = None
+        if elapsed_sig is not None:
+            saved_elapsed, active_windows = read_task_active_windows(self.session_directory)
+            if saved_elapsed is not None and active_windows:
+                last_win = active_windows[-1]
+                if last_win.wall_end > 0.0:
+                    elapsed_anchor = (float(saved_elapsed), float(last_win.wall_end))
+
         if act_sig != self._activity_sig:
             self._rebuild_activity_index(sub_bindings)
             self._activity_sig = act_sig
@@ -267,23 +357,42 @@ class PhaseTimingPollCache:
             else (read_json_file_dict(self.checkpoint_path) if ckpt_sig is not None else None)
         )
 
-        saved_elapsed: float | None = None
-        active_windows: tuple[ActiveClockWindow, ...] = ()
-        elapsed_anchor: tuple[float, float] | None = None
-        if elapsed_sig is not None:
-            saved_elapsed, active_windows = read_task_active_windows(self.session_directory)
-            if saved_elapsed is not None and active_windows:
-                last_win = active_windows[-1]
-                if last_win.wall_end > 0.0:
-                    elapsed_anchor = (float(saved_elapsed), float(last_win.wall_end))
-
         live_turns: dict[str, list[tuple[ActiveNodePhase, float]]] = defaultdict(list)
         sole_measuring: set[str] = set()
         lead_measuring: set[str] = set()
         queued_starts: dict[str, tuple[float | None, float | None]] = {}
         recorded_queued: dict[str, float] = {}
+        prenode_settled: dict[tuple[str, str, int], float] = {}
 
         if isinstance(ckpt, Mapping):
+            lead_settled = _optional_nonneg_float(ckpt.get("prenode_settled_at_elapsed"))
+            if lead_settled is not None and lead_settled > 0.0:
+                prenode_settled[("supervisors", "supervisor", 1)] = lead_settled
+                prenode_settled[("maintainers", "maintainer", 1)] = lead_settled
+                for ck_key, ck_val in ckpt.items():
+                    if (
+                        ck_key.endswith("_name")
+                        and ck_key not in ("coordinator_name", "checker_name")
+                        and isinstance(ck_val, str)
+                        and ck_val.strip()
+                    ):
+                        role_stem = ck_key.removesuffix("_name")
+                        wg_hint, bare_ag = split_member_reference(ck_val)
+                        ag_name = bare_ag or ck_val.strip()
+                        wg_name = wg_hint or (
+                            "knowledge" if role_stem == "knowledge" else f"{role_stem}s"
+                        )
+                        skey = _canonical_prenode_seat_key(wg_name, ag_name)
+                        prenode_settled[skey] = max(prenode_settled.get(skey, 0.0), lead_settled)
+            if isinstance(expl_slots := ckpt.get("explorer_pool_slots"), list):
+                for entry in expl_slots:
+                    if not isinstance(entry, Mapping):
+                        continue
+                    ex_name = str(entry.get("explorer_name") or "").strip()
+                    slot_settled = _optional_nonneg_float(entry.get("prenode_settled_at_elapsed"))
+                    if ex_name and slot_settled is not None and slot_settled > 0.0:
+                        skey = _canonical_prenode_seat_key("explorers", ex_name)
+                        prenode_settled[skey] = max(prenode_settled.get(skey, 0.0), slot_settled)
             raw_nq = ckpt.get("node_queued_seconds")
             if isinstance(raw_nq, Mapping):
                 for raw_eid, raw_sec in raw_nq.items():
@@ -402,10 +511,15 @@ class PhaseTimingPollCache:
             queued_starts_by_node=queued_starts,
             recorded_queued_by_node=recorded_queued,
             active_leases_by_node=active_leases,
+            closed_prenode_by_seat=self._closed_prenode,
+            prenode_settled_by_seat=prenode_settled,
         )
         return self._cached_context
 
-    def _rebuild_activity_index(self, sub_bindings: Sequence[object]) -> None:
+    def _rebuild_activity_index(
+        self,
+        sub_bindings: Sequence[object],
+    ) -> None:
         """Index `runtime/activity.jsonl` (and sidecar ledgers) into merged per-node 1D intervals."""
         records = list(read_activity_records(self.session_directory))
         for binding in sub_bindings:
@@ -424,10 +538,21 @@ class PhaseTimingPollCache:
         meas_intervals: dict[str, list[tuple[float, float]]] = defaultdict(list)
         rev_intervals: dict[str, list[tuple[float, float]]] = defaultdict(list)
         rev_multi_credit: dict[str, float] = defaultdict(float)
+        prenode_intervals: dict[tuple[str, str, int], list[tuple[float, float]]] = defaultdict(list)
 
         for rec in records:
-            if not rec.node_ids or rec.end_seconds <= rec.start_seconds:
+            if rec.end_seconds <= rec.start_seconds:
                 continue
+            seat_key = _canonical_prenode_seat_key(rec.workgroup, rec.agent)
+            if not rec.node_ids:
+                if rec.kind in _EXPLORING_ACTIVITY_KINDS:
+                    prenode_intervals[seat_key] = merge_closed_active_work_interval(
+                        prenode_intervals[seat_key],
+                        rec.start_seconds,
+                        rec.end_seconds,
+                    )
+                continue
+            prenode_intervals.pop(seat_key, None)
             kind = rec.kind
             role_low = rec.role.lower()
             span = rec.end_seconds - rec.start_seconds
@@ -464,15 +589,16 @@ class PhaseTimingPollCache:
         self._closed_measuring = {k: tuple(v) for k, v in meas_intervals.items()}
         self._closed_review = {k: tuple(v) for k, v in rev_intervals.items()}
         self._multi_review = dict(rev_multi_credit)
+        self._closed_prenode = {k: tuple(v) for k, v in prenode_intervals.items() if v}
 
 
 def extract_active_leases_from_snapshots(
     primary_states: Mapping[str, object] | None,
     raw_checkpoint: Mapping[str, object] | None,
     extra_state_maps: Sequence[Mapping[str, object]] = (),
-) -> dict[str, ActiveLeaseTiming]:
+) -> dict[str, _ActiveLeaseTiming]:
     """Merge active hardware leases from `agent_states.json` (authoritative) and `checkpoint.json`."""
-    ckpt_leases: dict[str, ActiveLeaseTiming] = {}
+    ckpt_leases: dict[str, _ActiveLeaseTiming] = {}
     lease_seq = 0
     if isinstance(raw_checkpoint, Mapping) and isinstance(
         raw_ir := raw_checkpoint.get("interrupted_runs"), Mapping
@@ -487,7 +613,7 @@ def extract_active_leases_from_snapshots(
             )
             raw_standby = entry.get("co_lease_standby")
             raw_exec_mode = str(entry.get("execution_mode") or "").strip() or None
-            ckpt_leases[eid] = ActiveLeaseTiming(
+            ckpt_leases[eid] = _ActiveLeaseTiming(
                 owner=str(entry.get("owner") or "").strip(),
                 started_at_elapsed=_optional_nonneg_float(entry.get("started_at_elapsed")),
                 started_at_epoch=_optional_pos_float(entry.get("started_at_epoch")),
@@ -507,7 +633,9 @@ def extract_active_leases_from_snapshots(
     has_primary_live_list = isinstance(primary_states, Mapping) and isinstance(
         primary_states.get("hardware_leases"), list
     )
-    active_leases: dict[str, ActiveLeaseTiming] = {} if has_primary_live_list else dict(ckpt_leases)
+    active_leases: dict[str, _ActiveLeaseTiming] = (
+        {} if has_primary_live_list else dict(ckpt_leases)
+    )
 
     scan_maps = [
         *([primary_states] if isinstance(primary_states, Mapping) else ()),
@@ -550,7 +678,7 @@ def extract_active_leases_from_snapshots(
             order_idx = prev.order_index if prev is not None else lease_seq
             if prev is None:
                 lease_seq += 1
-            active_leases[eid] = ActiveLeaseTiming(
+            active_leases[eid] = _ActiveLeaseTiming(
                 owner=owner,
                 started_at_elapsed=(
                     s_el if s_el is not None else (prev.started_at_elapsed if prev else None)
@@ -600,7 +728,7 @@ def extract_active_leases_from_snapshots(
 
 def is_active_lease_standby(
     eid: str,
-    active_leases: Mapping[str, ActiveLeaseTiming],
+    active_leases: Mapping[str, _ActiveLeaseTiming],
 ) -> bool:
     """Return `True` when `eid`'s hardware lease is waiting behind an overlapping active lease."""
     lease = active_leases.get(eid)
@@ -883,9 +1011,15 @@ def resolve_node_phase_timings(
             active_phase = "queued"
         elif status == "experimenting":
             active_phase = "experimenting"
-        elif status == "pending_confirmation" or subphase == "blind_check":
+        elif subphase == "reviewing":
             active_phase = "reviewing"
-        elif status in ("exploring", "approved") and subphase != "waiting":
+        elif status == "pending_confirmation":
+            active_phase = (
+                "reviewing"
+                if any(ph == "reviewing" for ph, _ in context.live_turn_starts_by_node.get(eid, ()))
+                else None
+            )
+        elif status in ("exploring", "approved") and subphase is None:
             active_phase = "exploring"
 
     closed_exp = list(context.closed_exploring_by_node.get(eid, ()))
@@ -1159,7 +1293,7 @@ def resolve_node_phase_timings(
     has_rev_hist = (
         active_phase == "reviewing"
         or status == "pending_confirmation"
-        or subphase == "blind_check"
+        or subphase in ("reviewing", "queued_for_review")
         or rev_s > 0
     )
 
@@ -1341,7 +1475,7 @@ def _derive_historical_queued_seconds(
     *,
     closed_exp: Sequence[tuple[float, float]],
     closed_meas: Sequence[tuple[float, float]],
-    lease_info: ActiveLeaseTiming | None,
+    lease_info: _ActiveLeaseTiming | None,
     co_lease_standby: bool = False,
     active_windows: Sequence[ActiveClockWindow],
     clock_running: bool,
@@ -1444,10 +1578,60 @@ def _resolve_live_round_display_estimate(
     return max(base, live_round_s)
 
 
+def resolve_provisional_elapsed_seconds(
+    turn_started_at_seconds: float | None,
+    *,
+    workgroup: str,
+    agent: str,
+    step: str = "",
+    show_live_progress: bool,
+    live_active_seconds: float | None,
+    context: SessionPhaseTimingContext,
+) -> tuple[int, bool]:
+    """Resolve `(elapsed_seconds, has_elapsed)` for the current pre-node cycle on the active clock."""
+    _ = step
+    seat_key = _canonical_prenode_seat_key(workgroup, agent)
+    watermark = context.prenode_settled_by_seat.get(seat_key, 0.0)
+    intervals: list[tuple[float, float]] = [
+        (max(start_s, watermark), end_s)
+        for start_s, end_s in context.closed_prenode_by_seat.get(seat_key, ())
+        if end_s > watermark + 1e-3
+    ]
+    if turn_started_at_seconds is not None and live_active_seconds is not None:
+        eff_start = max(turn_started_at_seconds, watermark)
+        if live_active_seconds > eff_start:
+            intervals = merge_closed_active_work_interval(
+                intervals,
+                eff_start,
+                live_active_seconds,
+            )
+    total_float = sum(max(0.0, end_s - start_s) for start_s, end_s in intervals)
+    total_s = max(0, round(total_float))
+    has_elapsed = (show_live_progress and turn_started_at_seconds is not None) or total_s > 0
+    return (total_s, has_elapsed)
+
+
+def provisional_timing_signature(
+    elapsed_seconds: int,
+    *,
+    has_elapsed: bool,
+) -> tuple[bool, int]:
+    """Return the minute-bucketed display signature for a provisional card's elapsed timer."""
+    return (has_elapsed, minute_display_bucket(elapsed_seconds) if has_elapsed else -1)
+
+
 def minute_display_bucket(seconds: int) -> int:
     """Return the integer minute bucket matching `format_minute_duration` (`0` for `<1m`)."""
     total = max(0, int(seconds))
     return 0 if total < 60 else (total + 30) // 60
+
+
+def _canonical_prenode_seat_key(workgroup: str, agent: str) -> tuple[str, str, int]:
+    """Normalize `(workgroup, agent)` across `-2`/`-3` seat rotations into one canonical seat key."""
+    prefix, seat_num, _ = parse_member_seat_and_generation(agent)
+    if seat_num > 0:
+        return (workgroup.strip(), prefix.strip().lower(), seat_num)
+    return (workgroup.strip(), agent.strip().lower(), 0)
 
 
 def _clean_unit_tuple(raw: object) -> tuple[str, ...]:

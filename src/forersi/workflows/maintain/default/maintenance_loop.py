@@ -199,6 +199,7 @@ async def run_maintenance_subflow(
             maintainer.note_unit_settled_in_window()
             completed_turn = True
         except AgentKickedTurnError:
+            workflow.mark_prenode_cycle_settled()
             workflow.save_checkpoint()
             wake_reasons = ("watchdog_kick_respawn",)
             continue
@@ -315,6 +316,9 @@ async def run_maintenance_subflow(
             wake_reasons = next_reasons
             continue
         if not workflow.has_pending_lead_wakeup(maintainer):
+            workflow.checkpoint.current_stage = "await_instruction"
+            workflow.save_checkpoint()
+            workflow.publish_agent_states()
             await workflow.wait_for_first_signal(
                 workflow.operator_interrupt.wait(),
                 workflow.stop_requested.wait(),
@@ -389,6 +393,7 @@ async def run_maintainer_graph_cycle(
     try:
         with maintainer.track_cycle_active_work():
             workflow.checkpoint.current_stage = MaintainStep.SCOPE_AND_DESIGN.value
+            workflow.save_checkpoint()
             plan = await cycle.run_step(
                 "plan",
                 ScopeAndDesignPlan,
@@ -445,6 +450,7 @@ async def run_maintainer_graph_cycle(
                     MaintainStep.IMPLEMENT_SLICE_AND_VERIFY,
                 )
                 workflow.checkpoint.current_stage = MaintainStep.IMPLEMENT_SLICE_AND_VERIFY.value
+                workflow.save_checkpoint()
                 s2_spec = MAINTAIN_STATE_GRAPH.get(MaintainStep.IMPLEMENT_SLICE_AND_VERIFY)
                 assert s2_spec.template is not None
                 while True:
@@ -598,6 +604,7 @@ async def run_maintainer_graph_cycle(
             )
             MAINTAIN_STATE_GRAPH.validate_transition(from_step, MaintainStep.SETTLE_TURN)
             workflow.checkpoint.current_stage = MaintainStep.SETTLE_TURN.value
+            workflow.save_checkpoint()
             s3_spec = MAINTAIN_STATE_GRAPH.get(MaintainStep.SETTLE_TURN)
             assert s3_spec.template is not None
             planned_slices_final = load_planned_slices(workflow)
@@ -659,6 +666,7 @@ async def run_maintainer_graph_cycle(
                 ),
             )
             workflow.checkpoint.pending_cycle_state.clear()
+            workflow.mark_prenode_cycle_settled()
             return decision, None
     finally:
         maintainer.current_plan = None
@@ -763,6 +771,14 @@ async def execute_maintenance_decision(
                 base_checkout=parent_wt or base_repo,
             )
         workflow.exploration_pool.update(decision.candidate_id, status="pending_confirmation")
+        prior_stage = workflow.checkpoint.current_stage
+        workflow.checkpoint.current_stage = MaintainStep.BLIND_CHECK.value
+        workflow.checkpoint.blind_check_candidate_id = decision.candidate_id
+        workflow.save_checkpoint()
+        if maintainer is not None:
+            maintainer.awaiting_blind_check = True
+            maintainer.blind_check_candidate_id = decision.candidate_id
+        workflow.publish_agent_states()
         try:
             active_checker, verdict = await workflow.run_resilient_checker_turn(
                 workspace_id,
@@ -782,6 +798,14 @@ async def execute_maintenance_decision(
             )
             workflow.exploration_pool.update(decision.candidate_id, status=fallback_status)
             raise
+        finally:
+            workflow.checkpoint.blind_check_candidate_id = None
+            workflow.checkpoint.current_stage = prior_stage
+            workflow.save_checkpoint()
+            if maintainer is not None:
+                maintainer.awaiting_blind_check = False
+                maintainer.blind_check_candidate_id = None
+            workflow.publish_agent_states()
 
         checker_name = active_checker.agent_name
         checker_model = active_checker.agent_runtime.agent_config.model
@@ -923,17 +947,42 @@ async def execute_maintenance_decision(
         return False, ("candidate_promoted_continue",)
 
     target_candidate = resolve_finish_target_candidate(workflow, decision.candidate_id)
-    _, verdict = await workflow.run_resilient_checker_turn(
-        workspace_id,
-        lambda ch: run_blind_check_passes(
-            ch,
-            revision,
-            decision=decision,
-            candidate=target_candidate,
-        ),
-        explicit_checker=checker,
-        retry_delay_seconds=20.0,
+    finish_blind_cid = (
+        target_candidate.exploration_id
+        if target_candidate is not None
+        else (
+            (decision.candidate_id or "").strip().lstrip("#")
+            or (BASELINE_ID if not workflow.exploration_pool.is_empty() else None)
+        )
     )
+    prior_stage = workflow.checkpoint.current_stage
+    workflow.checkpoint.current_stage = MaintainStep.BLIND_CHECK.value
+    workflow.checkpoint.blind_check_candidate_id = finish_blind_cid
+    workflow.save_checkpoint()
+    if maintainer is not None:
+        maintainer.awaiting_blind_check = True
+        maintainer.blind_check_candidate_id = finish_blind_cid
+    workflow.publish_agent_states()
+    try:
+        _, verdict = await workflow.run_resilient_checker_turn(
+            workspace_id,
+            lambda ch: run_blind_check_passes(
+                ch,
+                revision,
+                decision=decision,
+                candidate=target_candidate,
+            ),
+            explicit_checker=checker,
+            retry_delay_seconds=20.0,
+        )
+    finally:
+        workflow.checkpoint.blind_check_candidate_id = None
+        workflow.checkpoint.current_stage = prior_stage
+        workflow.save_checkpoint()
+        if maintainer is not None:
+            maintainer.awaiting_blind_check = False
+            maintainer.blind_check_candidate_id = None
+        workflow.publish_agent_states()
     if not verdict.approved:
         notice = f"Blind review did not approve finishing the session yet: {verdict.reason}"
         workflow.checkpoint.pending_feedback = (
@@ -973,7 +1022,12 @@ async def run_blind_check_passes(
     """Execute a fresh-context zero-poisoning 2-pass blind review (`Pass 1` + `Pass 2`)."""
     workflow = checker.workflow
     await checker.reset_conversation()
-    checker.active_candidate_id = candidate.exploration_id if candidate is not None else None
+    checker.active_candidate_id = (
+        candidate.exploration_id
+        if candidate is not None
+        else workflow.checkpoint.blind_check_candidate_id
+    )
+    workflow.publish_agent_states()
     try:
         active_mode = workflow.checkpoint.active_mode
         cand_wt = (
@@ -1110,6 +1164,7 @@ async def run_blind_check_passes(
         )
     finally:
         checker.active_candidate_id = None
+        workflow.publish_agent_states()
 
 
 # ------------------------------------------------------------------

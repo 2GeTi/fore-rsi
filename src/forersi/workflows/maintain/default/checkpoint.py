@@ -36,6 +36,7 @@ class ForersiMaintainCheckpoint(LeadCheckerCheckpoint):
     published_report_names: list[str] = Field(default_factory=list)
     repository_root: str | None = None
     active_candidate_id: str | None = None
+    blind_check_candidate_id: str | None = None
     active_mode: Literal["evolve", "audit", "review_pr"] = "evolve"
     active_scope: Literal["small_local", "major_structural"] = "major_structural"
     allow_remote_pr_actions: bool = False

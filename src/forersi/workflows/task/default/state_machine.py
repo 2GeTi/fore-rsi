@@ -283,11 +283,19 @@ class ExplorerSlot:
     feedback: str | None = None
     prose_fix_used: bool = False
     no_viable_direction_parked: bool = False
+    prenode_settled_at_elapsed: float = 0.0
     kick_reset_target: ExplorerStep | None = None
     kick_preserve_node: bool = False
     preferred_settings: Any = None
     preferred_profile: tuple[str, tuple[str, ...], tuple[str, ...]] | None = None
     pending_conclusion: PendingConclusionSubmission | None = None
+
+    def mark_prenode_settled(self, elapsed_seconds: float) -> None:
+        """Advance the deterministic watermark marking completion of a pre-node cycle."""
+        self.prenode_settled_at_elapsed = max(
+            float(self.prenode_settled_at_elapsed),
+            round(float(elapsed_seconds), 3),
+        )
 
     def is_waiting_externally_at(self, step: ExplorerStep | None = None) -> bool:
         """Return `True` when bound to an in-flight candidate at an external wait `step`."""

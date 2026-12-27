@@ -429,6 +429,8 @@ class MaintainerAgent(BaseAgent):
         self.review_number = workflow.checkpoint.review_number
         self.review_path: Path | None = None
         self.active_candidate_id: str | None = workflow.checkpoint.active_candidate_id
+        self.awaiting_blind_check: bool = False
+        self.blind_check_candidate_id: str | None = None
         self.current_plan: ScopeAndDesignPlan | None = None
         self.current_execution: SliceExecutionReport | None = None
         tools = [register_agent_tool(create_maintenance_candidate, maintainer=self)]
@@ -454,9 +456,15 @@ class MaintainerAgent(BaseAgent):
         self.update_system_prompt(prompt)
 
     def active_usage_node_ids(self) -> tuple[str, ...]:
-        """Attribute maintainer token spend to the active worktree candidate."""
+        """Attribute maintainer token spend and team state to the active or blind-checked candidate."""
+        if self.awaiting_blind_check and self.blind_check_candidate_id:
+            return (self.blind_check_candidate_id,)
         cid = self.active_candidate_id or self.workflow.checkpoint.active_candidate_id
         return (cid,) if cid else ()
+
+    def has_inflight_external_wait(self) -> bool:
+        """Return `True` while waiting at zero tokens on 2-pass blind review or closeout verdict."""
+        return self.awaiting_blind_check or bool(self.workflow.checkpoint.pending_closeout_due)
 
 
 class CheckerAgent(BaseAgent):

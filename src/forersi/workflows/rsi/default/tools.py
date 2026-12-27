@@ -30,6 +30,7 @@ from forersi.utils.text import contains_cjk
 from forersi.workflow_runtimes.base_agent import BaseAgent, ExpectedToolCalls
 from forersi.workflow_runtimes.experiment_report import ExperimentMetricResult, MetricTarget
 from forersi.workflow_runtimes.exploration_pool import (
+    ACTIVE_EXPLORATION_STATUSES,
     EXPLORATION_DB_FILENAME,
     EXPLORATIONS_DIR_NAME,
     ExplorationItem,
@@ -437,6 +438,7 @@ class SupervisorAgent(BaseAgent):
         self.pending_turn_decision: SupervisionTurnDecision | None = None
         self.active_candidate_id: str | None = None
         self.awaiting_blind_check: bool = False
+        self.blind_check_candidate_id: str | None = None
 
         tools = [
             register_agent_tool(self.prepare_managed_inner_session),
@@ -470,8 +472,18 @@ class SupervisorAgent(BaseAgent):
         self.update_system_prompt(prompt)
 
     def active_usage_node_ids(self) -> tuple[str, ...]:
-        """Expose the active candidate workflow ID for `agent_states.json` and per-node usage."""
-        return (self.active_candidate_id,) if self.active_candidate_id else ()
+        """Expose the active unsettled or blind-checked candidate ID for `agent_states.json` and usage."""
+        if self.awaiting_blind_check and self.blind_check_candidate_id:
+            return (self.blind_check_candidate_id,)
+        cid = self.active_candidate_id
+        if not cid:
+            return ()
+        with suppress(FileNotFoundError, OSError, sqlite3.Error, ValueError):
+            item = self.workflow.exploration_pool.get(cid)
+            if item.status not in ACTIVE_EXPLORATION_STATUSES or item.branch_stop_reason:
+                self.active_candidate_id = None
+                return ()
+        return (cid,)
 
     def has_inflight_external_wait(self) -> bool:
         """Return `True` while waiting at zero tokens on a live running inner session or blind review."""
@@ -671,7 +683,11 @@ class SupervisorAgent(BaseAgent):
                 actor_name=self.agent_name,
                 actor_model=self.agent_runtime.agent_config.model,
             )
-            self.active_candidate_id = str(seeded["candidate_id"])
+            self.active_candidate_id = (
+                str(seeded["candidate_id"])
+                if str(seeded.get("status") or "") in ACTIVE_EXPLORATION_STATUSES
+                else None
+            )
             return seeded
 
         chosen_parent: str | None = None
@@ -743,7 +759,7 @@ class SupervisorAgent(BaseAgent):
             )
         if cid == BASELINE_ID:
             self.workflow.checkpoint.cold_start_baseline = True
-        self.active_candidate_id = cid
+        self.active_candidate_id = cid if created.status in ACTIVE_EXPLORATION_STATUSES else None
         self.workflow.save_checkpoint()
         rec_path = (
             self.workflow.exploration_pool.item_directory(cid, created.name)
@@ -996,6 +1012,7 @@ class CheckerAgent(BaseAgent):
         workflow: RsiDefaultWorkflow,
     ) -> None:
         self.workflow = workflow
+        self.active_candidate_id: str | None = None
         self.pending_pass1: WorkflowCodeAndCraftAudit | None = None
         self.pending_pass2: WorkflowCheckDecision | None = None
         self.audit_candidate_dir: Path | None = None
@@ -1014,6 +1031,10 @@ class CheckerAgent(BaseAgent):
                 ),
             ]
         )
+
+    def active_usage_node_ids(self) -> tuple[str, ...]:
+        """Expose the candidate workflow ID currently under 2-pass blind review."""
+        return (self.active_candidate_id,) if self.active_candidate_id else ()
 
     async def submit_workflow_code_and_craft_audit(
         self,
