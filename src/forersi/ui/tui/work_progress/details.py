@@ -402,6 +402,13 @@ class ProgressDetails(Vertical):
             avail_width = self.available_content_width()
             prenode_sig = tuple(active_prenode_activities(self))
             active_timing_sig = self.app.active_nodes_timing_signature(include_minutes=True)
+            acct_sig = (
+                self.app.team_snapshot.oauth_pools,
+                tuple(
+                    (m.workgroup, m.agent, m.account_profile, m.account_label)
+                    for m in self.app.team_snapshot.members
+                ),
+            )
             sig = (
                 session_scope,
                 lang,
@@ -422,6 +429,7 @@ class ProgressDetails(Vertical):
                 self.app.root_inner_sessions if is_root else (),
                 getattr(self.app, "inner_experiment_pulse", None) if is_root else None,
                 baseline_sig,
+                acct_sig,
                 active_chart_kind,
                 active_y_mode,
                 section_sig,
@@ -459,6 +467,11 @@ class ProgressDetails(Vertical):
                 self.app.task_budgets.cost_budget,
                 hb_sig,
                 self.app.team_snapshot.quota_notices,
+                self.app.team_snapshot.oauth_pools,
+                tuple(
+                    (m.workgroup, m.agent, m.account_profile, m.account_label)
+                    for m in self.app.team_snapshot.members
+                ),
                 self.app.workflow_state,
                 self.app.stop_reason,
                 pause_sig,
@@ -618,6 +631,13 @@ class ProgressDetails(Vertical):
             else None
         )
         node_sessions_sig = self.app.node_inner_sessions.get(item.exploration_id or "", ())
+        acct_sig = (
+            self.app.team_snapshot.oauth_pools,
+            tuple(
+                (m.workgroup, m.agent, m.account_profile, m.account_label)
+                for m in self.app.team_snapshot.members
+            ),
+        )
         if self.tab == "experiment":
             sig = (
                 session_scope,
@@ -630,6 +650,7 @@ class ProgressDetails(Vertical):
                 parent_items_sig,
                 node_usage_sig,
                 node_sessions_sig,
+                acct_sig,
                 section_sig,
             )
             if self.pane_signatures.get(pane_id) != sig:
@@ -645,6 +666,7 @@ class ProgressDetails(Vertical):
             lang,
             avail_width,
             item,
+            acct_sig,
             status_label,
             blocker,
             timings_sig,

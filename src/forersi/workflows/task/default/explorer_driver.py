@@ -422,6 +422,21 @@ class ExplorerPoolDriver:
 
             try:
                 agent = await self.ensure_slot_agent(slot, workspace_id)
+                if (
+                    slot.state == ExplorerStep.SELECT_DIRECTION
+                    and slot.active_item_id is None
+                    and agent.needs_boundary_seat_account_switch()
+                ):
+                    if (
+                        agent.agent_runtime.has_saved_conversation()
+                        and await self._rotate_slot_agent_if_needed(
+                            slot,
+                            agent,
+                            at_node_boundary=True,
+                        )
+                    ):
+                        agent = await self.ensure_slot_agent(slot, workspace_id)
+                    await agent.apply_pending_seat_account_switch()
             except AgentQuotaExhaustedError as quota_err:
                 if quota_err.agent is not None:
                     await self.workflow.agent_scheduler.report_quota_exhausted(
@@ -3125,9 +3140,22 @@ class ExplorerPoolDriver:
                 else (canonical_harness_name(cfg.harness), cfg.model, cfg.effort)
             )
             slot.preferred_profile = (agent.specialty, cfg.skills, cfg.knowledge)
+            pending_acct_switch = agent.needs_boundary_seat_account_switch()
             successor_name = await retire_agent_onto_successor_seat(agent, reason=reason)
             slot.agent = None
             slot.saved_agent_name = successor_name
+            if pending_acct_switch:
+                from forersi.agent_runtimes.session_profiles import bind_member_session_oauth_lease
+
+                await asyncio.to_thread(
+                    bind_member_session_oauth_lease,
+                    cfg.harness,
+                    self.workflow.session_directory,
+                    EXPLORERS_WORKGROUP_NAME,
+                    successor_name,
+                    default_model=cfg.model,
+                    allow_idle_ignition=True,
+                )
             self.workflow.save_checkpoint()
             self.workflow.publish_agent_states()
             return True

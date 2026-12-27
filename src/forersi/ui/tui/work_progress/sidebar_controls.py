@@ -62,6 +62,7 @@ from .i18n import (
     COLOR_LAVENDER,
     COLOR_SKY,
     PauseDiagnostic,
+    display_harness_badge,
     translate,
 )
 from .pause_recovery import (
@@ -679,12 +680,44 @@ def render_masthead_session_status(
     """Render concise live quota, sign-in, and experiment-blocker notices into `#session-status`."""
     segments: list[Text] = []
     details: list[str] = []
+    app_width = status_widget.app.size.width or 120
+    narrow = app_width < 68
+    oauth_pools = getattr(team_snapshot, "oauth_pools", ()) or ()
+
+    def _find_pool(raw_harness: str):
+        badge = display_harness_badge(raw_harness)
+        for p in oauth_pools:
+            if p.harness == raw_harness or display_harness_badge(p.harness) == badge:
+                return p
+        return None
 
     if show_live_progress and team_snapshot.quota_notices:
         qn = team_snapshot.quota_notices[0]
-        h_badge = "agy" if qn.harness == "antigravity" else qn.harness
+        h_badge = display_harness_badge(qn.harness)
+        pool = _find_pool(qn.harness)
         eta = f" ({qn.reset_hint})" if qn.reset_hint else ""
-        if qn.active_fallbacks:
+        if (
+            pool is not None
+            and pool.enabled_count >= 2
+            and pool.healthy_count > 0
+            and not qn.whole_harness
+        ):
+            q_color = COLOR_GREEN
+            eta_raw = qn.reset_hint or pool.earliest_reset_eta
+            if narrow:
+                q_txt = (
+                    f"● {h_badge} {pool.healthy_count}/{pool.enabled_count} 接力"
+                    if language == "zh"
+                    else f"● {h_badge} {pool.healthy_count}/{pool.enabled_count} relay"
+                )
+            elif language == "zh":
+                eta_clause = f"，约 {eta_raw} 重置" if eta_raw else ""
+                q_txt = f"● {h_badge} 池内接力中（{pool.healthy_count}/{pool.enabled_count} 可用{eta_clause}）"
+            else:
+                eta_clause = f", resets {eta_raw}" if eta_raw else ""
+                q_txt = f"● {h_badge} pool relay ({pool.healthy_count}/{pool.enabled_count} active{eta_clause})"
+        elif qn.active_fallbacks:
+            q_color = COLOR_AMBER
             fb_short = ", ".join(qn.active_fallbacks[:2])
             q_txt = (
                 f"⚡ {h_badge} 额度已满{eta} → {fb_short} 接力中"
@@ -692,22 +725,52 @@ def render_masthead_session_status(
                 else f"⚡ {h_badge} quota reached{eta} → {fb_short} active"
             )
         else:
+            q_color = COLOR_AMBER
             q_txt = (
                 f"! {h_badge} 部分额度已满{eta}"
                 if language == "zh"
                 else f"! {h_badge} partial quota reached{eta}"
             )
         q_seg = Text(no_wrap=True)
-        q_seg.append(f"{q_txt} ", style=Style(color=COLOR_AMBER, bold=True))
-        q_seg.append_text(
-            format_action_button(
-                "账号与预算" if language == "zh" else "Accounts",
-                action="app.open_budget_settings",
-                color=COLOR_AMBER,
+        q_seg.append(f"{q_txt} ", style=Style(color=q_color, bold=True))
+        if not narrow:
+            q_seg.append_text(
+                format_action_button(
+                    "账号与预算" if language == "zh" else "Accounts",
+                    action="app.open_budget_settings",
+                    color=COLOR_BLUE if q_color == COLOR_GREEN else COLOR_AMBER,
+                )
             )
-        )
         segments.append(q_seg)
         details.append(q_txt)
+    elif show_live_progress and not narrow:
+        relay_pool = next(
+            (
+                p
+                for p in oauth_pools
+                if p.enabled_count >= 2 and p.cooling_count > 0 and p.healthy_count > 0
+            ),
+            None,
+        )
+        if relay_pool is not None:
+            h_badge = display_harness_badge(relay_pool.harness)
+            eta_raw = relay_pool.earliest_reset_eta
+            if language == "zh":
+                eta_clause = f"，约 {eta_raw} 重置" if eta_raw else ""
+                q_txt = f"● {h_badge} 池内接力中（{relay_pool.healthy_count}/{relay_pool.enabled_count} 可用{eta_clause}）"
+            else:
+                eta_clause = f", resets {eta_raw}" if eta_raw else ""
+                q_txt = f"● {h_badge} pool relay ({relay_pool.healthy_count}/{relay_pool.enabled_count} active{eta_clause})"
+            q_seg = Text(no_wrap=True)
+            q_seg.append(f"{q_txt} ", style=Style(color=COLOR_GREEN))
+            q_seg.append_text(
+                format_action_button(
+                    "账号与预算" if language == "zh" else "Accounts",
+                    action="app.open_budget_settings",
+                )
+            )
+            segments.append(q_seg)
+            details.append(q_txt)
 
     if show_live_progress and team_snapshot.auth_required_harnesses:
         harnesses_text = ", ".join(team_snapshot.auth_required_harnesses)
@@ -780,7 +843,9 @@ def render_masthead_cost_badge(
         tok_text = format_token_count(tot.total_tokens)
         if show_caps and task_budgets.token_budget is not None:
             tok_text = f"{tok_text} / {format_token_count(task_budgets.token_budget)}"
-        tok_lbl = tok_text if is_narrow_bar else translate("{tokens} tok", language).format(tokens=tok_text)
+        tok_lbl = (
+            tok_text if is_narrow_bar else translate("{tokens} tok", language).format(tokens=tok_text)
+        )
         badge.append(
             tok_lbl,
             Style(color=COLOR_SKY, bold=True, meta=click),

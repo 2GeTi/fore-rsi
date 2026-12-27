@@ -57,14 +57,19 @@ from .i18n import (
     COLOR_ROSE,
     COLOR_SKY,
     classify_measurement_gain,
+    clean_model_label,
+    collect_session_account_peer_labels,
     compact_metric_unit,
+    format_compact_account_handle,
     format_model_effort_badge,
     gain_tier,
     gain_tier_styles,
+    is_multi_account_session,
     localize_system_summary,
     localize_workgroup_name,
     resolve_node_agent_role,
     resolve_node_display_color,
+    resolve_node_role_account,
     resolve_node_role_model,
 )
 from .node_timing import ActiveNodePhase, NodePhaseTimings
@@ -681,11 +686,40 @@ def render_node_header_block(
                     parent_id=item.provisioned_from_parent_id
                 )
             parent_ids = f"{parent_ids}  {base_label}"
-        attribution_segments.append(f"{app.tr('Parents')} {parent_ids}")
+        attribution_segments.append(f"{app.tr('Parents')}\u00a0{parent_ids}")
 
     explorer_model = resolve_node_role_model(app, item, "explorer")
     checker_model = resolve_node_role_model(app, item, "checker")
     experimenter_model = resolve_node_role_model(app, item, "experimenter")
+    multi_account = is_multi_account_session(app)
+    peer_labels = collect_session_account_peer_labels(app) if multi_account else ()
+    explorer_acct = (
+        format_compact_account_handle(
+            resolve_node_role_account(app, item, "explorer"),
+            max_cells=18,
+            peer_labels=peer_labels,
+        )
+        if multi_account
+        else ""
+    )
+    experimenter_acct = (
+        format_compact_account_handle(
+            resolve_node_role_account(app, item, "experimenter"),
+            max_cells=18,
+            peer_labels=peer_labels,
+        )
+        if multi_account
+        else ""
+    )
+    checker_acct = (
+        format_compact_account_handle(
+            resolve_node_role_account(app, item, "checker"),
+            max_cells=18,
+            peer_labels=peer_labels,
+        )
+        if multi_account
+        else ""
+    )
     seen_participants: set[tuple[str, str]] = set()
     if item.reused_from:
         reused_text = app.tr("Reused {source}").format(source=item.reused_from)
@@ -702,7 +736,12 @@ def render_node_header_block(
                 "Explorer",
             )
             attribution_segments.append(
-                format_role_owner(app.tr(owner_role), bare_explorer or None, explorer_model)
+                format_role_owner(
+                    app.tr(owner_role),
+                    bare_explorer or None,
+                    explorer_model,
+                    account_badge=explorer_acct,
+                )
             )
             if bare_explorer:
                 seen_participants.add((bare_explorer, owner_role))
@@ -718,7 +757,12 @@ def render_node_header_block(
         key = (bare_experimenter, eval_role)
         if not bare_experimenter or key not in seen_participants:
             attribution_segments.append(
-                format_role_owner(app.tr(eval_role), bare_experimenter or None, experimenter_model)
+                format_role_owner(
+                    app.tr(eval_role),
+                    bare_experimenter or None,
+                    experimenter_model,
+                    account_badge=experimenter_acct,
+                )
             )
             if bare_experimenter:
                 seen_participants.add(key)
@@ -730,7 +774,12 @@ def render_node_header_block(
         key = (bare_checker, reviewer_role)
         if not bare_checker or key not in seen_participants:
             attribution_segments.append(
-                format_role_owner(app.tr(reviewer_role), bare_checker or None, checker_model)
+                format_role_owner(
+                    app.tr(reviewer_role),
+                    bare_checker or None,
+                    checker_model,
+                    account_badge=checker_acct,
+                )
             )
             if bare_checker:
                 seen_participants.add(key)
@@ -749,7 +798,7 @@ def render_node_header_block(
         spend_bits.append(
             app.tr("{tokens} tok").format(tokens=format_token_count(node_usage.total_tokens))
         )
-        attribution_segments.append(f"{app.tr('Cost')} {'  '.join(spend_bits)}")
+        attribution_segments.append(f"{app.tr('Cost')}\u00a0{'  '.join(spend_bits)}")
     if item.code_workspace_path:
         attribution_segments.append(compact_workspace_path(details, item.code_workspace_path))
 
@@ -1270,15 +1319,36 @@ def render_collapsible_controls(
     return [header, DisclosureBody(MaxWidthBlock(body, max_width=PROSE_MAX_WIDTH))]
 
 
-def format_role_owner(role_label: str, agent_name: str | None, model_name: str) -> str:
-    """Format `<Role> <agent>/<short_model>` cleanly without nested parentheses or workgroup prefixes."""
+def format_role_owner(
+    role_label: str,
+    agent_name: str | None,
+    model_name: str,
+    *,
+    account_badge: str = "",
+) -> str:
+    """Format `<Role> <agent> [@account]/<short_model>` keeping `<Role>\u00a0<agent>` atomic on narrow wraps."""
     _, bare_agent = split_member_reference(agent_name)
-    short_model = format_model_effort_badge(model_name) if model_name else ""
-    if bare_agent and short_model:
-        return f"{role_label} {bare_agent}/{short_model}"
+    cleaned_model = clean_model_label(model_name)
+    if "/" in cleaned_model:
+        prefix, _, tail = cleaned_model.partition("/")
+        if (
+            prefix.lower() in ("antigravity", "agy", "codex", "claude", "claude_code", "pi")
+            and tail
+        ):
+            cleaned_model = tail
+    short_model = format_model_effort_badge(cleaned_model) if cleaned_model else ""
+    lead_unit = f"{role_label}\u00a0{bare_agent}" if bare_agent else role_label
+    if bare_agent and account_badge:
+        actor_clause = f"{lead_unit} {account_badge}"
+    elif account_badge:
+        actor_clause = f"{role_label}\u00a0{account_badge}"
+    else:
+        actor_clause = lead_unit
+    if (bare_agent or account_badge) and short_model:
+        return f"{actor_clause}/{short_model}"
     if short_model:
-        return f"{role_label} {short_model}"
-    return f"{role_label} {bare_agent}"
+        return f"{role_label}\u00a0{short_model}"
+    return actor_clause
 
 
 def format_node_phase_timing_line(

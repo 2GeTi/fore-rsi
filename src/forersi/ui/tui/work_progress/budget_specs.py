@@ -462,12 +462,13 @@ def format_backup_profile_quota(
     checking: bool = False,
     now: float | None = None,
 ) -> Text:
-    """Format a backup profile's per-window remaining quota and reset times for wide or narrow panes."""
+    """Format a profile's per-window remaining quota, expiry runway, and reset times."""
+    base_now = time.time() if now is None else now
     if quota is not None and quota.readings:
         ordered = sorted(quota.readings, key=_reading_sort_key)
         if narrow:
-            return _render_narrow_backup_readings(ordered, is_zh=is_zh)
-        return _render_wide_backup_readings(ordered, is_zh=is_zh)
+            return _render_narrow_backup_readings(ordered, is_zh=is_zh, now=base_now)
+        return _render_wide_backup_readings(ordered, is_zh=is_zh, now=base_now)
 
     if checking:
         return Text("正在查询额度…" if is_zh else "Checking quota…", style="dim")
@@ -489,12 +490,12 @@ def format_backup_profile_quota(
             line = Text()
             line.append(provider_summary, style="dim")
             line.append("  ")
-            _append_profile_exhaustion_or_ready(line, profile, is_zh=is_zh, now=now)
+            _append_profile_exhaustion_or_ready(line, profile, is_zh=is_zh, now=base_now)
             return line
 
     if profile.exhausted_models:
         line = Text()
-        _append_profile_exhaustion_or_ready(line, profile, is_zh=is_zh, now=now)
+        _append_profile_exhaustion_or_ready(line, profile, is_zh=is_zh, now=base_now)
         return line
 
     return Text(
@@ -506,9 +507,9 @@ def format_backup_profile_quota(
 def _reading_sort_key(row: QuotaReading) -> tuple[int, int, str]:
     """Order `Gemini` before `Claude/GPT`, and longer rolling windows (`7d`) before shorter (`5h`)."""
     pool_lower = row.pool.lower()
-    if pool_lower.startswith("gemini-"):
+    if pool_lower.startswith(("gemini-", "gemini_")):
         family_rank = 0
-    elif pool_lower.startswith("3p-"):
+    elif pool_lower.startswith(("3p-", "3p_", "claude-", "claude_")):
         family_rank = 1
     elif pool_lower in ("codex", "claude"):
         family_rank = 2
@@ -519,24 +520,47 @@ def _reading_sort_key(row: QuotaReading) -> tuple[int, int, str]:
 
 def _display_pool_family(pool: str) -> str:
     """Translate raw provider bucket IDs into concise human model-family labels."""
-    if pool in ("codex", "claude"):
+    low = pool.lower()
+    if low in ("codex", "claude"):
         return ""
-    if pool.startswith("gemini-"):
+    if low.startswith(("gemini-", "gemini_")):
         return "Gemini"
-    if pool.startswith("3p-"):
+    if low.startswith(("3p-", "3p_", "claude-", "claude_")):
         return "Claude/GPT"
     return pool
 
 
-def _format_window_duration(minutes: int | None, *, is_zh: bool) -> str:
-    """Format window duration minutes into readable `7天`/`5小时` or `7d`/`5h` labels."""
+def _format_window_duration(minutes: int | None, *, is_zh: bool, compact: bool = False) -> str:
+    """Format window duration minutes into readable `7 天`/`5 小时` (or `5h` when compact) labels."""
     if not minutes:
         return ""
     if minutes % 1440 == 0:
-        return f"{minutes // 1440}天" if is_zh else f"{minutes // 1440}d"
+        return f"{minutes // 1440} 天" if is_zh else f"{minutes // 1440}d"
     if minutes % 60 == 0:
-        return f"{minutes // 60}小时" if is_zh else f"{minutes // 60}h"
-    return f"{minutes}分钟" if is_zh else f"{minutes}m"
+        hours = minutes // 60
+        return (f"{hours}h" if compact else f"{hours} 小时") if is_zh else f"{hours}h"
+    return (f"{minutes}m" if compact else f"{minutes} 分钟") if is_zh else f"{minutes}m"
+
+
+def _format_reset_runway_clause(
+    resets_at: int | None,
+    *,
+    is_zh: bool,
+    narrow: bool,
+    now: float,
+) -> str:
+    """Format remaining runway and local reset timestamp with zero middle-dot separators."""
+    if not resets_at:
+        return ""
+    stamp = datetime.fromtimestamp(resets_at).strftime("%m-%d %H:%M")
+    if resets_at > now:
+        eta = format_compact_eta_seconds(resets_at - now)
+        if narrow:
+            return f" (距过期 {eta})" if is_zh else f" ({eta} to reset)"
+        return f"(距过期 {eta}, {stamp})" if is_zh else f"({eta} to reset, {stamp})"
+    if narrow:
+        return f" ({stamp} 重置)" if is_zh else f" (reset {stamp})"
+    return f"({stamp} 重置)" if is_zh else f"(reset {stamp})"
 
 
 def _format_reading_amount(row: QuotaReading) -> str:
@@ -565,8 +589,13 @@ def _append_padded(target: Text, content: str, width: int, *, style: str = "") -
         target.append(" " * pad)
 
 
-def _render_wide_backup_readings(ordered: Sequence[QuotaReading], *, is_zh: bool) -> Text:
-    """Render aligned wide-viewport backup quota lines grouped by model family (weekly first)."""
+def _render_wide_backup_readings(
+    ordered: Sequence[QuotaReading],
+    *,
+    is_zh: bool,
+    now: float,
+) -> Text:
+    """Render aligned wide-viewport quota lines grouped by model family (weekly first)."""
     if all(row.unit != "%" for row in ordered):
         line = Text()
         for idx, row in enumerate(ordered):
@@ -589,10 +618,23 @@ def _render_wide_backup_readings(ordered: Sequence[QuotaReading], *, is_zh: bool
             grouped[index_by_family[family]][1].append(row)
 
     has_family = any(family for family, _ in grouped)
-    family_width = 12 if has_family else 0
-    dur0_width = 5 if is_zh else 4
-    bal0_width = 11
-    rst0_width = 19
+    family_width = (
+        max(12, *(display_cell_len(family) + 2 for family, _ in grouped if family))
+        if has_family
+        else 0
+    )
+    col0_Formatted: list[tuple[str, str, str]] = []
+    for _, items in grouped:
+        if len(items) > 1:
+            r0 = items[0]
+            d0 = _format_window_duration(r0.minutes, is_zh=is_zh)
+            a0 = _format_reading_amount(r0)
+            b0 = f"剩余 {a0}" if is_zh else f"{a0} left"
+            rst0 = _format_reset_runway_clause(r0.resets_at, is_zh=is_zh, narrow=False, now=now)
+            col0_Formatted.append((d0, b0, rst0))
+    dur0_width = max((display_cell_len(d) + 1 for d, _, _ in col0_Formatted if d), default=5)
+    bal0_width = max((display_cell_len(b) + 1 for _, b, _ in col0_Formatted), default=11)
+    rst0_width = max((display_cell_len(r) for _, _, r in col0_Formatted), default=19)
 
     out = Text()
     for row_idx, (family, items) in enumerate(grouped):
@@ -606,10 +648,12 @@ def _render_wide_backup_readings(ordered: Sequence[QuotaReading], *, is_zh: bool
             duration = _format_window_duration(row.minutes, is_zh=is_zh)
             amount = _format_reading_amount(row)
             balance = f"剩余 {amount}" if is_zh else f"{amount} left"
-            reset = ""
-            if row.resets_at:
-                stamp = datetime.fromtimestamp(row.resets_at).strftime("%m-%d %H:%M")
-                reset = f"({stamp} 重置)" if is_zh else f"(reset {stamp})"
+            reset = _format_reset_runway_clause(
+                row.resets_at,
+                is_zh=is_zh,
+                narrow=False,
+                now=now,
+            )
 
             if col_idx == 0 and len(items) > 1:
                 if duration:
@@ -625,23 +669,31 @@ def _render_wide_backup_readings(ordered: Sequence[QuotaReading], *, is_zh: bool
     return out
 
 
-def _render_narrow_backup_readings(ordered: Sequence[QuotaReading], *, is_zh: bool) -> Text:
-    """Render one quota window per line (`<= 40` cells) so `375px` viewports never wrap mid-reset."""
+def _render_narrow_backup_readings(
+    ordered: Sequence[QuotaReading],
+    *,
+    is_zh: bool,
+    now: float,
+) -> Text:
+    """Render one quota window per line (`<= 34` cells) so `375px` viewports never wrap mid-reset."""
     out = Text()
     for idx, row in enumerate(ordered):
         if idx:
             out.append("\n")
         family = _display_pool_family(row.pool)
-        duration = _format_window_duration(row.minutes, is_zh=is_zh)
+        duration = _format_window_duration(row.minutes, is_zh=is_zh, compact=True)
         amount = _format_reading_amount(row)
         if family:
             out.append(f"{family} ")
         if duration:
             out.append(f"{duration} ", style="dim")
         out.append(amount, style=_reading_amount_style(row))
-        if row.resets_at:
-            stamp = datetime.fromtimestamp(row.resets_at).strftime("%m-%d %H:%M")
-            reset = f" ({stamp} 重置)" if is_zh else f" (reset {stamp})"
+        if reset := _format_reset_runway_clause(
+            row.resets_at,
+            is_zh=is_zh,
+            narrow=True,
+            now=now,
+        ):
             out.append(reset, style="dim")
     return out
 

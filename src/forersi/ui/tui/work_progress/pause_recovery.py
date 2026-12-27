@@ -62,11 +62,12 @@ from .i18n import (
     COLOR_BLUE,
     COLOR_SKY,
     PauseDiagnostic,
+    display_harness_badge,
     summarize_pause_reason,
     translate,
 )
 from .subworkflow_sessions import InnerSessionSummary, file_stat_signature
-from .team_snapshot import QuotaNoticeSnapshot
+from .team_snapshot import OAuthPoolSummarySnapshot, QuotaNoticeSnapshot
 
 ACTIONABLE_PAUSE_KINDS: tuple[str, ...] = ("quota", "auth", "budget", "deadline", "fault")
 
@@ -593,6 +594,7 @@ def resolve_sidebar_budget_attention(
     root_diag: PauseDiagnostic | None,
     child_diag: PauseDiagnostic | None,
     quota_notices: Sequence[QuotaNoticeSnapshot],
+    oauth_pools: Sequence[OAuthPoolSummarySnapshot] = (),
 ) -> str:
     """Return sidebar attention tag (`'auth'`, `'ready'`, `'action'`, or `''`) for `账号与预算`."""
     for diagnostic in (root_diag, child_diag):
@@ -604,7 +606,25 @@ def resolve_sidebar_budget_attention(
             return "ready" if diagnostic.quota_reset_due else "action"
         if diagnostic.kind in ("budget", "deadline"):
             return "action"
-    if any(not notice.active_fallbacks for notice in quota_notices):
+    for notice in quota_notices:
+        if notice.active_fallbacks:
+            continue
+        badge = display_harness_badge(notice.harness)
+        pool = next(
+            (
+                p
+                for p in oauth_pools
+                if p.harness == notice.harness or display_harness_badge(p.harness) == badge
+            ),
+            None,
+        )
+        if (
+            pool is not None
+            and pool.enabled_count >= 2
+            and pool.healthy_count > 0
+            and not notice.whole_harness
+        ):
+            continue
         return "action"
     return ""
 

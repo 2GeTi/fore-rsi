@@ -134,6 +134,13 @@ def render_overview_view(details: ProgressDetails) -> RenderableType:
     baseline_sig = tuple(
         (key, base.value, base.source.exploration_id) for key, base in sorted(app.baselines.items())
     )
+    acct_sig = (
+        app.team_snapshot.oauth_pools,
+        tuple(
+            (m.workgroup, m.agent, m.account_profile, m.account_label)
+            for m in app.team_snapshot.members
+        ),
+    )
     static_key = (
         app.session_directory,
         is_root,
@@ -144,6 +151,7 @@ def render_overview_view(details: ProgressDetails) -> RenderableType:
         tuple(app.report_paths),
         tuple(items),
         baseline_sig,
+        acct_sig,
         inner_pulse,
         inner_sessions,
         prenode_rows,
@@ -897,8 +905,10 @@ def render_overview_measurements(
                 else None
             )
 
-    metric_col_cap = 28 if avail_width < 96 else 36
-    metric_col_width = min(metric_col_cap, max(18, skel.max_metric_cells))
+    metric_col_cap = 18 if avail_width < 52 else (28 if avail_width < 96 else 36)
+    metric_col_width = min(
+        metric_col_cap, max(14 if avail_width < 52 else 18, skel.max_metric_cells)
+    )
 
     baseline_label_cells = max(
         display_cell_len(f"#{BASELINE_ID}"),
@@ -906,7 +916,7 @@ def render_overview_measurements(
     )
     max_baseline_val_cells = baseline_label_cells
     max_cand_val_cells = 14
-    table_budget = max(44, avail_width - 2)
+    table_budget = max(24, avail_width - 2)
     dash_cell = Text("—", style="dim", no_wrap=True)
 
     conditions: list[_BenchmarkCondition] = []
@@ -945,7 +955,9 @@ def render_overview_measurements(
     cand_col_min_width = min(22, max(14, max_cand_val_cells))
     cand_col_slot = cand_col_min_width + 2  # +2 for inter-column gap
 
-    node_col_width = min(36, max(16, skel.node_label_cells))
+    node_col_cap = 18 if avail_width < 52 else 36
+    node_col_floor = 12 if avail_width < 52 else 16
+    node_col_width = min(node_col_cap, max(node_col_floor, skel.node_label_cells))
     inline_node_labels = skel.inline_node_labels
     stacked_metric_labels = skel.stacked_metric_labels
     items_by_id = skel.items_by_id
@@ -958,6 +970,12 @@ def render_overview_measurements(
     def candidate_columns(cond: _BenchmarkCondition) -> int:
         baseline_span = (baseline_col_width + 2) if cond.baseline_item is not None else 0
         return max(1, (table_budget - (metric_col_width + 2) - baseline_span) // cand_col_slot)
+
+    def columns_fit_pane(cond: _BenchmarkCondition) -> bool:
+        if not cond.candidate_items:
+            return True
+        baseline_span = (baseline_col_width + 2) if cond.baseline_item is not None else 0
+        return (table_budget - (metric_col_width + 2) - baseline_span) >= cand_col_min_width
 
     for cond_idx, cond in enumerate(conditions):
         if cond_idx > 0:
@@ -975,7 +993,7 @@ def render_overview_measurements(
                 continue
         column_chunks = math.ceil(max(1, len(cond.candidate_items)) / candidate_columns(cond))
         row_chunks = math.ceil(max(1, len(cond.metric_rows)) / max_metric_cols)
-        if row_chunks < column_chunks:
+        if not columns_fit_pane(cond) or row_chunks < column_chunks:
             blocks.extend(
                 _render_nodes_as_rows(
                     details,
@@ -1747,7 +1765,7 @@ def append_overview_branch_rows(
                 else " ".join(f"#{pid}" for pid in parents[:2]) + " …"
             )
             meta_parts.append(f"← {lineage}")
-        if owner_badge := compact_node_owner_badge(app, item, max_cells=32):
+        if owner_badge := compact_node_owner_badge(app, item, max_cells=38, include_account=True):
             meta_parts.append(owner_badge)
         if node_sessions := app.node_inner_sessions.get(eid):
             any_live = any(sess.live for sess in node_sessions)

@@ -976,6 +976,23 @@ class LeadCheckerPoolWorkflow[
             saved_name=self.saved_lead_agent_name,
         )
         self.set_saved_lead_agent_name(lead.agent_name)
+        if lead.needs_boundary_seat_account_switch():
+            if not lead.agent_runtime.has_saved_conversation():
+                await lead.apply_pending_seat_account_switch()
+            elif await self.rotate_lead_if_needed(
+                lead,
+                allow_active_worktree_relay=(self.workflow_name == "sidecar-watchdog"),
+                at_node_boundary=True,
+            ):
+                lead = await self.ensure_role_member(
+                    workspace_id,
+                    workgroup_name=self.lead_workgroup_name,
+                    role_cls=self.lead_role_cls,
+                    peer_workgroup_name=self.checker_workgroup_name,
+                    peer_cls=self.checker_role_cls,
+                    saved_name=self.saved_lead_agent_name,
+                )
+                self.set_saved_lead_agent_name(lead.agent_name)
         return cast("LeadT", lead)
 
     async def ensure_checker_member(self, workspace_id: str) -> CheckerT:
@@ -1511,14 +1528,17 @@ class LeadCheckerPoolWorkflow[
                         return False
         effective_reason = relay_reason
         if not force_relay:
+            if not agent.agent_runtime.has_saved_conversation():
+                await agent.apply_pending_seat_account_switch()
             detected_reason = check_boundary_rotation_due(
                 agent,
                 expected_wait_seconds=expected_wait_seconds,
-                at_node_boundary=at_node_boundary,
+                at_node_boundary=True,
             )
             if detected_reason is None:
                 return False
             effective_reason = effective_reason or detected_reason
+        pending_acct_switch = agent.needs_boundary_seat_account_switch()
 
         prior_name = agent.agent_name
         role_name = agent.role_name
@@ -1545,6 +1565,18 @@ class LeadCheckerPoolWorkflow[
         ):
             self.set_saved_lead_agent_name(successor_name)
         workgroup.saved_agent_names[role_name] = successor_name
+        if pending_acct_switch:
+            from forersi.agent_runtimes.session_profiles import bind_member_session_oauth_lease
+
+            await asyncio.to_thread(
+                bind_member_session_oauth_lease,
+                cfg.harness,
+                self.session_directory,
+                workgroup.workgroup_name,
+                successor_name,
+                default_model=cfg.model,
+                allow_idle_ignition=True,
+            )
         self.save_checkpoint()
         self.publish_agent_states()
         return True

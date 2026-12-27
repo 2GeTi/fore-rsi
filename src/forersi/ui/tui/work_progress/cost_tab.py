@@ -48,11 +48,16 @@ from .i18n import (
     COLOR_GREEN,
     COLOR_ROSE,
     COLOR_SKY,
+    collect_session_account_peer_labels,
     compact_author_badge,
     display_harness_badge,
+    format_compact_account_handle,
+    is_multi_account_session,
     localize_workgroup_name,
+    resolve_member_account_label,
 )
 from .resource_status import ResourceTelemetrySnapshot, read_resource_telemetry
+from .team_snapshot import OAuthPoolSummarySnapshot
 
 if TYPE_CHECKING:
     from forersi.config import UiLanguage
@@ -66,6 +71,20 @@ _SHARE_BAR_WIDTH = 10
 _BLOCK_INDENT = "  "
 _MIN_FULL_LABEL_WIDTH = 24
 _MIN_COMPACT_LABEL_WIDTH = 28
+
+
+def _match_oauth_pool_summary(
+    oauth_pools: Sequence[OAuthPoolSummarySnapshot],
+    harness_key: str,
+) -> OAuthPoolSummarySnapshot | None:
+    """Match a `cost_tab` harness key (`antigravity`, `agy`, `claude_code`, ...) to its OAuth pool."""
+    badge = display_harness_badge(harness_key)
+    raw = harness_key.strip().lower()
+    for pool in oauth_pools:
+        p_raw = pool.harness.strip().lower()
+        if p_raw == raw or display_harness_badge(p_raw) == badge:
+            return pool
+    return None
 
 
 @dataclass(frozen=True, slots=True)
@@ -527,11 +546,14 @@ def _build_harness_budget_table(
     *,
     budget: int,
 ) -> RenderableType:
-    """Render per-harness spend, token totals, configured caps, and quota health without clipping."""
+    """Render per-harness spend, concurrent pool count, caps, and per-account relay health."""
     app = details.app
+    is_zh = app.language == "zh"
+    narrow = budget < 64
     budgets = app.task_budgets
     pause_diag = app.current_pause_diagnostic()
     wf_default_h = "antigravity"
+    oauth_pools = getattr(app.team_snapshot, "oauth_pools", ()) or ()
 
     harness_cells: list[Text] = []
     cost_cells: list[Text] = []
@@ -543,6 +565,24 @@ def _build_harness_budget_table(
     for hk in harness_keys:
         u = summary.by_harness.get(hk, TokenUsage())
         hb = budgets.harness_budgets.get(hk)
+        pool = _match_oauth_pool_summary(oauth_pools, hk)
+        badge = display_harness_badge(hk)
+        if pool is not None and pool.enabled_count >= 2:
+            if narrow:
+                h_title = (
+                    f"{badge} ({pool.enabled_count} 号并发)"
+                    if is_zh
+                    else f"{badge} ({pool.enabled_count} acct)"
+                )
+            else:
+                h_title = (
+                    f"{badge} ({pool.enabled_count} 个账号并发)"
+                    if is_zh
+                    else f"{badge} ({pool.enabled_count} accounts)"
+                )
+        else:
+            h_title = badge
+
         cap_parts: list[str] = []
         cap_reached = False
         if hb is not None and hb.cost_budget is not None:
@@ -555,13 +595,49 @@ def _build_harness_budget_table(
                 cap_reached = True
         cap_text = " / ".join(cap_parts) if cap_parts else app.tr("Unlimited")
         live_qn = next(
-            (q for q in app.team_snapshot.quota_notices if q.harness == hk),
+            (
+                q
+                for q in app.team_snapshot.quota_notices
+                if q.harness == hk or display_harness_badge(q.harness) == badge
+            ),
             None,
         )
+        pool_multi = pool is not None and pool.enabled_count >= 2
+        pool_has_healthy = bool(pool is not None and pool.healthy_count > 0)
+        pool_cooling = pool.cooling_count if pool is not None else 0
+        pool_eta = pool.earliest_reset_eta if pool is not None else None
+
         if cap_reached:
             status_cell = Text(
                 f"■ {app.tr('Cap reached')}", style=f"bold {COLOR_AMBER}", no_wrap=True
             )
+        elif (
+            pool_multi
+            and pool_has_healthy
+            and (pool_cooling > 0 or (live_qn is not None and not live_qn.whole_harness))
+        ):
+            assert pool is not None
+            cooled = max(1, pool_cooling)
+            eta_hint = pool_eta or (live_qn.reset_hint if live_qn is not None else None)
+            if narrow:
+                lbl = (
+                    f"● {pool.healthy_count}/{pool.enabled_count} 可用接力"
+                    if is_zh
+                    else f"● {pool.healthy_count}/{pool.enabled_count} relaying"
+                )
+            elif is_zh:
+                eta_bit = f"约 {eta_hint} 重置" if eta_hint else "限流冷却"
+                lbl = (
+                    f"● 正常（{cooled} 号{eta_bit}，"
+                    f"{pool.healthy_count}/{pool.enabled_count} 可用接力）"
+                )
+            else:
+                eta_bit = f"resets {eta_hint}" if eta_hint else "cooling"
+                lbl = (
+                    f"● Healthy ({cooled} {eta_bit}, "
+                    f"{pool.healthy_count}/{pool.enabled_count} relaying)"
+                )
+            status_cell = Text(lbl, style=COLOR_GREEN, no_wrap=True)
         elif live_qn is not None:
             eta_sfx = f" ({live_qn.reset_hint})" if live_qn.reset_hint else ""
             if live_qn.active_fallbacks:
@@ -580,6 +656,14 @@ def _build_harness_budget_table(
             status_cell = Text(
                 f"! {app.tr('Quota out')}{eta_sfx}", style=f"bold {COLOR_AMBER}", no_wrap=True
             )
+        elif pool_multi and pool is not None and pool.healthy_count > 0:
+            if narrow:
+                lbl = f"● {app.tr('Healthy')}"
+            elif is_zh:
+                lbl = f"● 正常（{pool.healthy_count}/{pool.enabled_count} 号并发可用）"
+            else:
+                lbl = f"● Healthy ({pool.healthy_count}/{pool.enabled_count} active)"
+            status_cell = Text(lbl, style=COLOR_GREEN, no_wrap=True)
         else:
             status_cell = Text(f"● {app.tr('Healthy')}", style=COLOR_GREEN, no_wrap=True)
 
@@ -592,7 +676,7 @@ def _build_harness_budget_table(
                 no_wrap=True,
             )
         tok_str = format_token_count(u.total_tokens)
-        harness_cells.append(Text(display_harness_badge(hk), style="bold", no_wrap=True))
+        harness_cells.append(Text(h_title, style="bold", no_wrap=True))
         cost_cells.append(cost_cell)
         tok_cells.append(Text(tok_str, no_wrap=True))
         cap_cells.append(Text(cap_text, style="dim" if not cap_parts else "", no_wrap=True))
@@ -816,11 +900,19 @@ def _render_collapsible_members(
 ) -> list[RenderableType]:
     """Render a clickable `Members` toggle and adaptive rigid-numeric per-agent breakdown."""
     app = details.app
+    multi_account = is_multi_account_session(app)
+    peer_labels = collect_session_account_peer_labels(app)
+    member_accounts: dict[tuple[str, str], str] = {}
+    for member in summary.members:
+        if raw_acct := resolve_member_account_label(app, member.workgroup, member.agent):
+            member_accounts[(member.workgroup, member.agent)] = raw_acct
+    show_account_col = multi_account or bool(member_accounts)
+
     header, expanded = details.collapsible_section_heading(
         app.tr("Members"),
         section_key="cost:by_member",
         subtitle=str(len(summary.members)),
-        default_expanded=False,
+        default_expanded=multi_account,
     )
     if not expanded:
         return [header]
@@ -844,11 +936,25 @@ def _render_collapsible_members(
 
     usages = [m.usage for m in ordered]
     role_cells = [Text(localize_role_noun(m.role, app.language), no_wrap=True) for m in ordered]
+    acct_cells: list[Text] = []
+    for member in ordered:
+        raw_acct = member_accounts.get((member.workgroup, member.agent), "")
+        acct_txt = (
+            format_compact_account_handle(raw_acct, max_cells=20, peer_labels=peer_labels)
+            if raw_acct
+            else ""
+        )
+        acct_cells.append(
+            Text(acct_txt, style=COLOR_SKY, no_wrap=True)
+            if acct_txt
+            else Text("—", style="dim", no_wrap=True)
+        )
     model_strings: list[str] = []
     for member in ordered:
         model_text = ", ".join(member.models) or "—"
         if member.harness:
-            model_text = f"{member.harness}/{model_text}" if model_text != "—" else member.harness
+            h_short = display_harness_badge(member.harness)
+            model_text = f"{h_short}/{model_text}" if model_text != "—" else h_short
         model_strings.append(model_text)
     model_cells = [Text(ms, style="dim", no_wrap=True) for ms in model_strings]
     calls_cells = [Text(f"{u.turns:,}", style="dim", no_wrap=True) for u in usages]
@@ -857,6 +963,7 @@ def _render_collapsible_members(
 
     h_member = app.tr("Member")
     h_role = app.tr("Role")
+    h_acct = app.tr("Account")
     h_share = app.tr("Share")
     h_model = app.tr("Model")
     h_calls = app.tr("Calls")
@@ -870,9 +977,14 @@ def _render_collapsible_members(
         1,
     )
     nat_role_w = max(display_cell_len(h_role), *(c.cell_len for c in role_cells), 1)
+    nat_acct_w = (
+        max(display_cell_len(h_acct), *(c.cell_len for c in acct_cells), 1)
+        if show_account_col
+        else 0
+    )
     nat_model_w = max(display_cell_len(h_model), *(c.cell_len for c in model_cells), 1)
 
-    # Profile 1: Full 7-column desktop table (`Member | Role | Share | Model | Calls | Total | Est. cost`).
+    # Profile 1: Full desktop table (`Member | Role | [Account |] Share | Model | Calls | Total | Est. cost`).
     full_share_col = _RigidColumn(
         h_share,
         [
@@ -895,12 +1007,13 @@ def _render_collapsible_members(
     w_calls = calls_col.resolved_width()
     w_total = total_col.resolved_width()
     w_cost = cost_col.resolved_width()
-    rigid_four = w_share_full + w_calls + w_total + w_cost
+    rigid_sum = w_share_full + w_calls + w_total + w_cost + nat_acct_w
+    num_gaps = 7 if show_account_col else 6
 
     min_model_w = min(nat_model_w, 18)
-    min_member_desktop_w = min(nat_member_w, 22)
+    min_member_desktop_w = min(nat_member_w, 20 if show_account_col else 22)
     for gap in (2, 1):
-        text_rem = budget - rigid_four - gap * 6
+        text_rem = budget - rigid_sum - gap * num_gaps
         if text_rem >= nat_role_w + min_model_w + min_member_desktop_w:
             role_w = nat_role_w
             rem_two = text_rem - role_w
@@ -934,36 +1047,39 @@ def _render_collapsible_members(
             )
             table.add_column(h_member, width=eff_member_w, no_wrap=True, overflow="ellipsis")
             table.add_column(h_role, width=role_w, no_wrap=True, overflow="ellipsis")
+            if show_account_col:
+                table.add_column(h_acct, width=nat_acct_w, no_wrap=True)
             table.add_column(h_share, width=w_share_full, no_wrap=True)
             table.add_column(h_model, width=model_w, no_wrap=True, overflow="ellipsis")
             table.add_column(h_calls, width=w_calls, justify="right", no_wrap=True)
             table.add_column(h_total, width=w_total, justify="right", no_wrap=True)
             table.add_column(h_cost, width=w_cost, justify="right", no_wrap=True)
-            for lbl, r_cell, sh_cell, m_cell, cl_cell, tk_cell, cs_cell in zip(
-                fitted_labels,
-                role_cells,
-                full_share_col.cells,
-                model_cells,
-                calls_cells,
-                tok_cells,
-                cost_cells,
-                strict=True,
+            for idx, (lbl, r_cell, sh_cell, m_cell, cl_cell, tk_cell, cs_cell) in enumerate(
+                zip(
+                    fitted_labels,
+                    role_cells,
+                    full_share_col.cells,
+                    model_cells,
+                    calls_cells,
+                    tok_cells,
+                    cost_cells,
+                    strict=True,
+                )
             ):
-                table.add_row(
+                row_items: list[RenderableType] = [
                     Text(lbl, style=f"bold {COLOR_BLUE}", no_wrap=True),
                     r_cell,
-                    sh_cell,
-                    m_cell,
-                    cl_cell,
-                    tk_cell,
-                    cs_cell,
-                )
+                ]
+                if show_account_col:
+                    row_items.append(acct_cells[idx])
+                row_items.extend((sh_cell, m_cell, cl_cell, tk_cell, cs_cell))
+                table.add_row(*row_items)
             return [header, MaxWidthBlock(table, max_width=avail_width, indent=_BLOCK_INDENT)]
 
-    # Profile 2: Medium-narrow single-row 4-column table (`Member | Share | Tokens | Est. cost`).
+    # Profile 2: Medium-narrow single-row table (`Member | [Account |] Share | Tokens | Est. cost`).
     min_seat_member_w = min(
         nat_member_w,
-        max(21, max((display_cell_len(m.agent) for m in ordered), default=12)),
+        max(18, max((display_cell_len(m.agent) for m in ordered), default=12)),
     )
     for bar_w in (5, 3):
         share_cells = [
@@ -976,11 +1092,16 @@ def _render_collapsible_members(
             )
             for u in usages
         ]
-        compact_right = [
-            _RigidColumn(h_share, share_cells, justify="left"),
-            _RigidColumn(app.tr("Tokens"), tok_cells, justify="right"),
-            _RigidColumn(h_cost, cost_cells, justify="right"),
-        ]
+        compact_right: list[_RigidColumn] = []
+        if show_account_col:
+            compact_right.append(_RigidColumn(h_acct, acct_cells, justify="left"))
+        compact_right.extend(
+            (
+                _RigidColumn(h_share, share_cells, justify="left"),
+                _RigidColumn(app.tr("Tokens"), tok_cells, justify="right"),
+                _RigidColumn(h_cost, cost_cells, justify="right"),
+            )
+        )
         compact_widths = [c.resolved_width() for c in compact_right]
         rem_member = budget - sum(compact_widths) - len(compact_right)
         if rem_member >= min_seat_member_w:
@@ -1008,14 +1129,27 @@ def _render_collapsible_members(
             )
             return [header, MaxWidthBlock(body, max_width=avail_width, indent=_BLOCK_INDENT)]
 
-    # Profile 3: Ultra-narrow (`375px`) 2-line aligned rows keeping seat suffixes and all numbers intact.
-    narrow_member_cells = [
-        ProseText(
-            _format_member_label(m.workgroup, m.agent, app.language, max_cells=budget),
-            style=f"bold {COLOR_BLUE}",
+    # Profile 3: Ultra-narrow (`375px`) 2-line aligned rows keeping seat suffixes, `@account`, and all numbers intact.
+    narrow_member_cells: list[ProseText] = []
+    for m in ordered:
+        raw_acct = member_accounts.get((m.workgroup, m.agent), "")
+        acct_chip = (
+            format_compact_account_handle(
+                raw_acct,
+                max_cells=min(16, max(9, budget // 2)),
+                peer_labels=peer_labels,
+            )
+            if raw_acct
+            else ""
         )
-        for m in ordered
-    ]
+        name_budget = max(10, budget - display_cell_len(acct_chip) - 2) if acct_chip else budget
+        lbl_str = _format_member_label(m.workgroup, m.agent, app.language, max_cells=name_budget)
+        cell_line = ProseText()
+        cell_line.append(lbl_str, style=f"bold {COLOR_BLUE}")
+        if acct_chip:
+            cell_line.append(f"  {acct_chip}", style=COLOR_SKY)
+        narrow_member_cells.append(cell_line)
+
     body = _build_two_line_usage_rows(
         tr=app.tr,
         label_header=h_member,

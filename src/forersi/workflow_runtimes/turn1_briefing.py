@@ -438,8 +438,7 @@ def build_agent_compaction_note(agent: BaseAgent, *, max_bytes: int | None = Non
     refs = list(agent.compaction_reanchor_paths())
     if refs:
         blocks.append(
-            "Session reference files on disk (open as needed): "
-            + ", ".join(f"`{p}`" for p in refs)
+            "Session reference files on disk (open as needed): " + ", ".join(f"`{p}`" for p in refs)
         )
     combined = "\n\n".join(blocks)
     return utf8_clip(combined, max_bytes) if (max_bytes and max_bytes > 0) else combined
@@ -515,6 +514,13 @@ def check_boundary_rotation_due(
     )
     if agent.role_name == "Checker" or any(blocked) or agent.state.value in ("retired", "failed"):
         return None
+    if (
+        at_node_boundary
+        and not agent.active_usage_node_ids()
+        and rt.has_saved_conversation()
+        and agent.needs_boundary_seat_account_switch()
+    ):
+        return "seat_account_switch"
     decision = agent.evaluate_window_lifecycle_decision(
         expected_wait_seconds=expected_wait_seconds,
         at_node_boundary=at_node_boundary,

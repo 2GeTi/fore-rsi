@@ -92,7 +92,10 @@ from forersi.workflow_runtimes.skills import (
     session_skills_root,
     snapshot_session_skills,
 )
-from forersi.workflow_runtimes.turn1_briefing import HandoffSection
+from forersi.workflow_runtimes.turn1_briefing import (
+    HandoffSection,
+    has_pending_turn1_briefing,
+)
 from forersi.workflow_runtimes.types import BASELINE_ID, RoleActivityKind
 from forersi.workflow_runtimes.workspace_provisioning import (
     prune_git_common_dir,
@@ -2488,7 +2491,7 @@ class BaseWorkflow(ABC):
                     canonical_harness_name(cfg.harness),
                     cfg.model,
                 )
-                reload_needed = runtime.sync_profile_reload_if_needed()
+                runtime.sync_profile_reload_if_needed()
                 is_entry_or_coord = runtime.is_entry_pane or agent.role_name == "Coordinator"
                 if agent.state == AgentState.QUOTA_EXHAUSTED and pair_healthy:
                     await agent.set_state(
@@ -2496,24 +2499,14 @@ class BaseWorkflow(ABC):
                     )
                     badge_recovered = True
                 if (
-                    reload_needed
-                    and pair_healthy
+                    pair_healthy
                     and is_entry_or_coord
                     and not runtime.dormant
                     and not runtime.headless_active
-                    and not runtime.is_operator_turn_busy()
-                    and not agent.foreground_turn_lock.locked()
                 ):
-                    latest_in = await runtime.latest_operator_input_unix_ms()
-                    recently_typing = (
-                        latest_in is not None and (time.time() * 1000.0 - float(latest_in)) < 5000.0
-                    )
-                    if not recently_typing:
-                        with suppress(OSError, RuntimeError, ValueError):
-                            if await runtime.reconnect(
-                                initial_state=self.effective_sidebar_state(agent)
-                            ):
-                                reloaded_idle_pane = True
+                    with suppress(OSError, RuntimeError, ValueError):
+                        if await self._reconcile_idle_entry_or_coordinator_account(agent):
+                            reloaded_idle_pane = True
 
         subworkflow_recovered = False
         for child in tuple(self.active_subworkflows.values()):
@@ -2765,6 +2758,73 @@ class BaseWorkflow(ABC):
             )
         return snapshot_dirty
 
+    COURTESY_OPERATOR_TYPING_QUIET_MS: ClassVar[float] = 12_000.0
+
+    async def _is_operator_typing_active(self, agent: BaseAgent) -> bool:
+        """Return `True` when a human operator typed in `agent`'s live pane within the quiet window."""
+        runtime = agent.agent_runtime
+        if runtime.closed or runtime.dormant or runtime.headless_active:
+            return False
+        latest_in_ms = await runtime.latest_operator_input_unix_ms()
+        editor_ms = getattr(runtime, "last_editor_change_unix_ms", None)
+        if isinstance(editor_ms, int | float) and not isinstance(editor_ms, bool) and editor_ms > 0:
+            latest_in_ms = (
+                max(int(latest_in_ms), int(editor_ms)) if latest_in_ms is not None else int(editor_ms)
+            )
+        if latest_in_ms is None or latest_in_ms <= 0:
+            return False
+        now_ms = time.time() * 1000.0
+        if (now_ms - float(latest_in_ms)) >= self.COURTESY_OPERATOR_TYPING_QUIET_MS:
+            return False
+        latest_transcript_ms = 0.0
+        for path in runtime.conversation_files():
+            with suppress(OSError):
+                latest_transcript_ms = max(latest_transcript_ms, path.stat().st_mtime * 1000.0)
+        return not (
+            latest_transcript_ms > 0.0 and float(latest_in_ms) <= (latest_transcript_ms - 250.0)
+        )
+
+    async def _reconcile_idle_entry_or_coordinator_account(self, agent: BaseAgent) -> bool:
+        """Switch or refresh an idle `Coordinator` account with input courtesy and 4D heritage."""
+        runtime = agent.agent_runtime
+        if (
+            runtime.closed
+            or (self.standby and runtime.dormant)
+            or agent.foreground_turn_lock.locked()
+            or runtime.turn_active
+            or runtime.is_operator_turn_busy()
+            or bool(getattr(agent, "operator_rotation_in_flight", False))
+            or bool(getattr(agent, "_account_switch_rotation_in_flight", False))
+        ):
+            return False
+
+        pane_live = not runtime.dormant and runtime.has_live_pane_process()
+        if pane_live and (
+            has_pending_turn1_briefing(agent)
+            or getattr(runtime, "pending_missing_session_briefing_reason", None) is not None
+        ):
+            if await self._is_operator_typing_active(agent):
+                return False
+            return await agent.dispatch_pending_entry_handoff_if_needed()
+
+        needs_acct_switch = agent.needs_boundary_seat_account_switch()
+        if needs_acct_switch:
+            if await self._is_operator_typing_active(agent):
+                return False
+            if runtime.has_saved_conversation():
+                return await agent.execute_account_switch_rotation()
+            switched = await agent.apply_pending_seat_account_switch()
+            if runtime.sync_profile_reload_if_needed():
+                await agent.refresh_tools_if_needed()
+                return True
+            return switched
+
+        if runtime.sync_profile_reload_if_needed():
+            if await self._is_operator_typing_active(agent):
+                return False
+            return await agent.refresh_tools_if_needed()
+        return False
+
     async def poll_operator_chat_lifecycle(self) -> None:
         """Sync operator chat watermarks, live member tool-call step badges, and confirmed rotations."""
         if self.storage_abandoned or self.shutting_down:
@@ -2781,20 +2841,14 @@ class BaseWorkflow(ABC):
         states_dirty = False
         for group in tuple(self.workgroups.values()):
             for agent in tuple(group.agents.values()):
-                if (
-                    not agent.agent_runtime.operator_chat_owned
-                    or agent.agent_runtime.closed
-                    or (self.standby and agent.agent_runtime.dormant)
-                ):
+                if agent.agent_runtime.closed or (self.standby and agent.agent_runtime.dormant):
                     continue
-                if (
-                    agent.agent_runtime.sync_profile_reload_if_needed()
-                    and not agent.foreground_turn_lock.locked()
-                    and not agent.agent_runtime.is_operator_turn_busy()
-                ):
+                if agent.agent_runtime.operator_chat_owned or agent.role_name == "Coordinator":
                     with suppress(OSError, ValueError, RuntimeError):
-                        await agent.refresh_tools_if_needed()
-                        states_dirty = True
+                        if await self._reconcile_idle_entry_or_coordinator_account(agent):
+                            states_dirty = True
+                if not agent.agent_runtime.operator_chat_owned:
+                    continue
                 files = agent.agent_runtime.conversation_files()
                 sig = tuple(
                     (str(path), st[0], st[1])

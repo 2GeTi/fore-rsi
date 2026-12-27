@@ -8,7 +8,7 @@ from __future__ import annotations
 import json
 import re
 import time
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
 from typing import Any, Literal
@@ -16,7 +16,11 @@ from typing import Any, Literal
 from rich.cells import cell_len
 from rich.text import Text
 
-from forersi.agent_runtimes.account_profiles import extract_quota_reset_hint
+from forersi.agent_runtimes.account_profiles import (
+    extract_quota_reset_hint,
+    match_seat_assignment,
+    normalize_member_base_seat,
+)
 from forersi.agent_runtimes.saved_transcript import normalize_model_and_effort
 from forersi.agent_runtimes.usage_store import (
     infer_role_name,
@@ -63,20 +67,25 @@ __all__ = [
     "PauseDiagnostic",
     "classify_measurement_gain",
     "clean_model_label",
+    "collect_session_account_peer_labels",
     "compact_author_badge",
     "compact_metric_unit",
     "compact_model_badge",
     "compact_node_owner_badge",
     "display_harness_badge",
+    "format_compact_account_handle",
     "format_model_effort_badge",
     "gain_tier",
     "gain_tier_styles",
+    "is_multi_account_session",
     "localize_knowledge_category",
     "localize_system_summary",
     "localize_workgroup_name",
     "measurement_parent_gains",
+    "resolve_member_account_label",
     "resolve_node_agent_role",
     "resolve_node_display_color",
+    "resolve_node_role_account",
     "resolve_node_role_model",
     "summarize_pause_reason",
     "translate",
@@ -538,26 +547,51 @@ def compact_node_owner_badge(
     item: ExplorationItem | None,
     *,
     max_cells: int = 28,
+    include_account: bool = False,
 ) -> str:
-    """Format a workflow-neutral `author  model` badge (`explorer-1  carbon`, `exp-8-2 carbon`)."""
+    """Format a workflow-neutral `author [@account] model` badge (`explorer-1 @shiwe…0311 carbon`)."""
     if max_cells <= 0:
         return ""
     author = resolve_node_author_name(item)
     raw_model = resolve_node_role_model(app, item, "explorer")
     model_tag = compact_model_badge(raw_model, max_cells=min(16, max(6, max_cells)))
-    if author and model_tag:
+    acct_chip = ""
+    if include_account and is_multi_account_session(app):
+        raw_acct = resolve_node_role_account(app, item, "explorer")
+        if raw_acct:
+            peers = collect_session_account_peer_labels(app)
+            acct_chip = format_compact_account_handle(
+                raw_acct,
+                max_cells=min(15, max(8, max_cells // 2)),
+                peer_labels=peers,
+            )
+    author_with_acct = f"{author} {acct_chip}".strip() if acct_chip else author
+    if author_with_acct and model_tag:
         for sep in ("  ", " "):
-            full = f"{author}{sep}{model_tag}"
+            full = f"{author_with_acct}{sep}{model_tag}"
             if cell_len(full) <= max_cells:
                 return full
-        semantic_author = _semantic_short_author(author)
-        if semantic_author != author:
+        semantic_base = _semantic_short_author(author) if author else ""
+        semantic_author = f"{semantic_base} {acct_chip}".strip() if acct_chip else semantic_base
+        if semantic_author != author_with_acct:
             for sep in ("  ", " "):
                 cand = f"{semantic_author}{sep}{model_tag}"
                 if cell_len(cand) <= max_cells:
                     return cand
+        if acct_chip and author and max_cells >= 16:
+            tight_acct = format_compact_account_handle(
+                resolve_node_role_account(app, item, "explorer"),
+                max_cells=max(
+                    8, min(11, max_cells - cell_len(semantic_base) - cell_len(model_tag) - 2)
+                ),
+                peer_labels=collect_session_account_peer_labels(app),
+            )
+            if tight_acct:
+                cand_tight = f"{semantic_base} {tight_acct} {model_tag}"
+                if cell_len(cand_tight) <= max_cells:
+                    return cand_tight
         if max_cells >= 9:
-            author_ref = semantic_author if cell_len(semantic_author) < cell_len(author) else author
+            author_ref = semantic_base if cell_len(semantic_base) < cell_len(author) else author
             min_author = min(cell_len(author_ref), 5)
             model_budget = min(cell_len(model_tag), max(4, max_cells - 1 - min_author))
             short_model = compact_model_badge(raw_model, max_cells=model_budget)
@@ -569,14 +603,278 @@ def compact_node_owner_badge(
                 and cell_len(f"{short_author} {short_model}") <= max_cells
             ):
                 return f"{short_author} {short_model}"
-        if cell_len(semantic_author) <= max_cells:
-            return semantic_author
+        if cell_len(semantic_base) <= max_cells:
+            return semantic_base
         return compact_author_badge(author, max_cells=max_cells)
-    if author:
+    if author_with_acct:
+        if cell_len(author_with_acct) <= max_cells:
+            return author_with_acct
         return compact_author_badge(author, max_cells=max_cells)
     if model_tag:
         return compact_model_badge(raw_model, max_cells=max_cells)
     return ""
+
+
+def format_compact_account_handle(
+    raw_label: str | None,
+    *,
+    max_cells: int = 16,
+    peer_labels: Sequence[str] = (),
+) -> str:
+    """Format an `@account` badge preserving distinguishing tails on shared-prefix emails.
+
+    Keeps full `@local` stems whenever they fit `max_cells` (for example `@shiweijie0311` vs
+    `@shiweijie266`), and falls back to peer-aware suffix-preserving middle ellipsis
+    (`@shiwe…0311`, `@shiwei…266`, `@silvwr…944`) without dangling punctuation or wide-glyph overflow.
+    """
+    cleaned = (raw_label or "").strip()
+    if not cleaned or max_cells < 4:
+        return ""
+    if cleaned.startswith("API "):
+        key_body = cleaned.removeprefix("API ").strip()
+        full_api = f"API {key_body}" if key_body else "API"
+        if cell_len(full_api) <= max_cells:
+            return full_api
+        tail = key_body[-4:] if len(key_body) >= 4 else key_body
+        short_api = f"key…{tail}" if tail else "API"
+        return (
+            short_api
+            if cell_len(short_api) <= max_cells
+            else _truncate_badge_cells(short_api, max_cells)
+        )
+
+    stripped_self = cleaned.lstrip("@")
+    local_part, has_at, domain_part = stripped_self.partition("@")
+    peers = [
+        p.strip().lstrip("@")
+        for p in peer_labels
+        if p and p.strip() and p.strip().lstrip("@").lower() != stripped_self.lower()
+    ]
+    same_local_diff_domain = bool(
+        has_at
+        and local_part
+        and domain_part
+        and any(
+            p_has_at
+            and p_local.lower() == local_part.lower()
+            and p_dom.lower() != domain_part.lower()
+            for p_local, p_has_at, p_dom in (peer.partition("@") for peer in peers)
+        )
+    )
+    if same_local_diff_domain:
+        dom_head = domain_part.split(".", 1)[0] or domain_part
+        stem = f"{local_part}@{dom_head}"
+        prefix_at = ""
+    else:
+        stem = local_part if (has_at and local_part) else stripped_self
+        prefix_at = "@"
+
+    full_badge = f"{prefix_at}{stem}"
+    if cell_len(full_badge) <= max_cells:
+        return full_badge
+
+    budget = max_cells - len(prefix_at)
+    if budget <= 3:
+        return _truncate_badge_cells(full_badge, max_cells)
+
+    # Measure trailing digits and shared-prefix divergence against sibling accounts in the pool.
+    trailing_digits = 0
+    for ch in reversed(stem):
+        if ch.isdigit():
+            trailing_digits += 1
+        else:
+            break
+    peer_stems = [
+        (p.partition("@")[0] if ("@" in p and not same_local_diff_domain) else p) for p in peers
+    ]
+    max_diverge_tail = 0
+    stem_low = stem.lower()
+    for p_stem in peer_stems:
+        p_low = p_stem.lower()
+        common_len = 0
+        for a_ch, b_ch in zip(stem_low, p_low, strict=False):
+            if a_ch != b_ch:
+                break
+            common_len += 1
+        if common_len >= 3 and common_len < len(stem):
+            max_diverge_tail = max(max_diverge_tail, len(stem) - common_len)
+
+    desired_tail = max(trailing_digits, max_diverge_tail, min(3, budget // 3))
+    max_tail_budget = max(2, budget - 3)
+    keep_tail_cells = min(max_tail_budget, max(2, desired_tail)) if budget >= 5 else 1
+    tail_str = _take_suffix_by_cells(stem, keep_tail_cells).lstrip("._-/ ")
+    if not tail_str:
+        tail_str = _take_suffix_by_cells(stem, max(1, keep_tail_cells))
+
+    head_budget = max(1, budget - 1 - cell_len(tail_str))
+    head_str = _take_prefix_by_cells(stem, head_budget).rstrip("._-/ ")
+    if not head_str:
+        head_str = _take_prefix_by_cells(stem, max(1, head_budget))
+
+    candidate = f"{prefix_at}{head_str}…{tail_str}"
+    if cell_len(candidate) <= max_cells:
+        return candidate
+    return _truncate_badge_cells(candidate, max_cells)
+
+
+def _take_prefix_by_cells(text: str, max_cells: int) -> str:
+    """Return the longest prefix of `text` fitting within `max_cells` terminal columns."""
+    out: list[str] = []
+    used = 0
+    for ch in text:
+        w = cell_len(ch)
+        if used + w > max_cells:
+            break
+        out.append(ch)
+        used += w
+    return "".join(out)
+
+
+def _take_suffix_by_cells(text: str, max_cells: int) -> str:
+    """Return the longest suffix of `text` fitting within `max_cells` terminal columns."""
+    out: list[str] = []
+    used = 0
+    for ch in reversed(text):
+        w = cell_len(ch)
+        if used + w > max_cells:
+            break
+        out.append(ch)
+        used += w
+    out.reverse()
+    return "".join(out)
+
+
+def is_multi_account_session(app: Any) -> bool:
+    """Return `True` when `app`'s viewed session uses a 2+ account pool or multiple bound profiles."""
+    team_snapshot = getattr(app, "team_snapshot", None)
+    if team_snapshot is None:
+        return False
+    oauth_pools = getattr(team_snapshot, "oauth_pools", ()) or ()
+    if any(
+        getattr(pool, "enabled_count", 0) >= 2
+        or len({pid for _, pid in getattr(pool, "seat_bindings", ()) if pid}) >= 2
+        for pool in oauth_pools
+    ):
+        return True
+    distinct_profiles = {
+        m.account_profile
+        for m in getattr(team_snapshot, "members", ())
+        if getattr(m, "account_profile", None)
+    }
+    return len(distinct_profiles) >= 2
+
+
+def collect_session_account_peer_labels(app: Any) -> tuple[str, ...]:
+    """Collect all distinct account labels across enabled OAuth pools, pins, and team members."""
+    labels: list[str] = []
+    seen: set[str] = set()
+    team_snapshot = getattr(app, "team_snapshot", None)
+    if team_snapshot is None:
+        return ()
+    for pool in getattr(team_snapshot, "oauth_pools", ()) or ():
+        id_to_lbl: dict[str, str] = {}
+        for pid, lbl in getattr(pool, "enabled_profiles", ()):
+            clean = str(lbl or "").strip()
+            if pid and clean:
+                id_to_lbl[str(pid).strip()] = clean
+            if clean and clean.lower() not in seen:
+                seen.add(clean.lower())
+                labels.append(clean)
+        for _, assigned_pid in getattr(pool, "assignments", ()):
+            cand = id_to_lbl.get(str(assigned_pid or "").strip()) or str(assigned_pid or "").strip()
+            if cand and cand.lower() not in seen:
+                seen.add(cand.lower())
+                labels.append(cand)
+    for member in getattr(team_snapshot, "members", ()):
+        clean = str(getattr(member, "account_label", "") or "").strip()
+        if clean and clean.lower() not in seen:
+            seen.add(clean.lower())
+            labels.append(clean)
+    return tuple(labels)
+
+
+def resolve_member_account_label(
+    app: Any,
+    workgroup_name: str | None,
+    agent_name: str | None,
+) -> str:
+    """Resolve `(workgroup_name, agent_name)`'s bound account label across rotations and sidecars."""
+    raw_ag = (agent_name or "").strip()
+    if not raw_ag:
+        return ""
+    wg_from_ag, bare_ag = split_member_reference(raw_ag)
+    raw_wg = (workgroup_name or "").strip()
+    _, tail_wg = split_member_reference(raw_wg)
+    effective_wg = tail_wg or raw_wg or wg_from_ag
+    clean_group, clean_agent, base_agent, base_full_seat = normalize_member_base_seat(
+        effective_wg,
+        bare_ag or raw_ag,
+    )
+
+    team_snapshot = getattr(app, "team_snapshot", None)
+    if team_snapshot is None:
+        return ""
+    base_match = ""
+    for member in getattr(team_snapshot, "members", ()):
+        m_label = str(getattr(member, "account_label", "") or "").strip()
+        if not m_label:
+            continue
+        m_wg = str(getattr(member, "workgroup", "") or "").strip()
+        m_ag = str(getattr(member, "agent", "") or "").strip()
+        if m_ag == (bare_ag or raw_ag) and (not clean_group or m_wg.lower() == clean_group):
+            return m_label
+        _, _, m_base_ag, m_base_full = normalize_member_base_seat(m_wg, m_ag)
+        if (m_base_full == base_full_seat or (not clean_group and m_base_ag == base_agent)) and (
+            not base_match or getattr(member, "state", "") != "retired"
+        ):
+            base_match = m_label
+    if base_match:
+        return base_match
+
+    for pool in getattr(team_snapshot, "oauth_pools", ()) or ():
+        label_by_id = dict(getattr(pool, "enabled_profiles", ()))
+        seat_bindings = dict(getattr(pool, "seat_bindings", ()))
+        for cand_key in (
+            f"{clean_group}/{clean_agent}" if clean_group else clean_agent,
+            base_full_seat,
+            clean_agent,
+            base_agent,
+        ):
+            if cand_key and (pid := seat_bindings.get(cand_key)):
+                return label_by_id.get(pid, pid)
+        assignments = dict(getattr(pool, "assignments", ()))
+        if assigned_tok := match_seat_assignment(
+            assignments,
+            clean_group=clean_group,
+            clean_agent=clean_agent,
+            base_agent=base_agent,
+            base_full_seat=base_full_seat,
+        ):
+            return label_by_id.get(assigned_tok, assigned_tok)
+    return ""
+
+
+def resolve_node_role_account(
+    app: Any,
+    item: ExplorationItem | None,
+    role: Literal["explorer", "checker", "experimenter"],
+) -> str:
+    """Resolve the account label bound to `item`'s `explorer`, `checker`, or `experimenter`."""
+    if item is None or (role == "explorer" and item.reused_from):
+        return ""
+    raw_agent = {
+        "explorer": item.explorer_name,
+        "checker": item.checker_name,
+        "experimenter": item.experimenter_name,
+    }[role]
+    if not raw_agent:
+        return ""
+    default_wg = {
+        "explorer": item.workgroup_name or "explorers",
+        "checker": "checkers",
+        "experimenter": "experimenters",
+    }[role]
+    return resolve_member_account_label(app, default_wg, raw_agent)
 
 
 def resolve_node_role_model(
@@ -789,7 +1087,10 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Est. cost": "估算成本",
     "Members": "按成员查看",
     "Member": "成员",
+    "Account": "账号",
     "Harness": "运行后端",
+    "{count} accounts": "{count} 个账号并发",
+    "Pool relay active": "局部限流已接力",
     "{tokens} tok": "{tokens} Token",
     "Click for cost & usage details": "点击查看成本与用量明细",
     "Proposal": "节点方案",

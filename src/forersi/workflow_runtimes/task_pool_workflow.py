@@ -2128,6 +2128,26 @@ class BaseCoordinatorAgent(BaseAgent):
             ),
         )
 
+    def build_account_switch_handoff_briefing(self) -> Turn1Briefing:
+        """Include both `shared/operator_intent.md` and `coordinator_register.md` on account switch."""
+        return self.build_coordinator_handoff_briefing()
+
+    async def execute_account_switch_rotation(
+        self,
+        *,
+        dispatch_anchor_turn: bool | None = None,
+    ) -> bool:
+        """ Coordinate cross-account rotation with `operator_rotation_in_flight` mutual exclusion."""
+        if self.operator_rotation_in_flight or self.workflow.shutting_down:
+            return False
+        self.operator_rotation_in_flight = True
+        try:
+            return await super().execute_account_switch_rotation(
+                dispatch_anchor_turn=dispatch_anchor_turn,
+            )
+        finally:
+            self.operator_rotation_in_flight = False
+
     async def execute_operator_confirmed_rotation(self) -> bool:
         """Archive the degraded Coordinator transcript, rebind in place, and deliver Class-1 heritage.
 

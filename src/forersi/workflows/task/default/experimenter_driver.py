@@ -385,6 +385,15 @@ class ExperimentLeaseTable:
                     )
                     state = ExperimenterStep.CHECK_EXPERIMENTS
                     continue
+                if agent is not None and agent.needs_boundary_seat_account_switch():
+                    if agent.agent_runtime.has_saved_conversation():
+                        agent = await self._rotate_worker_agent_if_needed(
+                            worker_index,
+                            agent,
+                            at_node_boundary=True,
+                        )
+                    if agent is not None:
+                        await agent.apply_pending_seat_account_switch()
                 while self.fifo_queue:
                     head = self.fifo_queue[0]
                     try:
@@ -3087,6 +3096,7 @@ class ExperimentLeaseTable:
                 (agent.specialty, cfg.skills, cfg.knowledge),
             )
             has_owned = any(lease.owner == prior_short for lease in self.active_leases.values())
+            pending_acct_switch = not has_owned and agent.needs_boundary_seat_account_switch()
             briefing = self._build_lease_handoff_briefing(agent) if has_owned else None
             successor_name = await retire_agent_onto_successor_seat(
                 agent,
@@ -3099,6 +3109,18 @@ class ExperimentLeaseTable:
             for lease in self.active_leases.values():
                 if lease.owner == prior_short:
                     lease.owner = successor_name
+            if pending_acct_switch:
+                from forersi.agent_runtimes.session_profiles import bind_member_session_oauth_lease
+
+                await asyncio.to_thread(
+                    bind_member_session_oauth_lease,
+                    cfg.harness,
+                    self.workflow.session_directory,
+                    agent.workgroup.workgroup_name,
+                    successor_name,
+                    default_model=cfg.model,
+                    allow_idle_ignition=True,
+                )
             self.workflow.save_checkpoint()
             self.workflow.publish_agent_states()
             return None

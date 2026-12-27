@@ -717,6 +717,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             if resolved.child_target is not None
             else None,
             quota_notices=self.team_snapshot.quota_notices if self.show_live_progress else (),
+            oauth_pools=self.team_snapshot.oauth_pools if self.show_live_progress else (),
         )
 
     # -------------------------------------------------------------------------
@@ -1945,22 +1946,30 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         self.push_screen(modal, self.on_budget_modal_closed)
 
     async def on_budget_modal_closed(self, outcome: BudgetModalOutcome | None) -> None:
-        """Refresh budgets immediately after saving and optionally resume, switch session, or notify login."""
+        """Refresh budgets or live account bindings immediately after closing the modal."""
         if outcome is None:
             self.show_session_status()
             return
         if outcome.switch_session_dir is not None:
+            if outcome.accounts_mutated:
+                self.poll_cache.team_state_sig = None
+                await self.refresh_items()
             switch_dir = outcome.switch_session_dir
             self.call_later(
                 lambda: self._spawn_background_task(self.action_open_budget_settings(switch_dir))
             )
             return
         if not outcome.saved:
-            self.show_session_status()
+            if outcome.accounts_mutated:
+                self.poll_cache.team_state_sig = None
+                await self.refresh_items()
+            else:
+                self.show_session_status()
             if outcome.message:
                 self.notify(outcome.message, timeout=7.0)
             return
         self.poll_cache.invalidate_task_metadata()
+        self.poll_cache.team_state_sig = None
         await self.refresh_items()
         if outcome.resume_requested:
             if outcome.message:
@@ -2419,9 +2428,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         """Re-evaluate responsive `#masthead` badges/tabs and `#pause-bar` stacking on resize."""
         with suppress(NoMatches, WrongType):
             self.sync_tab_labels()
-            self.update_cost_badge()
-            if self.query_one("#pause-bar", Horizontal).display:
-                self.update_pause_action_bar()
+            self.show_session_status()
 
     def on_app_focus(self, _event: events.AppFocus) -> None:
         """Resume smooth animations the instant the user focuses or switches to `Work progress`."""

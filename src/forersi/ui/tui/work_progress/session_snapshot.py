@@ -9,11 +9,27 @@ import json
 import sqlite3
 from collections.abc import Mapping, Sequence
 from contextlib import suppress
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
 from typing import Literal, cast
 
+from forersi.agent_runtimes.account_profiles import (
+    ISOLATED_PROFILE_HARNESSES,
+    SIGNED_OUT_PROFILE_ID,
+    describe_session_auth,
+    list_account_profiles,
+    normalize_member_base_seat,
+)
+from forersi.agent_runtimes.base_runtime import TERMINAL_PANE_STATES
+from forersi.agent_runtimes.quota_monitor import is_profile_quota_healthy
+from forersi.agent_runtimes.session_profiles import (
+    describe_session_oauth_pool,
+    is_member_mid_conversation,
+    resolve_member_session_oauth_profile_id,
+    session_oauth_state_signature,
+    summarize_session_oauth_pool_health,
+)
 from forersi.agent_runtimes.usage import (
     SessionUsageSummary,
     collect_session_usage,
@@ -46,13 +62,17 @@ from forersi.workflow_runtimes.quota_recovery import (
     quota_auto_resume_due_signature,
 )
 from forersi.workflow_runtimes.run_state import WorkflowState
+from forersi.workflow_runtimes.session_location import owns_native_harness_storage
 from forersi.workflow_runtimes.shared_docs import SharedDocEntry, SharedDocs
-from forersi.workflow_runtimes.subworkflows import discover_session_subworkflows
+from forersi.workflow_runtimes.subworkflows import (
+    discover_session_subworkflows,
+)
 from forersi.workflow_runtimes.task import Task
 from forersi.workflow_runtimes.task_state import (
     TASK_DIR_NAME,
     TaskBudgets,
     TaskStop,
+    normalize_budget_harness_key,
     parse_task_budgets,
     read_task_stop,
 )
@@ -73,6 +93,7 @@ from .resource_status import (
     read_resource_telemetry,
 )
 from .sidecar_graphs import (
+    CompanionSidecarBundle,
     SidecarGraphPollCache,
     SidecarViewProjection,
     build_own_sidecar_delivery_bundle,
@@ -667,6 +688,11 @@ class SessionPollCache:
         """Read `runtime/agent_states.json` + `checkpoint.json` + companion sidecars into `AgentTeamSnapshot`."""
         states_sig = file_stat_signature(self.agent_states_path)
         ckpt_sig = file_stat_signature(self.checkpoint_path)
+        owns_local_auth = owns_native_harness_storage(self.session_directory)
+        oauth_pool_sigs = session_oauth_state_signature(
+            self.session_directory,
+            include_host_profiles=owns_local_auth,
+        )
         report_names = tuple(p.name for p in report_paths)
         items_sig = tuple(
             (
@@ -696,6 +722,7 @@ class SessionPollCache:
         combined_sig = (
             states_sig,
             ckpt_sig,
+            oauth_pool_sigs,
             report_names,
             items_sig,
             slots_sig,
@@ -706,11 +733,6 @@ class SessionPollCache:
         if combined_sig == self.team_state_sig:
             return self.team_snapshot
         raw_states = read_json_file_dict(self.agent_states_path) if states_sig is not None else None
-        if raw_ckpt is None and ckpt_sig is not None:
-            raw_ckpt = read_json_file_dict(self.checkpoint_path)
-        fallback_tool_calls, discovered_saved_members = self._resolve_team_transcript_fallbacks(
-            raw_states
-        )
         companion_bundle = (
             build_own_sidecar_delivery_bundle(self.session_directory, sidecar_projection)
             if sidecar_projection is not None
@@ -719,6 +741,16 @@ class SessionPollCache:
                 items=self.items,
                 language=language,
             )
+        )
+        raw_states, companion_bundle = _enrich_team_oauth_pools_and_members(
+            self.session_directory,
+            raw_states,
+            companion_bundle,
+        )
+        if raw_ckpt is None and ckpt_sig is not None:
+            raw_ckpt = read_json_file_dict(self.checkpoint_path)
+        fallback_tool_calls, discovered_saved_members = self._resolve_team_transcript_fallbacks(
+            raw_states
         )
         self.team_state_sig = combined_sig
         self.team_snapshot = build_agent_team_snapshot(
@@ -955,6 +987,245 @@ def _read_ssh_disconnect_marker(session_directory: Path) -> str | None:
     except OSError:
         return None
     return content or None
+
+
+def _enrich_team_oauth_pools_and_members(
+    session_directory: Path,
+    raw_states: dict[str, object] | None,
+    companion_bundle: CompanionSidecarBundle,
+) -> tuple[dict[str, object] | None, CompanionSidecarBundle]:
+    """Refresh live `oauth_pools` health and seat account bindings across main and sidecar members."""
+    owns_local_auth = owns_native_harness_storage(session_directory)
+    if raw_states is None and not companion_bundle.raw_members and not owns_local_auth:
+        return (None, companion_bundle)
+
+    merged: dict[str, object] = dict(raw_states) if isinstance(raw_states, Mapping) else {}
+    base_members = merged.get("members")
+    members_list: list[dict[str, object]] = (
+        [dict(m) for m in base_members if isinstance(m, Mapping)]
+        if isinstance(base_members, list)
+        else []
+    )
+    companion_pairs: list[tuple[str, dict[str, object]]] = [
+        (sub_name, dict(raw_m)) for sub_name, raw_m in companion_bundle.raw_members
+    ]
+    all_member_dicts: list[dict[str, object]] = [
+        *members_list,
+        *(raw_m for _, raw_m in companion_pairs),
+    ]
+    if members_list:
+        merged["members"] = members_list
+
+    existing_pools = merged.get("oauth_pools")
+    pools_map: dict[str, dict[str, object]] = {}
+    if isinstance(existing_pools, Mapping):
+        for k, v in existing_pools.items():
+            if isinstance(k, str) and isinstance(v, Mapping):
+                pools_map[str(k)] = dict(v)
+    elif isinstance(existing_pools, list):
+        for entry in existing_pools:
+            if isinstance(entry, Mapping) and isinstance(entry.get("harness"), str):
+                pools_map[str(entry["harness"])] = dict(entry)
+    wf_rec = (
+        read_json_file_dict(
+            session_directory / WorkflowConfig.RUNTIME_DIR_NAME / WorkflowConfig.SESSION_RECORD_NAME
+        )
+        or {}
+    )
+    default_harness = normalize_budget_harness_key(str(wf_rec.get("harness") or "antigravity"))
+    wf_state_str = str(wf_rec.get("state") or "").strip().lower()
+    inactive_all = wf_state_str in ("stopped", "completed", "failed")
+
+    if not owns_local_auth:
+        for harness, p_entry in pools_map.items():
+            raw_ep = p_entry.get("enabled_profiles")
+            label_by_id = {
+                str(ep["profile_id"]).strip(): str(ep.get("label") or ep["profile_id"]).strip()
+                for ep in (raw_ep if isinstance(raw_ep, list) else ())
+                if isinstance(ep, Mapping) and ep.get("profile_id")
+            }
+            raw_sb = p_entry.get("seat_bindings")
+            seat_bindings = (
+                {str(k).strip().lower(): str(v).strip() for k, v in raw_sb.items() if k and v}
+                if isinstance(raw_sb, Mapping)
+                else {}
+            )
+            for m in all_member_dicts:
+                raw_mh = str(m.get("harness") or "").strip()
+                mh = normalize_budget_harness_key(raw_mh) if raw_mh else default_harness
+                if mh != harness:
+                    continue
+                wg_m = str(m.get("workgroup") or "").strip()
+                ag_m = str(m.get("agent") or "").strip()
+                pid_m = str(m.get("account_profile") or "").strip()
+                if not wg_m or not ag_m:
+                    continue
+                _, _, _, base_full = normalize_member_base_seat(wg_m, ag_m)
+                if not pid_m:
+                    bound_pid = seat_bindings.get(f"{wg_m}/{ag_m}".lower()) or seat_bindings.get(
+                        base_full
+                    )
+                    if bound_pid:
+                        m["account_profile"] = bound_pid
+                        m["account_label"] = label_by_id.get(bound_pid, bound_pid)
+                elif not str(m.get("account_label") or "").strip() and pid_m in label_by_id:
+                    m["account_label"] = label_by_id[pid_m]
+        if pools_map:
+            merged["oauth_pools"] = pools_map
+        updated_bundle = (
+            replace(companion_bundle, raw_members=tuple(companion_pairs))
+            if companion_pairs
+            else companion_bundle
+        )
+        return (merged if merged else raw_states, updated_bundle)
+
+    for harness in sorted(ISOLATED_PROFILE_HARNESSES):
+        if describe_session_auth(harness, session_directory).mode == "api_key":
+            pools_map.pop(harness, None)
+            continue
+        pool = describe_session_oauth_pool(harness, session_directory)
+        if (
+            len(pool.enabled_profiles) < 2
+            and not pool.restrict_profiles
+            and not pool.seat_leases
+            and not pool.assignments
+        ):
+            continue
+        all_saved = list_account_profiles(harness)
+        saved_by_id = {p.profile_id: p for p in all_saved}
+        enabled_by_id = {p.profile_id: p for p in pool.enabled_profiles}
+        enabled_by_fp = {
+            p.fingerprint: p.profile_id for p in pool.enabled_profiles if p.fingerprint
+        }
+        health = summarize_session_oauth_pool_health(harness, session_directory)
+        prior_entry = pools_map.get(harness, {})
+        prior_sb = prior_entry.get("seat_bindings")
+        seat_bindings = (
+            {str(k).strip().lower(): str(v).strip() for k, v in prior_sb.items() if k and v}
+            if isinstance(prior_sb, Mapping)
+            else {}
+        )
+        for seat_key, lease in pool.seat_leases.items():
+            resolved_lease_pid = (
+                enabled_by_fp.get(lease.fingerprint, lease.profile_id)
+                if lease.fingerprint
+                else lease.profile_id
+            )
+            if resolved_lease_pid:
+                seat_bindings[seat_key] = resolved_lease_pid
+
+        for m in all_member_dicts:
+            raw_mh = str(m.get("harness") or "").strip()
+            mh = normalize_budget_harness_key(raw_mh) if raw_mh else default_harness
+            if mh != harness:
+                continue
+            wg_m = str(m.get("workgroup") or "").strip()
+            ag_m = str(m.get("agent") or "").strip()
+            if not wg_m or not ag_m:
+                continue
+            _, _, _, base_full = normalize_member_base_seat(wg_m, ag_m)
+            exact_key = f"{wg_m}/{ag_m}".lower()
+            st_m = str(m.get("state") or "ready").strip().lower()
+            pid_m = str(m.get("account_profile") or "").strip()
+            model_m = str(m["model"]).strip() if m.get("model") else None
+
+            if st_m in TERMINAL_PANE_STATES:
+                if pid_m and not pid_m.startswith("api_key:"):
+                    seat_bindings.setdefault(exact_key, pid_m)
+                    seat_bindings.setdefault(base_full, pid_m)
+                    if not str(m.get("account_label") or "").strip():
+                        prof_obj = saved_by_id.get(pid_m)
+                        if prof_obj is not None and prof_obj.label:
+                            m["account_label"] = prof_obj.label
+                elif not pid_m:
+                    fallback_pid = seat_bindings.get(exact_key) or seat_bindings.get(base_full)
+                    if fallback_pid:
+                        prof_obj = saved_by_id.get(fallback_pid)
+                        m["account_profile"] = fallback_pid
+                        m["account_label"] = (
+                            prof_obj.label
+                            if (prof_obj is not None and prof_obj.label)
+                            else fallback_pid
+                        )
+                continue
+
+            raw_items_m = m.get("item_ids")
+            item_ids_m = (
+                tuple(str(x).strip() for x in raw_items_m if x is not None and str(x).strip())
+                if isinstance(raw_items_m, list)
+                else ()
+            )
+            has_conv_m = bool(m.get("native_session_id") or m.get("transcript_path"))
+            mid_conv = is_member_mid_conversation(
+                member_state=st_m,
+                active_item_ids=item_ids_m,
+                has_saved_conversation=has_conv_m,
+                inactive_all=inactive_all,
+            )
+            actively_executing = not inactive_all and st_m in ("running", "queued")
+            keep_existing = bool(
+                mid_conv
+                and pid_m
+                and not pid_m.startswith("api_key:")
+                and (
+                    actively_executing
+                    or (
+                        pid_m in enabled_by_id
+                        and is_profile_quota_healthy(
+                            harness,
+                            enabled_by_id[pid_m],
+                            model=model_m,
+                        )
+                    )
+                )
+            )
+            if keep_existing:
+                effective_pid = pid_m
+            else:
+                resolved_pid = resolve_member_session_oauth_profile_id(
+                    harness,
+                    session_directory,
+                    wg_m,
+                    ag_m,
+                    default_model=model_m,
+                )
+                effective_pid = (
+                    resolved_pid
+                    if (resolved_pid and resolved_pid != SIGNED_OUT_PROFILE_ID)
+                    else pid_m
+                )
+
+            if effective_pid and not effective_pid.startswith("api_key:"):
+                prof_obj = enabled_by_id.get(effective_pid) or saved_by_id.get(effective_pid)
+                m["account_profile"] = effective_pid
+                m["account_label"] = (
+                    prof_obj.label if (prof_obj is not None and prof_obj.label) else effective_pid
+                )
+                seat_bindings[exact_key] = effective_pid
+                seat_bindings[base_full] = effective_pid
+
+        pools_map[harness] = {
+            "restrict_profiles": pool.restrict_profiles,
+            "enabled_count": health.enabled_count,
+            "total_saved_count": health.total_saved_count,
+            "healthy_count": health.healthy_count,
+            "cooling_count": health.cooling_count,
+            "earliest_reset_eta": health.earliest_reset_eta,
+            "enabled_profiles": [
+                {"profile_id": p.profile_id, "label": p.label} for p in pool.enabled_profiles
+            ],
+            "assignments": dict(pool.assignments),
+            "seat_bindings": seat_bindings,
+        }
+    if pools_map:
+        merged["oauth_pools"] = pools_map
+
+    updated_bundle = (
+        replace(companion_bundle, raw_members=tuple(companion_pairs))
+        if companion_pairs
+        else companion_bundle
+    )
+    return (merged if merged else raw_states, updated_bundle)
 
 
 def _collect_due_child_auto_resumes(

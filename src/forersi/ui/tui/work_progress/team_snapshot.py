@@ -11,6 +11,10 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
+from forersi.agent_runtimes.account_profiles import (
+    match_seat_assignment,
+    normalize_member_base_seat,
+)
 from forersi.agent_runtimes.base_runtime import resolve_inactive_member_state
 from forersi.agent_runtimes.usage_store import (
     infer_role_name,
@@ -30,6 +34,7 @@ if TYPE_CHECKING:
 __all__ = [
     "AgentMemberSnapshot",
     "AgentTeamSnapshot",
+    "OAuthPoolSummarySnapshot",
     "QuotaNoticeSnapshot",
     "build_agent_team_snapshot",
     "count_working_members",
@@ -92,6 +97,22 @@ class QuotaNoticeSnapshot:
 
 
 @dataclass(frozen=True, slots=True)
+class OAuthPoolSummarySnapshot:
+    """Read-only summary of one backend's enabled multi-OAuth pool and active seat bindings."""
+
+    harness: str
+    restrict_profiles: bool = False
+    enabled_count: int = 0
+    total_saved_count: int = 0
+    healthy_count: int = 0
+    cooling_count: int = 0
+    earliest_reset_eta: str | None = None
+    enabled_profiles: tuple[tuple[str, str], ...] = ()
+    assignments: tuple[tuple[str, str], ...] = ()
+    seat_bindings: tuple[tuple[str, str], ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
 class AgentTeamSnapshot:
     """Workflow-neutral team topology snapshot combining `agent_states.json`, checkpoint, and pool."""
 
@@ -109,6 +130,7 @@ class AgentTeamSnapshot:
     auth_required_harnesses: tuple[str, ...] = ()
     quota_notices: tuple[QuotaNoticeSnapshot, ...] = ()
     context_cards: tuple[TeamContextCard, ...] = ()
+    oauth_pools: tuple[OAuthPoolSummarySnapshot, ...] = ()
 
 
 def build_agent_team_snapshot(
@@ -437,6 +459,7 @@ def build_agent_team_snapshot(
     seen: set[tuple[str, str]] = set()
     auth_harnesses: set[str] = set()
     quota_notices: list[QuotaNoticeSnapshot] = []
+    oauth_pools: list[OAuthPoolSummarySnapshot] = []
     if isinstance(raw_states, Mapping):
         if isinstance(raw_states.get("auth_required_harnesses"), list):
             for raw_h in raw_states["auth_required_harnesses"]:
@@ -469,6 +492,83 @@ def build_agent_team_snapshot(
                             reason=str(raw_qn.get("reason") or ""),
                         )
                     )
+        raw_pools = raw_states.get("oauth_pools")
+        pool_items: list[tuple[str, Mapping[str, Any]]] = []
+        if isinstance(raw_pools, Mapping):
+            for hk_raw, p_entry in sorted(raw_pools.items()):
+                if isinstance(hk_raw, str) and isinstance(p_entry, Mapping):
+                    pool_items.append((hk_raw, p_entry))
+        elif isinstance(raw_pools, list):
+            for p_entry in raw_pools:
+                if isinstance(p_entry, Mapping) and isinstance(p_entry.get("harness"), str):
+                    pool_items.append((str(p_entry["harness"]), p_entry))
+        for hk_raw, p_entry in pool_items:
+            enabled_profs: list[tuple[str, str]] = []
+            if isinstance(raw_ep := p_entry.get("enabled_profiles"), list):
+                for ep in raw_ep:
+                    if isinstance(ep, Mapping) and ep.get("profile_id"):
+                        pid_s = str(ep["profile_id"]).strip()
+                        lbl_s = str(ep.get("label") or pid_s).strip()
+                        enabled_profs.append((pid_s, lbl_s))
+            raw_sb = p_entry.get("seat_bindings")
+            sb_pairs = (
+                tuple(
+                    (str(k).strip().lower(), str(v).strip())
+                    for k, v in sorted(raw_sb.items())
+                    if str(k).strip() and str(v).strip()
+                )
+                if isinstance(raw_sb, Mapping)
+                else ()
+            )
+            raw_as = p_entry.get("assignments")
+            as_pairs = (
+                tuple(
+                    (str(k).strip().lower(), str(v).strip())
+                    for k, v in sorted(raw_as.items())
+                    if str(k).strip() and str(v).strip()
+                )
+                if isinstance(raw_as, Mapping)
+                else ()
+            )
+            ep_count = (
+                int(p_entry["enabled_count"])
+                if isinstance(p_entry.get("enabled_count"), int)
+                else len(enabled_profs)
+            )
+            tot_count = (
+                int(p_entry["total_saved_count"])
+                if isinstance(p_entry.get("total_saved_count"), int)
+                else ep_count
+            )
+            healthy_c = (
+                int(p_entry["healthy_count"])
+                if isinstance(p_entry.get("healthy_count"), int)
+                else ep_count
+            )
+            cooling_c = (
+                int(p_entry["cooling_count"])
+                if isinstance(p_entry.get("cooling_count"), int)
+                else max(0, ep_count - healthy_c)
+            )
+            eta_raw = p_entry.get("earliest_reset_eta")
+            oauth_pools.append(
+                OAuthPoolSummarySnapshot(
+                    harness=hk_raw.strip(),
+                    restrict_profiles=bool(p_entry.get("restrict_profiles")),
+                    enabled_count=ep_count,
+                    total_saved_count=tot_count,
+                    healthy_count=healthy_c,
+                    cooling_count=cooling_c,
+                    earliest_reset_eta=(
+                        str(eta_raw).strip()
+                        if isinstance(eta_raw, str) and eta_raw.strip()
+                        else None
+                    ),
+                    enabled_profiles=tuple(enabled_profs),
+                    assignments=as_pairs,
+                    seat_bindings=sb_pairs,
+                )
+            )
         if isinstance(own_list := raw_states.get("members"), list):
             for raw_entry in own_list:
                 if isinstance(raw_entry, Mapping):
@@ -639,6 +739,7 @@ def build_agent_team_snapshot(
                 if live_default is not None
                 else fallback_state
             )
+            resolved_saved_acct = _resolve_saved_member_account(wg, ag, oauth_pools)
             unconsolidated.append(
                 (
                     AgentMemberSnapshot(
@@ -653,6 +754,12 @@ def build_agent_team_snapshot(
                         leased_units=units if is_resource_pool else (),
                         monitoring_gpu=monitoring_gpu if is_resource_pool else False,
                         tool_calls=max(0, int(fallback_steps.get((wg, ag), 0))),
+                        account_profile=(
+                            resolved_saved_acct[0] if resolved_saved_acct is not None else None
+                        ),
+                        account_label=(
+                            resolved_saved_acct[1] if resolved_saved_acct is not None else None
+                        ),
                     ),
                     False,
                 )
@@ -702,6 +809,7 @@ def build_agent_team_snapshot(
         auth_required_harnesses=tuple(sorted(auth_harnesses)),
         quota_notices=tuple(quota_notices),
         context_cards=tuple(context_cards),
+        oauth_pools=tuple(oauth_pools),
     )
 
 
@@ -768,8 +876,7 @@ def _consolidate_logical_seats(
             ),
         )
         ordered_shifts = [
-            triple[0].agent
-            for triple in sorted(group, key=lambda t: (t[2], t[0].agent))
+            triple[0].agent for triple in sorted(group, key=lambda t: (t[2], t[0].agent))
         ]
         distinct_agents = list(dict.fromkeys(ordered_shifts))
         max_gen = max(
@@ -836,6 +943,39 @@ def _consolidate_logical_seats(
         )
 
     return (consolidated, alias_map, consolidated_reports)
+
+
+def _resolve_saved_member_account(
+    workgroup: str,
+    agent: str,
+    oauth_pools: Sequence[OAuthPoolSummarySnapshot],
+) -> tuple[str, str] | None:
+    """Resolve `(profile_id, label)` for a checkpointed member from `oauth_pools` when available."""
+    if not oauth_pools:
+        return None
+    clean_group, clean_agent, base_agent, base_full_seat = normalize_member_base_seat(
+        workgroup, agent
+    )
+    for pool in oauth_pools:
+        labels = dict(pool.enabled_profiles)
+        bindings = dict(pool.seat_bindings)
+        for key in (
+            f"{clean_group}/{clean_agent}" if clean_group else clean_agent,
+            base_full_seat,
+            clean_agent,
+            base_agent,
+        ):
+            if key and (pid := bindings.get(key)):
+                return (pid, labels.get(pid, pid))
+        if assigned := match_seat_assignment(
+            dict(pool.assignments),
+            clean_group=clean_group,
+            clean_agent=clean_agent,
+            base_agent=base_agent,
+            base_full_seat=base_full_seat,
+        ):
+            return (assigned, labels.get(assigned, assigned))
+    return None
 
 
 def partition_team_workgroups(

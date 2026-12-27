@@ -15,12 +15,11 @@ and `sidecar_graphs.py`) onto `VirtualizedCardCanvas` with O(1) pre-baked comet 
 
 from __future__ import annotations
 
-import re
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, ClassVar
 
-from rich.cells import cell_len, chop_cells
+from rich.cells import cell_len
 from rich.text import Text
 from textual import events, on
 from textual.app import ComposeResult
@@ -63,6 +62,7 @@ from .i18n import (
     COLOR_ROSE,
     COLOR_SKY,
     COLOR_SLATE,
+    format_compact_account_handle,
     format_model_effort_badge,
 )
 from .team_snapshot import (
@@ -142,7 +142,7 @@ class AgentTeamGraph(VirtualizedCardCanvas[TeamPlacedCard]):
         self.context_regions: dict[Region, TeamContextCard] = {}
         self.snapshot: AgentTeamSnapshot = AgentTeamSnapshot()
         self._multi_account_active: bool = False
-        self._account_chip_by_key: dict[tuple[str, str], str] = {}
+        self._account_peer_labels: tuple[str, ...] = ()
         self._last_live = False
         self._last_completed = False
         self._last_standby_live = False
@@ -190,14 +190,15 @@ class AgentTeamGraph(VirtualizedCardCanvas[TeamPlacedCard]):
         """Partition pools into responsive columns, bake consolidated seat cards, and route `#ID` wires."""
         old_size = (self.canvas_width, self.canvas_height)
         self.snapshot = snapshot
-        distinct_profiles = {
-            m.account_profile
-            for m in snapshot.members
-            if m.account_profile and m.state not in TERMINAL_PANE_STATES
-        }
-        self._multi_account_active = len(distinct_profiles) >= 2
-        self._account_chip_by_key = (
-            _build_account_chip_map(snapshot.members) if self._multi_account_active else {}
+        non_terminal_members = [m for m in snapshot.members if m.state not in TERMINAL_PANE_STATES]
+        profile_source = non_terminal_members if non_terminal_members else snapshot.members
+        distinct_profiles = {m.account_profile for m in profile_source if m.account_profile}
+        self._multi_account_active = len(distinct_profiles) >= 2 or any(
+            pool.enabled_count >= 2 or len({pid for _, pid in pool.seat_bindings if pid}) >= 2
+            for pool in snapshot.oauth_pools
+        )
+        self._account_peer_labels = (
+            _collect_snapshot_account_peer_labels(snapshot) if self._multi_account_active else ()
         )
         self._last_live = live
         self._last_completed = completed
@@ -970,16 +971,18 @@ class AgentTeamGraph(VirtualizedCardCanvas[TeamPlacedCard]):
                 f"  {q_lbl} {q_two}",
                 f"  {q_lbl} {q_one}",
                 f"  {q_lbl} {len(queued_tokens)}",
+                f" {q_lbl} {q_one}",
             ]
             avail_q_w = max(0, width - cell.cell_len - reserved_slot_w)
             chosen_q = next(
                 (cand for cand in q_candidates if cell_len(cand) <= avail_q_w),
-                q_candidates[-1] if avail_q_w >= 6 else "",
+                "",
             )
             if chosen_q:
                 cell.append(chosen_q, style=COLOR_AMBER)
         if slot_txt:
-            cell.append(f"  {slot_txt}", style=slot_style)
+            sep = "  " if cell.cell_len + 2 + cell_len(slot_txt) <= width else " "
+            cell.append(f"{sep}{slot_txt}", style=slot_style)
         cell.truncate(width, overflow="ellipsis", pad=True)
         return cell
 
@@ -1255,12 +1258,20 @@ class AgentTeamGraph(VirtualizedCardCanvas[TeamPlacedCard]):
             name_style=name_style,
             width=width,
             right_width=0,
+            muted=muted,
         )
         inner_budget = max(8, width - 4)
         right_top = Text(no_wrap=True)
         if in_aux_pool and (working or is_waiting) and member.item_ids:
-            right_top.append(" ".join(f"#{eid}" for eid in member.item_ids[:2]), style=f"bold {role_color}")
-        elif in_aux_pool and member.workgroup == "watchdogs" and (review_count or member.delivered_count):
+            right_top.append(
+                " ".join(f"#{eid}" for eid in member.item_ids[:2]),
+                style=f"bold {role_color}",
+            )
+        elif (
+            in_aux_pool
+            and member.workgroup == "watchdogs"
+            and (review_count or member.delivered_count)
+        ):
             cnt = max(review_count, member.delivered_count)
             full_rep = self.app.tr("{count} reports").format(count=cnt)
             short_rep = self.app.tr("{count} checks").format(count=cnt)
@@ -1276,11 +1287,21 @@ class AgentTeamGraph(VirtualizedCardCanvas[TeamPlacedCard]):
                 style="dim",
             )
 
+        deferred_top_stat = ""
+        if (
+            not (in_aux_pool and (working or is_waiting) and member.item_ids)
+            and right_top.plain
+            and probe_left.cell_len + right_top.cell_len + 2 > inner_budget
+        ):
+            deferred_top_stat = right_top.plain
+            right_top = Text(no_wrap=True)
+
         left_name = self._format_member_name_cell(
             member,
             name_style=name_style,
             width=width,
             right_width=right_top.cell_len,
+            muted=muted,
         )
         top_line = (
             format_left_right_card_line(left=left_name, right=right_top, width=width)
@@ -1299,6 +1320,8 @@ class AgentTeamGraph(VirtualizedCardCanvas[TeamPlacedCard]):
                     status_text = f"{status_text}  {member.oversight_note}"
                 else:
                     status_right = member.oversight_note
+            elif deferred_top_stat and eff_state not in ("auth_required", "quota_exhausted"):
+                status_right = deferred_top_stat
             elif (
                 review_count > 0
                 and not working
@@ -1360,6 +1383,7 @@ class AgentTeamGraph(VirtualizedCardCanvas[TeamPlacedCard]):
             name_style=name_style,
             width=width,
             right_width=0,
+            muted=muted,
         )
         badge_style = (
             COLOR_AMBER
@@ -1436,12 +1460,22 @@ class AgentTeamGraph(VirtualizedCardCanvas[TeamPlacedCard]):
                 )
             )
 
+        if (
+            not member.item_ids
+            and right_chip.plain
+            and not status_right
+            and probe_left.cell_len + right_chip.cell_len + 2 > inner_budget
+        ):
+            status_right = right_chip.plain
+            right_chip = Text(no_wrap=True)
+
         top_line = format_left_right_card_line(
             left=self._format_member_name_cell(
                 member,
                 name_style=name_style,
                 width=width,
                 right_width=right_chip.cell_len,
+                muted=muted,
             ),
             right=right_chip,
             width=width,
@@ -1505,6 +1539,7 @@ class AgentTeamGraph(VirtualizedCardCanvas[TeamPlacedCard]):
             name_style=name_style,
             width=width,
             right_width=0,
+            muted=muted,
         )
         item_badge = " ".join(f"#{eid}" for eid in active_ids)
         units_str = ", ".join(member.leased_units)
@@ -1535,6 +1570,7 @@ class AgentTeamGraph(VirtualizedCardCanvas[TeamPlacedCard]):
                 name_style=name_style,
                 width=width,
                 right_width=right_chip.cell_len,
+                muted=muted,
             ),
             right=right_chip,
             width=width,
@@ -1571,6 +1607,7 @@ class AgentTeamGraph(VirtualizedCardCanvas[TeamPlacedCard]):
         name_style: str,
         width: int,
         right_width: int = 0,
+        muted: bool = False,
     ) -> Text:
         """Render base seat name, shift badge (`第N棒`/`GN`), live `tool_calls`, and `@account` chip."""
         inner_w = max(8, width - 4)
@@ -1588,32 +1625,43 @@ class AgentTeamGraph(VirtualizedCardCanvas[TeamPlacedCard]):
         show_steps = bool(steps_str) and (rem_after_shift - 1 - len(steps_str) >= min_name_w)
         rem_w = rem_after_shift - (1 + len(steps_str) if show_steps else 0)
 
-        short_acct = ""
-        if self._multi_account_active and member.account_label:
-            raw_acct = member.account_label.strip()
-            if raw_acct:
-                chip_key = (member.account_profile or raw_acct, raw_acct)
-                short_acct = self._account_chip_by_key.get(chip_key) or _format_single_account_chip(
-                    raw_acct
-                )
-
+        raw_acct = (
+            member.account_label.strip()
+            if (self._multi_account_active and member.account_label)
+            else ""
+        )
         shown_chip = ""
-        if short_acct:
+        if raw_acct:
             full_name_w = Text(base_name, no_wrap=True).cell_len
-            full_chip_total = 2 + cell_len(short_acct)
-            min_chip_total = 2 + _min_account_chip_cells(short_acct)
-            if full_name_w + full_chip_total <= rem_w:
+            full_handle = format_compact_account_handle(
+                raw_acct,
+                max_cells=max(24, rem_w),
+                peer_labels=self._account_peer_labels,
+            )
+            min_chip_budget = 6
+            if full_handle and full_name_w + 1 + cell_len(full_handle) <= rem_w:
                 shown_name = base_name
-                shown_chip = short_acct
-            elif full_name_w + min_chip_total <= rem_w:
+                shown_chip = full_handle
+            elif full_name_w + 1 + min_chip_budget <= rem_w:
                 shown_name = base_name
-                shown_chip = _fit_account_chip_to_budget(short_acct, rem_w - full_name_w - 2)
-            elif min_name_w + min_chip_total <= rem_w:
-                preferred_chip_total = min(full_chip_total, max(min_chip_total, 7))
-                name_budget = max(min_name_w, rem_w - preferred_chip_total)
+                shown_chip = format_compact_account_handle(
+                    raw_acct,
+                    max_cells=rem_w - full_name_w - 1,
+                    peer_labels=self._account_peer_labels,
+                )
+            elif min_name_w + 1 + min_chip_budget <= rem_w:
+                preferred_chip_w = min(
+                    cell_len(full_handle) if full_handle else 10,
+                    max(min_chip_budget, 9),
+                )
+                name_budget = max(min_name_w, rem_w - 1 - preferred_chip_w)
                 shown_name = _truncate_member_name_preserving_seat(base_name, name_budget)
                 shown_name_w = Text(shown_name, no_wrap=True).cell_len
-                shown_chip = _fit_account_chip_to_budget(short_acct, rem_w - shown_name_w - 2)
+                shown_chip = format_compact_account_handle(
+                    raw_acct,
+                    max_cells=rem_w - shown_name_w - 1,
+                    peer_labels=self._account_peer_labels,
+                )
             else:
                 shown_name = _truncate_member_name_preserving_seat(base_name, rem_w)
         else:
@@ -1628,7 +1676,7 @@ class AgentTeamGraph(VirtualizedCardCanvas[TeamPlacedCard]):
                     + 2
                     + cell_len(shift_tag)
                     + (1 + len(steps_str) if show_steps else 0)
-                    + (2 + cell_len(shown_chip) if shown_chip else 0)
+                    + (1 + cell_len(shown_chip) if shown_chip else 0)
                     <= avail
                 )
                 else " "
@@ -1637,8 +1685,10 @@ class AgentTeamGraph(VirtualizedCardCanvas[TeamPlacedCard]):
         if show_steps:
             name_cell.append(f" {steps_str}", style="dim")
         if shown_chip:
-            name_cell.append(f" @{shown_chip}", style="dim")
+            acct_style = "dim" if muted else COLOR_SKY
+            name_cell.append(f" {shown_chip}", style=acct_style)
         return name_cell
+
 
     def paint_pending_slots_box(self, x: int, y: int, width: int, count: int) -> None:
         """Render a compact 3-row dashed card for pending explorer pool slots."""
@@ -2003,246 +2053,27 @@ def _truncate_member_name_preserving_seat(agent_name: str, max_width: int) -> st
     return full_text.plain
 
 
-def _min_account_chip_cells(chip: str) -> int:
-    """Return the minimum cell width needed to keep `chip`'s disambiguating tail readable."""
-    chip_w = cell_len(chip)
-    if chip_w <= 2:
-        return max(1, chip_w)
-    for sep in (":", "-"):
-        if sep in chip:
-            _, tail = chip.rsplit(sep, 1)
-            if tail:
-                return min(chip_w, cell_len(tail) + 2)
-    return min(chip_w, 3)
-
-
-def _longest_common_prefix_len(strings: Sequence[str]) -> int:
-    """Return the character length of the common prefix shared across `strings`."""
-    if not strings:
-        return 0
-    first = strings[0]
-    limit = min(len(s) for s in strings)
-    idx = 0
-    while idx < limit and all(s[idx] == first[idx] for s in strings[1:]):
-        idx += 1
-    return idx
-
-
-_CHIP_STRIP_CHARS = " \t._-+:/\\()[]{}（）【】"
-_BRACKET_OPEN_RE = re.compile(r"[\(\[\{（【]")
-_LEADING_BRACKET_RE = re.compile(r"^[\(\[\{（【]([^\)\]\}）】]*)[\)\]\}）】]\s*(.+)$")
-_CHIP_WHITESPACE_OR_BRACKET_RE = re.compile(r"[\s\(\)\[\]\{\}（）【】]+")
-_MULTI_HYPHEN_RE = re.compile(r"-{2,}")
-
-
-def _chop_display_cells(text: str, max_cells: int) -> str:
-    """Slice `text` to at most `max_cells` terminal columns without splitting wide CJK characters."""
-    if max_cells <= 0 or not text:
-        return ""
-    if cell_len(text) <= max_cells:
-        return text
-    chunks = chop_cells(text, width=max_cells)
-    return chunks[0] if chunks else ""
-
-
-def _trim_chip_punctuation(text: str) -> str:
-    """Strip dangling leading or trailing separators and bracket characters left by slicing."""
-    return text.strip(_CHIP_STRIP_CHARS)
-
-
-def _sanitize_chip_atom(text: str) -> str:
-    """Collapse internal whitespace or bracket runs to `-` and trim boundary punctuation."""
-    collapsed = _CHIP_WHITESPACE_OR_BRACKET_RE.sub("-", text.strip())
-    collapsed = _MULTI_HYPHEN_RE.sub("-", collapsed)
-    return _trim_chip_punctuation(collapsed)
-
-
-def _split_account_label_parts(raw_label: str) -> tuple[str, str, str]:
-    """Split a non-`API ` account label into bracket-free `(stem, domain, note)` components."""
-    main = raw_label.strip()
-    notes: list[str] = []
-    while leading := _LEADING_BRACKET_RE.match(main):
-        lead_note, rest = leading.group(1).strip(), leading.group(2).strip()
-        if not rest:
-            break
-        if lead_note:
-            notes.append(lead_note)
-        main = rest
-    if bracket_match := _BRACKET_OPEN_RE.search(main):
-        before = main[: bracket_match.start()].strip()
-        after = main[bracket_match.start() :].strip()
-        if before:
-            main = before
-            if after:
-                notes.append(after)
-        else:
-            main = _CHIP_WHITESPACE_OR_BRACKET_RE.sub("", after)
-    if "@" in main:
-        local_part, domain_part = main.split("@", 1)
-        stem = _sanitize_chip_atom(local_part)
-        domain = _sanitize_chip_atom(domain_part)
-    else:
-        stem = _sanitize_chip_atom(main)
-        domain = ""
-    note = _sanitize_chip_atom("-".join(notes))
-    if not stem:
-        stem = _sanitize_chip_atom(raw_label) or "acct"
-    return (stem, domain, note)
-
-
-def _compose_head_tail_chip(
-    stem: str,
-    tail: str,
-    *,
-    max_cells: int,
-    max_tail_cells: int = 4,
-) -> str:
-    """Combine `stem` prefix and `tail` disambiguator within `max_cells` terminal columns."""
-    clean_tail = _trim_chip_punctuation(
-        _chop_display_cells(
-            _sanitize_chip_atom(tail),
-            min(max_tail_cells, max(1, max_cells - 3)),
-        )
-    )
-    if not clean_tail:
-        chopped = _chop_display_cells(stem, max_cells)
-        return _trim_chip_punctuation(chopped) or chopped
-    head_budget = max(2, max_cells - 1 - cell_len(clean_tail))
-    head = _trim_chip_punctuation(_chop_display_cells(stem, head_budget))
-    return f"{head}-{clean_tail}" if head else clean_tail
-
-
-def _fit_account_chip_to_budget(chip: str, max_cells: int) -> str:
-    """Fit `chip` into `max_cells` columns while preserving any `-tail` or `:tail` disambiguator."""
-    if max_cells <= 0 or not chip:
-        return ""
-    if cell_len(chip) <= max_cells:
-        return chip
-    for sep in (":", "-"):
-        if sep in chip:
-            head, tail = chip.rsplit(sep, 1)
-            tail_w = cell_len(tail)
-            if tail and tail_w + 2 <= max_cells:
-                head_trimmed = _trim_chip_punctuation(
-                    _chop_display_cells(head, max_cells - 1 - tail_w)
-                )
-                if head_trimmed:
-                    return f"{head_trimmed}{sep}{tail}"
-            if tail and tail_w <= max_cells:
-                return tail
-    chopped = _chop_display_cells(chip, max_cells)
-    return _trim_chip_punctuation(chopped) or chopped
-
-
-def _format_single_account_chip(raw_label: str, *, max_cells: int = 9) -> str:
-    """Format one account or API-key label within `max_cells` terminal columns."""
-    cleaned = raw_label.strip()
-    if not cleaned:
-        return ""
-    if cleaned.startswith("API "):
-        key_body = _sanitize_chip_atom(cleaned.removeprefix("API ").strip())
-        if cell_len(key_body) <= max_cells:
-            return key_body
-        if ":" in key_body:
-            prov, tail = key_body.split(":", 1)
-            short_tail = tail[-4:] if len(tail) >= 4 else tail
-            prov_budget = max(2, max_cells - 1 - cell_len(short_tail))
-            prov_head = _trim_chip_punctuation(_chop_display_cells(prov, prov_budget))
-            return f"{prov_head}:{short_tail}" if prov_head else short_tail
-        return _trim_chip_punctuation(_chop_display_cells(key_body, max_cells))
-    stem, _, _ = _split_account_label_parts(cleaned)
-    chopped = _chop_display_cells(stem, max_cells)
-    return _trim_chip_punctuation(chopped) or chopped
-
-
-def _lcp_non_digit_boundary(items: Sequence[str]) -> int:
-    """Return the common case-insensitive prefix length of `items`, backing off split numbers."""
-    lcp = _longest_common_prefix_len([item.lower() for item in items])
-    while lcp > 0 and items[0][lcp - 1].isdigit():
-        lcp -= 1
-    return lcp
-
-
-def _build_account_chip_map(
-    members: Sequence[AgentMemberSnapshot],
-    *,
-    max_cells: int = 9,
-) -> dict[tuple[str, str], str]:
-    """Compute collision-free `@account` short chips across concurrent multi-account team cards."""
-    chips: dict[tuple[str, str], str] = {}
-    email_entries: dict[tuple[str, str], tuple[str, str, str]] = {}
-    for member in members:
-        raw_label = (member.account_label or "").strip()
-        if not raw_label:
-            continue
-        key = (member.account_profile or raw_label, raw_label)
-        if key in chips:
-            continue
-        chips[key] = _format_single_account_chip(raw_label, max_cells=max_cells)
-        if not raw_label.startswith("API "):
-            email_entries[key] = _split_account_label_parts(raw_label)
-
-    for _ in range(max(2, len(email_entries))):
-        by_chip: dict[str, list[tuple[str, str]]] = {}
-        for key in email_entries:
-            if cur := chips.get(key, ""):
-                by_chip.setdefault(cur.lower(), []).append(key)
-        progressed = False
-        for group_keys in by_chip.values():
-            if len(group_keys) < 2:
-                continue
-            stems = [email_entries[k][0] for k in group_keys]
-            domains = [email_entries[k][1] for k in group_keys]
-            notes = [email_entries[k][2] for k in group_keys]
-            pids = [_sanitize_chip_atom(k[0].removeprefix("acct-")) for k in group_keys]
-            dom_stems = [d.split(".", 1)[0] for d in domains]
-            target_doms = dom_stems if len({d.lower() for d in dom_stems}) > 1 else domains
-
-            candidates: list[tuple[list[str], int]] = []
-            if len({s.lower() for s in stems}) > 1:
-                lcp = _lcp_non_digit_boundary(stems)
-                candidates.append(([s[lcp:] for s in stems], 4))
-            if len({d.lower() for d in target_doms}) > 1:
-                dom_lcp = _lcp_non_digit_boundary(target_doms)
-                candidates.append(([d[dom_lcp:] for d in target_doms], 3))
-            if len({n.lower() for n in notes}) > 1:
-                non_empty = [n for n in notes if n]
-                note_lcp = _lcp_non_digit_boundary(non_empty) if len(non_empty) >= 2 else 0
-                candidates.append(([n[note_lcp:] if n else "" for n in notes], 3))
-            if len({p.lower() for p in pids}) > 1:
-                pid_lcp = _lcp_non_digit_boundary(pids)
-                candidates.append(([p[pid_lcp:] for p in pids], 3))
-
-            for tails, tail_budget in candidates:
-                proposed = {
-                    k: _compose_head_tail_chip(
-                        email_entries[k][0],
-                        tail,
-                        max_cells=max_cells,
-                        max_tail_cells=tail_budget,
-                    )
-                    for k, tail in zip(group_keys, tails, strict=True)
-                }
-                if len({val.lower() for val in proposed.values()}) > 1:
-                    chips.update(proposed)
-                    progressed = True
-                    break
-        if not progressed:
-            break
-
-    final_groups: dict[str, list[tuple[str, str]]] = {}
-    for key, val in chips.items():
-        if val:
-            final_groups.setdefault(val.lower(), []).append(key)
-    for group_keys in final_groups.values():
-        if len(group_keys) < 2:
-            continue
-        for idx, key in enumerate(group_keys, start=1):
-            base_stem = email_entries[key][0] if key in email_entries else chips[key]
-            chips[key] = _compose_head_tail_chip(
-                base_stem,
-                str(idx),
-                max_cells=max_cells,
-                max_tail_cells=3,
-            )
-    return chips
+def _collect_snapshot_account_peer_labels(snapshot: AgentTeamSnapshot) -> tuple[str, ...]:
+    """Collect all distinct account labels across enabled OAuth pools, pins, and team seats."""
+    labels: list[str] = []
+    seen: set[str] = set()
+    for pool in snapshot.oauth_pools:
+        id_to_lbl: dict[str, str] = {}
+        for pid, lbl in pool.enabled_profiles:
+            clean = str(lbl or "").strip()
+            if pid and clean:
+                id_to_lbl[str(pid).strip()] = clean
+            if clean and clean.lower() not in seen:
+                seen.add(clean.lower())
+                labels.append(clean)
+        for _, assigned_pid in pool.assignments:
+            cand = id_to_lbl.get(str(assigned_pid or "").strip()) or str(assigned_pid or "").strip()
+            if cand and cand.lower() not in seen:
+                seen.add(cand.lower())
+                labels.append(cand)
+    for member in snapshot.members:
+        clean = str(member.account_label or "").strip()
+        if clean and clean.lower() not in seen:
+            seen.add(clean.lower())
+            labels.append(clean)
+    return tuple(labels)

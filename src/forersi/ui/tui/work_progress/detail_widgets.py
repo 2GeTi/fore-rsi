@@ -112,6 +112,8 @@ _NON_CJK_CORE = rf"[^ \t\r\n\f\v\u00a0{_CJK_RANGES}{_CJK_OPEN_PUNCT}]+"
 _NON_CJK_WORD = rf"[{_CJK_OPEN_PUNCT}]*{_NON_CJK_CORE}"
 CJK_WORD_UNIT_RE = re.compile(
     rf"[ \t\r\n\f\v]*(?:"
+    rf"[{_OPEN_PUNCT}]*[{_CJK_RANGES}]{{1,6}}\u00a0{_NON_CJK_WORD}(?:\u00a0(?:{_NON_CJK_WORD}|[{_OPEN_PUNCT}]*[{_CJK_RANGES}]))*[{_CLOSE_PUNCT}]*"
+    rf"|"
     rf"[{_OPEN_PUNCT}]*[{_CJK_RANGES}][{_CLOSE_PUNCT}—·]*"
     rf"|"
     rf"{_NON_CJK_WORD}(?:\u00a0(?:{_NON_CJK_WORD}|[{_OPEN_PUNCT}]*[{_CJK_RANGES}]))*[{_CLOSE_PUNCT}]*"

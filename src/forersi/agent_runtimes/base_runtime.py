@@ -313,6 +313,7 @@ class AgentRuntime(ABC):
         self.launched_profile_stamp: tuple[str, int, int, str] | None = (
             self.current_credential_stamp()
         )
+        self._conversation_oauth_profile_id: str | None = None
         self.config_restart_pending = False
         self.profile_reload_pending = False
         self.pending_missing_session_briefing_reason: str | None = None
@@ -728,7 +729,11 @@ class AgentRuntime(ABC):
         if self.has_live_pane_process():
             if self.is_entry_pane:
                 self.sync_profile_reload_if_needed()
-                if self.profile_reload_pending and not self.turn_active:
+                if (
+                    self.profile_reload_pending
+                    and not self.turn_active
+                    and not self.needs_cross_account_conversation_rotation()
+                ):
                     await self.reconnect(initial_state=self.current_pane_state)
             return
         async with self.lifecycle:
@@ -743,6 +748,14 @@ class AgentRuntime(ABC):
                 self.pane_id, self.terminal_id = pane["pane_id"], pane["terminal_id"]
                 get_pane_activation_manager(self.terminal_session_name).register(self)
                 return
+            if self.needs_cross_account_conversation_rotation():
+                async with self.message_lock:
+                    await self.prepare_for_conversation_reset()
+                    archived = await self.archive_active_conversation()
+                    if archived or not self.has_saved_conversation():
+                        self._conversation_oauth_profile_id = None
+                    if archived:
+                        self.pending_missing_session_briefing_reason = "seat_account_switch"
             await self.attach_live_pane_runtime()
 
     async def suspend_if_idle(self) -> None:
@@ -872,6 +885,8 @@ class AgentRuntime(ABC):
             async with self.message_lock:
                 await self.prepare_for_conversation_reset()
                 archived = await self.archive_active_conversation()
+                if archived or not self.has_saved_conversation():
+                    self._conversation_oauth_profile_id = None
                 if self.workspace_id is not None and (archived or not self.dormant):
                     await self.suspend_to_dormant_pane()
             if was_live_entry and archived:
@@ -1295,7 +1310,7 @@ class AgentRuntime(ABC):
                 model=self.agent_config.model,
             )
         allow_ignition = not self.has_saved_conversation()
-        await asyncio.to_thread(
+        bound_pid = await asyncio.to_thread(
             bind_member_session_oauth_lease,
             normalized,
             self.workflow_directory,
@@ -1304,6 +1319,52 @@ class AgentRuntime(ABC):
             default_model=self.agent_config.model,
             allow_idle_ignition=allow_ignition,
         )
+        if allow_ignition or self._conversation_oauth_profile_id is None:
+            self.latch_conversation_oauth_profile(bound_pid)
+
+    @property
+    def conversation_oauth_profile_id(self) -> str | None:
+        """Return the OAuth `profile_id` owning this runtime's currently saved local conversation."""
+        return self._conversation_oauth_profile_id
+
+    def needs_cross_account_conversation_rotation(self) -> bool:
+        """Return `True` when a saved conversation's owning OAuth profile differs from target profile."""
+        normalized = normalize_budget_harness_key(self.harness_name)
+        if (
+            normalized not in ISOLATED_PROFILE_HARNESSES
+            or self.session_auth_mode() == "api_key"
+            or not self.has_saved_conversation()
+        ):
+            return False
+        conv_pid = self._conversation_oauth_profile_id
+        if not conv_pid or conv_pid == SIGNED_OUT_PROFILE_ID:
+            return False
+        desired_pid = self.resolve_member_oauth_profile_id()
+        return bool(
+            desired_pid and desired_pid != SIGNED_OUT_PROFILE_ID and desired_pid != conv_pid
+        )
+
+    def latch_conversation_oauth_profile(self, profile_id: str | None = None) -> None:
+        """Record which OAuth `profile_id` owns the local conversation without dormant overwrites."""
+        normalized = normalize_budget_harness_key(self.harness_name)
+        if normalized not in ISOLATED_PROFILE_HARNESSES or self.session_auth_mode() == "api_key":
+            self._conversation_oauth_profile_id = None
+            return
+        candidate = (
+            profile_id
+            if profile_id is not None
+            else (
+                self.launched_profile_stamp[0]
+                if self.launched_profile_stamp is not None
+                else self.resolve_member_oauth_profile_id()
+            )
+        )
+        if (
+            candidate
+            and candidate != SIGNED_OUT_PROFILE_ID
+            and not candidate.startswith("api_key:")
+        ):
+            self._conversation_oauth_profile_id = candidate
 
     def resolve_member_oauth_profile_id(self) -> str:
         """Resolve this member seat's sticky isolated OAuth `profile_id` in `<0.05ms` read-only."""
@@ -1364,6 +1425,10 @@ class AgentRuntime(ABC):
         """Clear pending config/profile reload flags after starting or reconnecting onto active credentials."""
         self.launched_profile_stamp = self.current_credential_stamp()
         self._launched_session_key_entry = self.resolve_member_api_key_entry()
+        if not self.dormant and (
+            not self.has_saved_conversation() or self._conversation_oauth_profile_id is None
+        ):
+            self.latch_conversation_oauth_profile(self.launched_profile_stamp[0])
         self.config_restart_pending = False
         self.profile_reload_pending = False
 
