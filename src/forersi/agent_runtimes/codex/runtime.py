@@ -503,7 +503,8 @@ class CodexAgentRuntime(AgentRuntime):
 
     def launch_environment(self) -> dict[str, str | None]:
         """Pass `CODEX_HOME`, session key or isolated profile overrides, and the WebSocket token."""
-        if self.app_server is None:
+        # Cache telemetry can sample the runtime before the initialize reply supplies codexHome.
+        if self.app_server is None or not hasattr(self.app_server, "codex_home"):
             raise RuntimeError("Start the Codex app-server before attaching the TUI.")
         return {
             **harness_launch_environment_overrides(
