@@ -264,6 +264,7 @@ class CodexAppServer:
         thread_id: str | None,
         model: str | None,
         effort: str | None,
+        developer_instructions: str | None = None,
         auto_compact_tokens: int = AgentConfig.AUTO_COMPACT_TOKENS,
         working_directory: Path | None = None,
     ) -> CodexThread:
@@ -324,6 +325,9 @@ class CodexAppServer:
                     overrides["web_search"] = "live"
 
         parameters: dict[str, Any] = {"config": overrides, "cwd": cwd}
+        # Keep role prompts out of the Windows process command line, including on resume.
+        if developer_instructions is not None:
+            parameters["developerInstructions"] = developer_instructions
         if self.writable_roots:
             native_sandbox_write = native.get("sandbox_workspace_write")
             workspace_write = (

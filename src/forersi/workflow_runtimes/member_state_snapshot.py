@@ -8,7 +8,7 @@ from __future__ import annotations
 import asyncio
 import json
 import sqlite3
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from contextlib import suppress
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -56,11 +56,16 @@ __all__ = [
 ]
 
 
-def read_preserved_pause_member_states(runtime_directory: Path) -> dict[tuple[str, str], str]:
+def read_preserved_pause_member_states(
+    runtime_directory: Path,
+    *,
+    active_paused_members: Collection[tuple[str, str]] = (),
+) -> dict[tuple[str, str], str]:
     """Read member states (`quota_exhausted`, `auth_required`, `failed`, `retired`) preserved across pause/standby."""
     states_file = runtime_directory / "agent_states.json"
     if not states_file.is_file():
         return {}
+    active_set = set(active_paused_members)
     preserved: dict[tuple[str, str], str] = {}
     with suppress(OSError, UnicodeError, json.JSONDecodeError):
         raw_states = json.loads(states_file.read_text(encoding="utf-8"))
@@ -72,8 +77,11 @@ def read_preserved_pause_member_states(runtime_directory: Path) -> dict[tuple[st
                 str(entry.get("agent") or "").strip(),
                 str(entry.get("state") or "").strip(),
             )
-            if wg and ag and st in PRESERVED_PAUSE_MEMBER_STATES:
-                preserved[wg, ag] = st
+            if not wg or not ag or st not in PRESERVED_PAUSE_MEMBER_STATES:
+                continue
+            if st == "retired" and (wg, ag) in active_set:
+                continue
+            preserved[wg, ag] = st
     return preserved
 
 
@@ -555,8 +563,16 @@ def publish_workflow_agent_states(
     from forersi.workflow_runtimes.base_agent import AgentState
 
     states_file = workflow.runtime_directory / "agent_states.json"
+    active_paused_pairs = (
+        workflow.paused_checkpoint_members()
+        if ((inactive_all or workflow.standby) and not effective_completed)
+        else set()
+    )
     preserved_on_disk = (
-        read_preserved_pause_member_states(workflow.runtime_directory)
+        read_preserved_pause_member_states(
+            workflow.runtime_directory,
+            active_paused_members=active_paused_pairs,
+        )
         if (inactive_all or workflow.standby)
         else {}
     )
@@ -625,22 +641,30 @@ def publish_workflow_agent_states(
                     **extra_entry,
                     "state": "failed" if prior_preserved == "failed" else "retired",
                 }
-            elif prior_preserved in PRESERVED_PAUSE_MEMBER_STATES:
+            elif prior_preserved in PRESERVED_PAUSE_MEMBER_STATES and not (
+                prior_preserved == "retired" and extra_entry.get("state") != "retired"
+            ):
                 extra_entry = {**extra_entry, "state": prior_preserved}
             live_keys.add(extra_key)
             members.append(extra_entry)
+
+    from forersi.agent_runtimes import find_saved_member_harnesses
 
     role_by_prefix = {role_name.lower(): role_name for role_name in workflow.agent_roles}
     for comp_name in getattr(workflow, "companion_role_names", ()):
         role_by_prefix.setdefault(str(comp_name).lower(), str(comp_name))
     for group in tuple(workflow.workgroups.values()):
         for full_key, paths in tuple(group.retired_records.items()):
-            if not paths:
-                continue
             wg_part, sep, ag_part = full_key.partition("/")
             wg_name = wg_part.strip() if sep and wg_part.strip() else group.workgroup_name
             ag_name = ag_part.strip() if sep else full_key.strip()
             if not wg_name or not ag_name or (wg_name, ag_name) in live_keys:
+                continue
+            if not paths and not find_saved_member_harnesses(
+                workflow.session_directory,
+                wg_name,
+                ag_name,
+            ):
                 continue
             stem = parse_member_seat_and_generation(ag_name)[0].lower()
             role_name = role_by_prefix.get(stem)

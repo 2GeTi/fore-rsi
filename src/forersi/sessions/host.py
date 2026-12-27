@@ -309,6 +309,8 @@ async def resume_existing_workflow(
                 from forersi.agent_runtimes.saved_transcript import (
                     discover_saved_members,
                     mount_saved_member_panes,
+                )
+                from forersi.workflow_runtimes.seat_roster import (
                     resolve_external_session_member_roster,
                 )
 

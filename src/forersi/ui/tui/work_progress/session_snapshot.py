@@ -741,10 +741,21 @@ class SessionPollCache:
             if sidecar_projection is not None
             else companion_sidecar_stat_signature(self.session_directory)
         )
+        task_rev_sigs: list[tuple[str, tuple[int, int] | None]] = []
+        for t_root in dict.fromkeys((self.session_directory, self.root_session_directory)):
+            t_dir = t_root / WorkflowConfig.RUNTIME_DIR_NAME / TASK_DIR_NAME
+            rev_idx = 1
+            latest_rev_path: Path | None = None
+            while (cand_rev := t_dir / f"revision_{rev_idx}.json").is_file():
+                latest_rev_path = cand_rev
+                rev_idx += 1
+            if latest_rev_path is not None:
+                task_rev_sigs.append((str(latest_rev_path), file_stat_signature(latest_rev_path)))
         combined_sig = (
             states_sig,
             ckpt_sig,
             oauth_pool_sigs,
+            tuple(task_rev_sigs),
             report_names,
             items_sig,
             slots_sig,
@@ -771,8 +782,8 @@ class SessionPollCache:
         )
         if raw_ckpt is None and ckpt_sig is not None:
             raw_ckpt = read_json_file_dict(self.checkpoint_path)
-        fallback_tool_calls, discovered_saved_members = self._resolve_team_transcript_fallbacks(
-            raw_states
+        fallback_tool_calls, discovered_saved_members, role_quota_caps = (
+            self._resolve_team_transcript_fallbacks(raw_states, raw_ckpt)
         )
         self.team_state_sig = combined_sig
         self.team_snapshot = build_agent_team_snapshot(
@@ -785,6 +796,7 @@ class SessionPollCache:
             phase_timing_context=phase_timing_context,
             fallback_tool_calls=fallback_tool_calls,
             discovered_saved_members=discovered_saved_members,
+            role_quota_caps=role_quota_caps,
             companion_bundle=companion_bundle,
             context_cards=(
                 sidecar_projection.team_context_cards if sidecar_projection is not None else ()
@@ -795,7 +807,12 @@ class SessionPollCache:
     def _resolve_team_transcript_fallbacks(
         self,
         raw_states: Mapping[str, object] | None,
-    ) -> tuple[dict[tuple[str, str], int], dict[tuple[str, str], tuple[str, str]]]:
+        raw_ckpt: Mapping[str, object] | None = None,
+    ) -> tuple[
+        dict[tuple[str, str], int],
+        dict[tuple[str, str], tuple[str, str]],
+        dict[str, int | None],
+    ]:
         """Backfill `tool_calls` and saved members from transcripts when `agent_states.json` is absent or legacy."""
         from forersi.agent_runtimes.base_runtime import COMPLETED_WORKFLOW_TOKENS
         from forersi.agent_runtimes.saved_transcript import (
@@ -803,6 +820,7 @@ class SessionPollCache:
             infer_member_role_name,
         )
         from forersi.workflow_runtimes.inflight_pulse import count_member_tool_calls
+        from forersi.workflow_runtimes.seat_roster import read_saved_role_quota_caps
 
         raw_members = (
             raw_states.get("members")
@@ -829,13 +847,20 @@ class SessionPollCache:
                     missing_pairs.add((wg, ag))
 
         discovered_saved: dict[tuple[str, str], tuple[str, str]] = {}
-        if raw_members is None:
-            normalized_wf = (self.last_raw_state or "").strip().lower()
-            completed = normalized_wf in COMPLETED_WORKFLOW_TOKENS
-            default_saved_state = "retired" if completed else "paused"
+        is_legacy_scalar_ckpt = (
+            isinstance(raw_ckpt, Mapping)
+            and raw_ckpt.get("workgroup_members") is None
+            and "explorer_pool_slots" not in raw_ckpt
+            and "experimenter_pool_agents" not in raw_ckpt
+        )
+        normalized_wf = (self.last_raw_state or "").strip().lower()
+        completed = normalized_wf in COMPLETED_WORKFLOW_TOKENS
+        default_saved_state = "retired" if completed else "paused"
+        if raw_members is None or (is_legacy_scalar_ckpt and not completed):
             for wg, ag in discover_saved_members(self.session_directory):
                 discovered_saved[wg, ag] = (infer_member_role_name(wg, ag), default_saved_state)
-                missing_pairs.add((wg, ag))
+                if (wg, ag) not in recorded_pairs:
+                    missing_pairs.add((wg, ag))
         elif missing_pairs or self.last_raw_state != WorkflowState.RUNNING.value:
             for pair in discover_saved_members(self.session_directory):
                 if pair not in recorded_pairs:
@@ -845,7 +870,8 @@ class SessionPollCache:
             (wg, ag): count_member_tool_calls(self.session_directory, wg, ag)
             for wg, ag in missing_pairs
         }
-        return (fallback_steps, discovered_saved)
+        role_quota_caps = read_saved_role_quota_caps(self.session_directory)
+        return (fallback_steps, discovered_saved, role_quota_caps)
 
     def read_task_metadata(self) -> tuple[str, TaskBudgets]:
         """Read the latest accepted task goal and budgets from `revision_<N>.json` or `report.md`."""

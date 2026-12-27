@@ -25,7 +25,6 @@ from forersi.agent_runtimes.base_runtime import (
 from forersi.agent_runtimes.saved_transcript import (
     discover_saved_members,
     member_transcript_signature,
-    resolve_external_session_member_roster,
     sync_dormant_member_pane,
     workgroup_order,
 )
@@ -43,6 +42,10 @@ from forersi.utils.terminal import (
     list_terminal_panes,
     remove_terminal_pane,
     subscribe_terminal_events,
+)
+from forersi.workflow_runtimes.seat_roster import (
+    read_saved_role_quota_caps,
+    resolve_external_session_member_roster,
 )
 from forersi.workflow_runtimes.session_location import read_session_workflow_record
 
@@ -253,6 +256,21 @@ class InnerSessionPaneRegistry:
                 continue
 
             states_signature = file_stat_signature(states_file)
+            checkpoint_file = (
+                session_directory
+                / WorkflowConfig.RUNTIME_DIR_NAME
+                / WorkflowConfig.WORKFLOW_RUNTIME_DIR_NAME
+                / "checkpoint.json"
+            )
+            checkpoint_signature = file_stat_signature(checkpoint_file)
+            quota_caps_signature = tuple(
+                sorted(
+                    (role, -1 if cap is None else int(cap))
+                    for role, cap in (
+                        await asyncio.to_thread(read_saved_role_quota_caps, session_directory)
+                    ).items()
+                )
+            )
             harnesses_signature = _fast_harnesses_roster_signature(harnesses_directory)
             inner_prefix = f"forersi.inner.{inner_session.name}."
             viewed_inner_keys = tuple(
@@ -311,6 +329,8 @@ class InnerSessionPaneRegistry:
                 coord_attach_live,
                 viewed_inner_keys,
                 states_signature,
+                checkpoint_signature,
+                quota_caps_signature,
                 harnesses_signature,
                 language,
                 tuple(sorted(viewed_transcript_sigs.items()))
@@ -354,12 +374,7 @@ class InnerSessionPaneRegistry:
                     f"{member_pane_key(workgroup_name, agent_name)}"
                 )
                 existing_pane = panes_by_key.get(pane_key)
-                if (
-                    not has_transcript
-                    and existing_pane is None
-                    and not is_live_coordinator
-                    and member_state == "retired"
-                ):
+                if not has_transcript and not is_live_coordinator and member_state == "retired":
                     continue
                 active_pane_keys.add(pane_key)
                 existing_pane_id = existing_pane[0] if existing_pane is not None else ""

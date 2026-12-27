@@ -87,8 +87,14 @@ async def sync_workflow_sidebar_panes(
                 if st == "failed":
                     raw_states[pair] = "failed"
         else:
-            raw_states = {pair: "paused" for pair in workflow.paused_checkpoint_members()}
-            raw_states.update(read_preserved_pause_member_states(workflow.runtime_directory))
+            active_paused = workflow.paused_checkpoint_members()
+            raw_states = {pair: "paused" for pair in active_paused}
+            raw_states.update(
+                read_preserved_pause_member_states(
+                    workflow.runtime_directory,
+                    active_paused_members=active_paused,
+                )
+            )
     else:
         raw_states = dict(workflow.saved_live_member_states())
 
@@ -118,35 +124,34 @@ async def sync_workflow_sidebar_panes(
                 panes_by_key[managed_key] = pane
 
         needs_saved_scan = any(
-            pane_key not in panes_by_key and not workflow.standby and target_state != "retired"
+            pane_key not in panes_by_key and target_state != "retired"
             for pane_key, (_, _, target_state) in desired_by_key.items()
         )
         stale_candidates: list[tuple[str, str, str, str, str | None, str | None]] = []
-        if not workflow.standby:
-            for managed_key, pane in panes_by_key.items():
-                if managed_key in desired_by_key or pane.get("dormant") is not True:
-                    continue
-                tokens = pane.get("tokens")
-                if not isinstance(tokens, Mapping):
-                    continue
-                pane_inner = str(tokens.get("forersi_inner_session") or "").strip()
-                if pane_inner != inner_prefix:
-                    continue
-                wg_name = str(tokens.get("forersi_group") or "").strip()
-                ag_name = str(tokens.get("forersi_member") or "").strip()
-                terminal_id = str(pane.get("terminal_id") or "").strip()
-                if not wg_name or not ag_name or not terminal_id:
-                    continue
-                group = workflow.workgroups.workgroups_by_name.get(wg_name)
-                if group is not None and ag_name in group.agents:
-                    continue
-                pane_id = str(pane.get("pane_id") or "").strip() or None
-                current_state = str(tokens.get(AGENT_STATE_METADATA_KEY) or "").strip() or None
-                stale_candidates.append(
-                    (managed_key, terminal_id, wg_name, ag_name, pane_id, current_state)
-                )
-            if stale_candidates:
-                needs_saved_scan = True
+        for managed_key, pane in panes_by_key.items():
+            if managed_key in desired_by_key or pane.get("dormant") is not True:
+                continue
+            tokens = pane.get("tokens")
+            if not isinstance(tokens, Mapping):
+                continue
+            pane_inner = str(tokens.get("forersi_inner_session") or "").strip()
+            if pane_inner != inner_prefix:
+                continue
+            wg_name = str(tokens.get("forersi_group") or "").strip()
+            ag_name = str(tokens.get("forersi_member") or "").strip()
+            terminal_id = str(pane.get("terminal_id") or "").strip()
+            if not wg_name or not ag_name or not terminal_id:
+                continue
+            group = workflow.workgroups.workgroups_by_name.get(wg_name)
+            if group is not None and ag_name in group.agents:
+                continue
+            pane_id = str(pane.get("pane_id") or "").strip() or None
+            current_state = str(tokens.get(AGENT_STATE_METADATA_KEY) or "").strip() or None
+            stale_candidates.append(
+                (managed_key, terminal_id, wg_name, ag_name, pane_id, current_state)
+            )
+        if stale_candidates:
+            needs_saved_scan = True
 
         saved_pairs: set[tuple[str, str]] = (
             await asyncio.to_thread(discover_saved_members, workflow.session_directory)
@@ -203,7 +208,7 @@ async def sync_workflow_sidebar_panes(
                     )
                 continue
 
-            if workflow.standby or target_state == "retired":
+            if target_state == "retired":
                 continue
             entry_meta = uninstantiated_by_pair.get((wg_name, ag_name), {})
             model_val = str(entry_meta.get("model") or "").strip()

@@ -344,7 +344,11 @@ class TaskPoolWorkflow(BaseWorkflow):
                 else base_coord_key
             )
             await self.focus_work_progress_if_viewing_key(coord_key)
-            preserved_states = read_preserved_pause_member_states(self.runtime_directory)
+            active_paused = set() if is_completed_standby else self.paused_checkpoint_members()
+            preserved_states = read_preserved_pause_member_states(
+                self.runtime_directory,
+                active_paused_members=active_paused,
+            )
             if is_completed_standby:
                 preserved_states = {
                     pair: st for pair, st in preserved_states.items() if st == "failed"
@@ -376,9 +380,7 @@ class TaskPoolWorkflow(BaseWorkflow):
                     self.terminal_session_name,
                     self.session_directory,
                     workspace_id,
-                    paused_members=(
-                        set() if is_completed_standby else self.paused_checkpoint_members()
-                    ),
+                    paused_members=active_paused,
                     member_states=preserved_states or None,
                     role_configs=self.saved_standby_role_configs(),
                     skip_members=((global_wg, expected_coord),),
@@ -1031,12 +1033,31 @@ class TaskPoolWorkflow(BaseWorkflow):
             merged.update(context)
         return render_prompt_from_dirs(template, self.prompts_dirs, merged)
 
+    async def on_standby_external_task_revision(self, revision: TaskRevision) -> None:
+        """Apply external `TaskRevision` quota updates and refresh states/panes while in `standby`."""
+        await self.apply_saved_task_quotas(revision)
+        self.publish_agent_states(paused_all=self.standby)
+        await sync_workflow_sidebar_panes(self)
+
+    async def _poll_external_task_revision(self) -> None:
+        """Consume any newly persisted external `TaskRevision` across both live and `standby` modes."""
+        ext_rev = self.task.reload_external_revisions()
+        if ext_rev is None or self.shutting_down:
+            return
+        if self.active_event.is_set():
+            await self.on_external_task_revision(ext_rev)
+        else:
+            await self.on_standby_external_task_revision(ext_rev)
+
     async def activate_from_coordinator(self) -> None:
         """Promote a standby or awaiting-update workflow into live `RUNNING` execution."""
         if self.standby or self.stop_reason:
             from forersi.workflow_runtimes.quota_recovery import activate_due_quota_profile
 
             activate_due_quota_profile(self.session_directory)
+        self.task.reload_external_revisions()
+        if self.task.current_task is not None and not self.subworkflow_reparse_task:
+            await self.apply_saved_task_quotas(self.task.current_task)
         self.operator_pause_reason = None
         self.stop_reason = None
         self.can_clear_task_stop = bool(self.subworkflow_reparse_task)
@@ -1213,9 +1234,7 @@ class TaskPoolWorkflow(BaseWorkflow):
         """Watch `<session>/runtime/.stop-request`, external task revisions, coupled budgets, and events."""
         request_file = WorkflowRunner.stop_request_path(self.session_directory)
         while not self.shutting_down:
-            ext_rev = self.task.reload_external_revisions()
-            if ext_rev is not None and self.active_event.is_set() and not self.shutting_down:
-                await self.on_external_task_revision(ext_rev)
+            await self._poll_external_task_revision()
             if self.active_event.is_set() and not self.shutting_down:
                 self.drain_external_knowledge_curation_requests()
                 await self.reconcile_live_quota_recovery()
@@ -1270,7 +1289,7 @@ class TaskPoolWorkflow(BaseWorkflow):
         """Watch `<session>/runtime/.resume-request` and client presence while in standby."""
         request_file = WorkflowRunner.resume_request_path(self.session_directory)
         while not self.active_event.is_set() and not self.shutting_down:
-            self.task.reload_external_revisions()
+            await self._poll_external_task_revision()
             if request_file.is_file():
                 try:
                     try:
@@ -2137,7 +2156,7 @@ class BaseCoordinatorAgent(BaseAgent):
         *,
         dispatch_anchor_turn: bool | None = None,
     ) -> bool:
-        """ Coordinate cross-account rotation with `operator_rotation_in_flight` mutual exclusion."""
+        """Coordinate cross-account rotation with `operator_rotation_in_flight` mutual exclusion."""
         if self.operator_rotation_in_flight or self.workflow.shutting_down:
             return False
         self.operator_rotation_in_flight = True

@@ -9,7 +9,7 @@ import time
 from collections import Counter, deque
 from collections.abc import AsyncGenerator, Callable, Collection, Mapping, Sequence
 from contextlib import asynccontextmanager
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Literal
 
@@ -34,6 +34,7 @@ from forersi.agent_runtimes.quota_monitor import (
     query_depleted_profile_reset_at,
     schedule_session_pool_quota_probe,
 )
+from forersi.agent_runtimes.saved_transcript import discover_saved_members
 from forersi.agent_runtimes.session_profiles import (
     failover_member_oauth_profile,
     has_healthy_session_oauth_profile,
@@ -155,6 +156,12 @@ class AgentCreationRequest:
     preferred_exclude_family: str | None = None
     required_family: str | None = None
     allow_over_quota: bool = False
+    workgroup: "Workgroup | None" = None
+    explicit_saved_name: str | None = None
+    allow_role_saved_fallback: bool = True
+    harnesses_by_saved_name: Mapping[str, tuple[CanonicalHarness, ...]] = field(
+        default_factory=dict
+    )
 
 
 class AgentScheduler:
@@ -272,19 +279,47 @@ class AgentScheduler:
             if agent_config is not None
             else None
         )
-        resolved_saved_name = (
-            saved_agent_name
-            if saved_agent_name is not None
-            else workgroup.saved_agent_names.get(agent_class.role_name)
+        role_prefix = agent_class.role_name.lower()
+        allow_role_saved_fallback = not workflow.owns_workgroup_member_names_externally(
+            workgroup.workgroup_name
+        )
+        role_saved_hint = (
+            workgroup.saved_agent_names.get(agent_class.role_name)
+            if allow_role_saved_fallback
+            else None
+        )
+        historical_workgroup_names = tuple(
+            ag_name
+            for wg_name, ag_name in discover_saved_members(workflow.session_directory)
+            if wg_name == workgroup.workgroup_name
+        )
+        harnesses_by_saved_name: dict[str, tuple[CanonicalHarness, ...]] = {}
+        if requested_settings is None:
+            candidate_saved_names = {
+                cand
+                for cand in (
+                    (saved_agent_name,)
+                    if saved_agent_name is not None
+                    else (*workgroup.saved_member_names, role_saved_hint)
+                )
+                if cand and (cand == saved_agent_name or not workgroup.is_member_retired(cand))
+            }
+            for cand_name in candidate_saved_names:
+                harnesses_by_saved_name[cand_name] = find_saved_member_harnesses(
+                    workflow.session_directory,
+                    workgroup.workgroup_name,
+                    cand_name,
+                    include_seat_lineage=True,
+                )
+        resolved_saved_name = self._resolve_request_saved_name(
+            role=agent_class,
+            workgroup=workgroup,
+            explicit_saved_name=saved_agent_name,
+            allow_role_saved_fallback=allow_role_saved_fallback,
         )
         preferred_harnesses = (
-            find_saved_member_harnesses(
-                workflow.session_directory,
-                workgroup.workgroup_name,
-                resolved_saved_name,
-                include_seat_lineage=True,
-            )
-            if resolved_saved_name is not None and requested_settings is None
+            harnesses_by_saved_name.get(resolved_saved_name, ())
+            if resolved_saved_name is not None
             else ()
         )
         request = AgentCreationRequest(
@@ -295,6 +330,10 @@ class AgentScheduler:
             preferred_exclude_family=preferred_exclude_family,
             required_family=required_family,
             allow_over_quota=allow_over_quota,
+            workgroup=workgroup,
+            explicit_saved_name=saved_agent_name,
+            allow_role_saved_fallback=allow_role_saved_fallback,
+            harnesses_by_saved_name=harnesses_by_saved_name,
         )
 
         # Stage 1: wait for an available quota slot and reserve it atomically under the condition lock.
@@ -438,35 +477,85 @@ class AgentScheduler:
                     knowledge=chosen_knowledge,
                 )
                 role_prefix = agent_class.role_name.lower()
-                role_saved = workgroup.saved_agent_names.get(agent_class.role_name)
+                prior_role_saved = workgroup.saved_agent_names.get(agent_class.role_name)
+                wrote_role_saved_name = False
+                role_saved = prior_role_saved if allow_role_saved_fallback else None
                 if saved_agent_name is not None and saved_agent_name not in workgroup.agents:
-                    saved_name: str | None = saved_agent_name
+                    saved_name: str | None = (
+                        workgroup.allocate_successor_member_name(
+                            saved_agent_name,
+                            historical_names=historical_workgroup_names,
+                        )
+                        if workgroup.is_member_retired(saved_agent_name)
+                        else saved_agent_name
+                    )
                 elif (pooled_saved := workgroup.peek_saved_member_name(role_prefix)) is not None:
                     saved_name = pooled_saved
-                elif role_saved is not None and role_saved not in workgroup.agents:
+                elif (
+                    role_saved is not None
+                    and role_saved not in workgroup.agents
+                    and not workgroup.is_member_retired(role_saved)
+                ):
                     saved_name = role_saved
                 else:
                     saved_name = None
+
+                active_peer_names: set[str] = set()
+                for peer_wg_name, peer_group in tuple(workflow.workgroups.items()):
+                    for peer_ag_name, peer_member in tuple(peer_group.agents.items()):
+                        if (
+                            peer_member.state != AgentState.FAILED
+                            and not peer_group.is_member_retired(peer_ag_name)
+                        ):
+                            active_peer_names.add(peer_ag_name)
+                    for reserved_name in workflow.bound_unspawned_member_names(peer_wg_name):
+                        if not peer_group.is_member_retired(reserved_name):
+                            active_peer_names.add(reserved_name)
+
                 if saved_name is not None:
                     agent_name = saved_name
-                    parsed_prefix, seat_num, _ = parse_member_seat_and_generation(saved_name)
-                    if saved_name == role_prefix:
-                        self.agent_name_counters[role_prefix] = max(
-                            self.agent_name_counters[role_prefix], 1
-                        )
-                    elif parsed_prefix == role_prefix and seat_num > 0:
-                        self.agent_name_counters[role_prefix] = max(
-                            self.agent_name_counters[role_prefix], seat_num
-                        )
-                elif is_entry_agent and self.agent_name_counters[role_prefix] == 0:
-                    self.agent_name_counters[role_prefix] = 1
+                elif (
+                    is_entry_agent
+                    and self.agent_name_counters[role_prefix] == 0
+                    and not workgroup.is_member_retired(role_prefix)
+                    and role_prefix not in historical_workgroup_names
+                ):
                     agent_name = role_prefix
                     workgroup.saved_agent_names[agent_class.role_name] = agent_name
+                    wrote_role_saved_name = True
+                elif is_entry_agent:
+                    agent_name = workgroup.allocate_successor_member_name(
+                        role_prefix,
+                        historical_names=historical_workgroup_names,
+                    )
+                    workgroup.saved_agent_names[agent_class.role_name] = agent_name
+                    wrote_role_saved_name = True
                 else:
-                    self.agent_name_counters[role_prefix] += 1
-                    agent_name = f"{role_prefix}-{self.agent_name_counters[role_prefix]}"
-                    if agent_class.role_name not in workgroup.saved_agent_names:
-                        workgroup.saved_agent_names[agent_class.role_name] = agent_name
+                    agent_name = workgroup.allocate_role_member_name(
+                        role_prefix,
+                        active_peer_names=active_peer_names,
+                        historical_names=historical_workgroup_names,
+                    )
+                    if allow_role_saved_fallback:
+                        cur_role_saved = workgroup.saved_agent_names.get(agent_class.role_name)
+                        if cur_role_saved is None or workgroup.is_member_retired(cur_role_saved):
+                            workgroup.saved_agent_names[agent_class.role_name] = agent_name
+                            wrote_role_saved_name = True
+
+                parsed_prefix, seat_num, _ = parse_member_seat_and_generation(agent_name)
+                active_role_seats = {
+                    s_num
+                    for candidate in (*active_peer_names, agent_name)
+                    if (parsed := parse_member_seat_and_generation(candidate))[0] == role_prefix
+                    and (s_num := parsed[1]) >= 1
+                }
+                if active_role_seats:
+                    self.agent_name_counters[role_prefix] = max(active_role_seats)
+                elif agent_name == role_prefix or parsed_prefix == role_prefix:
+                    self.agent_name_counters[role_prefix] = max(
+                        self.agent_name_counters[role_prefix],
+                        seat_num if seat_num > 0 else 1,
+                    )
                 agent = agent_class(agent_name, workgroup, config, workflow=workflow)
                 if initial_state is not None:
                     agent.state = initial_state
@@ -556,6 +645,18 @@ class AgentScheduler:
 
                     self._starting_agents.discard(agent)
                     workgroup.agents.pop(agent_name, None)
+                    if (
+                        wrote_role_saved_name
+                        and workgroup.saved_agent_names.get(agent_class.role_name) == agent_name
+                        and not agent.agent_runtime.conversation_files()
+                        and agent_name not in historical_workgroup_names
+                    ):
+                        if prior_role_saved is not None and not workgroup.is_member_retired(
+                            prior_role_saved
+                        ):
+                            workgroup.saved_agent_names[agent_class.role_name] = prior_role_saved
+                        else:
+                            workgroup.saved_agent_names.pop(agent_class.role_name, None)
                     if unread := agent.take_inbox():
                         workgroup.stash_saved_inbox(agent_name, unread, prepend=True)
                     try:
@@ -1877,6 +1978,51 @@ class AgentScheduler:
                 retiring, most_released = group, excess
         return retiring
 
+    @staticmethod
+    def _resolve_request_saved_name(
+        *,
+        role: type[BaseAgent],
+        workgroup: "Workgroup",
+        explicit_saved_name: str | None,
+        allow_role_saved_fallback: bool,
+    ) -> str | None:
+        """Resolve the saved seat name `request` would bind under current `workgroup` occupancy."""
+        if explicit_saved_name is not None:
+            return explicit_saved_name if explicit_saved_name not in workgroup.agents else None
+        role_prefix = role.role_name.lower()
+        if (pooled_saved := workgroup.peek_saved_member_name(role_prefix)) is not None:
+            return pooled_saved
+        if allow_role_saved_fallback:
+            role_saved = workgroup.saved_agent_names.get(role.role_name)
+            if (
+                role_saved is not None
+                and role_saved not in workgroup.agents
+                and not workgroup.is_member_retired(role_saved)
+            ):
+                return role_saved
+        return None
+
+    def _effective_preferred_harnesses(
+        self,
+        request: AgentCreationRequest,
+    ) -> tuple[CanonicalHarness, ...]:
+        """Resolve saved-harness affinity for the actual seat `request` will claim under the lock."""
+        if request.settings is not None:
+            return ()
+        if request.workgroup is not None and request.harnesses_by_saved_name:
+            target_saved = self._resolve_request_saved_name(
+                role=request.role,
+                workgroup=request.workgroup,
+                explicit_saved_name=request.explicit_saved_name,
+                allow_role_saved_fallback=request.allow_role_saved_fallback,
+            )
+            return (
+                request.harnesses_by_saved_name.get(target_saved, ())
+                if target_saved is not None
+                else ()
+            )
+        return request.preferred_harnesses
+
     def select_next_agent_to_start(self) -> tuple[AgentCreationRequest, ModelSettings] | None:
         """Return the earliest waiting request whose role/harness/model/effort slot has capacity.
 
@@ -1896,7 +2042,8 @@ class AgentScheduler:
             role_quotas = self.quotas.get(request.role, {})
             role_cap = self.max_role_slots(request.role)
             role_occupied = sum(count for (r, _), count in occupied.items() if r is request.role)
-            pref_rank = {h: idx for idx, h in enumerate(request.preferred_harnesses)}
+            pref_harnesses = self._effective_preferred_harnesses(request)
+            pref_rank = {h: idx for idx, h in enumerate(pref_harnesses)}
             pref_settings = request.preferred_settings
             pref_family = (
                 infer_model_family(pref_settings[0], pref_settings[1])

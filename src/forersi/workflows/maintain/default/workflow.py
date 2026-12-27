@@ -13,7 +13,7 @@ from contextlib import suppress
 from pathlib import Path
 from typing import ClassVar, Literal
 
-from forersi.agent_runtimes import canonical_harness_name, find_saved_member_harnesses
+from forersi.agent_runtimes import canonical_harness_name
 from forersi.agent_runtimes.usage_store import resolve_canonical_member_target
 from forersi.config import WorkflowConfig
 from forersi.reporting import BASELINE_ID
@@ -21,6 +21,7 @@ from forersi.utils.paths import prune_covered_directories
 from forersi.workflow_runtimes.agent_scheduler import AgentAllocation
 from forersi.workflow_runtimes.base_agent import AgentState, BaseAgent
 from forersi.workflow_runtimes.lead_checker_workflow import LeadCheckerPoolWorkflow
+from forersi.workflow_runtimes.sidebar_panes import sync_workflow_sidebar_panes
 from forersi.workflow_runtimes.task import (
     TaskRevision,
     check_team_backends_ready,
@@ -30,7 +31,7 @@ from forersi.workflow_runtimes.turn1_briefing import (
     KickDirective,
     Turn1Briefing,
     VerifiedFact,
-    write_pending_turn1_briefing,
+    retire_unspawned_member_onto_successor_seat,
 )
 from forersi.workflow_runtimes.turn_errors import snapshot_git_workspace_patch
 from forersi.workflow_runtimes.watchdog_reports import WatchdogReports
@@ -615,7 +616,6 @@ class ForersiMaintainWorkflow(
 
         if member is None:
             assert saved_short is not None
-            prior_full = f"{self.lead_workgroup_name}/{saved_short}"
             if preserve_node:
                 if snapshot_ws and archive_patch:
                     await asyncio.to_thread(
@@ -632,29 +632,21 @@ class ForersiMaintainWorkflow(
                             self.exploration_pool.update(cid, status="exploring")
             else:
                 await self._retire_kicked_candidate(None, reason=reason, sender=sender)
-            next_short = saved_short
-            if find_saved_member_harnesses(
-                self.session_directory,
-                self.lead_workgroup_name,
+            next_short = await asyncio.to_thread(
+                retire_unspawned_member_onto_successor_seat,
+                self,
+                group,
                 saved_short,
-            ):
-                next_short = group.allocate_successor_member_name(saved_short)
-                if moved_inbox := group.saved_inboxes.pop(saved_short, None):
-                    group.stash_saved_inbox(next_short, moved_inbox, prepend=True)
-            self.set_saved_lead_agent_name(next_short)
-            group.saved_agent_names[MaintainerAgent.role_name] = next_short
-            write_pending_turn1_briefing(
-                self.workflow_runtime_directory,
-                f"{self.lead_workgroup_name}/{next_short}",
-                kind=briefing.kind,
+                role_name=MaintainerAgent.role_name,
                 reason=reason,
-                role=MaintainerAgent.role_name,
-                slot_reserved=True,
                 briefing=briefing,
-                ledger_member=prior_full,
+                kind=briefing.kind,
             )
+            self.set_saved_lead_agent_name(next_short)
             self.mark_prenode_cycle_settled()
             self.save_checkpoint()
+            self.publish_agent_states()
+            await sync_workflow_sidebar_panes(self)
             self.operator_interrupt.set()
             return True
 

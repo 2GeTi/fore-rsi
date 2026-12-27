@@ -3116,15 +3116,16 @@ class BaseAgent:
             self.base_workflow.publish_agent_states()
         return True
 
-    async def close(self) -> None:
-        """Retire or pause the agent, close its native runtime, and release its scheduler slot."""
+    async def close(self, *, retire: bool = True) -> None:
+        """Retire, yield, or pause the agent, close its native runtime, and release its scheduler slot."""
         self.step_tool_calls = None
         fast = self.base_workflow.shutting_down
         pausing = fast and (
             self.base_workflow.pausing_on_shutdown or bool(self.base_workflow.stop_reason)
         )
         can_preserve_pane = (
-            not fast
+            retire
+            and not fast
             and not pausing
             and not self.agent_runtime.is_entry_pane
             and bool(self.agent_runtime.workspace_id)
@@ -3152,9 +3153,11 @@ class BaseAgent:
             if pausing:
                 if self.state.value not in PRESERVED_PAUSE_MEMBER_STATES:
                     await self.set_state(AgentState.PAUSED)
-            else:
+            elif retire:
                 self.state = AgentState.RETIRED
                 self.base_workflow.publish_agent_states()
+            else:
+                self.state = self.idle_state
 
     # ------------------------------------------------------------------
     # Inbox mutations and step tool-call observation
