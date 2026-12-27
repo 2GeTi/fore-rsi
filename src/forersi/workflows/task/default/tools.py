@@ -22,6 +22,7 @@ from forersi.utils.paths import write_private_text
 from forersi.utils.prompt_renderer import merge_prompts
 from forersi.workflow_runtimes.base_agent import BaseAgent
 from forersi.workflow_runtimes.codebase_hotspots import write_codebase_hotspots
+from forersi.workflow_runtimes.deterministic_evaluator import DeterministicEvalContract
 from forersi.workflow_runtimes.experiment_report import (
     EXPERIMENT_REPORT_FILENAME,
     EXPERIMENT_REPORT_MARKDOWN_FILENAME,
@@ -335,6 +336,9 @@ class ExplorerAgent(BaseAgent):
         self.workflow = workflow
         self.bound_slot: ExplorerSlot | None = None
         self.step_next_state: ExplorerStep | None = None
+        self.step_completed_ready: bool = False
+        self._inline_screen_rounds_in_turn: int = 0
+        self._settled_inline_screen_in_turn: bool = False
 
         tools = [
             register_agent_tool(self.complete_primary_study),
@@ -994,8 +998,12 @@ class ExplorerAgent(BaseAgent):
         external_refs: list[str] | None = None,
         reusable_contributions: list[str] | None = None,
     ) -> dict[str, object]:
-        """Complete `IMPLEMENT_AND_PROBE` by queueing for measurement, retiring on local probe disproof, or concluding."""
-        self.require_tool_submission("submit_exploration_update")
+        """Complete `IMPLEMENT_AND_PROBE` by running inline fast-screen, queueing for measurement, or retiring."""
+        self.require_tool_submission("submit_exploration_update", allow_multiple=True)
+        if self.step_completed_ready:
+            raise ToolError("The submission for `implement_and_probe` has already been accepted.")
+        self._settled_inline_screen_in_turn = False
+        self.step_next_state = None
         eid = exploration_id.strip()
         item = self.workflow.exploration_pool.get(eid)
         spec_md = (
@@ -1092,11 +1100,28 @@ class ExplorerAgent(BaseAgent):
                     check_cadence_limits=not was_already_merge,
                 )
             updates["parent_exploration_ids"] = updated_parents
+        current_fp: str | None = None
         if item.code_workspace_path and Path(item.code_workspace_path).is_dir():
-            updates["submitted_workspace_fingerprint"] = await asyncio.to_thread(
+            current_fp = await asyncio.to_thread(
                 compute_workspace_fingerprint,
                 Path(item.code_workspace_path),
             )
+            updates["submitted_workspace_fingerprint"] = current_fp
+            if (
+                item.verified_workspace_fingerprint
+                and current_fp == item.verified_workspace_fingerprint
+            ):
+                updates["verified_workspace_fingerprint"] = current_fp
+            elif item.verified_workspace_fingerprint is not None:
+                updates["verified_workspace_fingerprint"] = None
+        matches_verified_checkout = bool(
+            item.verified_workspace_fingerprint
+            and (
+                current_fp == item.verified_workspace_fingerprint
+                if item.code_workspace_path
+                else True
+            )
+        )
         if experiment_spec is not None or spec_md:
             updates["experiment_spec"] = spec_md
 
@@ -1118,7 +1143,9 @@ class ExplorerAgent(BaseAgent):
                     analysis_summary=reason_text,
                 )
                 self.workflow.explorers.wake_all()
+            self._settled_inline_screen_in_turn = False
             self.step_next_state = ExplorerStep.SELECT_DIRECTION
+            self.step_completed_ready = True
             return {"exploration_id": eid, "status": "retired"}
 
         item_for_validation = item.model_copy(
@@ -1147,33 +1174,144 @@ class ExplorerAgent(BaseAgent):
                 )
             )
             self._retire_superseded_queued_items(cleaned_sup, superseded_by_id=eid)
-        if has_experiment and self.workflow.has_team_experimenter():
-            has_unarchived_attempt = bool(
-                item.status == "exploring"
-                and not item.cleanup_pending
-                and (
-                    item.experiment_result is not None
-                    or item.measurements
-                    or item.experiment_duration_seconds is not None
-                    or item.experiment_summary is not None
-                )
+        has_unarchived_attempt = bool(
+            item.status == "exploring"
+            and not item.cleanup_pending
+            and (
+                item.experiment_result is not None
+                or item.measurements
+                or item.experiment_duration_seconds is not None
+                or item.experiment_summary is not None
             )
+        )
+        if has_experiment and self.workflow.has_team_experimenter():
+            has_verified_screen_for_current_fp = bool(
+                has_unarchived_attempt
+                and matches_verified_checkout
+                and any(m.status != "failed" and m.value is not None for m in item.measurements)
+            )
+            archive_mode: Literal["retry", "advance"] | None = (
+                (
+                    "advance"
+                    if (evaluation_mode == "full" and has_verified_screen_for_current_fp)
+                    else "retry"
+                )
+                if has_unarchived_attempt
+                else None
+            )
+            if (
+                evaluation_mode == "full"
+                and not matches_verified_checkout
+                and self._inline_screen_rounds_in_turn > 0
+                and item.prior_stage_evaluations
+            ):
+                updates["prior_stage_evaluations"] = []
+            if (
+                eid != BASELINE_ID
+                and evaluation_mode == "screen"
+                and self.workflow.experiments.deterministic.can_run_inline_fast_screen(
+                    eid,
+                    required_units=normalized_units,
+                )
+            ):
+                if self._inline_screen_rounds_in_turn >= 4:
+                    raise ToolError(
+                        "All 4 inline fast-screen rounds for this turn have been used. Promote "
+                        "an unchanged winning checkout directly to formal evaluation in this same "
+                        "turn via `submit_exploration_update(..., evaluation_mode='full')`, retire "
+                        "a disproved route via `submit_exploration_update(..., has_experiment=False, "
+                        "disproof_summary=...)`, or pass `has_experiment=False` to conclude."
+                    )
+                inline_updates = {
+                    **updates,
+                    "status": "queued_for_experiment",
+                    "estimated_seconds": None,
+                }
+                try:
+                    self.workflow.exploration_pool.update(
+                        eid,
+                        inline_updates,
+                        reset_experiment=archive_mode,
+                    )
+                    inline_outcome = (
+                        await self.workflow.experiments.deterministic.execute_inline_fast_screen(
+                            eid,
+                            explorer_name=self.agent_name,
+                            required_units=normalized_units,
+                            rounds_used_after=self._inline_screen_rounds_in_turn + 1,
+                            max_rounds_in_turn=4,
+                        )
+                    )
+                except DOMAIN_TOOL_ERRORS as error:
+                    raise ToolError(str(error)) from error
+                if inline_outcome is not None:
+                    self._inline_screen_rounds_in_turn += 1
+                    is_bounced = bool(inline_outcome.get("bounced"))
+                    self._settled_inline_screen_in_turn = not is_bounced
+                    self.step_next_state = None if is_bounced else ExplorerStep.CONCLUDE_EXPLORATION
+                    self.step_completed_ready = False
+                    return inline_outcome
+                cur_item_after_inline = self.workflow.exploration_pool.get(eid)
+                cur_lease_after_inline = self.workflow.experiments.active_leases.get(eid)
+                if (
+                    cur_item_after_inline.status == "experimenting"
+                    and cur_lease_after_inline is not None
+                    and cur_lease_after_inline.interrupted
+                ):
+                    self._settled_inline_screen_in_turn = False
+                    self.step_next_state = ExplorerStep.AWAIT_EXPERIMENT
+                    self.step_completed_ready = True
+                    return {
+                        "exploration_id": eid,
+                        "status": "experimenting",
+                        "lease_cleanup_pending": cur_lease_after_inline.last_cleanup_status,
+                    }
+                if cur_item_after_inline.status == "queued_for_experiment":
+                    self.workflow.experiments.enqueue_experiment(
+                        eid,
+                        evaluation_mode=evaluation_mode,
+                    )
+                    self._settled_inline_screen_in_turn = False
+                    self.step_next_state = ExplorerStep.AWAIT_EXPERIMENT
+                    self.step_completed_ready = True
+                    return {"exploration_id": eid, "status": "queued_for_experiment"}
+
             updates["status"] = "queued_for_experiment"
             updates["estimated_seconds"] = None
             try:
                 self.workflow.exploration_pool.update(
                     eid,
                     updates,
-                    reset_experiment="retry" if has_unarchived_attempt else None,
+                    reset_experiment=archive_mode,
                 )
             except DOMAIN_TOOL_ERRORS as error:
                 raise ToolError(str(error)) from error
             self.workflow.experiments.enqueue_experiment(eid, evaluation_mode=evaluation_mode)
+            self._settled_inline_screen_in_turn = False
             self.step_next_state = ExplorerStep.AWAIT_EXPERIMENT
+            self.step_completed_ready = True
             return {"exploration_id": eid, "status": "queued_for_experiment"}
 
+        if (
+            self.workflow.has_team_experimenter()
+            and (
+                has_unarchived_attempt
+                or item.verified_workspace_fingerprint is not None
+                or self._inline_screen_rounds_in_turn > 0
+            )
+            and not matches_verified_checkout
+        ):
+            raise ToolError(
+                "Workspace files were modified after the last measurement "
+                f"(`current={current_fp}`, `verified={item.verified_workspace_fingerprint}`). "
+                "Re-evaluate the modified checkout (`has_experiment=True`), revert unmeasured "
+                "edits to match the verified checkout, or pass `disproof_summary=...` to retire."
+            )
+
         self.workflow.exploration_pool.update(eid, updates)
+        self._settled_inline_screen_in_turn = False
         self.step_next_state = ExplorerStep.CONCLUDE_EXPLORATION
+        self.step_completed_ready = True
         return {"exploration_id": eid, "status": item.status}
 
     async def submit_next_action(
@@ -1222,7 +1360,8 @@ class ExplorerAgent(BaseAgent):
         )
 
         try:
-            self.workflow.validate_conclusion_submission(
+            await asyncio.to_thread(
+                self.workflow.validate_conclusion_submission,
                 item,
                 action=action,
                 analysis_summary=analysis_summary.strip(),
@@ -1285,6 +1424,8 @@ class ExplorerAgent(BaseAgent):
                     "`IMPLEMENT_AND_PROBE` and probe workspace changes before resubmitting."
                 )
             pre_updates["submitted_workspace_fingerprint"] = fingerprint
+            if item.verified_workspace_fingerprint == fingerprint:
+                pre_updates["verified_workspace_fingerprint"] = fingerprint
             next_item = item.model_copy(update=pre_updates)
             try:
                 self.workflow.validate_exploration_submission(
@@ -1632,6 +1773,7 @@ class ExperimenterAgent(BaseAgent):
 
         tools = [
             register_agent_tool(self.complete_environment_study),
+            register_agent_tool(self.register_evaluation_contract),
             register_agent_tool(self.claim_experiment),
             register_agent_tool(self.release_experiment_units),
             register_agent_tool(self.set_experiment_capacity),
@@ -1737,12 +1879,19 @@ class ExperimenterAgent(BaseAgent):
         resource_units: dict[str, str] | None = None,
         summary: str = "",
         *,
+        evaluation_contract: DeterministicEvalContract | None = None,
+        clear_evaluation_contract: bool = False,
         infra_ready: bool | None = None,
     ) -> dict[str, object]:
         """Complete `STUDY_ENVIRONMENT` after writing `shared/experiment_runbook.md`.
 
-        When updating `resource_units`, describe only objective hardware or concurrency topology
-        (never transient node IDs or frontier scores). Pass `infra_ready=False` during idle
+        Pass `evaluation_contract` whenever the task's `screen` and/or `full` evaluation runs via
+        a standard `--workspace` / `FRSI_*` parameterized command in `shared/` so the runtime's
+        0-token deterministic affinity-wave runner and read-only integrity guard execute routine
+        batches without waking LLM polling turns (or pass `clear_evaluation_contract=True` when
+        custom interactive `Experimenter` orchestration is required). When updating
+        `resource_units`, describe only objective hardware or concurrency topology (never transient
+        node IDs or frontier scores). Pass `infra_ready=False` during idle
         `proactive_frontier_infra` turns whenever any applicable `#0` fast-screen reference
         baseline, mounted diagnostic output, warm-reuse/live-reload harness, or fast replay fixture
         remains unverified or outdated for the current frontier; pass `infra_ready=True` only once
@@ -1753,20 +1902,80 @@ class ExperimenterAgent(BaseAgent):
             raise ToolError(
                 f"Write `{self.workflow.runbook_path}` on disk before calling `complete_environment_study`."
             )
+        if evaluation_contract is not None and clear_evaluation_contract:
+            raise ToolError(
+                "Pass either `evaluation_contract={...}` or `clear_evaluation_contract=True`, not both."
+            )
         if resource_units is not None:
             try:
                 self.workflow.experiments.update_resource_units(resource_units)
             except ValueError as error:
                 raise ToolError(str(error)) from error
+        sealed_files: int | None = None
+        if clear_evaluation_contract:
+            await self.workflow.experiments.deterministic.clear_contract(owner_id=self.agent_name)
+        elif evaluation_contract is not None:
+            try:
+                manifest = await self.workflow.experiments.deterministic.register_contract(
+                    evaluation_contract,
+                    owner_id=self.agent_name,
+                )
+                sealed_files = len(manifest.entries)
+            except DOMAIN_TOOL_ERRORS as error:
+                raise ToolError(str(error)) from error
         self.completed_infra_ready = None if infra_ready is None else bool(infra_ready)
         self.workflow.experiments.runbook_ready = True
+        self.workflow.experiments.deterministic.ensure_wave_supervisor()
+        self.workflow.experiments.notify_queue()
         self.workflow.explorers.wake_all()
         self.workflow.save_checkpoint()
-        return {
+        payload: dict[str, object] = {
             "runbook_ready": True,
             "infra_ready": bool(self.completed_infra_ready),
             "units": list(self.workflow.experiments.resource_units),
+            "deterministic_contract_active": (
+                self.workflow.experiments.deterministic.contract is not None
+            ),
             "summary": summary.strip(),
+        }
+        if sealed_files is not None:
+            payload["readonly_sealed_files"] = sealed_files
+        return payload
+
+    async def register_evaluation_contract(
+        self,
+        evaluation_contract: DeterministicEvalContract | None = None,
+        *,
+        clear: bool = False,
+        reason: str = "",
+    ) -> dict[str, object]:
+        """Register, update, or clear the session's 0-token `DeterministicEvalContract` and read-only seal."""
+        if (evaluation_contract is None) == bool(clear):
+            raise ToolError(
+                "Pass either `evaluation_contract={...}` to arm/update 0-token deterministic "
+                "evaluation or `clear=True` to fall back to `Experimenter` LLM orchestration."
+            )
+        if clear:
+            await self.workflow.experiments.deterministic.clear_contract(owner_id=self.agent_name)
+            return {
+                "deterministic_contract_active": False,
+                "reason": reason.strip(),
+            }
+        assert evaluation_contract is not None
+        try:
+            manifest = await self.workflow.experiments.deterministic.register_contract(
+                evaluation_contract,
+                owner_id=self.agent_name,
+            )
+        except DOMAIN_TOOL_ERRORS as error:
+            raise ToolError(str(error)) from error
+        return {
+            "deterministic_contract_active": True,
+            "readonly_sealed_files": len(manifest.entries),
+            "exclusive_service": evaluation_contract.exclusive_service,
+            "supports_hot_reload": evaluation_contract.supports_hot_reload,
+            "supports_warm_reuse": evaluation_contract.supports_warm_reuse,
+            "reason": reason.strip(),
         }
 
     async def set_experiment_capacity(
@@ -1823,6 +2032,12 @@ class ExperimenterAgent(BaseAgent):
             )
 
         experiments = self.workflow.experiments
+        if experiments.deterministic.fault_reason is not None:
+            raise ToolError(
+                "A deterministic evaluator fault is currently awaiting `STUDY_ENVIRONMENT` repair "
+                f"({experiments.deterministic.fault_reason}); settle due leases first without "
+                "claiming new queued runs until the shared harness or contract is repaired."
+            )
         automatic = not resource_ids
         automatic_limit: int | None = None
         if automatic:
@@ -1913,10 +2128,17 @@ class ExperimenterAgent(BaseAgent):
         if already_claimed_by_peer and not hard_errors:
             remaining_queued = [
                 qid
-                for qid in experiments._ordered_queued_ids(exclude_deferred=True)
+                for qid in experiments.ordered_queued_ids(exclude_deferred=True)
                 if qid not in already_claimed_by_peer
             ]
             if not remaining_queued and not owned_now:
+                if (
+                    not self.claimed_in_turn
+                    and not self.tracked_in_turn
+                    and not self.settled_in_turn
+                ):
+                    calls.outcome = "submitted"
+                    self.agent_runtime.notify_step_completed()
                 return {
                     "claimed": None,
                     "claimed_ids": [],
@@ -2144,6 +2366,15 @@ class ExperimenterAgent(BaseAgent):
                 "Terminate item processes and set `resources_released=True` before returning an experiment."
             )
         eid = exploration_id.strip()
+        try:
+            cur_item = self.workflow.exploration_pool.get(eid)
+        except FileNotFoundError as error:
+            raise ToolError(str(error)) from error
+        if cur_item.status not in ("queued_for_experiment", "experimenting"):
+            raise ToolError(
+                f"Item `#{eid}` is `{cur_item.status}`, not awaiting measurement; verify host "
+                "cleanup and call `release_interrupted_lease` to free any residual leased units."
+            )
         if eid == BASELINE_ID and (retire or disposition in ("retire", "supersede")):
             raise ToolError("Baseline `#0` cannot be retired by `return_queued_experiment`.")
         should_retire = retire or disposition in ("retire", "supersede")
@@ -2169,25 +2400,28 @@ class ExperimenterAgent(BaseAgent):
                     ),
                     owner_confirmed_released=resources_released,
                 )
+            if not cleaned_ok:
+                self.workflow.save_checkpoint()
+                raise ToolError(
+                    f"Could not free active lease on `#{eid}` ({cleanup_detail}); "
+                    "verify process termination and call `release_interrupted_lease`."
+                )
             self.settled_in_turn.add(eid)
             self.workflow.save_checkpoint()
             self.workflow.explorers.wake_all()
-            if not cleaned_ok:
-                return {
-                    "exploration_id": eid,
-                    "disposition": disposition,
-                    "lease_cleanup_pending": cleanup_detail,
-                }
             return {"exploration_id": eid, "disposition": disposition}
 
         if disposition == "defer":
             self.workflow.experiments.release_item_lease(eid, requeue=True, deferred=True)
         else:
-            self.workflow.experiments.return_queued_item(
-                eid,
-                reason=cleaned_reason,
-                retire=should_retire,
-            )
+            try:
+                self.workflow.experiments.return_queued_item(
+                    eid,
+                    reason=cleaned_reason,
+                    retire=should_retire,
+                )
+            except DOMAIN_TOOL_ERRORS as error:
+                raise ToolError(str(error)) from error
         self.settled_in_turn.add(eid)
         self.workflow.save_checkpoint()
         self.workflow.explorers.wake_all()

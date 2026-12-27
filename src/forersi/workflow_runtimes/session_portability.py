@@ -1414,6 +1414,23 @@ def rebase_workflow_checkpoint_file(
             payload["pending_cycle_state"] = rebased_cycle
             changed = True
 
+    from forersi.workflow_runtimes.deterministic_evaluator import rebase_readonly_manifest_dict
+
+    raw_det_sched = payload.get("deterministic_scheduler")
+    if isinstance(raw_det_sched, dict):
+        raw_nested_ro = raw_det_sched.get("readonly_manifest")
+        if isinstance(raw_nested_ro, dict):
+            rebased_nested_ro, nested_changed = rebase_readonly_manifest_dict(
+                raw_nested_ro,
+                session_root,
+            )
+            if nested_changed:
+                payload["deterministic_scheduler"] = {
+                    **raw_det_sched,
+                    "readonly_manifest": rebased_nested_ro,
+                }
+                changed = True
+
     if relocated_copy:
         raw_interrupted = payload.get("interrupted_runs")
         if isinstance(raw_interrupted, dict):

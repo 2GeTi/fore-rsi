@@ -327,6 +327,8 @@ class ActiveExperimentLease:
     units: tuple[str, ...]
     evaluation_mode: EvaluationMode = "full"
     execution_mode: ExecutionMode | None = None
+    topology_key: str = "default"
+    is_inline_fast_screen: bool = False
     pid: int | None = None
     note: str = ""
     cleanup_command: str = ""

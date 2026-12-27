@@ -31,6 +31,7 @@ from forersi.agent_runtimes.usage import (
     session_overhead_usage,
 )
 from forersi.agent_runtimes.usage_store import localize_role_noun
+from forersi.workflow_runtimes.deterministic_evaluator import AUTO_EVAL_AGENT_NAME
 from forersi.workflow_runtimes.exploration_pool import format_minute_duration, format_seconds
 from forersi.workflow_runtimes.types import BASELINE_ID
 
@@ -460,11 +461,16 @@ def _render_compute_and_host_section(
                     f"bold {COLOR_GREEN}",
                     "bold",
                 )
+                owner_label = (
+                    app.tr("0-token eval")
+                    if slot.active_owner == AUTO_EVAL_AGENT_NAME
+                    else slot.active_owner
+                )
                 lease_bits = [
                     bit
                     for bit in (
                         f"#{slot.active_item_id}" if slot.active_item_id else "",
-                        slot.active_owner,
+                        owner_label,
                     )
                     if bit
                 ]

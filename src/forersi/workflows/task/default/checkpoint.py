@@ -19,6 +19,10 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from forersi.agent_runtimes.usage_store import decode_member_entry
 from forersi.config import WorkflowConfig
 from forersi.utils.paths import write_private_text
+from forersi.workflow_runtimes.deterministic_evaluator import (
+    DeterministicEvalContract,
+    ReadonlyIntegrityManifest,
+)
 from forersi.workflow_runtimes.experiment_report import ExecutionMode
 from forersi.workflow_runtimes.workgroup import InboxNoticeCheckpoint
 
@@ -26,6 +30,7 @@ __all__ = [
     "CHECKPOINT_FILENAME",
     "EXPERIMENTERS_WORKGROUP_NAME",
     "EXPLORERS_WORKGROUP_NAME",
+    "DeterministicSchedulerCheckpoint",
     "EvaluationMode",
     "ExplorerSlotCheckpoint",
     "InboxNoticeCheckpoint",
@@ -89,6 +94,8 @@ class InterruptedRunCheckpoint(BaseModel):
     last_cleanup_status: str = ""
     evaluation_mode: EvaluationMode | None = None
     execution_mode: ExecutionMode | None = None
+    topology_key: str = "default"
+    is_inline_fast_screen: bool = False
     started_at_epoch: float | None = None
     started_at_elapsed: float | None = None
     experiment_commands: list[str] = Field(default_factory=list)
@@ -97,6 +104,17 @@ class InterruptedRunCheckpoint(BaseModel):
     shared_pipeline: bool = False
     co_lease_standby: bool | None = None
     promoted_standby_seconds: float = 0.0
+
+
+class DeterministicSchedulerCheckpoint(BaseModel):
+    """Unified checkpoint state for `ExperimentLeaseTable`'s 0-token evaluation scheduler."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    contract: DeterministicEvalContract | None = None
+    readonly_manifest: ReadonlyIntegrityManifest | None = None
+    fault_reason: str | None = None
+    resident_topology_by_group: dict[str, str] = Field(default_factory=dict)
 
 
 class TaskDefaultWorkflowCheckpoint(BaseModel):
@@ -123,6 +141,8 @@ class TaskDefaultWorkflowCheckpoint(BaseModel):
     suggested_orthogonal_tracks: int = 0
     last_infra_frontier_id: str | None = None
     proactive_infra_ready: bool = False
+    proactive_infra_settled_eval_count: int = 0
+    deterministic_scheduler: DeterministicSchedulerCheckpoint | None = None
     requested_directions: list[str] = Field(default_factory=list)
     experimenter_pool_agents: list[str] = Field(default_factory=list)
     experiment_resource_units: dict[str, str] = Field(default_factory=dict)

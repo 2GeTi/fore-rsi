@@ -41,6 +41,7 @@ from forersi.reporting import (
     Observation,
 )
 from forersi.ui.tui.tui_runner import active_terminal_session_name, inside_forersi_pane
+from forersi.workflow_runtimes.deterministic_evaluator import AUTO_EVAL_AGENT_NAME
 from forersi.workflow_runtimes.exploration_pool import (
     ExplorationItem,
     ExplorationPool,
@@ -1545,7 +1546,8 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         if not focused and resolved_subwf:
             await self.action_open_inner_session(resolved_subwf)
         elif not focused and fallback_item_id:
-            await self.action_jump_to_node(fallback_item_id, "proposal-tab")
+            target_tab = "experiments-tab" if agent == AUTO_EVAL_AGENT_NAME else "proposal-tab"
+            await self.action_jump_to_node(fallback_item_id, target_tab)
 
     async def activate_team_context_action(self, action_token: str) -> None:
         """Handle clicks on upstream/downstream `TeamContextCard`s in sidecar `AgentTeamGraph`s."""

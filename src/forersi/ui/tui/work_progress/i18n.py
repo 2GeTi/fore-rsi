@@ -37,6 +37,7 @@ from forersi.reporting import (
     relative_improvement_percent,
 )
 from forersi.utils.text import contains_cjk
+from forersi.workflow_runtimes.deterministic_evaluator import AUTO_EVAL_AGENT_NAME
 from forersi.workflow_runtimes.experiment_report import ExperimentMetricResult
 from forersi.workflow_runtimes.exploration_pool import (
     ExplorationItem,
@@ -1115,6 +1116,8 @@ def resolve_node_agent_role(
 
 
 ZH_TRANSLATIONS: dict[str, str] = {
+    "0-token eval": "自动评测",
+    AUTO_EVAL_AGENT_NAME: "自动评测",
     "No explorations to display": "暂无可显示的探索节点",
     "No team members to display": "暂无可显示的团队成员",
     "No measured metrics to plot yet": "暂无可绘制的实验指标",
@@ -1264,6 +1267,7 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "{count} checks": "{count} 次",
     "{count} cards": "{count} 篇卡",
     "{count} reviewed": "已审 {count}",
+    "1 eval": "已测 1",
     "{count} evals": "已测 {count}",
     "{count} delivered": "已交付 {count}",
     "{count} done": "交付 {count}",

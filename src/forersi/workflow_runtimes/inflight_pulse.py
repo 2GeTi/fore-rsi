@@ -1552,6 +1552,7 @@ class _RawOwnerLease:
     has_pid: bool
     pid_alive: bool
     interrupted: bool
+    co_lease_standby: bool = False
 
 
 def _cursor_has_open_exec_tool(cursor: TranscriptIncrementalCursor | None) -> bool:
@@ -1568,15 +1569,19 @@ def _classify_owner_leased_units(
     *,
     has_open_exec: bool,
 ) -> tuple[tuple[str, ...], tuple[str, ...]]:
-    """Split leased units into `(running, idle)`, treating `pid=None` with an open foreground exec as running."""
+    """Split leased units into `(running, idle)`, excluding standby co-leases and active units."""
     running_list: list[str] = []
-    idle_list: list[str] = []
+    idle_candidates: list[str] = []
     for lease in leases:
+        if lease.co_lease_standby and not lease.interrupted:
+            continue
         is_running = not lease.interrupted and (lease.pid_alive if lease.has_pid else has_open_exec)
-        target = running_list if is_running else idle_list
+        target = running_list if is_running else idle_candidates
         for unit in lease.units:
             if unit not in target:
                 target.append(unit)
+    running_set = set(running_list)
+    idle_list = [u for u in idle_candidates if u not in running_set]
     return tuple(running_list), tuple(idle_list)
 
 
@@ -1616,6 +1621,7 @@ def _read_live_leases_by_owner(
             has_pid=has_pid,
             pid_alive=is_live_pid(pid) if has_pid else bool(row.get("pid_running")),
             interrupted=bool(row.get("interrupted")),
+            co_lease_standby=bool(row.get("co_lease_standby")),
         )
         for key in {owner, owner.rsplit("/", 1)[-1]}:
             grouped.setdefault(key, []).append(lease_obj)

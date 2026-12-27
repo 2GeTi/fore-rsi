@@ -449,17 +449,19 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         finally:
             self._active_pool_workspace_id = None
             stop_waiter.cancel()
-            active_handles = tuple(self._pool_tasks)
-            self._pool_tasks.clear()
-            self.explorers.clear_slot_tasks()
-            self.experiments.clear_worker_tasks()
-            for task_handle in active_handles:
-                if not task_handle.done():
-                    task_handle.cancel()
-            await asyncio.gather(stop_waiter, *active_handles, return_exceptions=True)
             active_exc = sys.exc_info()[1]
             if active_exc is not None:
                 self.pausing_on_shutdown = True
+            active_handles = tuple(self._pool_tasks)
+            self._pool_tasks.clear()
+            self.explorers.clear_slot_tasks()
+            wave_handles = self.experiments.clear_worker_tasks()
+            for task_handle in (*active_handles, *wave_handles):
+                if not task_handle.done():
+                    task_handle.cancel()
+            await asyncio.gather(
+                stop_waiter, *active_handles, *wave_handles, return_exceptions=True
+            )
             cancelled_hard_stop = (
                 isinstance(active_exc, asyncio.CancelledError) and not self.standby
             )
@@ -479,6 +481,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                     requeue=task_stop is None or task_stop.is_budget_limit,
                 )
             await self.promotion_hooks.drain()
+            await self.experiments.deterministic.drain_settlements()
             concluding_completed = self.is_concluding_as_completed(active_exc)
             await self.knowledge_live_sidecar.close(completed=concluding_completed)
             await self.checker_sidecar.close(completed=concluding_completed)
@@ -536,7 +539,9 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             reason=f"Workflow finalized ({task_stop.cause}): {reason}",
             requeue=False,
         )
-        self.experiments.active_leases.clear()
+        for active_eid, active_lease in list(self.experiments.active_leases.items()):
+            if not active_lease.interrupted:
+                self.experiments.active_leases.pop(active_eid, None)
         self.experiments.fifo_queue.clear()
         for item in self.exploration_pool.list():
             if item.exploration_id and item.status in ACTIVE_EXPLORATION_STATUSES:
@@ -609,9 +614,12 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         pool.clear_open_active_work_spans()
         for item in pool.list():
             if item.exploration_id and item.status in ACTIVE_EXPLORATION_STATUSES:
+                baseline_ok = item.exploration_id == BASELINE_ID and (
+                    not item.experiment_spec or any(m.status == "valid" for m in item.measurements)
+                )
                 pool.update(
                     item.exploration_id,
-                    status="retired",
+                    status="mature" if baseline_ok else "retired",
                     branch_stop_reason=stop.reason,
                 )
         await cls.cleanup_stopped_session_resources(
@@ -1331,18 +1339,19 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                 "experiment_commands": list(lease.experiment_commands),
                 "shared_pipeline": bool(lease.shared_pipeline),
                 "co_lease_standby": bool(lease.co_lease_standby),
+                "is_inline_fast_screen": bool(lease.is_inline_fast_screen),
             }
             for eid, lease in tuple(self.experiments.active_leases.items())
         ]
         items_by_id = {it.exploration_id: it for it in items if it.exploration_id}
-        ordered_queued_ids = self.experiments._ordered_queued_ids()
+        ordered_queued_ids = self.experiments.ordered_queued_ids()
         ordered_queued_experiments: list[dict[str, object]] = []
         for eid in ordered_queued_ids:
             q_item = items_by_id.get(eid)
             if q_item is None:
                 continue
             mode = self.experiments.queued_modes.get(eid, "full")
-            tier_rank = self.experiments._queue_priority_tier(eid, q_item)
+            tier_rank = self.experiments.queue_priority_tier(eid, q_item)
             tier_label = (
                 "baseline"
                 if tier_rank == 0
@@ -1385,6 +1394,8 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             "free_experiment_units": len(self.experiments.free_units()),
             "last_hardware_busy_epoch": last_busy,
             "authored_workgroups": [EXPLORERS_WORKGROUP_NAME],
+            "deterministic_contract_active": self.experiments.deterministic.contract is not None,
+            "deterministic_fault_reason": self.experiments.deterministic.fault_reason,
             "control_pools": ["watchdogs", "checkers", "knowledge"],
         }
         if pending_reviews:
@@ -1695,6 +1706,10 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                 "experimenter_pool_agents": self.experiments.snapshot_agent_names(),
                 "last_infra_frontier_id": self.experiments.last_infra_frontier_id,
                 "proactive_infra_ready": self.experiments.proactive_infra_ready,
+                "proactive_infra_settled_eval_count": (
+                    self.experiments.proactive_infra_settled_eval_count
+                ),
+                "deterministic_scheduler": self.experiments.deterministic.snapshot(),
                 "explorer_pool_slots": self.explorers.snapshot_slot_checkpoints(),
                 "queued_experiments": self.experiments.snapshot_queue(),
                 "queued_since_elapsed": {
@@ -3319,13 +3334,67 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             )
         clean_adopted = [c.strip() for c in adopted_conditions if c and c.strip()]
         if (publish or action == "finish") and item.exploration_id != BASELINE_ID:
-            if (
-                item.code_workspace_path
-                and not Path(item.code_workspace_path).expanduser().is_dir()
+            if item.drifted_during_measurement() or (
+                item.verified_workspace_fingerprint
+                and item.submitted_workspace_fingerprint
+                and item.verified_workspace_fingerprint != item.submitted_workspace_fingerprint
             ):
                 raise WorkflowValidationError(
-                    f"Cannot promote `#{item.exploration_id}` because its checkout `{item.code_workspace_path}` is missing on disk."
+                    f"Cannot promote `#{item.exploration_id}` because its workspace fingerprint "
+                    f"drifted from the measured checkout "
+                    f"(`submitted={item.submitted_workspace_fingerprint}`, "
+                    f"`verified={item.verified_workspace_fingerprint}`). Re-evaluate the current "
+                    "checkout first."
                 )
+            if (
+                self.has_team_experimenter()
+                and (
+                    item.prior_retry_evaluations
+                    or item.prior_stage_evaluations
+                    or item.experiment_result is not None
+                    or item.measurements
+                )
+                and not (
+                    item.measurements
+                    and (
+                        not item.code_workspace_path
+                        or item.verified_workspace_fingerprint is not None
+                    )
+                )
+            ):
+                raise WorkflowValidationError(
+                    f"Cannot promote `#{item.exploration_id}` without settled measurements "
+                    "matching its verified workspace fingerprint."
+                )
+            if item.code_workspace_path:
+                ws_dir = Path(item.code_workspace_path).expanduser()
+                if not ws_dir.is_dir():
+                    raise WorkflowValidationError(
+                        f"Cannot promote `#{item.exploration_id}` because its checkout "
+                        f"`{item.code_workspace_path}` is missing on disk."
+                    )
+                if item.verified_workspace_fingerprint or item.submitted_workspace_fingerprint:
+                    live_fp = compute_workspace_fingerprint(ws_dir.resolve())
+                    if (
+                        item.verified_workspace_fingerprint
+                        and live_fp != item.verified_workspace_fingerprint
+                    ):
+                        raise WorkflowValidationError(
+                            f"Cannot promote `#{item.exploration_id}` because live checkout "
+                            f"`{ws_dir}` (`{live_fp}`) was modified after measurement "
+                            f"(`verified={item.verified_workspace_fingerprint}`). Re-evaluate or "
+                            "revert unmeasured edits first."
+                        )
+                    if (
+                        item.submitted_workspace_fingerprint
+                        and live_fp != item.submitted_workspace_fingerprint
+                    ):
+                        raise WorkflowValidationError(
+                            f"Cannot promote `#{item.exploration_id}` because live checkout "
+                            f"`{ws_dir}` (`{live_fp}`) was modified after submission "
+                            f"(`submitted={item.submitted_workspace_fingerprint}`). Re-submit and "
+                            "verify the current checkout first."
+                        )
             if clean_adopted:
                 adoptable = set(item.adoptable_conditions)
                 unbacked = [cond for cond in clean_adopted if cond not in adoptable]

@@ -33,6 +33,7 @@ from forersi.reporting.chart_layout import (
     resolve_effective_y_mode,
     supported_chart_y_modes,
 )
+from forersi.workflow_runtimes.deterministic_evaluator import AUTO_EVAL_AGENT_NAME
 from forersi.workflow_runtimes.exploration_pool import format_minute_duration
 
 from .charts_view import CHART_Y_MODE_OPTIONS
@@ -657,7 +658,9 @@ def render_inner_experiment_pulse(
             if feed.leased_units:
                 meta_bits.append(", ".join(feed.leased_units))
             if feed.owner:
-                meta_bits.append(feed.owner)
+                meta_bits.append(
+                    app.tr("0-token eval") if feed.owner == AUTO_EVAL_AGENT_NAME else feed.owner
+                )
             if meta_bits:
                 line.append(f" ({', '.join(meta_bits)})", style="dim")
             line.append("  ")

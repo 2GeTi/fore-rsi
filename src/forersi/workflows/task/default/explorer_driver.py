@@ -96,7 +96,10 @@ from forersi.workflow_runtimes.turn_errors import (
 )
 from forersi.workflow_runtimes.working_register import append_working_register_reminder
 from forersi.workflow_runtimes.workspace_change_ledger import collect_workspace_numstat_lines
-from forersi.workflow_runtimes.workspace_provisioning import is_populated_checkout_directory
+from forersi.workflow_runtimes.workspace_provisioning import (
+    compute_workspace_fingerprint,
+    is_populated_checkout_directory,
+)
 from forersi.workflow_runtimes.workspace_reclamation import (
     archive_pool_item_workspace,
     resolve_parent_checkout_source,
@@ -462,6 +465,9 @@ class ExplorerPoolDriver:
                 raise
             agent.bound_slot = slot
             agent.step_next_state = None
+            agent.step_completed_ready = False
+            agent._inline_screen_rounds_in_turn = 0
+            agent._settled_inline_screen_in_turn = False
 
             if slot.state == ExplorerStep.BLIND_CHECK:
                 if (
@@ -523,9 +529,47 @@ class ExplorerPoolDriver:
                         prompt,
                         spec.expected_tool_calls(),
                         retry_prompt=(
-                            f"Your visible analysis is already in context: call one of "
-                            f"{', '.join(f'`{t}`' for t in sorted(spec.exit_tools))} directly now "
-                            f"to complete `{slot.state}` without repeating your prose."
+                            (
+                                "Your checkout has unmeasured edits after the latest inline "
+                                "fast-screen (or `implement_and_probe` is not yet settled): "
+                                "evaluate or fix the current checkout via `submit_exploration_update`, "
+                                "promote an unchanged verified winner via "
+                                "`submit_exploration_update(..., evaluation_mode='full')`, revert "
+                                "unmeasured edits, or retire cleanly via "
+                                "`submit_exploration_update(..., has_experiment=False, "
+                                "disproof_summary=...)` without repeating your prose."
+                            )
+                            if slot.state == ExplorerStep.IMPLEMENT_AND_PROBE
+                            else (
+                                f"Your visible analysis is already in context: call one of "
+                                f"{', '.join(f'`{t}`' for t in sorted(spec.exit_tools))} directly now "
+                                f"to complete `{slot.state}` without repeating your prose."
+                            )
+                        ),
+                        is_step_complete=(
+                            (
+                                lambda bound_ag=agent: (
+                                    bound_ag.step_completed_ready
+                                    or (
+                                        bound_ag.state != AgentState.RUNNING
+                                        and bound_ag._settled_inline_screen_in_turn
+                                    )
+                                )
+                            )
+                            if slot.state == ExplorerStep.IMPLEMENT_AND_PROBE
+                            else None
+                        ),
+                        post_turn_check=(
+                            (
+                                lambda bound_slot=slot, bound_ag=agent: (
+                                    self._reconcile_post_turn_inline_screen_checkout(
+                                        bound_slot,
+                                        bound_ag,
+                                    )
+                                )
+                            )
+                            if slot.state == ExplorerStep.IMPLEMENT_AND_PROBE
+                            else None
                         ),
                     )
                 finally:
@@ -650,6 +694,37 @@ class ExplorerPoolDriver:
     # ------------------------------------------------------------------
     # Read-only slot scaling, focus snapshots, and step prompt assembly
     # ------------------------------------------------------------------
+
+    async def _reconcile_post_turn_inline_screen_checkout(
+        self,
+        slot: ExplorerSlot,
+        agent: ExplorerAgent,
+    ) -> None:
+        """Verify off the event loop that post-screen turn exits match `verified_workspace_fingerprint`."""
+        if agent.step_completed_ready or not agent._settled_inline_screen_in_turn:
+            return
+        eid = (slot.active_item_id or "").strip()
+        if not eid:
+            agent._settled_inline_screen_in_turn = False
+            agent.step_next_state = None
+            return
+        try:
+            item = self.workflow.exploration_pool.get(eid)
+        except FileNotFoundError:
+            agent._settled_inline_screen_in_turn = False
+            agent.step_next_state = None
+            return
+        verified_ok = bool(item.measurements) and not item.drifted_during_measurement()
+        if verified_ok and item.code_workspace_path:
+            ws_dir = Path(item.code_workspace_path)
+            if ws_dir.is_dir() and item.verified_workspace_fingerprint:
+                live_fp = await asyncio.to_thread(compute_workspace_fingerprint, ws_dir)
+                verified_ok = live_fp == item.verified_workspace_fingerprint
+            else:
+                verified_ok = False
+        if not verified_ok:
+            agent._settled_inline_screen_in_turn = False
+            agent.step_next_state = None
 
     def is_foundation_ready(self) -> bool:
         """Return `True` once `#0`, calibrated `target_profile.md`, and `experiment_runbook.md` are ready."""
@@ -1095,6 +1170,14 @@ class ExplorerPoolDriver:
                         slot.active_item_id == BASELINE_ID
                         and not self.workflow.checkpoint.target_profile_baseline_calibrated
                         and self.primary_study_owner_slot in (None, slot.slot_index)
+                    ),
+                    "inline_fast_screen_available": (
+                        slot.state == ExplorerStep.IMPLEMENT_AND_PROBE
+                        and slot.active_item_id != BASELINE_ID
+                        and self.workflow.experiments.deterministic.can_run_inline_fast_screen(
+                            slot.active_item_id,
+                            required_units=item.required_units,
+                        )
                     ),
                     "tool": (
                         "submit_exploration_update"

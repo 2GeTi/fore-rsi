@@ -30,6 +30,7 @@ from forersi.reporting import (
     resolve_parent_metric_anchors,
 )
 from forersi.reporting.chart_layout import localize_metric_identifier
+from forersi.workflow_runtimes.deterministic_evaluator import AUTO_EVAL_AGENT_NAME
 from forersi.workflow_runtimes.experiment_report import ExperimentMetricResult
 from forersi.workflow_runtimes.exploration_pool import (
     format_minute_duration,
@@ -939,21 +940,24 @@ def render_node_header_block(
             )
     if item.experimenter_name or experimenter_model:
         eval_wg_hint, bare_experimenter = split_member_reference(item.experimenter_name)
-        eval_role = resolve_node_agent_role(
-            app, item.experimenter_name, eval_wg_hint or None, "Experimenter"
-        )
-        key = (bare_experimenter, eval_role)
-        if not bare_experimenter or key not in seen_participants:
-            attribution_segments.append(
-                format_role_owner(
-                    app.tr(eval_role),
-                    bare_experimenter or None,
-                    experimenter_model,
-                    account_badge=experimenter_acct,
-                )
+        if bare_experimenter == AUTO_EVAL_AGENT_NAME:
+            attribution_segments.append(app.tr("0-token eval"))
+        else:
+            eval_role = resolve_node_agent_role(
+                app, item.experimenter_name, eval_wg_hint or None, "Experimenter"
             )
-            if bare_experimenter:
-                seen_participants.add(key)
+            key = (bare_experimenter, eval_role)
+            if not bare_experimenter or key not in seen_participants:
+                attribution_segments.append(
+                    format_role_owner(
+                        app.tr(eval_role),
+                        bare_experimenter or None,
+                        experimenter_model,
+                        account_badge=experimenter_acct,
+                    )
+                )
+                if bare_experimenter:
+                    seen_participants.add(key)
     if not item.reused_from and (item.checker_name or checker_model):
         chk_wg_hint, bare_checker = split_member_reference(item.checker_name)
         reviewer_role = resolve_node_agent_role(

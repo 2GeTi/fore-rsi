@@ -8,7 +8,7 @@ import inspect
 import random
 import sqlite3
 import time
-from collections.abc import AsyncGenerator, Callable, Generator, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Sequence
 from contextlib import AsyncExitStack, asynccontextmanager, contextmanager, suppress
 from enum import StrEnum
 from functools import wraps
@@ -831,6 +831,7 @@ class BaseAgent:
         max_attempts: int | None = None,
         retry_prompt: str | None = None,
         is_step_complete: Callable[[], bool] | None = None,
+        post_turn_check: Callable[[], Awaitable[None]] | None = None,
         turn_timeout_seconds: float | None = None,
     ) -> bool:
         """Dispatch `prompt` and wait until `expected` MCP tool calls succeed or attempts run out.
@@ -863,6 +864,7 @@ class BaseAgent:
                 limit=limit,
                 retry_prompt=retry_prompt,
                 is_step_complete=is_step_complete,
+                post_turn_check=post_turn_check,
                 turn_timeout_seconds=turn_timeout_seconds,
             )
 
@@ -874,6 +876,7 @@ class BaseAgent:
         limit: int,
         retry_prompt: str | None = None,
         is_step_complete: Callable[[], bool] | None = None,
+        post_turn_check: Callable[[], Awaitable[None]] | None = None,
         turn_timeout_seconds: float | None = None,
     ) -> bool:
         """Run one serialized `request_submission` attempt loop while holding `foreground_turn_lock`."""
@@ -946,6 +949,7 @@ class BaseAgent:
                             settled_prompt_after_turn=settled_prompt_after_turn,
                             expected=expected,
                             is_step_complete=is_step_complete,
+                            post_turn_check=post_turn_check,
                             sent_this_attempt=sent_this_attempt,
                             prompt_accepted=prompt_accepted,
                             had_saved_conversation=had_saved_conversation,
@@ -968,6 +972,8 @@ class BaseAgent:
                             self,
                             node_ids=self.active_usage_node_ids() or self.temporary_bound_node_ids,
                         )
+                    if post_turn_check is not None:
+                        await post_turn_check()
                     status = self.tool_submission_status(max_attempts=effective_limit)
                     self.log_step_attempt(
                         expected,
@@ -1017,6 +1023,7 @@ class BaseAgent:
         settled_prompt_after_turn: str,
         expected: ExpectedToolCalls,
         is_step_complete: Callable[[], bool] | None,
+        post_turn_check: Callable[[], Awaitable[None]] | None,
         sent_this_attempt: bool,
         prompt_accepted: bool,
         had_saved_conversation: bool,
@@ -1029,6 +1036,14 @@ class BaseAgent:
     ) -> tuple[bool, int, int, int, int, int, bool, bool, str, str]:
         """Recover from a runtime error during `execute_locked_submission` and return next loop state."""
         calls = self.step_tool_calls
+        if (
+            sent_this_attempt
+            and calls is not None
+            and calls.outcome is None
+            and calls.expected is expected
+            and post_turn_check is not None
+        ):
+            await post_turn_check()
         if (
             sent_this_attempt
             and calls is not None
@@ -3245,9 +3260,7 @@ class BaseAgent:
         if calls is None:
             raise RuntimeError("The settled step did not declare its expected tool calls.")
         if calls.outcome is None or calls.outcome == "interrupted":
-            if calls.has_expected_tool_calls() or (
-                calls.completion_check is not None and calls.completion_check()
-            ):
+            if calls.is_step_complete():
                 calls.outcome = "submitted"
             else:
                 same_or_fresh_conv = (

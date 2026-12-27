@@ -881,5 +881,5 @@ def short_agent_name(raw_owner: str) -> str:
     """Extract the bare member name from `'experimenters/experimenter-2'`."""
     cleaned = raw_owner.strip()
     if "/" in cleaned:
-        return cleaned.rsplit("/", 1)[-1].strip()
+        cleaned = cleaned.rsplit("/", 1)[-1].strip()
     return cleaned

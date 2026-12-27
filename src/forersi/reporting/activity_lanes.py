@@ -54,6 +54,7 @@ from forersi.workflow_runtimes.activity_log import (
     normalize_role_activity_kind,
     read_activity_records,
 )
+from forersi.workflow_runtimes.deterministic_evaluator import AUTO_EVAL_AGENT_NAME
 from forersi.workflow_runtimes.exploration_pool import ExplorationItem, ExplorationPool
 from forersi.workflow_runtimes.loader import discover_builtin_workflows
 from forersi.workflow_runtimes.session_location import (
@@ -423,6 +424,10 @@ def _extract_session_lanes(
         fallback_kind: RoleActivityKind = "working",
     ) -> _MemberTimelineBuilder:
         norm_wg = _normalize_workgroup_key(workgroup)
+        if agent == AUTO_EVAL_AGENT_NAME:
+            norm_wg, agent = "experimenters", AUTO_EVAL_AGENT_NAME
+            role = role or "Experimenter"
+            fallback_kind = "measuring"
         key = (norm_wg, agent)
         existing = builders.get(key)
         resolved_role = role or infer_role_name(agent, role_name_lookup)
@@ -558,7 +563,14 @@ def _extract_session_lanes(
 
     if has_structured_activity:
         for rec in inputs.records:
-            b = ensure_builder(rec.workgroup, rec.agent, role=rec.role, explicit_kind=rec.kind)
+            is_inline_eval_on_worker = rec.step == "inline_fast_screen"
+            b = ensure_builder(
+                rec.workgroup,
+                rec.agent,
+                role=rec.role,
+                explicit_kind=None if is_inline_eval_on_worker else rec.kind,
+                fallback_kind="working" if is_inline_eval_on_worker else rec.kind,
+            )
             p0, p1 = project_time(rec.start_seconds), project_time(rec.end_seconds)
             if p1 > p0:
                 nid = rec.node_ids[0] if rec.node_ids else None
@@ -948,11 +960,17 @@ def _split_member_ref(
     cleaned = raw.strip()
     if "/" in cleaned:
         wg, ag = cleaned.rsplit("/", 1)
-        return (_normalize_workgroup_key(wg), ag.strip())
+        norm_wg, clean_ag = _normalize_workgroup_key(wg), ag.strip()
+    else:
+        norm_wg, clean_ag = "", cleaned
+    if clean_ag == AUTO_EVAL_AGENT_NAME:
+        return ("experimenters", AUTO_EVAL_AGENT_NAME)
+    if norm_wg:
+        return (norm_wg, clean_ag)
     for wg, ag in existing_builders:
-        if ag == cleaned:
+        if ag == clean_ag:
             return (wg, ag)
-    return (default_role.lower(), cleaned)
+    return (default_role.lower(), clean_ag)
 
 
 def _lane_display_sort_key(lane: ActivityLane) -> tuple[int, str, int, int, str]:

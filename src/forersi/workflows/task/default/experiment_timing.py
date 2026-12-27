@@ -619,7 +619,19 @@ def restore_checkpoint_leases_and_queue(table: ExperimentLeaseTable) -> None:
     for eid, saved in ckpt.interrupted_runs.items():
         with suppress(FileNotFoundError):
             item = workflow.exploration_pool.get(eid)
-            if item.status != "experimenting" and not saved.interrupted:
+            is_preserved_baseline_screen_cal = (
+                eid == BASELINE_ID
+                and saved.evaluation_mode == "screen"
+                and not saved.co_lease_standby
+                and not saved.is_inline_fast_screen
+                and (saved.pid is not None or bool(saved.cleanup_command))
+                and any(m.status == "valid" for m in item.measurements)
+            )
+            if (
+                item.status != "experimenting"
+                and not saved.interrupted
+                and not is_preserved_baseline_screen_cal
+            ):
                 continue
             restored_epoch = (
                 float(saved.started_at_epoch)
@@ -653,7 +665,8 @@ def restore_checkpoint_leases_and_queue(table: ExperimentLeaseTable) -> None:
                 restored_mono = None
             mode: EvaluationMode = saved.evaluation_mode or "full"
             exec_mode: ExecutionMode | None = saved.execution_mode or item.execution_mode
-            table.queued_modes[eid] = mode
+            if item.status in ("experimenting", "queued_for_experiment"):
+                table.queued_modes[eid] = mode
             restored_estimate = (
                 saved.estimated_seconds
                 if saved.estimated_seconds is not None
@@ -702,6 +715,8 @@ def restore_checkpoint_leases_and_queue(table: ExperimentLeaseTable) -> None:
                 },
                 evaluation_mode=mode,
                 execution_mode=exec_mode,
+                topology_key=str(saved.topology_key or "default").strip() or "default",
+                is_inline_fast_screen=bool(saved.is_inline_fast_screen),
                 pid=saved.pid,
                 note=saved.note,
                 cleanup_command=saved.cleanup_command,
