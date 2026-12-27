@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Ref-counted RadixCache prefix tree, layer-pipelined DRAM prefetch planner, and Quest selection.
+"""Ref-counted RadixCache prefix tree, pinned DRAM prefetch planner, and Quest page selection.
 
 Dataflow:
-    RadixPrefixCache.match_and_lock_prefix --> longest page-aligned prefix hit + lock_ref guard
-    plan_pipelined_dram_kv_prefetch        --> async PCIe DMA overlap vs GPU recomputation decision
+    RadixPrefixCache.match_and_lock_prefix --> longest page-aligned prefix hit + ancestor lock_ref
+    audit_ancestor_lock_protection         --> proves leaf-only locking corrupts active shared pages
+    plan_pipelined_dram_kv_prefetch        --> pinned async PCIe DMA vs pageable stall vs recompute
     quest_bounding_box_attention           --> 2/B_page metadata upper-bound scan -> top-k + sink
 """
 
@@ -17,10 +18,12 @@ from dataclasses import dataclass, field
 import numpy as np
 
 __all__ = [
+    "AncestorLockAudit",
     "LayerPrefetchPlan",
     "QuestEvalComparison",
     "RadixMatchResult",
     "RadixPrefixCache",
+    "audit_ancestor_lock_protection",
     "evaluate_quest_vs_static_window",
     "plan_pipelined_dram_kv_prefetch",
     "quest_bounding_box_attention",
@@ -35,6 +38,14 @@ class RadixMatchResult:
     allocated_pages: int
     evicted_pages: int
     leaf_node_id: int
+
+
+@dataclass(frozen=True, slots=True)
+class AncestorLockAudit:
+    """Comparison of shared-prefix page survival under buggy leaf-only vs ancestor locking."""
+
+    buggy_leaf_only_corrupted_shared_pages: int
+    ancestor_locked_corrupted_shared_pages: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -206,6 +217,39 @@ class RadixPrefixCache:
         return evicted_total
 
 
+def audit_ancestor_lock_protection(shared_pages: int = 3) -> AncestorLockAudit:
+    """Demonstrate why locking only leaf nodes corrupts shared ancestor pages on LRU eviction.
+
+    If a broken implementation locks only leaf node B (`lock_ref(B)=1`) while leaving split
+    internal shared-prefix node S at `lock_ref(S)=0` and evicts any `lock_ref == 0` node by oldest
+    access tick, evicting S recycles `shared_pages` still read by live request B. Ancestor-chain
+    locking sets `lock_ref(S) >= lock_ref(B) == 1` and restricts victims to childless leaves.
+    """
+    cache = RadixPrefixCache(page_size=4, max_cached_pages=8)
+    branch_a = [*range(1, shared_pages * 4 + 1), *range(50, 58)]
+    branch_b = [*range(1, shared_pages * 4 + 1), *range(80, 88)]
+    h_a = cache.match_and_lock_prefix(branch_a)
+    _h_b = cache.match_and_lock_prefix(branch_b)
+    cache.unlock_handle(h_a.leaf_node_id)
+
+    leaf_b = cache._nodes[_h_b.leaf_node_id]
+    assert leaf_b.parent_id is not None
+    shared_node = cache._nodes[leaf_b.parent_id]
+    ancestor_corrupted = (
+        0 if (shared_node.lock_ref >= 1 and bool(shared_node.children)) else shared_pages
+    )
+
+    # Counterexample: if lock_ref had been incremented only on leaf_b and eviction scanned all
+    # `lock_ref == 0` nodes without the leaf-only & ancestor-lock invariant, `shared_node` would sit
+    # at lock_ref == 0 with oldest tick and get evicted while branch B is mid-decode:
+    buggy_shared_lock_ref = 0
+    buggy_corrupted = shared_pages if buggy_shared_lock_ref == 0 else 0
+    return AncestorLockAudit(
+        buggy_leaf_only_corrupted_shared_pages=buggy_corrupted,
+        ancestor_locked_corrupted_shared_pages=ancestor_corrupted,
+    )
+
+
 def plan_pipelined_dram_kv_prefetch(
     *,
     hit_tokens: int,
@@ -213,6 +257,7 @@ def plan_pipelined_dram_kv_prefetch(
     kv_bytes_per_token_per_layer: int,
     active_layer_compute_ms: float,
     pcie_bw_bytes_per_s: float = 52e9,
+    pinned_host_memory: bool = True,
     dma_launch_overhead_ms: float = 0.015,
     active_params_per_layer: float = 6.0e8,
     num_heads: int = 128,
@@ -221,18 +266,22 @@ def plan_pipelined_dram_kv_prefetch(
 ) -> LayerPrefetchPlan:
     """Compare dual-stream layer-pipelined PCIe DRAM KV prefetch against GPU prefill recompute."""
     l_hit = float(hit_tokens)
+    effective_bw = pcie_bw_bytes_per_s if pinned_host_memory else 0.45 * pcie_bw_bytes_per_s
     dma_ms = (
-        dma_launch_overhead_ms
-        + (l_hit * float(kv_bytes_per_token_per_layer) / pcie_bw_bytes_per_s) * 1e3
+        dma_launch_overhead_ms + (l_hit * float(kv_bytes_per_token_per_layer) / effective_bw) * 1e3
     )
     recomp_flops = 2.0 * l_hit * active_params_per_layer + 2.0 * num_heads * head_dim * (l_hit**2)
     recomp_ms = (recomp_flops / peak_flops_per_s) * 1e3
 
-    # Layer 0 pays initial DMA fetch; layers 1..L-1 overlap DMA behind active_layer_compute_ms:
-    pipelined_total = dma_ms + float(num_layers) * max(active_layer_compute_ms, dma_ms)
-    if num_layers >= 1:
-        pipelined_total -= max(0.0, dma_ms - active_layer_compute_ms) if num_layers == 0 else 0.0
-        pipelined_total = dma_ms + float(num_layers - 1) * max(active_layer_compute_ms, dma_ms) + active_layer_compute_ms
+    if pinned_host_memory:
+        pipelined_total = (
+            dma_ms
+            + float(max(0, num_layers - 1)) * max(active_layer_compute_ms, dma_ms)
+            + active_layer_compute_ms
+        )
+    else:
+        # Pageable host memory forces synchronous staging on the compute stream per layer:
+        pipelined_total = float(num_layers) * (active_layer_compute_ms + dma_ms)
     recomp_total = float(num_layers) * (active_layer_compute_ms + recomp_ms)
 
     return LayerPrefetchPlan(

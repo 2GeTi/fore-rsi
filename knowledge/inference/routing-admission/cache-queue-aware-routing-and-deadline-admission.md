@@ -5,66 +5,58 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 # Predicted-TTFT Cache-Queue Routing and Deadline Admission Prevent Prefix Thrashing and Overload Collapse
 
-Round-robin load balancing destroys multi-replica prefix-cache hit rates down to $1 / K$ across $K$ replicas, while sticky prefix-hash routing piles flash-crowd bursts onto a single hot GPU replica and unbounded FIFO queueing under overload drives every admitted request past its latency objective. Routing each request to the replica minimizing predicted queue-plus-uncached-prefill time to first token (TTFT) and rejecting excess arrivals before prefill starts preserve both high cache locality and over 95% service-level objective (SLO) attainment during traffic spikes.
+Round-robin load balancing destroys multi-replica prefix-cache hit rates down to $1 / K$ across $K$ replicas, while sticky prefix-hash routing piles flash-crowd bursts onto a single hot replica and unbounded FIFO queueing under overload drives every admitted request past its latency objective. Routing each request to the replica minimizing predicted queue-plus-uncached-prefill time to first token (TTFT), advancing in-flight queue estimates synchronously on dispatch, and rejecting excess arrivals before prefill starts preserve both cache locality and over 95% service-level objective (SLO) attainment during spikes.
 
 ## Motivation
 
-Scaling an inference service horizontally across $K$ independent engine replicas, where each replica maintains its own HBM `RadixCache` [1] (see [tiered-kv-prefetch-and-query-aware-page-selection](../kv-cache/tiered-kv-prefetch-and-query-aware-page-selection.md)), creates two classic distributed-systems failure modes at the gateway router [2, 3]:
+Scaling an inference service horizontally across $K$ independent engine replicas, where each replica maintains its own HBM `RadixCache` [1] (see [tiered-kv-prefetch-and-query-aware-page-selection](../kv-cache/tiered-kv-prefetch-and-query-aware-page-selection.md)), creates two classic distributed-systems failure modes at the ingress gateway [2, 3]:
 
-1. Locality-versus-balance dilemma: stateless Round-Robin or Least-Connections routing scatters consecutive turns of a 16K-token conversation (or 40 subagent calls sharing a 12K codebase prefix) randomly across all $K = 16$ replicas, collapsing cache hit probability to $1 / 16$ and multiplying cluster prefill compute by $5\times$ to $10\times$ [1, 3]. Conversely, deterministic consistent hashing on the first 256 prompt tokens sends 100% of a popular shared system prompt or hot retrieval document to Replica 3, building a 4-second waiting queue on Replica 3 while the other 15 replicas sit idle [3, 5].
-2. Unbounded FIFO goodput cliff under burst overload: when request arrival rate $\lambda$ jumps to $1.5 \times \mu_{\text{cluster}}$ (1.5 times total cluster service rate $\mu_{\text{cluster}}$) for 20 seconds under an unbounded FIFO queue, waiting delay grows linearly toward several seconds [4]. Every request eventually consumes full GPU prefill and decode FLOPs yet finishes after the client's 1.5 s TTFT deadline, driving SLO-compliant goodput down near 0% while GPUs burn at 100% power [4].
+1. Locality-versus-balance dilemma: stateless Round-Robin or Least-Connections routing scatters consecutive turns of a 16K-token conversation (or 40 subagent calls sharing a 12K codebase prefix) randomly across $K = 16$ replicas, collapsing cache hit probability to $1 / 16$ and multiplying cluster prefill compute by $5\times$ to $10\times$ [1, 3]. Conversely, deterministic consistent hashing on the first 256 prompt tokens sends 100% of a popular shared system prompt or hot retrieval document to Replica 3, building a multi-second waiting queue on Replica 3 while the other 15 replicas sit idle [3, 5].
+2. Unbounded FIFO goodput cliff under burst overload: when arrival rate $\lambda$ jumps to $1.5 \times \mu_{\text{cluster}}$ for 20 seconds under an unbounded FIFO queue, waiting delay grows linearly toward several seconds [4]. Every admitted request consumes full GPU prefill and decode FLOPs yet finishes after the caller's TTFT deadline, driving SLO-compliant goodput near 0% while GPUs burn at 100% power [4].
 
 ## Applicability
 
-Deploy shadow-tree predicted-TTFT routing [2, 3] combined with predictive TTFT deadline admission control [4] at the cluster HTTP or gRPC ingress gateway across multi-replica ($K \ge 2$) deployments. Let $x$ denote an incoming prompt of length $|x|$ tokens with target first-token deadline $\mathrm{SLO}_{\text{TTFT}}$, and let $L_{\text{match}}(r, x)$ denote the longest contiguous prefix of $x$ cached on replica $r \in \{1, \dots, K\}$:
+Deploy shadow-tree predicted-TTFT routing [2, 3] paired with priority-tiered predictive TTFT deadline admission [4] at the cluster ingress gateway across three explicit tiers:
+
+- Universal mechanism invariants: across all multi-replica ($K \ge 2$) causal-LM gateways, expressing both active queue backlog $W_r$ and uncached prefill compute $T_{\text{prefill}}(|x| - L_{\text{match}}(r, x), L_{\text{match}}(r, x))$ in milliseconds removes dimensionless weight tuning and spills hot prefixes onto a fresh replica at the exact physical crossover millisecond [2, 3]; page hashes must chain cumulatively from token 0 ($H_p = \mathrm{Hash}(H_{p-1}, \text{page}_p)$) because causal KV states depend on all preceding tokens; and synchronous per-dispatch `inflight_predicted_ms` tracking eliminates stale-heartbeat herd oscillations [2, 5].
+- Cross-architecture and fabric recalibration: calibrate the prefill service curve $(\alpha_{\text{pre}}, \beta_{\text{lin}}, \beta_{\text{attn}})$ to each replica tier's sustained GEMM and FlashAttention throughput, and substitute $\min(T_{\text{prefill}}, \Delta \mathrm{TTFT}_{\text{RDMA}})$ whenever replicas share a global RDMA DRAM or NVMe KV store [4]. Run incremental prompt tokenization and cumulative page hashing in compiled worker threads (such as Rust Tokio `sgl-router` [2]) so 64K-character payloads never block the gateway event loop.
+- Workload provenance and bounded empirical scope: validated across 4-to-16-replica A100/H100 ShareGPT, enterprise RAG, and agentic tool-use clusters [2, 3, 4], as well as disaggregated prefill pools ($K_{\text{prefill}} \ge 2$) paired with dedicated decode islands. On single-replica ($K = 1$) deployments, replica selection vanishes, yet priority-tiered TTFT deadline admission remains active to protect multi-turn continuations from cold burst overload [4].
 
 ```text
-Incoming request x (length |x|, priority, SLO_TTFT)
+Incoming request x (cumulative prefix page hashes H_0..H_P, warm_turn_flag, SLO_TTFT)
   --> For each replica r = 1..K:
-        L_match(r, x) = longest prefix match of x in router's shadow radix LRU for r
-        pred_TTFT(r)  = est_queue_wait_ms(r) + est_prefill_ms(|x| - L_match(r, x))
+        L_match(r, x) = longest cumulative prefix match in router's shadow radix LRU for r
+        pred_TTFT(r)  = sync_inflight_wait_ms(r) + est_prefill_ms(|x| - L_match(r, x), L_match(r, x))
   --> Pick best replica r* = argmin_r pred_TTFT(r)
-  --> Deadline gate: if pred_TTFT(r*) > eta_admit * SLO_TTFT (and priority < critical):
-        Reject immediately with HTTP 429 Retry-After (0 GPU FLOPs wasted)
-      else:
-        Dispatch x to r*, insert x into shadow tree(r*), and advance inflight load(r*)
+  --> Priority deadline gate (eta = 1.05 warm continuation vs 0.85..0.95 cold arrival):
+        if pred_TTFT(r*) > eta * SLO_TTFT -> Reject HTTP 429 Retry-After (0 GPU FLOPs wasted)
+        else -> Dispatch x to r*, advance sync_inflight_wait_ms(r*), update shadow LRU(r*)
 ```
-
-When $K = 1$ (single-instance deployment), cross-replica cache routing vanishes, yet predictive TTFT deadline admission at ingress remains essential whenever burst traffic can exceed single-engine capacity [4].
 
 ## Principles and Analysis
 
 ### Unified Time-Domain Cost Function Balancing Cache Hits Against Queue Depth
 
-Heuristic dimensionless weighted sums of hit ratio minus queue length break across mixed short and long prompts because a 50% cache hit on a 32,768-token prompt saves roughly 700 ms of GPU prefill (16,384 tokens), whereas a 90% cache hit on a 200-token prompt saves under 4 ms [3]. Converting both cache-miss compute work and active queue backlog directly into milliseconds of predicted wait-plus-service time eliminates unit-mismatch tuning parameters [2, 3, 4].
-
-For replica $r$, let $\mathcal{Q}_r$ denote the set of in-flight uncompleted prefills queued on $r$ with remaining service estimates $\hat{t}_{\text{rem}}(q)$, let $\tau_{\text{batch}}(B_{\text{dec}, r})$ denote active decode-step drain delay at batch size $B_{\text{dec}, r}$, and let $W_r$ denote their sum. For $\Delta L = |x| - L_{\text{match}}(r, x)$ uncached suffix tokens attending over $L_{\text{pre}} = L_{\text{match}}(r, x)$ cached prefix tokens, let $T_{\text{prefill}}(\Delta L, L_{\text{pre}}) = \alpha_{\text{pre}} + \beta_{\text{lin}} \Delta L + \beta_{\text{attn}} \Delta L (L_{\text{pre}} + \frac{1}{2}\Delta L)$ denote calibrated prefill duration with kernel-launch floor $\alpha_{\text{pre}}$, linear-projection slope $\beta_{\text{lin}}$, and causal-attention coefficient $\beta_{\text{attn}}$. Predicted first-token latency on replica $r$ is:
+Dimensionless heuristics (`hit_ratio - c * queue_len`) fail across mixed prompt lengths because a 50% hit on a 32,768-token prompt saves ~700 ms of GPU prefill, whereas a 90% hit on a 200-token prompt saves under 4 ms [3]. Converting both queue backlog and uncached delta prefill directly into milliseconds resolves the mismatch [2, 3, 4]:
 
 $$
-\widehat{\mathrm{TTFT}}_r(x) = \underbrace{\sum_{q \in \mathcal{Q}_r} \hat{t}_{\text{rem}}(q) + \tau_{\text{batch}}(B_{\text{dec}, r})}_{\text{Estimated queue and active-step delay } W_r} + \underbrace{T_{\text{prefill}}\!\left(|x| - L_{\text{match}}(r, x), \; L_{\text{match}}(r, x)\right)}_{\text{Uncached delta prefill cost on replica } r}
+\widehat{\mathrm{TTFT}}_r(x) = \underbrace{\sum_{q \in \mathcal{Q}_r} \hat{t}_{\text{rem}}(q) + \tau_{\text{batch}}(B_{\text{dec}, r})}_{\text{Synchronously tracked queue wait } W_r} + \underbrace{T_{\text{prefill}}\!\left(|x| - L_{\text{match}}(r, x), \; L_{\text{match}}(r, x)\right)}_{\text{Uncached delta prefill cost on replica } r}
 $$
 
-Selecting $r^\star = \arg\min_r \widehat{\mathrm{TTFT}}_r(x)$ handles both traffic extremes without manual thresholds [2, 3]:
+where $T_{\text{prefill}}(\Delta L, L_{\text{pre}}) = \alpha_{\text{pre}} + \beta_{\text{lin}} \Delta L + \beta_{\text{attn}} \Delta L (L_{\text{pre}} + \frac{1}{2}\Delta L)$. Choosing $r^\star = \arg\min_r \widehat{\mathrm{TTFT}}_r(x)$ adapts smoothly across regimes [2, 3]:
 
-- Low-to-moderate load: $W_r \approx 0$ across replicas, so $\widehat{\mathrm{TTFT}}_r(x)$ routes directly to the replica holding the deepest cached prefix $L_{\text{match}}(r, x)$ [1].
-- Hot-prefix flash crowd: as bursts pile onto replica $r_0$ holding shared prefix length $L_{\text{shared}}$, queue wait $W_{r_0}$ climbs until $W_{r_0} + T_{\text{prefill}}(|x| - L_{\text{shared}}, L_{\text{shared}}) > W_{r_1} + T_{\text{prefill}}(|x|, 0)$ on an idle replica $r_1$. At that exact physical crossover millisecond, the router spills overflow onto $r_1$ and warms a second cached copy of the hot prefix automatically, scaling hot-prefix serving capacity proportionally to demand [3].
+- Low-to-moderate load: $W_r \approx 0$, so requests route directly to the replica holding the longest cumulative prefix match $L_{\text{match}}(r, x)$ [1].
+- Hot-prefix flash crowd: as arrivals pile onto replica $r_0$ holding shared prefix $L_{\text{shared}}$, synchronous wait $W_{r_0}$ rises until $W_{r_0} + T_{\text{prefill}}(|x| - L_{\text{shared}}, L_{\text{shared}}) > W_{r_1} + T_{\text{prefill}}(|x|, 0)$ on idle replica $r_1$, spilling overflow automatically to warm a second replica copy [3].
 
-### Predictive Deadline Admission Avoiding the Overload Goodput Cliff
+### Priority-Tiered Predictive Deadline Admission
 
-Let $\mu$ denote single-replica prefill-and-decode service rate so cluster capacity equals $K \mu$. Under sustained arrival rate $\lambda > K \mu$ over burst duration $T_{\text{burst}}$ without admission control, FIFO queue backlog grows as $Q(t) \approx (\lambda - K \mu) t$. Once $Q(t_0) / (K \mu) > \mathrm{SLO}_{\text{TTFT}}$, every request admitted during $(t_0, T_{\text{burst}}]$ consumes $1 / \mu$ of GPU time yet misses its deadline, collapsing SLO goodput toward zero [4]. Gating admission on $\widehat{\mathrm{TTFT}}_{r^\star}(x) \le \eta_{\text{admit}} \, \mathrm{SLO}_{\text{TTFT}}$ with safety factor $\eta_{\text{admit}} \in [0.90, 0.95]$ bounds maximum queue delay below $\mathrm{SLO}_{\text{TTFT}}$ and pins SLO-compliant goodput at saturation capacity $K \mu$ regardless of how high $\lambda / (K \mu)$ spikes [4].
+Under sustained burst arrival rate $\lambda > K \mu$ without admission control, unbounded FIFO queue delay grows as $Q(t) \approx (\lambda - K \mu) t$; once queue wait exceeds $\mathrm{SLO}_{\text{TTFT}}$, every admitted request burns GPU compute while missing its deadline [4]. Gating admission on $\widehat{\mathrm{TTFT}}_{r^\star}(x) \le \eta_{\text{admit}} \, \mathrm{SLO}_{\text{TTFT}}$ pins SLO-compliant goodput at full cluster capacity $K \mu$, while assigning $\eta_{\text{warm}} = 1.05$ to active multi-turn continuations versus $\eta_{\text{cold}} = 0.85\text{ to }0.95$ to cold Turn-1 arrivals sheds cold load first before stranding active user conversations [4].
 
 ## Method and Implementation
 
-The companion directory `cache-queue-aware-routing-and-deadline-admission/` provides the complete cluster routing simulator with bounded shadow LRU eviction and a sub-second falsification probe:
-
-- Shadow-radix predicted-TTFT router and policy simulator: [predicted_ttft_router.py](./cache-queue-aware-routing-and-deadline-admission/predicted_ttft_router.py)
-- Flash-crowd spillover and 2.2x overload cliff falsification probe: [verify_probe.py](./cache-queue-aware-routing-and-deadline-admission/verify_probe.py)
-
-The self-contained core routing and deadline-admission skeleton is shown below:
+The companion directory packages the shadow-LRU predicted-TTFT router, unchained page-hash false-hit counterexample, stale-heartbeat thundering-herd counterexample, and priority-tiered overload gate in [code_refs.md](./cache-queue-aware-routing-and-deadline-admission/code_refs.md), [predicted_ttft_router.py](./cache-queue-aware-routing-and-deadline-admission/predicted_ttft_router.py), and [verify_probe.py](./cache-queue-aware-routing-and-deadline-admission/verify_probe.py). The core predicted-TTFT selector with priority deadline admission is shown below:
 
 ```python
-"""Core predicted-TTFT replica selector and early deadline admission gate."""
-
 from __future__ import annotations
 
 from collections.abc import Sequence
@@ -74,8 +66,7 @@ def estimate_prefill_ms(uncached_tokens: int, cached_prefix_tokens: int) -> floa
     """Return calibrated prefill time in ms for `uncached_tokens` after `cached_prefix_tokens`."""
     if uncached_tokens <= 0:
         return 3.5
-    delta = float(uncached_tokens)
-    prefix = float(cached_prefix_tokens)
+    delta, prefix = float(uncached_tokens), float(cached_prefix_tokens)
     return 3.5 + 0.022 * delta + 1.4e-6 * delta * (prefix + 0.5 * delta)
 
 
@@ -85,72 +76,72 @@ def select_replica_or_reject(
     replica_matched_tokens: Sequence[int],
     *,
     ttft_slo_ms: float,
-    admit_safety: float = 0.95,
+    is_warm_continuation: bool = False,
 ) -> tuple[int | None, float]:
     """Return `(best_replica_or_None_if_429, best_predicted_ttft_ms)` across `K` replicas."""
-    best_replica = 0
-    best_pred_ms = float("inf")
+    best_replica, best_pred_ms = 0, float("inf")
     for idx, (wait_ms, hit_toks) in enumerate(
         zip(replica_wait_ms, replica_matched_tokens, strict=True)
     ):
-        uncached = max(0, total_tokens - hit_toks)
-        pred_ms = max(0.0, wait_ms) + estimate_prefill_ms(uncached, hit_toks)
+        pred_ms = max(0.0, wait_ms) + estimate_prefill_ms(max(0, total_tokens - hit_toks), hit_toks)
         if pred_ms < best_pred_ms:
-            best_pred_ms = pred_ms
-            best_replica = idx
-    if best_pred_ms > admit_safety * ttft_slo_ms:
+            best_pred_ms, best_replica = pred_ms, idx
+    admit_mult = 1.05 if is_warm_continuation else 0.90
+    if best_pred_ms > admit_mult * ttft_slo_ms:
         return None, best_pred_ms
     return best_replica, best_pred_ms
 ```
 
-Run the companion falsification probe from the repository root to verify hot-prefix spillover gains over Round-Robin and Sticky-Hash alongside 2.2x overload SLO preservation:
+Run the standalone falsification probe to confirm hot-prefix spillover gains over Round-Robin and Sticky-Hash, 2.2x overload SLO preservation (including warm continuation priority survival), unchained page-hash false-hit elimination, and stale-heartbeat thundering-herd prevention:
 
 ```bash
-python3 knowledge/inference/routing-admission/cache-queue-aware-routing-and-deadline-admission/verify_probe.py
+python3 -B knowledge/inference/routing-admission/cache-queue-aware-routing-and-deadline-admission/verify_probe.py
 ```
 
 ## Experimental Setup
 
-SGLang Router (`sgl-router`, a Rust Tokio gateway paired with SGLang `RadixCache` workers [1, 2]) and Preble [3] benchmarked cache-plus-load-aware tree routing across 4 to 16 A100 and H100 replicas on multi-turn ShareGPT, agentic tool-use traces, and skewed enterprise RAG corpora, cutting TTFT P95 by 45% to 70% and boosting cluster throughput by 1.9x to 3.1x over round-robin and sticky hashing [3]. Mooncake [4] evaluated prediction-based early overload rejection under production traffic spikes, preserving full saturation SLO goodput where unbounded FIFO queueing dropped below 15% SLO attainment.
+SGLang Router (`sgl-router` [2] paired with `RadixCache` workers [1]) and Preble [3] benchmarked cache-plus-load-aware tree routing across 4 to 16 A100 and H100 replicas on multi-turn ShareGPT, agentic tool-use traces, and skewed RAG corpora (cutting TTFT P95 by 45% to 70% and lifting cluster throughput by 1.9x to 3.1x). Mooncake [4] validated prediction-based early HTTP 429 overload shedding under burst spikes where unbounded FIFO queueing collapsed below 15% SLO attainment.
 
 ### Baseline Credibility and Conditional Premises
 
-Two operational synchronization details separate production gateways from idealized centralized simulators. First, the router's shadow prefix tree is an optimistic approximation of each worker's physical HBM `RadixCache` [1]: when a worker runs low on HBM pages during unusually long decode generations, the worker evicts unlocked leaves locally before the router learns of the eviction. Piggybacking each worker's active queue token count and evicted radix leaf epoch IDs onto 100 to 250 ms heartbeats (or streaming response trailers) prevents shadow drift from accumulating [2]. Second, tokenizing a 64K-character JSON prompt inside a single-threaded Python gateway stalls the event loop; production routers compute incremental page hashes in Rust (`sgl-router` [2]) or across worker threads.
+Two gateway synchronization invariants separate production routers from idealized simulators. First, each worker evicts unlocked `RadixCache` leaves locally when long decode generations consume HBM pages; piggybacking active queue token counts and evicted leaf epochs onto 100 to 250 ms worker heartbeats or streaming response trailers bounds shadow-tree drift [2]. Second, in-flight load counters must advance synchronously inside the gateway at dispatch time rather than waiting for the next heartbeat [2, 5].
 
 ## Results and Boundaries
 
-Unifying cache locality and queue backlog in milliseconds resolves both flash-crowd skew and overload collapse:
+Unifying cache locality and synchronously tracked queue backlog in milliseconds resolves flash-crowd skew, herd flapping, and overload collapse across three boundary tiers:
 
-| Gateway Routing and Admission Policy | Skewed Flash-Crowd SLO Goodput | 2.2x Overload TTFT P95 | Overload SLO Goodput |
+| Gateway Routing and Admission Policy | Skewed Flash-Crowd SLO Goodput | 500 ms Stale-Heartbeat Burst P95 | 2.2x Overload SLO Goodput |
 | --- | --- | --- | --- |
-| Round-Robin (cache-blind) | Moderate (recomputes prefixes) | Over 1,800 ms | Collapsed |
-| Sticky Prefix Hash (queue-blind) | Low (1 hot replica saturated) | Over 2,500 ms | Collapsed |
-| Predicted-TTFT without Admission Gate | High at normal load | Over 1,500 ms under burst | Drops below 25% met |
-| Predicted-TTFT + Deadline Admission (HTTP 429) | Highest (auto-spills hot prefix) | At or below 350 ms on admitted | Preserves 100% peak capacity |
+| Round-Robin (cache-blind) | Moderate (recomputes prefixes) | Moderate | Collapsed ($>1800\text{ ms}$ P95) |
+| Sticky Prefix Hash (queue-blind) | Low (1 hot replica saturated) | $>2000\text{ ms}$ | Collapsed ($>2500\text{ ms}$ P95) |
+| Predicted-TTFT with stale heartbeat only (counterexample) | Degrades on burst | $>1100\text{ ms}$ (thundering herd) | Drops below 30% met |
+| Sync-inflight Predicted-TTFT + Priority Deadline Gate [2, 4] | Highest (auto-spills hot prefix) | $\le 350\text{ ms}$ (even spillover) | Preserves 100% capacity & warm turns |
 
-### Crossover When Shared Distributed KV Pools Sit Behind Replicas
+### Universal, Cross-Architecture, and Workload Boundaries
 
-When all $K$ replicas mount a shared RDMA DRAM or NVMe KV pool (such as the Mooncake global KV store [4]) whose pipelined fetch time $T_{\text{RDMA}}(\Delta L)$ is much smaller than recomputation $T_{\text{prefill}}(\Delta L)$, the penalty of routing to a replica without local HBM residency shrinks from $T_{\text{prefill}}(|x|, 0)$ down to $\Delta \mathrm{TTFT}_{\text{RDMA}}(|x|)$. Substituting $\min(T_{\text{prefill}}, \Delta \mathrm{TTFT}_{\text{RDMA}})$ into $\widehat{\mathrm{TTFT}}_r(x)$ for globally cached blocks while retaining zero fetch cost for local HBM hits transitions the exact same cost function smoothly from local-only `RadixCache` clusters to disaggregated global-KV clusters [4].
+- Universal invariant boundaries: unchained per-page substring hashes falsely match shared middle paragraphs behind distinct system prompts, corrupting prefix hit estimates; cumulative prefix hash chaining from index 0 (seeded by model, LoRA adapter, and multimodal image hashes) is mandatory [1, 4].
+- Cross-architecture and fabric boundaries: when all $K$ replicas mount a shared RDMA global KV pool [4] with pipelined fetch penalty $\Delta \mathrm{TTFT}_{\text{RDMA}} \ll T_{\text{prefill}}$, replacing miss cost $T_{\text{prefill}}(|x|, 0)$ by $\Delta \mathrm{TTFT}_{\text{RDMA}}(|x|)$ generalizes the exact same time-domain router to global-KV clusters.
+- Observed workload regimes: when internal multi-rank DP engines also use an in-cluster router across 8 or 16 attention DP ranks, verify lossless high-watermark load telemetry (`RCVHWM` rather than `CONFLATE=1`; see [chunked-prefill-budgets-and-kv-watermark-admission](../engine-scheduling/chunked-prefill-budgets-and-kv-watermark-admission.md)) so every DP rank's true queue wait enters $W_r$.
 
 ## Pitfalls and Troubleshooting
 
-### Hashing Raw Prompt Substrings Without Cumulative Prefix Chaining
+### Hashing Raw Prompt Pages Without Cumulative Prefix Chaining
 
-Computing independent page hashes $h_p = \mathrm{Hash}(\text{tokens}[p B : (p+1) B])$ on page size $B$ instead of cumulative prefix-chained hashes $H_p = \mathrm{Hash}(H_{p-1}, \text{tokens}[p B : (p+1) B])$ tricks the router into counting middle-of-prompt paragraph matches as `RadixCache` hits. Because causal self-attention KV states depend on every preceding token from index 0, page $p$ cannot be reused if page $p - 1$ differed. Chain page hashes cumulatively from index 0 and seed $H_0$ with model, adapter, and multimodal image hashes [1, 4].
+Computing independent page hashes $h_p = \mathrm{Hash}(\text{tokens}[p B : (p+1) B])$ counts shared middle-of-prompt text after divergent prefixes as `RadixCache` hits even though causal KV states cannot be reused past the first differing token. Chain $H_p = \mathrm{Hash}(H_{p-1}, \text{tokens}[p B : (p+1) B])$ cumulatively from index 0 [1, 4].
 
-### Thundering-Herd Replica Flapping Between Heartbeats
+### Thundering-Herd Replica Flapping Between Worker Heartbeats
 
-If 40 concurrent requests arrive within a 5 ms window while worker queue telemetry updates only every 500 ms, a stateless router observes zero queue wait on Replica 2 for all 40 requests and dumps the entire burst onto Replica 2 [2, 5]. Advance the router's local `inflight_predicted_ms` counter synchronously on dispatch and reconcile it when requests complete or heartbeats arrive [2].
+If 32 concurrent requests arrive within 5 ms while worker queue telemetry refreshes every 500 ms, a router reading only last-heartbeat queue wait sees $W_r = 0$ on the cached replica for all 32 requests and dumps the entire burst onto one worker [2, 5]. Increment `inflight_predicted_ms` synchronously on dispatch and reconcile on completion/heartbeat [2].
 
-### Shedding Multi-Turn Continuation Requests Before Cold Turn-1 Sessions
+### Shedding Active Multi-Turn Continuations Ahead of Cold Turn-1 Arrivals
 
-Under overload shedding, rejecting Turn 7 of an active multi-turn user session wastes the previous 6 turns of user interaction and already-resident KV pages, whereas rejecting a cold Turn-1 session fails fast before resources are committed [4]. Apply priority-tiered deadline multipliers ($\eta_{\text{admit}} = 1.05$ for warm continuing sessions versus $\eta_{\text{admit}} = 0.85$ for cold batch arrivals).
+Applying a flat overload cutoff rejects Turn 7 of an active session alongside cold Turn-1 batch arrivals, wasting 6 prior turns of user interaction and resident HBM KV pages [4]. Use priority-tiered admission multipliers ($\eta_{\text{warm}} = 1.05$ vs $\eta_{\text{cold}} = 0.85\text{ to }0.90$).
 
 ## Related Work
 
-Mitzenmacher [5] analyzed Power-of-Two-Choices load balancing and stale-load herd behavior; SGLang [1, 2] introduced radix-tree-aware LLM serving and in-flight gateway load tracking; Srivatsa et al. [3] scheduled distributed prompt-sharing trees across GPUs in Preble; and Qin et al. [4] formalized prediction-driven early overload rejection in Mooncake.
+Mitzenmacher [5] analyzed stale-telemetry herd behavior in randomized load balancing; SGLang [1, 2] introduced radix-aware LLM routing with synchronous in-flight load monitors; Srivatsa et al. [3] scheduled distributed prompt trees in Preble; and Qin et al. [4] formalized prediction-based early overload rejection in Mooncake.
 
-Within `knowledge/inference/`, pair gateway shadow trees directly with worker-side `RadixCache` management in [tiered-kv-prefetch-and-query-aware-page-selection](../kv-cache/tiered-kv-prefetch-and-query-aware-page-selection.md), coordinate replica watermarks with engine-local admission in [chunked-prefill-budgets-and-kv-watermark-admission](../engine-scheduling/chunked-prefill-budgets-and-kv-watermark-admission.md), and route prefill versus decode pools separately in [prefill-decode-separation-and-balanced-kv-handoff](../disaggregated-serving/prefill-decode-separation-and-balanced-kv-handoff.md).
+Within `knowledge/inference/`, pair gateway shadow trees with worker-side `RadixCache` eviction in [tiered-kv-prefetch-and-query-aware-page-selection](../kv-cache/tiered-kv-prefetch-and-query-aware-page-selection.md), coordinate replica watermarks with engine-local chunk pacing in [chunked-prefill-budgets-and-kv-watermark-admission](../engine-scheduling/chunked-prefill-budgets-and-kv-watermark-admission.md), and balance separate prefill and decode pools via [prefill-decode-separation-and-balanced-kv-handoff](../disaggregated-serving/prefill-decode-separation-and-balanced-kv-handoff.md).
 
 ## References
 

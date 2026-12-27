@@ -97,7 +97,9 @@ def ozaki_bf16_split(x_fp32: np.ndarray, *, num_terms: int = 3) -> tuple[np.ndar
     terms: list[np.ndarray] = []
     for _ in range(num_terms):
         u32 = rem.view(np.uint32)
-        bf16_bits = ((u32 + np.uint32(0x7FFF) + ((u32 >> np.uint32(16)) & np.uint32(1))) >> np.uint32(16)) << np.uint32(16)
+        bf16_bits = (
+            (u32 + np.uint32(0x7FFF) + ((u32 >> np.uint32(16)) & np.uint32(1))) >> np.uint32(16)
+        ) << np.uint32(16)
         slc = bf16_bits.view(np.float32)
         terms.append(slc)
         rem = rem - slc
@@ -120,17 +122,26 @@ def asymmetric_wy_verify_and_compact_commit(
     cum_g = np.cumsum(log_decay_verify, dtype=np.float32)
     idx = np.arange(sq)
     diff_g = cum_g[:, None] - cum_g[None, :]
-    gamma_tril = np.where(idx[:, None] >= idx[None, :], np.exp(np.minimum(diff_g, 0.0)), 0.0).astype(np.float32)
-    gamma_strict = np.where(idx[:, None] > idx[None, :], np.exp(np.minimum(diff_g, 0.0)), 0.0).astype(np.float32)
+    gamma_tril = np.where(
+        idx[:, None] >= idx[None, :], np.exp(np.minimum(diff_g, 0.0)), 0.0
+    ).astype(np.float32)
+    gamma_strict = np.where(
+        idx[:, None] > idx[None, :], np.exp(np.minimum(diff_g, 0.0)), 0.0
+    ).astype(np.float32)
 
     l_mat = (beta_verify[:, None] * ((k_verify @ k_verify.T) * gamma_strict)).astype(np.float32)
-    m_wy = np.linalg.solve(np.eye(sq, dtype=np.float32) + l_mat, np.eye(sq, dtype=np.float32)).astype(np.float32)
+    m_wy = np.linalg.solve(
+        np.eye(sq, dtype=np.float32) + l_mat, np.eye(sq, dtype=np.float32)
+    ).astype(np.float32)
     a_mat = ((q_verify @ k_verify.T) * gamma_tril).astype(np.float32)
 
     dec0 = np.exp(cum_g)[:, None].astype(np.float32)
     p_mat = np.concatenate([(k_verify * dec0).T, (q_verify * dec0).T], axis=1).astype(np.float32)
     h0_q = ozaki_bf16_split(h0_bf16, num_terms=1)[0]
-    y_mat = sum((h0_q @ p_term).astype(np.float32) for p_term in ozaki_bf16_split(p_mat, num_terms=ozaki_terms))
+    y_mat = sum(
+        (h0_q @ p_term).astype(np.float32)
+        for p_term in ozaki_bf16_split(p_mat, num_terms=ozaki_terms)
+    )
 
     m_scaled = m_wy * beta_verify[None, :].astype(np.float32)
     t_upper = np.zeros((2 * sq, 2 * sq), dtype=np.float32)
@@ -204,7 +215,7 @@ Updating `req_state_pool[req_slot]` directly across $s_q$ unverified draft token
 
 Bischof and Van Loan [5] introduced compact WY representations for Householder products; Dao and Gu [3] established structured state-space duality block chunking in Mamba-2; Yang et al. [1, 2] extended compact WY chunking to non-orthogonal gated delta rules in `flash-linear-attention` [4]; and Ootomo, Ozaki, and Yokota [7] formalized error-free residual cascading on low-precision matrix engines.
 
-Within `knowledge/inference/`, combine hybrid recurrent layers with absorbed latent full-attention layers via [absorbed-mla-and-quantized-kv-layout-matching](../attention-state/absorbed-mla-and-quantized-kv-layout-matching.md), synchronize multi-GPU head-island state commits using [shape-routed-collectives-and-moe-dispatch-overlap](../parallelism-communication/shape-routed-collectives-and-moe-dispatch-overlap.md), overlap context-parallel linear-attention prefill in [sync-free-cp-prefill-overlap-and-pci-affine-late-binding](../disaggregated-serving/sync-free-cp-prefill-overlap-and-pci-affine-late-binding.md), and pair multi-token verification with [device-cycle-graphs-and-draft-vocabulary-pruning](../speculative-decoding/device-cycle-graphs-and-draft-vocabulary-pruning.md).
+Within `knowledge/inference/`, combine hybrid recurrent layers with absorbed latent full-attention layers via [absorbed-mla-and-quantized-kv-layout-matching](../attention-state/absorbed-mla-and-quantized-kv-layout-matching.md) and pooled sparse-MLA sentinel/slot-0 guards in [pooled-sparse-mla-speculative-grouping-and-slot-zero-guards](../attention-state/pooled-sparse-mla-speculative-grouping-and-slot-zero-guards.md), bound BF16 versus FP32 recurrent state pool capacity and 64K horizon drift via [lockfree-island-mailboxes-symmetric-ep-guards-and-recurrent-state-bounds](../parallelism-communication/lockfree-island-mailboxes-symmetric-ep-guards-and-recurrent-state-bounds.md), synchronize multi-GPU head-island state commits using [shape-routed-collectives-and-moe-dispatch-overlap](../parallelism-communication/shape-routed-collectives-and-moe-dispatch-overlap.md), overlap context-parallel linear-attention prefill in [sync-free-cp-prefill-overlap-and-pci-affine-late-binding](../disaggregated-serving/sync-free-cp-prefill-overlap-and-pci-affine-late-binding.md), and pair multi-token verification with [device-cycle-graphs-and-draft-vocabulary-pruning](../speculative-decoding/device-cycle-graphs-and-draft-vocabulary-pruning.md).
 
 ## References
 

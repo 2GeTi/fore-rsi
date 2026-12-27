@@ -93,9 +93,7 @@ def run_falsification_probe() -> None:
     ids_small, w_small, red_cnt, dual_small = loop_hoisted_biased_topk(
         r_logits[:48], r_bias, top_k=8, num_compute_units=104
     )
-    _, _, _, dual_large = loop_hoisted_biased_topk(
-        r_logits, r_bias, top_k=8, num_compute_units=104
-    )
+    _, _, _, dual_large = loop_hoisted_biased_topk(r_logits, r_bias, top_k=8, num_compute_units=104)
     assert red_cnt == 17 and (not dual_small) and dual_large
     assert np.allclose(np.sum(w_small, axis=-1), 1.0, atol=1e-6)
     assert ids_small.shape == (48, 8)

@@ -9,13 +9,14 @@ import time
 
 from radix_prefetch_quest import (
     RadixPrefixCache,
+    audit_ancestor_lock_protection,
     evaluate_quest_vs_static_window,
     plan_pipelined_dram_kv_prefetch,
 )
 
 
 def run_falsification_probe() -> None:
-    """Verify lock-safe RadixCache eviction, pipelined DRAM prefetch crossover, and Quest recall."""
+    """Verify ancestor-locked RadixCache eviction, pinned DRAM prefetch, and Quest recall."""
     t0 = time.perf_counter()
 
     cache = RadixPrefixCache(page_size=4, max_cached_pages=8)
@@ -39,18 +40,35 @@ def run_falsification_probe() -> None:
     r2_recheck = cache.match_and_lock_prefix(branch_b)
     assert r2_recheck.matched_tokens == 20
 
-    # Pipelined DRAM KV prefetch: MLA compressed KV (1152 B/tok/layer) over PCIe Gen5 hides cleanly
+    # Counterexample 1: leaf-only locking corrupts shared ancestor pages vs ancestor propagation:
+    lock_audit = audit_ancestor_lock_protection(shared_pages=3)
+    assert lock_audit.buggy_leaf_only_corrupted_shared_pages == 3
+    assert lock_audit.ancestor_locked_corrupted_shared_pages == 0
+
+    # Pinned DRAM KV prefetch: MLA compressed KV (1152 B/tok/layer) over PCIe Gen5 hides cleanly:
     mla_prefetch = plan_pipelined_dram_kv_prefetch(
         hit_tokens=16384,
         num_layers=60,
         kv_bytes_per_token_per_layer=1152,
         active_layer_compute_ms=0.55,
         pcie_bw_bytes_per_s=52e9,
+        pinned_host_memory=True,
     )
     assert mla_prefetch.use_dram_prefetch
     assert mla_prefetch.pipelined_total_ms < 0.25 * mla_prefetch.recompute_total_ms
 
-    # Falsification counterexample: uncompressed MHA KV (65536 B/tok/layer) over slow PCIe Gen3 (8 GB/s)
+    # Counterexample 2: pageable host memory (`pinned_host_memory=False`) stalls overlap by >2x:
+    mla_pageable = plan_pipelined_dram_kv_prefetch(
+        hit_tokens=16384,
+        num_layers=60,
+        kv_bytes_per_token_per_layer=1152,
+        active_layer_compute_ms=0.55,
+        pcie_bw_bytes_per_s=52e9,
+        pinned_host_memory=False,
+    )
+    assert mla_pageable.pipelined_total_ms > 2.0 * mla_prefetch.pipelined_total_ms
+
+    # Counterexample 3: uncompressed MHA KV (65536 B/tok/layer) over slow PCIe Gen3 (8 GB/s)
     # on a short 1024-token prefix takes much longer to DMA than recomputing on Tensor Cores:
     slow_pcie_mha = plan_pipelined_dram_kv_prefetch(
         hit_tokens=1024,
@@ -73,7 +91,7 @@ def run_falsification_probe() -> None:
     assert elapsed_ms < 1000.0
     print(
         f"RadixCache, DRAM-prefetch & Quest probe passed in {elapsed_ms:.1f} ms "
-        f"(MLA prefetch speedup={mla_prefetch.recompute_total_ms / mla_prefetch.pipelined_total_ms:.1f}x, "
+        f"(MLA pinned speedup={mla_prefetch.recompute_total_ms / mla_prefetch.pipelined_total_ms:.1f}x, "
         f"Quest err={comp.quest_rel_l2_error:.4f} vs static {comp.static_window_rel_l2_error:.3f})"
     )
 

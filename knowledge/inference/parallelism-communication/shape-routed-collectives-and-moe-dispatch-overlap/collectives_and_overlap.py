@@ -135,7 +135,11 @@ def plan_p2p_island_push_pull_ctas(
     # Oversubscribing >8 cross-die remote push CTAs triggers coherence-directory snoop thrashing
     push_bw_bytes_per_us = 0.52e5 if remote_push > 8 else 1.45e5
     local_bw_bytes_per_us = min(1.35e6, local_pull * 3.4e4)
-    est_us = 2.40 + (payload_bytes / push_bw_bytes_per_us) + (3.0 * payload_bytes / local_bw_bytes_per_us)
+    est_us = (
+        2.40
+        + (payload_bytes / push_bw_bytes_per_us)
+        + (3.0 * payload_bytes / local_bw_bytes_per_us)
+    )
     return P2PIslandPlan("large_split_push8_local_pull", remote_push, local_pull, est_us)
 
 

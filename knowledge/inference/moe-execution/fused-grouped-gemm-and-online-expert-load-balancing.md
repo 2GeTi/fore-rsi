@@ -89,6 +89,7 @@ import numpy as np
 @dataclass(frozen=True, slots=True)
 class EplbPlacementPlan:
     """Physical expert-replica placement across `num_ranks` GPUs and load-imbalance metrics."""
+
     replica_counts: tuple[int, ...]
     rank_to_logical_experts: tuple[tuple[int, ...], ...]
     static_max_over_mean: float = 1.0
@@ -97,7 +98,11 @@ class EplbPlacementPlan:
 
 
 def quantize_swiglu_bf16_parity_int8(
-    gate_fp32: np.ndarray, up_fp32: np.ndarray, *, clamp_limit: float = 10.0, simulate_skip_bf16_round: bool = False
+    gate_fp32: np.ndarray,
+    up_fp32: np.ndarray,
+    *,
+    clamp_limit: float = 10.0,
+    simulate_skip_bf16_round: bool = False,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Fused clamped SwiGLU + dynamic per-token INT8 quant with 0-ULP two-step BF16 parity."""
     g_c = np.minimum(gate_fp32.astype(np.float32), np.float32(clamp_limit))
@@ -128,8 +133,10 @@ def evaluate_eplb_roofline_step_us(
     flat_choices = step_selected_experts.reshape(-1)
     logical_counts = np.bincount(flat_choices, minlength=num_experts)
     static_us = max(
-        int(np.sum(logical_counts[r * per_rank_static : (r + 1) * per_rank_static] > 0)) * weight_load_us
-        + int(np.sum(logical_counts[r * per_rank_static : (r + 1) * per_rank_static])) * compute_us_per_tok
+        int(np.sum(logical_counts[r * per_rank_static : (r + 1) * per_rank_static] > 0))
+        * weight_load_us
+        + int(np.sum(logical_counts[r * per_rank_static : (r + 1) * per_rank_static]))
+        * compute_us_per_tok
         for r in range(num_ranks)
     )
     locations: dict[int, list[tuple[int, int]]] = {}
@@ -144,7 +151,8 @@ def evaluate_eplb_roofline_step_us(
         rr_cursor[e_int] += 1
         rep_slot_counts[dst_r][dst_s] += 1
     rep_us = max(
-        sum(1 for c in row if c > 0) * weight_load_us + sum(row) * compute_us_per_tok for row in rep_slot_counts
+        sum(1 for c in row if c > 0) * weight_load_us + sum(row) * compute_us_per_tok
+        for row in rep_slot_counts
     )
     return static_us, rep_us
 ```
@@ -201,7 +209,7 @@ Calling `.cpu()` or `torch.nonzero()` on expert histograms inside forward execut
 
 Gale et al. [4] eliminated capacity-factor token dropping via block-sparse matrix multiplication in MegaBlocks, while DeepSeek-V3 [1, 2, 3] introduced fine-grained FP8/INT8 grouped GEMMs and online `EPLB` replication, integrated with Triton MoE and quantization kernels in SGLang [5, 6].
 
-Within `knowledge/inference/`, overlap non-cooperative dual-stream AllToAll dispatch and combine with immediate IBGDA doorbells and $O(1)$ graph-pool reuse in [shape-routed-collectives-and-moe-dispatch-overlap](../parallelism-communication/shape-routed-collectives-and-moe-dispatch-overlap.md), suppress static weight outliers via [outlier-rotation-and-hessian-aware-block-quantization](../quantization/outlier-rotation-and-hessian-aware-block-quantization.md), certify lossless numerics with [critical-path-roofline-and-teacher-forced-kl-verification](../measurement-simulation/critical-path-roofline-and-teacher-forced-kl-verification.md), and bound speculative tree width $W$ to control unique-expert fan-out in [expected-speedup-adaptive-draft-trees-and-fused-rejection](../speculative-decoding/expected-speedup-adaptive-draft-trees-and-fused-rejection.md).
+Within `knowledge/inference/`, overlap non-cooperative dual-stream AllToAll dispatch and combine with immediate IBGDA doorbells and $O(1)$ graph-pool reuse in [shape-routed-collectives-and-moe-dispatch-overlap](../parallelism-communication/shape-routed-collectives-and-moe-dispatch-overlap.md), enforce phase-constant symmetric RDMA `LowLatencyLayout` strides and per-rank request capacity guards in [lockfree-island-mailboxes-symmetric-ep-guards-and-recurrent-state-bounds](../parallelism-communication/lockfree-island-mailboxes-symmetric-ep-guards-and-recurrent-state-bounds.md), suppress static weight outliers via [outlier-rotation-and-hessian-aware-block-quantization](../quantization/outlier-rotation-and-hessian-aware-block-quantization.md), certify lossless numerics with [critical-path-roofline-and-teacher-forced-kl-verification](../measurement-simulation/critical-path-roofline-and-teacher-forced-kl-verification.md), and bound speculative tree width $W$ to control unique-expert fan-out in [expected-speedup-adaptive-draft-trees-and-fused-rejection](../speculative-decoding/expected-speedup-adaptive-draft-trees-and-fused-rejection.md).
 
 ## References
 

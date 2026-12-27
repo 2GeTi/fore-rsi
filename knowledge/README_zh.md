@@ -103,6 +103,6 @@ ForeRSI 在 `knowledge/` 下按领域主题内置四套知识包：
 | 知识包名 | 默认挂载工作流 | 核心内容 |
 | --- | --- | --- |
 | `general` | `task-default`、`task-inference`（`sidecar-knowledge-*` 默认挂载 `general/research-and-learning`） | 三支柱元知识（守恒定律领域深学与跨学科拓荒、原子机制提纯与写时信念修订、可证伪先验与 `< 15 s` 严苛探针）、单一所有者深模块、结构化并发与事务持久化、零泄漏交叉验证、清晰技术写作及程序化教学与可视化媒体 |
-| `inference` | `task-inference` | 进程内绑定半径热替换、静态图分桶与池生命周期、吸收式 MLA 与分块线性注意力、MoE 与块量化、分层 KV 预取、投机解码及分离式预填充解码 |
+| `inference` | `task-inference` | 进程内绑定半径热替换、静态图分桶与池生命周期、吸收式与池化稀疏 MLA 及物理槽 0 守卫、分块 WY 线性注意力与混合状态池边界、MoE 通信重叠与跨岛无锁邮箱及对称 EP 容量守卫、块量化、分层 KV 预取、投机解码、分离式预填充解码，以及教师强制 KL 与 token 守恒校验 |
 | `quantum` | 按需挂载（`--knowledge quantum`） | ZX 演算相位传送与 Clifford 奇偶提取、Cartan KAK 与量子香农酉矩阵综合、SABRE 双向路由与对易 DAG 化简、等价图饱和与相位多项式 `T` 门消减 |
 | `workflows` | `rsi-default`、`forersi-maintain` | 自包含候选工作流目录契约、`WorkflowOverlay` 钩子委托与 `< 1 ms` 故障回滚、在线热切换与停机恢复及干净重开决策边界 |

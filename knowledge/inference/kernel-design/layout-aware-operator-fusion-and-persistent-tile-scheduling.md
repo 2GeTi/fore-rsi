@@ -3,73 +3,74 @@ SPDX-License-Identifier: Apache-2.0
 SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 -->
 
-# Single-Pass Epilogue Fusion and Persistent Stream-K Tile Scheduling Eliminate HBM Round-Trips and Wave Quantization Cliffs
+# Single-Pass Epilogue Fusion, Dual-Constraint Occupancy Staggering, and Persistent Stream-K Scheduling Eliminate HBM and Wave Cliffs
 
-Unfused normalization, rotary embedding, and quantization chains bounce identical activation tensors back and forth across HBM, while static data-parallel CTA-to-tile assignment loses up to 48% of GPU compute throughput whenever output tiles barely exceed an integer multiple of hardware compute units. Fusing memory-bound producer-consumer chains in SRAM registers and splitting fractional remainder work across persistent Stream-K workers saturate both HBM bandwidth and Tensor Cores smoothly across batch sizes.
+Unfused normalization, multi-stream hyper-connection, and quantization chains bounce identical activation tensors back and forth across HBM, while exceeding half-CU shared-memory or register budgets and assigning output tiles statically across compute units trigger 2x wave serialization cliffs. Fusing memory-bound producer-consumer chains in registers without crossing shared-memory or VGPR occupancy thresholds and splitting fractional remainder work across persistent Stream-K workers saturate both HBM bandwidth and matrix engines smoothly across batch sizes.
 
 ## Motivation
 
-Two distinct GPU utilization cliffs appear side by side in LLM serving profiles:
+Three distinct GPU utilization cliffs appear side by side in LLM serving profiles:
 
-1. Bandwidth amplification on unfused non-GEMM chains: between two dense projections (such as residual addition plus `RMSNorm` and quantization, or QK normalization plus `RoPE` and paged KV scatter), executing $k = 4$ separate PyTorch or Triton kernels reads and writes the $M \times d$ activation tensor $k$ times from HBM plus pays $k - 1$ extra kernel launch gaps outside CUDA Graphs [4]. On decode and medium batches, those auxiliary kernels consume 20% to 35% of total step latency despite performing under 0.5% of total FLOPs.
-2. Tail wave quantization on medium-M GEMMs and Split-KV attention: a GPU with $N_{\text{CU}}$ physical Streaming Multiprocessors or Compute Units (132 SMs on H100, 104 CUs on MetaX C500X, 78 SMs on H20) executes output tiles in discrete waves when each Cooperative Thread Array (CTA) processes one fixed `(B_M, B_N)` output tile over the full reduction dimension $K$ [3]. When a shape yields $N_{\text{tiles}} = 108$ tiles on $N_{\text{CU}} = 104$ CUs at 1 CTA/CU occupancy, Wave 1 finishes 104 tiles across 100% of the chip, and Wave 2 runs 4 tiles on 4 CUs while the remaining 100 CUs sit idle, nearly doubling GEMM wall-clock latency for a 3.8% shape growth [3].
+- Bandwidth amplification on unfused auxiliary and multi-stream residual chains: between dense or MoE projections, running separate kernels for residual addition, multi-stream Hyper-Connection (`mHC`) mixing [6], `RMSNorm`, and dynamic block quantization reads and writes the $M \times d$ activation tensor 3 to 4 times from HBM [4]. On decode and medium batches, auxiliary kernels consume 20% to 35% of step latency despite performing under 0.5% of total FLOPs.
+- Shared-memory and register half-capacity occupancy cliffs: on accelerators with 64 KiB of shared memory (LDS) and 64K to 128K 32-bit vector registers (VGPRs) per Compute Unit (CU), loading two 16 KiB operand tiles simultaneously pushes peak shared memory to 49,152 B ($> 32\,768\text{ B}$), clamping residency at 1 CTA/CU instead of 2 CTAs/CU and forcing a 192-CTA recurrence grid into two serial waves. Conversely, blindly fusing heavy causal convolution and normalization loops past the 32 KiB or VGPR ceiling slows execution compared to two 2-CTA/CU kernels.
+- Tail wave quantization and unaligned small-M BLAS fallbacks: a GPU with $N_{\text{CU}}$ physical SMs or CUs executes static data-parallel output tiles in discrete waves [3], losing nearly half of peak throughput when $N_{\text{tiles}} = N_{\text{CU}} + 4$ (for instance 108 tiles on 104 CUs), while vendor BLAS GEMMs on unsharded vocabulary heads ($V \ge 150\,000$) often drop into unaligned scalar reads on non-4-aligned row counts $1 < M \le 64$ ($M \bmod 4 \ne 0$).
 
 ## Applicability
 
-Apply SRAM register fusion to every contiguous row-local operator chain (`ResidualAdd + RMSNorm + Dynamic Tile Scale + FP8/INT8 Cast`, `RoPE + Paged KV Scatter`, and online-softmax FlashAttention [1, 2]), and deploy persistent Stream-K work decomposition [3] on medium-M projections and Split-KV attention where $1 \le N_{\text{tiles}} / N_{\text{CU}} \le 4$:
+Apply SRAM register fusion to contiguous row-local operator chains (such as residual addition with RMSNorm and dynamic tile quantization, terminal multi-stream `mHC + RMSNorm`, rotary embedding with paged KV scatter, and online-softmax FlashAttention [1, 2]), stagger non-overlapping shared-memory loads to hold 2 CTAs/CU, and deploy persistent Stream-K work decomposition [3] where $1 \le N_{\text{tiles}} / N_{\text{CU}} \le 4$:
 
 ```text
-Elementwise / row-norm chain --> Single fused kernel: 1 HBM read -> register chain -> 1 HBM write
-Attention softmax(Q K^T) V   --> Single-pass tiled online softmax (m_new, l_new rescaling in registers)
-GEMM / Split-KV (N_tiles)    --> Persistent N_CU workers pull evenly divided (N_tiles * K_iters / N_CU)
-                                 MAC units across tile boundaries + lightweight workspace fixup
+Row-local / terminal mHC chain --> 1 HBM read -> register contraction/norm/quant -> 1 HBM write
+Multi-operand Triton kernel    --> Stagger non-overlapping tl.load lifetimes -> LDS <= C_LDS/2 & 2 CTAs/CU
+GEMM / Split-KV (N_tiles)      --> Persistent N_CU workers pull (N_tiles * K_iters / N_CU) MAC units
+Unsharded DP LM-head (M <= 64) --> Route M % 4 != 0 to single-scan in-place out_fp32 Triton kernel
 ```
 
-Keep standard data-parallel tile scheduling once $N_{\text{tiles}} \ge 8 N_{\text{CU}}$ (large prefill batches where fractional tail waste is already under $1/9$ and skipping cross-CTA partial-sum fixup saves L2 write traffic [3]).
+### Three-Tier Cross-Platform Applicability Scope
+
+- Tier 1 universal core: single-pass register epilogue byte reduction, algebraic $S$-stream Hyper-Connection terminal column-mean contraction [6], online-softmax rescaling [1, 2], dual-constraint shared-memory and register CTA occupancy math, and persistent Stream-K fractional wave decomposition [3] hold across CUDA, ROCm, and MACA accelerators as well as SGLang, vLLM, and TensorRT-LLM.
+- Tier 2 recalibrated parameters: query physical compute-unit count $N_{\text{CU}}$ (78, 104, 132, or 304), per-CU shared memory $C_{\text{LDS}}$ (64 KiB setting a 32 KiB 2-CTA ceiling versus 164 to 228 KiB on Hopper/Blackwell), per-CU register file $R_{\text{VGPR}}$ (65,536 or 131,072 32-bit registers) and wavefront width $W_{\text{lane}} \in \{32, 64\}$, and maximum single-scan row tile $B_M^{\max} = 64$ before weight re-reads invert custom vocabulary GEMMs.
+- Tier 3 compiler and library specifics: verify zero private-stack register spills in compiled `ptxas` or fatbin metadata rather than trusting Python wrapper defaults, write custom unsharded vocabulary projections in place into captured graph `out_fp32` pointers so downstream samplers never read stale addresses, and revert to data-parallel GEMM scheduling once $N_{\text{tiles}} \ge 8 N_{\text{CU}}$.
 
 ## Principles and Analysis
 
-### HBM Byte-Movement Reduction and Online Softmax Associativity
+### HBM Byte Reduction, Terminal Hyper-Connection Contraction, and Online Softmax
 
-An unfused sequence of $k$ row-local operators mapping tensor $X^{(0)} \in \mathbb{R}^{M \times d}$ of input element width $b_{\text{in}}$ bytes through intermediate width $b_{\text{mid}}$ to quantized output width $b_{\text{out}}$ (plus scale overhead $b_{\text{scale}} / G$ per element for group size $G$) transfers total HBM bytes:
+An unfused chain of $k$ row-local operators mapping $X^{(0)} \in \mathbb{R}^{M \times d}$ of input byte width $b_{\text{in}}$ through intermediate width $b_{\text{mid}}$ to quantized width $b_{\text{out}}$ (with group-$G$ scale width $b_{\text{scale}}$) moves $B_{\text{unfused}} = M d (b_{\text{in}} + 2(k - 1)b_{\text{mid}} + b_{\text{out}} + b_{\text{scale}} / G)$ bytes versus $B_{\text{fused}} = M d (b_{\text{in}} + b_{\text{out}} + b_{\text{scale}} / G)$ bytes in one kernel (-46% HBM traffic on `ResidualAdd + RMSNorm + Group-128 INT8/FP8 Quant` [4]).
 
-$$
-B_{\text{unfused}} = M d \left(b_{\text{in}} + 2 (k - 1) b_{\text{mid}} + b_{\text{out}} + \frac{b_{\text{scale}}}{G}\right), \qquad B_{\text{fused}} = M d \left(b_{\text{in}} + b_{\text{out}} + \frac{b_{\text{scale}}}{G}\right)
-$$
-
-For ResidualAdd (reading residual $R$ plus projection output $X$) followed by RMSNorm (writing updated BF16 residual $R'$ and quantized INT8/FP8 input $\hat{Y}$ with FP32 group-128 scales), unfused execution moves $13.03 \, M d$ bytes across three kernels whereas one fused kernel reads $R$ and $X$ once and writes $R'$ and $\hat{Y}$ once ($7.03 \, M d$ bytes), cutting HBM byte traffic by 46% [4].
-
-Similarly, materializing an $s_q \times L_{\text{ctx}}$ attention score matrix $S = Q K^\top / \sqrt{d_h}$ in HBM transfers $4 s_q L_{\text{ctx}}$ BF16 bytes. Online normalizer rescaling [1, 2] streams key-value blocks $(K_j, V_j)$ of width $B_c$ in a single pass while maintaining running row maximum $m^{(j)}$, running partition sum $\ell^{(j)}$, and unnormalized output accumulator $\tilde{O}^{(j)}$ in registers:
+For models maintaining $S$-stream Hyper-Connection residuals $X_{\text{tok}} \in \mathbb{R}^{S \times d}$ ($S = 4$) with stream-mixing matrix $H_{\text{res}} \in \mathbb{R}^{S \times S}$ and branch injection vector $h_{\text{post}} \in \mathbb{R}^{S \times 1}$ [6], the model exit computes $X'_{\text{tok}} = H_{\text{res}} X_{\text{tok}} + h_{\text{post}} y^\top$ and averages streams $r^\top = \frac{1}{S}\mathbf{1}_S^\top X'_{\text{tok}}$ before final `RMSNorm`. Pre-contracting column means $\alpha^\top = \frac{1}{S}\mathbf{1}_S^\top H_{\text{res}} \in \mathbb{R}^{1 \times S}$ and $\beta = \frac{1}{S}\mathbf{1}_S^\top h_{\text{post}} \in \mathbb{R}$ collapses two `[M, 4, d]` HBM round-trips and three kernel launches into one register combination plus `RMSNorm`:
 
 $$
-m^{(j)} = \max\!\left(m^{(j-1)}, \max_{\text{col}} S^{(j)}\right), \qquad \alpha^{(j)} = \exp\!\left(m^{(j-1)} - m^{(j)}\right)
+r^\top = \frac{1}{S}\mathbf{1}_S^\top \big(H_{\text{res}} X_{\text{tok}} + h_{\text{post}} y^\top\big) = \sum_{s=0}^{S-1} \alpha_s X_{\text{tok}}[s, :] + \beta y^\top
 $$
 
+Similarly, online normalizer rescaling [1, 2] streams KV tiles $(K_j, V_j)$ in one pass while updating running row maximum $m^{(j)} = \max(m^{(j-1)}, \max_{\text{col}} S^{(j)})$, rescale factor $\alpha^{(j)} = \exp(m^{(j-1)} - m^{(j)})$, partition sum $\ell^{(j)} = \alpha^{(j)} \ell^{(j-1)} + \sum_{\text{col}} \exp(S^{(j)} - m^{(j)})$, and accumulator $\tilde{O}^{(j)} = \mathrm{diag}(\alpha^{(j)}) \tilde{O}^{(j-1)} + \exp(S^{(j)} - m^{(j)}) V^{(j)}$, recovering exact softmax $O = \mathrm{diag}(\ell^{(J)})^{-1} \tilde{O}^{(J)}$ with zero intermediate $s_q \times L_{\text{ctx}}$ HBM traffic.
+
+### Dual-Constraint Shared-Memory and VGPR Occupancy Plus Single-Scan Non-Aligned Routing
+
+For a grid of $G$ CTAs where each CTA uses $W_{\text{warps}}$ warps/wavefronts of width $W_{\text{lane}}$ ($T_{\text{CTA}} = W_{\text{lane}} W_{\text{warps}}$ threads), peak shared memory $S_{\text{LDS}}$, and $r_{\text{thr}}$ vector registers per thread on a CU with limits $(T_{\max}, C_{\text{LDS}}, R_{\text{VGPR}})$, concurrent resident CTAs per CU $\Omega$ and wave count $N_{\text{waves}}(G)$ obey:
+
 $$
-\ell^{(j)} = \alpha^{(j)} \ell^{(j-1)} + \sum_{\text{col}} \exp\!\left(S^{(j)} - m^{(j)}\right), \qquad \tilde{O}^{(j)} = \mathrm{diag}\!\left(\alpha^{(j)}\right) \tilde{O}^{(j-1)} + \exp\!\left(S^{(j)} - m^{(j)}\right) V^{(j)}
+\Omega = \min\!\left(\left\lfloor \frac{T_{\max}}{T_{\text{CTA}}} \right\rfloor,\; \left\lfloor \frac{C_{\text{LDS}}}{S_{\text{LDS}}} \right\rfloor,\; \left\lfloor \frac{R_{\text{VGPR}}}{T_{\text{CTA}} \cdot r_{\text{thr}}} \right\rfloor\right), \qquad N_{\text{waves}}(G) = \left\lceil \frac{G}{N_{\text{CU}} \, \Omega} \right\rceil
 $$
 
-Dividing once at epilogue $O = \mathrm{diag}(\ell^{(J)})^{-1} \tilde{O}^{(J)}$ recovers the exact softmax attention output with zero intermediate $s_q \times L_{\text{ctx}}$ HBM reads or writes [1].
+In chunkwise linear-attention recurrence ($V'_t = V_t - W_t H_{t-1}$ followed by $H_t = \gamma_t H_{t-1} + K_t^\top V'_t$), loading 16 KiB tiles for $W_t$ and $K_t$ simultaneously consumes $S_{\text{LDS}} = 49\,152\text{ B} > 32\,768\text{ B}$ on a $C_{\text{LDS}} = 65\,536\text{ B}$ CU, forcing $\Omega = 1$ and splitting $G = 192$ CTAs across 2 waves on $N_{\text{CU}} = 104$ CUs. Deferring `tl.load(K_t)` until after `V'_t` stores lets the compiler reuse the same 16 KiB buffer ($S_{\text{LDS}} = 24\,576\text{ B} \le 32\,768\text{ B}$), unlocking $\Omega = 2$ (208 concurrent slots) so all 192 CTAs finish in a single wave. Note that widening the block to $W_{\text{warps}} = 8$ (`512` threads at $W_{\text{lane}} = 64$) with $r_{\text{thr}} = 192$ consumes $98\,304 > 131\,072 / 2$ registers and clamps $\Omega = 1$ even when $S_{\text{LDS}} \le 32\text{ KiB}$.
+
+For unsharded data-parallel vocabulary projections ($W_{\text{vocab}} \in \mathbb{R}^{V \times d}$, weight bytes $S_W = 2 V d \approx 1.27\text{ GB}$), a custom 128-bit K-vectorized Triton kernel with row tile cap $B_M^{\max} = 64$ ($S_{\text{LDS}} \le 32\text{ KiB}, \Omega = 2$) transfers $B_{\text{HBM}}(M) = \lceil M / B_M^{\max} \rceil S_W + 2 M d + 4 M V$ bytes. Across non-4-aligned decode/verify batches $1 < M \le 64$ ($M \bmod 4 \ne 0$), $\lceil M / 64 \rceil = 1$ scans weights once and writes directly into the captured graph's `out_fp32` buffer, eliminating unaligned BLAS scalar fallbacks and separate `BF16 -> FP32` cast kernels. Above $M = 64$ (such as $M = 66$), $\lceil 66 / 64 \rceil = 2$ scans the 1.27 GB weight matrix twice and runs slower than vendor BLAS, making $M = 64$ a hard upper routing cutoff.
 
 ### Wave-Quantization Loss Versus Persistent Stream-K Partitioning
 
-Consider a matrix multiplication producing $N_{\text{tiles}} = \lceil M / B_M \rceil \lceil N / B_N \rceil$ output tiles, each requiring $I_K = \lceil K / B_K \rceil$ inner K-loop iterations of unit duration $\tau_{\text{iter}}$, scheduled onto $P = N_{\text{CU}} \cdot \Omega$ concurrent CTA slots (where $\Omega \in \{1, 2, \dots\}$ is resident CTA occupancy per CU, bounded jointly by shared memory and vector registers). Standard data-parallel (DP) tile scheduling assigns whole output tiles to slots, completing in $\lceil N_{\text{tiles}} / P \rceil$ discrete waves [3]:
-
-$$
-T_{\text{DP}}(N_{\text{tiles}}, I_K, P) = \left\lceil \frac{N_{\text{tiles}}}{P} \right\rceil I_K \tau_{\text{iter}}, \qquad \eta_{\text{wave}} = \frac{N_{\text{tiles}}}{P \lceil N_{\text{tiles}} / P \rceil}
-$$
-
-Just above the first wave boundary ($N_{\text{tiles}} = P + 1$), wave utilization drops to $(P + 1) / (2 P) \approx 50.5\%$. Persistent Stream-K [3] launches $W_{\text{pers}} = N_{\text{CU}}$ persistent worker CTAs and linearizes the total $U_{\text{total}} = N_{\text{tiles}} \cdot I_K$ MAC iterations so worker $w \in \{0, \dots, W_{\text{pers}} - 1\}$ executes contiguous interval $[\lfloor w U_{\text{total}} / W_{\text{pers}} \rfloor, \lfloor (w + 1) U_{\text{total}} / W_{\text{pers}} \rfloor)$:
+For $N_{\text{tiles}} = \lceil M / B_M \rceil \lceil N / B_N \rceil$ output tiles each running $I_K = \lceil K / B_K \rceil$ K-loop iterations of cost $\tau_{\text{iter}}$ on $P = N_{\text{CU}} \Omega$ slots, data-parallel scheduling takes $T_{\text{DP}} = \lceil N_{\text{tiles}} / P \rceil I_K \tau_{\text{iter}}$ and drops to $\approx 50.5\%$ wave utilization at $N_{\text{tiles}} = P + 1$ [3]. Persistent Stream-K [3] launches $W_{\text{pers}} = N_{\text{CU}}$ persistent workers and partitions total iterations $U_{\text{total}} = N_{\text{tiles}} I_K$ evenly into $[\lfloor w U_{\text{total}} / W_{\text{pers}} \rfloor, \lfloor (w + 1) U_{\text{total}} / W_{\text{pers}} \rfloor)$:
 
 $$
 T_{\text{Stream-K}}(N_{\text{tiles}}, I_K, W_{\text{pers}}) = \left\lceil \frac{N_{\text{tiles}} I_K}{W_{\text{pers}}} \right\rceil \tau_{\text{iter}} + c_{\text{split}} \, \tau_{\text{fixup}}
 $$
 
-Here $c_{\text{split}} \le 2$ is the maximum number of cross-CTA partial tiles any single worker reduces via L2 workspace semaphores ($\tau_{\text{fixup}}$). Whenever $\tau_{\text{fixup}} \ll I_K \tau_{\text{iter}}$, Stream-K eliminates sawtooth wave cliffs and tracks the linear compute roof [3].
+With $c_{\text{split}} \le 2$ ordered L2 semaphore reductions per worker, Stream-K removes sawtooth wave cliffs whenever $\tau_{\text{fixup}} \ll I_K \tau_{\text{iter}}$.
 
 ## Method and Implementation
 
-The companion directory packages the single-pass online-softmax verifier, fused `ResidualAdd + RMSNorm + INT8` byte model, and persistent Stream-K GEMM work partitioner in [fusion_and_stream_k.py](./layout-aware-operator-fusion-and-persistent-tile-scheduling/fusion_and_stream_k.py) alongside its sub-second falsification probe in [verify_probe.py](./layout-aware-operator-fusion-and-persistent-tile-scheduling/verify_probe.py). The core online-softmax loop and Stream-K work interval partitioner run in closed form [1, 3]:
+Upstream kernel coordinates are documented in [code_refs.md](./layout-aware-operator-fusion-and-persistent-tile-scheduling/code_refs.md). The companion directory packages the online-softmax verifier, fused `ResidualAdd + RMSNorm + INT8` byte model, algebraic 4-stream `mHC + RMSNorm` contractor, dual-constraint LDS/VGPR occupancy analyzer, and persistent Stream-K partitioner in [fusion_and_stream_k.py](./layout-aware-operator-fusion-and-persistent-tile-scheduling/fusion_and_stream_k.py) alongside its sub-second falsification probe in [verify_probe.py](./layout-aware-operator-fusion-and-persistent-tile-scheduling/verify_probe.py):
 
 ```python
 from __future__ import annotations
@@ -77,96 +78,101 @@ from __future__ import annotations
 import numpy as np
 
 
-def tiled_online_softmax_attention(
-    query: np.ndarray,
-    key: np.ndarray,
-    value: np.ndarray,
+def contract_terminal_hyper_connections_rmsnorm(
+    streams_msd: np.ndarray,
+    branch_out_md: np.ndarray,
+    h_res_ss: np.ndarray,
+    h_post_s: np.ndarray,
+    rms_gamma: np.ndarray,
     *,
-    kv_block_size: int = 32,
+    eps: float = 1e-6,
 ) -> np.ndarray:
-    """Compute exact scaled dot-product attention in one pass without an HBM score matrix."""
-    s_q, d_head = query.shape
-    scale = 1.0 / np.sqrt(float(d_head))
-    row_max = np.full((s_q, 1), -np.inf, dtype=np.float64)
-    row_sum = np.zeros((s_q, 1), dtype=np.float64)
-    acc_out = np.zeros((s_q, value.shape[1]), dtype=np.float64)
-    for start in range(0, key.shape[0], kv_block_size):
-        end = min(start + kv_block_size, key.shape[0])
-        scores = (query @ key[start:end].T) * scale
-        new_max = np.maximum(row_max, np.max(scores, axis=1, keepdims=True))
-        rescale = np.where(np.isfinite(new_max), np.exp(row_max - new_max), 0.0)
-        probs = np.where(np.isfinite(new_max), np.exp(scores - new_max), 0.0)
-        row_sum = rescale * row_sum + np.sum(probs, axis=1, keepdims=True)
-        acc_out = rescale * acc_out + probs @ value[start:end]
-        row_max = new_max
-    return acc_out / np.maximum(row_sum, 1e-30)
+    """Fuse S-stream Hyper-Connection mixing, stream mean, and final RMSNorm in one pass."""
+    inv_s = 1.0 / float(h_res_ss.shape[0])
+    alpha_s = inv_s * np.sum(h_res_ss, axis=0)
+    beta = inv_s * float(np.sum(h_post_s))
+    merged = np.einsum("s,msd->md", alpha_s, streams_msd) + beta * branch_out_md
+    rms = np.sqrt(np.mean(merged * merged, axis=-1, keepdims=True) + eps)
+    return (merged / rms) * rms_gamma[None, :]
 
 
-def stream_k_worker_interval(
-    worker_id: int,
+def concurrent_cta_slots_per_device(
     *,
-    num_tiles: int,
-    k_iters: int,
-    num_cus: int,
-) -> tuple[int, int]:
-    """Return `[unit_start, unit_end)` MAC iteration bounds assigned to persistent `worker_id`."""
-    total_units = num_tiles * k_iters
-    return (worker_id * total_units) // num_cus, ((worker_id + 1) * total_units) // num_cus
+    num_cus: int = 104,
+    wavefront_lanes: int = 64,
+    warps_per_cta: int = 4,
+    lds_bytes_per_cta: int = 24_576,
+    vgprs_per_thread: int = 160,
+    max_threads_per_cu: int = 1024,
+    max_lds_per_cu: int = 65_536,
+    max_vgprs_per_cu: int = 131_072,
+) -> int:
+    """Return total resident CTA slots across `num_cus` under thread, LDS, and VGPR ceilings."""
+    threads = wavefront_lanes * warps_per_cta
+    ctas_per_cu = max(
+        1,
+        min(
+            max_threads_per_cu // threads,
+            max_lds_per_cu // max(lds_bytes_per_cta, 1),
+            max_vgprs_per_cu // max(threads * vgprs_per_thread, 1),
+        ),
+    )
+    return num_cus * ctas_per_cu
 ```
 
-Run the standalone falsification probe to confirm $<10^{-12}$ online-softmax parity, 46% fused HBM byte reduction, $>1.75\times$ Stream-K speedup on the 108-tile / 104-CU wave cliff, and exact-wave DP crossover at 208 tiles:
+Run the standalone falsification probe to confirm $<10^{-12}$ online-softmax parity, 46% fused HBM byte reduction, $<10^{-13}$ 4-stream `mHC + RMSNorm` terminal contraction equivalence, 24 KiB versus 48 KiB half-LDS and 8-warp VGPR occupancy cliffs, $M \le 64$ versus $M = 66$ single-scan weight-read inversion, and $>1.75\times$ Stream-K speedup on the 108-tile / 104-CU wave cliff:
 
 ```bash
-python3 knowledge/inference/kernel-design/layout-aware-operator-fusion-and-persistent-tile-scheduling/verify_probe.py
+python3 -B knowledge/inference/kernel-design/layout-aware-operator-fusion-and-persistent-tile-scheduling/verify_probe.py
 ```
 
 ## Experimental Setup
 
-FlashAttention-2 [1] benchmarked single-pass online-softmax warp and CTA partitioning [2] across 512 to 16K sequence lengths on NVIDIA A100 and H100 SXM5 GPUs. Stream-K [3] evaluated persistent MAC work decomposition across 2,300 GEMM shapes on A100 (108 SMs), lifting wave-cliff shapes from 52% up to over 91% of peak Tensor-Core throughput. Production serving frameworks such as SGLang [4] and FlashMLA [5] apply fused `rmsnorm + rope + quant` epilogues and persistent tile schedulers across Hopper, Blackwell, and 64-lane wavefront GPUs.
-
-### Baseline Credibility and Conditional Premises
-
-Two hardware sensitivities govern fusion and persistent-kernel gains. First, vertical fusion inside Triton or CUDA increases live vector registers and shared memory per CTA; if fusing an extra projection spills registers to local HBM stack memory or drops resident CTA occupancy across a 1-to-2 wave cliff (exceeding 32 KiB LDS on a 64 KiB CU), the fused kernel runs slower than two register-resident kernels. Always inspect compiled `ptxas` or `mcclang` register, spill, and shared-memory footprints directly. Second, deterministic floating-point reproducibility under Stream-K requires ordered workspace-semaphore accumulation rather than unordered `atomicAdd` races [3].
+FlashAttention-2 [1] benchmarked single-pass online-softmax warp and CTA partitioning [2] across 512 to 16K sequence lengths on NVIDIA A100 and H100 SXM5 GPUs, and Stream-K [3] evaluated persistent MAC decomposition across 2,300 GEMM shapes on A100 (108 SMs), lifting wave-cliff shapes from 52% to over 91% of peak throughput. Staggered 24,576 B versus 49,152 B shared-memory occupancy on 192-CTA linear-attention recurrence, terminal 4-stream `mHC + RMSNorm` contraction [6], and non-4-aligned single-scan vocabulary routing were measured on a 24-GPU $3 \times 8$ 1P2D serving cluster of 64 GiB 104-CU GPUs (64-lane wavefronts, 64 KiB LDS/CU, 131,072 VGPRs/CU, 8 MiB L2 cache) running a 45-layer hybrid model ($V = 154\,880, d = 4096$) with 64 MiB L2-flushed microbenchmarks and 1,792 end-to-end requests.
 
 ## Results and Boundaries
 
-Matching kernel decomposition to memory versus wave bottlenecks removes both auxiliary HBM drag and discrete tile cliffs:
+Matching kernel fusion and tile decomposition to memory, occupancy, and wave constraints removes auxiliary HBM round-trips and discrete scheduling cliffs:
 
-| Bottleneck Regime | Naive Unfused / Data-Parallel Schedule | Fused Epilogue / Persistent Stream-K | Net Throughput Impact |
+| Bottleneck Regime | Naive Unfused or Unaligned Baseline | Calibrated Fusion / Wave Schedule | Verified Net Impact & Boundary |
 | --- | --- | --- | --- |
-| `Add + RMSNorm + (1, 128) INT8 Quant` [4] | 3 kernels, 13.03 B/elem HBM traffic | 1 kernel, 7.03 B/elem HBM traffic | -46% HBM bytes, -2 launches |
-| $s_q \times L_{\text{kv}}$ attention ($L_{\text{kv}} = 32\text{K}$) [1] | Materializes $O(s_q L_{\text{kv}})$ HBM score matrix | Single-pass register $(m, \ell, \tilde{O})$ rescale | 0 intermediate HBM traffic |
-| 108 GEMM tiles on 104 CUs ($I_K = 32$) [3] | 2 full waves (64 K-iter cycles, 52% util) | 33.2 K-iter cycles + 1 workspace fixup | +85% to +92% GEMM speedup |
-| 208 GEMM tiles on 104 CUs ($I_K = 2$) | Exact 2 full waves (4.0 cycles, 100% util) | Extra cross-CTA fixup overhead ($\le 1.0\times$) | Keep plain DP schedule |
+| `Add + RMSNorm + (1, 128) INT8/FP8 Quant` [4] | 3 kernels, 13.03 B/elem HBM traffic | 1 kernel, 7.03 B/elem HBM traffic | -46% HBM bytes, -2 launches |
+| Terminal 4-stream `mHC` mix + mean + `RMSNorm` [6] | 3 kernels, two `[M, 4, d]` HBM round-trips | Pre-contracted 5-term register sum + `RMSNorm` | 1 launch, 0 intermediate `[M, 4, d]` HBM writes |
+| 34-layer recurrence (192 CTAs on 104 CUs, 64 KiB LDS) | 49,152 B LDS ($\Omega = 1$, 2 waves, 90.45 ms) | Staggered load 24,576 B LDS ($\Omega = 2$, 1 wave, 83.34 ms) | -7.11 ms/bucket; blind conv+norm fusion (49 KiB) regresses +56% |
+| Unsharded DP LM-head ($V = 154\,880$, $M \in [2, 11], M \bmod 4 \ne 0$) | Unaligned BLAS + cast copy (1,505..1,515 us) | Single-scan in-place `out_fp32` Triton (806..850 us) | 1.78x..1.87x faster; inverts at $M = 66 > 64$ (1.66 vs 1.56 ms) |
+| 108 GEMM tiles on 104 CUs ($I_K = 32$) [3] | 2 data-parallel waves (64 K-iters, 52% util) | Persistent Stream-K (33.2 K-iters + 1 fixup) | +85% to +92% speedup; keep DP at exact 208-tile multiples |
 
-### Crossover Against `torch.compile` Automatic Inductor Fusion
+### Three-Tier Boundary Summary
 
-PyTorch `torch.compile` (`TorchInductor`) automatically fuses pure pointwise chains such as gated activation products and cast epilogues, so hand-writing custom Triton or C++ kernels for simple pointwise ops yields zero net gain. Custom Triton or CUDA fusion pays off specifically when the chain crosses reduction, rotary-gather, paged-table scatter, or block-scale quantization boundaries (`RMSNorm + Dynamic Block FP8/INT8 Quant` [4] or `RoPE + Absorbed MLA Paged KV Scatter` [5]).
+- Tier 1 universal crossovers: fuse row-local chains only while register spill remains zero (or L2-resident) and $\Omega$ stays preserved; let `torch.compile` (TorchInductor) handle trivial pointwise activations while reserving custom kernels for cross-reduction, rotary-scatter, multi-stream `mHC`, and block-quantization boundaries [4, 5].
+- Tier 2 hardware recalibration: enforce $S_{\text{LDS}} \le C_{\text{LDS}} / 2$ (32 KiB on 64 KiB CUs) and $T_{\text{CTA}} r_{\text{thr}} \le R_{\text{VGPR}} / 2$ whenever grid size $G \in (N_{\text{CU}}, 2 N_{\text{CU}}]$, and cap single-scan unsharded vocabulary routing at $B_M^{\max} = 64$.
+- Tier 3 graph and determinism guards: write custom vocabulary logits directly into the captured graph's pre-allocated `out_fp32` tensor address, and accumulate Stream-K partial tiles via ordered workspace semaphores rather than non-deterministic `atomicAdd` races [3].
 
 ## Pitfalls and Troubleshooting
 
-### Uninitialized `-inf - (-inf) -> NaN` in Masked Online Softmax
+### Blindly Fusing Adjacent Loops Across the Half-LDS or VGPR Occupancy Cliff
 
-On causal or sliding-window attention where early query rows mask out an entire key tile (`scores == -inf` across all columns of block $j$), both the running row maximum and updated row maximum equal $-\infty$, causing `exp(row_max - new_max)` to evaluate to not-a-number and poison the output tensor. Guard every online-softmax rescaling step with `isfinite(new_max)` so masked rows emit zero scale until the first valid key arrives.
+Merging a 4-tap causal convolution and L2 normalization into a single 49,152 B shared-memory loop drops 64-KiB-LDS CU occupancy from 2 CTAs/CU to 1 CTA/CU, slowing per-layer execution from 436.6 $\mu$s to 681.7 $\mu$s (+8.34 ms across 34 layers). Likewise, widening a 32 KiB CTA to 8 wavefronts (`512` threads) at 192 VGPRs/thread consumes 98,304 registers and still clamps occupancy at 1 CTA/CU. Always check both $S_{\text{LDS}}$ and $T_{\text{CTA}} r_{\text{thr}}$ before fusing.
 
-### Shared-Memory Double-Buffering Pushing Occupancy Below 1 Wave
+### Allocating a Fresh Output Tensor Inside a Captured Graph Kernel Wrapper
 
-Enabling 3-stage or 4-stage software pipelining (`num_stages=4` in Triton) multiplies shared-memory allocation proportionally; on 64-KiB LDS architectures, exceeding 32 KiB per CTA drops maximum occupancy from 2 CTAs/CU to 1 CTA/CU, and exceeding 64 KiB fails compilation outright. Alias temporary shared-memory slabs across non-overlapping intra-kernel phases to stay under the 2-CTA-per-CU LDS ceiling.
+Returning a newly allocated `torch.empty` tensor from a custom vocabulary kernel instead of writing in place into the pre-allocated `out_fp32` buffer leaves captured downstream sampling graphs reading stale warmup memory with zero runtime exceptions. Assert pointer identity `out.data_ptr() == out_fp32.data_ptr()` in pre-capture probes.
 
-### Persistent Grid Deadlocks Under Cooperative Launch or CUDA Graph Capture
+### Uninitialized `-inf - (-inf) -> NaN` in Masked Online Softmax and Cooperative Grid Deadlocks
 
-A persistent Stream-K kernel that spins on global memory barriers waiting for a sibling CTA hangs the GPU if `gridDim` exceeds concurrent resident capacity (`maxActiveBlocksPerMultiprocessor * num_SMs`), because non-resident CTAs never launch until resident CTAs exit [3]. Cap persistent worker count strictly at or below queried resident device capacity.
+When causal or sliding-window masks set an entire key block to $-\infty$, `exp(row_max - new_max)` evaluates $-\infty - (-\infty) = \mathrm{NaN}$ unless guarded by `isfinite(new_max)`. For persistent Stream-K kernels spinning on cross-CTA semaphores, launching more CTAs than `maxActiveBlocksPerMultiprocessor * N_CU` deadlocks the GPU because non-resident blocks cannot start until resident blocks exit [3].
 
 ## Related Work
 
-Milakov and Gimelshein [2] derived single-pass online softmax; Dao [1] fused full attention forward and backward passes with warp-specialized pipelining; and Osama et al. [3] generalized Split-K into fractional work-centric persistent Stream-K scheduling adopted in CUTLASS 3.x and FlashMLA [5].
+Milakov and Gimelshein [2] derived single-pass online softmax; Dao [1] fused full attention passes in FlashAttention-2; Osama et al. [3] introduced persistent Stream-K GEMM decomposition adopted in CUTLASS and FlashMLA [5]; and Zhu et al. [6] formulated multi-stream Hyper-Connections.
 
-Within `knowledge/inference/`, feed fused `(1, 128)` quantization epilogues directly into [outlier-rotation-and-hessian-aware-block-quantization](../quantization/outlier-rotation-and-hessian-aware-block-quantization.md), align Split-KV persistent tiles with absorbed latent layouts in [absorbed-mla-and-quantized-kv-layout-matching](../attention-state/absorbed-mla-and-quantized-kv-layout-matching.md), and capture fused kernel chains inside [workload-aligned-cuda-graph-bucketing-and-pool-lifetimes](../compiler-runtime/workload-aligned-cuda-graph-bucketing-and-pool-lifetimes.md).
+Within `knowledge/inference/`, feed fused `(1, 128)` quantization epilogues into [outlier-rotation-and-hessian-aware-block-quantization](../quantization/outlier-rotation-and-hessian-aware-block-quantization.md), align Split-KV wave tables with absorbed and pooled MLA in [absorbed-mla-and-quantized-kv-layout-matching](../attention-state/absorbed-mla-and-quantized-kv-layout-matching.md) and [pooled-sparse-mla-speculative-grouping-and-slot-zero-guards](../attention-state/pooled-sparse-mla-speculative-grouping-and-slot-zero-guards.md), and capture fused chains inside [workload-aligned-cuda-graph-bucketing-and-pool-lifetimes](../compiler-runtime/workload-aligned-cuda-graph-bucketing-and-pool-lifetimes.md).
 
 ## References
 
 - [1] Tri Dao, "FlashAttention-2: Faster Attention with Better Parallelism and Work Partitioning," Proceedings of ICLR (2024), Sections 2-3. [arXiv:2307.08691](https://arxiv.org/abs/2307.08691)
 - [2] Maxim Milakov and Natalia Gimelshein, "Online normalizer calculation for softmax" (2018), Section 3 single-pass recurrence. [arXiv:1805.02867](https://arxiv.org/abs/1805.02867)
 - [3] Muhammad Osama, Duane Merrill, Cris Cecka, Michael Garland, and John D. Owens, "Stream-K: Work-centric Parallel Decomposition for Dense Matrix-Matrix Multiplication on the GPU," Proceedings of ACM SIGPLAN PPoPP, pp. 429-431 (2023), Sections 3-5. [arXiv:2301.03598](https://arxiv.org/abs/2301.03598)
-- [4] SGLang Per-Token Group FP8 Quantization and Fused Epilogue Kernels (`per_token_group_quant_fp8`). [sgl-project/sglang@75fada63 (fp8_kernel.py)](https://github.com/sgl-project/sglang/blob/75fada63/python/sglang/kernels/ops/quantization/fp8_kernel.py)
+- [4] SGLang Per-Token Group Quantization and Fused Epilogue Kernels (`per_token_group_quant_fp8`). [sgl-project/sglang@75fada63 (fp8_kernel.py)](https://github.com/sgl-project/sglang/blob/75fada63/python/sglang/kernels/ops/quantization/fp8_kernel.py)
 - [5] DeepSeek-AI FlashMLA Fused Norm-RoPE-Cast Scatter and Persistent Tile Scheduler. [deepseek-ai/FlashMLA@98cea922 (fused_norm_rope_attn_rope_cast.py)](https://github.com/deepseek-ai/FlashMLA/blob/98cea922/flash_mla/fused_norm_rope_attn_rope_cast.py); [fmha_tile_scheduler.hpp](https://github.com/deepseek-ai/FlashMLA/blob/98cea922/csrc/cuda_kernels/sm100/prefill/dense/kernel/fmha_tile_scheduler.hpp)
+- [6] Defa Zhu, Hongzhi Huang, Zihao Huang, Yutao Zeng, Yunyao Mao, Banggu Wu, Qiyang Min, and Xun Zhou, "Hyper-Connections," Proceedings of ICLR (2025), Section 3 multi-stream residual mixing. [arXiv:2409.19606](https://arxiv.org/abs/2409.19606)

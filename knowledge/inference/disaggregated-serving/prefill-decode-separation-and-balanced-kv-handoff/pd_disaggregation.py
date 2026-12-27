@@ -1,16 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""PD disaggregation integer capacity planner and layer-pipelined RDMA KV handoff verifier.
+"""PD disaggregation capacity planner, layer-pipelined RDMA model, and full-shard handoff guards.
 
 Planning flow:
-    optimize_pd_cluster_split --> enumerate valid (N_P, N_D) GPU partitions under G_total
-                              --> compute min(prefill_cap, decode_cap, striped_rdma_cap) & TTFT tail
-                              --> compare best PD goodput against colocated chunked-prefill baseline
+    optimize_pd_cluster_split             --> enumerate (N_P, N_D) under G_total & 3-pipe balance
+    compute_pipelined_handoff_ms          --> layer-by-layer RDMA overlap vs serial end-of-prefill
+    closed_loop_disagg_throughput_ceiling --> prefill-fed token-flow conservation bound
+    verify_all_shards_kv_handoff_barrier  --> block premature decode on partial or errored shards
 """
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 import numpy as np
@@ -18,8 +20,10 @@ import numpy as np
 __all__ = [
     "PDClusterPlan",
     "PDWorkloadHardwareSpec",
+    "closed_loop_disagg_throughput_ceiling",
     "compute_pipelined_handoff_ms",
     "optimize_pd_cluster_split",
+    "verify_all_shards_kv_handoff_barrier",
 ]
 
 
@@ -59,12 +63,7 @@ class PDClusterPlan:
 
 
 def optimize_pd_cluster_split(spec: PDWorkloadHardwareSpec) -> PDClusterPlan:
-    """Find the throughput-maximizing `(N_P, N_D)` GPU partition and RDMA handoff tail.
-
-    Flow:
-        enumerate N_P in 1..floor(G_total / g_P) --> N_D = floor((G_total - N_P * g_P) / g_D)
-          --> evaluate min(N_P * mu_P, N_D * mu_D, mu_RDMA) and layer-streamed TTFT tail
-    """
+    """Find the throughput-maximizing `(N_P, N_D)` GPU partition and RDMA handoff tail."""
     best_plan: PDClusterPlan | None = None
     mu_p = 1000.0 / spec.prefill_ms_per_instance
     decode_tok_s_per_inst = float(spec.decode_batch_per_instance) * (1000.0 / spec.decode_tpot_ms)
@@ -144,3 +143,35 @@ def compute_pipelined_handoff_ms(
     serial_ms = doorbell_ctrl_ms + num_layers * layer_xfer_ms
     exposed_ms = doorbell_ctrl_ms + max(0.0, rdma_finish - float(comp_done[-1]))
     return serial_ms, exposed_ms
+
+
+def closed_loop_disagg_throughput_ceiling(
+    *,
+    num_requests: int,
+    output_tokens_per_req: int,
+    reqs_per_prefill_bucket: int,
+    prefill_bucket_seconds: float,
+    startup_and_drain_tail_seconds: float,
+) -> float:
+    """Return closed-loop output tok/s upper bound dictated by prefill supply conservation."""
+    if num_requests <= 0 or reqs_per_prefill_bucket <= 0 or prefill_bucket_seconds <= 0.0:
+        raise ValueError("Request counts and prefill bucket duration must be positive.")
+    total_wall_s = (
+        float(num_requests) / float(reqs_per_prefill_bucket)
+    ) * prefill_bucket_seconds + max(0.0, startup_and_drain_tail_seconds)
+    return float(num_requests * output_tokens_per_req) / total_wall_s
+
+
+def verify_all_shards_kv_handoff_barrier(
+    shard_return_codes: Sequence[int],
+    *,
+    required_dst_shards: int,
+) -> str:
+    """Enforce `KVPoll.Success` strictly after all striped KV/state shards finish with `ret == 0`."""
+    if required_dst_shards <= 0:
+        raise ValueError("required_dst_shards must be positive.")
+    if any(code != 0 for code in shard_return_codes):
+        return "Failed"
+    if len(shard_return_codes) < required_dst_shards:
+        return "Waiting"
+    return "Success"

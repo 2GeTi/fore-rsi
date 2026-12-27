@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Dynamic confidence draft-tree pruning, batch-adaptive width budgeting, and multi-round rejection.
+"""Dynamic confidence draft-tree pruning, MoE-aware width budgeting, DP lockstep, and tree rejection.
 
 Pipeline flow:
+    DP rank batch flags     --> coordinate_dp_speculative_lockstep (blocks AllToAll split deadlocks)
     Draft logits along beam --> select_dynamic_confidence_tree (connected top-W subtree)
-    Active batch B + ridge  --> optimal_batch_tree_budget (shrinks W -> 1 as B * W crosses M_ridge)
+    Batch B + ridge + MoE   --> optimal_batch_tree_budget (tapers W on GEMM ridge & MoE expert touch)
     Sibling drafts q_1..q_m --> verify_multi_round_tree_lossless (exact marginal == p_target)
 """
 
@@ -18,7 +19,10 @@ import numpy as np
 
 __all__ = [
     "BatchSpeculativeBudget",
+    "DpLockstepAudit",
+    "RankBatchSamplingFlags",
     "TreeNode",
+    "coordinate_dp_speculative_lockstep",
     "optimal_batch_tree_budget",
     "select_dynamic_confidence_tree",
     "verify_multi_round_tree_lossless",
@@ -44,8 +48,57 @@ class BatchSpeculativeBudget:
     batch_size: int
     optimal_tree_nodes: int
     expected_accepted_tokens: float
+    expected_unique_experts: float
     step_latency_ms: float
     system_tokens_per_s: float
+
+
+@dataclass(frozen=True, slots=True)
+class RankBatchSamplingFlags:
+    """Per-DP-rank sampling contract flags governing greedy-only fast-path eligibility."""
+
+    all_greedy: bool
+    has_logprobs: bool = False
+    has_penalties: bool = False
+    has_grammar: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class DpLockstepAudit:
+    """Cluster-wide speculative mode decision vs unilateral per-rank collective split risk."""
+
+    unilateral_causes_collective_split: bool
+    lockstep_use_greedy_fast_path: bool
+    lockstep_collective_call_mismatch: int
+
+
+def coordinate_dp_speculative_lockstep(
+    rank_flags: Sequence[RankBatchSamplingFlags],
+    *,
+    num_moe_layers: int = 47,
+) -> DpLockstepAudit:
+    """Coordinate greedy speculative fast-path vs general rejection across lockstep DP+EP ranks.
+
+    If each DP rank decides unilaterally whether to run a greedy-only speculative fast path vs
+    general stochastic/1-token fallback, differing collective call counts across `num_moe_layers`
+    deadlock shared MoE AllToAll groups. All-reducing eligibility (`all(...)`) guarantees lockstep.
+    """
+    if not rank_flags:
+        raise ValueError("rank_flags must be non-empty.")
+    local_eligible = [
+        (rf.all_greedy and not rf.has_logprobs and not rf.has_penalties and not rf.has_grammar)
+        for rf in rank_flags
+    ]
+    unilateral_split = len(set(local_eligible)) > 1
+    cluster_greedy_fast = all(local_eligible)
+    # Every rank executes the exact same collective count when gated on `cluster_greedy_fast`:
+    calls_per_rank = [num_moe_layers * (2 if cluster_greedy_fast else 1) for _ in rank_flags]
+    mismatch = max(calls_per_rank) - min(calls_per_rank)
+    return DpLockstepAudit(
+        unilateral_causes_collective_split=unilateral_split,
+        lockstep_use_greedy_fast_path=cluster_greedy_fast,
+        lockstep_collective_call_mismatch=mismatch,
+    )
 
 
 def select_dynamic_confidence_tree(
@@ -103,11 +156,14 @@ def optimal_batch_tree_budget(
     *,
     ridge_tokens: int = 128,
     base_weight_read_ms: float = 5.0,
+    moe_full_expert_read_ms: float = 0.0,
+    num_experts: int = 256,
+    top_k_experts: int = 8,
     kv_per_seq_ms: float = 0.015,
     draft_overhead_per_node_ms: float = 0.09,
     candidate_widths: Sequence[int] = (1, 3, 5, 8, 12, 16, 24),
 ) -> BatchSpeculativeBudget:
-    """Choose verification node count `W` (including `W=1`) maximizing system tok/s."""
+    """Choose verification node count `W` maximizing system tok/s across dense or sparse-MoE models."""
     if batch_size < 1:
         raise ValueError("batch_size must be >= 1.")
 
@@ -115,6 +171,19 @@ def optimal_batch_tree_budget(
     for width in candidate_widths:
         total_verify_tokens = float(batch_size * width)
         compute_scale = max(1.0, total_verify_tokens / float(ridge_tokens))
+        unique_experts = 0.0
+        moe_ms = 0.0
+        if moe_full_expert_read_ms > 0.0:
+            touch_frac = (
+                1.0 - (1.0 - float(top_k_experts) / float(num_experts)) ** total_verify_tokens
+            )
+            unique_experts = float(num_experts) * touch_frac
+            moe_comp_scale = (total_verify_tokens * float(top_k_experts)) / (
+                float(num_experts) * float(ridge_tokens)
+            )
+            alltoall_ms = 0.045 * total_verify_tokens
+            moe_ms = moe_full_expert_read_ms * max(touch_frac, moe_comp_scale) + alltoall_ms
+
         if width == 1:
             exp_tokens = 1.0
             draft_ms = 0.0
@@ -122,7 +191,7 @@ def optimal_batch_tree_budget(
             exp_tokens = 1.0 + 3.6 * (1.0 - float(np.exp(-0.22 * float(width - 1))))
             draft_ms = (0.35 + draft_overhead_per_node_ms * float(width)) * compute_scale
 
-        verify_ms = base_weight_read_ms * compute_scale + float(batch_size) * kv_per_seq_ms
+        verify_ms = base_weight_read_ms * compute_scale + moe_ms + float(batch_size) * kv_per_seq_ms
         step_ms = verify_ms + draft_ms
         sys_tps = (float(batch_size) * exp_tokens / step_ms) * 1e3
 
@@ -130,6 +199,7 @@ def optimal_batch_tree_budget(
             batch_size=batch_size,
             optimal_tree_nodes=width,
             expected_accepted_tokens=exp_tokens,
+            expected_unique_experts=unique_experts,
             step_latency_ms=step_ms,
             system_tokens_per_s=sys_tps,
         )

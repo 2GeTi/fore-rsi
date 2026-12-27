@@ -104,9 +104,9 @@ def asymmetric_wy_verify_and_compact_commit(
     cum_g = np.cumsum(gf, dtype=np.float32)
     idx = np.arange(sq)
     diff_g = cum_g[:, None] - cum_g[None, :]
-    gamma_tril = np.where(idx[:, None] >= idx[None, :], np.exp(np.minimum(diff_g, 0.0)), 0.0).astype(
-        np.float32
-    )
+    gamma_tril = np.where(
+        idx[:, None] >= idx[None, :], np.exp(np.minimum(diff_g, 0.0)), 0.0
+    ).astype(np.float32)
     gamma_strict = np.where(
         idx[:, None] > idx[None, :], np.exp(np.minimum(diff_g, 0.0)), 0.0
     ).astype(np.float32)
@@ -283,9 +283,8 @@ def speculative_wy_verify_and_rollback(
     qk_causal = (q_verify @ k_verify.T) * gamma_tril
     all_out = ((q_verify * decay_from_zero) @ s0) + (qk_causal @ v_eff)
 
-    ring_slots = (
-        np.exp(cum_g)[:, None, None] * s0[None, :, :]
-        + np.einsum("rj,jk,jv->rkv", gamma_tril, k_verify, v_eff)
+    ring_slots = np.exp(cum_g)[:, None, None] * s0[None, :, :] + np.einsum(
+        "rj,jk,jv->rkv", gamma_tril, k_verify, v_eff
     )
     assert ring_slots.shape == (sq, d_k, d_v)
     committed_state = ring_slots[accepted_draft_count].copy()

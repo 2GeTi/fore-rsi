@@ -70,7 +70,11 @@ def run_falsification_probe() -> None:
     clean_bug = evaluate_noncoop_dual_stream_cycle(48, inplace_counter_zerofill=False)
     assert opt_cycle.moe_calls_per_cycle == 47  # 42 target + 5 draft, never 282
     assert opt_cycle.main_stream_available_cus >= 55 and opt_cycle.foreground_clean_kernels == 0
-    assert opt_cycle.cycle_moe_latency_ms < cta72_bug.cycle_moe_latency_ms < coop_bug.cycle_moe_latency_ms
+    assert (
+        opt_cycle.cycle_moe_latency_ms
+        < cta72_bug.cycle_moe_latency_ms
+        < coop_bug.cycle_moe_latency_ms
+    )
     assert clean_bug.foreground_clean_kernels == 94
 
     # 5) Tiered cross-stream CUDA Graph memory-pool reuse saves >3.5 GiB across 42 layers

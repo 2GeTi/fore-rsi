@@ -106,7 +106,9 @@ def run_falsification_probe() -> None:
     card_path = Path(__file__).resolve().parent.parent / (
         "chunked-linear-attention-and-hybrid-prefix-checkpoints.md"
     )
-    py_blocks = re.findall(r"```python\n(.*?)```", card_path.read_text(encoding="utf-8"), flags=re.S)
+    py_blocks = re.findall(
+        r"```python\n(.*?)```", card_path.read_text(encoding="utf-8"), flags=re.S
+    )
     assert py_blocks, "Missing embedded Python code block in Section 4."
     md_ns: dict[str, object] = {}
     exec(py_blocks[0], md_ns)
@@ -141,10 +143,16 @@ def run_falsification_probe() -> None:
     # 4) Occupancy & active-slot L2 spill counterexamples:
     # (a) 103 VGPRs @ 256 threads -> 2 CTAs/CU (208 CTAs), whereas 240 VGPRs fused 4-wavefront -> 1 CTA/CU (104 CTAs)
     occ_commit = evaluate_occupancy_and_l2_spill_working_set(
-        threads_per_cta=256, vgprs_per_thread=103, spill_bytes_per_thread=0, shared_mem_bytes_per_cta=6144
+        threads_per_cta=256,
+        vgprs_per_thread=103,
+        spill_bytes_per_thread=0,
+        shared_mem_bytes_per_cta=6144,
     )
     occ_fused_bad = evaluate_occupancy_and_l2_spill_working_set(
-        threads_per_cta=256, vgprs_per_thread=240, spill_bytes_per_thread=0, shared_mem_bytes_per_cta=17408
+        threads_per_cta=256,
+        vgprs_per_thread=240,
+        spill_bytes_per_thread=0,
+        shared_mem_bytes_per_cta=17408,
     )
     assert occ_commit.resident_ctas_per_cu == 2 and occ_commit.concurrent_ctas_chipwide == 208
     assert occ_fused_bad.resident_ctas_per_cu == 1 and occ_fused_bad.concurrent_ctas_chipwide == 104

@@ -176,9 +176,7 @@ def evaluate_eplb_roofline_step_us(
         for s_idx, log_e in enumerate(slots):
             locations.setdefault(log_e, []).append((r_idx, s_idx))
 
-    rep_slot_counts = [
-        [0] * len(plan.rank_to_logical_experts[r]) for r in range(num_ranks)
-    ]
+    rep_slot_counts = [[0] * len(plan.rank_to_logical_experts[r]) for r in range(num_ranks)]
     rr = [0] * num_experts
     for log_e in flat_choices:
         e_int = int(log_e)

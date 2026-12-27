@@ -1,22 +1,28 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Offline Hadamard outlier rotation and damped reverse-Cholesky GPTQ block quantization.
+"""Offline Hadamard outlier rotation, damped Cholesky-GPTQ, and RoPE/exemption guards.
 
 Pipeline:
     Raw (X, gamma, W) --> fuse RMSNorm gamma & Walsh-Hadamard H offline (0 runtime residual ops)
                       --> gptq_quantize_weights (reverse-Cholesky Hessian compensation + 128-groups)
-                      --> evaluate_rotated_gptq_layer (compare RTN, Hadamard-RTN, Hadamard-GPTQ)
+                      --> audit_rope_hadamard_commutativity (rejects pre-RoPE head rotation)
+                      --> audit_ignore_list_and_bf16_product_exactness (exempts router/indexer layers)
 """
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 import numpy as np
 
 __all__ = [
+    "IgnoreAndMantissaAudit",
     "QuantEvalReport",
+    "RopeCommutativityAudit",
+    "audit_ignore_list_and_bf16_product_exactness",
+    "audit_rope_hadamard_commutativity",
     "evaluate_rotated_gptq_layer",
     "fast_walsh_hadamard",
     "gptq_quantize_weights",
@@ -33,6 +39,23 @@ class QuantEvalReport:
     undamped_rank_deficient_error: float
     pre_rotation_crest_factor: float
     post_rotation_crest_factor: float
+
+
+@dataclass(frozen=True, slots=True)
+class RopeCommutativityAudit:
+    """Relative attention-score error comparing buggy pre-RoPE vs valid post-RoPE head Hadamard."""
+
+    pre_rope_hadamard_rel_error: float
+    post_rope_hadamard_rel_error: float
+
+
+@dataclass(frozen=True, slots=True)
+class IgnoreAndMantissaAudit:
+    """Verification of `compression_config.ignore` layer exemption and BF16*BF16 FP32 exactness."""
+
+    ignored_router_top1_flip_rate: float
+    quantized_router_top1_flip_rate: float
+    bf16_elementary_product_fp32_max_err: float
 
 
 def evaluate_rotated_gptq_layer(
@@ -100,6 +123,73 @@ def evaluate_rotated_gptq_layer(
     )
 
 
+def audit_rope_hadamard_commutativity(
+    seq_len: int = 32,
+    head_dim: int = 64,
+) -> RopeCommutativityAudit:
+    """Prove that pre-RoPE head Hadamard scrambles attention scores while post-RoPE is exact."""
+    rng = np.random.default_rng(71)
+    q_raw = rng.normal(0.0, 1.0, size=(seq_len, head_dim))
+    k_raw = rng.normal(0.0, 1.0, size=(seq_len, head_dim))
+    pos = np.arange(seq_len, dtype=np.float64)[:, None]
+    inv_freq = 1.0 / (10000.0 ** (np.arange(0, head_dim, 2, dtype=np.float64) / float(head_dim)))
+    angles = pos * inv_freq[None, :]
+
+    q_rope = _apply_planar_rope(q_raw, angles)
+    k_rope = _apply_planar_rope(k_raw, angles)
+    ref_scores = q_rope @ k_rope.T
+    denom = max(float(np.linalg.norm(ref_scores)), 1e-12)
+
+    # Buggy pre-RoPE fusion: rotate Q and K by H_dh BEFORE applying RoPE:
+    q_pre = _apply_planar_rope(fast_walsh_hadamard(q_raw), angles)
+    k_pre = _apply_planar_rope(fast_walsh_hadamard(k_raw), angles)
+    pre_err = float(np.linalg.norm((q_pre @ k_pre.T) - ref_scores)) / denom
+
+    # Valid post-RoPE rotation: apply RoPE first, then rotate both Q and K by H_dh:
+    q_post = fast_walsh_hadamard(q_rope)
+    k_post = fast_walsh_hadamard(k_rope)
+    post_err = float(np.linalg.norm((q_post @ k_post.T) - ref_scores)) / denom
+    return RopeCommutativityAudit(
+        pre_rope_hadamard_rel_error=pre_err,
+        post_rope_hadamard_rel_error=post_err,
+    )
+
+
+def audit_ignore_list_and_bf16_product_exactness(
+    ignore_layers: Sequence[str] = ("model.layers.0.mlp.gate", "model.layers.0.self_attn.indexer"),
+) -> IgnoreAndMantissaAudit:
+    """Verify `compression_config.ignore` layer exemption and lossless BF16*BF16 products in FP32."""
+    rng = np.random.default_rng(91)
+    tokens = rng.normal(0.0, 1.0, size=(512, 64))
+    router_w = rng.normal(0.0, 0.25, size=(256, 64))
+    ref_top1 = np.argmax(tokens @ router_w.T, axis=1)
+
+    layer_name = "model.layers.0.mlp.gate"
+    kept_w = (
+        router_w
+        if layer_name in set(ignore_layers)
+        else _quantize_symmetric_groups(router_w, bits=4, group_size=64)
+    )
+    forced_q_w = _quantize_symmetric_groups(router_w, bits=4, group_size=64)
+    ignored_flip = float(np.mean(np.argmax(tokens @ kept_w.T, axis=1) != ref_top1))
+    forced_flip = float(np.mean(np.argmax(tokens @ forced_q_w.T, axis=1) != ref_top1))
+
+    # Truncate two matrices to exact BF16 grid (top 16 bits of IEEE-754 float32 -> 8-bit significand):
+    a_f32 = rng.normal(0.0, 2.0, size=(128, 128)).astype(np.float32)
+    b_f32 = rng.normal(0.0, 2.0, size=(128, 128)).astype(np.float32)
+    a_bf16 = (a_f32.view(np.uint32) & np.uint32(0xFFFF0000)).view(np.float32)
+    b_bf16 = (b_f32.view(np.uint32) & np.uint32(0xFFFF0000)).view(np.float32)
+    prod_f32 = (a_bf16 * b_bf16).astype(np.float64)
+    prod_f64 = a_bf16.astype(np.float64) * b_bf16.astype(np.float64)
+    max_prod_err = float(np.max(np.abs(prod_f32 - prod_f64)))
+
+    return IgnoreAndMantissaAudit(
+        ignored_router_top1_flip_rate=ignored_flip,
+        quantized_router_top1_flip_rate=forced_flip,
+        bf16_elementary_product_fp32_max_err=max_prod_err,
+    )
+
+
 def fast_walsh_hadamard(matrix: np.ndarray) -> np.ndarray:
     """Apply normalized orthogonal Sylvester Walsh-Hadamard transform along the last axis."""
     n_cols = matrix.shape[-1]
@@ -156,6 +246,16 @@ def gptq_quantize_weights(
             if col + 1 < in_dim:
                 w_work[:, col + 1 :] -= err_scaled * upper_inv_factor[col : col + 1, col + 1 :]
     return w_quant
+
+
+def _apply_planar_rope(vec: np.ndarray, angles: np.ndarray) -> np.ndarray:
+    pairs = vec.reshape(*vec.shape[:-1], -1, 2)
+    cos_a = np.cos(angles)
+    sin_a = np.sin(angles)
+    out = np.empty_like(pairs, dtype=np.float64)
+    out[..., 0] = pairs[..., 0] * cos_a - pairs[..., 1] * sin_a
+    out[..., 1] = pairs[..., 0] * sin_a + pairs[..., 1] * cos_a
+    return out.reshape(vec.shape)
 
 
 def _quantize_symmetric_groups(tensor: np.ndarray, *, bits: int, group_size: int) -> np.ndarray:

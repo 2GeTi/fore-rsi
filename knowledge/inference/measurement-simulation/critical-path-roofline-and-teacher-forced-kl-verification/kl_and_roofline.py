@@ -1,12 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Teacher-forced top-M+tail forward KL verifier and stage-separated prefill/decode Roofline model.
+"""Teacher-forced top-M+tail KL verifier, workload conservation gate, and stage Roofline model.
 
 Verification flow:
     ref_logits [L, V] + cand_logits [L, V] --> audit_teacher_forced_kl
-      --> top-M + lumped tail exact KL + margin-aware argmax check (spares 1e-5 BF16 ties,
-          catches rank-2..K probability corruption that fools greedy string matching)
+      --> top-M + lumped tail exact KL + joint (mean_kl, p99_kl, max_kl) & non-tie argmax gate
+          (spares 1e-5 BF16 ties, catches rank-2..K corruption AND 1-token max_kl tail spikes)
+    benchmark telemetry                    --> audit_speculative_workload_conservation
     ServingStageSpec                       --> attribute_prefill_decode_roofline
 """
 
@@ -20,7 +21,9 @@ __all__ = [
     "KlParityReport",
     "ServingRooflineReport",
     "ServingStageSpec",
+    "WorkloadConservationReport",
     "attribute_prefill_decode_roofline",
+    "audit_speculative_workload_conservation",
     "audit_teacher_forced_kl",
 ]
 
@@ -34,7 +37,18 @@ class KlParityReport:
     max_kl_nats: float
     raw_argmax_match_rate: float
     non_tie_argmax_match_rate: float
+    passed_mean_only: bool
     passed_gate: bool
+
+
+@dataclass(frozen=True, slots=True)
+class WorkloadConservationReport:
+    """Audit result for speculative token accounting, output length stability, and cold-cache state."""
+
+    passed_conservation: bool
+    failure_reason: str
+    spec_accounting_rel_delta: float
+    retokenize_rel_delta: float
 
 
 @dataclass(frozen=True, slots=True)
@@ -68,6 +82,7 @@ def audit_teacher_forced_kl(
     *,
     top_m: int = 64,
     mean_kl_limit: float = 5e-5,
+    p99_kl_limit: float | None = None,
     max_kl_limit: float = 1e-3,
     tie_margin_logits: float = 1e-2,
 ) -> KlParityReport:
@@ -77,8 +92,8 @@ def audit_teacher_forced_kl(
     seq_len, vocab = reference_logits.shape
     m_eff = min(top_m, vocab)
 
-    ref_logp = _log_softmax(reference_logits)
-    cand_logp = _log_softmax(candidate_logits)
+    ref_logp = _log_softmax(reference_logits.astype(np.float64))
+    cand_logp = _log_softmax(candidate_logits.astype(np.float64))
 
     top_idx = np.argpartition(ref_logp, -m_eff, axis=1)[:, -m_eff:]
     rows = np.arange(seq_len)[:, None]
@@ -113,14 +128,58 @@ def audit_teacher_forced_kl(
     mean_kl = float(np.mean(kl_per_pos))
     p99_kl = float(np.percentile(kl_per_pos, 99.0))
     max_kl = float(np.max(kl_per_pos))
-    passed = (mean_kl <= mean_kl_limit) and (max_kl <= max_kl_limit) and (clear_match >= 0.995)
+    eff_p99_limit = max_kl_limit if p99_kl_limit is None else p99_kl_limit
+    passed_mean = mean_kl <= mean_kl_limit
+    passed = (
+        passed_mean
+        and (p99_kl <= eff_p99_limit)
+        and (max_kl <= max_kl_limit)
+        and (clear_match >= 0.995)
+    )
     return KlParityReport(
         mean_kl_nats=mean_kl,
         p99_kl_nats=p99_kl,
         max_kl_nats=max_kl,
         raw_argmax_match_rate=raw_match,
         non_tie_argmax_match_rate=clear_match,
+        passed_mean_only=passed_mean,
         passed_gate=passed,
+    )
+
+
+def audit_speculative_workload_conservation(
+    *,
+    reported_output_tokens: int,
+    client_retokenized_tokens: int,
+    spec_verify_steps: int,
+    mean_accept_length: float,
+    baseline_mean_output_len: float,
+    candidate_mean_output_len: float,
+    is_cold_flush_benchmark: bool = True,
+    observed_cached_prompt_tokens: int = 0,
+) -> WorkloadConservationReport:
+    """Verify authentic output token accounting, CoT length preservation, and cold-flush state."""
+    denom = max(1.0, float(reported_output_tokens))
+    expected_from_spec = float(spec_verify_steps) * mean_accept_length
+    spec_delta = abs(float(reported_output_tokens) - expected_from_spec) / denom
+    retok_delta = abs(float(reported_output_tokens - client_retokenized_tokens)) / denom
+
+    if is_cold_flush_benchmark and observed_cached_prompt_tokens != 0:
+        reason = "cold_flush_cache_leak"
+    elif spec_delta > 5e-3:
+        reason = "unaccepted_draft_token_inflation"
+    elif retok_delta > 1e-3:
+        reason = "client_retokenization_mismatch"
+    elif candidate_mean_output_len < 0.90 * baseline_mean_output_len:
+        reason = "premature_eos_length_truncation"
+    else:
+        reason = "ok"
+
+    return WorkloadConservationReport(
+        passed_conservation=(reason == "ok"),
+        failure_reason=reason,
+        spec_accounting_rel_delta=spec_delta,
+        retokenize_rel_delta=retok_delta,
     )
 
 
