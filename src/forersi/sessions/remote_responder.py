@@ -1474,7 +1474,7 @@ def handle_remote_control_command(
     session_directory: Path,
     session_name: str,
 ) -> None:
-    """Apply stop/resume, task revisions, steering prompts, or workflow preferences atomically."""
+    """Apply stop/resume requests, task revisions, `stop.json` clears, or workflow preferences atomically."""
     command_kind = str(command_message.get("cmd") or "")
     target_workflow_dir = resolve_target_workflow_directory(
         session_directory, command_message.get("subworkflow")
@@ -1576,6 +1576,24 @@ def handle_remote_control_command(
             if not destination.exists():
                 decoded_bytes = base64.b64decode(str(command_message.get("content_b64") or ""))
                 write_atomic_remote_bytes(destination, decoded_bytes)
+    elif command_kind == "clear_task_stop":
+        stop_file = target_workflow_dir / "runtime" / "task" / "stop.json"
+        expected_cause = command_message.get("cause")
+        expected_revision = command_message.get("revision_number")
+        has_cause = isinstance(expected_cause, str) and bool(expected_cause)
+        has_revision = isinstance(expected_revision, int) and not isinstance(
+            expected_revision, bool
+        )
+        should_clear = True
+        if (has_cause or has_revision) and stop_file.is_file():
+            current_stop = read_json_dictionary(stop_file)
+            if (has_cause and current_stop.get("cause") != expected_cause) or (
+                has_revision and current_stop.get("revision_number") != expected_revision
+            ):
+                should_clear = False
+        if should_clear:
+            with suppress(OSError):
+                stop_file.unlink(missing_ok=True)
     elif command_kind == "update_workflow_preferences" and record_file.is_file():
         apply_remote_workflow_preferences(
             session_name=target_session_name,

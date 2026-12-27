@@ -64,7 +64,7 @@ from forersi.workflow_runtimes.session_location import (
     session_logical_name,
 )
 from forersi.workflow_runtimes.session_portability import rebase_relocated_session_directory
-from forersi.workflow_runtimes.task_state import TASK_DIR_NAME
+from forersi.workflow_runtimes.task_state import TASK_DIR_NAME, TASK_STOP_FILENAME
 from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 
 __all__ = [
@@ -103,7 +103,7 @@ class RemoteSessionMirror:
             --> purge unlisted stale files & rebase (`rebase_relocated_session_directory`)
         run_sync_loop()
             +-- read incoming `delta` batches --> atomic local updates & transcript pane refreshes
-            +-- poll `.stop-request` / `.resume-request` / `revision_<N>.json` / quota pref --> send
+            +-- poll `.stop-request` / `.resume-request` / `revision_<N>.json` / `stop.json` / quota pref --> send
         close()
             --> send `quit` & terminate SSH subprocess cleanly
     """
@@ -124,7 +124,7 @@ class RemoteSessionMirror:
         )
         self.mirror_directory = (self.mirror_output_dir / self.local_session_name).resolve()
         self.process: asyncio.subprocess.Process | None = None
-        self.synced_revisions: set[str] = set()
+        self.synced_task_files: dict[str, tuple[str, int] | None] = {}
         self.synced_preferences: dict[str, tuple[bool | None, str | None, str | None]] = {}
         self.mounted_workspace_id: str | None = None
         self.entry_archive_path: Path | None = None
@@ -314,12 +314,13 @@ class RemoteSessionMirror:
         self.pending_initial_paths = None
 
         if completed_initial:
-            self.synced_revisions.clear()
+            self.synced_task_files.clear()
             self.synced_preferences.clear()
 
         changed_paths: set[str] = set()
         touched_roots: set[Path] = {self.mirror_directory} if completed_initial else set()
         for relative_string in staged_removed:
+            self.synced_task_files.pop(relative_string, None)
             resolved = self.resolve_mirror_entry(relative_string)
             if resolved is not None and resolved[4].is_file():
                 with suppress(OSError):
@@ -346,8 +347,13 @@ class RemoteSessionMirror:
                 )
                 write_private_bytes(target, raw_bytes)
             else:
-                if is_mirrored_task_revision_path(local_rel):
-                    self.synced_revisions.add(relative_string)
+                task_filename = _mirrored_task_filename(local_rel)
+                if task_filename is not None:
+                    self.synced_task_files[relative_string] = (
+                        _parse_task_stop_summary(raw_bytes)
+                        if task_filename == TASK_STOP_FILENAME
+                        else None
+                    )
                 write_private_bytes(target, raw_bytes)
             changed_paths.add(relative_string)
 
@@ -434,7 +440,13 @@ class RemoteSessionMirror:
             await self.process.stdin.drain()
 
     async def forward_local_controls(self) -> None:
-        """Forward revisions, preferences, and prompts before lifecycle pause/resume/terminate."""
+        """Forward local task revisions, `stop.json` clears, and preferences ahead of stop/resume requests.
+
+        Called by `run_sync_loop` whenever no multi-frame `delta` batch is mid-flight. Across root,
+        `subworkflows/*`, and `@inner/*` scopes, Pass 1 sends new `revision_<N>.json` files,
+        fingerprinted `clear_task_stop` commands for locally removed `stop.json` files, and updated
+        workflow preferences before Pass 2 consumes `.stop-request` and `.resume-request` markers.
+        """
         if self.batch_in_progress:
             return
         workflow_roots = iter_mirror_workflow_roots(self.mirror_directory)
@@ -444,11 +456,11 @@ class RemoteSessionMirror:
             if task_directory.is_dir():
                 for candidate in sorted(task_directory.glob("revision_*.json")):
                     relative_key = f"{prefix}{candidate.relative_to(target_root).as_posix()}"
-                    if relative_key in self.synced_revisions:
+                    if relative_key in self.synced_task_files:
                         continue
                     with suppress(OSError):
                         content_b64 = base64.b64encode(candidate.read_bytes()).decode("ascii")
-                        self.synced_revisions.add(relative_key)
+                        self.synced_task_files[relative_key] = None
                         await self.send_command(
                             {
                                 "cmd": "push_task_revision",
@@ -457,6 +469,22 @@ class RemoteSessionMirror:
                                 "content_b64": content_b64,
                             }
                         )
+            stop_key = (
+                f"{prefix}{WorkflowConfig.RUNTIME_DIR_NAME}/{TASK_DIR_NAME}/{TASK_STOP_FILENAME}"
+            )
+            if (
+                stop_key in self.synced_task_files
+                and not (task_directory / TASK_STOP_FILENAME).is_file()
+            ):
+                stop_summary = self.synced_task_files.pop(stop_key)
+                clear_command: dict[str, object] = {
+                    "cmd": "clear_task_stop",
+                    "subworkflow": subworkflow_name,
+                }
+                if stop_summary is not None:
+                    clear_command["cause"] = stop_summary[0]
+                    clear_command["revision_number"] = stop_summary[1]
+                await self.send_command(clear_command)
 
             current_preferences = read_local_workflow_preferences(target_root)
             previous_preferences = self.synced_preferences.get(subworkflow_name)
@@ -1105,16 +1133,41 @@ def iter_mirror_workflow_roots(mirror_directory: Path) -> list[tuple[str, Path]]
     return roots
 
 
-def is_mirrored_task_revision_path(relative_posix: str) -> bool:
-    """Return `True` for root or `subworkflows/*` `runtime/task/revision_<N>.json` paths."""
+def _mirrored_task_filename(relative_posix: str) -> str | None:
+    """Return the tracked `runtime/task/` filename (`revision_<N>.json` or `stop.json`), or `None`."""
     parts = Path(relative_posix).parts
-    if len(parts) == 3 and parts[:2] == ("runtime", "task"):
+    if len(parts) == 3 and parts[:2] == (WorkflowConfig.RUNTIME_DIR_NAME, TASK_DIR_NAME):
         file_name = parts[2]
-    elif len(parts) == 5 and parts[0] == "subworkflows" and parts[2:4] == ("runtime", "task"):
+    elif (
+        len(parts) == 5
+        and parts[0] == WorkflowConfig.SUBWORKFLOWS_DIR_NAME
+        and parts[2:4] == (WorkflowConfig.RUNTIME_DIR_NAME, TASK_DIR_NAME)
+    ):
         file_name = parts[4]
     else:
-        return False
-    return file_name.startswith("revision_") and file_name.endswith(".json")
+        return None
+    if file_name == TASK_STOP_FILENAME or (
+        file_name.startswith("revision_") and file_name.endswith(".json")
+    ):
+        return file_name
+    return None
+
+
+def _parse_task_stop_summary(raw_bytes: bytes) -> tuple[str, int] | None:
+    """Extract `(cause, revision_number)` from raw `runtime/task/stop.json` bytes when valid."""
+    with suppress(UnicodeError, json.JSONDecodeError):
+        parsed = json.loads(raw_bytes.decode("utf-8"))
+        if isinstance(parsed, dict):
+            cause = parsed.get("cause")
+            revision_number = parsed.get("revision_number")
+            if (
+                isinstance(cause, str)
+                and cause
+                and isinstance(revision_number, int)
+                and not isinstance(revision_number, bool)
+            ):
+                return (cause, revision_number)
+    return None
 
 
 def is_local_viewer_transient_path(relative_parts: tuple[str, ...]) -> bool:
