@@ -8,9 +8,8 @@ from __future__ import annotations
 import asyncio
 import re
 from collections import OrderedDict, defaultdict
-from datetime import datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Literal, cast
 
 from rich.console import Group, RenderableType
 from rich.markdown import Markdown
@@ -56,6 +55,12 @@ from .node_tabs import (
     render_proposal_view,
 )
 from .overview_tab import OVERVIEW_NOTE_CELLS, active_prenode_activities, render_overview_view
+from .sidecar_graphs import (
+    CheckerVerdictNode,
+    KnowledgeCardNode,
+    WatchdogAuditNode,
+    extract_watchdog_review_number,
+)
 
 if TYPE_CHECKING:
     from forersi.workflow_runtimes.knowledge_store import CompanionAsset, KnowledgeEntry
@@ -281,8 +286,11 @@ class ProgressDetails(Vertical):
     def sync_tabs_for_selection(self, *, node_clicked: bool = False) -> None:
         """Update visible tabs and active tab selection to match `self.app.selected`."""
         selected = self.app.selected
-        is_watchdog = isinstance(selected, Path)
-        has_item = isinstance(selected, ExplorationItem)
+        is_watchdog = self.app.selected_watchdog_report is not None
+        has_item = self.app.selected_exploration_item is not None
+        is_knowledge_node = isinstance(selected, KnowledgeCardNode) or (
+            isinstance(selected, CheckerVerdictNode) and selected.verdict == "knowledge_verified"
+        )
         has_shared = bool(self.app.shared_entries)
         has_knowledge = bool(self.app.knowledge_entries)
 
@@ -295,9 +303,16 @@ class ProgressDetails(Vertical):
         self.query_one("#watchdog-tab", Tab).display = is_watchdog
 
         if node_clicked:
-            if is_watchdog:
+            if is_knowledge_node and has_knowledge:
+                self.pinned_session_tab = True
+                self.tab = "knowledge-tab"
+            elif is_watchdog and not has_item:
                 self.pinned_session_tab = False
                 self.tab = "watchdog-tab"
+            elif has_item and is_watchdog:
+                self.pinned_session_tab = False
+                if self.tab not in ("proposal-tab", "experiment", "watchdog-tab"):
+                    self.tab = "watchdog-tab"
             elif has_item:
                 self.pinned_session_tab = False
                 self.tab = self.node_tab
@@ -320,6 +335,9 @@ class ProgressDetails(Vertical):
                 and not (self.tab == "knowledge-tab" and has_knowledge)
             ):
                 self.tab = "overview-tab"
+        elif has_item and is_watchdog:
+            if self.tab not in ("proposal-tab", "experiment", "watchdog-tab"):
+                self.tab = "watchdog-tab"
         elif is_watchdog:
             self.tab = "watchdog-tab"
         else:
@@ -514,19 +532,40 @@ class ProgressDetails(Vertical):
                 self.update_pane_if_changed(pane_id, body_id, sig, self.render_knowledge_view())
             return
 
-        # Mode 2: Watchdog Markdown review selected from `ExplorationGraph`.
-        if isinstance(selected, Path):
-            number = (
-                self.app.report_paths.index(selected) + 1
-                if selected in self.app.report_paths
+        # Mode 2: Watchdog or standalone Checker Markdown review selected from `ExplorationGraph`.
+        selected_report = self.app.selected_watchdog_report
+        if selected_report is not None and (
+            self.tab == "watchdog-tab" or self.app.selected_exploration_item is None
+        ):
+            fallback_idx = (
+                self.app.report_paths.index(selected_report) + 1
+                if selected_report in self.app.report_paths
                 else 1
             )
-            cached = self.file_cache.get(selected)
+            number = (
+                selected.review_number
+                if isinstance(selected, WatchdogAuditNode)
+                else (
+                    selected.review_number
+                    if (
+                        isinstance(selected, CheckerVerdictNode)
+                        and selected.review_number is not None
+                    )
+                    else extract_watchdog_review_number(selected_report, fallback=fallback_idx)
+                )
+            )
+            report_title_key = (
+                "Review report" if self.app.is_checker_report_view else "Watchdog report"
+            )
+            cached = self.file_cache.get(selected_report)
+            stamp_subtitle = self.app.report_timestamps.get(selected_report, "")
             sig = (
                 session_scope,
                 lang,
-                selected,
+                selected_report,
                 number,
+                report_title_key,
+                stamp_subtitle,
                 tuple(self.app.report_paths),
                 cached[:2] if cached else None,
                 self.read_error,
@@ -534,15 +573,8 @@ class ProgressDetails(Vertical):
             )
             if self.pane_signatures.get(pane_id) == sig:
                 return
-            stamp_subtitle = ""
-            try:
-                stamp_subtitle = datetime.fromtimestamp(selected.stat().st_mtime).strftime(
-                    "%m-%d %H:%M"
-                )
-            except OSError:
-                stamp_subtitle = ""
             header = section_heading(
-                f"{self.app.tr('Watchdog report')} #{number}",
+                f"{self.app.tr(report_title_key)} #{number}",
                 stamp_subtitle,
             )
             if self.read_error:
@@ -561,21 +593,25 @@ class ProgressDetails(Vertical):
             return
 
         # Mode 3: Exploration node (`Proposal` or `Experiments` tab).
-        if not isinstance(selected, ExplorationItem):
+        item = self.app.selected_exploration_item
+        if item is None:
             self.update_pane_if_changed(pane_id, body_id, (session_scope, lang, None), Text(""))
             return
-        item = selected
 
         status_label = self.app.exploration_status_label(self.app.display_status(item), item)
         blocker = self.app.item_blocker(item)
         timings_sig = self.app.resolve_item_phase_timings(item).display_signature()
         avail_width = self.available_content_width()
+        eff_baselines = self.app.effective_baselines
+        eff_items_by_id = self.app.effective_items_by_id
         baseline_sig = tuple(
             (key, base.value, base.source.exploration_id)
-            for key, base in sorted(self.app.baselines.items())
+            for key, base in sorted(eff_baselines.items())
         )
         parent_id_set = set(item.parent_exploration_ids) | {BASELINE_ID}
-        parent_items_sig = tuple(it for it in self.app.items if it.exploration_id in parent_id_set)
+        parent_items_sig = tuple(
+            it for eid, it in eff_items_by_id.items() if eid in parent_id_set
+        )
         node_usage_sig = (
             self.app.usage_summary.by_node.get(item.exploration_id)
             if item.exploration_id is not None
@@ -1244,9 +1280,8 @@ class ProgressDetails(Vertical):
 
     def item_record_path(self, item: ExplorationItem) -> Path | None:
         """Return `<session>/explorations/<id>-<name>/record.md` for `item`, or `None`."""
-        if item.exploration_id is None:
-            return None
-        return self.app.pool.exploration_record_path(item.exploration_id, name=item.name)
+        resolved = self.app.resolve_item_record_path(item)
+        return resolved[0] if resolved is not None else None
 
     def cached_markdown(self, source: str) -> Markdown:
         """Return an LRU-cached `CleanMarkdown` instance for `source` across node switches."""
@@ -1269,34 +1304,41 @@ class ProgressDetails(Vertical):
         allow_binary: bool = False,
         record_item: ExplorationItem | None = None,
     ) -> tuple[bool, str]:
-        """Update `self.file_cache[path]` off-thread when `(mtime_ns, size)` changes."""
-        try:
-            stat = path.stat()
-            signature = (stat.st_mtime_ns, stat.st_size)
-        except OSError:
-            removed = self.file_cache.pop(path, None) is not None
-            return (removed, "")
-
+        """Stat, read, and parse `path` off-thread when `(mtime_ns, size)` changes."""
         cached = self.file_cache.get(path)
-        if cached is not None and cached[:2] == signature:
-            return (False, "")
-
+        prev_signature = cached[:2] if cached is not None else None
         is_light = not self.app.current_theme.dark
 
-        def load_and_parse() -> tuple[str, RenderableType | None, tuple[str, Markdown] | None]:
+        def stat_and_parse() -> tuple[
+            Literal["missing", "unchanged", "loaded"],
+            tuple[int, int] | None,
+            str,
+            RenderableType | None,
+            tuple[str, Markdown] | None,
+        ]:
+            try:
+                st = path.stat()
+                sig = (st.st_mtime_ns, st.st_size)
+            except OSError:
+                return ("missing", None, "", None, None)
+            if prev_signature is not None and sig == prev_signature:
+                return ("unchanged", sig, "", None, None)
+
             if allow_binary:
                 raw_text, is_binary = read_companion_preview(path, root)
                 if is_binary:
                     return (
+                        "loaded",
+                        sig,
                         "",
-                        CleanMarkdown(f"*({stat.st_size:,} bytes binary file)*"),
+                        CleanMarkdown(f"*({st.st_size:,} bytes binary file)*"),
                         None,
                     )
             else:
                 raw_text = read_document(path, root)
             stripped_text = raw_text.strip()
             if not stripped_text:
-                return (raw_text, None, None)
+                return ("loaded", sig, raw_text, None, None)
             if record_item is not None:
                 cleaned_record = clean_inline_record_markdown(
                     raw_text,
@@ -1306,9 +1348,9 @@ class ProgressDetails(Vertical):
                 prewarmed_record = (
                     (norm_record, CleanMarkdown(norm_record)) if norm_record.strip() else None
                 )
-                return (raw_text, None, prewarmed_record)
+                return ("loaded", sig, raw_text, None, prewarmed_record)
             if path.suffix.lower() in (".md", ".markdown"):
-                return (raw_text, CleanMarkdown(stripped_text), None)
+                return ("loaded", sig, raw_text, CleanMarkdown(stripped_text), None)
             lexer = SYNTAX_LEXERS_BY_SUFFIX.get(path.suffix.lower(), "text")
             code_lines = stripped_text.splitlines()
             max_preview_lines = 240
@@ -1321,6 +1363,8 @@ class ProgressDetails(Vertical):
             else:
                 preview_text = stripped_text
             return (
+                "loaded",
+                sig,
                 raw_text,
                 Syntax(
                     preview_text,
@@ -1333,7 +1377,14 @@ class ProgressDetails(Vertical):
             )
 
         try:
-            text, rendered_doc, prewarmed = await asyncio.to_thread(load_and_parse)
+            outcome, signature, text, rendered_doc, prewarmed = await asyncio.to_thread(
+                stat_and_parse
+            )
+            if outcome == "missing" or signature is None:
+                removed = self.file_cache.pop(path, None) is not None
+                return (removed, "")
+            if outcome == "unchanged":
+                return (False, "")
             if prewarmed is not None:
                 norm_key, md_obj = prewarmed
                 self.markdown_cache[norm_key] = md_obj
@@ -1347,37 +1398,42 @@ class ProgressDetails(Vertical):
             return (True, str(exc))
 
     async def refresh_file(self) -> None:
-        """Load expanded shared/knowledge/record entries or Watchdog Markdown when changed."""
+        """Load expanded shared/knowledge/record entries or Watchdog/Checker Markdown when changed."""
         if self.tab == "shared-tab":
             await self.refresh_expanded_shared_files()
             return
         if self.tab == "knowledge-tab":
             await self.refresh_expanded_knowledge_files()
             return
-        selected = self.app.selected
-        if isinstance(selected, ExplorationItem):
-            if self.tab == "proposal-tab":
-                record_path = self.item_record_path(selected)
-                if record_path is not None:
-                    changed, _ = await self.cache_markdown_file(
-                        record_path,
-                        self.app.pool.directory.resolve(),
-                        record_item=selected,
-                    )
-                    if changed and self.app.selected == selected and self.tab == "proposal-tab":
-                        self.show_selection()
+        selected_report = self.app.selected_watchdog_report
+        if selected_report is not None and (
+            self.tab == "watchdog-tab" or self.app.selected_exploration_item is None
+        ):
+            changed, error = await self.cache_markdown_file(
+                selected_report, self.app.watchdog_reports.directory
+            )
+            if self.app.selected_watchdog_report != selected_report:
+                return
+            if changed or error != self.read_error:
+                self.read_error = error
+                self.show_selection()
             return
-        if not isinstance(selected, Path):
-            return
-
-        changed, error = await self.cache_markdown_file(
-            selected, self.app.watchdog_reports.directory
-        )
-        if self.app.selected != selected:
-            return
-        if changed or error != self.read_error:
-            self.read_error = error
-            self.show_selection()
+        selected_item = self.app.selected_exploration_item
+        if selected_item is not None and self.tab == "proposal-tab":
+            resolved_rec = self.app.resolve_item_record_path(selected_item)
+            if resolved_rec is not None:
+                record_path, record_root = resolved_rec
+                changed, _ = await self.cache_markdown_file(
+                    record_path,
+                    record_root,
+                    record_item=selected_item,
+                )
+                if (
+                    changed
+                    and self.app.selected_exploration_item == selected_item
+                    and self.tab == "proposal-tab"
+                ):
+                    self.show_selection()
 
     async def refresh_expanded_shared_files(self) -> None:
         """Load and cache any expanded `Message space` documents or files when changed."""

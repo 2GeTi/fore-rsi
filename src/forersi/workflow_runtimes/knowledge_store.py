@@ -1387,15 +1387,15 @@ def resolve_session_knowledge_directory(
     session_directory: Path,
     raw_checkpoint: Mapping[str, object] | None = None,
 ) -> Path:
-    """Resolve the active output `knowledge/` directory for root, standalone, or subworkflow views."""
+    """Resolve the output `knowledge/` directory owned or curated by `session_directory`."""
     resolved = session_directory.expanduser().resolve()
     own_kb = (resolved / KNOWLEDGE_DIR_NAME).resolve()
-    is_knowledge_subworkflow = resolved.parent.name == "subworkflows" and resolved.name.startswith(
+    shares_parent_kb = resolved.parent.name == "subworkflows" and resolved.name.startswith(
         "sidecar-knowledge"
     )
     parent_kb = (
         (resolved.parent.parent / KNOWLEDGE_DIR_NAME).resolve()
-        if is_knowledge_subworkflow
+        if shares_parent_kb
         else None
     )
     ckpt = raw_checkpoint

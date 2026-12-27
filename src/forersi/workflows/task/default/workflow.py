@@ -1317,7 +1317,6 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             "experiment_resource_units": len(self.experiments.resource_units),
             "free_experiment_units": len(self.experiments.free_units()),
             "last_hardware_busy_epoch": last_busy,
-            "authored_workgroups": [EXPLORERS_WORKGROUP_NAME],
             "control_pools": ["watchdogs", "checkers", "knowledge"],
         }
 

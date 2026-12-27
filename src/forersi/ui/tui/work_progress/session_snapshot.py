@@ -9,7 +9,8 @@ import json
 import sqlite3
 from collections.abc import Mapping, Sequence
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 from typing import Literal, cast
 
@@ -39,7 +40,6 @@ from forersi.workflow_runtimes.knowledge_store import (
     KnowledgeEntry,
     KnowledgeStore,
     discover_effective_session_knowledge_roots,
-    resolve_session_knowledge_directory,
 )
 from forersi.workflow_runtimes.quota_recovery import (
     effective_quota_auto_resume_enabled,
@@ -72,6 +72,14 @@ from .resource_status import (
     read_inner_experiment_pulse,
     read_resource_telemetry,
 )
+from .sidecar_graphs import (
+    SidecarGraphPollCache,
+    SidecarViewProjection,
+    build_own_sidecar_delivery_bundle,
+    companion_sidecar_stat_signature,
+    read_companion_sidecar_bundle,
+    resolve_viewer_knowledge_directory,
+)
 from .subworkflow_sessions import (
     ChildSessionStatsCache,
     InnerSessionSummary,
@@ -85,10 +93,8 @@ from .team_snapshot import AgentTeamSnapshot, build_agent_team_snapshot
 from .work_progress_runtime import installed_ui_package_mtime_ns, progress_runtime_stamp_path
 
 __all__ = [
-    "OffViewBudgetContext",
     "SessionPollCache",
     "SessionViewSnapshot",
-    "extract_goal_from_report_markdown",
     "load_off_view_budget_context",
 ]
 
@@ -140,6 +146,9 @@ class SessionViewSnapshot:
     due_child_auto_resumes: tuple[tuple[str, Path, tuple[int, int]], ...]
     archive_stamp_sig: tuple[int, int] | None
     ui_package_mtime_ns: int
+    sidecar_projection: SidecarViewProjection | None = None
+    report_timestamps: Mapping[Path, str] = field(default_factory=dict)
+    item_record_paths: Mapping[str, tuple[Path, Path]] = field(default_factory=dict)
 
     def data_signature(self) -> tuple[object, ...]:
         """Return the structural tuple controlling full `WorkProgressApp.redraw()` passes."""
@@ -170,11 +179,14 @@ class SessionViewSnapshot:
             self.viewed_auto_resume,
             self.root_auto_resume,
             self.pause_alerts,
+            self.sidecar_projection.graph_signature()
+            if self.sidecar_projection is not None
+            else None,
         )
 
 
 @dataclass(frozen=True, slots=True)
-class OffViewBudgetContext:
+class _OffViewBudgetContext:
     """Read-only usage and pause state loaded off-thread for an unviewed `BudgetHarnessModal` target."""
 
     usage_summary: SessionUsageSummary
@@ -195,6 +207,8 @@ class SessionPollCache:
         self.root_session_directory = resolved
         self.session_directory = resolved
         self.inner_stats_cache: ChildSessionStatsCache = {}
+        self.sidecar_graph_cache = SidecarGraphPollCache()
+        self._report_stamp_cache: dict[Path, tuple[tuple[int, int], str]] = {}
         self.reload_poll_tick = 0
         self.pool_revision = 0
         self.cached_ui_package_mtime_ns = installed_ui_package_mtime_ns()
@@ -222,15 +236,19 @@ class SessionPollCache:
         self.pool = ExplorationPool(self.session_directory, read_only=True)
         self.pool_monitor: PoolChangeMonitor = self.pool.open_change_monitor()
         self.watchdog_reports = WatchdogReports(
-            resolve_watchdog_reports_directory(self.session_directory)
+            _resolve_watchdog_reports_directory(self.session_directory)
         )
         self.knowledge_store = KnowledgeStore(
             self.session_directory,
-            directory=resolve_session_knowledge_directory(self.session_directory),
+            directory=resolve_viewer_knowledge_directory(
+                self.session_directory,
+                root_session_directory=self.root_session_directory,
+            ),
             package_roots=discover_effective_session_knowledge_roots(self.session_directory),
         )
         self.shared_docs = SharedDocs(self.session_directory)
         self.items: list[ExplorationItem] = []
+        self.item_record_paths: dict[str, tuple[Path, Path]] = {}
         self.session_progress = SessionProgress()
         self.baselines: dict[ComparisonKey, MeasuredBaseline] = {}
         self.comparable_groups: dict[ComparisonKey, list[Observation]] = {}
@@ -245,6 +263,7 @@ class SessionPollCache:
         self.live_usage_synced = False
         self.usage_summary = SessionUsageSummary()
         self.reference_models: dict[str, str] = {}
+        self.sidecar_graph_cache.clear()
 
     def rebind(self, target_dir: Path) -> None:
         """Close the previous SQLite change monitor and re-point stores to `target_dir`."""
@@ -290,6 +309,15 @@ class SessionPollCache:
                     pool_changed = True
                 self.items = next_items
                 self.session_progress = next_progress
+                pool_root = self.pool.directory.resolve()
+                self.item_record_paths = {
+                    it.exploration_id: (
+                        self.pool.exploration_record_path(it.exploration_id, name=it.name),
+                        pool_root,
+                    )
+                    for it in self.items
+                    if it.exploration_id is not None
+                }
                 baseline_index, groups = group_measurements(self.items)
                 self.comparable_groups = comparable_groups(self.items, groups)
                 self.baselines = {
@@ -309,17 +337,41 @@ class SessionPollCache:
                         )
 
         raw_ckpt = read_json_file_dict(self.checkpoint_path)
-        resolved_watchdog_dir = resolve_watchdog_reports_directory(
+        raw_wf_name = (
+            str(workflow.get("workflow_name") or "").strip()
+            if isinstance(workflow, Mapping)
+            else ""
+        )
+        resolved_watchdog_dir = _resolve_watchdog_reports_directory(
             self.session_directory,
             raw_ckpt,
+            workflow_name=raw_wf_name,
         )
         if resolved_watchdog_dir / "watchdog" != self.watchdog_reports.directory:
             self.watchdog_reports = WatchdogReports(resolved_watchdog_dir)
         report_paths = tuple(self.watchdog_reports.list())
+        report_timestamps: dict[Path, str] = {}
+        for r_path in report_paths:
+            r_sig = file_stat_signature(r_path)
+            if r_sig is None:
+                continue
+            cached_stamp = self._report_stamp_cache.get(r_path)
+            if cached_stamp is not None and cached_stamp[0] == r_sig:
+                report_timestamps[r_path] = cached_stamp[1]
+            else:
+                formatted_ts = datetime.fromtimestamp(r_sig[0] / 1_000_000_000).strftime(
+                    "%m-%d %H:%M"
+                )
+                self._report_stamp_cache[r_path] = (r_sig, formatted_ts)
+                report_timestamps[r_path] = formatted_ts
         task_goal, task_budgets = self.read_task_metadata()
         task_stop = read_task_stop(self.session_directory)
         has_task_report = self.task_report_path.is_file()
-        resolved_kb_dir = resolve_session_knowledge_directory(self.session_directory, raw_ckpt)
+        resolved_kb_dir = resolve_viewer_knowledge_directory(
+            self.session_directory,
+            raw_ckpt,
+            root_session_directory=self.root_session_directory,
+        )
         if resolved_kb_dir != self.knowledge_store.directory:
             self.knowledge_store = KnowledgeStore(
                 self.session_directory,
@@ -331,10 +383,33 @@ class SessionPollCache:
         knowledge_entries = tuple(self.knowledge_store.list_all())
         shared_entries = tuple(self.shared_docs.list_entries())
         phase_timing_context = self.phase_timing_cache.poll(raw_checkpoint=raw_ckpt)
+        workflow_name, supports_charts, workflow_state, standby_live, stop_reason = (
+            _parse_workflow_record(
+                workflow,
+                fallback_charts=bool(self.items and not report_paths),
+            )
+        )
+        sidecar_projection = self.sidecar_graph_cache.poll(
+            session_directory=self.session_directory,
+            root_session_directory=self.root_session_directory,
+            workflow_name=workflow_name,
+            raw_ckpt=raw_ckpt,
+            knowledge_entries=knowledge_entries,
+            report_paths=report_paths,
+            language=language,
+        )
+        effective_record_paths: dict[str, tuple[Path, Path]] = (
+            dict(sidecar_projection.target_record_paths)
+            if sidecar_projection is not None and sidecar_projection.target_record_paths
+            else {}
+        )
+        effective_record_paths.update(self.item_record_paths)
         team_snapshot = self.read_team_snapshot(
             report_paths,
             raw_ckpt=raw_ckpt,
             phase_timing_context=phase_timing_context,
+            language=language,
+            sidecar_projection=sidecar_projection,
         )
 
         discovered_subs = discover_session_subworkflows(self.session_directory)
@@ -406,26 +481,20 @@ class SessionPollCache:
         )
         resource_telemetry = read_resource_telemetry(self.session_directory, self.items)
 
-        workflow_name, supports_charts, workflow_state, standby_live, stop_reason = (
-            parse_workflow_record(
-                workflow,
-                fallback_charts=bool(self.items and not report_paths),
-            )
-        )
-        _, _, root_workflow_state, root_standby_live, root_stop_reason = parse_workflow_record(
+        _, _, root_workflow_state, root_standby_live, root_stop_reason = _parse_workflow_record(
             root_workflow,
             fallback_charts=False,
         )
-        root_stopping_mode = resolve_running_stopping_mode(
+        root_stopping_mode = _resolve_running_stopping_mode(
             root_workflow,
             root_workflow_state=root_workflow_state,
             root_session_directory=self.root_session_directory,
         )
-        ssh_disconnect_error = read_ssh_disconnect_marker(self.session_directory)
+        ssh_disconnect_error = _read_ssh_disconnect_marker(self.session_directory)
         root_ssh_disconnect_error = (
             ssh_disconnect_error
             if is_root_view
-            else read_ssh_disconnect_marker(self.root_session_directory)
+            else _read_ssh_disconnect_marker(self.root_session_directory)
         )
         root_auto_resume = effective_quota_auto_resume_enabled(self.root_session_directory)
         viewed_auto_resume = (
@@ -552,6 +621,9 @@ class SessionPollCache:
             due_child_auto_resumes=due_child_auto_resumes,
             archive_stamp_sig=archive_stamp_sig,
             ui_package_mtime_ns=self.cached_ui_package_mtime_ns,
+            sidecar_projection=sidecar_projection,
+            report_timestamps=report_timestamps,
+            item_record_paths=effective_record_paths,
         )
 
     def poll_usage_summary(
@@ -589,8 +661,10 @@ class SessionPollCache:
         *,
         raw_ckpt: Mapping[str, object] | None = None,
         phase_timing_context: SessionPhaseTimingContext | None = None,
+        language: UiLanguage = "en",
+        sidecar_projection: SidecarViewProjection | None = None,
     ) -> AgentTeamSnapshot:
-        """Read `runtime/agent_states.json` + `checkpoint.json` + pool into `AgentTeamSnapshot`."""
+        """Read `runtime/agent_states.json` + `checkpoint.json` + companion sidecars into `AgentTeamSnapshot`."""
         states_sig = file_stat_signature(self.agent_states_path)
         ckpt_sig = file_stat_signature(self.checkpoint_path)
         report_names = tuple(p.name for p in report_paths)
@@ -614,7 +688,21 @@ class SessionPollCache:
             if phase_timing_context is not None
             else ()
         )
-        combined_sig = (states_sig, ckpt_sig, report_names, items_sig, slots_sig, leases_sig)
+        companion_sig = (
+            sidecar_projection.team_context_cards
+            if sidecar_projection is not None
+            else companion_sidecar_stat_signature(self.session_directory)
+        )
+        combined_sig = (
+            states_sig,
+            ckpt_sig,
+            report_names,
+            items_sig,
+            slots_sig,
+            leases_sig,
+            language,
+            companion_sig,
+        )
         if combined_sig == self.team_state_sig:
             return self.team_snapshot
         raw_states = read_json_file_dict(self.agent_states_path) if states_sig is not None else None
@@ -622,6 +710,15 @@ class SessionPollCache:
             raw_ckpt = read_json_file_dict(self.checkpoint_path)
         fallback_tool_calls, discovered_saved_members = self._resolve_team_transcript_fallbacks(
             raw_states
+        )
+        companion_bundle = (
+            build_own_sidecar_delivery_bundle(self.session_directory, sidecar_projection)
+            if sidecar_projection is not None
+            else read_companion_sidecar_bundle(
+                self.session_directory,
+                items=self.items,
+                language=language,
+            )
         )
         self.team_state_sig = combined_sig
         self.team_snapshot = build_agent_team_snapshot(
@@ -634,6 +731,10 @@ class SessionPollCache:
             phase_timing_context=phase_timing_context,
             fallback_tool_calls=fallback_tool_calls,
             discovered_saved_members=discovered_saved_members,
+            companion_bundle=companion_bundle,
+            context_cards=(
+                sidecar_projection.team_context_cards if sidecar_projection is not None else ()
+            ),
         )
         return self.team_snapshot
 
@@ -725,7 +826,7 @@ class SessionPollCache:
         except (OSError, UnicodeError):
             return (self.task_goal, self.task_budgets)
         self.task_goal_sig = (self.task_report_path, *sig)
-        self.task_goal = extract_goal_from_report_markdown(report_text)
+        self.task_goal = _extract_goal_from_report_markdown(report_text)
         self.task_budgets = TaskBudgets()
         return (self.task_goal, self.task_budgets)
 
@@ -735,7 +836,7 @@ def load_off_view_budget_context(
     *,
     language: UiLanguage,
     auto_resume_enabled: bool,
-) -> OffViewBudgetContext:
+) -> _OffViewBudgetContext:
     """Load usage, workflow state, and pause diagnosis off-thread for `BudgetHarnessModal`."""
     usage_summary = collect_session_usage(target_dir)
     workflow_record = WorkflowRunner.read_workflow_session(target_dir) or {}
@@ -755,16 +856,16 @@ def load_off_view_budget_context(
         workflow_signature=workflow_sig,
         language=language,
         auto_resume_enabled=auto_resume_enabled,
-        ssh_disconnect_error=read_ssh_disconnect_marker(target_dir),
+        ssh_disconnect_error=_read_ssh_disconnect_marker(target_dir),
     )
-    return OffViewBudgetContext(
+    return _OffViewBudgetContext(
         usage_summary=usage_summary,
         workflow_state=workflow_state,
         pause_diag=pause_diag,
     )
 
 
-def parse_workflow_record(
+def _parse_workflow_record(
     workflow: Mapping[str, object] | None,
     *,
     fallback_charts: bool,
@@ -790,7 +891,7 @@ def parse_workflow_record(
     return (workflow_name, supports_charts, state, standby_live, stop_reason)
 
 
-def resolve_running_stopping_mode(
+def _resolve_running_stopping_mode(
     workflow: Mapping[str, object] | None,
     *,
     root_workflow_state: WorkflowState | None,
@@ -815,28 +916,36 @@ def resolve_running_stopping_mode(
     return None
 
 
-def resolve_watchdog_reports_directory(
+def _resolve_watchdog_reports_directory(
     session_dir: Path,
     raw_ckpt: Mapping[str, object] | None = None,
+    *,
+    workflow_name: str = "",
 ) -> Path:
-    """Resolve the session directory owning `watchdog/published.json` for root and `sidecar-watchdog` views."""
+    """Resolve the session directory owning `watchdog/published.json` without cross-sidecar leaks."""
     resolved = session_dir.resolve()
     if (resolved / "watchdog" / "published.json").is_file():
         return resolved
+    wf_token = workflow_name.strip().lower()
+    is_watchdog_sidecar = wf_token.startswith("sidecar-watchdog") or (
+        not wf_token and resolved.name.lower().startswith("sidecar-watchdog")
+    )
+    if not is_watchdog_sidecar:
+        return resolved
     if raw_ckpt is not None:
-        raw_target = raw_ckpt.get("target_session")
+        raw_target = raw_ckpt.get("target_session") or raw_ckpt.get("target_session_dir")
         if isinstance(raw_target, str) and raw_target.strip():
             target_path = Path(raw_target.strip()).expanduser()
             if (target_path / "watchdog" / "published.json").is_file():
                 return target_path.resolve()
-    if resolved.parent.name == "subworkflows" and resolved.name.startswith("sidecar-watchdog"):
+    if resolved.parent.name == "subworkflows":
         parent_session = resolved.parent.parent
         if (parent_session / "watchdog" / "published.json").is_file():
             return parent_session
     return resolved
 
 
-def read_ssh_disconnect_marker(session_directory: Path) -> str | None:
+def _read_ssh_disconnect_marker(session_directory: Path) -> str | None:
     """Read `<session>/runtime/.client-ssh-error` when a local `--ssh` mirror stream dropped."""
     marker = WorkflowRunner.runtime_directory(session_directory) / ".client-ssh-error"
     if not marker.is_file():
@@ -970,7 +1079,7 @@ def _read_saved_agent_model(
     return ""
 
 
-def extract_goal_from_report_markdown(markdown_text: str) -> str:
+def _extract_goal_from_report_markdown(markdown_text: str) -> str:
     """Extract the `## Goal` / `## 优化目标` section body from a standalone `report.md`."""
     in_goal = False
     collected: list[str] = []

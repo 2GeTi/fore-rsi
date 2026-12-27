@@ -37,6 +37,11 @@ from .i18n import (
     compact_metric_unit,
 )
 from .node_timing import ActiveNodePhase
+from .sidecar_graphs import (
+    CheckerVerdictNode,
+    KnowledgeCardNode,
+    WatchdogAuditNode,
+)
 from .subworkflow_sessions import NodeInnerSession
 
 __all__ = [
@@ -44,14 +49,11 @@ __all__ = [
     "CANVAS_PAD_X",
     "CANVAS_PAD_Y",
     "CARD_HEIGHT",
-    "COLUMN_STEP",
     "GUTTER_WIDTH",
-    "INNER_WIDTH",
     "MAX_BASELINE_CARD_METRIC_ROWS",
     "MAX_CARD_METRIC_ROWS",
     "MAX_ELASTIC_BOX_WIDTH",
     "ROW_GAP",
-    "SINGLE_LINE_TITLE_MAX_CELLS",
     "STATUS_GLYPHS",
     "WATCHDOG_BOX_WIDTH",
     "WATCHDOG_CARD_HEIGHT",
@@ -70,21 +72,23 @@ __all__ = [
     "format_parent_lineage_tag",
     "layout",
     "layout_card_rows",
+    "layout_parent_dag",
     "measure_card_natural_width",
     "merge_branch_rows",
     "nodes_equal",
-    "place_column_toward_targets",
     "select_card_measurements",
-    "select_lead_measurement",
+    "wire_selection_id",
     "wrap_card_title",
 ]
 
-type GraphNode = ExplorationItem | Path
+type GraphNode = (
+    ExplorationItem | Path | KnowledgeCardNode | CheckerVerdictNode | WatchdogAuditNode
+)
 
 BOX_WIDTH = 38
-INNER_WIDTH = BOX_WIDTH - 4
+_INNER_WIDTH = BOX_WIDTH - 4
 MAX_ELASTIC_BOX_WIDTH = 56
-SINGLE_LINE_TITLE_MAX_CELLS = 48
+_SINGLE_LINE_TITLE_MAX_CELLS = 48
 CARD_HEIGHT = 5
 MAX_CARD_METRIC_ROWS = 3
 MAX_BASELINE_CARD_METRIC_ROWS = 8
@@ -92,7 +96,7 @@ WATCHDOG_BOX_WIDTH = 20
 WATCHDOG_CARD_HEIGHT = 3
 WATCHDOG_GUTTER_WIDTH = 5
 GUTTER_WIDTH = 12
-COLUMN_STEP = BOX_WIDTH + GUTTER_WIDTH
+_COLUMN_STEP = BOX_WIDTH + GUTTER_WIDTH
 ROW_GAP = 1
 CANVAS_PAD_X = 2
 CANVAS_PAD_Y = 1
@@ -227,7 +231,48 @@ def layout(
     items: Sequence[ExplorationItem],
     *,
     body_row_counts: Mapping[str, int] | None = None,
-    column_step: int = COLUMN_STEP,
+    column_step: int = _COLUMN_STEP,
+    card_height: int = CARD_HEIGHT,
+    row_gap: int = ROW_GAP,
+) -> tuple[
+    dict[object, tuple[int, int]],
+    list[tuple[object, object]],
+    dict[object, int],
+    dict[str, list[str]],
+    dict[object, int],
+    dict[tuple[object, object], set[tuple[str, str]]],
+]:
+    """Compute `(positions, edges, heights, parents, depths, edge_lineages)` for `ExplorationItem`s."""
+    by_id = {item.exploration_id: item for item in items if item.exploration_id is not None}
+    parents: dict[str, list[str]] = {
+        item.exploration_id: list(dict.fromkeys(item.parent_exploration_ids))
+        for item in items
+        if item.exploration_id is not None
+    }
+    if not parents:
+        return {}, [], {}, parents, {}, {}
+    resolved_counts = {
+        key: (
+            body_row_counts[key]
+            if body_row_counts is not None and key in body_row_counts
+            else count_default_body_rows(by_id.get(key))
+        )
+        for key in parents
+    }
+    return layout_parent_dag(
+        parents,
+        body_row_counts=resolved_counts,
+        column_step=column_step,
+        card_height=card_height,
+        row_gap=row_gap,
+    )
+
+
+def layout_parent_dag(
+    raw_parents: Mapping[str, Sequence[str]],
+    *,
+    body_row_counts: Mapping[str, int] | None = None,
+    column_step: int = _COLUMN_STEP,
     card_height: int = CARD_HEIGHT,
     row_gap: int = ROW_GAP,
 ) -> tuple[
@@ -246,11 +291,9 @@ def layout(
             --> 3 symmetric forward/backward PAV V-cycles (keeping trunks horizontally centered)
             --> final forward polish pass & normalize `(CANVAS_PAD_X, CANVAS_PAD_Y)`
     """
-    by_id = {item.exploration_id: item for item in items if item.exploration_id is not None}
     parents: dict[str, list[str]] = {
-        item.exploration_id: list(dict.fromkeys(item.parent_exploration_ids))
-        for item in items
-        if item.exploration_id is not None
+        key: list(dict.fromkeys(p for p in p_list if p and p != key))
+        for key, p_list in raw_parents.items()
     }
     if not parents:
         return {}, [], {}, parents, {}, {}
@@ -301,9 +344,9 @@ def layout(
         else:
             in_deg = len(incoming_adj.get(key, ()))
             row_count = (
-                body_row_counts.get(str(key))
-                if body_row_counts is not None and str(key) in body_row_counts
-                else count_default_body_rows(by_id.get(str(key)))
+                body_row_counts.get(str(key), 0)
+                if body_row_counts is not None
+                else 1
             )
             base_chrome_rows = 2 if card_height <= 3 else 4
             min_card_h = max(card_height, base_chrome_rows + (row_count or 0))
@@ -382,7 +425,7 @@ def layout(
                 if incoming_adj.get(key)
             }
             y_coords.update(
-                place_column_toward_targets(columns[depth], heights, desired, row_gap=row_gap)
+                _place_column_toward_targets(columns[depth], heights, desired, row_gap=row_gap)
             )
         for depth in range(max_depth - 1, -1, -1):
             desired_parents: dict[object, float] = {}
@@ -404,7 +447,7 @@ def layout(
                 else:
                     desired_parents[key] = float(node_midpoint(y_coords[key], heights[key]))
             y_coords.update(
-                place_column_toward_targets(
+                _place_column_toward_targets(
                     columns[depth], heights, desired_parents, row_gap=row_gap
                 )
             )
@@ -424,7 +467,7 @@ def layout(
             else:
                 desired_final[key] = float(node_midpoint(y_coords[key], heights[key]))
         y_coords.update(
-            place_column_toward_targets(columns[depth], heights, desired_final, row_gap=row_gap)
+            _place_column_toward_targets(columns[depth], heights, desired_final, row_gap=row_gap)
         )
 
     min_y = min(y_coords.values(), default=0)
@@ -435,7 +478,7 @@ def layout(
     return positions, edges, heights, parents, depths, edge_lineages
 
 
-def place_column_toward_targets(
+def _place_column_toward_targets(
     column: Sequence[object],
     heights: dict[object, int],
     desired_centers: dict[object, float],
@@ -500,21 +543,56 @@ def merge_branch_rows(target_y: int, target_height: int, count: int) -> list[int
     return [target_y + min(interior, start_offset + idx) for idx in range(count)]
 
 
+def _graph_node_identity(node: GraphNode | None) -> str | None:
+    """Return a canonical identity string across `ExplorationItem`, `Path`, and sidecar graph nodes."""
+    if node is None:
+        return None
+    if isinstance(node, ExplorationItem):
+        return f"item:{node.exploration_id}" if node.exploration_id is not None else None
+    if isinstance(node, (KnowledgeCardNode, CheckerVerdictNode)):
+        return node.node_key
+    if isinstance(node, WatchdogAuditNode):
+        return f"wd:{node.report_path}"
+    if isinstance(node, Path):
+        return f"wd:{node}"
+    return None
+
+
+def wire_selection_id(node: GraphNode | None) -> str | None:
+    """Return the wire-lineage token highlighted when `node` is selected in `ExplorationGraph`."""
+    if node is None:
+        return None
+    if isinstance(node, ExplorationItem):
+        return node.exploration_id
+    if isinstance(node, (KnowledgeCardNode, CheckerVerdictNode, WatchdogAuditNode)):
+        return node.node_key
+    if isinstance(node, Path):
+        return f"wd:{node.name}"
+    return None
+
+
 def nodes_equal(left: GraphNode | None, right: GraphNode | None) -> bool:
-    """Return whether two `GraphNode` values identify the same exploration ID or report `Path`."""
-    if isinstance(left, ExplorationItem) and isinstance(right, ExplorationItem):
-        return left.exploration_id == right.exploration_id
+    """Return whether two `GraphNode` values identify the same graph entity."""
+    if left is None or right is None:
+        return left is right
+    left_id = _graph_node_identity(left)
+    right_id = _graph_node_identity(right)
+    if left_id is not None and right_id is not None:
+        return left_id == right_id
     return left == right
 
 
 def node_sort_key(node: object) -> tuple[int, int, str]:
-    """Sort numeric exploration IDs naturally ahead of lexical IDs and pass-through tuples."""
+    """Sort numeric exploration and `chk:<id>` IDs naturally ahead of lexical IDs and waypoints."""
     if isinstance(node, str):
-        return (0, int(node), "") if node.isdecimal() else (1, 0, node)
+        bare = node.removeprefix("chk:")
+        if bare.isdecimal():
+            return (0, int(bare), "")
+        return (1, 0, node)
     return (2, 0, repr(node))
 
 
-def select_lead_measurement(
+def _select_lead_measurement(
     measurements: Sequence[ExperimentMetricResult],
     baselines: Mapping[ComparisonKey, MeasuredBaseline] | None = None,
 ) -> ExperimentMetricResult:
@@ -576,7 +654,7 @@ def select_card_measurements(
     if len(ordered_conditions) >= 2:
         candidates_per_cond: list[tuple[int, float | None, ExperimentMetricResult]] = []
         for cond_order, (_, (_, cond_ms)) in enumerate(ordered_conditions):
-            lead = select_lead_measurement(cond_ms, baselines)
+            lead = _select_lead_measurement(cond_ms, baselines)
             if is_baseline or not baselines:
                 candidates_per_cond.append((cond_order, None, lead))
                 continue
@@ -889,8 +967,8 @@ def measure_card_natural_width(
     max_inner = max(8, max_width - 4)
     min_inner = max(8, min_width - 4)
     scaled_title_cap = max(
-        SINGLE_LINE_TITLE_MAX_CELLS,
-        SINGLE_LINE_TITLE_MAX_CELLS * max_width // MAX_ELASTIC_BOX_WIDTH,
+        _SINGLE_LINE_TITLE_MAX_CELLS,
+        _SINGLE_LINE_TITLE_MAX_CELLS * max_width // MAX_ELASTIC_BOX_WIDTH,
     )
     title_cap = max(min_inner, min(max_inner, scaled_title_cap))
     title_inner = min(title_cells, title_cap)
@@ -1168,7 +1246,7 @@ def format_card_delta(direction: str, gain: float) -> str:
 def layout_card_rows(
     rows: Sequence[CardMetricRow | Text],
     *,
-    inner_width: int = INNER_WIDTH,
+    inner_width: int = _INNER_WIDTH,
 ) -> tuple[Text, ...]:
     """Align one card's metric rows into `<label>  <value>  <delta> #anchor  <cumulative> #0` columns.
 
@@ -1278,7 +1356,7 @@ def pad_cells(text: str, width: int, *, right: bool = False) -> str:
 def fit_card_candidates(
     candidates: Sequence[str],
     *,
-    inner_width: int = INNER_WIDTH,
+    inner_width: int = _INNER_WIDTH,
     preserve_suffix: str = "",
 ) -> str:
     """Return the first candidate fitting within `inner_width`, keeping `preserve_suffix` intact."""
@@ -1303,7 +1381,7 @@ def format_node_sessions_card_row(
     sessions: Sequence[NodeInnerSession],
     *,
     language: UiLanguage,
-    inner_width: int = INNER_WIDTH,
+    inner_width: int = _INNER_WIDTH,
 ) -> Text:
     """Format clickable subordinate task sessions (`● 任务 sglang-a100-r9 →`) within `inner_width`."""
     any_live = any(sess.live for sess in sessions)

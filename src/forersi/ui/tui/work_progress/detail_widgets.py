@@ -164,7 +164,7 @@ ToastRack, ToastRack:ansi {
 #graph-tabs #tabs-list-bar,
 #graph-tabs #tabs-list { width: auto; min-width: 0; }
 #graph-tabs Underline { width: 100%; }
-#session-status { width: 1fr; height: 1; padding: 0 1; content-align: right top; text-wrap: nowrap; text-overflow: ellipsis; }
+#session-status { width: 1fr; min-width: 0; height: 1; padding: 0 1; content-align: right top; text-wrap: nowrap; text-overflow: ellipsis; }
 #session-cost { width: auto; height: 1; padding: 0 0 0 1; text-wrap: nowrap; }
 #toggle-details,
 #toggle-details:hover,

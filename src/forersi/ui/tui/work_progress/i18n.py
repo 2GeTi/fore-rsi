@@ -63,14 +63,15 @@ __all__ = [
     "PauseDiagnostic",
     "classify_measurement_gain",
     "clean_model_label",
+    "compact_author_badge",
     "compact_metric_unit",
+    "compact_model_badge",
     "compact_node_owner_badge",
     "display_harness_badge",
     "format_model_effort_badge",
     "gain_tier",
     "gain_tier_styles",
     "localize_knowledge_category",
-    "localize_role_noun",
     "localize_system_summary",
     "localize_workgroup_name",
     "measurement_parent_gains",
@@ -196,6 +197,20 @@ KNOWLEDGE_CATEGORIES_ZH: dict[str, str] = {
     "evaluation": "评测与实验基建",
     "speculative decoding": "投机解码",
     "speculative-decoding": "投机解码",
+    "attention and kda": "注意力与线性注意力",
+    "attention-and-kda": "注意力与线性注意力",
+    "disaggregated 1p2d": "1P2D 分离式推理",
+    "disaggregated-1p2d": "1P2D 分离式推理",
+    "moe and ep": "MoE 与专家并行",
+    "moe-and-ep": "MoE 与专家并行",
+    "memory and kv cache": "显存与 KV 缓存",
+    "memory-and-kv-cache": "显存与 KV 缓存",
+    "quantization": "量化与数值精度",
+    "parallelism": "分布式与并行策略",
+    "scheduling": "批调度与流水线",
+    "communication": "跨卡与跨机通信",
+    "profiling": "性能剖析与诊断",
+    "compilation": "图捕获与编译优化",
     "engineering": "工程与代码演进",
     "architecture": "架构设计",
     "kernels": "算子与内核",
@@ -479,12 +494,27 @@ def localize_workgroup_name(
     return WORKGROUP_NAMES_EN.get(lower, cleaned)
 
 
+KNOWLEDGE_CATEGORIES_EN: dict[str, str] = {
+    "attention and kda": "Attention and KDA",
+    "attention-and-kda": "Attention and KDA",
+    "disaggregated 1p2d": "Disaggregated 1P2D",
+    "disaggregated-1p2d": "Disaggregated 1P2D",
+    "moe and ep": "MoE and EP",
+    "moe-and-ep": "MoE and EP",
+    "memory and kv cache": "Memory and KV Cache",
+    "memory-and-kv-cache": "Memory and KV Cache",
+}
+
+
 def localize_knowledge_category(category_title: str, language: UiLanguage) -> str:
-    """Localize common English `knowledge/` category folder titles in Chinese UI."""
+    """Localize or acronym-polish `knowledge/` category folder titles across EN/ZH."""
     cleaned = category_title.strip()
-    if language != "zh" or not cleaned:
+    if not cleaned:
         return cleaned
-    return KNOWLEDGE_CATEGORIES_ZH.get(cleaned.lower(), cleaned)
+    key = cleaned.lower()
+    if language == "zh":
+        return KNOWLEDGE_CATEGORIES_ZH.get(key, cleaned)
+    return KNOWLEDGE_CATEGORIES_EN.get(key, cleaned)
 
 
 def localize_system_summary(text: str, language: UiLanguage) -> str:
@@ -593,7 +623,8 @@ def resolve_node_role_model(
     if team_snapshot is not None:
         fallback_model = ""
         for member in team_snapshot.members:
-            if member.agent in agent_candidates and member.model:
+            prior_set = getattr(member, "prior_agents", ())
+            if (member.agent in agent_candidates or any(p in agent_candidates for p in prior_set)) and member.model:
                 if not expected_workgroup or member.workgroup == expected_workgroup:
                     return clean_model_label(member.model)
                 if not fallback_model:
@@ -640,7 +671,8 @@ def resolve_node_agent_role(
     if team_snapshot is not None:
         fallback_match = ""
         for member in team_snapshot.members:
-            if member.agent in agent_candidates and member.role:
+            prior_set = getattr(member, "prior_agents", ())
+            if (member.agent in agent_candidates or any(p in agent_candidates for p in prior_set)) and member.role:
                 role_val = infer_role_name(member.role, {}) if "/" in member.role else member.role
                 if not effective_wg or member.workgroup == effective_wg:
                     return role_val
@@ -765,6 +797,7 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Expected targets": "预期目标",
     "Experiments": "实验数据",
     "Watchdog report": "巡查报告",
+    "Review report": "盲审报告",
     "Watchdog #{number}": "巡查报告 #{number}",
     "Review #{number}": "第 {number} 次巡查",
     "Cannot read file": "无法读取文件",
@@ -791,11 +824,71 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "External references": "外部引用",
     "Fast probe (<15s)": "快速探针 (<15s)",
     "Exploration graph": "探索图",
+    "Knowledge graph": "知识图谱",
+    "Review verdicts": "审查裁决",
+    "Oversight timeline": "巡检脉络",
     "Oversight steps": "巡检步骤",
+    "Waiting for candidate reviews…": "等待候选节点进入盲审…",
+    "Waiting for Watchdog check-in…": "等待首次巡检报告发布…",
+    "Shift {gen}": "第{gen}棒",
+    "{count} reports": "{count} 份报告",
+    "{count} checks": "{count} 次",
+    "{count} cards": "{count} 篇卡",
+    "{count} reviewed": "已审 {count}",
+    "{count} evals": "已测 {count}",
+    "{count} delivered": "已交付 {count}",
+    "{count} done": "交付 {count}",
+    "Verifying knowledge cards…": "校验九小节知识卡片…",
+    "Inspecting target session…": "巡检目标会话中…",
+    "Upstream input": "上游输入源",
+    "Verification & cards": "盲审与成卡",
+    "Pending review queue": "上游待审队列",
+    "Monitored target session": "被监督目标会话",
+    "Parent session": "父级目标会话",
+    "Empirical stream": "实证输入流",
+    "Reference sessions": "历史参考会话",
+    "Reference archive": "历史归档源",
+    "Completed session distillation": "历史会话跨分支提纯",
+    "Survey sources": "多源调研输入",
+    "Multi-source literature & code survey": "多源一手文献与源码拓荒",
+    "Candidate queue": "候选待审队列",
+    "Node verification": "节点盲审",
+    "Frontier & seats": "席位与前沿脉搏",
+    "Eval pipeline": "评测与租约流水",
+    "Reflection cadence": "战略反思节律",
+    "Empirical": "本场实证",
+    "Distilled": "历史提纯",
+    "Survey prior": "调研先验",
+    "+{count} scripts": "+{count} 脚本",
+    "Turn {turn} verified": "已核验（第 {turn} 轮）",
+    "Verified T{turn}": "第 {turn} 轮已核验",
+    "Checker verified": "盲审已核验",
+    "{count} linked": "关联 {count} 篇",
+    "Adopted": "已通过",
+    "Stepping stone": "垫脚石",
+    "Not passed": "未通过",
+    "Knowledge verified": "知识已核验",
+    "Pool repair": "池校准回退",
+    "Seat respawn": "重启换班",
+    "Preempt steer": "即时纠偏",
+    "Step steer": "步界指引",
+    "Healthy pulse": "巡检正常",
+    "Oversight pulse": "常规巡检",
+    "Strategic reflection": "战略反思",
+    "★ Reflection #{cycle}": "★ 战略反思 #{cycle}",
+    "nodes": "节点",
+    "Graph": "图谱",
+    "Charts": "曲线",
+    "Shared": "消息",
+    "KB": "知识",
+    "Plan": "方案",
+    "Results": "实验",
+    "Report": "报告",
     "Agent team": "团队",
     "Progress charts": "进展曲线",
     "Milestones": "里程碑演进",
     "Milestones:": "里程碑",
+    "Trajectory": "轨迹",
     "Search trajectory": "探索轨迹",
     "X-axis": "横轴",
     "Y-axis": "纵轴",
@@ -851,8 +944,8 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "sub {active}/{limit}": "子代理 {active}/{limit}",
     "sub {active}": "子代理 {active}",
     "Queued {item}": "{item} 排队中",
-    "Waiting on {item} experiment": "等待 {item} 实验结果",
-    "Waiting on {item} review": "等待 {item} 盲审结果",
+    "Awaiting {item} eval": "等待 {item} 实验",
+    "Awaiting {item} review": "等待 {item} 盲审",
     "Monitoring {item}": "监控 {item} 实验",
     "Monitoring inner run": "监控内层会话",
     "Ready": "就绪",
@@ -865,6 +958,7 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Idle": "休眠",
     "Retired": "已退役",
     "retired": "已退役",
+    "Finished": "已结束",
     "{count} reviews": "已发 {count} 份报告",
     "Team": "负责组",
     "Coordinator": "协调",
@@ -901,6 +995,7 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Failed": "失败",
     "Improved": "有效提升",
     "Screen reference": "快筛参考",
+    "Regressed": "回退",
     "Regressed / failed": "回退/失败",
     "Branch stop reason": "分支停止原因",
     "Paused": "已暂停",

@@ -74,14 +74,14 @@ from forersi.utils.paths import write_private_text
 from forersi.workflow_runtimes.exploration_pool import ExplorationItem
 from forersi.workflow_runtimes.task_state import ReferenceLandmark, read_reference_landmarks
 
+from .dag_layout import (
+    abbreviate_metric_name,
+    compact_condition_label,
+)
 from .detail_widgets import (
     format_action_button,
     format_overview_number,
     read_client_light_signal,
-)
-from .exploration_graph import (
-    abbreviate_metric_name,
-    compact_condition_label,
 )
 from .i18n import (
     COLOR_AMBER,
@@ -712,7 +712,7 @@ class ProgressChartsView(Static):
         cache_dir = source_dir / WorkflowConfig.RUNTIME_DIR_NAME / CHART_CACHE_DIRNAME
         condition, metric, unit, direction = key
         objective = "Higher is better" if direction == "higher" else "Lower is better"
-        title = f"{condition} · {metric} ({unit}) · {objective}"
+        title = f"{condition}  {metric} ({unit})  {objective}"
         has_base = any(
             isinstance(item, ExplorationItem) and item.exploration_id == BASELINE_ID
             for item in raw_items

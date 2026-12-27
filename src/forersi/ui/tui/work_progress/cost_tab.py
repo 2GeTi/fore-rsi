@@ -30,6 +30,7 @@ from forersi.agent_runtimes.usage import (
     resolve_model_pricing,
     session_overhead_usage,
 )
+from forersi.agent_runtimes.usage_store import localize_role_noun
 from forersi.workflow_runtimes.exploration_pool import format_minute_duration, format_seconds
 from forersi.workflow_runtimes.types import BASELINE_ID
 
@@ -49,7 +50,6 @@ from .i18n import (
     COLOR_SKY,
     compact_author_badge,
     display_harness_badge,
-    localize_role_noun,
     localize_workgroup_name,
 )
 from .resource_status import ResourceTelemetrySnapshot, read_resource_telemetry

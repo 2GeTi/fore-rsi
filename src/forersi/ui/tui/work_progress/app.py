@@ -10,7 +10,7 @@ import os
 import sqlite3
 import subprocess
 import time
-from collections.abc import Coroutine
+from collections.abc import Coroutine, Sequence
 from contextlib import suppress
 from dataclasses import replace
 from pathlib import Path
@@ -58,14 +58,12 @@ from forersi.workflow_runtimes.task_state import TaskBudgets, TaskStop
 from forersi.workflow_runtimes.watchdog_reports import WatchdogReports
 from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 
-from .agent_team_graph import (
-    AgentTeamGraph,
-    AgentTeamSnapshot,
-)
+from .agent_team_graph import AgentTeamGraph
 from .brand_logo import EmptyBrandState
 from .budget_modal import BudgetHarnessModal, BudgetModalOutcome
 from .canvas_view import HORIZONTAL_WHEEL_CELLS, CanvasPanScrollView
 from .charts_view import ProgressChartsView, client_ssh_active, hide_charts_overlay
+from .dag_layout import GraphNode, nodes_equal
 from .detail_widgets import (
     WORK_PROGRESS_APP_CSS,
     ProgressDivider,
@@ -75,11 +73,7 @@ from .detail_widgets import (
     set_active_syntax_light_theme,
 )
 from .details import SESSION_TABS, ProgressDetails
-from .exploration_graph import (
-    ExplorationGraph,
-    GraphNode,
-    nodes_equal,
-)
+from .exploration_graph import ExplorationGraph
 from .i18n import (
     ACTIVE_STATUSES,
     COLOR_BLUE,
@@ -87,6 +81,7 @@ from .i18n import (
     STATUS_STYLES,
     DisplayStatus,
     PauseDiagnostic,
+    localize_knowledge_category,
     translate,
 )
 from .inner_session_panes import InnerSessionPaneRegistry
@@ -135,11 +130,18 @@ from .sidebar_controls import (
     terminate_root_session,
     write_coordinator_rotate_request,
 )
+from .sidecar_graphs import (
+    CheckerVerdictNode,
+    KnowledgeCardNode,
+    SidecarViewProjection,
+    WatchdogAuditNode,
+)
 from .subworkflow_sessions import (
     InnerSessionSummary,
     NodeInnerSession,
     file_stat_signature,
 )
+from .team_snapshot import AgentTeamSnapshot
 from .work_progress_runner import enclosing_viewer_pane_alive
 from .work_progress_runtime import (
     progress_runtime_stamp_path,
@@ -251,7 +253,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         self._pool_version = 0
         self._last_dag_render_sig: object = None
         self._last_team_render_sig: object = None
-        self._last_tab_labels_sig: tuple[UiLanguage, bool] | None = None
+        self._last_tab_labels_sig: tuple[UiLanguage, str, bool, bool] | None = None
         self.last_data_signature: object = None
         self.reset_viewed_session_state()
 
@@ -304,6 +306,72 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
     def pool(self) -> ExplorationPool:
         """Return the read-only `ExplorationPool` bound to `self.session_directory`."""
         return self.poll_cache.pool
+
+    @property
+    def effective_items_by_id(self) -> dict[str, ExplorationItem]:
+        """Return local `items_by_id`, falling back to `sidecar-checker`'s target session items."""
+        if self.items_by_id:
+            return self.items_by_id
+        if self.sidecar_projection is not None and self.sidecar_projection.target_items_by_id:
+            return dict(self.sidecar_projection.target_items_by_id)
+        return {}
+
+    @property
+    def effective_baselines(self) -> dict[ComparisonKey, MeasuredBaseline]:
+        """Return local `baselines`, falling back to `sidecar-checker`'s target session baselines."""
+        if self.baselines:
+            return self.baselines
+        if self.sidecar_projection is not None and self.sidecar_projection.target_baselines:
+            return dict(self.sidecar_projection.target_baselines)
+        return {}
+
+    @property
+    def selected_exploration_item(self) -> ExplorationItem | None:
+        """Return the selected `ExplorationItem` (including `CheckerVerdictNode.item`), or `None`."""
+        if isinstance(self.selected, ExplorationItem):
+            return self.selected
+        if isinstance(self.selected, CheckerVerdictNode):
+            return self.selected.item
+        return None
+
+    @property
+    def selected_watchdog_report(self) -> Path | None:
+        """Return the selected Watchdog or standalone Checker report `Path`, or `None`."""
+        if isinstance(self.selected, Path):
+            return self.selected
+        if isinstance(self.selected, WatchdogAuditNode):
+            return self.selected.report_path
+        if isinstance(self.selected, CheckerVerdictNode) and self.selected.report_path is not None:
+            return self.selected.report_path
+        if (
+            self.sidecar_projection is not None
+            and self.sidecar_projection.family == "checker"
+            and self.report_paths
+        ):
+            return self.report_paths[-1]
+        return None
+
+    @property
+    def is_checker_report_view(self) -> bool:
+        """Return `True` when `#watchdog-tab` displays standalone `Checker` verification reports."""
+        return self.sidecar_projection is not None and self.sidecar_projection.family == "checker"
+
+    def resolve_item_record_path(self, item: ExplorationItem) -> tuple[Path, Path] | None:
+        """Return off-thread precomputed `(record_path, root_dir)` for `item` with zero disk I/O."""
+        if item.exploration_id is None:
+            return None
+        return self.item_record_paths.get(item.exploration_id)
+
+    def _sidecar_graph_nodes(self) -> tuple[GraphNode, ...]:
+        """Return the active sidecar's upper-graph domain nodes when viewing a `sidecar-*` run."""
+        proj = self.sidecar_projection
+        if proj is None:
+            return ()
+        if proj.family == "knowledge":
+            return proj.knowledge_nodes
+        if proj.family == "checker":
+            return proj.checker_nodes
+        return proj.watchdog_nodes
 
     @property
     def watchdog_reports(self) -> WatchdogReports:
@@ -591,6 +659,12 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
 
     def empty_message(self) -> str:
         """Return the localized placeholder for an empty exploration graph or overview."""
+        if self.sidecar_projection is not None:
+            if self.sidecar_projection.family == "knowledge":
+                return self.tr("No knowledge entries yet")
+            if self.sidecar_projection.family == "checker":
+                return self.tr("Waiting for candidate reviews…")
+            return self.tr("Waiting for Watchdog check-in…")
         if self.show_live_progress and not self.items:
             if (slots := self.session_progress.explorer_slots) is not None:
                 active, quota = slots
@@ -814,6 +888,8 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         self.has_task_report = False
         self.usage_summary = SessionUsageSummary()
         self.report_paths: list[Path] = []
+        self.report_timestamps: dict[Path, str] = {}
+        self.item_record_paths: dict[str, tuple[Path, Path]] = {}
         self.knowledge_entries: list[KnowledgeEntry] = []
         self.shared_entries: list[SharedDocEntry] = []
         self.items: list[ExplorationItem] = []
@@ -823,6 +899,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         self.resource_telemetry: ResourceTelemetrySnapshot | None = None
         self.inner_experiment_pulse: InnerExperimentPulse | None = None
         self.inner_experiment_pulse_polled = False
+        self.sidecar_projection: SidecarViewProjection | None = None
         self.selected: GraphNode | None = None
         self.last_data_signature = None
         self._last_pool_revision: int = -1
@@ -1050,6 +1127,8 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         self.standby_live = snapshot.standby_live
         self.stop_reason = snapshot.stop_reason
         self.report_paths = list(snapshot.report_paths)
+        self.report_timestamps = dict(snapshot.report_timestamps)
+        self.item_record_paths = dict(snapshot.item_record_paths)
         self.has_task_report = snapshot.has_task_report
         self.usage_summary = snapshot.usage_summary
         self.knowledge_entries = list(snapshot.knowledge_entries)
@@ -1060,6 +1139,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         self.resource_telemetry = snapshot.resource_telemetry
         self.inner_experiment_pulse = snapshot.inner_experiment_pulse
         self.inner_experiment_pulse_polled = True
+        self.sidecar_projection = snapshot.sidecar_projection
         self.last_data_signature = next_sig
 
         self.last_workflow_sig = snapshot.workflow_signature
@@ -1157,7 +1237,10 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         if self.show_live_progress:
             self._last_live_tick_second = live_second
 
-        if changed or (self.selected is None and (self.items or self.report_paths)):
+        has_any_graph_data = bool(
+            self._sidecar_graph_nodes() or self.items or self.report_paths
+        )
+        if changed or (self.selected is None and has_any_graph_data):
             if self.viewer_active or not self.initial_redraw_done:
                 self._pending_hidden_redraw = False
                 self.redraw()
@@ -1181,9 +1264,9 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
                 or (
                     live_second_ticked
                     and self.details.tab in ("proposal-tab", "experiment")
-                    and isinstance(self.selected, ExplorationItem)
+                    and (sel_item := self.selected_exploration_item) is not None
                     and self.resolve_item_phase_timings(
-                        self.selected, now_epoch=now_epoch
+                        sel_item, now_epoch=now_epoch
                     ).active_phase
                     is not None
                 )
@@ -1212,18 +1295,50 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         """Re-render the single-row top bar, active upper graph/chart view, and lower detail tabs."""
         self.initial_redraw_done = True
         self.show_session_status()
-        visible = list(self.items)
         if selection is None:
             selection = self.selected
-        if not (isinstance(selection, Path) and selection in self.report_paths):
-            old_id = selection.exploration_id if isinstance(selection, ExplorationItem) else None
-            selection = next((item for item in visible if item.exploration_id == old_id), None)
-            if selection is None:
-                selection = (
-                    visible[0]
-                    if visible
-                    else (self.report_paths[-1] if self.report_paths else None)
+        if self.sidecar_projection is not None:
+            sidecar_nodes = self._sidecar_graph_nodes()
+            matched = next((n for n in sidecar_nodes if nodes_equal(n, selection)), None)
+            if matched is not None:
+                selection = matched
+            elif not sidecar_nodes:
+                selection = None
+            elif self.sidecar_projection.family == "knowledge":
+                selection = sidecar_nodes[0]
+            elif self.sidecar_projection.family == "checker":
+                selection = next(
+                    (
+                        n
+                        for n in sidecar_nodes
+                        if isinstance(n, CheckerVerdictNode) and n.verdict == "reviewing"
+                    ),
+                    next(
+                        (
+                            n
+                            for n in reversed(sidecar_nodes)
+                            if isinstance(n, CheckerVerdictNode)
+                            and n.verdict != "knowledge_verified"
+                            and n.exploration_id != "0"
+                        ),
+                        sidecar_nodes[-1],
+                    ),
                 )
+            else:
+                selection = sidecar_nodes[-1]
+        else:
+            visible = list(self.items)
+            if not (isinstance(selection, Path) and selection in self.report_paths):
+                old_id = (
+                    selection.exploration_id if isinstance(selection, ExplorationItem) else None
+                )
+                selection = next((item for item in visible if item.exploration_id == old_id), None)
+                if selection is None:
+                    selection = (
+                        visible[0]
+                        if visible
+                        else (self.report_paths[-1] if self.report_paths else None)
+                    )
         if not nodes_equal(selection, self.selected):
             self.details.reset_node_state()
         self.selected = selection
@@ -1250,9 +1365,16 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         allow_auto_fallback: bool,
     ) -> None:
         """Sync `#graph-tabs`, render the active upper widget, and toggle `#empty` visibility."""
-        has_graph_nodes = bool(self.items or self.report_paths)
+        sidecar_nodes = self._sidecar_graph_nodes()
+        has_graph_nodes = (
+            bool(sidecar_nodes)
+            if self.sidecar_projection is not None
+            else bool(self.items or self.report_paths)
+        )
         has_team_nodes = bool(
-            self.team_snapshot.members or self.team_snapshot.pending_explorer_slots > 0
+            self.team_snapshot.members
+            or self.team_snapshot.context_cards
+            or self.team_snapshot.pending_explorer_slots > 0
         )
         charts_tab_supported = self.charts_view.charts_tab_available()
         has_chart_nodes = charts_tab_supported and self.charts_view.inline_charts_available()
@@ -1306,10 +1428,18 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
                 tuple(self.report_paths),
                 self.node_inner_sessions,
                 self.active_nodes_timing_signature(include_minutes=False),
+                self.sidecar_projection.graph_signature()
+                if self.sidecar_projection is not None
+                else None,
             )
             if dag_sig != self._last_dag_render_sig:
                 self._last_dag_render_sig = dag_sig
-                self.graph.show_items(self.items, selection, self.report_paths)
+                self.graph.show_items(
+                    self.items,
+                    selection,
+                    self.report_paths,
+                    sidecar_projection=self.sidecar_projection,
+                )
             else:
                 if not nodes_equal(selection, self.graph.selected):
                     self.graph.update_selection(selection)
@@ -1412,6 +1542,8 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         workgroup: str,
         agent: str,
         fallback_item_id: str = "",
+        subworkflow_name: str = "",
+        prior_agents: Sequence[str] = (),
     ) -> None:
         """Focus `(workgroup, agent)`'s live or dormant terminal pane when clicked in `Agent team`."""
         focused = await focus_team_member_pane(
@@ -1421,9 +1553,44 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             workgroup=workgroup,
             agent=agent,
             root_inner_sessions=self.root_inner_sessions,
+            explicit_inner_session=subworkflow_name,
+            fallback_agents=prior_agents,
         )
-        if not focused and fallback_item_id:
+        if not focused and subworkflow_name:
+            await self.action_open_inner_session(subworkflow_name)
+        elif not focused and fallback_item_id:
             await self.action_jump_to_node(fallback_item_id, "proposal-tab")
+
+    async def activate_team_context_action(self, action_token: str) -> None:
+        """Handle clicks on upstream/downstream `TeamContextCard`s in sidecar `AgentTeamGraph`s."""
+        if action_token == "open_parent":
+            if self.view_stack:
+                await self.action_return_parent_session()
+            elif (
+                self.sidecar_projection is not None
+                and self.sidecar_projection.target_session_directory is not None
+                and self.sidecar_projection.target_session_directory != self.session_directory
+            ):
+                await self._switch_viewed_session(
+                    self.sidecar_projection.target_session_directory,
+                    next_stack=[*self.view_stack, (self.session_directory, None)],
+                    focus_graph=True,
+                )
+        elif action_token == "open_target":
+            if (
+                self.sidecar_projection is not None
+                and self.sidecar_projection.target_session_directory is not None
+                and self.sidecar_projection.target_session_directory != self.session_directory
+            ):
+                await self._switch_viewed_session(
+                    self.sidecar_projection.target_session_directory,
+                    next_stack=[*self.view_stack, (self.session_directory, None)],
+                    focus_graph=True,
+                )
+        elif action_token.startswith("detail_tab:"):
+            tab_id = action_token.removeprefix("detail_tab:").strip()
+            if tab_id:
+                await self.action_open_detail_tab(tab_id)
 
     def action_select_chart_metric(self, index: int) -> None:
         """Select metric pill `index` inside `ProgressChartsView`."""
@@ -1493,6 +1660,30 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             self.details.reset_node_state()
         self.selected = selection
         self.graph.update_selection(selection)
+        kb_entry = (
+            selection.entry
+            if isinstance(selection, KnowledgeCardNode)
+            else (
+                selection.knowledge_entry
+                if (
+                    isinstance(selection, CheckerVerdictNode)
+                    and selection.verdict == "knowledge_verified"
+                )
+                else None
+            )
+        )
+        if kb_entry is not None:
+            self.details.expanded_knowledge_keys.add(kb_entry.unique_key)
+            cat_label = localize_knowledge_category(kb_entry.category_title, self.language)
+            for sec_key in (
+                "kb:all",
+                "kb:session",
+                "kb:mounted",
+                f"kb:all:cat:{cat_label}",
+                f"kb:session:cat:{cat_label}",
+                f"kb:mounted:cat:{cat_label}",
+            ):
+                self.details.section_states[sec_key] = True
         self.details.sync_tabs_for_selection(node_clicked=True)
         self.apply_split()
         self.details.show_selection()
@@ -1581,13 +1772,22 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         target_tab: str = "proposal-tab",
     ) -> None:
         """Select `exploration_id` in the DAG and open `target_tab` when clicked from `Overview`."""
-        target = next(
+        target: GraphNode | None = next(
             (item for item in self.items if item.exploration_id == exploration_id),
             None,
         )
+        if target is None and self.sidecar_projection is not None:
+            target = next(
+                (
+                    node
+                    for node in self.sidecar_projection.checker_nodes
+                    if node.exploration_id == exploration_id
+                ),
+                None,
+            )
         if target is None:
             return
-        if target.exploration_id is not None and self.active_graph_mode != "exploration":
+        if self.active_graph_mode != "exploration":
             self.user_selected_graph_tab = True
             self.active_graph_mode = "exploration"
             self.redraw(target, node_clicked=True)
@@ -2123,25 +2323,57 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             self._schedule_refresh(0.0)
 
     def sync_tab_labels(self) -> None:
-        """Synchronize tab labels for `self.language` only when language or graph mode label changes."""
-        is_oversight_only = bool(not self.items and self.report_paths)
-        label_sig = (self.language, is_oversight_only)
+        """Synchronize tab labels for `self.language` and responsive viewport width."""
+        if self.sidecar_projection is not None:
+            graph_label = {
+                "knowledge": "Knowledge graph",
+                "checker": "Review verdicts",
+                "watchdog": "Oversight timeline",
+            }[self.sidecar_projection.family]
+        elif not self.items and self.report_paths:
+            graph_label = "Oversight steps"
+        else:
+            graph_label = "Exploration graph"
+        is_checker_report = self.is_checker_report_view
+        view_cols = self.size.width or 120
+        narrow_tabs = 0 < view_cols < 62
+        label_sig = (self.language, graph_label, is_checker_report, narrow_tabs)
         if label_sig == self._last_tab_labels_sig:
             return
         self._last_tab_labels_sig = label_sig
-        graph_label = "Oversight steps" if is_oversight_only else "Exploration graph"
-        for tab_id, label in (
-            ("exploration-graph-tab", graph_label),
-            ("team-graph-tab", "Agent team"),
-            ("charts-graph-tab", "Progress charts"),
-            ("overview-tab", "Overview"),
-            ("cost-tab", "Cost & usage"),
-            ("shared-tab", "Message space"),
-            ("knowledge-tab", "Knowledge"),
-            ("proposal-tab", "Proposal"),
-            ("experiment", "Experiments"),
-            ("watchdog-tab", "Watchdog report"),
-        ):
+        report_label = "Review report" if is_checker_report else "Watchdog report"
+        if narrow_tabs:
+            tab_specs = (
+                (
+                    "exploration-graph-tab",
+                    graph_label
+                    if self.sidecar_projection is not None and self.language == "zh"
+                    else "Graph",
+                ),
+                ("team-graph-tab", "Agent team" if self.language == "zh" else "Team"),
+                ("charts-graph-tab", "Charts"),
+                ("overview-tab", "Overview"),
+                ("cost-tab", "Cost"),
+                ("shared-tab", "Shared"),
+                ("knowledge-tab", "Knowledge" if self.language == "zh" else "KB"),
+                ("proposal-tab", "Plan"),
+                ("experiment", "Results"),
+                ("watchdog-tab", "Report"),
+            )
+        else:
+            tab_specs = (
+                ("exploration-graph-tab", graph_label),
+                ("team-graph-tab", "Agent team"),
+                ("charts-graph-tab", "Progress charts"),
+                ("overview-tab", "Overview"),
+                ("cost-tab", "Cost & usage"),
+                ("shared-tab", "Message space"),
+                ("knowledge-tab", "Knowledge"),
+                ("proposal-tab", "Proposal"),
+                ("experiment", "Experiments"),
+                ("watchdog-tab", report_label),
+            )
+        for tab_id, label in tab_specs:
             self.query_one(f"#{tab_id}", Tab).label = self.tr(label)
         with suppress(NoMatches, WrongType):
             graph_tabs = self.query_one("#graph-tabs", Tabs)
@@ -2184,8 +2416,10 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             self.call_later(self.refresh_items)
 
     def on_resize(self) -> None:
-        """Re-evaluate 1-row vs 2-row `#pause-bar` stacking when terminal dimensions change."""
+        """Re-evaluate responsive `#masthead` badges/tabs and `#pause-bar` stacking on resize."""
         with suppress(NoMatches, WrongType):
+            self.sync_tab_labels()
+            self.update_cost_badge()
             if self.query_one("#pause-bar", Horizontal).display:
                 self.update_pause_action_bar()
 

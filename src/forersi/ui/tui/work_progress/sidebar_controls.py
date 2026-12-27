@@ -18,11 +18,16 @@ from rich.text import Text
 from textual.containers import Horizontal
 from textual.widgets import Button, Static
 
+from forersi.agent_runtimes.base_runtime import (
+    PAUSED_PANE_STATES,
+    TERMINAL_PANE_STATES,
+)
 from forersi.agent_runtimes.usage import (
     SessionUsageSummary,
     format_token_count,
     format_usd,
 )
+from forersi.agent_runtimes.usage_store import localize_role_noun
 from forersi.config import Config, UiLanguage, WorkflowConfig
 from forersi.ui.tui.tui_runner import active_terminal_session_name, inside_forersi_pane
 from forersi.utils.paths import write_private_text
@@ -47,11 +52,7 @@ from forersi.workflow_runtimes.subworkflows import (
 from forersi.workflow_runtimes.task_state import TaskBudgets, TaskStop
 from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 
-from .agent_team_graph import (
-    AgentMemberSnapshot,
-    AgentTeamSnapshot,
-    CoordinatorRefreshModal,
-)
+from .agent_team_graph import CoordinatorRefreshModal
 from .budget_modal import BudgetHarnessModal
 from .detail_widgets import display_cell_len, format_action_button
 from .i18n import (
@@ -61,7 +62,6 @@ from .i18n import (
     COLOR_LAVENDER,
     COLOR_SKY,
     PauseDiagnostic,
-    localize_role_noun,
     translate,
 )
 from .pause_recovery import (
@@ -75,14 +75,16 @@ from .subworkflow_sessions import (
     NodeInnerSession,
     format_inner_session_catalog_token,
 )
-from .team_snapshot import PAUSED_PANE_STATES, TERMINAL_PANE_STATES
+from .team_snapshot import (
+    AgentMemberSnapshot,
+    AgentTeamSnapshot,
+)
 
 __all__ = [
     "SidebarControlTuple",
     "build_budget_settings_modal",
     "build_coordinator_refresh_modal",
     "consume_sidebar_request_file",
-    "effective_session_auto_resume",
     "find_rotatable_coordinator_member",
     "focus_team_member_pane",
     "format_sidebar_workflow_status",
@@ -206,7 +208,7 @@ def find_rotatable_coordinator_member(
     return None
 
 
-def effective_session_auto_resume(
+def _effective_session_auto_resume(
     root_session_directory: Path,
     root_inner_sessions: Sequence[InnerSessionSummary],
     target_directory: Path,
@@ -256,24 +258,47 @@ async def focus_team_member_pane(
     workgroup: str,
     agent: str,
     root_inner_sessions: Sequence[InnerSessionSummary] = (),
+    explicit_inner_session: str = "",
+    fallback_agents: Sequence[str] = (),
 ) -> bool:
     """Focus `(workgroup, agent)`'s live or dormant terminal pane via Herdr RPC when present."""
     term_session = active_terminal_session_name(root_session_directory.name)
-    viewed_inner = (
-        ""
-        if is_root_view
-        else resolve_viewed_inner_session_name(
+    sub_clean = explicit_inner_session.strip()
+    if sub_clean:
+        target_session_dir = (
+            (viewed_session_directory / WorkflowConfig.SUBWORKFLOWS_DIR_NAME / sub_clean).resolve()
+            if not is_root_view
+            else (
+                resolve_inner_target_directory(
+                    root_session_directory,
+                    root_inner_sessions,
+                    {},
+                    sub_clean,
+                )
+                or ((root_session_directory / WorkflowConfig.SUBWORKFLOWS_DIR_NAME / sub_clean).resolve(), None)
+            )[0]
+        )
+        viewed_inner = resolve_viewed_inner_session_name(
+            root_session_directory,
+            target_session_dir,
+            root_inner_sessions,
+        )
+    elif is_root_view:
+        viewed_inner = ""
+    else:
+        viewed_inner = resolve_viewed_inner_session_name(
             root_session_directory,
             viewed_session_directory,
             root_inner_sessions,
         )
-    )
     snapshot = await terminal_session_snapshot(term_session)
     if not isinstance(snapshot, Mapping):
         return False
     panes = snapshot.get("panes")
     if not isinstance(panes, list):
         return False
+    candidate_agents = (agent, *reversed(tuple(fallback_agents)))
+    parsed_panes: list[tuple[str, dict[str, str]]] = []
     for raw_pane in panes:
         if not isinstance(raw_pane, Mapping):
             continue
@@ -286,20 +311,24 @@ async def focus_team_member_pane(
             for pair in raw_tokens
             if isinstance(pair, (list, tuple)) and len(pair) == 2
         }
-        if (
-            tok_map.get("forersi_group") == workgroup
-            and tok_map.get("forersi_member") == agent
-            and tok_map.get("forersi_inner_session", "") == viewed_inner
-        ):
-            focused = await call_terminal_rpc(term_session, "pane.focus", {"pane_id": pane_id})
-            if focused is None:
-                with suppress(OSError, subprocess.CalledProcessError):
-                    await run_terminal(
-                        ["pane", "focus", pane_id],
-                        term_session,
-                        capture_output=True,
-                    )
-            return True
+        parsed_panes.append((pane_id, tok_map))
+
+    for cand_agent in dict.fromkeys(a for a in candidate_agents if a):
+        for pane_id, tok_map in parsed_panes:
+            if (
+                tok_map.get("forersi_group") == workgroup
+                and tok_map.get("forersi_member") == cand_agent
+                and tok_map.get("forersi_inner_session", "") == viewed_inner
+            ):
+                focused = await call_terminal_rpc(term_session, "pane.focus", {"pane_id": pane_id})
+                if focused is None:
+                    with suppress(OSError, subprocess.CalledProcessError):
+                        await run_terminal(
+                            ["pane", "focus", pane_id],
+                            term_session,
+                            capture_output=True,
+                        )
+                return True
     return False
 
 
@@ -514,7 +543,7 @@ async def build_budget_settings_modal(
         target_notices = team_snapshot.quota_notices if viewed_live_progress else ()
     else:
         target_auto_resume = await asyncio.to_thread(
-            effective_session_auto_resume,
+            _effective_session_auto_resume,
             root_session_directory,
             root_inner_sessions,
             resolved_target,
@@ -727,14 +756,21 @@ def render_masthead_cost_badge(
         badge_widget.display = False
         return
     badge_widget.display = True
+    avail_cols = getattr(badge_widget.app.size, "width", 0) or 120
+    is_narrow_bar = 0 < avail_cols < 62
+    show_caps = avail_cols >= 88
     click = {"@click": "app.show_cost"}
     badge = Text(no_wrap=True)
     badge.append("[", Style(color=COLOR_BLUE, dim=True, meta=click))
     wrote_primary = False
     if tot.has_cost or task_budgets.cost_budget is not None:
-        cost_str = format_usd(tot.cost_usd, partial=bool(usage_summary.unpriced_models))
+        if is_narrow_bar and tot.cost_usd >= 100.0:
+            prefix = "~$" if usage_summary.unpriced_models else "$"
+            cost_str = f"{prefix}{round(tot.cost_usd):,}"
+        else:
+            cost_str = format_usd(tot.cost_usd, partial=bool(usage_summary.unpriced_models))
         badge.append(cost_str, Style(color=COLOR_GREEN, bold=True, meta=click))
-        if task_budgets.cost_budget is not None:
+        if show_caps and task_budgets.cost_budget is not None:
             badge.append(
                 f" / {format_usd(task_budgets.cost_budget)}",
                 Style(dim=True, meta=click),
@@ -742,28 +778,31 @@ def render_masthead_cost_badge(
         wrote_primary = True
     elif tot.total_tokens > 0 or task_budgets.token_budget is not None:
         tok_text = format_token_count(tot.total_tokens)
-        if task_budgets.token_budget is not None:
+        if show_caps and task_budgets.token_budget is not None:
             tok_text = f"{tok_text} / {format_token_count(task_budgets.token_budget)}"
+        tok_lbl = tok_text if is_narrow_bar else translate("{tokens} tok", language).format(tokens=tok_text)
         badge.append(
-            translate("{tokens} tok", language).format(tokens=tok_text),
+            tok_lbl,
             Style(color=COLOR_SKY, bold=True, meta=click),
         )
         wrote_primary = True
     elif not has_runtime_or_time_cap:
-        badge.append(
-            f"{translate('Experiment compute', language)} {format_seconds(usage_summary.experiment_seconds)}",
-            Style(color=COLOR_AMBER, meta=click),
+        comp_lbl = (
+            format_seconds(usage_summary.experiment_seconds)
+            if is_narrow_bar
+            else f"{translate('Experiment compute', language)} {format_seconds(usage_summary.experiment_seconds)}"
         )
+        badge.append(comp_lbl, Style(color=COLOR_AMBER, meta=click))
         wrote_primary = True
 
-    if has_runtime_or_time_cap:
+    if has_runtime_or_time_cap and not (is_narrow_bar and wrote_primary):
         if wrote_primary:
             badge.append("  ", Style(dim=True, meta=click))
         badge.append(
             format_seconds(round(active_sec)),
             Style(color=COLOR_SKY, bold=True, meta=click),
         )
-        if task_budgets.time_budget is not None:
+        if show_caps and task_budgets.time_budget is not None:
             badge.append(
                 f" / {format_seconds(round(task_budgets.time_budget))}",
                 Style(dim=True, meta=click),

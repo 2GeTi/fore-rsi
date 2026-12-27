@@ -47,6 +47,7 @@ from forersi.agent_runtimes.usage import (
     format_token_count,
     format_usd,
 )
+from forersi.agent_runtimes.usage_store import localize_role_noun
 from forersi.config import AgentConfig, UiLanguage, WorkflowConfig
 from forersi.workflow_runtimes.agent_scheduler import AgentAllocation
 from forersi.workflow_runtimes.exploration_pool import format_seconds
@@ -115,7 +116,6 @@ from .i18n import (
     COLOR_ROSE,
     PauseDiagnostic,
     display_harness_badge,
-    localize_role_noun,
 )
 from .pause_recovery import sync_task_store_usage
 from .team_snapshot import QuotaNoticeSnapshot

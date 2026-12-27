@@ -36,6 +36,7 @@ from forersi.reporting.chart_layout import (
 from forersi.workflow_runtimes.exploration_pool import format_minute_duration
 
 from .charts_view import CHART_Y_MODE_OPTIONS
+from .dag_layout import STATUS_GLYPHS
 from .detail_widgets import (
     PROSE_MAX_WIDTH,
     TABLE_MAX_WIDTH,
@@ -52,7 +53,6 @@ from .detail_widgets import (
     summarize_goal_preview,
     summarize_lead_text,
 )
-from .exploration_graph import STATUS_GLYPHS
 from .i18n import (
     COLOR_AMBER,
     COLOR_BLUE,
@@ -71,10 +71,7 @@ from .i18n import (
     resolve_node_display_color,
 )
 from .pause_recovery import render_overview_pause_card
-from .resource_status import (
-    InnerExperimentPulse,
-    read_inner_experiment_pulse,
-)
+from .resource_status import InnerExperimentPulse
 
 if TYPE_CHECKING:
     from forersi.workflow_runtimes.exploration_pool import ExplorationItem
@@ -127,15 +124,7 @@ def render_overview_view(details: ProgressDetails) -> RenderableType:
         return Text(app.empty_message(), style="dim")
 
     active_conditions = active_benchmark_conditions(details)
-    inner_pulse = (
-        (
-            app.inner_experiment_pulse
-            if getattr(app, "inner_experiment_pulse_polled", False)
-            else read_inner_experiment_pulse(app.session_directory)
-        )
-        if is_root
-        else None
-    )
+    inner_pulse = app.inner_experiment_pulse if is_root else None
     prenode_rows = tuple(active_prenode_activities(details))
     static_section_sig = tuple(
         (k, v)
@@ -314,37 +303,69 @@ def render_overview_view(details: ProgressDetails) -> RenderableType:
                     )
 
                 fixed_w = max_name_w + max_wf_w + max_prog_w + open_w
-                col_gap = 2 if fixed_w + 16 + 22 <= avail_w else 1
-                node_budget = max(10, avail_w - fixed_w - 4 * (col_gap * 2))
-                sess_table = Table(
-                    box=None,
-                    pad_edge=False,
-                    show_header=False,
-                    padding=(0, col_gap),
-                    expand=False,
-                )
-                for _ in range(5):
-                    sess_table.add_column(no_wrap=True)
-                for (
-                    name_cell,
-                    wf_cell,
-                    chain,
-                    clean_nm,
-                    is_live,
-                    prog_cell,
-                    open_cell,
-                ) in prepared_rows:
-                    node_cell = Text(no_wrap=True)
-                    if chain:
-                        node_cell.append(chain, style=f"bold {COLOR_BLUE}" if is_live else "dim")
-                        rem = node_budget - display_cell_len(chain) - 1
-                        if clean_nm and rem >= 4:
-                            nm_snip, _ = summarize_lead_text(clean_nm, rem)
-                            node_cell.append(f" {nm_snip}", style="" if is_live else "dim")
-                    else:
-                        node_cell.append("—", style="dim")
-                    sess_table.add_row(name_cell, wf_cell, node_cell, prog_cell, open_cell)
-                head_parts.append(MaxWidthBlock(sess_table, max_width=avail_w))
+                if avail_w < 68 or fixed_w + 8 > avail_w:
+                    for s_idx, (
+                        name_cell,
+                        wf_cell,
+                        chain,
+                        _clean_nm,
+                        is_live,
+                        prog_cell,
+                        open_cell,
+                    ) in enumerate(prepared_rows):
+                        if s_idx > 0:
+                            head_parts.append(Text(""))
+                        top_grid = Table.grid(expand=False)
+                        name_budget = max(12, avail_w - open_w - 2)
+                        name_fitted = name_cell.copy()
+                        name_fitted.no_wrap = True
+                        name_fitted.truncate(name_budget, overflow="ellipsis", pad=True)
+                        top_grid.add_column(width=name_budget, no_wrap=True)
+                        top_grid.add_column(width=open_w, justify="right", no_wrap=True)
+                        top_grid.add_row(name_fitted, open_cell)
+                        head_parts.append(top_grid)
+                        sub_line = ProseText("    ")
+                        sub_line.append_text(prog_cell)
+                        if wf_cell.plain != "—":
+                            sub_line.append(f"  {wf_cell.plain}", style="dim")
+                        if chain:
+                            sub_line.append("  ")
+                            sub_line.append(chain, style=f"bold {COLOR_BLUE}" if is_live else "dim")
+                        head_parts.append(MaxWidthBlock(sub_line, max_width=avail_w))
+                else:
+                    col_gap = 2 if fixed_w + 16 + 22 <= avail_w else 1
+                    node_budget = max(10, avail_w - fixed_w - 4 * (col_gap * 2))
+                    sess_table = Table(
+                        box=None,
+                        pad_edge=False,
+                        show_header=False,
+                        padding=(0, col_gap),
+                        expand=False,
+                    )
+                    for _ in range(5):
+                        sess_table.add_column(no_wrap=True)
+                    for (
+                        name_cell,
+                        wf_cell,
+                        chain,
+                        clean_nm,
+                        is_live,
+                        prog_cell,
+                        open_cell,
+                    ) in prepared_rows:
+                        node_cell = Text(no_wrap=True)
+                        if chain:
+                            node_cell.append(
+                                chain, style=f"bold {COLOR_BLUE}" if is_live else "dim"
+                            )
+                            rem = node_budget - display_cell_len(chain) - 1
+                            if clean_nm and rem >= 4:
+                                nm_snip, _ = summarize_lead_text(clean_nm, rem)
+                                node_cell.append(f" {nm_snip}", style="" if is_live else "dim")
+                        else:
+                            node_cell.append("—", style="dim")
+                        sess_table.add_row(name_cell, wf_cell, node_cell, prog_cell, open_cell)
+                    head_parts.append(MaxWidthBlock(sess_table, max_width=avail_w))
 
         # Section 4: Complete exploration progress ordered by status and distinguished by color.
         tail_parts = []
@@ -400,21 +421,55 @@ def format_subworkflow_progress_text(
     return "  ".join(progress_parts)
 
 
-def build_measurement_color_legend(tr: Callable[[str], str]) -> Text:
-    """Build a quiet 1-line color legend (`有效提升`, `快筛参考`, `回退/失败`) for metric tables."""
-    legend = Text(no_wrap=True)
-    for idx, (color, key) in enumerate(
-        (
-            (COLOR_GREEN, "Improved"),
-            (COLOR_AMBER, "Screen reference"),
-            (COLOR_ROSE, "Regressed / failed"),
-        )
-    ):
+def build_measurement_color_legend(
+    tr: Callable[[str], str],
+    *,
+    max_width: int | None = None,
+) -> Text:
+    """Build a quiet color legend (`有效提升`, `快筛参考`, `回退/失败`), compacting or wrapping when narrow."""
+    full_specs = (
+        (COLOR_GREEN, tr("Improved")),
+        (COLOR_AMBER, tr("Screen reference")),
+        (COLOR_ROSE, tr("Regressed / failed")),
+    )
+    compact_specs = (
+        (COLOR_GREEN, tr("Improved")),
+        (COLOR_AMBER, tr("Screen")),
+        (COLOR_ROSE, tr("Regressed")),
+    )
+
+    def _assemble_single(specs: tuple[tuple[str, str], ...], sep: str) -> Text:
+        out = Text(no_wrap=True)
+        for idx, (color, lbl) in enumerate(specs):
+            if idx > 0:
+                out.append(sep)
+            out.append("● ", style=color)
+            out.append(lbl, style="dim")
+        return out
+
+    full_line = _assemble_single(full_specs, "   ")
+    if max_width is None or display_cell_len(full_line.plain) <= max_width:
+        return full_line
+    for specs, sep in ((full_specs, "  "), (compact_specs, "  "), (compact_specs, " ")):
+        cand = _assemble_single(specs, sep)
+        if display_cell_len(cand.plain) <= max_width:
+            return cand
+
+    wrapped = Text(no_wrap=True)
+    cur_w = 0
+    for idx, (color, lbl) in enumerate(compact_specs):
+        item_w = 2 + display_cell_len(lbl)
         if idx > 0:
-            legend.append("   ")
-        legend.append("● ", style=color)
-        legend.append(tr(key), style="dim")
-    return legend
+            if cur_w + 2 + item_w <= max_width:
+                wrapped.append("  ")
+                cur_w += 2
+            else:
+                wrapped.append("\n  ")
+                cur_w = 0
+        wrapped.append("● ", style=color)
+        wrapped.append(lbl, style="dim")
+        cur_w += item_w
+    return wrapped
 
 
 def render_inner_experiment_pulse(
@@ -630,26 +685,57 @@ def build_chart_kind_selector(
     *,
     active_kind: str,
     tr: Callable[[str], str],
+    max_width: int | None = None,
 ) -> Text:
-    """Build clickable `[● Milestones chart]  [○ Trajectory chart]` right-aligned selector."""
-    selector = Text(no_wrap=True)
-    for idx, (kind_val, label_key) in enumerate(
-        (("milestones", "Milestones chart"), ("search", "Trajectory chart"))
-    ):
-        if idx > 0:
-            selector.append("  ")
-        selected = active_kind == kind_val
-        dot = "● " if selected else "○ "
-        selector.append(
-            f"[{dot}{tr(label_key)}]",
-            style=Style(
-                color=COLOR_BLUE if selected else None,
-                bold=selected,
-                dim=not selected,
-                meta={"@click": f"app.set_chart_kind({kind_val!r})"},
-            ),
-        )
-    return selector
+    """Build clickable `[● Milestones chart]  [○ Trajectory chart]` selector, compacting when narrow."""
+
+    def _assemble_pair(pairs: tuple[tuple[str, str], ...], sep: str) -> Text:
+        out = Text(no_wrap=True)
+        for idx, (kind_val, lbl) in enumerate(pairs):
+            if idx > 0:
+                out.append(sep)
+            selected = active_kind == kind_val
+            dot = "● " if selected else "○ "
+            out.append(
+                f"[{dot}{lbl}]",
+                style=Style(
+                    color=COLOR_BLUE if selected else None,
+                    bold=selected,
+                    dim=not selected,
+                    meta={"@click": f"app.set_chart_kind({kind_val!r})"},
+                ),
+            )
+        return out
+
+    full_pairs = (
+        ("milestones", tr("Milestones chart")),
+        ("search", tr("Trajectory chart")),
+    )
+    full_line = _assemble_pair(full_pairs, "  ")
+    if max_width is None or display_cell_len(full_line.plain) <= max_width:
+        return full_line
+
+    short_pairs = (
+        ("milestones", tr("Milestones:").rstrip(":：")),
+        ("search", tr("Trajectory")),
+    )
+    for pairs, sep in ((short_pairs, "  "), (short_pairs, " ")):
+        cand = _assemble_pair(pairs, sep)
+        if display_cell_len(cand.plain) <= max_width:
+            return cand
+
+    other_kind = "search" if active_kind == "milestones" else "milestones"
+    active_short = dict(short_pairs).get(active_kind, tr("Milestones:"))
+    cycle = Text(no_wrap=True)
+    cycle.append(
+        f"[● {active_short} ⇄]",
+        style=Style(
+            color=COLOR_BLUE,
+            bold=True,
+            meta={"@click": f"app.set_chart_kind({other_kind!r})"},
+        ),
+    )
+    return cycle
 
 
 def build_chart_y_mode_selector(
@@ -712,19 +798,20 @@ def render_overview_measurements(
         app.tr("Benchmark comparison"),
         section_key="overview:benchmark",
     )
-    legend = build_measurement_color_legend(app.tr)
+    sub_row_budget = max(16, avail_width - 2)
+    full_legend = build_measurement_color_legend(app.tr)
     y_selector = build_chart_y_mode_selector(
         active_y_mode=effective_header_y_mode,
         supported_modes=frozenset(any_supported_modes),
         tr=app.tr,
         is_zh=is_zh,
     )
-    selector = build_chart_kind_selector(active_kind=active_kind, tr=app.tr)
-    controls = Text.assemble(y_selector, "   ", selector, no_wrap=True)
+    full_selector = build_chart_kind_selector(active_kind=active_kind, tr=app.tr)
+    controls = Text.assemble(y_selector, "   ", full_selector, no_wrap=True)
     single_row_width = (
         display_cell_len(bench_heading.plain)
         + 3
-        + display_cell_len(legend.plain)
+        + display_cell_len(full_legend.plain)
         + 3
         + display_cell_len(controls.plain)
     )
@@ -738,7 +825,7 @@ def render_overview_measurements(
     if inline_legend:
         header_bar.add_row(
             bench_heading,
-            Text.assemble(legend, "   ", controls, no_wrap=True),
+            Text.assemble(full_legend, "   ", controls, no_wrap=True),
         )
     elif controls_fit_header:
         header_bar.add_row(bench_heading, controls)
@@ -749,10 +836,16 @@ def render_overview_measurements(
         return blocks
     if not controls_fit_header:
         blocks.append(Text.assemble("  ", y_selector, no_wrap=True))
-        blocks.append(Text.assemble("  ", selector, no_wrap=True))
+        narrow_selector = build_chart_kind_selector(
+            active_kind=active_kind,
+            tr=app.tr,
+            max_width=sub_row_budget,
+        )
+        blocks.append(Text.assemble("  ", narrow_selector, no_wrap=True))
     if not inline_legend:
+        narrow_legend = build_measurement_color_legend(app.tr, max_width=sub_row_budget)
         legend_line = Text("  ", no_wrap=True)
-        legend_line.append_text(legend)
+        legend_line.append_text(narrow_legend)
         blocks.append(legend_line)
 
     # Stage: reuse Y-mode-independent node labels, metric labels, and ancestor-gain tiers across
