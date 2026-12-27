@@ -3,71 +3,87 @@ SPDX-License-Identifier: Apache-2.0
 SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 -->
 
-# Chunked WY Linear-Attention Updates and Strided Prefix Checkpoints Scale Hybrid Models Without Quadratic Prefill or State OOMs
+# Chunked WY Linear-Attention Updates, Asymmetric Mixed-Precision Verification, and Strided Checkpoints Scale Hybrid Models
 
-Advancing recurrent linear-attention states (GatedDeltaNet, KDA, Mamba-2) token by token during prefill underutilizes GPU Tensor Cores by over $20\times$, while snapshotting recurrent state matrices at every prefix-tree token exhausts HBM in dozens of requests. Factoring $C$-token prefill blocks through chunkwise WY matrix products and checkpointing recurrent state strictly at $J$-token radix-page boundaries saturates Tensor Cores on prefill and enables fast multi-turn prefix reuse within a fixed HBM budget.
+Advancing recurrent linear-attention states token by token during prefill underutilizes GPU matrix engines by over 20x, while snapshotting recurrent state matrices at every prefix token or materializing full per-step speculative states exhausts HBM capacity and bandwidth. Factoring prefill blocks through chunkwise WY matrix products, pairing three-term BF16 Ozaki residual contractions with native IEEE FP32 closed-form coupling and compact rank-1 post-verification commits during speculative decode, and checkpointing prefix states at strided radix boundaries scale hybrid serving across hardware architectures without state OOMs or long-horizon numerical drift.
 
 ## Motivation
 
-Hybrid architectures (Qwen3-Next, GLM-5, Jamba, Bamba, Minimax-01) interleave 1 full softmax or MLA attention layer with 3 to 7 linear-attention or gated delta-rule recurrent layers [1, 2, 3]. During single-token decode, recurrent layers excel: each layer updates a fixed-size per-head state matrix $S_t \in \mathbb{R}^{d_k \times d_v}$ (2 to 8 MiB per layer across heads, independent of context length $L_{\text{ctx}}$) in $O(1)$ HBM reads instead of scanning $L_{\text{ctx}}$ historical tokens.
+Hybrid language models such as Qwen3-Next, GLM-5, Kimi Linear, Jamba, Bamba, and Minimax-01 interleave 1 full softmax or Multi-head Latent Attention (MLA) layer with 3 to 7 linear-attention or gated delta-rule recurrent layers [1, 2, 3]. During single-token autoregressive decode, recurrent layers update a fixed-size per-head state matrix $S_t \in \mathbb{R}^{d_k \times d_v}$ occupying 2 to 8 MiB per layer across heads in $O(1)$ HBM reads rather than scanning $L_{\text{ctx}}$ historical KV tokens.
 
-Two system bottlenecks emerge immediately in live serving engines:
+Three coupled bottlenecks surface immediately in production serving engines:
 
-1. Sequential prefill starvation: evaluating $S_t = g_t (I_{d_k} - \beta_t k_t k_t^\top) S_{t-1} + \beta_t k_t v_t^\top$ one token at a time across an 8,192-token prompt launches 8,192 vector-matrix updates at arithmetic intensity $I \approx 1$ FLOP/byte, running 15x to 30x slower than a Transformer layer's dense GEMM prefill [1].
-2. Prefix-caching and speculative-rollback asymmetry: in pure Transformers, reusing a shared 4,096-token system prompt or discarding 3 rejected speculative draft tokens requires only indexing an earlier KV page offset. In recurrent layers, $S_t$ overwrites $S_{t-1}$ in place: without intermediate snapshots, every multi-turn chat branch must recompute recurrent states from token 0, and every rejected speculative step corrupts $S_t$ irreversibly. Yet saving $S_t$ (roughly 128 MiB across 45 layers) at every token would consume 512 GiB for a single 4,096-token request.
+- Sequential prefill starvation: evaluating $S_t = g_t (I_{d_k} - \beta_t k_t k_t^\top) S_{t-1} + \beta_t k_t v_t^\top$ one token at a time across an 8,192-token prompt launches 8,192 vector-matrix updates at arithmetic intensity $I \approx 1$ FLOP/byte, running 15x to 30x slower than dense GEMM prefill [1].
+- Prefix and speculative state bloat: saving $S_t$ at every prompt token consumes hundreds of gigabytes per request, while writing $s_q = 1 + K$ full $d_k \times d_v$ intermediate states across 34 to 45 recurrent layers saturates decode HBM bandwidth.
+- Cross-wavefront reduction and spill cliffs: forcing 1-D channel norms and dot products over $d_k = 128$ into a multi-wavefront Matrix-Core kernel triggers over a hundred cross-wavefront shared-memory barriers and exceeds per-CU register budgets.
 
 ## Applicability
 
-Use chunkwise WY parallel prefill ($C = 64$ on prefill [1, 4], plus closed-form $C = s_q$ mini-WY during multi-token speculative verification) paired with strided $J$-token prefix state checkpoints ($J = 256$ or 512 tokens) and $s_q$-slot speculative ring buffers on every hybrid recurrent-attention serving engine:
+Deploy chunkwise WY parallel prefill at chunk size $C = 64$ [1, 4], two-stage state-decoupled asymmetric mixed-precision WY speculative verification at $C = s_q$ with compact rank-1 post-verify state commits, and strided $J$-token prefix checkpoints across hybrid recurrent-attention serving engines:
 
 ```text
-Prefill / Verify tokens [1..L] --> Chunk size C=64 (prefill) or C=s_q (speculative verify)
-                               --> Solve unit lower-triangular WY matrix T = (I_C + L)^-1
-                               --> Tensor-Core GEMM intra-chunk output + chunk-end state S_{t+C}
-Prefix cache & speculation     --> Snapshot S_{k*J} every J tokens; populate s_q ring slots on verify
+Prefill tokens [1..L]      --> C=64 chunked WY solve T=(I_C+L)^-1 + 2-stage pipelined GEMMs
+                           --> Snapshot S_{k*J} strictly at J-token radix-page boundaries
+Speculative verify (s_q)   --> Stage 1 (1-wavefront, 0-spill): early-close V conv + emit P & T
+                           --> Stage 2 (4-wavefront): 3-term BF16 Ozaki H_0@P + IEEE FP32 Z@T
+Post-verify state commit   --> Replay accepted rank-1 factors (k_t, d_t, u_t) via 128-bit uint4
 ```
 
-Size checkpoint stride $J^\star$ directly from the analytic memory-versus-recompute balance below so recurrent checkpoints stay under 15% of total KV cache HBM.
+### Three-Tier Cross-Platform Applicability Scope
+
+- Tier 1 universal core: compact WY prefill [1, 5], 1-D/2-D kernel decoupling, 3-term BF16 Ozaki $H_0 P$ [7] plus IEEE FP32 $Z T$, compact rank-1 commits, active-slot spill bounds, and strided checkpoints hold across CUDA, ROCm, MACA, SGLang, vLLM, and TensorRT-LLM.
+- Tier 2 recalibrated parameters: probe compute-unit count $N_{\text{CU}}$ for the $\approx 3.7 \, N_{\text{CU}}$ Stage-1 `SPLIT_V` gate, register file size $R_{\text{VGPR}}$ for the 2-CTA/CU ceiling, L2 capacity $C_{\text{L2}}$ for active spill residency, and warp or wavefront width $W_{\text{lane}} \in \{32, 64\}$.
+- Tier 3 backend specifics: invoke `tl.dot(..., input_precision="ieee")` where native FP32 matrix instructions exist, and inspect compiled fatbin metadata directly when Triton's Python `CompiledKernel.n_spills` wrapper omits spill counts.
 
 ## Principles and Analysis
 
-### Chunkwise WY Factorization Turning Sequential Delta Updates Into Tensor-Core GEMMs
+### Chunkwise WY Factorization Turning Sequential Delta Updates Into Matrix Contractions
 
-Consider one head of a gated delta-rule or KDA recurrence updating state $S_t \in \mathbb{R}^{d_k \times d_v}$ with L2-normalized key $k_t \in \mathbb{R}^{d_k}$, value $v_t \in \mathbb{R}^{d_v}$, query $q_t \in \mathbb{R}^{d_k}$, scalar decay $g_t \in (0, 1]$, and learning gate $\beta_t \in (0, 2)$ [1, 2]. Because $S_{t-1}$ has $d_k$ rows and $d_v$ columns, the rank-1 Householder-like erasure operator $(I_{d_k} - \beta_t k_t k_t^\top) \in \mathbb{R}^{d_k \times d_k}$ multiplies $S_{t-1}$ on the left:
-
-$$
-S_t = g_t S_{t-1} - \beta_t k_t \big(g_t k_t^\top S_{t-1}\big) + \beta_t k_t v_t^\top = g_t \big(I_{d_k} - \beta_t k_t k_t^\top\big) S_{t-1} + \beta_t k_t v_t^\top, \qquad o_t = S_t^\top q_t \in \mathbb{R}^{d_v}
-$$
-
-Multiplying $C$ left transition matrices $(I_{d_k} - \beta_C k_C k_C^\top) \cdots (I_{d_k} - \beta_1 k_1 k_1^\top)$ across a chunk of $C$ tokens admits the classical Bischof-Van Loan compact WY factorization [1, 5].
-
-Write $g_r = \exp(\alpha_r)$ with log-decay $\alpha_r \le 0$, define cumulative chunk log-decay $\bar{\alpha}_i = \sum_{m=1}^i \alpha_m$, and define pairwise causal decay $\Gamma_{i, j} = \exp(\bar{\alpha}_i - \bar{\alpha}_j)$ for $i \ge j$ and $0$ for $i < j$. Stack the chunk vectors into $Q, K \in \mathbb{R}^{C \times d_k}$ and $V \in \mathbb{R}^{C \times d_v}$. Define the strictly lower-triangular $C \times C$ key-overlap matrix $L_{i, j} = \mathbb{I}[i > j]\,\beta_i (k_i^\top k_j) \Gamma_{i, j}$ and solve the unit lower-triangular system $T = (I_C + L)^{-1} \in \mathbb{R}^{C \times C}$ ($C = 64$ forward substitution in registers [4], or exact 6-step series $I_6 - L + L^2 - \dots - L^5$ for $s_q = 6$ speculative verification). Forming $W = T \, \mathrm{diag}(\beta) (\mathrm{diag}(e^{\bar{\alpha}}) K) \in \mathbb{R}^{C \times d_k}$ and $U = T \, \mathrm{diag}(\beta) V \in \mathbb{R}^{C \times d_v}$ collapses all $C$ sequential updates from initial chunk state $S_0 \in \mathbb{R}^{d_k \times d_v}$ into two dense Tensor-Core matrix multiplications [1, 2]:
+Consider one recurrent head updating state $S_t \in \mathbb{R}^{d_k \times d_v}$ with L2-normalized key $k_t \in \mathbb{R}^{d_k}$, value $v_t \in \mathbb{R}^{d_v}$, query $q_t \in \mathbb{R}^{d_k}$, decay gate $g_t \in (0, 1]$ with log-decay $\alpha_t = \ln g_t \le 0$ (or channelwise vector decay $d_t \in (0, 1]^{d_k}$), and learning rate $\beta_t \in (0, 2)$ [1, 2]. In scalar-decay notation, the rank-1 erasure operator $(I_{d_k} - \beta_t k_t k_t^\top)$ multiplies $S_{t-1}$ on the left:
 
 $$
-V_{\text{eff}} = U - W S_0 \in \mathbb{R}^{C \times d_v}, \qquad O_{\text{chunk}} = \big(\mathrm{diag}(e^{\bar{\alpha}}) Q\big) S_0 + \big((Q K^\top) \odot \Gamma\big) V_{\text{eff}}
+S_t = g_t \big(I_{d_k} - \beta_t k_t k_t^\top\big) S_{t-1} + \beta_t k_t v_t^\top, \qquad o_t = S_t^\top q_t \in \mathbb{R}^{d_v}
+$$
+
+Across a chunk of $C$ tokens with cumulative log-decay $\bar{\alpha}_i = \sum_{m=1}^i \alpha_m$ and causal decay mask $\Gamma_{i, j} = \mathbb{I}[i \ge j]\exp(\min(\bar{\alpha}_i - \bar{\alpha}_j, 0))$, stack $Q, K \in \mathbb{R}^{C \times d_k}$ and $V \in \mathbb{R}^{C \times d_v}$. Forming the strictly lower-triangular key-overlap matrix $L_{i, j} = \mathbb{I}[i > j]\,\beta_i (k_i^\top k_j)\Gamma_{i, j}$ and solving the unit lower-triangular system $M_{\text{WY}} = (I_C + L)^{-1} \in \mathbb{R}^{C \times C}$ via Bischof-Van Loan compact WY factorization [1, 5] converts all $C$ sequential updates from initial state $S_0 \in \mathbb{R}^{d_k \times d_v}$ into dense matrix products:
+
+$$
+W = M_{\text{WY}} \, \mathrm{diag}(\beta)\big(\mathrm{diag}(e^{\bar{\alpha}}) K\big), \qquad U_{\text{raw}} = M_{\text{WY}} \, \mathrm{diag}(\beta) V, \qquad V_{\text{eff}} = U_{\text{raw}} - W S_0
 $$
 
 $$
-S_C = e^{\bar{\alpha}_C} S_0 + \sum_{j=1}^C e^{\bar{\alpha}_C - \bar{\alpha}_j} k_j (V_{\text{eff}})_{j, :}^\top
+O_{\text{chunk}} = \big(\mathrm{diag}(e^{\bar{\alpha}}) Q\big) S_0 + \big((Q K^\top) \odot \Gamma\big) V_{\text{eff}}, \qquad S_C = e^{\bar{\alpha}_C} S_0 + \sum_{j=1}^C e^{\bar{\alpha}_C - \bar{\alpha}_j} k_j (V_{\text{eff}})_{j, :}^\top
 $$
 
-Total FLOPs remain linear in sequence length $O\big(L (C d_k + d_k d_v)\big)$, while arithmetic intensity rises from roughly 1 FLOP/byte under token-by-token vector updates to $C = 64$ FLOP/byte inside Tensor-Core MMA instructions [1, 4].
+Total arithmetic stays linear in sequence length $O\big(L(C d_k + d_k d_v)\big)$, while prefill arithmetic intensity rises from 1 FLOP/byte to $C = 64$ FLOP/byte [1, 4].
 
-### Optimal Prefix Checkpoint Stride $J^\star$ and Single-Pass Ring-Buffer Speculative Rollback
+### Asymmetric Mixed-Precision State-Decoupled Verification
 
-Suppose each recurrent state snapshot across all hybrid layers occupies $M_{\text{snap}}$ bytes, replaying chunked prefill costs $c_{\text{replay}}$ seconds per token, and a multi-turn prefix hit lands uniformly inside an interval of length $J$ beyond the nearest saved checkpoint (requiring an expected tail replay of $J / 2$ tokens). Across $N_{\text{sess}}$ active cached conversations of mean length $L_{\text{conv}}$ with memory shadow price $\lambda_{\text{mem}}$ (seconds per byte):
+During multi-step speculative verification with $C = s_q = 6$, $d_k = d_v = 128$, and transposed state $H_0 = S_0^\top \in \mathbb{R}^{128 \times 128}$, Stage 1 precomputes the packed decayed key-query matrix $P = [\tilde{K}, \tilde{Q}] \in \mathbb{R}^{128 \times 2 s_q}$ alongside the $2 s_q \times 2 s_q$ upper-triangular coupling matrix $T = \begin{bmatrix} \tilde{M}_{\text{WY}} & C_{\text{mat}} \\ 0 & I_{s_q} \end{bmatrix}$ in IEEE FP32. Stage 2 evaluates two asymmetric contractions whose precision requirements differ sharply.
+
+The wide historical state contraction $Y = H_0 P$ ($128 \times 128$ by $128 \times 12$) performs 8x more arithmetic than the coupling step and spans wide dynamic range across accumulated state rows. Applying three-term Ozaki error-free BF16 residual splitting [7] in registers decomposes $P$ into three cascading BF16 slices $P^{(0)} = \mathrm{bf16}(P)$, $P^{(1)} = \mathrm{bf16}(P - P^{(0)})$, and $P^{(2)} = \mathrm{bf16}(P - P^{(0)} - P^{(1)})$, recovering roughly 24 bits of effective mantissa via three BF16 MMA passes $Y = \sum_{b=0}^2 H_0^{(0)} P^{(b)}$ when $H_0$ is stored in BF16. Truncating this expansion to two BF16 terms breaks long-horizon recurrence fidelity, inflating 3-step cumulative teacher-forced KL (`k3_kl_max`) from 0.41 to 25.61 and dropping greedy speculative acceptance length by 0.05 to 0.07 tokens.
+
+The narrow closed-form coupling $[U, O] = Z T$ ($128 \times 12$ by $12 \times 12$, padded to $16 \times 16$ with $Z = [V - Y_{:, 0:s_q},\; Y_{:, s_q:2s_q}]$) performs only one eighth the FLOPs of $H_0 P$. Decomposing both $Z$ and $T$ into 3-term BF16 Ozaki slices wastes 6 residual matrices, 12 BF16 MMA instructions, and 27 float-to-BF16 casts, while unpacking $Y$ back to 1-D vectors via `tl.sum` inside a 4-wavefront block triggers 409 cross-lane shuffles. Executing `tl.dot(Z, T, input_precision="ieee")` directly on the 2-D register tile uses native IEEE FP32 matrix instructions with zero residual conversion overhead and bounds 2,100-step state drift to $1.41 \times 10^{-5}$.
+
+### Two-Stage 1-D/2-D Residency and Active-Slot Spill Working Sets
+
+In Stage 1's single-wavefront kernel, closing the 4-tap V-channel causal convolution loop before entering the 6-step Q/K normalization loop drops live vector registers from 256 to 236 VGPRs, eliminating 48 B/thread of private spill and restoring 4-CTA/CU residency. Merging Stage 1's 48 1-D reductions into Stage 2's 4-wavefront 256-thread Matrix-Core kernel stripes every 128-element vector across 4 wavefronts, multiplying full-block barriers from 21 to between 123 and 165 and dropping residency to 1 CTA/CU once registers exceed 128 VGPRs.
+
+On prefill, when an intra-chunk solver (`BK = 64, num_stages = 2`) reports $b_{\text{spill}}$ bytes of private register spill per thread, off-chip traffic depends on simultaneously active hardware thread slots $W_{\text{spill}} = N_{\text{CU}} \cdot B_{\text{CTA}} \cdot T_{\text{threads}} \cdot b_{\text{spill}}$ rather than logical grid size. When 104 CUs run one 256-thread CTA at 268 B/thread, $W_{\text{spill}} = 6.80\text{ MiB}$ fits inside an 8 MiB L2 cache, whereas forcing an unpipelined `BK = 128, num_stages = 1` tile to reach zero spill loses double-buffered latency hiding and slows 18,432-token buckets by 3.71 ms.
+
+### Compact Rank-1 Post-Verification Commit and Optimal Prefix Checkpoint Stride $J^\star$
+
+Instead of writing $s_q$ full $d_k \times d_v$ state snapshots (192 KiB per head per layer at $s_q = 6$) before rejection sampling, Stage 1 and Stage 2 stage only the compact rank-1 triplet $(k_t, d_t, u_t) \in \mathbb{R}^{d_k} \times \mathbb{R}^{d_k} \times \mathbb{R}^{d_v}$ for $t \in \{0, \dots, s_q - 1\}$, occupying 9 KiB per head (a 21x footprint reduction). Once verification accepts $a \in \{0, \dots, s_q - 1\}$ draft steps ($a + 1$ tokens), a persistent commit kernel preloads $(k_t, d_t, u_t)_{t \le a}$ into bank-conflict-free shared memory at 103 VGPRs or fewer (2 CTAs/CU), updates $H_0$ in place via 128-bit `uint4` loads and stores, and scatters $W_{\text{conv}} - 1 = 3$ deduplicated convolution history columns using division-free fixed-point multiplication `(total_elems * 0xAAAB) >> 17`.
+
+For multi-turn prefix caching [6] where each full-model recurrent checkpoint occupies $M_{\text{snap}}$ bytes, chunked prefill replay costs $c_{\text{replay}}$ seconds per token, and $N_{\text{sess}}$ active conversations of length $L_{\text{conv}}$ face HBM shadow price $\lambda_{\text{mem}}$:
 
 $$
-\text{Cost}(J) = c_{\text{replay}} \frac{J}{2} + \lambda_{\text{mem}} N_{\text{sess}} \left\lfloor \frac{L_{\text{conv}}}{J} \right\rfloor M_{\text{snap}}, \qquad J^\star = \max\left(C,\; \sqrt{\frac{2 \lambda_{\text{mem}} N_{\text{sess}} L_{\text{conv}} M_{\text{snap}}}{c_{\text{replay}}}}\right)
+\text{Cost}(J) = c_{\text{replay}} \frac{J}{2} + \lambda_{\text{mem}} N_{\text{sess}} \left\lfloor \frac{L_{\text{conv}}}{J} \right\rfloor M_{\text{snap}}, \qquad J^\star = \max\!\left(C,\; \sqrt{\frac{2 \lambda_{\text{mem}} N_{\text{sess}} L_{\text{conv}} M_{\text{snap}}}{c_{\text{replay}}}}\right)
 $$
-
-At $L_{\text{conv}} = 8192$ and $M_{\text{snap}} = 72\text{ MiB}$, setting $J = 512$ tokens stores 16 checkpoints (1.12 GiB instead of 576 GiB per-token) while capping worst-case cache-hit tail replay below 8 chunks (under 4 ms, saving over 93% of full 8,192-token prefill TTFT).
-
-For $s_q = 1 + K$ speculative decoding ($K \in \{3, 4, 5\}$), allocate an $s_q$-slot staging ring buffer `ring_slots[0..K]` per running request. During the single $s_q$-wide WY verification pass, every intermediate post-token state $S_{r+1} = e^{\bar{\alpha}_r} S_0 + \sum_{j \le r} \Gamma_{r, j} k_j (V_{\text{eff}})_{j, :}^\top$ ($r \in \{0, \dots, K\}$) materializes directly from the already computed $V_{\text{eff}}$ rows into `ring_slots[r]`. Once rejection sampling accepts $a \in \{0, \dots, K\}$ draft tokens, selecting `ring_slots[a]` commits the exact post-acceptance recurrent state in $O(1)$ time with zero second-pass recomputation.
 
 ## Method and Implementation
 
-The companion directory packages the chunkwise WY solver, single-pass $s_q$-slot speculative ring-buffer verifier, and HBM checkpoint stride planner in [chunked_wy_delta.py](./chunked-linear-attention-and-hybrid-prefix-checkpoints/chunked_wy_delta.py) alongside its sub-second falsification probe in [verify_probe.py](./chunked-linear-attention-and-hybrid-prefix-checkpoints/verify_probe.py). The core single-pass speculative WY verifier below computes all $s_q$ outputs and populates all $s_q$ rollback slots in one forward contraction:
+Structured upstream code coordinates are recorded in [code_refs.md](./chunked-linear-attention-and-hybrid-prefix-checkpoints/code_refs.md). The companion directory packages the chunkwise WY prefill solver, asymmetric 3-term BF16 Ozaki plus IEEE FP32 speculative verifier, compact rank-1 post-verify state committer, active-slot L2 spill residency model, and prefix stride planner in [chunked_wy_delta.py](./chunked-linear-attention-and-hybrid-prefix-checkpoints/chunked_wy_delta.py), paired with its sub-second falsification probe in [verify_probe.py](./chunked-linear-attention-and-hybrid-prefix-checkpoints/verify_probe.py):
 
 ```python
 from __future__ import annotations
@@ -75,8 +91,21 @@ from __future__ import annotations
 import numpy as np
 
 
-def speculative_wy_verify_and_rollback(
-    initial_state: np.ndarray,
+def ozaki_bf16_split(x_fp32: np.ndarray, *, num_terms: int = 3) -> tuple[np.ndarray, ...]:
+    """Decompose an FP32 matrix into `num_terms` cascading BF16-quantized residual slices."""
+    rem = x_fp32.astype(np.float32, copy=True)
+    terms: list[np.ndarray] = []
+    for _ in range(num_terms):
+        u32 = rem.view(np.uint32)
+        bf16_bits = ((u32 + np.uint32(0x7FFF) + ((u32 >> np.uint32(16)) & np.uint32(1))) >> np.uint32(16)) << np.uint32(16)
+        slc = bf16_bits.view(np.float32)
+        terms.append(slc)
+        rem = rem - slc
+    return tuple(terms)
+
+
+def asymmetric_wy_verify_and_compact_commit(
+    h0_bf16: np.ndarray,
     q_verify: np.ndarray,
     k_verify: np.ndarray,
     v_verify: np.ndarray,
@@ -84,90 +113,105 @@ def speculative_wy_verify_and_rollback(
     log_decay_verify: np.ndarray,
     *,
     accepted_draft_count: int,
+    ozaki_terms: int = 3,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Verify `s_q` tokens in one WY pass and select `ring_slots[accepted_draft_count]` in O(1)."""
+    """Run Ozaki BF16 `H_0 @ P` + IEEE FP32 `Z @ T` verify and replay compact rank-1 commit."""
     sq = len(q_verify)
-    cum_g = np.cumsum(log_decay_verify)
-    diff_g = cum_g[:, None] - cum_g[None, :]
+    cum_g = np.cumsum(log_decay_verify, dtype=np.float32)
     idx = np.arange(sq)
-    gamma_tril = np.where(idx[:, None] >= idx[None, :], np.exp(np.minimum(diff_g, 0.0)), 0.0)
-    gamma_strict = np.where(idx[:, None] > idx[None, :], np.exp(np.minimum(diff_g, 0.0)), 0.0)
+    diff_g = cum_g[:, None] - cum_g[None, :]
+    gamma_tril = np.where(idx[:, None] >= idx[None, :], np.exp(np.minimum(diff_g, 0.0)), 0.0).astype(np.float32)
+    gamma_strict = np.where(idx[:, None] > idx[None, :], np.exp(np.minimum(diff_g, 0.0)), 0.0).astype(np.float32)
 
-    l_mat = beta_verify[:, None] * ((k_verify @ k_verify.T) * gamma_strict)
-    t_wy = np.linalg.solve(np.eye(sq, dtype=np.float64) + l_mat, np.eye(sq))
+    l_mat = (beta_verify[:, None] * ((k_verify @ k_verify.T) * gamma_strict)).astype(np.float32)
+    m_wy = np.linalg.solve(np.eye(sq, dtype=np.float32) + l_mat, np.eye(sq, dtype=np.float32)).astype(np.float32)
+    a_mat = ((q_verify @ k_verify.T) * gamma_tril).astype(np.float32)
 
-    decay_from_zero = np.exp(cum_g)[:, None]
-    w_wy = t_wy @ (beta_verify[:, None] * (k_verify * decay_from_zero))
-    u_wy = t_wy @ (beta_verify[:, None] * v_verify)
-    v_eff = u_wy - (w_wy @ initial_state)
+    dec0 = np.exp(cum_g)[:, None].astype(np.float32)
+    p_mat = np.concatenate([(k_verify * dec0).T, (q_verify * dec0).T], axis=1).astype(np.float32)
+    h0_q = ozaki_bf16_split(h0_bf16, num_terms=1)[0]
+    y_mat = sum((h0_q @ p_term).astype(np.float32) for p_term in ozaki_bf16_split(p_mat, num_terms=ozaki_terms))
 
-    outputs = ((q_verify * decay_from_zero) @ initial_state) + (
-        ((q_verify @ k_verify.T) * gamma_tril) @ v_eff
-    )
-    ring_slots = (
-        np.exp(cum_g)[:, None, None] * initial_state[None, :, :]
-        + np.einsum("rj,jk,jv->rkv", gamma_tril, k_verify, v_eff)
-    )
-    return outputs, ring_slots[accepted_draft_count].copy()
+    m_scaled = m_wy * beta_verify[None, :].astype(np.float32)
+    t_upper = np.zeros((2 * sq, 2 * sq), dtype=np.float32)
+    t_upper[:sq, :sq] = m_scaled.T
+    t_upper[:sq, sq:] = (a_mat @ m_scaled).T
+    t_upper[sq:, sq:] = np.eye(sq, dtype=np.float32)
+    z_mat = np.concatenate([v_verify.T.astype(np.float32) - y_mat[:, :sq], y_mat[:, sq:]], axis=1)
+    uo_mat = (z_mat @ t_upper).astype(np.float32)  # Native IEEE FP32 narrow contraction
+
+    h_commit = h0_q.copy()
+    for t in range(accepted_draft_count + 1):
+        d_t = float(np.exp(log_decay_verify[t]))
+        h_commit = h_commit * d_t + np.outer(uo_mat[:, t], k_verify[t].astype(np.float32))
+    return uo_mat[:, sq:].T, h_commit
 ```
 
-Run the standalone falsification probe to confirm machine-precision parity (`<1e-11`) between sequential recurrence and chunked WY GEMMs, exact single-pass ring-slot rollback across all 6 speculative acceptance lengths, and $>20\times$ multi-turn TTFT speedup within a 2 GiB checkpoint budget:
+Verify chunked WY equivalence, 3-term Ozaki plus IEEE FP32 drift advantage over 2-term BF16 truncation, compact rank-1 post-verify state commit parity, active-slot L2 spill residency, and HBM stride planning in under 1 second:
 
 ```bash
-python3 knowledge/inference/attention-state/chunked-linear-attention-and-hybrid-prefix-checkpoints/verify_probe.py
+python3 -B knowledge/inference/attention-state/chunked-linear-attention-and-hybrid-prefix-checkpoints/verify_probe.py
+```
+
+Expected output confirms sub-second execution and exact numerical thresholds:
+
+```text
+Chunked-WY, asymmetric Ozaki+IEEE verify & compact-commit probe passed
 ```
 
 ## Experimental Setup
 
-Yang et al. [1, 2] derived and benchmarked chunkwise WY Triton kernels at $C = 64$ in `flash-linear-attention` [4], building on Mamba-2 structured state-space duality [3]. Hybrid strided prefix state checkpointing and $s_q$-slot speculative ring-buffer rollback are deployed in SGLang's hybrid recurrent memory pools [6].
-
-### Baseline Credibility and Conditional Premises
-
-Two numerical stability premises are mandatory in FP16 and BF16 GPU implementations of chunkwise WY [2, 4]. First, pairwise exponential decay $\Gamma_{i, j} = \exp(\bar{\alpha}_i - \bar{\alpha}_j)$ overflows IEEE FP32 above the diagonal (producing $\infty \times 0 = \mathrm{NaN}$) if you evaluate `exp(cum_g[:, None] - cum_g[None, :])` across the full $C \times C$ square before clamping the upper triangle $i < j$ where $\bar{\alpha}_i - \bar{\alpha}_j > 0$. Always clamp `minimum(diff_g, 0.0)` inside the exponent argument so every evaluated exponential lies in $(0, 1]$. Second, keep the $C \times C$ $(I_C + L)^{-1}$ forward solve and intra-kernel $S_t$ accumulation in `float32`, casting only MMA operands $(Q, K, V_{\text{eff}})$ to BF16.
+Upstream chunkwise WY Triton kernels at $C = 64$ were benchmarked by Yang et al. [1, 2] in `flash-linear-attention` [4], and strided hybrid prefix state checkpointing is deployed in SGLang's recurrent memory pools [6]. End-to-end serving verification of two-stage state-decoupled asymmetric WY verification at $s_q = 6$, compact rank-1 128-bit `uint4` post-verification state commit, and active-slot L2 spill bounds was conducted on a 24-GPU $3 \times 8$ disaggregated 1P2D cluster. One 8-GPU CP8 prefill node and two 8-GPU TP16/EP16/DP16 decode nodes used 64 GiB GPUs with 104 compute units, 64-lane wavefronts, 64K VGPRs/CU, 8 MiB L2 cache, and four 200 Gbps RoCEv2 NICs per node. The cluster served a W8A8 quantized hybrid model comprising 34 KDA linear-attention layers ($d_k = d_v = 128$), 11 sparse MLA layers, 42 MoE layers, and 5-step speculative decoding on 30-problem 5-shot GSM8K and 1,792 single-turn 3,072-input / 1,024-output requests across concurrency 32, 64, and 128.
 
 ## Results and Boundaries
 
-Combining $C = 64$ chunkwise WY prefill, $C = s_q$ single-pass speculative ring verification, and strided $J$-token radix checkpoints closes both performance and functional gaps on hybrid models:
+Combining chunkwise WY prefill, asymmetric 3-term BF16 Ozaki plus IEEE FP32 speculative verification, compact rank-1 128-bit post-verify commits, and strided prefix checkpoints improves both throughput and numerical stability:
 
-| Hybrid Execution Mode ($L = 8192$, 45 recurrent layers) | Prefill Throughput | Multi-Turn Cache Hit TTFT | Speculative Rejection Safety | Checkpoint HBM Cost |
-| --- | --- | --- | --- | --- |
-| Sequential token-by-token recurrence (no checkpoints) | $1.0\times$ (ALU-starved) | Full 8,192-token recompute | Corrupts $S_t$ on reject | 0 GiB |
-| Naive every-token state snapshot | $1.0\times$ | 0 ms | Exact | $>440$ GiB (OOM) |
-| Chunked WY ($C=64$) + $J=256$ checkpoints + $s_q$ ring slots | $14\times\text{ to }26\times$ faster | $<3$ ms ($>30\times$ faster TTFT) | $O(1)$ slot rollback | 1.8 GiB across 8 sessions |
+| Hybrid Linear-Attention Mechanism | Baseline Configuration | Verified Result & Boundary | Governing Physical Law |
+| --- | --- | --- | --- |
+| Chunked WY prefill ($C = 64$, $L = 8192$) [1, 4] | Token-by-token recurrence (1.0x) | 14x to 26x faster prefill | Raises intensity from 1 to 64 FLOP/byte |
+| Strided $J = 256$ prefix state checkpoints [6] | Every-token snapshot (over 440 GiB OOM) | Under 3 ms hit replay in 1.8 GiB across 8 sessions | Bounded $O(\sqrt{L M_{\text{snap}}})$ memory-recompute optimum |
+| 34-layer WY6 3-term Ozaki $H_0 P$ + IEEE FP32 $Z T$ | Scalar WY6 (7.10 ms); 6-dot BF16 $Z T$ (`k3_kl_max` 5.60) | 5.15 ms (-1.95 ms/cycle), flushed `k3_kl_max` 0.4139, 2,100-step err 1.41e-5 | 3-term Ozaki holds 24-bit state precision; 2-term spikes `k3_kl_max` to 25.61 |
+| Early V-conv closure (0 B spill) + 384 `SPLIT_V` gate | 48 B/thread spill at 256 VGPRs (1,024 split cap) | 236 VGPRs (4 CTAs/CU), c=32 +0.66% (2,727.33 tok/s), c=128 P99 TPOT 22.64 ms | Eliminating private spill halves high-batch Stage-1 CTA launches |
+| 128-bit `uint4` rank-1 commit (<=103 VGPRs) + `0xAAAB` conv | 32-bit scalar commit & 16-bit modulo conv scatter | 2 CTAs/CU (208 blocks), c=32/64/128 mean TPOT 8.93 / 11.02 / 13.41 ms (-0.39 ms at c=128) | Compact rank-1 factors + magic-shift modulo-3 scatter remove HBM and ALU stalls |
+| Merging 1-D reductions into 4-wavefront WY6 (falsified) | Two-stage decoupled 1-wavefront + 4-wavefront | Regresses c=32/64/128 by -0.93% to -2.61%, barriers rise from 21 to 123..165 | Above 128 VGPRs, 256-thread occupancy drops to 1 CTA/CU |
 
-### Crossover Between Chunk Size $C$ and Intra-Chunk $O(L C d_k)$ Overhead
+### Three-Tier Boundary Summary
 
-Within a chunk of size $C$, solving $(I_C + L)^{-1}$ and forming $Q K^\top$ cost $O(C^2 d_k)$ FLOPs per chunk ($O(L C d_k)$ across length $L$), whereas inter-chunk state propagation costs $O(L d_k d_v)$ FLOPs [1]. Setting $C = 64$ when $d_k = d_v = 128$ keeps intra-chunk quadratic work at half of state-update work while filling $64 \times 64$ Tensor-Core MMA tiles and fitting $S_t$ inside 64 to 228 KiB SRAM; inflating $C$ past 256 spills SRAM to HBM and makes the $O(L C d_k)$ term exceed the state update itself.
+- Tier 1 universal crossovers: prefill chunk size $C = 64$ balances $O(L C d_k)$ solver FLOPs against $O(L d_k d_v)$ state propagation without spilling SRAM; 3-term BF16 Ozaki splitting is the hard precision floor across 30+ recurrent layers; and 1-D/2-D stage decoupling beats monolithic fusion.
+- Tier 2 hardware recalibration: scale Stage-1 `SPLIT_V` as $\approx 3.7 \, N_{\text{CU}}$ (384 on 104 CUs), cap 256-thread kernels at $R_{\text{VGPR}} / 512$ registers (128 VGPRs) for 2 CTAs/CU, and retain 2-stage pipelined prefill tiles whenever active spill $W_{\text{spill}} < C_{\text{L2}}$.
+- Tier 3 backend checks: audit binary fatbin spill metadata directly when Python wrappers omit `.n_spills`, and check `compression_config.ignore` before adding INT8 activation pre-quantization to unquantized BF16 recurrent projections.
 
 ## Pitfalls and Troubleshooting
 
 ### Exponential Overflow Above the Diagonal in `exp(cum_g[i] - cum_g[j])`
 
-Because `log_decay <= 0`, cumulative log-decay decreases monotonically across the chunk. Evaluating `exp(cum_g[0] - cum_g[63])` without clamping overflows FP32 to infinity, and multiplying infinity by zero on the lower-triangular mask poisons the entire layer output with `NaN` [4]. Clamp `diff_g <= 0.0` prior to `exp`.
+Because log-decay is non-positive, cumulative log-decay decreases monotonically across a chunk. Evaluating `exp(cum_g[0] - cum_g[63])` before masking the upper triangle $i < j$ overflows IEEE FP32 to $\infty$, and multiplying $\infty \times 0$ poisons the output with NaN [4]. Clamp `minimum(diff_g, 0.0)` inside the `exp` argument.
 
-### Mutating Live `S_t` In Place Before Speculative Verification Settles
+### Truncating State Contractions to Two Ozaki Terms or Merging 1-D Reductions Into 4-Wavefront Kernels
 
-Overwriting `req_state_pool[req_slot]` in place across $s_q = 6$ unverified draft tokens permanently pollutes $S_t$ whenever verification rejects an early draft token, causing gibberish collapse within 3 decode steps. Read `initial_state` from the last committed slot; populate the staging ring buffer during the single WY verify kernel and commit `ring_slots[accepted_len]` after rejection sampling.
+Cutting $H_0 P$ from 3-term to 2-term BF16 residual splitting leaves mean teacher-forced KL seemingly acceptable while spiking `k3_kl_max` above 25 and degrading multi-step acceptance length. Equally, folding Stage-1 `tl.sum` reductions over $d_k = 128$ into a 4-wavefront Matrix-Core kernel forces 123 to 165 cross-wavefront shared-memory barriers per layer and drops occupancy to 1 CTA/CU once registers exceed 128 VGPRs. Keep Stage 1 single-wavefront and Stage 2 matrix-aligned.
 
-### Evicting Intermediate Radix Tree Nodes Without Retaining Token IDs
+### Multiplying Per-Thread Spill Bytes by Logical Grid Size Instead of Active Hardware Slots
 
-In a hybrid radix tree [6], freeing an interior checkpoint $S_{k J}$ while child KV pages `[k J .. (k+2) J]` remain cached is safe only when lookup walks back to surviving ancestor checkpoint $S_{(k-1) J}$ and replays `[(k-1) J .. hit_pos]` through cached token IDs. Always retain input `token_ids` alongside paged KV blocks so evicted recurrent snapshots can be reconstructed lazily from ancestor checkpoints.
+Multiplying 268 B/thread in a prefill kernel by 1,152 logical CTAs overestimates spill footprint at 78 MiB and motivates switching to an unpipelined `BK = 128, num_stages = 1` kernel that regresses full-bucket prefill by 3.71 ms. GPU private memory stacks allocate strictly per active hardware thread slot, so 104 CUs running 256 threads at 268 B/thread occupy 6.80 MiB and stay hot inside an 8 MiB L2 cache.
 
-### Reopening Host DRAM Tiered Offloading for Inactive Multi-Turn State Snapshots
+### Mutating Live `S_t` In Place Before Speculative Rejection Settles
 
-Because a $J = 512$-strided recurrent snapshot (7 to 36 MiB) transfers over PCIe Gen5 (50 GB/s) in under 0.8 ms, evicting cold multi-turn session checkpoints to pinned CPU DRAM expands cached conversation capacity by $20\times$ while still beating from-scratch prefill recomputation by over $15\times$ on session resume, as modeled in [tiered-kv-prefetch-and-query-aware-page-selection](../kv-cache/tiered-kv-prefetch-and-query-aware-page-selection.md).
+Updating `req_state_pool[req_slot]` directly across $s_q$ unverified draft tokens permanently corrupts $S_t$ whenever verification rejects a draft token. Keep `S_0` read-only during verification and apply only accepted steps $0 \dots a$ from the compact rank-1 staging buffer, shifting cold multi-turn checkpoints to host DRAM as in [tiered-kv-prefetch-and-query-aware-page-selection](../kv-cache/tiered-kv-prefetch-and-query-aware-page-selection.md).
 
 ## Related Work
 
-Bischof and Van Loan [5] introduced the compact WY representation for products of Householder transformations; Dao and Gu [3] established structured state-space duality block-matrix chunking in Mamba-2; and Yang et al. [1, 2] extended compact WY chunking to non-orthogonal gated delta rules in `flash-linear-attention` [4].
+Bischof and Van Loan [5] introduced compact WY representations for Householder products; Dao and Gu [3] established structured state-space duality block chunking in Mamba-2; Yang et al. [1, 2] extended compact WY chunking to non-orthogonal gated delta rules in `flash-linear-attention` [4]; and Ootomo, Ozaki, and Yokota [7] formalized error-free residual cascading on low-precision matrix engines.
 
-Within `knowledge/inference/`, pair hybrid recurrent state management with compressed MLA layers on full-attention layers via [absorbed-mla-and-quantized-kv-layout-matching](../attention-state/absorbed-mla-and-quantized-kv-layout-matching.md), coordinate speculative multi-token rollback with [device-cycle-graphs-and-draft-vocabulary-pruning](../speculative-decoding/device-cycle-graphs-and-draft-vocabulary-pruning.md), and manage HBM-to-DRAM state offloading alongside [tiered-kv-prefetch-and-query-aware-page-selection](../kv-cache/tiered-kv-prefetch-and-query-aware-page-selection.md).
+Within `knowledge/inference/`, combine hybrid recurrent layers with absorbed latent full-attention layers via [absorbed-mla-and-quantized-kv-layout-matching](../attention-state/absorbed-mla-and-quantized-kv-layout-matching.md), synchronize multi-GPU head-island state commits using [shape-routed-collectives-and-moe-dispatch-overlap](../parallelism-communication/shape-routed-collectives-and-moe-dispatch-overlap.md), overlap context-parallel linear-attention prefill in [sync-free-cp-prefill-overlap-and-pci-affine-late-binding](../disaggregated-serving/sync-free-cp-prefill-overlap-and-pci-affine-late-binding.md), and pair multi-token verification with [device-cycle-graphs-and-draft-vocabulary-pruning](../speculative-decoding/device-cycle-graphs-and-draft-vocabulary-pruning.md).
 
 ## References
 
 - [1] Songlin Yang, Bailin Wang, Yu Zhang, Yikang Shen, and Yoon Kim, "Parallelizing Linear Transformers with the Delta Rule over Sequence Length," Advances in Neural Information Processing Systems 37 (NeurIPS 2024), Section 3 chunkwise parallel WY form. [arXiv:2406.06484](https://arxiv.org/abs/2406.06484)
 - [2] Songlin Yang, Jan Kautz, and Ali Hatamizadeh, "Gated Delta Networks: Improving Mamba2 with Delta Rule," Proceedings of ICLR (2025), Section 3 gated WY recurrence. [arXiv:2412.06464](https://arxiv.org/abs/2412.06464)
 - [3] Tri Dao and Albert Gu, "Transformers are SSMs: Generalized Models and Efficient Algorithms Through Structured State Space Duality," Proceedings of ICML (2024). [arXiv:2405.21060](https://arxiv.org/abs/2405.21060)
-- [4] Flash Linear Attention Chunkwise Gated Delta Rule Triton Kernels (`chunk_gated_delta_rule`). [fla-org/flash-linear-attention@68faca89 (chunk.py)](https://github.com/fla-org/flash-linear-attention/blob/68faca89/fla/ops/gated_delta_rule/chunk.py)
+- [4] Flash Linear Attention Chunkwise Gated Delta Rule Triton Kernels (`chunk_gated_delta_rule`). [fla-org/flash-linear-attention@68faca89 (fla/ops/gated_delta_rule/chunk.py)](https://github.com/fla-org/flash-linear-attention/blob/68faca89/fla/ops/gated_delta_rule/chunk.py)
 - [5] Christian Bischof and Charles Van Loan, "The WY Representation for Products of Householder Matrices," SIAM Journal on Scientific and Statistical Computing, Vol. 8, No. 1, pp. s2-s13 (1987). [DOI: 10.1137/0908009](https://doi.org/10.1137/0908009)
-- [6] SGLang Hybrid Prefix Cache and Memory Pool Management (`python/sglang/srt/mem_cache/`). [sgl-project/sglang@75fada63 (radix_cache.py)](https://github.com/sgl-project/sglang/blob/75fada63/python/sglang/srt/mem_cache/radix_cache.py)
+- [6] SGLang Hybrid Prefix Cache, Mamba State Scatter, and Fused Linear-Attention Verification Kernels (`python/sglang/srt/mem_cache/` and `python/sglang/kernels/ops/attention/linear/`). [sgl-project/sglang@75fada63 (radix_cache.py)](https://github.com/sgl-project/sglang/blob/75fada63/python/sglang/srt/mem_cache/radix_cache.py); [sgl-project/sglang#55489](https://github.com/sgl-project/sglang/pull/55489)
+- [7] Hiroyuki Ootomo, Katsuhisa Ozaki, and Rio Yokota, "DGEMM on Integer Matrix Multiplication Unit," International Journal of High Performance Computing Applications (2024), residual-splitting matrix multiplication error bounds. [arXiv:2306.11975](https://arxiv.org/abs/2306.11975)

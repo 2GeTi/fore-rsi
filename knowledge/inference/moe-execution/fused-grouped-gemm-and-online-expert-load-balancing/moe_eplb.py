@@ -1,13 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Grouped-GEMM M-tile efficiency router and DeepSeek EPLB online expert replication balancer.
+"""Grouped-GEMM M-tile router, Roofline-gated EPLB balancer, and BF16-parity SwiGLU INT8 quantizer.
 
 Execution flow:
     Expert token counts c[0..E-1]
       --> compute_grouped_gemm_tile_efficiency (masked B_M=16 decode vs contiguous B_M=128 prefill)
-      --> rebalance_moe_eplb (greedy max-quotient replication + LPT rank packing across R GPUs)
-      --> execute_replicated_moe_forward (verify bit-exact MoE output parity & straggler collapse)
+      --> rebalance_moe_eplb + evaluate_eplb_roofline_step_us (straggler win vs low-batch weight tax)
+      --> quantize_swiglu_bf16_parity_int8 & loop_hoisted_biased_topk (0-ULP quant & 2K+1 router)
 """
 
 from __future__ import annotations
@@ -19,9 +19,13 @@ import numpy as np
 
 __all__ = [
     "EplbPlacementPlan",
+    "EplbRooflineComparison",
     "GroupedGemmEfficiency",
     "compute_grouped_gemm_tile_efficiency",
+    "evaluate_eplb_roofline_step_us",
     "execute_replicated_moe_forward",
+    "loop_hoisted_biased_topk",
+    "quantize_swiglu_bf16_parity_int8",
     "rebalance_moe_eplb",
 ]
 
@@ -46,6 +50,17 @@ class EplbPlacementPlan:
     static_max_over_mean: float
     balanced_max_over_mean: float
     straggler_speedup: float
+
+
+@dataclass(frozen=True, slots=True)
+class EplbRooflineComparison:
+    """Step latency and unique non-empty weight slabs read per rank with vs without replication."""
+
+    static_max_touched_experts: int
+    replicated_max_touched_experts: int
+    static_step_us: float
+    replicated_step_us: float
+    net_speedup: float
 
 
 def compute_grouped_gemm_tile_efficiency(
@@ -123,6 +138,129 @@ def rebalance_moe_eplb(
         balanced_max_over_mean=bal_ratio,
         straggler_speedup=static_ratio / max(1e-12, bal_ratio),
     )
+
+
+def evaluate_eplb_roofline_step_us(
+    step_selected_experts: np.ndarray,
+    plan: EplbPlacementPlan,
+    *,
+    expert_weight_mib: float = 25.0,
+    hbm_bw_gbps: float = 1450.0,
+    ridge_tokens_per_expert: float = 140.0,
+) -> EplbRooflineComparison:
+    """Evaluate single-step MoE latency combining unique touched-expert HBM loads and GEMM compute.
+
+    Demonstrates why physical expert replication accelerates compute-bound high-batch steps yet
+    regresses sparse decode steps (`m_e << M_ridge`) by multiplying non-empty expert weight reads.
+    """
+    num_ranks = len(plan.rank_to_logical_experts)
+    num_experts = len(plan.replica_counts)
+    per_rank_static = num_experts // num_ranks
+    weight_load_us = (expert_weight_mib * 1048576.0) / (hbm_bw_gbps * 1e3)
+    compute_us_per_tok = weight_load_us / ridge_tokens_per_expert
+
+    flat_choices = step_selected_experts.reshape(-1)
+    logical_counts = np.bincount(flat_choices, minlength=num_experts)
+
+    static_touched: list[int] = []
+    static_lat: list[float] = []
+    for r in range(num_ranks):
+        sub = logical_counts[r * per_rank_static : (r + 1) * per_rank_static]
+        u_r = int(np.sum(sub > 0))
+        tok_r = int(np.sum(sub))
+        static_touched.append(u_r)
+        static_lat.append(u_r * weight_load_us + tok_r * compute_us_per_tok)
+
+    locations: dict[int, list[tuple[int, int]]] = {}
+    for r_idx, slots in enumerate(plan.rank_to_logical_experts):
+        for s_idx, log_e in enumerate(slots):
+            locations.setdefault(log_e, []).append((r_idx, s_idx))
+
+    rep_slot_counts = [
+        [0] * len(plan.rank_to_logical_experts[r]) for r in range(num_ranks)
+    ]
+    rr = [0] * num_experts
+    for log_e in flat_choices:
+        e_int = int(log_e)
+        reps = locations[e_int]
+        dst_r, dst_s = reps[rr[e_int] % len(reps)]
+        rr[e_int] += 1
+        rep_slot_counts[dst_r][dst_s] += 1
+
+    rep_touched = [sum(1 for c in row if c > 0) for row in rep_slot_counts]
+    rep_lat = [
+        rep_touched[r] * weight_load_us + sum(rep_slot_counts[r]) * compute_us_per_tok
+        for r in range(num_ranks)
+    ]
+    s_us = max(static_lat)
+    e_us = max(rep_lat)
+    return EplbRooflineComparison(
+        static_max_touched_experts=max(static_touched),
+        replicated_max_touched_experts=max(rep_touched),
+        static_step_us=s_us,
+        replicated_step_us=e_us,
+        net_speedup=s_us / max(1e-12, e_us),
+    )
+
+
+def quantize_swiglu_bf16_parity_int8(
+    gate_fp32: np.ndarray,
+    up_fp32: np.ndarray,
+    *,
+    clamp_limit: float = 10.0,
+    simulate_skip_bf16_round: bool = False,
+    simulate_missing_zero_guard: bool = False,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Fused clamped SwiGLU + dynamic INT8 quantizer matching the 2-step BF16 reference at 0 ULP."""
+    g_c = np.minimum(gate_fp32.astype(np.float32), np.float32(clamp_limit))
+    u_c = np.clip(up_fp32.astype(np.float32), np.float32(-clamp_limit), np.float32(clamp_limit))
+    act = (g_c / (np.float32(1.0) + np.exp(-g_c))) * u_c
+
+    if not simulate_skip_bf16_round:
+        u32 = act.view(np.uint32)
+        bias = np.uint32(0x7FFF) + ((u32 >> np.uint32(16)) & np.uint32(1))
+        act = (((u32 + bias) >> np.uint32(16)) << np.uint32(16)).view(np.float32)
+
+    raw_amax = np.max(np.abs(act), axis=-1, keepdims=True)
+    row_amax = raw_amax if simulate_missing_zero_guard else np.maximum(raw_amax, np.float32(1e-10))
+    with np.errstate(divide="ignore", invalid="ignore"):
+        scaled = act * (np.float32(127.0) / row_amax)
+    if simulate_missing_zero_guard and np.any(~np.isfinite(scaled)):
+        return np.zeros_like(act, dtype=np.int8), np.where(
+            np.isfinite(scaled[:, 0]), (row_amax / np.float32(127.0)).squeeze(-1), np.nan
+        )
+    q_int8 = np.clip(np.rint(scaled), -127, 127).astype(np.int8)
+    scales = (row_amax / np.float32(127.0)).squeeze(-1)
+    return q_int8, scales
+
+
+def loop_hoisted_biased_topk(
+    logits_fp32: np.ndarray,
+    correction_bias: np.ndarray,
+    *,
+    top_k: int = 8,
+    num_compute_units: int = 104,
+) -> tuple[np.ndarray, np.ndarray, int, bool]:
+    """Select biased sigmoid `top_k` experts with `2K+1` reductions (hoisting score gather out).
+
+    Returns `(topk_ids, normalized_weights, reductions_per_row, use_dual_row_shared_bias)`.
+    """
+    num_tokens, _ = logits_fp32.shape
+    scores = 1.0 / (1.0 + np.exp(-logits_fp32.astype(np.float32)))
+    biased = scores + correction_bias.astype(np.float32)[None, :]
+    topk_ids = np.empty((num_tokens, top_k), dtype=np.int64)
+    working = biased.copy()
+    for step in range(top_k):
+        win_idx = np.argmax(working, axis=-1)
+        topk_ids[:, step] = win_idx
+        working[np.arange(num_tokens), win_idx] = -np.inf
+
+    # Single narrow gather of raw unbiased scores outside the K-step loop + 1 normalization sum
+    gathered_raw = np.take_along_axis(scores, topk_ids, axis=-1)
+    denom = np.maximum(np.sum(gathered_raw, axis=-1, keepdims=True), 1e-20)
+    weights = (gathered_raw / denom).astype(np.float32)
+    use_dual_row = num_tokens >= 2 * num_compute_units
+    return topk_ids, weights, 2 * top_k + 1, use_dual_row
 
 
 def execute_replicated_moe_forward(

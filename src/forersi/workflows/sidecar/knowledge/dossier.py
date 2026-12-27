@@ -30,7 +30,11 @@ from forersi.workflow_runtimes.exploration_pool import (
     is_zero_hardware_local_retirement,
     summarize_research_grounding,
 )
-from forersi.workflow_runtimes.knowledge_store import validate_knowledge_tree
+from forersi.workflow_runtimes.knowledge_store import (
+    INDEX_FILENAME,
+    discover_effective_session_knowledge_roots,
+    validate_knowledge_tree,
+)
 from forersi.workflow_runtimes.oversight_spend import resolve_session_workflow_and_external_refs
 from forersi.workflow_runtimes.shared_docs import list_cached_corpus_entries
 from forersi.workflow_runtimes.task_state import (
@@ -158,6 +162,7 @@ def write_empirical_dossier(
         for rel_shared in (
             "shared/operator_intent.md",
             "shared/target_profile.md",
+            "shared/codebase_hotspots.md",
             "shared/experiment_runbook.md",
             "shared/reference_landmarks.json",
             "explorations/frontier_brief.md",
@@ -165,6 +170,25 @@ def write_empirical_dossier(
             candidate = session_dir / rel_shared
             if candidate.is_file():
                 lines.append(f"- `{rel_shared}`: `{candidate.resolve()}`")
+        archive_root = (
+            session_dir / WorkflowConfig.RUNTIME_DIR_NAME / "reference_shared_archive"
+        )
+        if archive_root.is_dir():
+            archived_profiles = sorted(archive_root.glob("*/target_profile.md"))
+            if archived_profiles:
+                lines.append(
+                    "- Archived `--reference` profiles (read-only context): "
+                    + ", ".join(f"`{p.resolve()}`" for p in archived_profiles[:4])
+                )
+        mounted_kb_roots = discover_effective_session_knowledge_roots(session_dir)
+        if mounted_kb_roots:
+            lines.append(
+                "- Mounted read-only knowledge package indexes (inspect before scouting so new cards target uncovered gaps): "
+                + ", ".join(
+                    f"`{kb_root.name}` (`{(kb_root / INDEX_FILENAME).resolve()}`)"
+                    for kb_root in mounted_kb_roots
+                )
+            )
         lit_entries, repo_entries = list_cached_corpus_entries(
             literature_dir=lit_dir,
             repos_dir=repos_dir,

@@ -1,12 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Device-cycle draft graph throughput optimizer and lossless pruned-vocabulary rejection verifier.
+"""Device-cycle draft graph optimizer, lossless pruned-vocab verifier, and lockstep LM-head argmax.
 
 Optimization and verification flow:
     Zipf token distribution + hardware timings --> optimize_draft_vocab_and_depth (V_draft*, K*)
     Target probs p[V] + pruned draft probs q[V'] + vocab_map --> verify_pruned_draft_lossless
-                                                             --> prove exact marginal law == p[V]
+    Logits f32 + global vocab IDs --> pack_order_preserving_f32_argmax_i64 (0x7FFFFFFF vs bug)
+    Dual-root PCIe vs NVSwitch topology --> evaluate_lockstep_lmhead_gather_us (4-GPU P2P vs 8-GPU)
+    Sparse-attention seeds + draft steps --> simulate_readonly_sparse_seed_moe_parity
 """
 
 from __future__ import annotations
@@ -19,8 +21,12 @@ import numpy as np
 __all__ = [
     "SpeculativeCycleConfig",
     "SpeculativePlan",
+    "check_post_precapture_driver_headroom",
     "evaluate_cycle_tokens_per_second",
+    "evaluate_lockstep_lmhead_gather_us",
     "optimize_draft_vocab_and_depth",
+    "pack_order_preserving_f32_argmax_i64",
+    "simulate_readonly_sparse_seed_moe_parity",
     "verify_pruned_draft_lossless",
 ]
 
@@ -131,11 +137,7 @@ def verify_pruned_draft_lossless(
     pruned_draft_probs: np.ndarray,
     vocab_map: np.ndarray,
 ) -> np.ndarray:
-    """Compute exact marginal output distribution of speculative rejection on a pruned vocabulary.
-
-    Proves algebraically that mapping `V_draft -> V_full` with `q_full[outside] = 0` followed
-    by residual sampling `(p - q)_+ / sum(p - q)_+` recovers `target_probs` identically.
-    """
+    """Compute exact marginal output distribution of speculative rejection on a pruned vocabulary."""
     q_full = np.zeros_like(target_probs, dtype=np.float64)
     q_full[vocab_map] = pruned_draft_probs
     if not (np.isclose(np.sum(target_probs), 1.0) and np.isclose(np.sum(q_full), 1.0)):
@@ -149,3 +151,93 @@ def verify_pruned_draft_lossless(
     else:
         residual_dist = np.zeros_like(target_probs)
     return accept_mass_per_token + total_reject_prob * residual_dist
+
+
+def pack_order_preserving_f32_argmax_i64(
+    values_f32: np.ndarray,
+    indices_i32: np.ndarray,
+    *,
+    use_buggy_full_xor: bool = False,
+) -> np.ndarray:
+    """Map `(float32, vocab_idx)` into associative signed `int64` keys breaking ties to lowest ID."""
+    bits_i32 = values_f32.astype(np.float32).view(np.int32)
+    neg_mask = np.int32(-1) if use_buggy_full_xor else np.int32(0x7FFFFFFF)
+    ordered_hi = np.where(bits_i32 < 0, bits_i32 ^ neg_mask, bits_i32).astype(np.int64)
+    tie_lo = (~indices_i32.astype(np.int64)) & np.int64(0xFFFFFFFF)
+    return (ordered_hi << np.int64(32)) | tie_lo
+
+
+def evaluate_lockstep_lmhead_gather_us(
+    rank_row_counts: Sequence[int],
+    *,
+    hidden_dim: int = 4096,
+    vocab_size: int = 152064,
+    group_size: int = 4,
+    island_p2p_bw_gbps: float = 145.0,
+    host_bridge_bw_gbps: float = 33.2,
+    hbm_bw_gbps: float = 1450.0,
+    use_all_reduce_instead_of_gather: bool = False,
+    branch_on_local_zero_rows: bool = False,
+) -> tuple[bool, float]:
+    """Return `(deadlock_free, step_latency_us)` for DP-grouped vocabulary-parallel LM head."""
+    has_zero = any(m == 0 for m in rank_row_counts)
+    has_nonzero = any(m > 0 for m in rank_row_counts)
+    if branch_on_local_zero_rows and has_zero and has_nonzero:
+        return False, float("inf")
+
+    m_max = max(rank_row_counts)
+    total_act_bytes = group_size * m_max * hidden_dim * 2.0
+    is_direct_p2p = group_size <= 4 or host_bridge_bw_gbps >= 250.0
+    link_bw = max(island_p2p_bw_gbps, host_bridge_bw_gbps) if is_direct_p2p else (host_bridge_bw_gbps * 0.35)
+    # Direct 1-stage P2P avoids 2*(G-1)-hop ring barriers across both activation & top-1 gathers
+    alpha_two_collectives_us = 4.0 if is_direct_p2p else (2.0 * (group_size - 1) * 9.5)
+    glue_zero_slice_us = 94.0 if use_all_reduce_instead_of_gather else 0.0
+    wire_factor = 2.0 if use_all_reduce_instead_of_gather else 1.0
+    comm_us = (
+        alpha_two_collectives_us
+        + glue_zero_slice_us
+        + wire_factor * ((group_size - 1) / group_size) * total_act_bytes / (link_bw * 1e3)
+    )
+    weight_bytes = (vocab_size / group_size) * hidden_dim * 2.0
+    gemm_us = weight_bytes / (hbm_bw_gbps * 1e3)
+    return True, comm_us + gemm_us
+
+
+def simulate_readonly_sparse_seed_moe_parity(
+    historical_seeds: np.ndarray,
+    *,
+    overwrite_historical_cols_in_draft: bool = False,
+) -> tuple[np.ndarray, int]:
+    """Simulate whether draft sparse-seed handling preserves target verify MoE expert batch counts."""
+    seeds = historical_seeds.copy()
+    all_neg_mask = np.all(seeds < 0, axis=1)
+    if overwrite_historical_cols_in_draft:
+        # Counterexample bug: overwriting 4 columns on full (>=2048) rows alters rejected-draft routing
+        seeds[:, :4] = 0
+    else:
+        # Safe invariant: touch only all-negative seedless rows; full history stays 100% read-only
+        seeds[all_neg_mask, 0] = 0
+
+    # Rejected draft tokens' expert IDs depend on historical seed checksum; perturbation shifts |T_e|
+    accepted_expert = 4
+    rejected_draft_expert = int(np.sum(np.maximum(seeds[0, :8], 0))) % 8
+    expert_batch_counts = np.zeros(8, dtype=np.int64)
+    expert_batch_counts[accepted_expert] += 2
+    expert_batch_counts[rejected_draft_expert] += 4
+    return seeds, int(expert_batch_counts[accepted_expert])
+
+
+def check_post_precapture_driver_headroom(
+    *,
+    total_hbm_gib: float = 64.0,
+    static_allocated_gib: float = 54.4,
+    precapture_cached_unused_gib: float = 8.9,
+    first_jit_module_load_gib: float = 0.95,
+    call_empty_cache_after_precapture: bool = True,
+) -> bool:
+    """Return `True` if GPU driver `ModuleLoad` has enough unreserved HBM after graph precapture."""
+    reserved_by_caching_allocator = static_allocated_gib + (
+        0.0 if call_empty_cache_after_precapture else precapture_cached_unused_gib
+    )
+    unreserved_driver_free_gib = total_hbm_gib - reserved_by_caching_allocator
+    return unreserved_driver_free_gib >= first_jit_module_load_gib

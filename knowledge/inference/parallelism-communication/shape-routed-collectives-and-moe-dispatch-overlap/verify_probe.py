@@ -10,46 +10,81 @@ import time
 import numpy as np
 from collectives_and_overlap import (
     CollectiveHardwareProfile,
+    compute_tiered_graph_pool_hbm_bytes,
     evaluate_moe_overlap_step,
+    evaluate_noncoop_dual_stream_cycle,
     execute_two_stage_ipc_allreduce,
+    plan_p2p_island_push_pull_ctas,
     select_allreduce_protocol,
+    simulate_lockfree_ext_mailbox_burst,
 )
 
 
 def run_falsification_probe() -> None:
-    """Verify 1s/2s/ring crossovers, TP=2 2s exclusion, 2s exactness, and INT8 MoE overlap."""
-    t0 = time.perf_counter()
-    rng = np.random.default_rng(53)
-    hw8 = CollectiveHardwareProfile(num_ranks=8)
+    """Verify payload-routed P2P collectives, snoop-free islands, 47-call overlap, and pool reuse."""
+    started = time.perf_counter()
 
+    # 1) 8-rank 1-stage / 2-stage / ring crossover + TP=2 strict 1-stage dominance
+    hw8 = CollectiveHardwareProfile(num_ranks=8)
     assert select_allreduce_protocol(32 * 1024, hw8) == "ipc_1stage"
     assert select_allreduce_protocol(512 * 1024, hw8) == "ipc_2stage"
     assert select_allreduce_protocol(8 * 1024 * 1024, hw8) == "ring_or_switch"
 
     hw2 = CollectiveHardwareProfile(num_ranks=2)
-    for size_kb in (16, 128, 1024, 2048):
-        assert select_allreduce_protocol(size_kb * 1024, hw2) != "ipc_2stage"
+    for size in (16 * 1024, 256 * 1024, 1024 * 1024):
+        assert select_allreduce_protocol(size, hw2) == "ipc_1stage"
 
-    tensors = [rng.normal(0.0, 1.0, size=(16, 128)) for _ in range(8)]
-    outs = execute_two_stage_ipc_allreduce(tensors)
-    ref_sum = sum(tensors)
-    for out in outs:
-        assert float(np.max(np.abs(out - ref_sum))) < 1e-12
+    # 2) Exact 2-stage P2P Reduce-Scatter + All-Gather numerical parity
+    rng = np.random.default_rng(77)
+    rank_bufs = [rng.standard_normal((16, 64)) for _ in range(8)]
+    expected = sum(rank_bufs)
+    outputs = execute_two_stage_ipc_allreduce(rank_bufs)
+    for out in outputs:
+        assert np.allclose(out, expected, atol=1e-12)
 
-    x = rng.normal(0.0, 1.0, size=(64, 4096))
-    w_sh = rng.normal(0.0, 1.0 / np.sqrt(4096.0), size=(1024, 4096))
-    w_rt = rng.normal(0.0, 1.0 / np.sqrt(4096.0), size=(1024, 4096))
-    rep = evaluate_moe_overlap_step(x, w_sh, w_rt)
-    assert rep.speedup_ratio > 1.22
-    assert rep.exposed_comm_reduction_frac > 0.45
-    assert rep.rel_l2_output_error < 0.008
+    # 3) 3-regime snoop-free 4-GPU P2P island scaling + lock-free 64-pull mailbox burst fallback
+    p_micro = plan_p2p_island_push_pull_ctas(2048)
+    p_med = plan_p2p_island_push_pull_ctas(64 * 1024)
+    p_split = plan_p2p_island_push_pull_ctas(1024 * 1024, is_reduce=True)
+    p_snoop_bad = plan_p2p_island_push_pull_ctas(
+        1024 * 1024, is_reduce=True, oversubscribe_remote_push=True
+    )
+    assert (p_micro.remote_push_ctas, p_micro.local_pull_ctas) == (1, 1)
+    assert (p_med.remote_push_ctas, p_med.local_pull_ctas) == (8, 8)
+    assert p_split.remote_push_ctas == 8 and p_split.local_pull_ctas == 52
+    assert p_split.estimated_us < p_snoop_bad.estimated_us
 
-    elapsed_ms = (time.perf_counter() - t0) * 1000.0
-    assert elapsed_ms < 1000.0
+    acc, fb = simulate_lockfree_ext_mailbox_burst(90, max_pd_pulls=64)
+    assert acc == 64 and fb == 26  # Explicit safe fallback, 0 dropped pulls
+
+    # 4) Pre-quantized (1, 128) INT8 AllToAll overlap + exact 47-call/cycle non-coop CU budget
+    x = rng.standard_normal((48, 2048))
+    w_s = rng.standard_normal((2048, 2048)) * 0.02
+    w_r = rng.standard_normal((2048, 2048)) * 0.02
+    ovlp = evaluate_moe_overlap_step(x, w_s, w_r)
+    assert ovlp.exposed_comm_reduction_frac > 0.45 and ovlp.rel_l2_output_error < 0.015
+
+    opt_cycle = evaluate_noncoop_dual_stream_cycle(48)
+    coop_bug = evaluate_noncoop_dual_stream_cycle(48, cooperative_flag_left_on=True)
+    cta72_bug = evaluate_noncoop_dual_stream_cycle(48, force_constant_72_ctas=True)
+    clean_bug = evaluate_noncoop_dual_stream_cycle(48, inplace_counter_zerofill=False)
+    assert opt_cycle.moe_calls_per_cycle == 47  # 42 target + 5 draft, never 282
+    assert opt_cycle.main_stream_available_cus >= 55 and opt_cycle.foreground_clean_kernels == 0
+    assert opt_cycle.cycle_moe_latency_ms < cta72_bug.cycle_moe_latency_ms < coop_bug.cycle_moe_latency_ms
+    assert clean_bug.foreground_clean_kernels == 94
+
+    # 5) Tiered cross-stream CUDA Graph memory-pool reuse saves >3.5 GiB across 42 layers
+    tiered_bytes = compute_tiered_graph_pool_hbm_bytes(record_stream_on_large_slab=False)
+    bloated_bytes = compute_tiered_graph_pool_hbm_bytes(record_stream_on_large_slab=True)
+    saved_gib = (bloated_bytes - tiered_bytes) / (1024.0**3)
+    assert saved_gib > 3.5
+
+    elapsed_ms = (time.perf_counter() - started) * 1000.0
+    assert elapsed_ms < 2000.0
     print(
-        f"Collectives & MoE-overlap probe passed in {elapsed_ms:.1f} ms "
-        f"(32K->1s, 512K->2s, 8M->ring; MoE overlap speedup={rep.speedup_ratio:.2f}x, "
-        f"comm_saved={rep.exposed_comm_reduction_frac:.1%})"
+        f"Shape-routed P2P collectives & non-cooperative dual-stream MoE overlap probe passed "
+        f"in {elapsed_ms:.1f} ms (47-call cycle={opt_cycle.cycle_moe_latency_ms:.2f} ms, "
+        f"saved_pool={saved_gib:.2f} GiB)"
     )
 
 

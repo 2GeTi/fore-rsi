@@ -19,6 +19,7 @@ from forersi.workflow_runtimes.seat_roster import is_opus_model
 from forersi.workflow_runtimes.shared_docs import probe_network_reachability
 from forersi.workflow_runtimes.sidebar_panes import sync_workflow_sidebar_panes
 from forersi.workflow_runtimes.subworkflows import (
+    read_persisted_session_references,
     reclaim_disabled_subworkflow_if_empty,
     subworkflows_directory,
 )
@@ -87,7 +88,7 @@ class AttachedKnowledgeLiveSidecar:
         self.closing = False
 
     def notify_progress(self) -> None:
-        """Signal that `target_profile.md` landed, an empirical node settled, or cadence changed."""
+        """Signal that opening `target_profile.md` landed, an empirical node settled, or cadence changed."""
         self.wake_event.set()
 
     def request_flush(self, *, scout_focus: str | None = None) -> None:
@@ -319,10 +320,21 @@ class AttachedKnowledgeLiveSidecar:
                     or "team_message_received" in sub_wf.checkpoint.pending_wake_reasons
                 )
 
+                net_state: str | None = None
                 if allow_proactive_scouting:
                     parent_ckpt = getattr(self.parent, "checkpoint", None)
                     parent_net = (getattr(parent_ckpt, "network_reachability", "") or "").strip()
                     net_state = parent_net or await asyncio.to_thread(probe_network_reachability)
+                    configured_refs = bool(self.parent.reference_sessions) or bool(
+                        read_persisted_session_references(self.parent.session_directory)
+                    )
+                    parent_experiments = getattr(self.parent, "experiments", None)
+                    ref_adoption_resolved = (
+                        bool(parent_experiments.reference_adoption_resolved)
+                        if parent_experiments is not None
+                        and hasattr(parent_experiments, "reference_adoption_resolved")
+                        else None
+                    )
                     scout_plan = await asyncio.to_thread(
                         evaluate_proactive_scout_plan,
                         target_session_dir=self.parent.session_directory,
@@ -332,6 +344,13 @@ class AttachedKnowledgeLiveSidecar:
                         network_reachability=net_state,
                         scouted_signatures=sub_wf.checkpoint.scouted_trigger_signatures,
                         pending_focuses=sub_wf.checkpoint.pending_scout_focuses,
+                        curation_turn_number=sub_wf.checkpoint.curation_turn_number,
+                        processed_node_ids=sub_wf.checkpoint.processed_node_ids,
+                        has_configured_references=configured_refs,
+                        reference_adoption_resolved=ref_adoption_resolved,
+                        primary_study_in_progress=_is_foundation_primary_study_in_progress(
+                            self.parent
+                        ),
                         workflow_name=self.parent.workflow_name,
                     )
                 else:
@@ -355,6 +374,7 @@ class AttachedKnowledgeLiveSidecar:
                     sub_wf.active_workspace_id,
                     batch_node_ids=batch_for_turn,
                     scout_plan=scout_plan,
+                    network_reachability=net_state,
                 )
                 return outcome.approved
             finally:
@@ -586,6 +606,27 @@ class AttachedKnowledgeLiveSidecar:
                 if loop.time() >= deadline:
                     raise TimeoutError("Timed out waiting for `sidecar-knowledge-live` startup.")
                 await asyncio.sleep(0.02)
+
+
+def _is_foundation_primary_study_in_progress(parent: TaskPoolWorkflow) -> bool:
+    """Return `True` while a parent `Explorer` slot is mid-round in foundation `STUDY_PRIMARY`."""
+    explorers = getattr(parent, "explorers", None)
+    owner_idx = getattr(explorers, "primary_study_owner_slot", None)
+    if owner_idx is None:
+        return False
+    slots = getattr(explorers, "slots", ())
+    if not (0 <= int(owner_idx) < len(slots)):
+        return False
+    owner_slot = slots[int(owner_idx)]
+    slot_state = str(getattr(owner_slot, "state", "") or "").lower()
+    if not slot_state.endswith("study_primary"):
+        return False
+    study_mode = str(getattr(owner_slot, "study_mode", "") or "cold_start")
+    if study_mode not in ("cold_start", "calibrate_baseline"):
+        return False
+    slot_agent = getattr(owner_slot, "agent", None)
+    next_state = getattr(slot_agent, "step_next_state", None)
+    return next_state is None or str(next_state).lower().endswith("study_primary")
 
 
 def _remaining_parent_budgets(

@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-import re
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
@@ -16,10 +15,6 @@ from typing import ClassVar
 
 from loguru import logger
 
-from forersi.agent_runtimes.saved_transcript import (
-    discover_saved_members,
-    list_saved_member_transcript_files,
-)
 from forersi.config import WorkflowConfig
 from forersi.reporting import BASELINE_ID
 from forersi.workflow_runtimes.base_agent import BaseAgent
@@ -31,15 +26,11 @@ from forersi.workflow_runtimes.exploration_pool import (
     compute_settled_since_primary_advance,
     count_trailing_closed_door_candidates,
 )
-from forersi.workflow_runtimes.inflight_pulse import InFlightPulseMonitor
 from forersi.workflow_runtimes.oversight_spend import resolve_session_workflow_and_external_refs
 from forersi.workflow_runtimes.run_state import WorkflowState
-from forersi.workflow_runtimes.shared_docs import (
-    list_cached_corpus_entries,
-    probe_network_reachability,
-)
+from forersi.workflow_runtimes.shared_docs import probe_network_reachability
+from forersi.workflow_runtimes.subworkflows import read_persisted_session_references
 from forersi.workflow_runtimes.task_state import (
-    TASK_DIR_NAME,
     read_no_external_benchmarks_confirmed,
     read_reference_landmarks,
     resolve_exploration_cadence_policy,
@@ -69,9 +60,6 @@ __all__ = [
 ]
 
 OPENING_PROFILE_SCOUT_SIGNATURE = "opening_profile"
-_OPENING_PRIMARY_CACHE_SPARSE_LIMIT = 4
-_SESSION_TRANSCRIPT_SCANNER = InFlightPulseMonitor()
-_ARXIV_ID_RE = re.compile(r"^\d{4}\.\d{4,5}(?:v\d+)?$")
 
 
 @dataclass(frozen=True, slots=True)
@@ -97,10 +85,10 @@ class SidecarKnowledgeLiveWorkflow(
     """Curate `<session>/knowledge/` from empirical settlements and bounded non-blocking scouting.
 
     Dual-duty background flow (100% asynchronous, zero hardware lease claims, zero Explorer lock wait):
-        event wake (node settlement | `target_profile.md` completion | impasse | explicit scout focus)
+        event wake (opening baseline/profile readiness | node settlement | impasse | explicit scout focus)
             --> inspect unprocessed settled nodes (`processed_node_ids`) & `evaluate_proactive_scout_plan`
             --> [neither empirical batch nor deduplicated scout due] --> rest at 0 tokens (`SLEEPING`)
-            +-> [batch and/or scout due] --> `curate_live_turn` (unified single turn, max 1-2 blind spots)
+            +-> [batch and/or scout due] --> `curate_live_turn` (unified single turn)
                                             --> `<0.5ms` memory snapshot -> `knowledge-1` + `<15s` probe
                                             --> zero-context `sidecar-checker` blind diff review
                                             --> latch `processed_node_ids` + `scouted_trigger_signatures`
@@ -212,6 +200,8 @@ class SidecarKnowledgeLiveWorkflow(
                 network_reachability=net_state,
                 scouted_signatures=self.checkpoint.scouted_trigger_signatures,
                 pending_focuses=self.checkpoint.pending_scout_focuses,
+                curation_turn_number=self.checkpoint.curation_turn_number,
+                processed_node_ids=self.checkpoint.processed_node_ids,
                 allow_automatic_triggers=target_live,
             )
             unprocessed_key = tuple(unprocessed)
@@ -234,6 +224,7 @@ class SidecarKnowledgeLiveWorkflow(
                         else ()
                     ),
                     scout_plan=scout_plan,
+                    network_reachability=net_state,
                 )
                 last_unapproved_batch = () if outcome.approved else unprocessed_key
                 if outcome.approved or scout_plan.should_scout or not target_live:
@@ -260,6 +251,7 @@ class SidecarKnowledgeLiveWorkflow(
         *,
         batch_node_ids: Sequence[str] = (),
         scout_plan: ProactiveScoutPlan | None = None,
+        network_reachability: str | None = None,
     ) -> KnowledgeTurnOutcome:
         """Execute one unified `knowledge-1` + `sidecar-checker` turn for batch curation and/or scouting.
 
@@ -273,7 +265,9 @@ class SidecarKnowledgeLiveWorkflow(
         active_scout = scout_plan or ProactiveScoutPlan()
         target_session = self.resolve_target_session_dir()
         target_kb_dir = self.resolve_target_knowledge_dir()
-        net_state = await asyncio.to_thread(probe_network_reachability)
+        clean_net = (network_reachability or "").strip()
+        net_state = clean_net or await asyncio.to_thread(probe_network_reachability)
+        target_profile_exists = (target_session / "shared" / "target_profile.md").is_file()
         dossier_file = (
             self.workflow_runtime_directory
             / "dossiers"
@@ -338,6 +332,7 @@ class SidecarKnowledgeLiveWorkflow(
                 "proactive_scouting_active": active_scout.should_scout,
                 "scout_trigger_descriptions": list(active_scout.trigger_descriptions),
                 "scout_focuses": list(active_scout.explicit_focuses),
+                "target_profile_exists": target_profile_exists,
                 "network_reachability": net_state,
                 "literature_cache_dir": lit_dir.resolve(),
                 "repos_cache_dir": repos_dir.resolve(),
@@ -418,22 +413,32 @@ def evaluate_proactive_scout_plan(
     network_reachability: str,
     scouted_signatures: Sequence[str],
     pending_focuses: Sequence[str] = (),
+    curation_turn_number: int = 0,
+    processed_node_ids: Sequence[str] = (),
+    has_configured_references: bool | None = None,
+    reference_adoption_resolved: bool | None = None,
+    primary_study_in_progress: bool = False,
     workflow_name: str = "",
     allow_automatic_triggers: bool = True,
 ) -> ProactiveScoutPlan:
     """Evaluate bounded, signature-deduplicated proactive scouting triggers without disk mutation.
 
-    Enforces Iron Guardrail 1 (zero unbounded token burn):
+    Enforces Iron Guardrail 1 (zero unbounded token burn, zero blocking on `Explorer`/`Experimenter`):
         1. Explicit `pending_focuses` (`Watchdog` or `Coordinator` `knowledge_scout_focus`) fire
            at most once per unique normalized focus signature (`focus:<sha1>`).
         2. Automatic external triggers fire strictly when `allow_automatic_triggers` is `True`,
            `interval > 0`, `network_reachability == "open"`, and
            `not read_no_external_benchmarks_confirmed(...)`:
-           - Trigger S1 (`opening_profile`): fires at most once on Task-layer sessions after
-             `shared/target_profile.md` lands when this session's established primary cache
-             coverage (`list_cached_corpus_entries` unpacked/cloned during this session or
-             explicitly read/cited as a structured primary source by this session) has fewer than
-             4 primary items.
+           - Trigger S1 (`opening_profile`): fires at most once per Task-layer session right in
+             parallel with the opening `Explorer` wave as soon as upstream foundation profiling
+             settles (`shared/target_profile.md` exists on disk, `STUDY_PRIMARY` is not mid-round,
+             cold-start `shared/reference_landmarks.json` has settled `no_external_benchmarks`,
+             and any `--reference` adoption commit has finished so `_import_reference_knowledge`
+             never races the knowledge turn snapshot) and while this session has zero prior
+             curation turns and zero own settled empirical nodes (`reused_from` imported
+             `--reference` nodes do not suppress the new session's opening scout, whereas
+             `--resume` on a session with prior turns or settled in-session nodes never
+             re-triggers).
            - Trigger S2 (`impasse:...` / `closed_door:...`): fires at most once per layer-aligned
              stagnation or closed-door streak bucket relative to the active mature anchor count.
     """
@@ -472,24 +477,43 @@ def evaluate_proactive_scout_plan(
         resolved_session,
         workflow_name=workflow_name,
     )
-    profile_path = resolved_session / "shared" / "target_profile.md"
+    profile_ready = (resolved_session / "shared" / "target_profile.md").is_file()
+    has_baseline_node = any((it.exploration_id or "").strip() == BASELINE_ID for it in items)
+    has_prior_progress = (
+        int(curation_turn_number) > 0
+        or any(str(nid).strip() for nid in processed_node_ids)
+        or bool(collect_settled_empirical_node_ids(items))
+    )
+    configured_refs = (
+        bool(read_persisted_session_references(resolved_session))
+        if has_configured_references is None
+        else bool(has_configured_references)
+    )
+    landmarks_ready = (
+        configured_refs or (resolved_session / "shared" / "reference_landmarks.json").is_file()
+    )
+    if not configured_refs:
+        pending_reference_adoption = False
+    elif reference_adoption_resolved is not None:
+        pending_reference_adoption = not reference_adoption_resolved
+    else:
+        pending_reference_adoption = not (profile_ready and has_baseline_node)
     if (
         resolved_wf not in ("forersi-maintain", "rsi-default")
         and OPENING_PROFILE_SCOUT_SIGNATURE not in seen_sigs
         and OPENING_PROFILE_SCOUT_SIGNATURE not in signatures
-        and profile_path.is_file()
+        and not has_prior_progress
+        and not pending_reference_adoption
+        and not primary_study_in_progress
+        and profile_ready
+        and landmarks_ready
     ):
-        session_primary_count, global_cache_count = _count_session_primary_cache_coverage(
-            resolved_session,
-            profile_path=profile_path,
+        signatures.append(OPENING_PROFILE_SCOUT_SIGNATURE)
+        descriptions.append(
+            "opening knowledge blind-spot scout ("
+            f"target_profile=ready, baseline={'#0' if has_baseline_node else 'in_flight'}"
+            ")"
         )
-        if session_primary_count < _OPENING_PRIMARY_CACHE_SPARSE_LIMIT:
-            signatures.append(OPENING_PROFILE_SCOUT_SIGNATURE)
-            descriptions.append(
-                f"opening post-`target_profile.md` blind-spot scout "
-                f"(session primary items={session_primary_count}, "
-                f"global cache items={global_cache_count})"
-            )
 
     if items:
         eff_impasse = max(1, int(impasse_streak))
@@ -532,196 +556,3 @@ def evaluate_proactive_scout_plan(
         trigger_descriptions=tuple(descriptions),
         explicit_focuses=tuple(explicit_focuses),
     )
-
-
-def _resolve_session_birth_mtime_ns(
-    session_dir: Path,
-    *,
-    dedicated_session_cache: bool,
-) -> int:
-    """Resolve the filesystem nanosecond birth watermark of `session_dir`."""
-    runtime_dir = session_dir / WorkflowConfig.RUNTIME_DIR_NAME
-    runtime_markers = (
-        runtime_dir / WorkflowConfig.SESSION_RECORD_NAME,
-        runtime_dir / TASK_DIR_NAME / "revision_1.json",
-    )
-    marker_ns: list[int] = []
-    for marker in runtime_markers:
-        if marker.is_file():
-            with suppress(OSError):
-                marker_ns.append(marker.stat().st_mtime_ns)
-    if marker_ns:
-        return min(marker_ns)
-    if dedicated_session_cache:
-        return 0
-    fallback_ns: list[int] = []
-    for cand in (session_dir, session_dir / "shared"):
-        if cand.exists():
-            with suppress(OSError):
-                st = cand.stat()
-                birth_sec = getattr(st, "st_birthtime", None)
-                if isinstance(birth_sec, (int, float)) and birth_sec > 0:
-                    fallback_ns.append(int(birth_sec * 1_000_000_000))
-                else:
-                    fallback_ns.append(st.st_ctime_ns)
-    return min(fallback_ns) if fallback_ns else 0
-
-
-def _collect_session_cache_read_tokens(session_dir: Path) -> set[str]:
-    """Collect lowercase `cache/` entry tokens opened in `session_dir` member transcripts."""
-    tokens: set[str] = set()
-    with suppress(OSError):
-        for wg_name, ag_name in discover_saved_members(session_dir):
-            for tx_file in list_saved_member_transcript_files(session_dir, wg_name, ag_name):
-                cursor = _SESSION_TRANSCRIPT_SCANNER.advance_transcript_cursor(tx_file)
-                for raw_cache in cursor.cache_sources_read:
-                    clean_low = raw_cache.strip().lower()
-                    if clean_low:
-                        tokens.add(clean_low)
-                        tokens.add(clean_low.split("/", 1)[-1])
-    return tokens
-
-
-def _entry_latest_touch_ns(entry: Path) -> int:
-    """Return the latest filesystem `st_mtime_ns` across `entry` and any `.git`/`FETCH_HEAD` markers."""
-    stamps: list[int] = []
-    for candidate in (entry, entry / ".git", entry / ".git" / "FETCH_HEAD"):
-        with suppress(OSError):
-            if candidate.exists():
-                stamps.append(candidate.stat().st_mtime_ns)
-    return max(stamps) if stamps else 0
-
-
-def _strip_cache_entry_extension(raw_name: str) -> str:
-    """Strip common archive or document suffixes while preserving dotted arXiv IDs."""
-    stripped = raw_name.removesuffix(".git")
-    for archive_ext in (".tar.gz", ".tar.bz2", ".tar.xz"):
-        if stripped.endswith(archive_ext) and len(stripped) > len(archive_ext) + 3:
-            return stripped.removesuffix(archive_ext)
-    dot_idx = stripped.rfind(".")
-    if dot_idx >= 4 and stripped[dot_idx + 1 :].isalpha():
-        return stripped[:dot_idx]
-    return stripped
-
-
-def _is_cache_entry_referenced_by_session(
-    entry: Path,
-    *,
-    cache_bucket: str,
-    profile_low: str,
-    landmark_sources_low: tuple[str, ...],
-    cache_read_tokens: set[str],
-) -> bool:
-    """Return `True` when a pre-session warm `SharedCache` entry was genuinely read or cited as a structured primary source.
-
-    Avoids matching bare single-word framework names (such as `pytorch`, `triton`, `sglang`,
-    `vllm`, or `cutlass`) against natural-language prose in `shared/target_profile.md` so warm
-    host caches never mask a zero-research session.
-    """
-    raw_name = entry.name.strip().lower()
-    if not raw_name:
-        return False
-    stripped = _strip_cache_entry_extension(raw_name)
-
-    transcript_keys = {
-        raw_name,
-        stripped,
-        f"{cache_bucket}/{raw_name}",
-        f"{cache_bucket}/{stripped}",
-    }
-    if any(
-        key in cache_read_tokens
-        or any(read_tok == key or read_tok.endswith(f"/{key}") for read_tok in cache_read_tokens)
-        for key in transcript_keys
-        if len(key) >= 3
-    ):
-        return True
-
-    structured_tokens: set[str] = {
-        f"cache/{cache_bucket}/{raw_name}",
-        f"cache/{cache_bucket}/{stripped}",
-        str(entry.resolve()).lower(),
-    }
-    if "__" in stripped:
-        owner, repo = stripped.split("__", 1)
-        if owner and repo:
-            structured_tokens.add(stripped)
-            structured_tokens.add(f"{owner}/{repo}")
-    if cache_bucket == "literature":
-        arxiv_cand = stripped.removeprefix("arxiv_").removeprefix("arxiv-")
-        if _ARXIV_ID_RE.match(arxiv_cand):
-            structured_tokens.add(arxiv_cand)
-        else:
-            if raw_name != stripped and len(raw_name) >= 8:
-                structured_tokens.add(raw_name)
-            delim_count = stripped.count("_") + stripped.count("-")
-            if delim_count >= 2 and len(stripped) >= 16:
-                structured_tokens.add(stripped)
-
-    repo_url_re = (
-        re.compile(rf"github\.com/[a-z0-9_.-]+/{re.escape(stripped)}(?:$|[/?#.\s)`\"',;])")
-        if cache_bucket == "repos" and len(stripped) >= 3
-        else None
-    )
-
-    for src_low in landmark_sources_low:
-        if (
-            src_low in transcript_keys
-            or any(tok in src_low for tok in structured_tokens)
-            or (repo_url_re is not None and repo_url_re.search(src_low) is not None)
-        ):
-            return True
-
-    return any(tok in profile_low for tok in structured_tokens) or (
-        repo_url_re is not None and repo_url_re.search(profile_low) is not None
-    )
-
-
-def _count_session_primary_cache_coverage(
-    session_dir: Path,
-    *,
-    profile_path: Path,
-) -> tuple[int, int]:
-    """Return `(session_established_primary_items, total_global_cache_items)` via `list_cached_corpus_entries`."""
-    lit_dir, repos_dir = resolve_cache_subdirs(session_dir)
-    lit_entries, repo_entries = list_cached_corpus_entries(
-        literature_dir=lit_dir,
-        repos_dir=repos_dir,
-    )
-    tagged_entries = (
-        *(("literature", entry) for entry in lit_entries),
-        *(("repos", entry) for entry in repo_entries),
-    )
-    if not tagged_entries:
-        return 0, 0
-
-    dedicated_cache = any(
-        cdir.exists() and cdir.resolve().is_relative_to(session_dir)
-        for cdir in (lit_dir, repos_dir)
-    )
-    birth_ns = _resolve_session_birth_mtime_ns(
-        session_dir,
-        dedicated_session_cache=dedicated_cache,
-    )
-    profile_low = ""
-    with suppress(OSError):
-        profile_low = profile_path.read_text(encoding="utf-8", errors="replace").lower()
-    landmarks = read_reference_landmarks(session_dir)
-    landmark_sources_low = tuple(
-        src.strip().lower().replace("\\", "/").rstrip("/")
-        for lm in landmarks
-        if (src := lm.source_ref) and src.strip()
-    )
-    cache_reads = _collect_session_cache_read_tokens(session_dir)
-
-    session_count = 0
-    for bucket, entry in tagged_entries:
-        if _entry_latest_touch_ns(entry) >= birth_ns or _is_cache_entry_referenced_by_session(
-            entry,
-            cache_bucket=bucket,
-            profile_low=profile_low,
-            landmark_sources_low=landmark_sources_low,
-            cache_read_tokens=cache_reads,
-        ):
-            session_count += 1
-    return session_count, len(tagged_entries)
