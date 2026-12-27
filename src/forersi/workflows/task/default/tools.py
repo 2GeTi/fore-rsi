@@ -695,6 +695,8 @@ class ExplorerAgent(BaseAgent):
             self.workflow.explorers.wake_all()
         else:
             self.step_next_state = ExplorerStep.PREPARE_BASELINE
+        self.workflow.save_checkpoint()
+        self.workflow.notify_knowledge_curation_progress()
         return {"adopted_ids": committed_ids, "checker": checker_name}
 
     async def submit_exploration_item(
@@ -913,6 +915,8 @@ class ExplorerAgent(BaseAgent):
                 self.workflow.experiments.notify_queue()
                 self.step_next_state = ExplorerStep.CONCLUDE_EXPLORATION
             self.workflow.explorers.wake_all()
+            if self.workflow.target_profile_path.is_file():
+                self.workflow.notify_knowledge_curation_progress()
             return {"exploration_id": eid, "status": initial_status}
 
         has_parent_source = (

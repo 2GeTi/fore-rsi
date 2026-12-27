@@ -36,7 +36,10 @@ from forersi.workflow_runtimes.exploration_pool import (
     ExplorationPool,
     collect_workspace_code_footprint,
 )
-from forersi.workflow_runtimes.knowledge_store import list_knowledge_companion_files
+from forersi.workflow_runtimes.knowledge_store import (
+    KnowledgeStore,
+    list_knowledge_companion_files,
+)
 from forersi.workflow_runtimes.shared_docs import (
     CODEBASE_HOTSPOTS_FILENAME,
     SHARED_DIR_NAME,
@@ -1161,6 +1164,16 @@ def _build_compact_working_register_pointer(
     hotspots_candidate = target_session / SHARED_DIR_NAME / CODEBASE_HOTSPOTS_FILENAME
     if hotspots_candidate.is_file():
         lines.append(f"- Hotspot symbol spans (`Lstart-Lend`): `{hotspots_candidate.resolve()}`")
+    session_kb_index = target_session / "knowledge" / "index.md"
+    if session_kb_index.is_file():
+        session_kb_entries = KnowledgeStore(target_session, package_roots=()).list_session()
+        if session_kb_entries:
+            preview = ", ".join(f"`{entry.relative_path}`" for entry in session_kb_entries[-6:])
+            more = f" (+{len(session_kb_entries) - 6} more)" if len(session_kb_entries) > 6 else ""
+            lines.append(
+                f"- Live session knowledge (`{session_kb_index.resolve()}`, "
+                f"{len(session_kb_entries)} card(s)): {preview}{more}"
+            )
     for _, sec_rows in dynamic_sections:
         clean_rows = [r.rstrip() for r in sec_rows if r and r.strip()]
         if clean_rows:

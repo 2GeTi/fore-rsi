@@ -411,7 +411,14 @@ forersi resume --session /data/runs/sglang-round1
 
 - 调整探索方向：通知 Coordinator 停掉低收益分支、补充新的技术线索（空闲的 Explorer 会按序接手），或开关弹性并发槽位。
 - 热更新预算与团队规模：在 `Work progress` 按 `b` 打开账号与预算面板，可在不中断在跑成员的前提下修改时长、Token 与美元上限、各后端分项限额、角色并发数与模型，也可直接在聊天窗让 Coordinator 修改。
-- 异常巡检与知识子工作流：已启用的伴随子工作流 `sidecar-checker`、`sidecar-watchdog` 与 `sidecar-knowledge-live` 在任务发布时即以零 Token 预挂载到 `<session>/subworkflows/<sidecar>/`，在各自子目录下保存运行状态、对话轨迹与工作区，而最终产出的九小节知识卡片直接写入外层 `<session>/knowledge/`。内置 Watchdog 在运行平稳时保持零 Token 休眠，常规唤醒只做轻量增量熔断核验（核对代码差异、退出码与各席位跨节点的预期对比实际结果轨迹，确认方向和队列健康后将活跃步骤置于 `normal` 静默免打扰，对跑偏或耗时失控的回合秒级打断并用干净交接书重开），并与 `rsi-default` 外层 Supervisor 一致按 `watchdog_reflection_interval` 周期（默认每 5 轮一次，设为 0 关闭，可随时让 Coordinator 或由 Watchdog 动态调整并同步至托管内层会话）对照头号瓶颈、单节点净突破幅度、节点波次迭代提速趋势、单节点 Token 与费用投入产出比、搜索树多样性及监督花费占比做一次全局战略反思。`sidecar-knowledge-live` 默认按不少于 6 个且随活跃 `Explorer` 槽位数自适应的已结算节点批次整理全角色实验证据，同时在本场首版瓶颈画像缺少外部一手覆盖、前沿出现无进展停滞或收到 Coordinator 与 Watchdog 定向补盲请求时（`rsi-default` 外层请求自动路由至活跃受管 `<inner_session>/knowledge/`），异步拉取一手全文文献与开源仓库并运行 15 秒内本地探针主动拓荒（尚未经本场全量评测的先验卡片会在第 5 节与第 6 节明确标注）；每次提交同回合先执行九小节格式、引用编号范围与 15 秒内伴随探针的确定性快检，再经 `sidecar-checker` 独立盲审后写入 `<session>/knowledge/` 并立即刷新 `explorations/frontier_brief.md`。你也可以用 `sidecar-watchdog` 搭配 `--reference` 在外部对任意会话做体检，用 `sidecar-knowledge-distill` 从历史会话提炼持久知识包，或运行 `sidecar-knowledge-survey` 交叉调研外部源码与论文构建领域知识包。
+
+### 异常巡检与知识子工作流
+
+已启用的伴随子工作流 `sidecar-checker`、`sidecar-watchdog` 与 `sidecar-knowledge-live` 在任务发布时即以零 Token 预挂载到 `<session>/subworkflows/<sidecar>/`，在各自子目录下保存运行状态、对话轨迹与工作区，并将核验通过的九小节知识卡片写入外层 `<session>/knowledge/`：
+
+- Watchdog 增量熔断与周期反思：内置 Watchdog 在运行平稳时保持零 Token 休眠，常规唤醒只核对代码差异、退出码与各席位跨节点的预期对比测量轨迹，确认方向和队列健康后将活跃步骤保持在 `normal` 免打扰状态，对跑偏或耗时失控的回合即时打断并用干净交接书重开。每满 `watchdog_reflection_interval` 周期（默认 5 轮，设为 0 关闭，可随时让 Coordinator 或由 Watchdog 动态调整并同步至 `rsi-default` 托管的内层会话），Watchdog 会与外层 Supervisor 一致，对照头号瓶颈、单节点净进展幅度、波次迭代提速趋势、单节点 Token 与费用效率、搜索树多样性及监督花费占比做一次全局战略反思。
+- 实时知识提炼与开局主动拓荒：`sidecar-knowledge-live` 默认按不少于 6 个且随活跃 `Explorer` 槽位数自适应的已结算节点批次提炼全角色实验证据；同时在开局首版 `shared/target_profile.md` 定界落盘时（`STUDY_PRIMARY` 或 `--reference` 节点接力完成后，与首波 `Explorer` 异步并行推进，无外部基准的自包含任务保持零 Token 休眠）、前沿出现无进展停滞，或收到 Coordinator 与 Watchdog 定向补盲请求时（`rsi-default` 外层请求自动路由至活跃受管 `<inner_session>/knowledge/`），异步拉取一手全文文献、开源仓库与过程教程并运行 15 秒内本地探针主动补齐盲区，尚未经本场全量评测的先验卡片会在第 5 节与第 6 节明确标注。每次提交同回合先完成九小节结构、引用编号范围与 15 秒内伴随探针的确定性快检，再经 `sidecar-checker` 独立盲审后写入 `<session>/knowledge/` 并立即刷新 `explorations/frontier_brief.md`。
+- 外部独立运行：你也可以用 `sidecar-watchdog` 搭配 `--reference` 在外部对任意会话做体检，用 `sidecar-knowledge-distill` 从已完成会话提炼持久知识包，或运行 `sidecar-knowledge-survey` 交叉调研外部源码与论文构建领域知识包。
 
 <details>
 <summary>手动执行外部集群实验与解除资源清理受阻状态</summary>
