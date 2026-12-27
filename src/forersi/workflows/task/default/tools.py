@@ -1950,7 +1950,7 @@ class ExperimenterAgent(BaseAgent):
         reason: str = "",
     ) -> dict[str, object]:
         """Register, update, or clear the session's 0-token `DeterministicEvalContract` and read-only seal."""
-        if (evaluation_contract is None) == bool(clear):
+        if (evaluation_contract is not None) == bool(clear):
             raise ToolError(
                 "Pass either `evaluation_contract={...}` to arm/update 0-token deterministic "
                 "evaluation or `clear=True` to fall back to `Experimenter` LLM orchestration."
