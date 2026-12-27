@@ -1,0 +1,16 @@
+<!--
+SPDX-License-Identifier: Apache-2.0
+SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
+-->
+
+# Upstream Code References
+
+Pinned public source coordinates for single-truth analytical state tracking, five-shade tonal color palettes, damped camera staging, three-phase SVG/equation morphing, and spatial verification:
+
+- Single-truth physical state kernel: `StateTracker`, `t2c`, `SurroundingRectangle` dual callouts, `TransformFromCopy`, and `0.2` opacity de-emphasis in `_2025/colliding_blocks_v2/blocks.py` at [3b1b/videos@c2ecb90a (_2025/colliding_blocks_v2/blocks.py)](https://github.com/3b1b/videos/blob/c2ecb90a4a5c1138b9483de3b5153dab96b47d41/_2025/colliding_blocks_v2/blocks.py)
+- Five-shade mineral and botanical ramps: `colors.blue_e..blue_a`, `teal_e..teal_a`, `gold_e..gold_a`, and `red_e..red_a` in `manimlib/default_config.yml` at [3b1b/manim@fafa083a (manimlib/default_config.yml)](https://github.com/3b1b/manim/blob/fafa083a4fb274bba9cabde0b6e2f50ba6da0622/manimlib/default_config.yml)
+- Sub-expression `path_arc` morphing: `TransformMatchingAbstractBase` and `TransformMatchingTex` in `manim/animation/transform_matching_parts.py` at [ManimCommunity/manim@7c11535b (manim/animation/transform_matching_parts.py)](https://github.com/ManimCommunity/manim/blob/7c11535be64c452971bb05706e64eaa3f23dde8f/manim/animation/transform_matching_parts.py)
+- Three-phase staggered SVG morphing: `beginning = 0.2`, `ending = 0.8`, and `overlap = 0.15` in `SVG.tweenSvg` at [motion-canvas/motion-canvas@7b91435c (packages/2d/src/lib/components/SVG.ts)](https://github.com/motion-canvas/motion-canvas/blob/7b91435c301d530351dcf5ebb91dd139c002e405/packages/2d/src/lib/components/SVG.ts)
+- Orthographic camera and Hooke springs: `Camera.centerOn`, `Camera.reset`, `SmoothSpring`, and `PlopSpring` in [motion-canvas/motion-canvas@7b91435c (packages/2d/src/lib/components/Camera.ts)](https://github.com/motion-canvas/motion-canvas/blob/7b91435c301d530351dcf5ebb91dd139c002e405/packages/2d/src/lib/components/Camera.ts) and [motion-canvas/motion-canvas@7b91435c (packages/core/src/tweening/spring.ts)](https://github.com/motion-canvas/motion-canvas/blob/7b91435c301d530351dcf5ebb91dd139c002e405/packages/core/src/tweening/spring.ts)
+- Perceptual zoom and scaled DOM measurement: `perceptual-scale` interpolation and `useCurrentScale()` in [remotion-dev/skills@2d814248 (skills/remotion-best-practices/remotion-markup/REFERENCE.md)](https://github.com/remotion-dev/skills/blob/2d814248b8204fd4ee081ec67a8d334f020a3b88/skills/remotion-best-practices/remotion-markup/REFERENCE.md) and [remotion-dev/skills@2d814248 (skills/remotion-best-practices/remotion-markup/measuring-dom-nodes.md)](https://github.com/remotion-dev/skills/blob/2d814248b8204fd4ee081ec67a8d334f020a3b88/skills/remotion-best-practices/remotion-markup/measuring-dom-nodes.md)
+- Spatial anchor and predicate verification: `get_prompt4_layout_feedback` and `init_domain` (`s_intersect`, `s_overlaps`) in [showlab/Code2Video@63750929 (prompts/stage4.py)](https://github.com/showlab/Code2Video/blob/637509294e936b231d220bb555cf74eeedcb9dfd/prompts/stage4.py) and [jama1017/MoVer@dcd904b4 (src/mover/dsl/fol_domain.py)](https://github.com/jama1017/MoVer/blob/dcd904b4ecea318e357176afd66b36d046f1cf82/src/mover/dsl/fol_domain.py)
